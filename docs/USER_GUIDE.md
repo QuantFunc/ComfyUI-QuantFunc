@@ -200,6 +200,10 @@ twice. A different transformer file or `pinned_memory` setting loads a second co
 | `QuantFunc-MiniMaxH3-fl2va-double-sampling.json` | video with audio in two stages on one 8-step sampling schedule: 3 steps at 768x768, then 1.5x nearest-exact latent upscale (no decode / encode) and the remaining 5 steps at 1152x1152; first/last reference image nodes are bypassed by default |
 | `QuantFunc-MiniMaxH3-ref2va.json` | MiniMax-H3 reference images to video with audio |
 | `QuantFunc-MiniMaxH3-ref2va-double-sampling.json` | reference-image video with audio: 3 steps at 768x768, then 1.5x nearest-exact latent upscale and 5 steps at 1152x1152 |
+| `QuantFunc-MiniMaxH3-fl2va-flex-6step.json` | MiniMax-H3 first/last frame to video with audio (`r64_base` + `flex_bf16` LoRA, 6-step single sampling, `sol_enabled` off) |
+| `QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json` | MiniMax-H3 `r64_base` + `flex_bf16` LoRA in two stages on one 6-step (`2+4`) schedule (`sol_enabled` on): 2 steps at 768x768, then 1.5x nearest-exact latent upscale and 4 steps at 1152x1152; first/last reference image nodes are bypassed by default |
+| `QuantFunc-MiniMaxH3-ref2va-flex-6step.json` | MiniMax-H3 reference images to video with audio (`r64_base` + `flex_bf16` LoRA, 6-step single sampling, `sol_enabled` off) |
+| `QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json` | MiniMax-H3 reference-image `r64_base` + `flex_bf16` LoRA in two stages on one 6-step (`2+4`) schedule (`sol_enabled` on): 2 steps at 768x768, then 1.5x nearest-exact latent upscale and 4 steps at 1152x1152 |
 
 ### 3.4 VRAM
 

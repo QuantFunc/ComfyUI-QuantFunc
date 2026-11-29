@@ -56,6 +56,10 @@ Reference images included with the example workflows.
 | [FL2VA · double sampling](example_workflows/QuantFunc-MiniMaxH3-fl2va-double-sampling.json) | Two-stage generation and latent upscale; image inputs are bypassed by default |
 | [Ref2VA](example_workflows/QuantFunc-MiniMaxH3-ref2va.json) | Reference-image video with audio |
 | [Ref2VA · double sampling](example_workflows/QuantFunc-MiniMaxH3-ref2va-double-sampling.json) | Reference-image generation with two-stage sampling and latent upscale |
+| [FL2VA · Flex 6-step](example_workflows/QuantFunc-MiniMaxH3-fl2va-flex-6step.json) | First/last-frame video with audio (`r64_base` + `flex_bf16` LoRA, 6 steps, `sol_enabled` off) |
+| [FL2VA · Flex 6-step · double sampling](example_workflows/QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json) | Two-stage 2+4 generation and 1.5x latent upscale (`r64_base` + `flex_bf16` LoRA, `sol_enabled` on); image inputs are bypassed by default |
+| [Ref2VA · Flex 6-step](example_workflows/QuantFunc-MiniMaxH3-ref2va-flex-6step.json) | Reference-image video with audio (`r64_base` + `flex_bf16` LoRA, 6 steps, `sol_enabled` off) |
+| [Ref2VA · Flex 6-step · double sampling](example_workflows/QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json) | Reference-image two-stage 2+4 generation and 1.5x latent upscale (`r64_base` + `flex_bf16` LoRA, `sol_enabled` on) |
 
 [All example workflows →](example_workflows/)
 

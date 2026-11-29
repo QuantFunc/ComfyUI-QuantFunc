@@ -199,7 +199,7 @@ for (const [label, [cls, vals]] of Object.entries(anomalousCases)) {
   const info = types[cls].got.at(-1);
   out.anomalous[label] = { values: values(cls, ws, info.widgets_values), stamp: node.properties.qf_layout };
 }
-// L6: all 12 real shipped example_workflows/*.json migrated end-to-end
+// L6: all 16 real shipped example_workflows/*.json migrated end-to-end
 out.workflows = {};
 for (const [wfName, nodes] of Object.entries(%s)) {
   out.workflows[wfName] = nodes.map(({ id, type, properties, widgets_values }) => {
@@ -326,13 +326,19 @@ class LoaderLayout(unittest.TestCase):
         self.assertAlmostEqual(unshifted["values"]["block_cache"], 0.8, places=6)
         self.assertIs(unshifted["values"]["pinned_memory"], True)
 
-    def test_l6_all_12_shipped_example_workflows_migrate_cleanly(self):
+    def test_l6_all_16_shipped_example_workflows_migrate_cleanly(self):
         workflows = self.out["workflows"]
-        self.assertEqual(len(workflows), 12)
+        self.assertEqual(len(workflows), 16)
         shifted_files = {
             "QuantFunc-LTX25-t2v.json",
             "QuantFunc-MiniMaxH3-ref2va.json",
             "QuantFunc-MiniMaxH3-ref2va-double-sampling.json",
+        }
+        flex_sol = {
+            "QuantFunc-MiniMaxH3-fl2va-flex-6step.json": False,
+            "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json": True,
+            "QuantFunc-MiniMaxH3-ref2va-flex-6step.json": False,
+            "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json": True,
         }
         for wf_name, nodes in workflows.items():
             self.assertTrue(nodes, f"{wf_name} has no QuantFunc loader node")
@@ -350,10 +356,14 @@ class LoaderLayout(unittest.TestCase):
                         self.assertLessEqual(vals["block_cache"], 0.5, f"{wf_name}.block_cache={vals['block_cache']!r}")
                         if wf_name in shifted_files:
                             self.assertAlmostEqual(vals["block_cache"], 0.03, places=6)
+                    if wf_name in flex_sol:
+                        self.assertIs(vals["sol_enabled"], flex_sol[wf_name],
+                                      f"{wf_name}.sol_enabled={vals['sol_enabled']!r}")
+                        self.assertAlmostEqual(vals["block_cache"], 0.0, places=6)
 
-    def test_l7_all_12_shipped_example_workflows_use_res_multistep(self):
+    def test_l7_all_16_shipped_example_workflows_use_res_multistep(self):
         wf_files = sorted((PLUGIN / "example_workflows").glob("*.json"))
-        self.assertEqual(len(wf_files), 12)
+        self.assertEqual(len(wf_files), 16)
         for wf_path in wf_files:
             data = json.loads(wf_path.read_text(encoding="utf-8"))
             sampler_hits = 0

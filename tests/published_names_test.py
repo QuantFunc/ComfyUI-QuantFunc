@@ -81,6 +81,17 @@ def main():
                         official.replace("int8-convrot", "fp8"), "unrelated-int8-convrot.safetensors"):
         check(f"unsupported filename remains refused: {unsupported}", not name_matches_hints(unsupported, ltx))
 
+    for h3_base in ("minimax_h3_fl2va_quantfunc_int4_r64_base.safetensors",
+                    "minimax_h3_ref2va_quantfunc_int4_r64_base.safetensors"):
+        accepted = [f"{p}:{a}" for p, a, pats in slots if name_matches_hints(h3_base, pats)]
+        check(f"H3 flex r64 base admitted only by minimax-h3-fl2va preset: {h3_base}",
+              accepted == ["minimax-h3-fl2va:transformer1"], f"-> accepted by {accepted}")
+    for h3_lora in ("flex_fl2av_adapter-qf-bf16.safetensors",
+                    "flex_ref2av_adapter-qf-bf16.safetensors"):
+        accepted = [f"{p}:{a}" for p, a, pats in slots if name_matches_hints(h3_lora, pats)]
+        check(f"H3 flex LoRA refused by all native transformer presets: {h3_lora}",
+              accepted == [], f"-> accepted by {accepted}")
+
     print("PUBLISHED_NAMES:", "PASS" if bad == 0 else f"FAIL ({bad} wrong)")
     return 0 if bad == 0 else 1
 
