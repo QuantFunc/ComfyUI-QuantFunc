@@ -65,6 +65,13 @@ Reference images included with the example workflows.
 
 ## Recent Updates
 
+### Engine 0.0.22 · Plugin 0.0.10
+
+- **Unified sparse attention (`sparse_attn`):** replaced legacy sparse toggles and manual thresholds with a single `sparse_attn` preset (`off` / `quality` / `balanced` / `fast`) unified across MiniMax-H3, LTX-2.5, Krea-2, and Qwen-Image-2.1 on all supported NVIDIA GPUs (Turing SM75 through Blackwell SM120), with automatic migration for saved workflows.
+- **Smarter default attention (`auto` → `i4xi8`):** setting `attention_backend` to `auto` now selects `i4xi8` across ComfyUI and the Python SDK for the best speed-to-quality balance out of the box, alongside lossless 4-SM attention and GEMM optimizations (`+1.1–4.8 pp` Blackwell Tensor Core active utilization, `+31%` Ada heavy-tail INT4 attention speedup, and `3.8×–16.9×` tighter heavy-tail attention accuracy).
+- **Audio/video fidelity & reliability:** fixed SVDQ linear outlier handling for cleaner audio/video generation across all 4 GPU architectures, retained zero-heartbeat on-demand offline caching (`0.0.20`), and preserved automatic Linux UPG cache-directory permission tightening (`0.0.21`).
+- **Backward compatibility:** Engine `0.0.22` remains backward-compatible with existing Plugin `0.0.08` and `0.0.09` installs as well as Python SDK `0.0.08`.
+
 ### Engine 0.0.19 · Plugin 0.0.09
 
 - **Clean shutdown & pinned host-memory safety:** added `atexit` and GC cleanup for cached and pending native handles so CUDA resources and pinned host memory release cleanly on exit, and bounded large Linux pinned host allocations into chunks to eliminate multi-GiB host memory retention across repeated LTX-2.5 and MiniMax-H3 runs.
@@ -77,13 +84,6 @@ Reference images included with the example workflows.
 - **Linear & attention speedup + accuracy:** 1.15×–1.56× median faster than `ComfyUI-Kitchen` (`int8_convrot`); built-in attention is 1.61×–5.31× median faster than PyTorch SDPA with `0.9989–0.9999` (`int8`) / `0.9878–0.9990` (`i4xi8`) / `0.9506–0.9900` (`int4`) cosine similarity.
 - **Blackwell (SM120) & 8 GB VRAM stability:** fixed RTX 50-series diagonal blur on MiniMax-H3 (visual parity with RTX 4090) with 0 OOM across 8 GB GPUs.
 - **Bug fixes & workflows:** added LTX-2.5 `ref_audio` and per-frame video/audio `denoise_mask` support; fixed Windows locked-DLL updates, clone VRAM inflation, H3 audio packing, and Qwen-Image-2.1 `CFG=1.0` / RGBA alpha; unified all 12 workflows to `res_multistep`.
-
-### Engine 0.0.17 · Plugin 0.0.07
-
-- **Built-in attention backends:** architecture-matched attention backends (`auto`, `int8`, `i4xi8`, `int4`, `fp16`) for Linux and Windows.
-- **SM75 performance:** faster inference on Turing GPUs.
-- **VRAM management:** more efficient memory use and model movement for faster inference.
-- **MiniMax-H3 workflows:** updated single- and double-sampling examples for better image quality and speed.
 
 ## Community
 
