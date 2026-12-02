@@ -359,6 +359,13 @@ class QFSessionModelMixin:
         self._attn_backend = str(v or "auto")
 
     def set_sol_tau(self, v):
+        if isinstance(v, str):
+            try:
+                self._sol_options = qf_sol.from_loader(sparse_attn=v)
+                self._sol_tau = 1.0
+                return
+            except ValueError:
+                pass
         self._sol_options = None
         try:
             self._sol_tau = float(v)

@@ -242,17 +242,30 @@ def main():
           all(len(v["optional"]["model_config"][0]) == 1 and v["optional"]["model_config"][1].get("hidden") is True
               for v in _real.values()))
 
-    _sol_values = ["sol_tau", "sol_start_percent", "sol_end_percent", "sol_min_tokens",
-                   "sol_sink_conditioning", "sol_version"]
-    _sol_switches = ["sol_enabled", "sol_window_enabled"]
-    check("LTX node surface matches layout spec",
+    _sparse_common = ["model_config", "attention_backend", "sparse_attn", "sol_start_percent", "sol_end_percent"]
+    check("LTX node surface matches Layout 4 spec",
           list(LtxL.INPUT_TYPES()["required"]) == ["transformer"]
-          and list(LtxL.INPUT_TYPES()["optional"]) == ["model_config", "attention_backend"] + _sol_values
-          + ["step_cache", "block_cache"] + _sol_switches + ["quality_enhance", "pinned_memory"])
-    check("H3 node surface matches layout spec",
+          and list(LtxL.INPUT_TYPES()["optional"]) == _sparse_common + ["step_cache", "block_cache", "quality_enhance", "pinned_memory"])
+    check("H3 node surface matches Layout 4 spec",
           list(H3L.INPUT_TYPES()["required"]) == ["transformer"]
-          and list(H3L.INPUT_TYPES()["optional"]) == ["model_config", "attention_backend"] + _sol_values
-          + ["step_cache", "block_cache"] + _sol_switches + ["quality_enhance", "audio_enhance", "pinned_memory"])
+          and list(H3L.INPUT_TYPES()["optional"]) == _sparse_common + ["step_cache", "block_cache", "quality_enhance", "audio_enhance", "pinned_memory"])
+    check("Krea2 & QI21 node surfaces match Layout 4 spec",
+          all(list(cls.INPUT_TYPES()["required"]) == ["transformer"]
+              and list(cls.INPUT_TYPES()["optional"]) == _sparse_common + ["quality_enhance", "pinned_memory"]
+              for cls in (KreaL, QiL)))
+    _legacy_hidden_keys = {"quality", "sol_tau", "sol_version", "sol_enabled", "sol_window_enabled", "sol_min_tokens", "sol_sink_conditioning"}
+    check("all 4 loaders expose sparse_attn defaults and place 6 legacy sol_* keys in hidden",
+          all(_legacy_hidden_keys <= set(qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES().get("hidden", {})) for n in _FOUR)
+          and LtxL.INPUT_TYPES()["optional"]["sparse_attn"][0] == ["off", "balanced", "quality", "fast"]
+          and LtxL.INPUT_TYPES()["optional"]["sparse_attn"][1]["default"] == "balanced"
+          and H3L.INPUT_TYPES()["optional"]["sparse_attn"][1]["default"] == "balanced"
+          and KreaL.INPUT_TYPES()["optional"]["sparse_attn"][1]["default"] == "off"
+          and QiL.INPUT_TYPES()["optional"]["sparse_attn"][1]["default"] == "off"
+          and LtxL.INPUT_TYPES()["optional"]["sol_start_percent"][1]["default"] == 0.0
+          and H3L.INPUT_TYPES()["optional"]["sol_start_percent"][1]["default"] == 0.0
+          and KreaL.INPUT_TYPES()["optional"]["sol_start_percent"][1]["default"] == 0.2
+          and QiL.INPUT_TYPES()["optional"]["sol_start_percent"][1]["default"] == 0.2
+          and all(qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES()["optional"]["sol_end_percent"][1]["default"] == 0.9 for n in _FOUR))
 
     _sw = {n: qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES() for n in _FOUR}
     _order = {n: [(k, v[0]) for k, v in list(it["required"].items()) + list(it.get("optional", {}).items())]
@@ -280,17 +293,25 @@ def main():
           and qfn._attn_backend_to_engine("flash") == "fp16"
           and qfn._attn_backend_to_engine("auto") == "auto"
           and qfn._attn_backend_to_engine("int4") == "int4")
-    check("VALIDATE_INPUTS accepts i4xi8/int4_pv8 (cased/padded) + legacy aliases and refuses invalid values",
+    check("VALIDATE_INPUTS accepts i4xi8/int4_pv8 (cased/padded) + legacy aliases + sparse_attn/window and refuses invalid values",
           all(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("i4xi8") is True
               and qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("int4_pv8") is True
               and qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("I4XI8") is True
               and qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("  INT4_PV8\t") is True
               and qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("qfa") is True
               and qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("sage") is True
+              and qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sparse_attn="balanced") is True
+              and qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sparse_attn="  QUALITY  ") is True
+              and qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sparse_attn="fast", sol_start_percent=0.0, sol_end_percent=0.9) is True
               and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("bogus"), str)
               and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("   "), str)
               and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS(123), str)
-              and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS(False), str) for n in _FOUR))
+              and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS(False), str)
+              and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sparse_attn="turbo"), str)
+              and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sparse_attn=True), str)
+              and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sol_start_percent=0.8, sol_end_percent=0.2), str)
+              and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sol_start_percent=1.5), str)
+              and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sol_end_percent=float("nan")), str) for n in _FOUR))
 
     # User-visible text check (no banned terms in DESCRIPTION or tooltips)
     _texts = []
@@ -507,16 +528,62 @@ def main():
     check("refused qf_xfm_set_loras leaves applied_lora_sig=None and retries cleanly",
           "qf_xfm_set_loras failed" in _ref_msg and _unknown is None and _lora_log[-1] == [_pa])
 
-    # Session dial carry across LoRA rebuild + AST death rules
+    # Session dial carry across LoRA rebuild + legacy API prompt load() compatibility (P02) + AST death rules
     _h3 = H3L.load("fx-minimax-h3-quantfunc-int4.safetensors", "minimax-h3-fl2va",
                    attention_backend="int8", sol_tau=0.5, quality_enhance=True, audio_enhance=True,
                    step_cache=0.1, block_cache=0.2)[0]
     _h3l = LoraNode.apply(_h3, "a.safetensors", 0.5)[0]
+    _h3_sparse = H3L.load("fx-minimax-h3-quantfunc-int4.safetensors", "minimax-h3-fl2va",
+                          sparse_attn="quality", sol_start_percent=0.0, sol_end_percent=1.0)[0]
+    _h3_sparse_lora = LoraNode.apply(_h3_sparse, "a.safetensors", 0.5)[0]
     check("LoRA rebuild carries all session dials (backend, quality_enhance, caches, sol, audio compat)",
           _h3l.model is not _h3.model and _h3l.model.dial_opts() == _h3.model.dial_opts()
           and _h3l.model.dial_opts().get("attention_backend") == "int8"
           and _h3l.model.dial_opts().get("cat_keep_ratio") == 1.0
-          and _h3l.model._audio_enhance is True)
+          and _h3l.model._audio_enhance is True
+          and _h3_sparse_lora.model.dial_opts().get("sparse") == {
+              "enabled": True, "profile": "quality", "window": None, "min_tokens": 0})
+
+    class _CompatSampling(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.calls = []
+
+        def percent_to_sigma(self, p):
+            self.calls.append(p)
+            return 2.0 / (1.0 + 3.0 * p)
+
+    _h3_v2_off = H3L.load("fx-minimax-h3-quantfunc-int4.safetensors", "minimax-h3-fl2va",
+                          sol_version=2, sol_enabled=False)[0]
+    _h3_v1_off = H3L.load("fx-minimax-h3-quantfunc-int4.safetensors", "minimax-h3-fl2va", sol_tau=0)[0]
+    _h3_bare = H3L.load("fx-minimax-h3-quantfunc-int4.safetensors", "minimax-h3-fl2va")[0]
+    _h3_v2_on = H3L.load("fx-minimax-h3-quantfunc-int4.safetensors", "minimax-h3-fl2va",
+                         sol_version=2, sol_enabled=True, sol_window_enabled=True,
+                         sol_start_percent=0.1, sol_end_percent=0.8)[0]
+    _samp_v2 = _CompatSampling()
+    _h3_v2_on.model.model_sampling = _samp_v2
+    _v2_on_sparse = _h3_v2_on.model.dial_opts().get("sparse")
+    _h3_v1_on = H3L.load("fx-minimax-h3-quantfunc-int4.safetensors", "minimax-h3-fl2va", sol_tau=0.25)[0]
+    _bad_sol_load = []
+    for _kw in ({"sparse_attn": "turbo"}, {"sol_enabled": True}):
+        try:
+            H3L.load("fx-minimax-h3-quantfunc-int4.safetensors", "minimax-h3-fl2va", **_kw)
+            _bad_sol_load.append(False)
+        except ValueError:
+            _bad_sol_load.append(True)
+    check("test_legacy_api_prompt_load_compat: H3Loader.load() handles v1/v2 API prompts & rejects invalid sparse",
+          "sparse" not in _h3_v2_off.model.dial_opts()
+          and "sparse" not in _h3_v1_off.model.dial_opts()
+          and "sparse" not in _h3_bare.model.dial_opts()
+          and _samp_v2.calls == [0.1, 0.8]
+          and _v2_on_sparse == {
+              "enabled": True, "profile": "balanced",
+              "window": {"sigma_start": 2.0 / (1.0 + 3.0 * 0.1), "sigma_end": 2.0 / (1.0 + 3.0 * 0.8)},
+              "min_tokens": 12288, "sink_conditioning": "exact_kv_and_rows"}
+          and _h3_v1_on.model.dial_opts().get("sparse") == {
+              "enabled": True, "profile": "balanced", "window": None,
+              "min_tokens": 0, "sink_conditioning": "off"}
+          and all(_bad_sol_load))
     _qi_sage = QiL.load("fx-qwen-image-2.1-quantfunc-int4.safetensors", "qwen-image-2.1-int4",
                         attention_backend="sage")[0]
     _all_i4xi8_ok = True
@@ -652,10 +719,10 @@ def main():
 
     # ── 9) T17 + T19 + T13(fresh LTX): mm=None dial guard, polymorphism MRO, loader base inheritance ──
     _dials_none = qfn._apply_common_loader_dials(
-        types.SimpleNamespace(model=None), "auto", False, None, None, None, None, None, None, None, None, None)
+        types.SimpleNamespace(model=None), "auto", False, None, None, None, None, None, None, None, None, None, None)
     try:
         qfn._apply_common_loader_dials(
-            types.SimpleNamespace(model=None), "bogus", False, None, None, None, None, None, None, None, None, None)
+            types.SimpleNamespace(model=None), "bogus", False, None, None, None, None, None, None, None, None, None, None)
         _bogus_none_ok = False
     except ValueError:
         _bogus_none_ok = True

@@ -33,7 +33,8 @@ import sys
 
 PLUGIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN))
-from qf_sol import from_loader, legacy_tau
+import qf_sol
+from qf_sol import from_loader
 LOADERS = ("QuantFuncLTXLoader", "QuantFuncH3Loader", "QuantFuncKrea2Loader", "QuantFuncQwenImage21Loader")
 
 
@@ -51,39 +52,77 @@ def current_orders():
 
 
 ORDERS = current_orders()
-BOOLEANS = {"quality_enhance", "audio_enhance", "pinned_memory", "sol_enabled", "sol_window_enabled"}
-NUMBERS = {"sol_tau", "step_cache", "block_cache", "sol_start_percent", "sol_end_percent", "sol_min_tokens", "sol_version"}
+BOOLEANS = {"quality_enhance", "audio_enhance", "pinned_memory"}
+NUMBERS = {"step_cache", "block_cache", "sol_start_percent", "sol_end_percent"}
 
-# Saved exactly as the earlier plugins saved them (the orders of 863c2ac, published, and 61f7076, the release
-# candidate), with values that differ per widget so a misplaced value shows.
+# Saved exactly as the earlier plugins saved them (Layout 1, 1-RC, 2, 3), with distinct values per widget.
 SAVED = {
     "ltx_published": ("QuantFuncLTXLoader",
                       ["ltx.safetensors", "ltx2", "sage", 0.7, True, 0.11, 0.22, False]),
     "ltx_rc": ("QuantFuncLTXLoader", ["ltx.safetensors", "ltx2", "sage", 0.7, "best_quality", 0.11, 0.22]),
+    "ltx_v1_off_zero": ("QuantFuncLTXLoader",
+                        ["ltx.safetensors", "ltx2", "auto", 0.0, False, 0.11, 0.22, True]),
+    "ltx_v1_off_one": ("QuantFuncLTXLoader",
+                       ["ltx.safetensors", "ltx2", "auto", 1.0, False, 0.11, 0.22, True]),
     "h3_published": ("QuantFuncH3Loader",
                      ["h3.safetensors", "minimax-h3", "flash", 0.6, True, True, 0.33, 0.44, True, False]),
     "h3_rc": ("QuantFuncH3Loader", ["h3.safetensors", "minimax-h3", "flash", 0.6, "fast", True, 0.33, 0.44, False]),
+    "h3_v1_off_zero": ("QuantFuncH3Loader",
+                       ["h3.safetensors", "minimax-h3", "auto", 0.0, False, False, 0.33, 0.44, False, True]),
     "krea2_rc": ("QuantFuncKrea2Loader", ["k.safetensors", "krea2", "auto", "best_quality"]),
     "qi21_rc": ("QuantFuncQwenImage21Loader", ["q.safetensors", "qwenimage21", "auto", "balanced"]),
+    "ltx_layout3": ("QuantFuncLTXLoader",
+                    ["ltx.safetensors", "ltx2", "auto", 1.3, 0.1, 0.8, 0, "exact_kv_and_rows", 2,
+                     0.05, 0.02, True, True, False, True]),
+    "h3_layout3_win_off": ("QuantFuncH3Loader",
+                           ["h3.safetensors", "minimax-h3", "auto", 1.3, 0.2, 0.9, 0, "exact_kv_and_rows", 2,
+                            0.05, 0.02, True, False, True, False, True]),
+    "krea2_layout3": ("QuantFuncKrea2Loader",
+                      ["k.safetensors", "krea2", "auto", 1.3, 0.2, 0.9, 12288, "exact_kv_and_rows", 2,
+                       False, True, False, True]),
+    "qi21_layout3": ("QuantFuncQwenImage21Loader",
+                     ["q.safetensors", "qwenimage21", "auto", 1.3, 0.2, 0.9, 0, "exact_kv_and_rows", 2,
+                      False, True, True, True]),
 }
-# ...and what each widget must hold after loading (a widget the earlier node did not have keeps its default).
-DEFAULTS = {"pinned_memory": "DEFAULT_PINNED"}
+DEFAULTS = {"pinned_memory": "DEFAULT_PINNED", "sol_end_percent": 0.9}
 WANT = {
     "ltx_published": {"transformer": "ltx.safetensors", "model_config": "ltx2", "attention_backend": "sage",
                       "sol_tau": 0.7, "step_cache": 0.11, "block_cache": 0.22, "quality_enhance": True,
                       "pinned_memory": False},
     "ltx_rc": {"transformer": "ltx.safetensors", "model_config": "ltx2", "attention_backend": "sage", "sol_tau": 0.7,
                "step_cache": 0.11, "block_cache": 0.22, "quality_enhance": True, "pinned_memory": "DEFAULT_PINNED"},
+    "ltx_v1_off_zero": {"transformer": "ltx.safetensors", "model_config": "ltx2", "attention_backend": "auto",
+                        "sol_tau": 0.0, "step_cache": 0.11, "block_cache": 0.22, "quality_enhance": False,
+                        "pinned_memory": True},
+    "ltx_v1_off_one": {"transformer": "ltx.safetensors", "model_config": "ltx2", "attention_backend": "auto",
+                       "sol_tau": 1.0, "step_cache": 0.11, "block_cache": 0.22, "quality_enhance": False,
+                       "pinned_memory": True},
     "h3_published": {"transformer": "h3.safetensors", "model_config": "minimax-h3", "attention_backend": "flash",
                      "sol_tau": 0.6, "step_cache": 0.33, "block_cache": 0.44, "quality_enhance": True,
                      "audio_enhance": True, "pinned_memory": False},
     "h3_rc": {"transformer": "h3.safetensors", "model_config": "minimax-h3", "attention_backend": "flash",
               "sol_tau": 0.6, "step_cache": 0.33, "block_cache": 0.44, "quality_enhance": False, "audio_enhance": True,
               "pinned_memory": "DEFAULT_PINNED"},
+    "h3_v1_off_zero": {"transformer": "h3.safetensors", "model_config": "minimax-h3", "attention_backend": "auto",
+                       "sol_tau": 0.0, "step_cache": 0.33, "block_cache": 0.44, "quality_enhance": False,
+                       "audio_enhance": False, "pinned_memory": True},
     "krea2_rc": {"transformer": "k.safetensors", "model_config": "krea2", "attention_backend": "auto",
                  "quality_enhance": True, "pinned_memory": "DEFAULT_PINNED"},
     "qi21_rc": {"transformer": "q.safetensors", "model_config": "qwenimage21", "attention_backend": "auto",
                 "quality_enhance": False, "pinned_memory": "DEFAULT_PINNED"},
+    "ltx_layout3": {"transformer": "ltx.safetensors", "model_config": "ltx2", "attention_backend": "auto",
+                    "sparse_attn": "balanced", "sol_start_percent": 0.1, "sol_end_percent": 0.8,
+                    "step_cache": 0.05, "block_cache": 0.02, "quality_enhance": False, "pinned_memory": True},
+    "h3_layout3_win_off": {"transformer": "h3.safetensors", "model_config": "minimax-h3", "attention_backend": "auto",
+                           "sparse_attn": "balanced", "sol_start_percent": 0.0, "sol_end_percent": 1.0,
+                           "step_cache": 0.05, "block_cache": 0.02, "quality_enhance": True,
+                           "audio_enhance": False, "pinned_memory": True},
+    "krea2_layout3": {"transformer": "k.safetensors", "model_config": "krea2", "attention_backend": "auto",
+                      "sparse_attn": "off", "sol_start_percent": 0.2, "sol_end_percent": 0.9,
+                      "quality_enhance": False, "pinned_memory": True},
+    "qi21_layout3": {"transformer": "q.safetensors", "model_config": "qwenimage21", "attention_backend": "auto",
+                     "sparse_attn": "off", "sol_start_percent": 0.2, "sol_end_percent": 0.9,
+                     "quality_enhance": True, "pinned_memory": True},
 }
 
 for label, (cls, saved) in list(SAVED.items()):
@@ -95,20 +134,34 @@ for label, (cls, saved) in list(SAVED.items()):
 for cls, label in [("QuantFuncKrea2Loader", "krea2"), ("QuantFuncQwenImage21Loader", "qi21")]:
     SAVED[label + "_layout2"] = (cls, ["m.safetensors", "model", "sage", True, False])
     WANT[label + "_layout2"] = dict(zip(["transformer", "model_config", "attention_backend", "quality_enhance", "pinned_memory"], SAVED[label + "_layout2"][1]))
-for want in WANT.values():
-    opt = from_loader(sol_tau=want.get("sol_tau"))
-    want.update(sol_version=2, sol_enabled=opt.enabled, sol_tau=opt.tau if opt.enabled else 1.3,
-                sol_window_enabled=opt.window_enabled, sol_start_percent=opt.start_percent,
-                sol_end_percent=opt.end_percent, sol_min_tokens=opt.min_tokens, sol_sink_conditioning=opt.sink_conditioning)
+for label, want in WANT.items():
+    if label.endswith("_layout3") or "_layout3_" in label:
+        continue
+    cls = SAVED[label][0]
+    raw_tau = want.pop("sol_tau", None)
+    opt = from_loader(sol_tau=raw_tau)
+    def_start = 0.0 if cls in ("QuantFuncLTXLoader", "QuantFuncH3Loader") else 0.2
+    want.update(
+        sparse_attn="balanced" if opt.enabled else "off",
+        sol_start_percent=0.0 if opt.enabled else def_start,
+        sol_end_percent=1.0 if opt.enabled else 0.9,
+    )
 
 _APP_STUB = "export const app = { extensions: [], registerExtension(e) { this.extensions.push(e); } };\n"
 _DRIVER = """const { app } = await import("./scripts/app.js");
-const { remappedValues, legacyTau } = await import("./extensions/ComfyUI-QuantFunc/quantfunc_loader_layout.js");
+const layoutMod = await import("./extensions/ComfyUI-QuantFunc/quantfunc_loader_layout.js");
+const { remappedValues } = layoutMod;
 const ORDERS = %s, SAVED = %s, DEFAULTS = %s;
-const out = { remapped: {}, loaded: {}, stamped: {}, untouched: {} };
+const out = { remapped: {}, loaded: {}, stamped: {}, stampedSol: {}, untouched: {}, hasLegacyTau: "legacyTau" in layoutMod };
 // the loader node as the frontend builds it: one widget per input, the API key row (never saved) above the switches
 function widgets(cls) {
-  const ws = ORDERS[cls].map(name => ({ name, value: DEFAULTS[name] ?? "DEFAULT_" + name }));
+  const isVideo = cls === "QuantFuncLTXLoader" || cls === "QuantFuncH3Loader";
+  const ws = ORDERS[cls].map(name => ({
+    name,
+    value: name === "sol_start_percent" ? (isVideo ? 0.0 : 0.2)
+      : name === "sparse_attn" ? (isVideo ? "balanced" : "off")
+      : (DEFAULTS[name] ?? "DEFAULT_" + name),
+  }));
   const first = ws.findIndex(w => typeof w.value === "string" && %s.includes(w.name));
   ws.splice(first < 0 ? ws.length : first, 0, { name: "api_key", value: "qf_0123\\u2026cdef", serialize: false });
   return ws;
@@ -124,27 +177,49 @@ const values = (cls, ws, v) => Object.fromEntries(ws.filter(w => w.serialize !==
 for (const [label, [cls, saved]] of Object.entries(SAVED)) {
   const ws = widgets(cls);
   const node = { comfyClass: cls, widgets: ws, properties: {} };
-  const original = { widgets_values: saved, properties: label.endsWith("layout2") ? { qf_layout: 2 } : {} };
+  const props = label.endsWith("layout2") ? { qf_layout: 2 }
+    : (label.endsWith("_layout3") || label.includes("_layout3_")) ? { qf_layout: 3, qf_sol_version: 2 } : {};
+  const original = { widgets_values: saved, properties: props };
   const before = JSON.stringify(original);
   types[cls].prototype.configure.call(node, original);
   const info = types[cls].got.at(-1), got = info.widgets_values;
   out.loaded[label] = { values: values(cls, ws, got), length: got.length, stamp: node.properties.qf_layout,
+    propSolVersion: node.properties.qf_sol_version ?? null,
     named: info.widgets_values_named, version: info.properties.qf_sol_version, inputUnchanged: before === JSON.stringify(original) };
   types[cls].prototype.configure.call(node, info);
-  if (JSON.stringify(types[cls].got.at(-1)) !== JSON.stringify(info)) throw Error("Migration is not idempotent");
+  if (JSON.stringify(types[cls].got.at(-1)) !== JSON.stringify(info)) throw Error("Migration is not idempotent for " + label);
 }
 // L2: saved by name, in any order
 const byName = { widgets_values: [], widgets_values_named: { block_cache: 0.5, transformer: "n.safetensors",
                   quality_enhance: true, sol_tau: 0.9 } };
 out.named = remappedValues("QuantFuncLTXLoader", widgets("QuantFuncLTXLoader"), byName);
-// L3
+// L3: Layout 4 marked + unmarked currentShape + v3 quality/fast idempotency
 const current = ORDERS.QuantFuncLTXLoader.map(n => (%s.includes(n) ? false : %s.includes(n) ? 0.5 : "x"));
-current[ORDERS.QuantFuncLTXLoader.indexOf("sol_version")] = 2;
-current[ORDERS.QuantFuncLTXLoader.indexOf("sol_tau")] = 0.25;
+current[ORDERS.QuantFuncLTXLoader.indexOf("sparse_attn")] = "quality";
+current[ORDERS.QuantFuncLTXLoader.indexOf("sol_start_percent")] = 0.1;
+current[ORDERS.QuantFuncLTXLoader.indexOf("sol_end_percent")] = 0.8;
 out.untouched.marked = remappedValues("QuantFuncLTXLoader", widgets("QuantFuncLTXLoader"),
-                                      { widgets_values: current, properties: { qf_layout: 3, qf_sol_version: 2 } });
+                                      { widgets_values: current, properties: { qf_layout: 4, qf_sol_version: 3 } });
 out.untouched.currentShape = remappedValues("QuantFuncLTXLoader", widgets("QuantFuncLTXLoader"),
                                             { widgets_values: current, properties: {} });
+const fastValues = current.slice();
+fastValues[ORDERS.QuantFuncLTXLoader.indexOf("sparse_attn")] = "fast";
+out.layout4 = {};
+for (const [k, vals] of [["quality", current], ["fast", fastValues]]) {
+  const ws = widgets("QuantFuncLTXLoader");
+  const n = { comfyClass: "QuantFuncLTXLoader", widgets: ws, properties: {} };
+  types.QuantFuncLTXLoader.prototype.configure.call(n, { widgets_values: vals, properties: { qf_layout: 4, qf_sol_version: 3 } });
+  const i1 = types.QuantFuncLTXLoader.got.at(-1);
+  types.QuantFuncLTXLoader.prototype.configure.call(n, i1);
+  const i2 = types.QuantFuncLTXLoader.got.at(-1);
+  out.layout4[k] = {
+    sparse_attn: values("QuantFuncLTXLoader", ws, i1.widgets_values).sparse_attn,
+    stamp: n.properties.qf_layout,
+    propSolVersion: n.properties.qf_sol_version,
+    infoSolVersion: i1.properties.qf_sol_version,
+    idempotent: JSON.stringify(i1) === JSON.stringify(i2),
+  };
+}
 try { remappedValues("QuantFuncH3Loader", widgets("QuantFuncH3Loader"),
   { widgets_values: ["h3.safetensors", "minimax-h3"], properties: {} }); out.untouched.unknownShape = false; }
 catch { out.untouched.unknownShape = true; }
@@ -154,30 +229,40 @@ types.KSampler.prototype.configure.call(k, { widgets_values: [5], properties: {}
 out.untouched.otherNodeStamp = k.properties.qf_layout ?? null;
 out.untouched.otherNodeGot = types.KSampler.got.at(-1).widgets_values;
 out.current = current;
-out.golden = Array.from({ length: 1001 }, (_, i) => legacyTau((i + 0.01) / 1001));
 out.markers = [];
-for (const [prop, widget] of [[2, undefined], [undefined, 2], [2, 2], [1, 2], [2, 1], [3, 2], [2, 3]]) {
+for (const [prop, widget] of [[2, undefined], [undefined, 2], [2, 2], [3, undefined], [undefined, 3], [3, 3], [1, 2], [2, 1], [3, 2], [2, 3], [4, undefined]]) {
   try {
     const got = remappedValues("QuantFuncLTXLoader", widgets("QuantFuncLTXLoader"), {
-      properties: { qf_sol_version: prop }, widgets_values_named: { sol_version: widget, sol_tau: 0.25 } });
-    out.markers.push(values("QuantFuncLTXLoader", widgets("QuantFuncLTXLoader"), got).sol_tau);
+      properties: { qf_sol_version: prop },
+      widgets_values_named: { sol_version: widget, sol_enabled: true, sparse_attn: "quality" },
+    });
+    out.markers.push(values("QuantFuncLTXLoader", widgets("QuantFuncLTXLoader"), got).sparse_attn);
   } catch { out.markers.push("error"); }
 }
 out.missingMarker = false;
 try { remappedValues("QuantFuncLTXLoader", widgets("QuantFuncLTXLoader"),
   { widgets_values_named: { sol_tau: 0.25, sol_enabled: true } }); }
 catch { out.missingMarker = true; }
+out.missingMarkerMixedSparse = false;
+try { remappedValues("QuantFuncLTXLoader", widgets("QuantFuncLTXLoader"),
+  { widgets_values_named: { sparse_attn: "balanced", sol_enabled: true } }); }
+catch { out.missingMarkerMixedSparse = true; }
 // L4
 for (const cls of [...Object.keys(ORDERS), "KSampler"]) {
   const n = { comfyClass: cls, properties: {} };
   for (const e of app.extensions) e.nodeCreated?.(n);
   out.stamped[cls] = n.properties.qf_layout ?? null;
+  out.stampedSol[cls] = n.properties.qf_sol_version ?? null;
 }
 // L5: anomalous qf_layout: 2 shifted tails + block_cache=0.9 reset vs normal unshifted layout 2 preservation
 function realWidgets(cls) {
+  const isVideo = cls === "QuantFuncLTXLoader" || cls === "QuantFuncH3Loader";
   const ws = ORDERS[cls].map(name => ({
     name,
     value: name === "pinned_memory" ? (cls === "QuantFuncLTXLoader")
+      : name === "sparse_attn" ? (isVideo ? "balanced" : "off")
+      : name === "sol_start_percent" ? (isVideo ? 0.0 : 0.2)
+      : name === "sol_end_percent" ? 0.9
       : (%s.includes(name) ? false : name === "block_cache" ? 0.03 : "DEFAULT_" + name),
   }));
   ws.push({ name: "api_key", value: "qf_0123\\u2026cdef", serialize: false });
@@ -197,7 +282,11 @@ for (const [label, [cls, vals]] of Object.entries(anomalousCases)) {
   const node = { comfyClass: cls, widgets: ws, properties: {} };
   types[cls].prototype.configure.call(node, { widgets_values: vals, properties: { qf_layout: 2 } });
   const info = types[cls].got.at(-1);
-  out.anomalous[label] = { values: values(cls, ws, info.widgets_values), stamp: node.properties.qf_layout };
+  out.anomalous[label] = {
+    values: values(cls, ws, info.widgets_values),
+    stamp: node.properties.qf_layout,
+    solVersion: info.properties.qf_sol_version,
+  };
 }
 // L6: all 16 real shipped example_workflows/*.json migrated end-to-end
 out.workflows = {};
@@ -275,9 +364,10 @@ class LoaderLayout(unittest.TestCase):
                 got = self.out["loaded"][label]
                 self.assertEqual(got["values"], want)
                 self.assertEqual(got["length"], len(ORDERS[cls]))
-                self.assertEqual(got.get("stamp"), 3)
+                self.assertEqual(got.get("stamp"), 4)
+                self.assertEqual(got.get("propSolVersion"), 3)
                 self.assertEqual(got["named"], want)
-                self.assertEqual(got["version"], 2)
+                self.assertEqual(got["version"], 3)
                 self.assertTrue(got["inputUnchanged"])
                 self.assertNotIn("api_key", got["named"])
 
@@ -285,7 +375,9 @@ class LoaderLayout(unittest.TestCase):
         self.assertIsNotNone(self.out["named"])
         by_name = dict(zip(ORDERS["QuantFuncLTXLoader"], self.out["named"]))
         self.assertEqual(by_name["transformer"], "n.safetensors")
-        self.assertEqual(by_name["sol_tau"], legacy_tau(0.9))
+        self.assertEqual(by_name["sparse_attn"], "balanced")
+        self.assertEqual(by_name["sol_start_percent"], 0.0)
+        self.assertEqual(by_name["sol_end_percent"], 1.0)
         self.assertEqual(by_name["block_cache"], 0.5)
         self.assertIs(by_name["quality_enhance"], True)
         self.assertEqual(by_name["step_cache"], "DEFAULT_step_cache")
@@ -293,36 +385,65 @@ class LoaderLayout(unittest.TestCase):
     def test_l3_nothing_else_is_remapped(self):
         self.assertEqual(self.out["untouched"], {"marked": self.out["current"], "currentShape": self.out["current"], "unknownShape": True,
                                                  "otherNode": None, "otherNodeStamp": None, "otherNodeGot": [5]})
+        for profile in ("quality", "fast"):
+            entry = self.out["layout4"][profile]
+            self.assertEqual(entry["sparse_attn"], profile)
+            self.assertEqual(entry["stamp"], 4)
+            self.assertEqual(entry["propSolVersion"], 3)
+            self.assertEqual(entry["infoSolVersion"], 3)
+            self.assertTrue(entry["idempotent"])
 
     def test_l4_loader_nodes_are_stamped_when_created(self):
-        self.assertEqual(self.out["stamped"], {**{cls: 3 for cls in LOADERS}, "KSampler": None})
+        self.assertEqual(self.out["stamped"], {**{cls: 4 for cls in LOADERS}, "KSampler": None})
+        self.assertEqual(self.out["stampedSol"], {**{cls: 3 for cls in LOADERS}, "KSampler": None})
 
     def test_sol_markers_and_exact_numeric_migration(self):
-        self.assertEqual(self.out["markers"], [0.25, 0.25, 0.25, "error", "error", "error", "error"])
+        self.assertFalse(self.out["hasLegacyTau"])
+        self.assertFalse(hasattr(qf_sol, "legacy_tau"))
+        self.assertFalse(hasattr(qf_sol, "f32"))
+        self.assertEqual(self.out["markers"], [
+            "balanced", "balanced", "balanced",
+            "quality", "quality", "quality",
+            "error", "error", "error", "error", "error",
+        ])
         self.assertTrue(self.out["missingMarker"])
-        self.assertEqual(self.out["golden"], [legacy_tau((i + 0.01) / 1001) for i in range(1001)])
-        legacy = self.out["loaded"]["ltx_published"]["values"]
-        self.assertIs(legacy["sol_enabled"], True)
-        self.assertIs(legacy["sol_window_enabled"], False)
-        self.assertEqual(legacy["sol_min_tokens"], 0)
-        self.assertEqual(legacy["sol_sink_conditioning"], "off")
+        self.assertTrue(self.out["missingMarkerMixedSparse"])
+        legacy_on = self.out["loaded"]["ltx_published"]["values"]
+        self.assertEqual(legacy_on["sparse_attn"], "balanced")
+        self.assertEqual(legacy_on["sol_start_percent"], 0.0)
+        self.assertEqual(legacy_on["sol_end_percent"], 1.0)
+        for label in ("ltx_v1_off_zero", "ltx_v1_off_one", "h3_v1_off_zero"):
+            legacy_off = self.out["loaded"][label]["values"]
+            self.assertEqual(legacy_off["sparse_attn"], "off")
+            self.assertEqual(legacy_off["sol_start_percent"], 0.0)
+            self.assertEqual(legacy_off["sol_end_percent"], 0.9)
+        win_off = self.out["loaded"]["h3_layout3_win_off"]["values"]
+        self.assertEqual(win_off["sparse_attn"], "balanced")
+        self.assertEqual(win_off["sol_start_percent"], 0.0)
+        self.assertEqual(win_off["sol_end_percent"], 1.0)
 
     def test_l5_anomalous_layout2_tail_coercion_and_block_cache_reset(self):
         ltx = self.out["anomalous"]["ltx_shifted"]
-        self.assertEqual(ltx["stamp"], 3)
+        self.assertEqual(ltx["stamp"], 4)
+        self.assertEqual(ltx["solVersion"], 3)
+        self.assertEqual(ltx["values"]["sparse_attn"], "balanced")
         self.assertIs(ltx["values"]["quality_enhance"], False)
         self.assertIs(ltx["values"]["pinned_memory"], True)
         self.assertAlmostEqual(ltx["values"]["block_cache"], 0.03, places=6)
 
         h3 = self.out["anomalous"]["h3_shifted"]
-        self.assertEqual(h3["stamp"], 3)
+        self.assertEqual(h3["stamp"], 4)
+        self.assertEqual(h3["solVersion"], 3)
+        self.assertEqual(h3["values"]["sparse_attn"], "balanced")
         self.assertIs(h3["values"]["quality_enhance"], False)
         self.assertIs(h3["values"]["audio_enhance"], False)
         self.assertIs(h3["values"]["pinned_memory"], False)
         self.assertAlmostEqual(h3["values"]["block_cache"], 0.03, places=6)
 
         unshifted = self.out["anomalous"]["h3_unshifted_high_bc"]
-        self.assertEqual(unshifted["stamp"], 3)
+        self.assertEqual(unshifted["stamp"], 4)
+        self.assertEqual(unshifted["solVersion"], 3)
+        self.assertEqual(unshifted["values"]["sparse_attn"], "balanced")
         self.assertAlmostEqual(unshifted["values"]["block_cache"], 0.8, places=6)
         self.assertIs(unshifted["values"]["pinned_memory"], True)
 
@@ -335,30 +456,30 @@ class LoaderLayout(unittest.TestCase):
             "QuantFunc-MiniMaxH3-ref2va-double-sampling.json",
         }
         flex_sol = {
-            "QuantFunc-MiniMaxH3-fl2va-flex-6step.json": False,
-            "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json": True,
-            "QuantFunc-MiniMaxH3-ref2va-flex-6step.json": False,
-            "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json": True,
+            "QuantFunc-MiniMaxH3-fl2va-flex-6step.json": "off",
+            "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json": "balanced",
+            "QuantFunc-MiniMaxH3-ref2va-flex-6step.json": "off",
+            "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json": "balanced",
         }
         for wf_name, nodes in workflows.items():
             self.assertTrue(nodes, f"{wf_name} has no QuantFunc loader node")
             for entry in nodes:
                 with self.subTest(workflow=wf_name, node_id=entry["id"]):
                     vals = entry["values"]
-                    self.assertEqual(entry["stamp"], 3)
-                    self.assertEqual(entry["solVersion"], 2)
+                    self.assertEqual(entry["stamp"], 4)
+                    self.assertEqual(entry["solVersion"], 3)
                     self.assertTrue(entry["idempotent"])
-                    for sw in ("quality_enhance", "audio_enhance", "pinned_memory",
-                               "sol_enabled", "sol_window_enabled"):
+                    for sw in ("quality_enhance", "audio_enhance", "pinned_memory"):
                         if sw in vals:
                             self.assertIsInstance(vals[sw], bool, f"{wf_name}.{sw}={vals[sw]!r}")
+                    self.assertIn(vals["sparse_attn"], ("off", "balanced", "quality", "fast"))
                     if "block_cache" in vals:
                         self.assertLessEqual(vals["block_cache"], 0.5, f"{wf_name}.block_cache={vals['block_cache']!r}")
                         if wf_name in shifted_files:
                             self.assertAlmostEqual(vals["block_cache"], 0.03, places=6)
                     if wf_name in flex_sol:
-                        self.assertIs(vals["sol_enabled"], flex_sol[wf_name],
-                                      f"{wf_name}.sol_enabled={vals['sol_enabled']!r}")
+                        self.assertEqual(vals["sparse_attn"], flex_sol[wf_name],
+                                         f"{wf_name}.sparse_attn={vals['sparse_attn']!r}")
                         self.assertAlmostEqual(vals["block_cache"], 0.0, places=6)
 
     def test_l7_all_16_shipped_example_workflows_use_res_multistep(self):

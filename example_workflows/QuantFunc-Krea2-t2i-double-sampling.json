@@ -107,22 +107,17 @@
       ],
       "title": "Loader 1: fast (first pass)",
       "properties": {
-        "qf_layout": 3,
-        "qf_sol_version": 2,
+        "qf_layout": 4,
+        "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncKrea2Loader"
       },
       "widgets_values": [
         "krea2-turbo-quantfunc-int4-r128.safetensors",
         "krea2-turbo-int4",
         "auto",
-        1.3,
+        "off",
         0.2,
         0.9,
-        12288,
-        "exact_kv_and_rows",
-        2,
-        false,
-        true,
         false,
         true
       ]
@@ -600,22 +595,17 @@
       ],
       "title": "Loader 2: quality (second pass)",
       "properties": {
-        "qf_layout": 3,
-        "qf_sol_version": 2,
+        "qf_layout": 4,
+        "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncKrea2Loader"
       },
       "widgets_values": [
         "krea2-turbo-quantfunc-int4-r128.safetensors",
         "krea2-turbo-int4",
         "auto",
-        1.3,
+        "off",
         0.2,
         0.9,
-        12288,
-        "exact_kv_and_rows",
-        2,
-        false,
-        true,
         true,
         true
       ]

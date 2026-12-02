@@ -710,7 +710,7 @@ function node(comfyClass, own) {
               } };
   return n;
 }
-const OWN = [["transformer", "combo"], ["attention_backend", "combo"], ["sol_tau", "number"], ["quality_enhance", "toggle"],
+const OWN = [["transformer", "combo"], ["attention_backend", "combo"], ["sparse_attn", "combo"], ["quality_enhance", "toggle"],
              ["pinned_memory", "toggle"]];
 async function created(comfyClass, own = OWN) {
   const n = node(comfyClass, own);
@@ -731,7 +731,7 @@ for (const c of [...LOADERS, "QuantFuncFutureLoader"]) {
   out.loaders[c] = n.widgets.filter(w => w.name === "api_key").map(w => ({ type: w.type, serialize: w.serialize }));
   out.placed[c] = n.widgets.map(w => w.name);
 }
-out.placedNoSwitch = (await created(LOADERS[0], [["transformer", "combo"], ["sol_tau", "number"]])).widgets.map(w => w.name);
+out.placedNoSwitch = (await created(LOADERS[0], [["transformer", "combo"], ["sparse_attn", "combo"]])).widgets.map(w => w.name);
 out.firstCall = api.calls[0];
 const posts = () => api.calls.filter(c => c.method === "POST");
 for (const c of ["KSampler", "QuantFuncNativeLoRA", "OtherPackApiNode"]) {
@@ -850,9 +850,9 @@ class FieldScript(unittest.TestCase):
 
     def test_the_row_sits_with_the_value_inputs_above_the_switches(self):
         for c in (*LOADERS, "QuantFuncFutureLoader"):
-            self.assertEqual(self.out["placed"][c], ["transformer", "attention_backend", "sol_tau", "api_key",
+            self.assertEqual(self.out["placed"][c], ["transformer", "attention_backend", "sparse_attn", "api_key",
                                                      "quality_enhance", "pinned_memory"], c)
-        self.assertEqual(self.out["placedNoSwitch"], ["transformer", "sol_tau", "api_key"])
+        self.assertEqual(self.out["placedNoSwitch"], ["transformer", "sparse_attn", "api_key"])
 
     def test_only_a_reference_is_queued(self):
         self.assertEqual(self.out["empty"], {"shows": DEFAULT_SHORT, "queued": "", "posts": 0})

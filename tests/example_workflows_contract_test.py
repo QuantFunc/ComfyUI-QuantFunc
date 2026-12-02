@@ -49,49 +49,49 @@ H3_FLEX_6STEP_SPECS = {
         "transformer": "minimax_h3_fl2va_quantfunc_int4_r64_base.safetensors",
         "lora": "flex_fl2av_adapter-qf-bf16.safetensors",
         "double_sampling": False,
-        "sol_enabled": False,
+        "sparse_attn": "off",
         "stage1_type": "MiniMaxH3ImageToVideo",
         "stage2_type": None,
         "canvas": (768, 768, 124),
         "ref_image_size": None,
         "save_prefix": "video/QuantFunc_H3_fl2va_flex_6step",
-        "expected_note_mode": "sol_enabled off",
+        "expected_note_mode": "sparse_attn off",
     },
     "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json": {
         "transformer": "minimax_h3_fl2va_quantfunc_int4_r64_base.safetensors",
         "lora": "flex_fl2av_adapter-qf-bf16.safetensors",
         "double_sampling": True,
-        "sol_enabled": True,
+        "sparse_attn": "balanced",
         "stage1_type": "MiniMaxH3ImageToVideo",
         "stage2_type": "QuantFuncH3ImageToVideoStage2",
         "canvas": (768, 768, 124),
         "ref_image_size": None,
         "save_prefix": "video/QuantFunc_H3_fl2va_flex_6step_two_stage",
-        "expected_note_mode": "sol_enabled on",
+        "expected_note_mode": "sparse_attn balanced",
     },
     "QuantFunc-MiniMaxH3-ref2va-flex-6step.json": {
         "transformer": "minimax_h3_ref2va_quantfunc_int4_r64_base.safetensors",
         "lora": "flex_ref2av_adapter-qf-bf16.safetensors",
         "double_sampling": False,
-        "sol_enabled": False,
+        "sparse_attn": "off",
         "stage1_type": "MiniMaxH3ReferenceToVideo",
         "stage2_type": None,
         "canvas": (1024, 1024, 124),
         "ref_image_size": "match",
         "save_prefix": "video/QuantFunc_H3_ref2va_flex_6step",
-        "expected_note_mode": "sol_enabled off",
+        "expected_note_mode": "sparse_attn off",
     },
     "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json": {
         "transformer": "minimax_h3_ref2va_quantfunc_int4_r64_base.safetensors",
         "lora": "flex_ref2av_adapter-qf-bf16.safetensors",
         "double_sampling": True,
-        "sol_enabled": True,
+        "sparse_attn": "balanced",
         "stage1_type": "MiniMaxH3ReferenceToVideo",
         "stage2_type": "QuantFuncH3ReferenceToVideoStage2",
         "canvas": (768, 768, 124),
         "ref_image_size": "match",
         "save_prefix": "video/QuantFunc_H3_ref2va_flex_6step_two_stage",
-        "expected_note_mode": "sol_enabled on",
+        "expected_note_mode": "sparse_attn balanced",
     },
 }
 
@@ -364,6 +364,12 @@ def _check_topology(name, doc):
             raise ValueError(f"{name}: orphan node id={nid} type={node.get('type')!r}")
 
 
+class _ContractSampling:
+    @staticmethod
+    def percent_to_sigma(p):
+        return 2.0 / (1.0 + 3.0 * float(p))
+
+
 def _validate_loader_node(name, node, loader_schemas):
     nid = node["id"]
     ntype = node["type"]
@@ -373,10 +379,10 @@ def _validate_loader_node(name, node, loader_schemas):
     props = node.get("properties")
     if not isinstance(props, dict):
         raise ValueError(f"{name}: node {nid} ({ntype}) missing properties dict")
-    if props.get("qf_layout") != 3 or isinstance(props.get("qf_layout"), bool):
-        raise ValueError(f"{name}: node {nid} ({ntype}) properties.qf_layout={props.get('qf_layout')!r} != 3")
-    if props.get("qf_sol_version") != 2 or isinstance(props.get("qf_sol_version"), bool):
-        raise ValueError(f"{name}: node {nid} ({ntype}) properties.qf_sol_version={props.get('qf_sol_version')!r} != 2")
+    if props.get("qf_layout") != 4 or isinstance(props.get("qf_layout"), bool):
+        raise ValueError(f"{name}: node {nid} ({ntype}) properties.qf_layout={props.get('qf_layout')!r} != 4")
+    if props.get("qf_sol_version") != 3 or isinstance(props.get("qf_sol_version"), bool):
+        raise ValueError(f"{name}: node {nid} ({ntype}) properties.qf_sol_version={props.get('qf_sol_version')!r} != 3")
     if props.get("Node name for S&R") != ntype:
         raise ValueError(f"{name}: node {nid} ({ntype}) S&R={props.get('Node name for S&R')!r} != {ntype!r}")
 
@@ -432,13 +438,15 @@ def _validate_loader_node(name, node, loader_schemas):
 
     if by_name.get("attention_backend") != "auto":
         raise ValueError(f"{name}: node {nid} ({ntype}).attention_backend={by_name.get('attention_backend')!r} != 'auto'")
-    if by_name.get("sol_version") != 2:
-        raise ValueError(f"{name}: node {nid} ({ntype}).sol_version={by_name.get('sol_version')!r} != 2")
     if "block_cache" in by_name and by_name["block_cache"] > 0.5:
         raise ValueError(f"{name}: node {nid} ({ntype}).block_cache={by_name['block_cache']!r} > 0.5")
 
-    sol_kwargs = {k: by_name[k] for k in by_name if k.startswith("sol_")}
-    qf_sol.from_loader(**sol_kwargs)
+    sol_kwargs = {k: by_name[k] for k in by_name if k == "sparse_attn" or k.startswith("sol_")}
+    opt = qf_sol.from_loader(**sol_kwargs)
+    if opt.enabled:
+        payload = opt.native(_ContractSampling)
+        if payload.get("profile") != by_name["sparse_attn"] or "tau" in payload or "selector" in payload:
+            raise ValueError(f"{name}: node {nid} ({ntype}) invalid sparse payload {payload!r}")
 
     hints = schema["hints"].get(by_name["model_config"], [])
     if hints and not name_matches_hints(by_name["transformer"], hints):
@@ -464,10 +472,8 @@ def _validate_qi21(name, doc, loaders):
     if not qi_loaders:
         raise ValueError(f"{name}: missing QuantFuncQwenImage21Loader")
     for n, vals in qi_loaders:
-        if vals.get("sol_min_tokens") != 0 or isinstance(vals.get("sol_min_tokens"), bool):
-            raise ValueError(f"{name}: QI-2.1 loader sol_min_tokens={vals.get('sol_min_tokens')!r} != 0")
-        if vals.get("sol_enabled") is not False:
-            raise ValueError(f"{name}: QI-2.1 loader sol_enabled={vals.get('sol_enabled')!r} is not False")
+        if vals.get("sparse_attn") != "off":
+            raise ValueError(f"{name}: QI-2.1 loader sparse_attn={vals.get('sparse_attn')!r} != 'off'")
         if vals.get("quality_enhance") is not True:
             raise ValueError(f"{name}: QI-2.1 loader quality_enhance={vals.get('quality_enhance')!r} is not True")
         if vals.get("pinned_memory") is not True:
@@ -548,8 +554,15 @@ def _validate_ltx25(name, loaders):
     if not ltx_loaders:
         raise ValueError(f"{name}: missing QuantFuncLTXLoader")
     for n, vals in ltx_loaders:
-        if vals.get("sol_min_tokens") != 0 or isinstance(vals.get("sol_min_tokens"), bool):
-            raise ValueError(f"{name}: LTX-2.5 loader sol_min_tokens={vals.get('sol_min_tokens')!r} != 0")
+        if vals.get("sparse_attn") != "balanced":
+            raise ValueError(f"{name}: LTX-2.5 loader sparse_attn={vals.get('sparse_attn')!r} != 'balanced'")
+        opt = qf_sol.from_loader(
+            sparse_attn=vals.get("sparse_attn"),
+            sol_start_percent=vals.get("sol_start_percent"),
+            sol_end_percent=vals.get("sol_end_percent"),
+        )
+        if opt.min_tokens != 0 or opt.native(_ContractSampling).get("min_tokens") != 0:
+            raise ValueError(f"{name}: LTX-2.5 loader must emit min_tokens=0 (got {opt.min_tokens!r})")
 
 
 def _validate_minimax_h3(name, raw_text, doc, loaders):
@@ -557,8 +570,13 @@ def _validate_minimax_h3(name, raw_text, doc, loaders):
     if not h3_loaders:
         raise ValueError(f"{name}: missing QuantFuncH3Loader")
     for n, vals in h3_loaders:
-        if vals.get("sol_min_tokens") != 0 or isinstance(vals.get("sol_min_tokens"), bool):
-            raise ValueError(f"{name}: MiniMax-H3 loader sol_min_tokens={vals.get('sol_min_tokens')!r} != 0")
+        opt = qf_sol.from_loader(
+            sparse_attn=vals.get("sparse_attn"),
+            sol_start_percent=vals.get("sol_start_percent"),
+            sol_end_percent=vals.get("sol_end_percent"),
+        )
+        if opt.min_tokens != 0 or (opt.enabled and opt.native(_ContractSampling).get("min_tokens") != 0):
+            raise ValueError(f"{name}: MiniMax-H3 loader must emit min_tokens=0 (got {opt.min_tokens!r})")
     if "sol_vae" in raw_text.lower():
         raise ValueError(f"{name}: forbidden 'sol_vae' reference in MiniMax-H3 workflow")
     vaes = [n for n in doc["nodes"] if n.get("type") == "VAELoader"]
@@ -625,16 +643,11 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
     expected_dials = {
         "model_config": "minimax-h3-fl2va",
         "attention_backend": "auto",
-        "sol_tau": 1.3,
+        "sparse_attn": spec["sparse_attn"],
         "sol_start_percent": 0.0,
         "sol_end_percent": 0.9,
-        "sol_min_tokens": 0,
-        "sol_sink_conditioning": "exact_kv_and_rows",
-        "sol_version": 2,
         "step_cache": 0.0,
         "block_cache": 0.0,
-        "sol_enabled": spec["sol_enabled"],
-        "sol_window_enabled": True,
         "quality_enhance": False,
         "audio_enhance": False,
         "pinned_memory": True,
@@ -884,7 +897,7 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
     for stale in ("8 total steps", "3+3", "remaining 5 steps", "remaining 3 steps"):
         if stale in note_text:
             raise ValueError(f"{name}: MarkdownNote id=1 contains stale {stale!r}")
-    wrong_mode = "sol_enabled on" if not spec["sol_enabled"] else "sol_enabled off"
+    wrong_mode = "sparse_attn balanced" if spec["sparse_attn"] == "off" else "sparse_attn off"
     if wrong_mode in note_text:
         raise ValueError(f"{name}: MarkdownNote id=1 contains wrong mode {wrong_mode!r}")
 
@@ -1027,13 +1040,23 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
     # ── Negative / Mutation Arms ───────────────────────────────────────────────
 
     def test_mutation_qf_layout_2_rejected(self):
-        def m(doc):
-            loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")
-            loader["properties"]["qf_layout"] = 2
+        for bad_layout in (2, 3):
+            with self.subTest(bad_layout=bad_layout):
+                def m(doc, lay=bad_layout):
+                    loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")
+                    loader["properties"]["qf_layout"] = lay
 
-        raw = self._mutate_doc("QuantFunc-MiniMaxH3-fl2va.json", m)
-        with self.assertRaisesRegex(ValueError, "qf_layout"):
-            validate_workflow("QuantFunc-MiniMaxH3-fl2va.json", raw, self.schemas)
+                raw = self._mutate_doc("QuantFunc-MiniMaxH3-fl2va.json", m)
+                with self.assertRaisesRegex(ValueError, "qf_layout"):
+                    validate_workflow("QuantFunc-MiniMaxH3-fl2va.json", raw, self.schemas)
+
+        def m_ver(doc):
+            loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")
+            loader["properties"]["qf_sol_version"] = 2
+
+        raw_ver = self._mutate_doc("QuantFunc-MiniMaxH3-fl2va.json", m_ver)
+        with self.assertRaisesRegex(ValueError, "qf_sol_version"):
+            validate_workflow("QuantFunc-MiniMaxH3-fl2va.json", raw_ver, self.schemas)
 
     def test_mutation_stale_attention_backend_rejected(self):
         attn_idx = self._widget_index("QuantFuncH3Loader", "attention_backend")
@@ -1051,13 +1074,14 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
     def test_mutation_qi21_loader_dials_rejected(self):
         qi_wf = "QuantFunc-QwenImage21-t2i.json"
         cases = [
-            ("sol_enabled", True),
-            ("quality_enhance", False),
-            ("pinned_memory", False),
-            ("sol_min_tokens", 12288),
+            ("sparse_attn", "balanced", "sparse_attn"),
+            ("sparse_attn", "turbo", "sparse_attn"),
+            ("sol_start_percent", 0.95, "Sol percentages"),
+            ("quality_enhance", False, "quality_enhance"),
+            ("pinned_memory", False, "pinned_memory"),
         ]
-        for field, bad_val in cases:
-            with self.subTest(field=field):
+        for field, bad_val, err_pat in cases:
+            with self.subTest(field=field, bad_val=bad_val):
                 idx = self._widget_index("QuantFuncQwenImage21Loader", field)
 
                 def m(doc, i=idx, v=bad_val):
@@ -1065,7 +1089,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     loader["widgets_values"][i] = v
 
                 raw = self._mutate_doc(qi_wf, m)
-                with self.assertRaisesRegex(ValueError, field):
+                with self.assertRaisesRegex(ValueError, err_pat):
                     validate_workflow(qi_wf, raw, self.schemas)
 
     def test_mutation_qi21_lora_delete_bypass_wrong_file_strength_and_direct_link(self):
@@ -1484,6 +1508,17 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             validate_workflow(wf, self._mutate_doc(wf, abs_path), self.schemas)
 
     def test_mutation_ltx_and_h3_sol_min_tokens_nonzero_rejected(self):
+        for cls_name in ("QuantFuncLTXLoader", "QuantFuncH3Loader"):
+            self.assertNotIn("sol_min_tokens", [k for k, _ in self.schemas[cls_name]["widgets"]])
+        idx_ltx = self._widget_index("QuantFuncLTXLoader", "sparse_attn")
+
+        def m_ltx_off(doc):
+            next(n for n in doc["nodes"] if n["type"] == "QuantFuncLTXLoader")["widgets_values"][idx_ltx] = "off"
+
+        with self.assertRaisesRegex(ValueError, "sparse_attn"):
+            validate_workflow("QuantFunc-LTX25-t2v.json", self._mutate_doc("QuantFunc-LTX25-t2v.json", m_ltx_off), self.schemas)
+
+        # Explicitly verify every shipped LTX & H3 workflow produces min_tokens == 0 via qf_sol.from_loader
         for wf, cls_name in (
             ("QuantFunc-LTX25-t2v.json", "QuantFuncLTXLoader"),
             ("QuantFunc-MiniMaxH3-fl2va.json", "QuantFuncH3Loader"),
@@ -1495,14 +1530,17 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             ("QuantFunc-MiniMaxH3-ref2va-flex-6step.json", "QuantFuncH3Loader"),
             ("QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json", "QuantFuncH3Loader"),
         ):
-            idx = self._widget_index(cls_name, "sol_min_tokens")
-            with self.subTest(wf=wf):
-                def m(doc, c=cls_name, i=idx):
-                    loader = next(n for n in doc["nodes"] if n["type"] == c)
-                    loader["widgets_values"][i] = 12288
-
-                with self.assertRaisesRegex(ValueError, "sol_min_tokens"):
-                    validate_workflow(wf, self._mutate_doc(wf, m), self.schemas)
+            doc = json.loads(self.raw_workflows[wf])
+            loader = next(n for n in doc["nodes"] if n["type"] == cls_name)
+            vals = dict(zip((k for k, _ in self.schemas[cls_name]["widgets"]), loader["widgets_values"]))
+            opt = qf_sol.from_loader(
+                sparse_attn=vals["sparse_attn"],
+                sol_start_percent=vals["sol_start_percent"],
+                sol_end_percent=vals["sol_end_percent"],
+            )
+            self.assertEqual(opt.min_tokens, 0, wf)
+            if opt.enabled:
+                self.assertEqual(opt.native(_ContractSampling)["min_tokens"], 0, wf)
 
         # Missing target loader branch coverage (_validate_ltx25 & _validate_minimax_h3)
         with self.assertRaisesRegex(ValueError, "missing QuantFuncLTXLoader"):
@@ -1600,16 +1638,17 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "PrimitiveInt"):
                         validate_workflow(wf, self._mutate_doc(wf, mut_unwire_len), self.schemas)
 
-        # (#10) sol_enabled flipped & non-bool
-        sol_idx = self._widget_index("QuantFuncH3Loader", "sol_enabled")
+        # (#10) sparse_attn flipped & invalid
+        sol_idx = self._widget_index("QuantFuncH3Loader", "sparse_attn")
         for wf in flex_all:
             spec = H3_FLEX_6STEP_SPECS[wf]
-            for bad_sol in (not spec["sol_enabled"], 1 if spec["sol_enabled"] else 0):
-                with self.subTest(case="sol_enabled", wf=wf, bad_sol=bad_sol):
+            flipped = "off" if spec["sparse_attn"] == "balanced" else "balanced"
+            for bad_sol in (flipped, "turbo", True, 1):
+                with self.subTest(case="sparse_attn", wf=wf, bad_sol=bad_sol):
                     def mut_sol(doc, v=bad_sol):
                         next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")["widgets_values"][sol_idx] = v
 
-                    with self.assertRaisesRegex(ValueError, "sol_enabled"):
+                    with self.assertRaisesRegex(ValueError, "sparse_attn"):
                         validate_workflow(wf, self._mutate_doc(wf, mut_sol), self.schemas)
 
         # (#11) Base transformer mismatch + loader bypassed / duplicated
@@ -1665,11 +1704,8 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             ("quality_enhance", True),
             ("audio_enhance", True),
             ("pinned_memory", False),
-            ("sol_tau", 1.5),
             ("sol_start_percent", 0.2),
             ("sol_end_percent", 0.8),
-            ("sol_sink_conditioning", "off"),
-            ("sol_window_enabled", False),
         ]
         for wf in ("QuantFunc-MiniMaxH3-fl2va-flex-6step.json", "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json"):
             for field, bad_val in dial_cases:
@@ -2136,7 +2172,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "SaveVideo.*filename_prefix"):
                     validate_workflow(wf, self._mutate_doc(wf, mut_save_wvn), self.schemas)
 
-        # (#20) MarkdownNote stale steps / missing fields / wrong sol_enabled mode
+        # (#20) MarkdownNote stale steps / missing fields / wrong sparse_attn mode
         for wf in flex_all:
             spec = H3_FLEX_6STEP_SPECS[wf]
             stale_replacements = [
@@ -2144,7 +2180,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 ("6 total steps", "3+3"),
                 (spec["transformer"], "minimax_h3_fl2va_4step_quantfunc_int4_r128.safetensors"),
                 (spec["lora"], "other_lora.safetensors"),
-                (spec["expected_note_mode"], "sol_enabled on" if not spec["sol_enabled"] else "sol_enabled off"),
+                (spec["expected_note_mode"], "sparse_attn balanced" if spec["sparse_attn"] == "off" else "sparse_attn off"),
                 ("attention auto.", "attention auto"),
             ]
             if spec["double_sampling"]:

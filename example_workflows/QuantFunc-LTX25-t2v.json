@@ -75,12 +75,32 @@
           "link": null
         },
         {
-          "localized_name": "sol_tau",
-          "name": "sol_tau",
+          "localized_name": "sparse_attn",
+          "name": "sparse_attn",
+          "shape": 7,
+          "type": "COMBO",
+          "widget": {
+            "name": "sparse_attn"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "sol_start_percent",
+          "name": "sol_start_percent",
           "shape": 7,
           "type": "FLOAT",
           "widget": {
-            "name": "sol_tau"
+            "name": "sol_start_percent"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "sol_end_percent",
+          "name": "sol_end_percent",
+          "shape": 7,
+          "type": "FLOAT",
+          "widget": {
+            "name": "sol_end_percent"
           },
           "link": null
         },
@@ -136,24 +156,19 @@
         }
       ],
       "properties": {
-        "qf_layout": 3,
-        "qf_sol_version": 2,
+        "qf_layout": 4,
+        "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncLTXLoader"
       },
       "widgets_values": [
         "ltx-2.5-22b-distilled-quantfunc-int4-r128.safetensors",
         "ltx2-2.5-22b",
         "auto",
-        1.3,
+        "balanced",
         0.0,
         0.9,
-        0,
-        "exact_kv_and_rows",
-        2,
         0.0,
         0.03,
-        true,
-        true,
         false,
         true
       ]

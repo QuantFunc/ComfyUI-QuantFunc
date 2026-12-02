@@ -928,7 +928,15 @@ if _IMPORT_OK:
 
     _PINNED_MEMORY_INPUT = _pinned_memory_input(False)
     _PINNED_MEMORY_INPUT_LTX = _pinned_memory_input(True)
-    _QUALITY_LEGACY_HIDDEN = {"quality": ("STRING", {})}
+    _QUALITY_LEGACY_HIDDEN = {
+        "quality": ("STRING", {}),
+        "sol_tau": ("FLOAT", {}),
+        "sol_version": ("INT", {}),
+        "sol_enabled": ("BOOLEAN", {}),
+        "sol_window_enabled": ("BOOLEAN", {}),
+        "sol_min_tokens": ("INT", {}),
+        "sol_sink_conditioning": ("STRING", {}),
+    }
 
     def _quality_enhance_on(quality_enhance=None, quality=None):
         return bool(quality_enhance) if quality_enhance is not None else quality == "best_quality"
@@ -943,17 +951,29 @@ if _IMPORT_OK:
     _AUDIO_ENHANCE_INPUT = ("BOOLEAN", {"default": False,
                             "tooltip": "Legacy workflow compatibility toggle (no longer needed in QuantFunc PC Engine; ignored)."})
 
-    _SOL_TAU_INPUT = ("FLOAT", {"default": 1.3, "min": -4.0, "max": 4.0, "step": 0.05,
-                      "tooltip": "Higher values favor speed; lower values favor detail. "
-                                 "Negative values saved in older workflows remain supported."})
-    _SOL_ENABLED_INPUT = ("BOOLEAN", {"default": False,
-                          "tooltip": "Enable Sparse attention acceleration (Sol) to skip low-weight attention blocks on long sequences."})
-    _SOL_WINDOW_INPUT = ("BOOLEAN", {"default": True, "tooltip": "Limit Sol to the selected sampling interval."})
-    _SOL_START_INPUT = ("FLOAT", {"default": 0.2, "min": 0.0, "max": 1.0, "step": 0.01})
-    _SOL_END_INPUT = ("FLOAT", {"default": 0.9, "min": 0.0, "max": 1.0, "step": 0.01})
-    _SOL_MIN_INPUT = ("INT", {"default": 12288, "min": 0, "max": 1048576, "step": 512})
-    _SOL_SINK_INPUT = (["exact_kv_and_rows", "exact_kv", "off"], {"default": "exact_kv_and_rows"})
-    _SOL_VERSION_INPUT = ("INT", {"default": 2, "min": 1, "max": 2, "hidden": True, "socketless": True})
+    _SPARSE_ATTN_CHOICES = ["off", "balanced", "quality", "fast"]
+    _SPARSE_ATTN_ON_INPUT = (_SPARSE_ATTN_CHOICES, {
+        "default": "balanced",
+        "tooltip": "Sparse attention mode. off disables it; quality keeps more detail; "
+                   "balanced is the recommended trade-off; fast maximizes speed.",
+    })
+    _SPARSE_ATTN_OFF_INPUT = (_SPARSE_ATTN_CHOICES, {
+        "default": "off",
+        "tooltip": "Sparse attention mode. off disables it; quality keeps more detail; "
+                   "balanced is the recommended trade-off; fast maximizes speed.",
+    })
+    _SOL_START_ZERO_INPUT = ("FLOAT", {
+        "default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01,
+        "tooltip": "Fraction of the sampling schedule where sparse attention begins (0.0 = very start).",
+    })
+    _SOL_START_INPUT = ("FLOAT", {
+        "default": 0.2, "min": 0.0, "max": 1.0, "step": 0.01,
+        "tooltip": "Fraction of the sampling schedule where sparse attention begins (0.0 = very start).",
+    })
+    _SOL_END_INPUT = ("FLOAT", {
+        "default": 0.9, "min": 0.0, "max": 1.0, "step": 0.01,
+        "tooltip": "Fraction of the sampling schedule where sparse attention ends (1.0 = very end).",
+    })
 
     def _arm_session_caches(mm, step_cache, block_cache):
         if mm is None:
@@ -1013,11 +1033,11 @@ if _IMPORT_OK:
         return True
 
     def _apply_common_loader_dials(patcher, attention_backend, quality_enhance, quality,
-                                   sol_version, sol_tau, sol_enabled, sol_window_enabled,
+                                   sparse_attn, sol_version, sol_tau, sol_enabled, sol_window_enabled,
                                    sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning):
         attn = _attn_backend_to_engine(attention_backend)
         sol = qf_sol.from_loader(
-            sol_version=sol_version, sol_tau=sol_tau, sol_enabled=sol_enabled,
+            sparse_attn=sparse_attn, sol_version=sol_version, sol_tau=sol_tau, sol_enabled=sol_enabled,
             sol_window_enabled=sol_window_enabled, sol_start_percent=sol_start_percent,
             sol_end_percent=sol_end_percent, sol_min_tokens=sol_min_tokens,
             sol_sink_conditioning=sol_sink_conditioning)
@@ -1043,18 +1063,28 @@ if _IMPORT_OK:
         CATEGORY = "loaders"
 
         @classmethod
-        def VALIDATE_INPUTS(cls, attention_backend="auto"):
-            return _validate_attn_backend(attention_backend)
+        def VALIDATE_INPUTS(cls, attention_backend="auto", sparse_attn=None,
+                            sol_start_percent=None, sol_end_percent=None):
+            try:
+                _attn_backend_to_engine(attention_backend)
+                qf_sol.from_loader(
+                    sparse_attn="off" if sparse_attn is None else sparse_attn,
+                    sol_start_percent=0.0 if sol_start_percent is None else sol_start_percent,
+                    sol_end_percent=1.0 if sol_end_percent is None else sol_end_percent,
+                )
+            except ValueError as exc:
+                return str(exc)
+            return True
 
         def _load_common(self, transformer, model_config, attention_backend, quality_enhance, quality,
-                         pinned_memory, sol_tau, sol_version, sol_enabled, sol_window_enabled,
+                         pinned_memory, sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                          sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning):
             pinned_memory = _coerce_bool_switch(pinned_memory, self._DEFAULT_PINNED_MEMORY, "pinned_memory")
             quality_enhance = _coerce_bool_switch(quality_enhance, False, "quality_enhance", allow_none=True)
             p = _run_family_load(self.QF_FAMILY, transformer, model_config, pinned_memory)
             mm = _apply_common_loader_dials(
                 p, attention_backend, quality_enhance, quality,
-                sol_version, sol_tau, sol_enabled, sol_window_enabled,
+                sparse_attn, sol_version, sol_tau, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning)
             return p, mm
 
@@ -1072,16 +1102,11 @@ if _IMPORT_OK:
             }, "optional": {
                 "model_config": _model_config_input("ltx2"),
                 "attention_backend": _attn_backend_input(),
-                "sol_tau": _SOL_TAU_INPUT,
-                "sol_start_percent": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01}),
+                "sparse_attn": _SPARSE_ATTN_ON_INPUT,
+                "sol_start_percent": _SOL_START_ZERO_INPUT,
                 "sol_end_percent": _SOL_END_INPUT,
-                "sol_min_tokens": _SOL_MIN_INPUT,
-                "sol_sink_conditioning": _SOL_SINK_INPUT,
-                "sol_version": _SOL_VERSION_INPUT,
                 "step_cache": _STEP_CACHE_INPUT,
                 "block_cache": _BLOCK_CACHE_INPUT,
-                "sol_enabled": ("BOOLEAN", {"default": True}),
-                "sol_window_enabled": _SOL_WINDOW_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT_LTX,
             }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
@@ -1092,12 +1117,13 @@ if _IMPORT_OK:
             "the latent input. " + _COMMON_LIMITS)
 
         def load(self, transformer, model_config=None,
-                 attention_backend="auto", sol_tau=None, quality_enhance=None, step_cache=0.0, block_cache=0.0,
-                 quality=None, pinned_memory=True, sol_version=None, sol_enabled=None, sol_window_enabled=None,
-                 sol_start_percent=None, sol_end_percent=None, sol_min_tokens=None, sol_sink_conditioning=None):
+                 attention_backend="auto", sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
+                 step_cache=0.0, block_cache=0.0, quality_enhance=None, pinned_memory=True,
+                 quality=None, sol_tau=None, sol_version=None, sol_enabled=None,
+                 sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
             p, mm = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
-                sol_tau, sol_version, sol_enabled, sol_window_enabled,
+                sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning)
             _arm_session_caches(mm, step_cache, block_cache)
             return (p,)
@@ -1115,14 +1141,9 @@ if _IMPORT_OK:
             }, "optional": {
                 "model_config": _model_config_input("krea2"),
                 "attention_backend": _attn_backend_input(),
-                "sol_tau": _SOL_TAU_INPUT,
+                "sparse_attn": _SPARSE_ATTN_OFF_INPUT,
                 "sol_start_percent": _SOL_START_INPUT,
                 "sol_end_percent": _SOL_END_INPUT,
-                "sol_min_tokens": _SOL_MIN_INPUT,
-                "sol_sink_conditioning": _SOL_SINK_INPUT,
-                "sol_version": _SOL_VERSION_INPUT,
-                "sol_enabled": _SOL_ENABLED_INPUT,
-                "sol_window_enabled": _SOL_WINDOW_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
             }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
@@ -1131,12 +1152,12 @@ if _IMPORT_OK:
                        "place of the usual diffusion-model loader. " + _COMMON_LIMITS)
 
         def load(self, transformer, model_config=None, attention_backend="auto",
-                 quality_enhance=None, quality=None, pinned_memory=False, sol_tau=None, sol_version=None,
-                 sol_enabled=None, sol_window_enabled=None, sol_start_percent=None, sol_end_percent=None,
-                 sol_min_tokens=None, sol_sink_conditioning=None):
+                 sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
+                 quality_enhance=None, pinned_memory=False, quality=None, sol_tau=None, sol_version=None,
+                 sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
-                sol_tau, sol_version, sol_enabled, sol_window_enabled,
+                sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning)
             return (p,)
 
@@ -1153,14 +1174,9 @@ if _IMPORT_OK:
             }, "optional": {
                 "model_config": _model_config_input("qwenimage21"),
                 "attention_backend": _attn_backend_input(),
-                "sol_tau": _SOL_TAU_INPUT,
+                "sparse_attn": _SPARSE_ATTN_OFF_INPUT,
                 "sol_start_percent": _SOL_START_INPUT,
                 "sol_end_percent": _SOL_END_INPUT,
-                "sol_min_tokens": _SOL_MIN_INPUT,
-                "sol_sink_conditioning": _SOL_SINK_INPUT,
-                "sol_version": _SOL_VERSION_INPUT,
-                "sol_enabled": _SOL_ENABLED_INPUT,
-                "sol_window_enabled": _SOL_WINDOW_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
             }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
@@ -1170,12 +1186,13 @@ if _IMPORT_OK:
             "editing with TextEncodeQwenImage21 reference images (plus its VAE). Transparent images: VAE Decode + "
             "Save Image keep the transparency. " + _COMMON_LIMITS)
 
-        def load(self, transformer, model_config=None, attention_backend="auto", quality_enhance=None, quality=None,
-                 pinned_memory=False, sol_tau=None, sol_version=None, sol_enabled=None, sol_window_enabled=None,
-                 sol_start_percent=None, sol_end_percent=None, sol_min_tokens=None, sol_sink_conditioning=None):
+        def load(self, transformer, model_config=None, attention_backend="auto",
+                 sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
+                 quality_enhance=None, pinned_memory=False, quality=None, sol_tau=None, sol_version=None,
+                 sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
-                sol_tau, sol_version, sol_enabled, sol_window_enabled,
+                sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning)
             return (p,)
 
@@ -1192,16 +1209,11 @@ if _IMPORT_OK:
             }, "optional": {
                 "model_config": _model_config_input("minimax-h3"),
                 "attention_backend": _attn_backend_input(),
-                "sol_tau": _SOL_TAU_INPUT,
-                "sol_start_percent": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01}),
+                "sparse_attn": _SPARSE_ATTN_ON_INPUT,
+                "sol_start_percent": _SOL_START_ZERO_INPUT,
                 "sol_end_percent": _SOL_END_INPUT,
-                "sol_min_tokens": _SOL_MIN_INPUT,
-                "sol_sink_conditioning": _SOL_SINK_INPUT,
-                "sol_version": _SOL_VERSION_INPUT,
                 "step_cache": _STEP_CACHE_INPUT,
                 "block_cache": _BLOCK_CACHE_INPUT,
-                "sol_enabled": ("BOOLEAN", {"default": True}),
-                "sol_window_enabled": _SOL_WINDOW_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "audio_enhance": _AUDIO_ENHANCE_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
@@ -1211,14 +1223,14 @@ if _IMPORT_OK:
                        "place of the usual diffusion-model loader. " + _COMMON_LIMITS)
 
         def load(self, transformer, model_config=None,
-                 attention_backend="auto", sol_tau=None, quality_enhance=None, audio_enhance=False,
-                 step_cache=0.0, block_cache=0.0, quality=None,
-                 pinned_memory=False, sol_version=None, sol_enabled=None, sol_window_enabled=None,
-                 sol_start_percent=None, sol_end_percent=None, sol_min_tokens=None, sol_sink_conditioning=None):
+                 attention_backend="auto", sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
+                 step_cache=0.0, block_cache=0.0, quality_enhance=None, audio_enhance=False,
+                 pinned_memory=False, quality=None, sol_tau=None, sol_version=None, sol_enabled=None,
+                 sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
             audio_enhance = _coerce_bool_switch(audio_enhance, False, "audio_enhance")
             p, mm = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
-                sol_tau, sol_version, sol_enabled, sol_window_enabled,
+                sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning)
             if mm is not None and hasattr(mm, "set_audio_enhance"):
                 mm.set_audio_enhance(audio_enhance)
