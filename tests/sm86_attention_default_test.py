@@ -7,7 +7,7 @@ including SM86 Windows) plus compatibility aliases for saved workflows:
   legacy int8 aliases -> "int8"
   "int4_pv8" / "i4xi8" -> "i4xi8"
   "fp16_native" / "native" / "flash" -> "fp16"
-  "auto" / None / "" -> "auto"
+  "auto" / None / "" -> "i4xi8"
 Unknown backend names are refused loudly (ValueError).
 """
 import ast
@@ -99,7 +99,7 @@ def main():
 
     to_engine = ns["_attn_backend_to_engine"]
     expected = {
-        None: "auto", "": "auto", "auto": "auto",
+        None: "i4xi8", "": "i4xi8", "auto": "i4xi8",
         "int8": "int8", "i4xi8": "i4xi8", "int4_pv8": "i4xi8", "int4": "int4", "fp16": "fp16",
         "I4XI8": "i4xi8", "INT4_PV8": "i4xi8", "  i4xi8  ": "i4xi8", "  INT4_PV8\t": "i4xi8",
         "qfa": "int8", "sage": "int8",
@@ -142,8 +142,10 @@ def main():
             choices, opts = cls.INPUT_TYPES()["optional"]["attention_backend"]
             check(f"{name} offers {want_choices} default='auto'",
                   choices == want_choices and opts["default"] == "auto")
-            check(f"{name}.VALIDATE_INPUTS accepts i4xi8/int4_pv8 (cased/padded) + legacy aliases and refuses invalid",
-                  cls.VALIDATE_INPUTS("i4xi8") is True and cls.VALIDATE_INPUTS("int4_pv8") is True
+            check(f"{name}.VALIDATE_INPUTS accepts auto/None/''/i4xi8/int4_pv8 (cased/padded) + legacy aliases and refuses invalid",
+                  cls.VALIDATE_INPUTS("auto") is True and cls.VALIDATE_INPUTS(None) is True
+                  and cls.VALIDATE_INPUTS("") is True
+                  and cls.VALIDATE_INPUTS("i4xi8") is True and cls.VALIDATE_INPUTS("int4_pv8") is True
                   and cls.VALIDATE_INPUTS("I4XI8") is True and cls.VALIDATE_INPUTS("INT4_PV8") is True
                   and cls.VALIDATE_INPUTS("  i4xi8  ") is True and cls.VALIDATE_INPUTS("  INT4_PV8\t") is True
                   and cls.VALIDATE_INPUTS("qfa") is True and cls.VALIDATE_INPUTS("sage") is True

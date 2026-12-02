@@ -291,7 +291,9 @@ def main():
           and qfn._attn_backend_to_engine("fp16_native") == "fp16"
           and qfn._attn_backend_to_engine("native") == "fp16"
           and qfn._attn_backend_to_engine("flash") == "fp16"
-          and qfn._attn_backend_to_engine("auto") == "auto"
+          and qfn._attn_backend_to_engine("auto") == "i4xi8"
+          and qfn._attn_backend_to_engine(None) == "i4xi8"
+          and qfn._attn_backend_to_engine("") == "i4xi8"
           and qfn._attn_backend_to_engine("int4") == "int4")
     check("VALIDATE_INPUTS accepts i4xi8/int4_pv8 (cased/padded) + legacy aliases + sparse_attn/window and refuses invalid values",
           all(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("i4xi8") is True
@@ -593,18 +595,32 @@ def main():
         (H3L, "fx-minimax-h3-quantfunc-int4.safetensors", "minimax-h3-fl2va"),
         (LtxL, _allin_name, "ltx2-2.5-22b"),
     ):
-        for _raw in ("i4xi8", "int4_pv8", "  INT4_PV8\t"):
+        _p_def = _ldr.load(_xfm, _cfg)[0]
+        if (_p_def.model.dial_opts().get("attention_backend") != "i4xi8"
+                or _p_def.model.residency_opts().get("attention_backend") != "i4xi8"):
+            _all_i4xi8_ok = False
+        for _raw in ("auto", "  AUTO  ", None, "", "i4xi8", "int4_pv8", "  INT4_PV8\t"):
             _p = _ldr.load(_xfm, _cfg, attention_backend=_raw)[0]
             if (_p.model.dial_opts().get("attention_backend") != "i4xi8"
                     or _p.model.residency_opts().get("attention_backend") != "i4xi8"):
                 _all_i4xi8_ok = False
+        for _explicit in ("int8", "int4", "fp16"):
+            _pe = _ldr.load(_xfm, _cfg, attention_backend=_explicit)[0]
+            if (_pe.model.dial_opts().get("attention_backend") != _explicit
+                    or _pe.model.residency_opts().get("attention_backend") != _explicit):
+                _all_i4xi8_ok = False
     _h3_i4xi8 = H3L.load("fx-minimax-h3-quantfunc-int4.safetensors", "minimax-h3-fl2va",
                          attention_backend="i4xi8")[0]
     _h3_i4xi8_lora = LoraNode.apply(_h3_i4xi8, "a.safetensors", 0.5)[0]
-    check("all 4 loaders normalize i4xi8/int4_pv8 -> 'i4xi8' in dial_opts & residency_opts, preserved across LoRA",
+    _h3_auto = H3L.load("fx-minimax-h3-quantfunc-int4.safetensors", "minimax-h3-fl2va",
+                        attention_backend="auto")[0]
+    _h3_auto_lora = LoraNode.apply(_h3_auto, "a.safetensors", 0.5)[0]
+    check("all 4 loaders resolve default/auto/None/''/i4xi8/int4_pv8 -> 'i4xi8' and pass int8/int4/fp16 through, preserved across LoRA",
           _all_i4xi8_ok
           and _h3_i4xi8_lora.model.dial_opts().get("attention_backend") == "i4xi8"
           and _h3_i4xi8_lora.model.residency_opts().get("attention_backend") == "i4xi8"
+          and _h3_auto_lora.model.dial_opts().get("attention_backend") == "i4xi8"
+          and _h3_auto_lora.model.residency_opts().get("attention_backend") == "i4xi8"
           and _qi_sage.model.dial_opts().get("attention_backend") == "int8")
     _bad_load_refused = []
     for _bad in ("bogus", "   ", 123, False):
@@ -615,6 +631,28 @@ def main():
             _bad_load_refused.append(True)
     check("load() refuses bogus/whitespace/non-string attention_backend with ValueError",
           all(_bad_load_refused), f"-> {_bad_load_refused}")
+    _raw_mx = qfmp.QFSessionModelMixin()
+    _raw_mx.set_video_enhance(True)
+    _mx_cases_ok = (_raw_mx.dial_opts()["attention_backend"] == "i4xi8")
+    for _raw_v, _want_direct, _want_via_setter in (
+        (None, "i4xi8", "i4xi8"), ("", "i4xi8", "i4xi8"), ("auto", "i4xi8", "i4xi8"),
+        ("  AUTO  ", "i4xi8", "i4xi8"), ("INT8", "int8", "int8"), ("   ", "   ", "   "),
+        (False, "False", "false"), (0, "0", "0"), (123, "123", "123"),
+    ):
+        _raw_mx._attn_backend = _raw_v
+        if _raw_mx.dial_opts()["attention_backend"] != _want_direct:
+            _mx_cases_ok = False
+        _raw_mx.set_attn_backend(_raw_v)
+        if _raw_mx.dial_opts()["attention_backend"] != _want_via_setter:
+            _mx_cases_ok = False
+    _raw_mx.set_sol_tau("0.25")
+    _mx_sol_ok = (_raw_mx.dial_opts().get("sparse", {}).get("profile") == "balanced")
+    _raw_mx.set_sol_tau("bogus")
+    _mx_sol_ok = _mx_sol_ok and ("sparse" not in _raw_mx.dial_opts())
+    _raw_mx.set_sol_tau(None)
+    _mx_sol_ok = _mx_sol_ok and ("sparse" not in _raw_mx.dial_opts())
+    check("QFSessionModelMixin direct set_attn_backend/dial_opts/set_sol_tau cover all branches on real class",
+          _mx_cases_ok and _mx_sol_ok)
 
     _dmods = {"qf_modelpatcher": qfmp, **{m: sys.modules[f"qfn_test_pkg.{m}"] for m in qfn._FAMILY_MODULES}}
     _dviol, _dseen = [], 0

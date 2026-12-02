@@ -150,6 +150,20 @@ class SolOptionsTest(unittest.TestCase):
         })
         model.set_sol_tau("off")
         self.assertNotIn("sparse", model.dial_opts())
+        model.set_sol_tau("0.25")
+        self.assertEqual(model.dial_opts()["sparse"], {
+            "enabled": True,
+            "profile": "balanced",
+            "window": None,
+            "min_tokens": 0,
+            "sink_conditioning": "off",
+        })
+        model.set_sol_tau("bogus")
+        self.assertNotIn("sparse", model.dial_opts())
+        model.set_sol_tau("turbo")
+        self.assertNotIn("sparse", model.dial_opts())
+        model.set_sol_tau(None)
+        self.assertNotIn("sparse", model.dial_opts())
 
     def test_marker_defaults_zero_and_legacy_v1_v2_migration(self):
         self.assertFalse(qf_sol.from_loader().enabled)
@@ -203,6 +217,11 @@ class SolOptionsTest(unittest.TestCase):
         self.assertIn("sparse", model.dial_opts())
         model.set_sol_tau(1)
         self.assertNotIn("sparse", model.dial_opts())
+        for bad_fn in (lambda p: float("inf"), lambda p: float("nan"), lambda p: p):
+            class BadSampling:
+                percent_to_sigma = staticmethod(bad_fn)
+            with self.subTest(bad_fn=bad_fn), self.assertRaises(ValueError):
+                qf_sol.from_loader(sparse_attn="balanced", sol_start_percent=0.2, sol_end_percent=0.9).native(BadSampling())
 
     def test_invalid_or_ambiguous_input_is_rejected(self):
         for kwargs in (
@@ -215,6 +234,8 @@ class SolOptionsTest(unittest.TestCase):
             {"sol_tau": math.nan},
             {"sol_tau": 1.5},
             {"sol_tau": -0.1},
+            {"sol_version": 2, "sol_enabled": 1},
+            {"sol_version": 2, "sol_window_enabled": "yes"},
             {"sol_version": 2, "sol_tau": math.inf},
             {"sol_version": 2, "sol_tau": 5.0},
             {"sol_version": 2, "sol_start_percent": 0.8, "sol_end_percent": 0.2},

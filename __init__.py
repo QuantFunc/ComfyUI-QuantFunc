@@ -991,7 +991,7 @@ if _IMPORT_OK:
     # Unified PC Engine attention backends across all 4 consumer SMs (SM75/86/89/120).
     _ATTN_BACKENDS = ["auto", "int8", "i4xi8", "int4", "fp16"]
     _ATTN_BACKEND_ALIASES = {
-        "auto": "auto",
+        "auto": "i4xi8",
         "int8": "int8",
         "i4xi8": "i4xi8",
         "int4_pv8": "i4xi8",
@@ -1012,13 +1012,13 @@ if _IMPORT_OK:
 
     def _attn_backend_input():
         return (_attn_backend_choices(), {"default": "auto",
-                "tooltip": "auto (recommended) selects the best built-in attention mode for your GPU. "
+                "tooltip": "auto (recommended) selects i4xi8 (balances speed and quality). "
                            "Modes trade accuracy for speed (fp16 is reference; i4xi8 balances speed and quality); "
                            "older workflow values map automatically. Takes effect on the next run."})
 
     def _attn_backend_to_engine(v):
         if v is None or v == "":
-            return "auto"
+            return "i4xi8"
         key = str(v).strip().lower()
         mapped = _ATTN_BACKEND_ALIASES.get(key)
         if mapped is None:

@@ -182,7 +182,7 @@ model until ComfyUI restarts.
 The MiniMax-H3 and LTX-2.5 loaders accept two-stage (double-sampling) workflows as they are. The MiniMax-H3
 `audio_enhance` switch is deprecated and ignored by the PC Engine (retained only so older saved workflows continue to load cleanly).
 Several loaders that name the same transformer file share one copy of the model in memory. `quality_enhance`,
-`attention_backend`, `sol_tau`, `step_cache`, and `block_cache` apply per loader, at each run, so a
+`attention_backend`, `sparse_attn`, `step_cache`, and `block_cache` apply per loader, at each run, so a
 two-pass workflow can use a fast loader for the first pass and a quality loader for the second without loading the model
 twice. A different transformer file or `pinned_memory` setting loads a second copy.
 
@@ -200,10 +200,10 @@ twice. A different transformer file or `pinned_memory` setting loads a second co
 | `QuantFunc-MiniMaxH3-fl2va-double-sampling.json` | video with audio in two stages on one 8-step sampling schedule: 3 steps at 768x768, then 1.5x nearest-exact latent upscale (no decode / encode) and the remaining 5 steps at 1152x1152; first/last reference image nodes are bypassed by default |
 | `QuantFunc-MiniMaxH3-ref2va.json` | MiniMax-H3 reference images to video with audio |
 | `QuantFunc-MiniMaxH3-ref2va-double-sampling.json` | reference-image video with audio: 3 steps at 768x768, then 1.5x nearest-exact latent upscale and 5 steps at 1152x1152 |
-| `QuantFunc-MiniMaxH3-fl2va-flex-6step.json` | MiniMax-H3 first/last frame to video with audio (`r64_base` + `flex_bf16` LoRA, 6-step single sampling, `sol_enabled` off) |
-| `QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json` | MiniMax-H3 `r64_base` + `flex_bf16` LoRA in two stages on one 6-step (`2+4`) schedule (`sol_enabled` on): 2 steps at 768x768, then 1.5x nearest-exact latent upscale and 4 steps at 1152x1152; first/last reference image nodes are bypassed by default |
-| `QuantFunc-MiniMaxH3-ref2va-flex-6step.json` | MiniMax-H3 reference images to video with audio (`r64_base` + `flex_bf16` LoRA, 6-step single sampling, `sol_enabled` off) |
-| `QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json` | MiniMax-H3 reference-image `r64_base` + `flex_bf16` LoRA in two stages on one 6-step (`2+4`) schedule (`sol_enabled` on): 2 steps at 768x768, then 1.5x nearest-exact latent upscale and 4 steps at 1152x1152 |
+| `QuantFunc-MiniMaxH3-fl2va-flex-6step.json` | MiniMax-H3 first/last frame to video with audio (`r64_base` + `flex_bf16` LoRA, 6-step single sampling, `sparse_attn` off) |
+| `QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json` | MiniMax-H3 `r64_base` + `flex_bf16` LoRA in two stages on one 6-step (`2+4`) schedule (`sparse_attn` balanced): 2 steps at 768x768, then 1.5x nearest-exact latent upscale and 4 steps at 1152x1152; first/last reference image nodes are bypassed by default |
+| `QuantFunc-MiniMaxH3-ref2va-flex-6step.json` | MiniMax-H3 reference images to video with audio (`r64_base` + `flex_bf16` LoRA, 6-step single sampling, `sparse_attn` off) |
+| `QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json` | MiniMax-H3 reference-image `r64_base` + `flex_bf16` LoRA in two stages on one 6-step (`2+4`) schedule (`sparse_attn` balanced): 2 steps at 768x768, then 1.5x nearest-exact latent upscale and 4 steps at 1152x1152 |
 
 ### 3.4 VRAM
 

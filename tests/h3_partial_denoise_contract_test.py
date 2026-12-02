@@ -652,13 +652,50 @@ class H3TwoStageContract(unittest.TestCase):
         begin = _events(lib, "begin")[0]
         self.assertEqual((begin["width"], begin["height"]), (6 * 7, 4 * 7))
 
-    def test_p11_attention_backend_passes_through_without_legacy_auto_rewrite(self):
-        for chosen in ("auto", "int8", "i4xi8", "int4", "fp16"):
+    def test_p11_attention_backend_auto_selects_i4xi8_and_explicit_passes_through(self):
+        # 1. Default without calling set_attn_backend + direct raw attribute fallback in dial_opts()
+        model_default, lib_default = _new_model()
+        _run_stage(model_default, FULL)
+        self.assertEqual([b["options"]["attention_backend"] for b in _events(lib_default, "begin")], ["i4xi8"])
+        for raw_attr, want in (
+            ("auto", "i4xi8"), ("  AUTO  ", "i4xi8"), (None, "i4xi8"), ("", "i4xi8"),
+            ("   ", "   "), (False, "False"), (0, "0"), (123, "123"),
+        ):
+            with self.subTest(raw_attr=raw_attr):
+                m, _ = _new_model()
+                m._attn_backend = raw_attr
+                self.assertEqual(m.dial_opts()["attention_backend"], want)
+
+        # 2. set_attn_backend normalization & explicit pass-through (whitespace-only & non-str never coerced to i4xi8)
+        cases = (
+            ("auto", "i4xi8"),
+            ("  AUTO  ", "i4xi8"),
+            (None, "i4xi8"),
+            ("", "i4xi8"),
+            ("int8", "int8"),
+            ("INT8", "int8"),
+            ("i4xi8", "i4xi8"),
+            ("int4", "int4"),
+            ("fp16", "fp16"),
+        )
+        for chosen, want in cases:
             with self.subTest(chosen=chosen):
                 model, lib = _new_model()
                 model.set_attn_backend(chosen)
                 _run_stage(model, FULL)
-                self.assertEqual([b["options"]["attention_backend"] for b in _events(lib, "begin")], [chosen])
+                self.assertEqual([b["options"]["attention_backend"] for b in _events(lib, "begin")], [want])
+
+        for non_coerced, want_attr, want_dial in (
+            ("   ", "   ", "   "),
+            (False, "False", "false"),
+            (0, "0", "0"),
+            (123, "123", "123"),
+        ):
+            with self.subTest(non_coerced=non_coerced):
+                m_nc, _ = _new_model()
+                m_nc.set_attn_backend(non_coerced)
+                self.assertEqual(m_nc._attn_backend, want_attr)
+                self.assertEqual(m_nc.dial_opts()["attention_backend"], want_dial)
 
     def test_p8_two_stages_close_then_rebegin(self):
         model, lib = _new_model(True)

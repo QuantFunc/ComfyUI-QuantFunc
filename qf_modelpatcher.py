@@ -356,7 +356,13 @@ class QFSessionModelMixin:
         self._block_cache = float(t)
 
     def set_attn_backend(self, v):
-        self._attn_backend = str(v or "auto")
+        if v is None or v == "":
+            self._attn_backend = "i4xi8"
+        elif isinstance(v, str):
+            s = v.strip().lower()
+            self._attn_backend = "i4xi8" if s == "auto" else (s if s else v)
+        else:
+            self._attn_backend = str(v)
 
     def set_sol_tau(self, v):
         if isinstance(v, str):
@@ -428,8 +434,16 @@ class QFSessionModelMixin:
             raise RuntimeError(
                 "QuantFunc: this model has no quality_enhance setting (the loader sets one on every model it "
                 "builds; set_video_enhance was never called)")
+        raw_v = getattr(self, "_attn_backend", None)
+        if raw_v is None or raw_v == "":
+            attn_backend = "i4xi8"
+        elif isinstance(raw_v, str):
+            s = raw_v.strip().lower()
+            attn_backend = "i4xi8" if s == "auto" else (s if s else raw_v)
+        else:
+            attn_backend = str(raw_v)
         out = {
-            "attention_backend": str(getattr(self, "_attn_backend", "auto") or "auto"),
+            "attention_backend": attn_backend,
             "cat_keep_ratio": float(self._effective_cat_ratio(on)),
         }
         options = getattr(self, "_sol_options", None)
