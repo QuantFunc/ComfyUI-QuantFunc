@@ -5,7 +5,7 @@
 // layout it is saved with, so a remapped or new node is never remapped again.
 import { app } from "../../scripts/app.js";
 
-const LAYOUT = 4;                  // node.properties.qf_layout of a loader saved with the current order
+const LAYOUT = 5;                  // node.properties.qf_layout of a loader saved with the current order
 const SOL_VERSION = 3;             // node.properties.qf_sol_version of the unified sparse_attn widget schema
 // Earlier saved orders the loaders may meet, with the type each number / switch / dropdown value had: a saved workflow
 // is remapped only when its values have exactly one of these shapes. Layout 3 trailing switch slots leave type empty
@@ -24,6 +24,9 @@ const EARLIER = {
      V("sol_sink_conditioning", "string"), V("sol_version", "number"), V("step_cache", "number"),
      V("block_cache", "number"), V("sol_enabled", "boolean"), V("sol_window_enabled", "boolean"),
      V("quality_enhance"), V("pinned_memory")],
+    [V("transformer"), V("model_config"), V("attention_backend"), V("sparse_attn", "string"),
+     V("sol_start_percent", "number"), V("sol_end_percent", "number"), V("step_cache", "number"),
+     V("block_cache", "number"), V("quality_enhance", "boolean"), V("pinned_memory", "boolean")],
   ],
   QuantFuncH3Loader: [
     [V("transformer"), V("model_config"), V("attention_backend"), V("sol_tau", "number"),
@@ -40,6 +43,10 @@ const EARLIER = {
      V("sol_sink_conditioning", "string"), V("sol_version", "number"), V("step_cache", "number"),
      V("block_cache", "number"), V("sol_enabled", "boolean"), V("sol_window_enabled", "boolean"),
      V("quality_enhance"), V("audio_enhance"), V("pinned_memory")],
+    [V("transformer"), V("model_config"), V("attention_backend"), V("sparse_attn", "string"),
+     V("sol_start_percent", "number"), V("sol_end_percent", "number"), V("step_cache", "number"),
+     V("block_cache", "number"), V("quality_enhance", "boolean"), V("audio_enhance", "boolean"),
+     V("pinned_memory", "boolean")],
   ],
   QuantFuncKrea2Loader: [
     [V("transformer"), V("model_config"), V("attention_backend"), V("quality_enhance", "boolean"), V("pinned_memory", "boolean")],
@@ -48,6 +55,9 @@ const EARLIER = {
      V("sol_start_percent", "number"), V("sol_end_percent", "number"), V("sol_min_tokens", "number"),
      V("sol_sink_conditioning", "string"), V("sol_version", "number"), V("sol_enabled", "boolean"),
      V("sol_window_enabled", "boolean"), V("quality_enhance"), V("pinned_memory")],
+    [V("transformer"), V("model_config"), V("attention_backend"), V("sparse_attn", "string"),
+     V("sol_start_percent", "number"), V("sol_end_percent", "number"), V("quality_enhance", "boolean"),
+     V("pinned_memory", "boolean")],
   ],
   QuantFuncQwenImage21Loader: [
     [V("transformer"), V("model_config"), V("attention_backend"), V("quality_enhance", "boolean"), V("pinned_memory", "boolean")],
@@ -56,6 +66,9 @@ const EARLIER = {
      V("sol_start_percent", "number"), V("sol_end_percent", "number"), V("sol_min_tokens", "number"),
      V("sol_sink_conditioning", "string"), V("sol_version", "number"), V("sol_enabled", "boolean"),
      V("sol_window_enabled", "boolean"), V("quality_enhance"), V("pinned_memory")],
+    [V("transformer"), V("model_config"), V("attention_backend"), V("sparse_attn", "string"),
+     V("sol_start_percent", "number"), V("sol_end_percent", "number"), V("quality_enhance", "boolean"),
+     V("pinned_memory", "boolean")],
   ],
 };
 
@@ -63,6 +76,9 @@ const isLoader = (name) => typeof name === "string" && name.startsWith("QuantFun
 const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
 const V2_ONLY_KEYS = ["sol_enabled", "sol_window_enabled", "sol_min_tokens", "sol_sink_conditioning"];
 const TRAILING_SWITCHES = ["quality_enhance", "audio_enhance", "pinned_memory"];
+const KNOWN_LEGACY_WIDGETS = new Set(
+  Object.values(EARLIER).flatMap(orders => orders.flatMap(order => order.map(([name]) => name)))
+);
 
 function coerceTrailingSwitches(comfyClass, serialized, byName, savedLayout) {
   if ((savedLayout ?? 0) >= 3) return;
@@ -101,12 +117,10 @@ function migrateSol(byName, propertyVersion, defaults = {}) {
   }
   if (version === 2) {
     const enabled = byName.sol_enabled === true;
-    const winOff = byName.sol_window_enabled === false;
     return {
       ...defaults,
       ...byName,
       sparse_attn: enabled ? "balanced" : "off",
-      ...(winOff ? { sol_start_percent: 0.0, sol_end_percent: 1.0 } : {}),
     };
   }
   if (hasV2Only) throw new Error("New Sol options require a saved version marker");
@@ -118,7 +132,6 @@ function migrateSol(byName, propertyVersion, defaults = {}) {
     ...defaults,
     ...byName,
     sparse_attn: enabled ? "balanced" : "off",
-    ...(enabled ? { sol_start_percent: 0.0, sol_end_percent: 1.0 } : {}),
   };
 }
 
@@ -146,8 +159,17 @@ function migratedInfo(comfyClass, widgets, info) {
   byName = migrateSol(byName, info.properties?.qf_sol_version, defaults);
   // Update both formats: another extension must not restore old Sol values from the named map.
   const current = Object.fromEntries(serialized.map(w => [w.name, own(byName, w.name) ? byName[w.name] : w.value]));
-  return { ...info, properties: { ...info.properties, qf_layout: LAYOUT, qf_sol_version: SOL_VERSION },
-    widgets_values: serialized.map(w => current[w.name]), widgets_values_named: current };
+  const currentNames = new Set(serialized.map(w => w.name));
+  const inputs = Array.isArray(info.inputs)
+    ? info.inputs.filter(slot => !(slot?.link == null && KNOWN_LEGACY_WIDGETS.has(slot?.name) && !currentNames.has(slot.name)))
+    : undefined;
+  return {
+    ...info,
+    ...(inputs !== undefined ? { inputs } : {}),
+    properties: { ...info.properties, qf_layout: LAYOUT, qf_sol_version: SOL_VERSION },
+    widgets_values: serialized.map(w => current[w.name]),
+    widgets_values_named: current,
+  };
 }
 
 export function remappedValues(comfyClass, widgets, info) {

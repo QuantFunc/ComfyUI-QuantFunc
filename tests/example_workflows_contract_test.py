@@ -379,12 +379,15 @@ def _validate_loader_node(name, node, loader_schemas):
     props = node.get("properties")
     if not isinstance(props, dict):
         raise ValueError(f"{name}: node {nid} ({ntype}) missing properties dict")
-    if props.get("qf_layout") != 4 or isinstance(props.get("qf_layout"), bool):
-        raise ValueError(f"{name}: node {nid} ({ntype}) properties.qf_layout={props.get('qf_layout')!r} != 4")
+    if props.get("qf_layout") != 5 or isinstance(props.get("qf_layout"), bool):
+        raise ValueError(f"{name}: node {nid} ({ntype}) properties.qf_layout={props.get('qf_layout')!r} != 5")
     if props.get("qf_sol_version") != 3 or isinstance(props.get("qf_sol_version"), bool):
         raise ValueError(f"{name}: node {nid} ({ntype}) properties.qf_sol_version={props.get('qf_sol_version')!r} != 3")
     if props.get("Node name for S&R") != ntype:
         raise ValueError(f"{name}: node {nid} ({ntype}) S&R={props.get('Node name for S&R')!r} != {ntype!r}")
+    for inp in node.get("inputs") or []:
+        if inp.get("name") in ("sol_start_percent", "sol_end_percent"):
+            raise ValueError(f"{name}: node {nid} ({ntype}) stale input slot {inp.get('name')!r}")
 
     wv = node.get("widgets_values")
     expected_widgets = schema["widgets"]
@@ -444,8 +447,13 @@ def _validate_loader_node(name, node, loader_schemas):
     sol_kwargs = {k: by_name[k] for k in by_name if k == "sparse_attn" or k.startswith("sol_")}
     opt = qf_sol.from_loader(**sol_kwargs)
     if opt.enabled:
-        payload = opt.native(_ContractSampling)
-        if payload.get("profile") != by_name["sparse_attn"] or "tau" in payload or "selector" in payload:
+        payload = opt.native()
+        if (payload != opt.native(_ContractSampling)
+                or payload.get("profile") != by_name["sparse_attn"]
+                or payload.get("first_steps_dense") != 0
+                or payload.get("last_steps_dense") != 1
+                or payload.get("window") is not None
+                or "tau" in payload or "selector" in payload):
             raise ValueError(f"{name}: node {nid} ({ntype}) invalid sparse payload {payload!r}")
 
     hints = schema["hints"].get(by_name["model_config"], [])
@@ -556,13 +564,12 @@ def _validate_ltx25(name, loaders):
     for n, vals in ltx_loaders:
         if vals.get("sparse_attn") != "balanced":
             raise ValueError(f"{name}: LTX-2.5 loader sparse_attn={vals.get('sparse_attn')!r} != 'balanced'")
-        opt = qf_sol.from_loader(
-            sparse_attn=vals.get("sparse_attn"),
-            sol_start_percent=vals.get("sol_start_percent"),
-            sol_end_percent=vals.get("sol_end_percent"),
-        )
-        if opt.min_tokens != 0 or opt.native(_ContractSampling).get("min_tokens") != 0:
-            raise ValueError(f"{name}: LTX-2.5 loader must emit min_tokens=0 (got {opt.min_tokens!r})")
+        opt = qf_sol.from_loader(sparse_attn=vals.get("sparse_attn"))
+        payload = opt.native()
+        if (opt.min_tokens != 0 or payload.get("min_tokens") != 0
+                or payload.get("first_steps_dense") != 0 or payload.get("last_steps_dense") != 1
+                or payload.get("window") is not None):
+            raise ValueError(f"{name}: LTX-2.5 loader must emit min_tokens=0, first_steps_dense=0, last_steps_dense=1, window=None (got {payload!r})")
 
 
 def _validate_minimax_h3(name, raw_text, doc, loaders):
@@ -570,13 +577,12 @@ def _validate_minimax_h3(name, raw_text, doc, loaders):
     if not h3_loaders:
         raise ValueError(f"{name}: missing QuantFuncH3Loader")
     for n, vals in h3_loaders:
-        opt = qf_sol.from_loader(
-            sparse_attn=vals.get("sparse_attn"),
-            sol_start_percent=vals.get("sol_start_percent"),
-            sol_end_percent=vals.get("sol_end_percent"),
-        )
-        if opt.min_tokens != 0 or (opt.enabled and opt.native(_ContractSampling).get("min_tokens") != 0):
-            raise ValueError(f"{name}: MiniMax-H3 loader must emit min_tokens=0 (got {opt.min_tokens!r})")
+        opt = qf_sol.from_loader(sparse_attn=vals.get("sparse_attn"))
+        payload = opt.native() if opt.enabled else None
+        if opt.min_tokens != 0 or (opt.enabled and (
+                payload.get("min_tokens") != 0 or payload.get("first_steps_dense") != 0
+                or payload.get("last_steps_dense") != 1 or payload.get("window") is not None)):
+            raise ValueError(f"{name}: MiniMax-H3 loader invalid sparse payload (got {payload!r})")
     if "sol_vae" in raw_text.lower():
         raise ValueError(f"{name}: forbidden 'sol_vae' reference in MiniMax-H3 workflow")
     vaes = [n for n in doc["nodes"] if n.get("type") == "VAELoader"]
@@ -644,8 +650,6 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
         "model_config": "minimax-h3-fl2va",
         "attention_backend": "auto",
         "sparse_attn": spec["sparse_attn"],
-        "sol_start_percent": 0.0,
-        "sol_end_percent": 0.9,
         "step_cache": 0.0,
         "block_cache": 0.0,
         "quality_enhance": False,
@@ -1040,7 +1044,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
     # ── Negative / Mutation Arms ───────────────────────────────────────────────
 
     def test_mutation_qf_layout_2_rejected(self):
-        for bad_layout in (2, 3):
+        for bad_layout in (2, 3, 4):
             with self.subTest(bad_layout=bad_layout):
                 def m(doc, lay=bad_layout):
                     loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")
@@ -1057,6 +1061,14 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         raw_ver = self._mutate_doc("QuantFunc-MiniMaxH3-fl2va.json", m_ver)
         with self.assertRaisesRegex(ValueError, "qf_sol_version"):
             validate_workflow("QuantFunc-MiniMaxH3-fl2va.json", raw_ver, self.schemas)
+
+        def m_stale_inp(doc):
+            loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")
+            loader["inputs"].append({"name": "sol_start_percent", "type": "FLOAT", "link": None})
+
+        raw_inp = self._mutate_doc("QuantFunc-MiniMaxH3-fl2va.json", m_stale_inp)
+        with self.assertRaisesRegex(ValueError, "stale input slot"):
+            validate_workflow("QuantFunc-MiniMaxH3-fl2va.json", raw_inp, self.schemas)
 
     def test_mutation_stale_attention_backend_rejected(self):
         attn_idx = self._widget_index("QuantFuncH3Loader", "attention_backend")
@@ -1076,7 +1088,6 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         cases = [
             ("sparse_attn", "balanced", "sparse_attn"),
             ("sparse_attn", "turbo", "sparse_attn"),
-            ("sol_start_percent", 0.95, "Sol percentages"),
             ("quality_enhance", False, "quality_enhance"),
             ("pinned_memory", False, "pinned_memory"),
         ]
@@ -1091,6 +1102,14 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 raw = self._mutate_doc(qi_wf, m)
                 with self.assertRaisesRegex(ValueError, err_pat):
                     validate_workflow(qi_wf, raw, self.schemas)
+
+        def m_layout4_len(doc):
+            loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncQwenImage21Loader")
+            wv = loader["widgets_values"]
+            loader["widgets_values"] = wv[:4] + [0.2, 0.9] + wv[4:]
+
+        with self.assertRaisesRegex(ValueError, "widgets_values len"):
+            validate_workflow(qi_wf, self._mutate_doc(qi_wf, m_layout4_len), self.schemas)
 
     def test_mutation_qi21_lora_delete_bypass_wrong_file_strength_and_direct_link(self):
         qi_wf = "QuantFunc-QwenImage21-t2i.json"
@@ -1508,8 +1527,11 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             validate_workflow(wf, self._mutate_doc(wf, abs_path), self.schemas)
 
     def test_mutation_ltx_and_h3_sol_min_tokens_nonzero_rejected(self):
-        for cls_name in ("QuantFuncLTXLoader", "QuantFuncH3Loader"):
-            self.assertNotIn("sol_min_tokens", [k for k, _ in self.schemas[cls_name]["widgets"]])
+        for cls_name in self.schemas:
+            w_names = [k for k, _ in self.schemas[cls_name]["widgets"]]
+            self.assertIn("sparse_attn", w_names)
+            for retired in ("sol_min_tokens", "sol_start_percent", "sol_end_percent"):
+                self.assertNotIn(retired, w_names)
         idx_ltx = self._widget_index("QuantFuncLTXLoader", "sparse_attn")
 
         def m_ltx_off(doc):
@@ -1518,7 +1540,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "sparse_attn"):
             validate_workflow("QuantFunc-LTX25-t2v.json", self._mutate_doc("QuantFunc-LTX25-t2v.json", m_ltx_off), self.schemas)
 
-        # Explicitly verify every shipped LTX & H3 workflow produces min_tokens == 0 via qf_sol.from_loader
+        # Explicitly verify every shipped LTX & H3 workflow produces min_tokens=0, first_steps_dense=0, last_steps_dense=1, window=None
         for wf, cls_name in (
             ("QuantFunc-LTX25-t2v.json", "QuantFuncLTXLoader"),
             ("QuantFunc-MiniMaxH3-fl2va.json", "QuantFuncH3Loader"),
@@ -1533,14 +1555,14 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             doc = json.loads(self.raw_workflows[wf])
             loader = next(n for n in doc["nodes"] if n["type"] == cls_name)
             vals = dict(zip((k for k, _ in self.schemas[cls_name]["widgets"]), loader["widgets_values"]))
-            opt = qf_sol.from_loader(
-                sparse_attn=vals["sparse_attn"],
-                sol_start_percent=vals["sol_start_percent"],
-                sol_end_percent=vals["sol_end_percent"],
-            )
+            opt = qf_sol.from_loader(sparse_attn=vals["sparse_attn"])
             self.assertEqual(opt.min_tokens, 0, wf)
             if opt.enabled:
-                self.assertEqual(opt.native(_ContractSampling)["min_tokens"], 0, wf)
+                payload = opt.native()
+                self.assertEqual(payload["min_tokens"], 0, wf)
+                self.assertEqual(payload["first_steps_dense"], 0, wf)
+                self.assertEqual(payload["last_steps_dense"], 1, wf)
+                self.assertIsNone(payload["window"], wf)
 
         # Missing target loader branch coverage (_validate_ltx25 & _validate_minimax_h3)
         with self.assertRaisesRegex(ValueError, "missing QuantFuncLTXLoader"):
@@ -1704,8 +1726,6 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             ("quality_enhance", True),
             ("audio_enhance", True),
             ("pinned_memory", False),
-            ("sol_start_percent", 0.2),
-            ("sol_end_percent", 0.8),
         ]
         for wf in ("QuantFunc-MiniMaxH3-fl2va-flex-6step.json", "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json"):
             for field, bad_val in dial_cases:

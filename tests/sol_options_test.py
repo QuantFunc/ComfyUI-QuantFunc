@@ -43,33 +43,35 @@ class SolOptionsTest(unittest.TestCase):
 
         for profile in ("balanced", "quality", "fast"):
             sampling = Sampling()
-            payload = qf_sol.from_loader(
-                sparse_attn=f"  {profile.upper()} ",
-                sol_start_percent=0.0,
-                sol_end_percent=0.9,
-            ).native(sampling)
-            self.assertEqual(sampling.calls, [0.0, 0.9])
-            self.assertEqual(payload, {
+            opt = qf_sol.from_loader(sparse_attn=f"  {profile.upper()} ")
+            expected = {
                 "enabled": True,
                 "profile": profile,
-                "window": {"sigma_start": 2.0, "sigma_end": 2 / 3.7},
+                "first_steps_dense": 0,
+                "last_steps_dense": 1,
+                "window": None,
                 "min_tokens": 0,
-            })
-            self.assertNotIn("tau", payload)
-            self.assertNotIn("selector", payload)
-            self.assertNotIn("sink_conditioning", payload)
+            }
+            self.assertEqual(opt.native(), expected)
+            self.assertEqual(opt.native(sampling), expected)
+            self.assertEqual(sampling.calls, [])
+            self.assertNotIn("tau", expected)
+            self.assertNotIn("selector", expected)
+            self.assertNotIn("sink_conditioning", expected)
 
-        # start=0.0, end=1.0 -> window=None (even without sampling or with sampling)
+        # Legacy sol_start_percent / sol_end_percent are ignored for window (always step 0..last-1 dense)
         sampling_full = Sampling()
         full_payload = qf_sol.from_loader(
             sparse_attn="balanced",
-            sol_start_percent=0.0,
-            sol_end_percent=1.0,
+            sol_start_percent=0.2,
+            sol_end_percent=0.9,
         ).native(sampling_full)
         self.assertEqual(sampling_full.calls, [])
         self.assertEqual(full_payload, {
             "enabled": True,
             "profile": "balanced",
+            "first_steps_dense": 0,
+            "last_steps_dense": 1,
             "window": None,
             "min_tokens": 0,
         })
@@ -85,6 +87,8 @@ class SolOptionsTest(unittest.TestCase):
         self.assertEqual(ov_payload, {
             "enabled": True,
             "profile": "quality",
+            "first_steps_dense": 0,
+            "last_steps_dense": 1,
             "window": None,
             "min_tokens": 4096,
             "sink_conditioning": "exact_kv",
@@ -103,11 +107,13 @@ class SolOptionsTest(unittest.TestCase):
             sol_min_tokens=2048,
             sol_sink_conditioning="off",
         ).native(sampling_mix)
-        self.assertEqual(sampling_mix.calls, [0.1, 0.8])
+        self.assertEqual(sampling_mix.calls, [])
         self.assertEqual(mix_payload, {
             "enabled": True,
             "profile": "fast",
-            "window": {"sigma_start": 2 / (1 + 3 * 0.1), "sigma_end": 2 / (1 + 3 * 0.8)},
+            "first_steps_dense": 0,
+            "last_steps_dense": 1,
+            "window": None,
             "min_tokens": 2048,
             "sink_conditioning": "off",
         })
@@ -129,23 +135,22 @@ class SolOptionsTest(unittest.TestCase):
             self.assertEqual(opts["sparse"], {
                 "enabled": True,
                 "profile": "balanced",
+                "first_steps_dense": 0,
+                "last_steps_dense": 1,
                 "window": None,
                 "min_tokens": 0,
                 "sink_conditioning": "off",
             })
             self.assertNotIn("selector", opts["sparse"])
             self.assertNotIn("tau", opts["sparse"])
+        # Active profile never requires model_sampling
         model.set_sol_tau("quality")
-        with self.assertRaises(ValueError):
-            model.dial_opts()
-        class Sampling:
-            def percent_to_sigma(self, p):
-                return 2 / (1 + 3 * p)
-        model.model_sampling = Sampling()
         self.assertEqual(model.dial_opts()["sparse"], {
             "enabled": True,
             "profile": "quality",
-            "window": {"sigma_start": 1.25, "sigma_end": 2 / 3.7},
+            "first_steps_dense": 0,
+            "last_steps_dense": 1,
+            "window": None,
             "min_tokens": 0,
         })
         model.set_sol_tau("off")
@@ -154,6 +159,8 @@ class SolOptionsTest(unittest.TestCase):
         self.assertEqual(model.dial_opts()["sparse"], {
             "enabled": True,
             "profile": "balanced",
+            "first_steps_dense": 0,
+            "last_steps_dense": 1,
             "window": None,
             "min_tokens": 0,
             "sink_conditioning": "off",
@@ -174,6 +181,8 @@ class SolOptionsTest(unittest.TestCase):
         self.assertEqual(qf_sol.from_loader(sol_tau=0.75).native(), {
             "enabled": True,
             "profile": "balanced",
+            "first_steps_dense": 0,
+            "last_steps_dense": 1,
             "window": None,
             "min_tokens": 0,
             "sink_conditioning": "off",
@@ -183,13 +192,22 @@ class SolOptionsTest(unittest.TestCase):
         self.assertTrue(new.enabled)
         self.assertEqual(new.profile, "balanced")
         self.assertEqual(new.min_tokens, 12288)
+        self.assertEqual(new.native(), {
+            "enabled": True,
+            "profile": "balanced",
+            "first_steps_dense": 0,
+            "last_steps_dense": 1,
+            "window": None,
+            "min_tokens": 12288,
+            "sink_conditioning": "exact_kv_and_rows",
+        })
         self.assertFalse(qf_sol.from_loader(sol_version=2).enabled)
         self.assertFalse(qf_sol.from_loader(sol_version=2, sol_enabled=False).enabled)
         self.assertIsNone(qf_sol.from_loader(sol_version=2, sol_enabled=False).native())
         self.assertEqual(qf_sol.from_loader(sol_version=2, sol_enabled=True, sol_min_tokens=0).min_tokens, 0)
         self.assertIsNone(qf_sol.from_loader(sol_version=3).native())
 
-    def test_actual_sigma_mapping_unbounded_and_reset(self):
+    def test_window_always_null_never_requires_sampling_and_reset(self):
         calls = []
 
         class Sampling:
@@ -201,15 +219,22 @@ class SolOptionsTest(unittest.TestCase):
         model.model_sampling = Sampling()
         model.set_sol_options(qf_sol.from_loader(sol_version=2, sol_enabled=True))
         opts = model.dial_opts()["sparse"]
-        self.assertEqual(calls, [0.2, 0.9])
-        self.assertEqual(opts["profile"], "balanced")
+        self.assertEqual(calls, [])
+        self.assertEqual(opts, {
+            "enabled": True,
+            "profile": "balanced",
+            "first_steps_dense": 0,
+            "last_steps_dense": 1,
+            "window": None,
+            "min_tokens": 12288,
+            "sink_conditioning": "exact_kv_and_rows",
+        })
         self.assertNotIn("selector", opts)
         self.assertNotIn("tau", opts)
-        self.assertEqual(opts["window"], {"sigma_start": 1.25, "sigma_end": 2 / 3.7})
-        self.assertEqual(opts["min_tokens"], 12288)
-        self.assertEqual(opts["sink_conditioning"], "exact_kv_and_rows")
         model.set_sol_options(qf_sol.from_loader(sol_version=2, sol_enabled=True, sol_window_enabled=False))
         self.assertIsNone(model.dial_opts()["sparse"]["window"])
+        self.assertEqual(model.dial_opts()["sparse"]["first_steps_dense"], 0)
+        self.assertEqual(model.dial_opts()["sparse"]["last_steps_dense"], 1)
         model.set_sol_options(qf_sol.from_loader(sol_version=2, sol_enabled=False))
         self.assertNotIn("sparse", model.dial_opts())
         self.assertNotIn("sol", model.dial_opts())
@@ -220,8 +245,18 @@ class SolOptionsTest(unittest.TestCase):
         for bad_fn in (lambda p: float("inf"), lambda p: float("nan"), lambda p: p):
             class BadSampling:
                 percent_to_sigma = staticmethod(bad_fn)
-            with self.subTest(bad_fn=bad_fn), self.assertRaises(ValueError):
-                qf_sol.from_loader(sparse_attn="balanced", sol_start_percent=0.2, sol_end_percent=0.9).native(BadSampling())
+            # native() must never call percent_to_sigma since window is always None
+            self.assertEqual(
+                qf_sol.from_loader(sparse_attn="balanced", sol_start_percent=0.2, sol_end_percent=0.9).native(BadSampling()),
+                {
+                    "enabled": True,
+                    "profile": "balanced",
+                    "first_steps_dense": 0,
+                    "last_steps_dense": 1,
+                    "window": None,
+                    "min_tokens": 0,
+                },
+            )
 
     def test_invalid_or_ambiguous_input_is_rejected(self):
         for kwargs in (
@@ -231,15 +266,18 @@ class SolOptionsTest(unittest.TestCase):
             {"sol_version": True},
             {"sol_version": 3, "sol_enabled": True},
             {"sol_version": 3, "sol_tau": 0.5},
+            {"sol_version": 3, "sol_start_percent": -0.1},
             {"sol_tau": math.nan},
             {"sol_tau": 1.5},
             {"sol_tau": -0.1},
+            {"sol_start_percent": 0.2},
             {"sol_version": 2, "sol_enabled": 1},
             {"sol_version": 2, "sol_window_enabled": "yes"},
             {"sol_version": 2, "sol_tau": math.inf},
             {"sol_version": 2, "sol_tau": 5.0},
             {"sol_version": 2, "sol_start_percent": 0.8, "sol_end_percent": 0.2},
             {"sol_version": 2, "sol_min_tokens": 1.5},
+            {"sol_version": 2, "sol_sink_conditioning": "bogus"},
             {"sparse_attn": "turbo"},
             {"sparse_attn": ""},
             {"sparse_attn": True},
@@ -261,6 +299,14 @@ class SolOptionsTest(unittest.TestCase):
         clone.adopt_session_dials_from(original)
         first = clone.dial_opts()
         self.assertEqual(first, original.dial_opts())
+        self.assertEqual(first["sparse"], {
+            "enabled": True,
+            "profile": "quality",
+            "first_steps_dense": 0,
+            "last_steps_dense": 1,
+            "window": None,
+            "min_tokens": 0,
+        })
         first["sparse"]["profile"] = "fast"
         self.assertEqual(clone.dial_opts()["sparse"]["profile"], "quality")
         clone.set_sol_options(qf_sol.from_loader(sparse_attn="off"))
@@ -269,8 +315,14 @@ class SolOptionsTest(unittest.TestCase):
 
     def test_legacy_payload_matches_canonical_pc_engine_sparse_schema(self):
         self.assertEqual(qf_sol.from_loader(sol_tau=0.25).native(), {
-            "enabled": True, "profile": "balanced", "window": None,
-            "min_tokens": 0, "sink_conditioning": "off"})
+            "enabled": True,
+            "profile": "balanced",
+            "first_steps_dense": 0,
+            "last_steps_dense": 1,
+            "window": None,
+            "min_tokens": 0,
+            "sink_conditioning": "off",
+        })
         self.assertEqual(qf_sol.from_loader(sol_version=2, sol_enabled=True).sink_conditioning,
                          "exact_kv_and_rows")
 

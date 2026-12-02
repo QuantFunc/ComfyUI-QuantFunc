@@ -85,26 +85,6 @@
           "link": null
         },
         {
-          "localized_name": "sol_start_percent",
-          "name": "sol_start_percent",
-          "shape": 7,
-          "type": "FLOAT",
-          "widget": {
-            "name": "sol_start_percent"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "sol_end_percent",
-          "name": "sol_end_percent",
-          "shape": 7,
-          "type": "FLOAT",
-          "widget": {
-            "name": "sol_end_percent"
-          },
-          "link": null
-        },
-        {
           "localized_name": "step_cache",
           "name": "step_cache",
           "shape": 7,
@@ -156,7 +136,7 @@
         }
       ],
       "properties": {
-        "qf_layout": 4,
+        "qf_layout": 5,
         "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncLTXLoader"
       },
@@ -165,8 +145,6 @@
         "ltx2-2.5-22b",
         "auto",
         "balanced",
-        0.0,
-        0.9,
         0.0,
         0.03,
         false,

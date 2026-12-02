@@ -242,30 +242,31 @@ def main():
           all(len(v["optional"]["model_config"][0]) == 1 and v["optional"]["model_config"][1].get("hidden") is True
               for v in _real.values()))
 
-    _sparse_common = ["model_config", "attention_backend", "sparse_attn", "sol_start_percent", "sol_end_percent"]
-    check("LTX node surface matches Layout 4 spec",
+    _sparse_common = ["model_config", "attention_backend", "sparse_attn"]
+    check("LTX node surface matches Layout 5 spec",
           list(LtxL.INPUT_TYPES()["required"]) == ["transformer"]
           and list(LtxL.INPUT_TYPES()["optional"]) == _sparse_common + ["step_cache", "block_cache", "quality_enhance", "pinned_memory"])
-    check("H3 node surface matches Layout 4 spec",
+    check("H3 node surface matches Layout 5 spec",
           list(H3L.INPUT_TYPES()["required"]) == ["transformer"]
           and list(H3L.INPUT_TYPES()["optional"]) == _sparse_common + ["step_cache", "block_cache", "quality_enhance", "audio_enhance", "pinned_memory"])
-    check("Krea2 & QI21 node surfaces match Layout 4 spec",
+    check("Krea2 & QI21 node surfaces match Layout 5 spec",
           all(list(cls.INPUT_TYPES()["required"]) == ["transformer"]
               and list(cls.INPUT_TYPES()["optional"]) == _sparse_common + ["quality_enhance", "pinned_memory"]
               for cls in (KreaL, QiL)))
-    _legacy_hidden_keys = {"quality", "sol_tau", "sol_version", "sol_enabled", "sol_window_enabled", "sol_min_tokens", "sol_sink_conditioning"}
-    check("all 4 loaders expose sparse_attn defaults and place 6 legacy sol_* keys in hidden",
-          all(_legacy_hidden_keys <= set(qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES().get("hidden", {})) for n in _FOUR)
+    _legacy_hidden_keys = {
+        "quality", "sol_tau", "sol_version", "sol_enabled", "sol_window_enabled",
+        "sol_start_percent", "sol_end_percent", "sol_min_tokens", "sol_sink_conditioning",
+    }
+    check("all 4 loaders expose sparse_attn only (no sol_start/end in optional) and place 8 legacy sol_* keys in hidden",
+          all(_legacy_hidden_keys <= set(qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES().get("hidden", {}))
+              and "sol_start_percent" not in qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES()["optional"]
+              and "sol_end_percent" not in qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES()["optional"]
+              for n in _FOUR)
           and LtxL.INPUT_TYPES()["optional"]["sparse_attn"][0] == ["off", "balanced", "quality", "fast"]
           and LtxL.INPUT_TYPES()["optional"]["sparse_attn"][1]["default"] == "balanced"
           and H3L.INPUT_TYPES()["optional"]["sparse_attn"][1]["default"] == "balanced"
           and KreaL.INPUT_TYPES()["optional"]["sparse_attn"][1]["default"] == "off"
-          and QiL.INPUT_TYPES()["optional"]["sparse_attn"][1]["default"] == "off"
-          and LtxL.INPUT_TYPES()["optional"]["sol_start_percent"][1]["default"] == 0.0
-          and H3L.INPUT_TYPES()["optional"]["sol_start_percent"][1]["default"] == 0.0
-          and KreaL.INPUT_TYPES()["optional"]["sol_start_percent"][1]["default"] == 0.2
-          and QiL.INPUT_TYPES()["optional"]["sol_start_percent"][1]["default"] == 0.2
-          and all(qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES()["optional"]["sol_end_percent"][1]["default"] == 0.9 for n in _FOUR))
+          and QiL.INPUT_TYPES()["optional"]["sparse_attn"][1]["default"] == "off")
 
     _sw = {n: qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES() for n in _FOUR}
     _order = {n: [(k, v[0]) for k, v in list(it["required"].items()) + list(it.get("optional", {}).items())]
@@ -295,7 +296,7 @@ def main():
           and qfn._attn_backend_to_engine(None) == "i4xi8"
           and qfn._attn_backend_to_engine("") == "i4xi8"
           and qfn._attn_backend_to_engine("int4") == "int4")
-    check("VALIDATE_INPUTS accepts i4xi8/int4_pv8 (cased/padded) + legacy aliases + sparse_attn/window and refuses invalid values",
+    check("VALIDATE_INPUTS accepts i4xi8/int4_pv8 (cased/padded) + legacy aliases + sparse_attn/legacy sol_* and refuses invalid values",
           all(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("i4xi8") is True
               and qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("int4_pv8") is True
               and qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("I4XI8") is True
@@ -305,12 +306,19 @@ def main():
               and qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sparse_attn="balanced") is True
               and qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sparse_attn="  QUALITY  ") is True
               and qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sparse_attn="fast", sol_start_percent=0.0, sol_end_percent=0.9) is True
+              and qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sol_version=2, sol_enabled=True, sol_start_percent=0.2, sol_end_percent=0.9) is True
+              and qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sol_tau=0.25) is True
               and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("bogus"), str)
               and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("   "), str)
               and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS(123), str)
               and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS(False), str)
               and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sparse_attn="turbo"), str)
               and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sparse_attn=True), str)
+              and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sol_enabled=True), str)
+              and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sparse_attn="balanced", sol_start_percent=0.95), str)
+              and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sparse_attn="balanced", sol_end_percent=0.1), str)
+              and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sol_start_percent=0.2), str)
+              and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sparse_attn="balanced", sol_start_percent=0.8, sol_end_percent=0.2), str)
               and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sol_start_percent=0.8, sol_end_percent=0.2), str)
               and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sol_start_percent=1.5), str)
               and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sol_end_percent=float("nan")), str) for n in _FOUR))
@@ -544,7 +552,8 @@ def main():
           and _h3l.model.dial_opts().get("cat_keep_ratio") == 1.0
           and _h3l.model._audio_enhance is True
           and _h3_sparse_lora.model.dial_opts().get("sparse") == {
-              "enabled": True, "profile": "quality", "window": None, "min_tokens": 0})
+              "enabled": True, "profile": "quality",
+              "first_steps_dense": 0, "last_steps_dense": 1, "window": None, "min_tokens": 0})
 
     class _CompatSampling(torch.nn.Module):
         def __init__(self):
@@ -567,24 +576,80 @@ def main():
     _v2_on_sparse = _h3_v2_on.model.dial_opts().get("sparse")
     _h3_v1_on = H3L.load("fx-minimax-h3-quantfunc-int4.safetensors", "minimax-h3-fl2va", sol_tau=0.25)[0]
     _bad_sol_load = []
-    for _kw in ({"sparse_attn": "turbo"}, {"sol_enabled": True}):
+    for _kw in ({"sparse_attn": "turbo"}, {"sol_enabled": True},
+                {"sparse_attn": "balanced", "sol_start_percent": 0.8, "sol_end_percent": 0.2}):
         try:
             H3L.load("fx-minimax-h3-quantfunc-int4.safetensors", "minimax-h3-fl2va", **_kw)
             _bad_sol_load.append(False)
         except ValueError:
             _bad_sol_load.append(True)
-    check("test_legacy_api_prompt_load_compat: H3Loader.load() handles v1/v2 API prompts & rejects invalid sparse",
+    _all_profiles_ok = True
+    for _ldr, _xfm, _cfg in (
+        (QiL, "fx-qwen-image-2.1-quantfunc-int4.safetensors", "qwen-image-2.1-int4"),
+        (KreaL, "fx-krea2-turbo-quantfunc-int4.safetensors", "krea2-turbo-int4"),
+        (H3L, "fx-minimax-h3-quantfunc-int4.safetensors", "minimax-h3-fl2va"),
+        (LtxL, _allin_name, "ltx2-2.5-22b"),
+    ):
+        for _prof in ("balanced", "quality", "fast"):
+            _ps = _ldr.load(_xfm, _cfg, sparse_attn=_prof)[0]
+            if _ps.model.dial_opts().get("sparse") != {
+                "enabled": True, "profile": _prof,
+                "first_steps_dense": 0, "last_steps_dense": 1, "window": None, "min_tokens": 0,
+            }:
+                _all_profiles_ok = False
+        if "sparse" in _ldr.load(_xfm, _cfg, sparse_attn="off")[0].model.dial_opts():
+            _all_profiles_ok = False
+    import asyncio as _asyncio
+    import execution as _cexec
+    import nodes as _cnodes
+    _api_compat_ok = True
+    for _n in _FOUR:
+        _inp = _cexec.get_input_data(
+            {"transformer": "t.safetensors", "sparse_attn": "balanced",
+             "sol_start_percent": 0.2, "sol_end_percent": 0.9, "sol_tau": 0.5},
+            qfn.NODE_CLASS_MAPPINGS[_n], "1")[0]
+        if (_inp.get("sparse_attn") != ["balanced"] or _inp.get("sol_start_percent") != [0.2]
+                or _inp.get("sol_end_percent") != [0.9] or _inp.get("sol_tau") != [0.5]):
+            _api_compat_ok = False
+    with mock.patch.dict(_cnodes.NODE_CLASS_MAPPINGS, {n: qfn.NODE_CLASS_MAPPINGS[n] for n in _FOUR}):
+        _exec_val_ok = True
+        for _n, _xfm_n in (
+            ("QuantFuncLTXLoader", _allin_name),
+            ("QuantFuncH3Loader", "fx-minimax-h3-quantfunc-int4.safetensors"),
+            ("QuantFuncKrea2Loader", "fx-krea2-turbo-quantfunc-int4.safetensors"),
+            ("QuantFuncQwenImage21Loader", "fx-qwen-image-2.1-quantfunc-int4.safetensors"),
+        ):
+            _good_p = {"1": {"class_type": _n, "inputs": {"transformer": _xfm_n, "sparse_attn": "balanced"}}}
+            _leg_p = {"1": {"class_type": _n, "inputs": {
+                "transformer": _xfm_n, "sparse_attn": "balanced", "sol_start_percent": 0.2, "sol_end_percent": 0.9}}}
+            if not _asyncio.run(_cexec.validate_inputs("p", _good_p, "1", {}))[0]:
+                _exec_val_ok = False
+            if not _asyncio.run(_cexec.validate_inputs("p", _leg_p, "1", {}))[0]:
+                _exec_val_ok = False
+            for _bad_ins in (
+                {"transformer": _xfm_n, "sparse_attn": "balanced", "sol_start_percent": 0.95},
+                {"transformer": _xfm_n, "sparse_attn": "balanced", "sol_end_percent": 0.1},
+                {"transformer": _xfm_n, "sol_start_percent": 0.2},
+            ):
+                _bad_p = {"1": {"class_type": _n, "inputs": _bad_ins}}
+                if _asyncio.run(_cexec.validate_inputs("p", _bad_p, "1", {}))[0]:
+                    _exec_val_ok = False
+    check("test_legacy_api_prompt_load_compat: all 4 loaders handle profiles (first=0,last=1,window=None) + v1/v2/v4 API prompts & reject invalid sparse",
           "sparse" not in _h3_v2_off.model.dial_opts()
           and "sparse" not in _h3_v1_off.model.dial_opts()
           and "sparse" not in _h3_bare.model.dial_opts()
-          and _samp_v2.calls == [0.1, 0.8]
+          and _samp_v2.calls == []
           and _v2_on_sparse == {
               "enabled": True, "profile": "balanced",
-              "window": {"sigma_start": 2.0 / (1.0 + 3.0 * 0.1), "sigma_end": 2.0 / (1.0 + 3.0 * 0.8)},
+              "first_steps_dense": 0, "last_steps_dense": 1, "window": None,
               "min_tokens": 12288, "sink_conditioning": "exact_kv_and_rows"}
           and _h3_v1_on.model.dial_opts().get("sparse") == {
-              "enabled": True, "profile": "balanced", "window": None,
+              "enabled": True, "profile": "balanced",
+              "first_steps_dense": 0, "last_steps_dense": 1, "window": None,
               "min_tokens": 0, "sink_conditioning": "off"}
+          and _all_profiles_ok
+          and _api_compat_ok
+          and _exec_val_ok
           and all(_bad_sol_load))
     _qi_sage = QiL.load("fx-qwen-image-2.1-quantfunc-int4.safetensors", "qwen-image-2.1-int4",
                         attention_backend="sage")[0]

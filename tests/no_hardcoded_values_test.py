@@ -81,8 +81,7 @@ ALLOWED = {
     ("qf_ltx_modelpatcher.py", "_AUDIO_LATENT_NDIM"): "4-D audio latent tensor rank [B,C,L,F]",
     ("qf_ltx_modelpatcher.py", "_REF_AUDIO_MAX_NUMEL"): "upper bound on reference audio token buffer (input validation)",
     ("qf_ltx_modelpatcher.py", "_ST_HEADER_MAX_BYTES"): "upper bound on safetensors JSON header read (input validation)",
-    **{("qf_sol.py", n): "UI/protocol default for Sol sparse-attention options (not a model fact)"
-       for n in ("start_percent", "end_percent", "min_tokens")},
+    ("qf_sol.py", "min_tokens"): "UI/protocol default for Sol sparse-attention options (not a model fact)",
 }
 
 

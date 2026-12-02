@@ -53,9 +53,9 @@ def current_orders():
 
 ORDERS = current_orders()
 BOOLEANS = {"quality_enhance", "audio_enhance", "pinned_memory"}
-NUMBERS = {"step_cache", "block_cache", "sol_start_percent", "sol_end_percent"}
+NUMBERS = {"step_cache", "block_cache"}
 
-# Saved exactly as the earlier plugins saved them (Layout 1, 1-RC, 2, 3), with distinct values per widget.
+# Saved exactly as the earlier plugins saved them (Layout 1, 1-RC, 2, 3, 4), with distinct values per widget.
 SAVED = {
     "ltx_published": ("QuantFuncLTXLoader",
                       ["ltx.safetensors", "ltx2", "sage", 0.7, True, 0.11, 0.22, False]),
@@ -83,8 +83,20 @@ SAVED = {
     "qi21_layout3": ("QuantFuncQwenImage21Loader",
                      ["q.safetensors", "qwenimage21", "auto", 1.3, 0.2, 0.9, 0, "exact_kv_and_rows", 2,
                       False, True, True, True]),
+    "ltx_layout4": ("QuantFuncLTXLoader",
+                    ["ltx.safetensors", "ltx2", "i4xi8", "quality", 0.1, 0.8, 0.05, 0.02, True, False]),
+    "ltx_layout4_unmarked": ("QuantFuncLTXLoader",
+                             ["ltx.safetensors", "ltx2", "int8", "balanced", 0.0, 0.9, 0.12, 0.04, False, True]),
+    "h3_layout4": ("QuantFuncH3Loader",
+                   ["h3.safetensors", "minimax-h3", "int8", "quality", 0.0, 0.9, 0.07, 0.04, False, True, True]),
+    "h3_layout4_high_bc": ("QuantFuncH3Loader",
+                           ["h3.safetensors", "minimax-h3", "auto", "balanced", 0.0, 0.9, 0.1, 0.8, True, False, True]),
+    "krea2_layout4": ("QuantFuncKrea2Loader",
+                      ["k.safetensors", "krea2", "fp16", "fast", 0.2, 0.9, True, False]),
+    "qi21_layout4": ("QuantFuncQwenImage21Loader",
+                     ["q.safetensors", "qwenimage21", "i4xi8", "off", 0.2, 0.9, True, True]),
 }
-DEFAULTS = {"pinned_memory": "DEFAULT_PINNED", "sol_end_percent": 0.9}
+DEFAULTS = {"pinned_memory": "DEFAULT_PINNED"}
 WANT = {
     "ltx_published": {"transformer": "ltx.safetensors", "model_config": "ltx2", "attention_backend": "sage",
                       "sol_tau": 0.7, "step_cache": 0.11, "block_cache": 0.22, "quality_enhance": True,
@@ -111,18 +123,34 @@ WANT = {
     "qi21_rc": {"transformer": "q.safetensors", "model_config": "qwenimage21", "attention_backend": "auto",
                 "quality_enhance": False, "pinned_memory": "DEFAULT_PINNED"},
     "ltx_layout3": {"transformer": "ltx.safetensors", "model_config": "ltx2", "attention_backend": "auto",
-                    "sparse_attn": "balanced", "sol_start_percent": 0.1, "sol_end_percent": 0.8,
+                    "sparse_attn": "balanced",
                     "step_cache": 0.05, "block_cache": 0.02, "quality_enhance": False, "pinned_memory": True},
     "h3_layout3_win_off": {"transformer": "h3.safetensors", "model_config": "minimax-h3", "attention_backend": "auto",
-                           "sparse_attn": "balanced", "sol_start_percent": 0.0, "sol_end_percent": 1.0,
+                           "sparse_attn": "balanced",
                            "step_cache": 0.05, "block_cache": 0.02, "quality_enhance": True,
                            "audio_enhance": False, "pinned_memory": True},
     "krea2_layout3": {"transformer": "k.safetensors", "model_config": "krea2", "attention_backend": "auto",
-                      "sparse_attn": "off", "sol_start_percent": 0.2, "sol_end_percent": 0.9,
+                      "sparse_attn": "off",
                       "quality_enhance": False, "pinned_memory": True},
     "qi21_layout3": {"transformer": "q.safetensors", "model_config": "qwenimage21", "attention_backend": "auto",
-                     "sparse_attn": "off", "sol_start_percent": 0.2, "sol_end_percent": 0.9,
+                     "sparse_attn": "off",
                      "quality_enhance": True, "pinned_memory": True},
+    "ltx_layout4": {"transformer": "ltx.safetensors", "model_config": "ltx2", "attention_backend": "i4xi8",
+                    "sparse_attn": "quality", "step_cache": 0.05, "block_cache": 0.02,
+                    "quality_enhance": True, "pinned_memory": False},
+    "ltx_layout4_unmarked": {"transformer": "ltx.safetensors", "model_config": "ltx2", "attention_backend": "int8",
+                             "step_cache": 0.12, "block_cache": 0.04, "sparse_attn": "balanced",
+                             "quality_enhance": False, "pinned_memory": True},
+    "h3_layout4": {"transformer": "h3.safetensors", "model_config": "minimax-h3", "attention_backend": "int8",
+                   "step_cache": 0.07, "block_cache": 0.04, "sparse_attn": "quality",
+                   "quality_enhance": False, "audio_enhance": True, "pinned_memory": True},
+    "h3_layout4_high_bc": {"transformer": "h3.safetensors", "model_config": "minimax-h3", "attention_backend": "auto",
+                           "sparse_attn": "balanced", "step_cache": 0.1, "block_cache": 0.8,
+                           "quality_enhance": True, "audio_enhance": False, "pinned_memory": True},
+    "krea2_layout4": {"transformer": "k.safetensors", "model_config": "krea2", "attention_backend": "fp16",
+                      "sparse_attn": "fast", "quality_enhance": True, "pinned_memory": False},
+    "qi21_layout4": {"transformer": "q.safetensors", "model_config": "qwenimage21", "attention_backend": "i4xi8",
+                     "sparse_attn": "off", "quality_enhance": True, "pinned_memory": True},
 }
 
 for label, (cls, saved) in list(SAVED.items()):
@@ -135,17 +163,11 @@ for cls, label in [("QuantFuncKrea2Loader", "krea2"), ("QuantFuncQwenImage21Load
     SAVED[label + "_layout2"] = (cls, ["m.safetensors", "model", "sage", True, False])
     WANT[label + "_layout2"] = dict(zip(["transformer", "model_config", "attention_backend", "quality_enhance", "pinned_memory"], SAVED[label + "_layout2"][1]))
 for label, want in WANT.items():
-    if label.endswith("_layout3") or "_layout3_" in label:
+    if any(tok in label for tok in ("_layout3", "_layout4")):
         continue
-    cls = SAVED[label][0]
     raw_tau = want.pop("sol_tau", None)
     opt = from_loader(sol_tau=raw_tau)
-    def_start = 0.0 if cls in ("QuantFuncLTXLoader", "QuantFuncH3Loader") else 0.2
-    want.update(
-        sparse_attn="balanced" if opt.enabled else "off",
-        sol_start_percent=0.0 if opt.enabled else def_start,
-        sol_end_percent=1.0 if opt.enabled else 0.9,
-    )
+    want.update(sparse_attn="balanced" if opt.enabled else "off")
 
 _APP_STUB = "export const app = { extensions: [], registerExtension(e) { this.extensions.push(e); } };\n"
 _DRIVER = """const { app } = await import("./scripts/app.js");
@@ -158,8 +180,7 @@ function widgets(cls) {
   const isVideo = cls === "QuantFuncLTXLoader" || cls === "QuantFuncH3Loader";
   const ws = ORDERS[cls].map(name => ({
     name,
-    value: name === "sol_start_percent" ? (isVideo ? 0.0 : 0.2)
-      : name === "sparse_attn" ? (isVideo ? "balanced" : "off")
+    value: name === "sparse_attn" ? (isVideo ? "balanced" : "off")
       : (DEFAULTS[name] ?? "DEFAULT_" + name),
   }));
   const first = ws.findIndex(w => typeof w.value === "string" && %s.includes(w.name));
@@ -178,7 +199,8 @@ for (const [label, [cls, saved]] of Object.entries(SAVED)) {
   const ws = widgets(cls);
   const node = { comfyClass: cls, widgets: ws, properties: {} };
   const props = label.endsWith("layout2") ? { qf_layout: 2 }
-    : (label.endsWith("_layout3") || label.includes("_layout3_")) ? { qf_layout: 3, qf_sol_version: 2 } : {};
+    : (label.endsWith("_layout3") || label.includes("_layout3_")) ? { qf_layout: 3, qf_sol_version: 2 }
+    : (label.endsWith("_layout4") || label.includes("_layout4_high")) ? { qf_layout: 4, qf_sol_version: 3 } : {};
   const original = { widgets_values: saved, properties: props };
   const before = JSON.stringify(original);
   types[cls].prototype.configure.call(node, original);
@@ -189,30 +211,37 @@ for (const [label, [cls, saved]] of Object.entries(SAVED)) {
   types[cls].prototype.configure.call(node, info);
   if (JSON.stringify(types[cls].got.at(-1)) !== JSON.stringify(info)) throw Error("Migration is not idempotent for " + label);
 }
-// L2: saved by name, in any order
+// L2: saved by name, in any order (including Layout 4 named maps carrying sol_start_percent/sol_end_percent)
 const byName = { widgets_values: [], widgets_values_named: { block_cache: 0.5, transformer: "n.safetensors",
                   quality_enhance: true, sol_tau: 0.9 } };
 out.named = remappedValues("QuantFuncLTXLoader", widgets("QuantFuncLTXLoader"), byName);
-// L3: Layout 4 marked + unmarked currentShape + v3 quality/fast idempotency
+const namedL4 = {
+  properties: { qf_layout: 4, qf_sol_version: 3 },
+  widgets_values: [],
+  widgets_values_named: { transformer: "n.safetensors", model_config: "ltx2", attention_backend: "i4xi8",
+    sparse_attn: "fast", sol_start_percent: 0.1, sol_end_percent: 0.8, step_cache: 0.2, block_cache: 0.05,
+    quality_enhance: true, pinned_memory: false },
+};
+out.namedL4 = values("QuantFuncLTXLoader", widgets("QuantFuncLTXLoader"),
+  remappedValues("QuantFuncLTXLoader", widgets("QuantFuncLTXLoader"), namedL4));
+// L3: Layout 5 marked + unmarked currentShape + v3 quality/fast idempotency
 const current = ORDERS.QuantFuncLTXLoader.map(n => (%s.includes(n) ? false : %s.includes(n) ? 0.5 : "x"));
 current[ORDERS.QuantFuncLTXLoader.indexOf("sparse_attn")] = "quality";
-current[ORDERS.QuantFuncLTXLoader.indexOf("sol_start_percent")] = 0.1;
-current[ORDERS.QuantFuncLTXLoader.indexOf("sol_end_percent")] = 0.8;
 out.untouched.marked = remappedValues("QuantFuncLTXLoader", widgets("QuantFuncLTXLoader"),
-                                      { widgets_values: current, properties: { qf_layout: 4, qf_sol_version: 3 } });
+                                      { widgets_values: current, properties: { qf_layout: 5, qf_sol_version: 3 } });
 out.untouched.currentShape = remappedValues("QuantFuncLTXLoader", widgets("QuantFuncLTXLoader"),
                                             { widgets_values: current, properties: {} });
 const fastValues = current.slice();
 fastValues[ORDERS.QuantFuncLTXLoader.indexOf("sparse_attn")] = "fast";
-out.layout4 = {};
+out.layout5 = {};
 for (const [k, vals] of [["quality", current], ["fast", fastValues]]) {
   const ws = widgets("QuantFuncLTXLoader");
   const n = { comfyClass: "QuantFuncLTXLoader", widgets: ws, properties: {} };
-  types.QuantFuncLTXLoader.prototype.configure.call(n, { widgets_values: vals, properties: { qf_layout: 4, qf_sol_version: 3 } });
+  types.QuantFuncLTXLoader.prototype.configure.call(n, { widgets_values: vals, properties: { qf_layout: 5, qf_sol_version: 3 } });
   const i1 = types.QuantFuncLTXLoader.got.at(-1);
   types.QuantFuncLTXLoader.prototype.configure.call(n, i1);
   const i2 = types.QuantFuncLTXLoader.got.at(-1);
-  out.layout4[k] = {
+  out.layout5[k] = {
     sparse_attn: values("QuantFuncLTXLoader", ws, i1.widgets_values).sparse_attn,
     stamp: n.properties.qf_layout,
     propSolVersion: n.properties.qf_sol_version,
@@ -261,8 +290,6 @@ function realWidgets(cls) {
     name,
     value: name === "pinned_memory" ? (cls === "QuantFuncLTXLoader")
       : name === "sparse_attn" ? (isVideo ? "balanced" : "off")
-      : name === "sol_start_percent" ? (isVideo ? 0.0 : 0.2)
-      : name === "sol_end_percent" ? 0.9
       : (%s.includes(name) ? false : name === "block_cache" ? 0.03 : "DEFAULT_" + name),
   }));
   ws.push({ name: "api_key", value: "qf_0123\\u2026cdef", serialize: false });
@@ -306,6 +333,74 @@ for (const [wfName, nodes] of Object.entries(%s)) {
       idempotent: JSON.stringify(info1) === JSON.stringify(info2),
     };
   });
+}
+// L7: info.inputs strips unlinked removed legacy widget slots while preserving current, custom, and linked slots
+out.legacyInputs = {};
+{
+  const ws = realWidgets("QuantFuncLTXLoader");
+  const node = { comfyClass: "QuantFuncLTXLoader", widgets: ws, properties: {} };
+  const origInputs = [
+    { name: "transformer", type: "COMBO", link: null },
+    { name: "model_config", type: "COMBO", link: null },
+    { name: "attention_backend", type: "COMBO", link: null },
+    { name: "sparse_attn", type: "COMBO", link: null },
+    { name: "sol_start_percent", type: "FLOAT", widget: { name: "sol_start_percent" }, link: null },
+    { name: "sol_end_percent", type: "FLOAT", widget: { name: "sol_end_percent" }, link: null },
+    { name: "sol_tau", type: "FLOAT", widget: { name: "sol_tau" }, link: 42 },
+    { name: "step_cache", type: "FLOAT", link: 0 },
+    { name: "block_cache", type: "FLOAT", link: null },
+    { name: "quality_enhance", type: "BOOLEAN", link: null },
+    { name: "pinned_memory", type: "BOOLEAN", link: null },
+    { name: "custom_extra", type: "STRING", link: null },
+  ];
+  const orig = {
+    properties: { qf_layout: 4, qf_sol_version: 3 },
+    inputs: origInputs,
+    widgets_values: ["ltx.safetensors", "ltx2", "auto", "quality", 0.1, 0.8, 0.05, 0.02, true, false],
+  };
+  const before = JSON.stringify(orig);
+  types.QuantFuncLTXLoader.prototype.configure.call(node, orig);
+  const info1 = types.QuantFuncLTXLoader.got.at(-1);
+  types.QuantFuncLTXLoader.prototype.configure.call(node, info1);
+  const info2 = types.QuantFuncLTXLoader.got.at(-1);
+  out.legacyInputs.ltxLayout4 = {
+    names: info1.inputs.map(s => s.name),
+    links: Object.fromEntries(info1.inputs.map(s => [s.name, s.link])),
+    inputUnchanged: before === JSON.stringify(orig),
+    idempotent: JSON.stringify(info1) === JSON.stringify(info2),
+    sparse_attn: values("QuantFuncLTXLoader", ws, info1.widgets_values).sparse_attn,
+  };
+}
+{
+  const ws = realWidgets("QuantFuncH3Loader");
+  const node = { comfyClass: "QuantFuncH3Loader", widgets: ws, properties: {} };
+  const orig = {
+    properties: { qf_layout: 3, qf_sol_version: 2 },
+    inputs: [
+      { name: "transformer", type: "COMBO", link: null },
+      { name: "sol_tau", type: "FLOAT", link: null },
+      { name: "sol_start_percent", type: "FLOAT", link: null },
+      { name: "sol_end_percent", type: "FLOAT", link: 7 },
+      { name: "sol_min_tokens", type: "INT", link: null },
+      { name: "sol_sink_conditioning", type: "STRING", link: null },
+      { name: "sol_version", type: "INT", link: null },
+      { name: "sol_enabled", type: "BOOLEAN", link: null },
+      { name: "sol_window_enabled", type: "BOOLEAN", link: null },
+      { name: "quality", type: "STRING", link: null },
+      { name: "allow_partial_denoise", type: "BOOLEAN", link: null },
+      { name: "audio_enhance", type: "BOOLEAN", link: null },
+      { name: "pinned_memory", type: "BOOLEAN", link: null },
+    ],
+    widgets_values: ["h3.safetensors", "minimax-h3", "auto", 1.3, 0.2, 0.9, 0, "exact_kv_and_rows", 2,
+                     0.05, 0.02, true, false, true, false, true],
+  };
+  types.QuantFuncH3Loader.prototype.configure.call(node, orig);
+  const info1 = types.QuantFuncH3Loader.got.at(-1);
+  out.legacyInputs.h3Layout3 = {
+    names: info1.inputs.map(s => s.name),
+    links: Object.fromEntries(info1.inputs.map(s => [s.name, s.link])),
+    sparse_attn: values("QuantFuncH3Loader", ws, info1.widgets_values).sparse_attn,
+  };
 }
 console.log(JSON.stringify(out));
 """
@@ -356,6 +451,9 @@ class LoaderLayout(unittest.TestCase):
             kinds = ["switch" if n in BOOLEANS else "value" for n in order]
             self.assertEqual(kinds, sorted(kinds, key=lambda k: k == "switch"), cls)
             self.assertNotIn("allow_partial_denoise", order, cls)
+            self.assertNotIn("sol_start_percent", order, cls)
+            self.assertNotIn("sol_end_percent", order, cls)
+            self.assertIn("sparse_attn", order, cls)
 
     def test_l1_every_earlier_saved_order_loads_by_name(self):
         for label, want in WANT.items():
@@ -364,37 +462,44 @@ class LoaderLayout(unittest.TestCase):
                 got = self.out["loaded"][label]
                 self.assertEqual(got["values"], want)
                 self.assertEqual(got["length"], len(ORDERS[cls]))
-                self.assertEqual(got.get("stamp"), 4)
+                self.assertEqual(got.get("stamp"), 5)
                 self.assertEqual(got.get("propSolVersion"), 3)
                 self.assertEqual(got["named"], want)
                 self.assertEqual(got["version"], 3)
                 self.assertTrue(got["inputUnchanged"])
                 self.assertNotIn("api_key", got["named"])
+                self.assertNotIn("sol_start_percent", got["named"])
+                self.assertNotIn("sol_end_percent", got["named"])
 
     def test_l2_a_node_saved_by_name_is_placed_by_name(self):
         self.assertIsNotNone(self.out["named"])
         by_name = dict(zip(ORDERS["QuantFuncLTXLoader"], self.out["named"]))
         self.assertEqual(by_name["transformer"], "n.safetensors")
         self.assertEqual(by_name["sparse_attn"], "balanced")
-        self.assertEqual(by_name["sol_start_percent"], 0.0)
-        self.assertEqual(by_name["sol_end_percent"], 1.0)
+        self.assertNotIn("sol_start_percent", by_name)
+        self.assertNotIn("sol_end_percent", by_name)
         self.assertEqual(by_name["block_cache"], 0.5)
         self.assertIs(by_name["quality_enhance"], True)
         self.assertEqual(by_name["step_cache"], "DEFAULT_step_cache")
+        self.assertEqual(self.out["namedL4"], {
+            "transformer": "n.safetensors", "model_config": "ltx2", "attention_backend": "i4xi8",
+            "step_cache": 0.2, "block_cache": 0.05, "sparse_attn": "fast",
+            "quality_enhance": True, "pinned_memory": False,
+        })
 
     def test_l3_nothing_else_is_remapped(self):
         self.assertEqual(self.out["untouched"], {"marked": self.out["current"], "currentShape": self.out["current"], "unknownShape": True,
                                                  "otherNode": None, "otherNodeStamp": None, "otherNodeGot": [5]})
         for profile in ("quality", "fast"):
-            entry = self.out["layout4"][profile]
+            entry = self.out["layout5"][profile]
             self.assertEqual(entry["sparse_attn"], profile)
-            self.assertEqual(entry["stamp"], 4)
+            self.assertEqual(entry["stamp"], 5)
             self.assertEqual(entry["propSolVersion"], 3)
             self.assertEqual(entry["infoSolVersion"], 3)
             self.assertTrue(entry["idempotent"])
 
     def test_l4_loader_nodes_are_stamped_when_created(self):
-        self.assertEqual(self.out["stamped"], {**{cls: 4 for cls in LOADERS}, "KSampler": None})
+        self.assertEqual(self.out["stamped"], {**{cls: 5 for cls in LOADERS}, "KSampler": None})
         self.assertEqual(self.out["stampedSol"], {**{cls: 3 for cls in LOADERS}, "KSampler": None})
 
     def test_sol_markers_and_exact_numeric_migration(self):
@@ -410,21 +515,15 @@ class LoaderLayout(unittest.TestCase):
         self.assertTrue(self.out["missingMarkerMixedSparse"])
         legacy_on = self.out["loaded"]["ltx_published"]["values"]
         self.assertEqual(legacy_on["sparse_attn"], "balanced")
-        self.assertEqual(legacy_on["sol_start_percent"], 0.0)
-        self.assertEqual(legacy_on["sol_end_percent"], 1.0)
         for label in ("ltx_v1_off_zero", "ltx_v1_off_one", "h3_v1_off_zero"):
             legacy_off = self.out["loaded"][label]["values"]
             self.assertEqual(legacy_off["sparse_attn"], "off")
-            self.assertEqual(legacy_off["sol_start_percent"], 0.0)
-            self.assertEqual(legacy_off["sol_end_percent"], 0.9)
         win_off = self.out["loaded"]["h3_layout3_win_off"]["values"]
         self.assertEqual(win_off["sparse_attn"], "balanced")
-        self.assertEqual(win_off["sol_start_percent"], 0.0)
-        self.assertEqual(win_off["sol_end_percent"], 1.0)
 
     def test_l5_anomalous_layout2_tail_coercion_and_block_cache_reset(self):
         ltx = self.out["anomalous"]["ltx_shifted"]
-        self.assertEqual(ltx["stamp"], 4)
+        self.assertEqual(ltx["stamp"], 5)
         self.assertEqual(ltx["solVersion"], 3)
         self.assertEqual(ltx["values"]["sparse_attn"], "balanced")
         self.assertIs(ltx["values"]["quality_enhance"], False)
@@ -432,7 +531,7 @@ class LoaderLayout(unittest.TestCase):
         self.assertAlmostEqual(ltx["values"]["block_cache"], 0.03, places=6)
 
         h3 = self.out["anomalous"]["h3_shifted"]
-        self.assertEqual(h3["stamp"], 4)
+        self.assertEqual(h3["stamp"], 5)
         self.assertEqual(h3["solVersion"], 3)
         self.assertEqual(h3["values"]["sparse_attn"], "balanced")
         self.assertIs(h3["values"]["quality_enhance"], False)
@@ -441,7 +540,7 @@ class LoaderLayout(unittest.TestCase):
         self.assertAlmostEqual(h3["values"]["block_cache"], 0.03, places=6)
 
         unshifted = self.out["anomalous"]["h3_unshifted_high_bc"]
-        self.assertEqual(unshifted["stamp"], 4)
+        self.assertEqual(unshifted["stamp"], 5)
         self.assertEqual(unshifted["solVersion"], 3)
         self.assertEqual(unshifted["values"]["sparse_attn"], "balanced")
         self.assertAlmostEqual(unshifted["values"]["block_cache"], 0.8, places=6)
@@ -466,12 +565,14 @@ class LoaderLayout(unittest.TestCase):
             for entry in nodes:
                 with self.subTest(workflow=wf_name, node_id=entry["id"]):
                     vals = entry["values"]
-                    self.assertEqual(entry["stamp"], 4)
+                    self.assertEqual(entry["stamp"], 5)
                     self.assertEqual(entry["solVersion"], 3)
                     self.assertTrue(entry["idempotent"])
                     for sw in ("quality_enhance", "audio_enhance", "pinned_memory"):
                         if sw in vals:
                             self.assertIsInstance(vals[sw], bool, f"{wf_name}.{sw}={vals[sw]!r}")
+                    self.assertNotIn("sol_start_percent", vals)
+                    self.assertNotIn("sol_end_percent", vals)
                     self.assertIn(vals["sparse_attn"], ("off", "balanced", "quality", "fast"))
                     if "block_cache" in vals:
                         self.assertLessEqual(vals["block_cache"], 0.5, f"{wf_name}.block_cache={vals['block_cache']!r}")
@@ -512,6 +613,28 @@ class LoaderLayout(unittest.TestCase):
                     note_text = json.dumps(wv) + json.dumps(wvn)
                     self.assertNotIn("euler", note_text.lower(), f"{wf_path.name} MarkdownNote still mentions euler")
             self.assertGreaterEqual(sampler_hits, 1, f"{wf_path.name} missing sampler node")
+
+
+    def test_l8_legacy_unlinked_input_slots_stripped_and_linked_preserved(self):
+        ltx = self.out["legacyInputs"]["ltxLayout4"]
+        self.assertEqual(ltx["names"], [
+            "transformer", "model_config", "attention_backend", "sparse_attn",
+            "sol_tau", "step_cache", "block_cache", "quality_enhance", "pinned_memory", "custom_extra",
+        ])
+        self.assertNotIn("sol_start_percent", ltx["names"])
+        self.assertNotIn("sol_end_percent", ltx["names"])
+        self.assertEqual(ltx["links"]["sol_tau"], 42)
+        self.assertEqual(ltx["links"]["step_cache"], 0)
+        self.assertTrue(ltx["inputUnchanged"])
+        self.assertTrue(ltx["idempotent"])
+        self.assertEqual(ltx["sparse_attn"], "quality")
+
+        h3 = self.out["legacyInputs"]["h3Layout3"]
+        self.assertEqual(h3["names"], [
+            "transformer", "sol_end_percent", "audio_enhance", "pinned_memory",
+        ])
+        self.assertEqual(h3["links"]["sol_end_percent"], 7)
+        self.assertEqual(h3["sparse_attn"], "balanced")
 
 
 if __name__ == "__main__":

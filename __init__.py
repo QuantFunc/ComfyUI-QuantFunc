@@ -934,6 +934,8 @@ if _IMPORT_OK:
         "sol_version": ("INT", {}),
         "sol_enabled": ("BOOLEAN", {}),
         "sol_window_enabled": ("BOOLEAN", {}),
+        "sol_start_percent": ("FLOAT", {}),
+        "sol_end_percent": ("FLOAT", {}),
         "sol_min_tokens": ("INT", {}),
         "sol_sink_conditioning": ("STRING", {}),
     }
@@ -961,18 +963,6 @@ if _IMPORT_OK:
         "default": "off",
         "tooltip": "Sparse attention mode. off disables it; quality keeps more detail; "
                    "balanced is the recommended trade-off; fast maximizes speed.",
-    })
-    _SOL_START_ZERO_INPUT = ("FLOAT", {
-        "default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01,
-        "tooltip": "Fraction of the sampling schedule where sparse attention begins (0.0 = very start).",
-    })
-    _SOL_START_INPUT = ("FLOAT", {
-        "default": 0.2, "min": 0.0, "max": 1.0, "step": 0.01,
-        "tooltip": "Fraction of the sampling schedule where sparse attention begins (0.0 = very start).",
-    })
-    _SOL_END_INPUT = ("FLOAT", {
-        "default": 0.9, "min": 0.0, "max": 1.0, "step": 0.01,
-        "tooltip": "Fraction of the sampling schedule where sparse attention ends (1.0 = very end).",
     })
 
     def _arm_session_caches(mm, step_cache, block_cache):
@@ -1064,13 +1054,22 @@ if _IMPORT_OK:
 
         @classmethod
         def VALIDATE_INPUTS(cls, attention_backend="auto", sparse_attn=None,
-                            sol_start_percent=None, sol_end_percent=None):
+                            sol_start_percent=None, sol_end_percent=None,
+                            sol_tau=None, sol_version=None, sol_enabled=None,
+                            sol_window_enabled=None, sol_min_tokens=None,
+                            sol_sink_conditioning=None):
             try:
                 _attn_backend_to_engine(attention_backend)
                 qf_sol.from_loader(
-                    sparse_attn="off" if sparse_attn is None else sparse_attn,
-                    sol_start_percent=0.0 if sol_start_percent is None else sol_start_percent,
-                    sol_end_percent=1.0 if sol_end_percent is None else sol_end_percent,
+                    sparse_attn=sparse_attn,
+                    sol_version=sol_version,
+                    sol_tau=sol_tau,
+                    sol_enabled=sol_enabled,
+                    sol_window_enabled=sol_window_enabled,
+                    sol_start_percent=sol_start_percent,
+                    sol_end_percent=sol_end_percent,
+                    sol_min_tokens=sol_min_tokens,
+                    sol_sink_conditioning=sol_sink_conditioning,
                 )
             except ValueError as exc:
                 return str(exc)
@@ -1103,8 +1102,6 @@ if _IMPORT_OK:
                 "model_config": _model_config_input("ltx2"),
                 "attention_backend": _attn_backend_input(),
                 "sparse_attn": _SPARSE_ATTN_ON_INPUT,
-                "sol_start_percent": _SOL_START_ZERO_INPUT,
-                "sol_end_percent": _SOL_END_INPUT,
                 "step_cache": _STEP_CACHE_INPUT,
                 "block_cache": _BLOCK_CACHE_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
@@ -1142,8 +1139,6 @@ if _IMPORT_OK:
                 "model_config": _model_config_input("krea2"),
                 "attention_backend": _attn_backend_input(),
                 "sparse_attn": _SPARSE_ATTN_OFF_INPUT,
-                "sol_start_percent": _SOL_START_INPUT,
-                "sol_end_percent": _SOL_END_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
             }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
@@ -1175,8 +1170,6 @@ if _IMPORT_OK:
                 "model_config": _model_config_input("qwenimage21"),
                 "attention_backend": _attn_backend_input(),
                 "sparse_attn": _SPARSE_ATTN_OFF_INPUT,
-                "sol_start_percent": _SOL_START_INPUT,
-                "sol_end_percent": _SOL_END_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
             }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
@@ -1210,8 +1203,6 @@ if _IMPORT_OK:
                 "model_config": _model_config_input("minimax-h3"),
                 "attention_backend": _attn_backend_input(),
                 "sparse_attn": _SPARSE_ATTN_ON_INPUT,
-                "sol_start_percent": _SOL_START_ZERO_INPUT,
-                "sol_end_percent": _SOL_END_INPUT,
                 "step_cache": _STEP_CACHE_INPUT,
                 "block_cache": _BLOCK_CACHE_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,

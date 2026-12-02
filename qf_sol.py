@@ -25,9 +25,6 @@ def _boolean(value, default, name):
 @dataclass(frozen=True)
 class Options:
     profile: str = "off"
-    window_enabled: bool = True
-    start_percent: float = 0.2
-    end_percent: float = 0.9
     min_tokens: int = 0
     sink_conditioning: Optional[str] = None
 
@@ -38,19 +35,12 @@ class Options:
     def native(self, sampling=None):
         if not self.enabled:
             return None
-        window = None
-        if self.window_enabled and not (self.start_percent == 0.0 and self.end_percent == 1.0):
-            if sampling is None or not callable(getattr(sampling, "percent_to_sigma", None)):
-                raise ValueError("Sol sampling window requires the model's percent_to_sigma mapping")
-            start = float(sampling.percent_to_sigma(self.start_percent))
-            end = float(sampling.percent_to_sigma(self.end_percent))
-            if not math.isfinite(start) or not math.isfinite(end) or start < end:
-                raise ValueError("Sol model sampling returned invalid sigma window bounds")
-            window = {"sigma_start": start, "sigma_end": end}
         out = {
             "enabled": True,
             "profile": self.profile,
-            "window": window,
+            "first_steps_dense": 0,
+            "last_steps_dense": 1,
+            "window": None,
             "min_tokens": self.min_tokens,
         }
         if self.sink_conditioning is not None:
@@ -68,7 +58,7 @@ def _validate_window_and_limits(start_percent, end_percent, min_tokens, sink_con
         raise ValueError("Sol minimum tokens must be an integer between 0 and 1048576")
     if sink_conditioning is not None and sink_conditioning not in _SINK_MODES:
         raise ValueError("Unknown Sol conditioning sink mode")
-    return start, end, int(tokens)
+    return int(tokens)
 
 
 def from_loader(*, sparse_attn=None, sol_version=None, sol_tau=None, sol_enabled=None,
@@ -84,26 +74,20 @@ def from_loader(*, sparse_attn=None, sol_version=None, sol_tau=None, sol_enabled
             raise ValueError(f"Unsupported Sol sparse_attn profile {sparse_attn!r}; expected one of {list(_PROFILES)}")
         if sol_tau is not None:
             _number(sol_tau, 0.0, "tau")
-        start, end, tokens = _validate_window_and_limits(
+        tokens = _validate_window_and_limits(
             sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning, 0)
         return Options(
             profile=profile,
-            window_enabled=not (start == 0.0 and end == 1.0),
-            start_percent=start,
-            end_percent=end,
             min_tokens=tokens,
             sink_conditioning=sol_sink_conditioning,
         )
     if sol_version == 3:
         if any(v is not None for v in (sol_tau, sol_enabled, sol_window_enabled)):
             raise ValueError("Sol version 3 options require sparse_attn")
-        start, end, tokens = _validate_window_and_limits(
+        tokens = _validate_window_and_limits(
             sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning, 0)
         return Options(
             profile="off",
-            window_enabled=not (start == 0.0 and end == 1.0),
-            start_percent=start,
-            end_percent=end,
             min_tokens=tokens,
             sink_conditioning=sol_sink_conditioning,
         )
@@ -112,14 +96,12 @@ def from_loader(*, sparse_attn=None, sol_version=None, sol_tau=None, sol_enabled
         if not -4.0 <= tau <= 4.0:
             raise ValueError("Sol tau must be between -4 and 4")
         sink = "exact_kv_and_rows" if sol_sink_conditioning is None else sol_sink_conditioning
-        start, end, tokens = _validate_window_and_limits(
+        tokens = _validate_window_and_limits(
             sol_start_percent, sol_end_percent, sol_min_tokens, sink, 12288)
         enabled = _boolean(sol_enabled, False, "enabled")
+        _boolean(sol_window_enabled, True, "window enabled")
         return Options(
             profile="balanced" if enabled else "off",
-            window_enabled=_boolean(sol_window_enabled, True, "window enabled"),
-            start_percent=start,
-            end_percent=end,
             min_tokens=tokens,
             sink_conditioning=sink,
         )
@@ -134,9 +116,6 @@ def from_loader(*, sparse_attn=None, sol_version=None, sol_tau=None, sol_enabled
         raise ValueError("Legacy Sol fraction must be between 0 and 1")
     return Options(
         profile="balanced",
-        window_enabled=False,
-        start_percent=0.0,
-        end_percent=1.0,
         min_tokens=0,
         sink_conditioning="off",
     )
