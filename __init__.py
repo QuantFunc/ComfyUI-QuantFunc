@@ -1333,6 +1333,8 @@ if _IMPORT_OK:
             out["samples"] = comfy.nested_tensor.NestedTensor((video, audio))
             return (out, out_w, out_h)
 
+    from .qf_h3_flex_scheduler import QuantFuncH3FlexScheduler
+
     NODE_CLASS_MAPPINGS.update({
         "QuantFuncLTXLoader": QuantFuncLTXLoader,
         "QuantFuncH3Loader": QuantFuncH3Loader,
@@ -1340,6 +1342,7 @@ if _IMPORT_OK:
         "QuantFuncQwenImage21Loader": QuantFuncQwenImage21Loader,
         "QuantFuncNativeLoRA": QuantFuncNativeLoRA,
         "QuantFuncH3LatentUpscale": QuantFuncH3LatentUpscale,
+        "QuantFuncH3FlexScheduler": QuantFuncH3FlexScheduler,
     })
     NODE_DISPLAY_NAME_MAPPINGS.update({
         "QuantFuncLTXLoader": "QuantFunc LTX-2 Loader",
@@ -1348,6 +1351,7 @@ if _IMPORT_OK:
         "QuantFuncQwenImage21Loader": "QuantFunc Qwen-Image-2.1 Loader",
         "QuantFuncNativeLoRA": qfmp.NATIVE_LORA_NODE,
         "QuantFuncH3LatentUpscale": "QuantFunc MiniMax-H3 Latent Upscale",
+        "QuantFuncH3FlexScheduler": "QuantFunc MiniMax-H3 Flex Scheduler",
     })
 
     try:
