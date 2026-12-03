@@ -554,7 +554,8 @@ class LoaderLayout(unittest.TestCase):
             "QuantFunc-MiniMaxH3-fl2va.json",
             "QuantFunc-MiniMaxH3-ref2va.json",
         }
-        expected_h3_sol = {
+        expected_video_sol = {
+            "QuantFunc-LTX25-t2v.json": "fast",
             "QuantFunc-MiniMaxH3-fl2va.json": "fast",
             "QuantFunc-MiniMaxH3-ref2va.json": "fast",
             "QuantFunc-MiniMaxH3-fl2va-double-sampling.json": "fast",
@@ -590,8 +591,8 @@ class LoaderLayout(unittest.TestCase):
                         self.assertLessEqual(vals["block_cache"], 0.5, f"{wf_name}.block_cache={vals['block_cache']!r}")
                         if wf_name in shifted_files:
                             self.assertAlmostEqual(vals["block_cache"], 0.03, places=6)
-                    if wf_name in expected_h3_sol:
-                        self.assertEqual(vals["sparse_attn"], expected_h3_sol[wf_name],
+                    if wf_name in expected_video_sol:
+                        self.assertEqual(vals["sparse_attn"], expected_video_sol[wf_name],
                                          f"{wf_name}.sparse_attn={vals['sparse_attn']!r}")
                     if wf_name in zero_bc_h3:
                         self.assertAlmostEqual(vals["block_cache"], 0.0, places=6)

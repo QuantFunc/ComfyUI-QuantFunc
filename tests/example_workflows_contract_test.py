@@ -442,6 +442,8 @@ class _ContractSampling:
 
 
 def _expected_attention_backend(name):
+    if name == "QuantFunc-LTX25-t2v.json":
+        return "int8"
     if name in H3_FLEX_6STEP_SPECS:
         return H3_FLEX_6STEP_SPECS[name]["attention_backend"]
     if name in H3_STANDARD_8STEP_SPECS:
@@ -639,19 +641,43 @@ def _validate_qi21(name, doc, loaders):
         raise ValueError(f"{name}: QI-2.1 must not bypass QuantFuncNativeLoRA with direct Loader -> KSampler link")
 
 
-def _validate_ltx25(name, loaders):
+def _validate_ltx25(name, doc, loaders):
     ltx_loaders = [(n, vals) for n, vals in loaders if n.get("type") == "QuantFuncLTXLoader"]
     if not ltx_loaders:
         raise ValueError(f"{name}: missing QuantFuncLTXLoader")
+    expected_dials = {
+        "attention_backend": "int8",
+        "sparse_attn": "fast",
+        "quality_enhance": False,
+        "step_cache": 0.0,
+        "block_cache": 0.03,
+        "pinned_memory": True,
+    }
     for n, vals in ltx_loaders:
-        if vals.get("sparse_attn") != "balanced":
-            raise ValueError(f"{name}: LTX-2.5 loader sparse_attn={vals.get('sparse_attn')!r} != 'balanced'")
+        for field, expected in expected_dials.items():
+            actual = vals.get(field)
+            if isinstance(expected, bool):
+                if actual is not expected:
+                    raise ValueError(f"{name}: LTX-2.5 loader {field}={actual!r} is not {expected!r}")
+            elif isinstance(expected, float):
+                if not _is_finite_number(actual) or actual != expected:
+                    raise ValueError(f"{name}: LTX-2.5 loader {field}={actual!r} != {expected!r}")
+            elif actual != expected:
+                raise ValueError(f"{name}: LTX-2.5 loader {field}={actual!r} != {expected!r}")
         opt = qf_sol.from_loader(sparse_attn=vals.get("sparse_attn"))
         payload = opt.native()
         if (opt.min_tokens != 0 or payload.get("min_tokens") != 0
                 or payload.get("first_steps_dense") != 0 or payload.get("last_steps_dense") != 1
                 or payload.get("window") is not None):
             raise ValueError(f"{name}: LTX-2.5 loader must emit min_tokens=0, first_steps_dense=0, last_steps_dense=1, window=None (got {payload!r})")
+    note = next(n for n in doc["nodes"] if n.get("id") == 1 and n.get("type") == "MarkdownNote")
+    note_text = note["widgets_values"][0]
+    for tok in ("saved as `int8`", "saved as `fast`", "本工作流预置 **`int8`**", "本工作流预置 **`fast`**"):
+        if tok not in note_text:
+            raise ValueError(f"{name}: LTX-2.5 MarkdownNote id=1 missing preset token {tok!r}")
+    for stale in ("default `auto`", "default `balanced`", "默认 `auto`", "默认 **`balanced`**"):
+        if stale in note_text:
+            raise ValueError(f"{name}: LTX-2.5 MarkdownNote id=1 contains stale default {stale!r}")
 
 
 def _validate_minimax_h3(name, raw_text, doc, loaders):
@@ -1166,6 +1192,13 @@ def _validate_docs_bilingual_and_guidance(doc_name, text):
         raise ValueError(
             f"{doc_name}: block_cache/step_cache guidance must explicitly scope to video loaders (LTX-2.5 & MiniMax-H3) in EN+ZH"
         )
+    if doc_name == "docs/USER_GUIDE.md":
+        ltx_row = next((ln for ln in text.splitlines() if "`QuantFunc-LTX25-t2v.json`" in ln), "")
+        if "`attention_backend` int8, `sparse_attn` fast" not in ltx_row:
+            raise ValueError(f"{doc_name}: QuantFunc-LTX25-t2v.json row must document int8 + fast preset")
+        for ltx_tip in ("LTX-2.5, MiniMax-H3", "LTX-2.5、MiniMax-H3"):
+            if ltx_tip not in text:
+                raise ValueError(f"{doc_name}: missing LTX-2.5 preset mention {ltx_tip!r}")
     for p in qe_paras:
         m = _DOCS_PLAIN_RE.search(p)
         if m:
@@ -1201,7 +1234,7 @@ def validate_workflow(name, raw_text, loader_schemas):
     if name.startswith("QuantFunc-QwenImage21-"):
         _validate_qi21(name, doc, loaders)
     elif name.startswith("QuantFunc-LTX25-"):
-        _validate_ltx25(name, loaders)
+        _validate_ltx25(name, doc, loaders)
     elif name.startswith("QuantFunc-MiniMaxH3-"):
         _validate_minimax_h3(name, raw_text, doc, loaders)
     return doc
@@ -1787,13 +1820,23 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             self.assertIn("sparse_attn", w_names)
             for retired in ("sol_min_tokens", "sol_start_percent", "sol_end_percent"):
                 self.assertNotIn(retired, w_names)
-        idx_ltx = self._widget_index("QuantFuncLTXLoader", "sparse_attn")
+        for field, bad_val in (
+            ("attention_backend", "auto"),
+            ("attention_backend", "sage"),
+            ("sparse_attn", "off"),
+            ("sparse_attn", "balanced"),
+            ("quality_enhance", True),
+            ("step_cache", 0.05),
+            ("block_cache", 0.0),
+            ("pinned_memory", False),
+        ):
+            idx_ltx = self._widget_index("QuantFuncLTXLoader", field)
+            with self.subTest(wf="QuantFunc-LTX25-t2v.json", field=field, bad_val=bad_val):
+                def m_ltx_dial(doc, i=idx_ltx, v=bad_val):
+                    next(n for n in doc["nodes"] if n["type"] == "QuantFuncLTXLoader")["widgets_values"][i] = v
 
-        def m_ltx_off(doc):
-            next(n for n in doc["nodes"] if n["type"] == "QuantFuncLTXLoader")["widgets_values"][idx_ltx] = "off"
-
-        with self.assertRaisesRegex(ValueError, "sparse_attn"):
-            validate_workflow("QuantFunc-LTX25-t2v.json", self._mutate_doc("QuantFunc-LTX25-t2v.json", m_ltx_off), self.schemas)
+                with self.assertRaisesRegex(ValueError, field):
+                    validate_workflow("QuantFunc-LTX25-t2v.json", self._mutate_doc("QuantFunc-LTX25-t2v.json", m_ltx_dial), self.schemas)
 
         # Explicitly verify every shipped LTX & H3 workflow produces min_tokens=0, first_steps_dense=0, last_steps_dense=1, window=None
         for wf, cls_name in (
@@ -1819,9 +1862,39 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 self.assertEqual(payload["last_steps_dense"], 1, wf)
                 self.assertIsNone(payload["window"], wf)
 
+        # LTX-2.5 MarkdownNote id=1 preset parity (EN + ZH)
+        for old_s, new_s in (
+            ("saved as `int8`", "default `auto`"),
+            ("saved as `fast`", "default `balanced`"),
+            ("本工作流预置 **`int8`**", "默认 `auto`"),
+            ("本工作流预置 **`fast`**", "默认 **`balanced`**"),
+        ):
+            with self.subTest(wf="QuantFunc-LTX25-t2v.json", old=old_s, new=new_s):
+                def m_ltx_note(doc, o=old_s, n=new_s):
+                    note = next(nd for nd in doc["nodes"] if nd["id"] == 1)
+                    txt = note["widgets_values"][0].replace(o, n)
+                    note["widgets_values"][0] = txt
+                    if isinstance(note.get("widgets_values_named"), dict) and "text" in note["widgets_values_named"]:
+                        note["widgets_values_named"]["text"] = txt
+
+                with self.assertRaisesRegex(ValueError, "missing preset token"):
+                    validate_workflow("QuantFunc-LTX25-t2v.json", self._mutate_doc("QuantFunc-LTX25-t2v.json", m_ltx_note), self.schemas)
+        for stale in ("default `auto`", "default `balanced`", "默认 `auto`", "默认 **`balanced`**"):
+            with self.subTest(wf="QuantFunc-LTX25-t2v.json", stale_append=stale):
+                def m_ltx_stale(doc, s=stale):
+                    note = next(nd for nd in doc["nodes"] if nd["id"] == 1)
+                    txt = note["widgets_values"][0] + f"\n{s}"
+                    note["widgets_values"][0] = txt
+                    if isinstance(note.get("widgets_values_named"), dict) and "text" in note["widgets_values_named"]:
+                        note["widgets_values_named"]["text"] = txt
+
+                with self.assertRaisesRegex(ValueError, "contains stale default"):
+                    validate_workflow("QuantFunc-LTX25-t2v.json", self._mutate_doc("QuantFunc-LTX25-t2v.json", m_ltx_stale), self.schemas)
+
         # Missing target loader branch coverage (_validate_ltx25 & _validate_minimax_h3)
+        ltx_doc = json.loads(self.raw_workflows["QuantFunc-LTX25-t2v.json"])
         with self.assertRaisesRegex(ValueError, "missing QuantFuncLTXLoader"):
-            _validate_ltx25("QuantFunc-LTX25-t2v.json", [])
+            _validate_ltx25("QuantFunc-LTX25-t2v.json", ltx_doc, [])
         h3_doc = json.loads(self.raw_workflows["QuantFunc-MiniMaxH3-fl2va.json"])
         with self.assertRaisesRegex(ValueError, "missing QuantFuncH3Loader"):
             _validate_minimax_h3("QuantFunc-MiniMaxH3-fl2va.json", self.raw_workflows["QuantFunc-MiniMaxH3-fl2va.json"], h3_doc, [])
@@ -2612,6 +2685,15 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     mut = raw.replace("quality_enhance", "quality_enhance zqvcanary", 1)
                     with self.assertRaisesRegex(ValueError, "banned/NOTE_PARTS terms"):
                         _validate_docs_bilingual_and_guidance(rel, mut)
+            if rel == "docs/USER_GUIDE.md":
+                with self.subTest(doc=rel, case="ltx25_row_missing_preset"):
+                    mut = raw.replace("; `attention_backend` int8, `sparse_attn` fast", "", 1)
+                    with self.assertRaisesRegex(ValueError, "QuantFunc-LTX25-t2v.json row"):
+                        _validate_docs_bilingual_and_guidance(rel, mut)
+                for ltx_tip in ("LTX-2.5, MiniMax-H3", "LTX-2.5、MiniMax-H3"):
+                    with self.subTest(doc=rel, stripped_ltx_tip=ltx_tip):
+                        with self.assertRaisesRegex(ValueError, "LTX-2.5 preset mention"):
+                            _validate_docs_bilingual_and_guidance(rel, raw.replace(ltx_tip, "MiniMax-H3"))
 
 
 if __name__ == "__main__":
