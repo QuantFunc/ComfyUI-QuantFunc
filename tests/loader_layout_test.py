@@ -597,10 +597,17 @@ class LoaderLayout(unittest.TestCase):
                     if wf_name in zero_bc_h3:
                         self.assertAlmostEqual(vals["block_cache"], 0.0, places=6)
 
-    def test_l7_all_16_shipped_example_workflows_use_res_multistep(self):
+    def test_l7_all_16_shipped_example_workflows_use_expected_samplers(self):
         wf_files = sorted((PLUGIN / "example_workflows").glob("*.json"))
         self.assertEqual(len(wf_files), 16)
+        flex_6step_wfs = {
+            "QuantFunc-MiniMaxH3-fl2va-flex-6step.json",
+            "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json",
+            "QuantFunc-MiniMaxH3-ref2va-flex-6step.json",
+            "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json",
+        }
         for wf_path in wf_files:
+            expected_sampler = "lcm" if wf_path.name in flex_6step_wfs else "res_multistep"
             data = json.loads(wf_path.read_text(encoding="utf-8"))
             sampler_hits = 0
             for node in data.get("nodes", []):
@@ -612,17 +619,17 @@ class LoaderLayout(unittest.TestCase):
                     self.assertEqual(node.get("mode", 0), 0, f"{wf_path.name} node {node.get('id')} bypassed")
                     self.assertIsInstance(wv, list, f"{wf_path.name} node {node.get('id')}")
                     self.assertGreaterEqual(len(wv), 5, f"{wf_path.name} node {node.get('id')} truncated widgets_values")
-                    self.assertEqual(wv[4], "res_multistep", f"{wf_path.name} node {node.get('id')}")
+                    self.assertEqual(wv[4], expected_sampler, f"{wf_path.name} node {node.get('id')}")
                     if isinstance(wvn, dict) and "sampler_name" in wvn:
-                        self.assertEqual(wvn["sampler_name"], "res_multistep", f"{wf_path.name} node {node.get('id')}")
+                        self.assertEqual(wvn["sampler_name"], expected_sampler, f"{wf_path.name} node {node.get('id')}")
                 elif ntype == "KSamplerSelect":
                     sampler_hits += 1
                     self.assertEqual(node.get("mode", 0), 0, f"{wf_path.name} node {node.get('id')} bypassed")
                     self.assertIsInstance(wv, list, f"{wf_path.name} node {node.get('id')}")
                     self.assertGreaterEqual(len(wv), 1, f"{wf_path.name} node {node.get('id')} truncated widgets_values")
-                    self.assertEqual(wv[0], "res_multistep", f"{wf_path.name} node {node.get('id')}")
+                    self.assertEqual(wv[0], expected_sampler, f"{wf_path.name} node {node.get('id')}")
                     if isinstance(wvn, dict) and "sampler_name" in wvn:
-                        self.assertEqual(wvn["sampler_name"], "res_multistep", f"{wf_path.name} node {node.get('id')}")
+                        self.assertEqual(wvn["sampler_name"], expected_sampler, f"{wf_path.name} node {node.get('id')}")
                 elif ntype == "MarkdownNote":
                     note_text = json.dumps(wv) + json.dumps(wvn)
                     self.assertNotIn("euler", note_text.lower(), f"{wf_path.name} MarkdownNote still mentions euler")

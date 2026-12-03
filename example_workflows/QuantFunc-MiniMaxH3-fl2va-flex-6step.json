@@ -22,10 +22,10 @@
       "outputs": [],
       "properties": {},
       "widgets_values": [
-        "## QuantFunc MiniMax-H3 (Flex 6-step Single-Stage / Flex 6 步单采)\n\n### Usage (English)\nQuantFunc runs the H3 transformer with the Flex 6-step LoRA and joint video/audio sampling. CLIPLoader (type minimax), the VAEs, conditioning, scheduler and sampler are stock ComfyUI.\n\n- Transformer: `minimax_h3_fl2va_quantfunc_int4_r64_base.safetensors`, from [QuantFunc on ModelScope](https://modelscope.cn/models/QuantFunc/Minimax-H3-Quantfunc-4bit), in models/diffusion_models.\n- LoRA: `flex_fl2av_adapter-qf-bf16.safetensors` (QuantFuncNativeLoRA, strength 1.0, active), in models/loras.\n- Text encoder: `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`. Video VAE: `minimax_h3_video_vae_int8_convrot.safetensors`. Audio VAE: `minimax_h3_audio_vae_fp32.safetensors`, from [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3).\n- Saved canvas: 768x768, 124 frames.\n- Saved sampling: 6 total steps, res_multistep / simple, denoise 1, attention int8.\n- Saved loader mode: sparse_attn fast, block_cache 0.0, quality_enhance on.\n- Saved seed: 42 (randomize).\n- First/last frames: both inputs are enabled and use `minimax_h3_fl2va_beach_reference.png`. Either anchor is optional; with neither, this is text-to-video.\n- **Single-stage vs Double-sampling (MiniMax-H3):** use **single-stage** for videos up to **480p**; for **above 480p** (e.g. 720p / 768p / 1080p), use the **double-sampling** workflow for the best balance of quality and speed.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: saved as `int8` here for sharp 6-step detail. Switch `attention_backend` to `fp16` for full-fidelity attention (slower, higher VRAM), or `auto` (`i4xi8`) for extra speed.\n- **`quality_enhance`**: enabled (`ON`) by default for Flex 6-step single-stage quality stability.\n- **`sparse_attn`**: saved as `fast` here to pair with `int8` for fast generation. Switch `sparse_attn` to `balanced`, `quality`, or `off` for maximum 6-step detail (for high-res `> 480p` videos, prefer the double-sampling workflow; for maximum overall fidelity also consider the 8-step `r128` workflow).\n- **Caches (`block_cache` / `step_cache`)**: kept at `0.0` by default for cleanest 6-step output.\n\n---\n\n### 用法说明（中文）\n- 使用 `r64_base` 权重配合 `flex_fl2av_adapter-qf-bf16.safetensors`（strength 1.0）实现 6 步快速音视频生成；主干权重放 `models/diffusion_models`，LoRA 放 `models/loras`。\n- 首尾帧默认启用 `minimax_h3_fl2va_beach_reference.png`（均可单独禁用，全禁用时为文生音视频）；在 H3 条件节点中修改提示词、分辨率与帧数。\n- **MiniMax-H3 单采 vs 双采建议**：生成 **480p 及以内**视频可直接使用本**单采工作流**；生成 **480p 以上**（如 720p / 768p / 1080p）视频建议改用**双采工作流**，以平衡画质与生成性能。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：本工作流预置 **`int8`** 以兼顾 6 步细节清晰度与速度；追求最高无损画质可手动改为 **`fp16`**（速度较慢、显存略增），追求更高速度可改为 `auto`（`i4xi8`）。\n- **`quality_enhance`**：Flex 6 步单采默认已**开启（`ON`）**以保障 6 步画质稳定。\n- **`sparse_attn`**：本工作流预置 **`fast`** 配合 `int8` 提速；追求极致 6 步细节可调为 **`balanced`**、**`quality`** 或 **`off`**（生成 **480p 以上**高分视频推荐使用**双采工作流**，追求最高整体质量也可切换 8 步 `r128` 工作流）。\n- **缓存开关**：默认 `block_cache = 0.0`、`step_cache = 0.0`（关闭缓存，避免 6 步细节损失）。"
+        "## QuantFunc MiniMax-H3 (Flex 6-step Single-Stage / Flex 6 步单采)\n\n### Usage (English)\nQuantFunc runs the H3 transformer with the Flex 6-step LoRA and joint video/audio sampling. CLIPLoader (type minimax), the VAEs, conditioning, scheduler and sampler are stock ComfyUI.\n\n- Transformer: `minimax_h3_fl2va_quantfunc_int4_r64_base.safetensors`, from [QuantFunc on ModelScope](https://modelscope.cn/models/QuantFunc/Minimax-H3-Quantfunc-4bit), in models/diffusion_models.\n- LoRA: `flex_fl2av_adapter-qf-bf16.safetensors` (QuantFuncNativeLoRA, strength 1.0, active), in models/loras.\n- Text encoder: `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`. Video VAE: `minimax_h3_video_vae_int8_convrot.safetensors`. Audio VAE: `minimax_h3_audio_vae_fp32.safetensors`, from [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3).\n- Saved canvas: 768x768, 124 frames.\n- Saved sampling: 6 total steps, lcm / ManualSigmas (1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0), attention int8.\n- Saved loader mode: sparse_attn fast, block_cache 0.0, quality_enhance on.\n- Saved seed: 42 (randomize).\n- First/last frames: both inputs are enabled and use `minimax_h3_fl2va_beach_reference.png`. Either anchor is optional; with neither, this is text-to-video.\n- **Single-stage vs Double-sampling (MiniMax-H3):** use **single-stage** for videos up to **480p**; for **above 480p** (e.g. 720p / 768p / 1080p), use the **double-sampling** workflow for the best balance of quality and speed.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: saved as `int8` here for sharp 6-step detail. Switch `attention_backend` to `fp16` for full-fidelity attention (slower, higher VRAM), or `auto` (`i4xi8`) for extra speed.\n- **`quality_enhance`**: enabled (`ON`) by default for best 6-step detail & motion stability (no model reload). Turning it `OFF` speeds up generation with some fine-detail loss — recommended `OFF` for calm dialogue / low-motion scenes, and `ON` for action / high-motion scenes.\n- **`sparse_attn`**: saved as `fast` here to pair with `int8` for fast generation. Switch `sparse_attn` to `balanced`, `quality`, or `off` for maximum 6-step detail (for high-res `> 480p` videos, prefer the double-sampling workflow; for maximum overall fidelity also consider the 8-step `r128` workflow).\n- **Caches (`block_cache` / `step_cache`)**: kept at `0.0` by default for cleanest 6-step output.\n\n---\n\n### 用法说明（中文）\n- 使用 `r64_base` 权重配合 `flex_fl2av_adapter-qf-bf16.safetensors`（strength 1.0）实现 6 步快速音视频生成；主干权重放 `models/diffusion_models`，LoRA 放 `models/loras`。\n- 首尾帧默认启用 `minimax_h3_fl2va_beach_reference.png`（均可单独禁用，全禁用时为文生音视频）；在 H3 条件节点中修改提示词、分辨率与帧数。\n- **MiniMax-H3 单采 vs 双采建议**：生成 **480p 及以内**视频可直接使用本**单采工作流**；生成 **480p 以上**（如 720p / 768p / 1080p）视频建议改用**双采工作流**，以平衡画质与生成性能。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：本工作流预置 **`int8`** 以兼顾 6 步细节清晰度与速度；追求最高无损画质可手动改为 **`fp16`**（速度较慢、显存略增），追求更高速度可改为 `auto`（`i4xi8`）。\n- **`quality_enhance`**：本工作流默认已**开启（`ON`）**以保障最佳 6 步细节与动态稳定（切换不重载模型）；关闭（`OFF`）可加速但细节会有损失，**建议文戏关闭、武戏开启**。\n- **`sparse_attn`**：本工作流预置 **`fast`** 配合 `int8` 提速；追求极致 6 步细节可调为 **`balanced`**、**`quality`** 或 **`off`**（生成 **480p 以上**高分视频推荐使用**双采工作流**，追求最高整体质量也可切换 8 步 `r128` 工作流）。\n- **缓存开关**：默认 `block_cache = 0.0`、`step_cache = 0.0`（关闭缓存，避免 6 步细节损失）。"
       ],
       "widgets_values_named": {
-        "text": "## QuantFunc MiniMax-H3 (Flex 6-step Single-Stage / Flex 6 步单采)\n\n### Usage (English)\nQuantFunc runs the H3 transformer with the Flex 6-step LoRA and joint video/audio sampling. CLIPLoader (type minimax), the VAEs, conditioning, scheduler and sampler are stock ComfyUI.\n\n- Transformer: `minimax_h3_fl2va_quantfunc_int4_r64_base.safetensors`, from [QuantFunc on ModelScope](https://modelscope.cn/models/QuantFunc/Minimax-H3-Quantfunc-4bit), in models/diffusion_models.\n- LoRA: `flex_fl2av_adapter-qf-bf16.safetensors` (QuantFuncNativeLoRA, strength 1.0, active), in models/loras.\n- Text encoder: `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`. Video VAE: `minimax_h3_video_vae_int8_convrot.safetensors`. Audio VAE: `minimax_h3_audio_vae_fp32.safetensors`, from [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3).\n- Saved canvas: 768x768, 124 frames.\n- Saved sampling: 6 total steps, res_multistep / simple, denoise 1, attention int8.\n- Saved loader mode: sparse_attn fast, block_cache 0.0, quality_enhance on.\n- Saved seed: 42 (randomize).\n- First/last frames: both inputs are enabled and use `minimax_h3_fl2va_beach_reference.png`. Either anchor is optional; with neither, this is text-to-video.\n- **Single-stage vs Double-sampling (MiniMax-H3):** use **single-stage** for videos up to **480p**; for **above 480p** (e.g. 720p / 768p / 1080p), use the **double-sampling** workflow for the best balance of quality and speed.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: saved as `int8` here for sharp 6-step detail. Switch `attention_backend` to `fp16` for full-fidelity attention (slower, higher VRAM), or `auto` (`i4xi8`) for extra speed.\n- **`quality_enhance`**: enabled (`ON`) by default for Flex 6-step single-stage quality stability.\n- **`sparse_attn`**: saved as `fast` here to pair with `int8` for fast generation. Switch `sparse_attn` to `balanced`, `quality`, or `off` for maximum 6-step detail (for high-res `> 480p` videos, prefer the double-sampling workflow; for maximum overall fidelity also consider the 8-step `r128` workflow).\n- **Caches (`block_cache` / `step_cache`)**: kept at `0.0` by default for cleanest 6-step output.\n\n---\n\n### 用法说明（中文）\n- 使用 `r64_base` 权重配合 `flex_fl2av_adapter-qf-bf16.safetensors`（strength 1.0）实现 6 步快速音视频生成；主干权重放 `models/diffusion_models`，LoRA 放 `models/loras`。\n- 首尾帧默认启用 `minimax_h3_fl2va_beach_reference.png`（均可单独禁用，全禁用时为文生音视频）；在 H3 条件节点中修改提示词、分辨率与帧数。\n- **MiniMax-H3 单采 vs 双采建议**：生成 **480p 及以内**视频可直接使用本**单采工作流**；生成 **480p 以上**（如 720p / 768p / 1080p）视频建议改用**双采工作流**，以平衡画质与生成性能。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：本工作流预置 **`int8`** 以兼顾 6 步细节清晰度与速度；追求最高无损画质可手动改为 **`fp16`**（速度较慢、显存略增），追求更高速度可改为 `auto`（`i4xi8`）。\n- **`quality_enhance`**：Flex 6 步单采默认已**开启（`ON`）**以保障 6 步画质稳定。\n- **`sparse_attn`**：本工作流预置 **`fast`** 配合 `int8` 提速；追求极致 6 步细节可调为 **`balanced`**、**`quality`** 或 **`off`**（生成 **480p 以上**高分视频推荐使用**双采工作流**，追求最高整体质量也可切换 8 步 `r128` 工作流）。\n- **缓存开关**：默认 `block_cache = 0.0`、`step_cache = 0.0`（关闭缓存，避免 6 步细节损失）。"
+        "text": "## QuantFunc MiniMax-H3 (Flex 6-step Single-Stage / Flex 6 步单采)\n\n### Usage (English)\nQuantFunc runs the H3 transformer with the Flex 6-step LoRA and joint video/audio sampling. CLIPLoader (type minimax), the VAEs, conditioning, scheduler and sampler are stock ComfyUI.\n\n- Transformer: `minimax_h3_fl2va_quantfunc_int4_r64_base.safetensors`, from [QuantFunc on ModelScope](https://modelscope.cn/models/QuantFunc/Minimax-H3-Quantfunc-4bit), in models/diffusion_models.\n- LoRA: `flex_fl2av_adapter-qf-bf16.safetensors` (QuantFuncNativeLoRA, strength 1.0, active), in models/loras.\n- Text encoder: `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`. Video VAE: `minimax_h3_video_vae_int8_convrot.safetensors`. Audio VAE: `minimax_h3_audio_vae_fp32.safetensors`, from [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3).\n- Saved canvas: 768x768, 124 frames.\n- Saved sampling: 6 total steps, lcm / ManualSigmas (1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0), attention int8.\n- Saved loader mode: sparse_attn fast, block_cache 0.0, quality_enhance on.\n- Saved seed: 42 (randomize).\n- First/last frames: both inputs are enabled and use `minimax_h3_fl2va_beach_reference.png`. Either anchor is optional; with neither, this is text-to-video.\n- **Single-stage vs Double-sampling (MiniMax-H3):** use **single-stage** for videos up to **480p**; for **above 480p** (e.g. 720p / 768p / 1080p), use the **double-sampling** workflow for the best balance of quality and speed.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: saved as `int8` here for sharp 6-step detail. Switch `attention_backend` to `fp16` for full-fidelity attention (slower, higher VRAM), or `auto` (`i4xi8`) for extra speed.\n- **`quality_enhance`**: enabled (`ON`) by default for best 6-step detail & motion stability (no model reload). Turning it `OFF` speeds up generation with some fine-detail loss — recommended `OFF` for calm dialogue / low-motion scenes, and `ON` for action / high-motion scenes.\n- **`sparse_attn`**: saved as `fast` here to pair with `int8` for fast generation. Switch `sparse_attn` to `balanced`, `quality`, or `off` for maximum 6-step detail (for high-res `> 480p` videos, prefer the double-sampling workflow; for maximum overall fidelity also consider the 8-step `r128` workflow).\n- **Caches (`block_cache` / `step_cache`)**: kept at `0.0` by default for cleanest 6-step output.\n\n---\n\n### 用法说明（中文）\n- 使用 `r64_base` 权重配合 `flex_fl2av_adapter-qf-bf16.safetensors`（strength 1.0）实现 6 步快速音视频生成；主干权重放 `models/diffusion_models`，LoRA 放 `models/loras`。\n- 首尾帧默认启用 `minimax_h3_fl2va_beach_reference.png`（均可单独禁用，全禁用时为文生音视频）；在 H3 条件节点中修改提示词、分辨率与帧数。\n- **MiniMax-H3 单采 vs 双采建议**：生成 **480p 及以内**视频可直接使用本**单采工作流**；生成 **480p 以上**（如 720p / 768p / 1080p）视频建议改用**双采工作流**，以平衡画质与生成性能。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：本工作流预置 **`int8`** 以兼顾 6 步细节清晰度与速度；追求最高无损画质可手动改为 **`fp16`**（速度较慢、显存略增），追求更高速度可改为 `auto`（`i4xi8`）。\n- **`quality_enhance`**：本工作流默认已**开启（`ON`）**以保障最佳 6 步细节与动态稳定（切换不重载模型）；关闭（`OFF`）可加速但细节会有损失，**建议文戏关闭、武戏开启**。\n- **`sparse_attn`**：本工作流预置 **`fast`** 配合 `int8` 提速；追求极致 6 步细节可调为 **`balanced`**、**`quality`** 或 **`off`**（生成 **480p 以上**高分视频推荐使用**双采工作流**，追求最高整体质量也可切换 8 步 `r128` 工作流）。\n- **缓存开关**：默认 `block_cache = 0.0`、`step_cache = 0.0`（关闭缓存，避免 6 步细节损失）。"
       },
       "color": "#432",
       "bgcolor": "#653"
@@ -563,15 +563,15 @@
         "Node name for S&R": "KSamplerSelect"
       },
       "widgets_values": [
-        "res_multistep"
+        "lcm"
       ],
       "widgets_values_named": {
-        "sampler_name": "res_multistep"
+        "sampler_name": "lcm"
       }
     },
     {
       "id": 12,
-      "type": "BasicScheduler",
+      "type": "ManualSigmas",
       "pos": [
         922.798828125,
         686
@@ -583,41 +583,7 @@
       "flags": {},
       "order": 11,
       "mode": 0,
-      "inputs": [
-        {
-          "localized_name": "模型",
-          "name": "model",
-          "type": "MODEL",
-          "link": 45
-        },
-        {
-          "localized_name": "调度器",
-          "name": "scheduler",
-          "type": "COMBO",
-          "widget": {
-            "name": "scheduler"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "步数",
-          "name": "steps",
-          "type": "INT",
-          "widget": {
-            "name": "steps"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "降噪",
-          "name": "denoise",
-          "type": "FLOAT",
-          "widget": {
-            "name": "denoise"
-          },
-          "link": null
-        }
-      ],
+      "inputs": [],
       "outputs": [
         {
           "localized_name": "Sigmas",
@@ -629,17 +595,13 @@
         }
       ],
       "properties": {
-        "Node name for S&R": "BasicScheduler"
+        "Node name for S&R": "ManualSigmas"
       },
       "widgets_values": [
-        "simple",
-        6,
-        1
+        "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0"
       ],
       "widgets_values_named": {
-        "scheduler": "simple",
-        "steps": 6,
-        "denoise": 1
+        "sigmas": "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0"
       }
     },
     {
@@ -1014,8 +976,7 @@
           "name": "MODEL",
           "type": "MODEL",
           "links": [
-            44,
-            45
+            44
           ]
         }
       ],
@@ -1290,14 +1251,6 @@
       29,
       0,
       10,
-      0,
-      "MODEL"
-    ],
-    [
-      45,
-      29,
-      0,
-      12,
       0,
       "MODEL"
     ],
