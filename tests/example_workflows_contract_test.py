@@ -909,11 +909,11 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
         if split.get("mode", 0) != 0:
             raise ValueError(f"{name}: SplitSigmas id={split['id']} must be active (mode=0)")
         spwv = split.get("widgets_values")
-        if not isinstance(spwv, list) or len(spwv) != 1 or not _is_strict_int(spwv[0]) or spwv[0] != 2:
-            raise ValueError(f"{name}: SplitSigmas step={spwv!r} must be strict int [2] (2+4)")
+        if not isinstance(spwv, list) or len(spwv) != 1 or not _is_strict_int(spwv[0]) or spwv[0] != 3:
+            raise ValueError(f"{name}: SplitSigmas step={spwv!r} must be strict int [3] (3+3)")
         spwvn = split.get("widgets_values_named")
-        if not isinstance(spwvn, dict) or set(spwvn) != {"step"} or not _is_strict_int(spwvn["step"]) or spwvn["step"] != 2:
-            raise ValueError(f"{name}: SplitSigmas widgets_values_named={spwvn!r} must be {{'step': 2}}")
+        if not isinstance(spwvn, dict) or set(spwvn) != {"step"} or not _is_strict_int(spwvn["step"]) or spwvn["step"] != 3:
+            raise ValueError(f"{name}: SplitSigmas widgets_values_named={spwvn!r} must be {{'step': 3}}")
         expected_sig_edges = {
             (sig_node["id"], 0, split["id"]),
             (split["id"], 0, 13),
@@ -1084,15 +1084,18 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
         spec["expected_note_qe"],
     ]
     if spec["double_sampling"]:
-        required_note.extend(["2+4", "Stage 1 runs 2 steps", "remaining 4 steps", "independent Stage 2 RandomNoise"])
+        required_note.extend(["3+3", "Stage 1 runs 3 steps", "remaining 3 steps", "跑 3 步", "剩余 3 步", "independent Stage 2 RandomNoise"])
     for token in required_note:
         if token not in note_text:
             raise ValueError(f"{name}: MarkdownNote id=1 missing {token!r}")
     for stale in (
         "8 total steps",
-        "3+3",
+        "2+4",
+        "Stage 1 runs 2 steps",
+        "remaining 4 steps",
         "remaining 5 steps",
-        "remaining 3 steps",
+        "跑 2 步",
+        "剩余 4 步",
         "res_multistep",
         "BasicScheduler",
         "quality_enhance off",
@@ -1306,6 +1309,13 @@ def _validate_docs_bilingual_and_guidance(doc_name, text):
             raise ValueError(f"{doc_name}: {h3_wf} row must document int8 + fast + quality_enhance on")
         if h3_wf in H3_FLEX_6STEP_SPECS and "`lcm` + `ManualSigmas`" not in row:
             raise ValueError(f"{doc_name}: {h3_wf} row must document `lcm` + `ManualSigmas`")
+        if h3_wf in H3_FLEX_6STEP_SPECS and H3_FLEX_6STEP_SPECS[h3_wf]["double_sampling"]:
+            if "3+3" not in row or "2+4" in row:
+                raise ValueError(f"{doc_name}: {h3_wf} row must document 3+3 split (not stale 2+4)")
+            if doc_name == "docs/USER_GUIDE.md" and (
+                "3 steps at 768x768" not in row or "3 steps at 1152x1152" not in row
+            ):
+                raise ValueError(f"{doc_name}: {h3_wf} row must document 3 steps at 768x768 and 3 steps at 1152x1152")
     if doc_name == "docs/USER_GUIDE.md":
         ltx_row = next((ln for ln in text.splitlines() if "`QuantFunc-LTX25-t2v.json`" in ln), "")
         if "`attention_backend` int8, `sparse_attn` fast" not in ltx_row:
@@ -2462,7 +2472,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
 
         # (#16) Double-sampling SplitSigmas & QuantFuncH3LatentUpscale
         for wf in flex_double:
-            for bad_split in (3, 1, 4, 2.0, True):
+            for bad_split in (2, 1, 4, 3.0, True):
                 with self.subTest(case="split_step", wf=wf, bad_split=bad_split):
                     def mut_split(doc, s=bad_split):
                         sp = next(n for n in doc["nodes"] if n["type"] == "SplitSigmas")
@@ -2474,7 +2484,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
 
             with self.subTest(case="split_wvn_drift", wf=wf):
                 def mut_split_wvn(doc):
-                    next(n for n in doc["nodes"] if n["type"] == "SplitSigmas")["widgets_values_named"] = {"step": 3}
+                    next(n for n in doc["nodes"] if n["type"] == "SplitSigmas")["widgets_values_named"] = {"step": 2}
 
                 with self.assertRaisesRegex(ValueError, "SplitSigmas"):
                     validate_workflow(wf, self._mutate_doc(wf, mut_split_wvn), self.schemas)
@@ -2788,7 +2798,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             spec = H3_FLEX_6STEP_SPECS[wf]
             stale_replacements = [
                 ("6 total steps", "8 total steps"),
-                ("6 total steps", "3+3"),
+                ("6 total steps", "2+4"),
                 ("lcm", "res_multistep"),
                 ("ManualSigmas", "BasicScheduler"),
                 (H3_FLEX_MANUAL_SIGMAS, "1.0, 0.5, 0.0"),
@@ -2806,10 +2816,13 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             ]
             if spec["double_sampling"]:
                 stale_replacements.extend([
-                    ("2+4", "3+5"),
-                    ("Stage 1 runs 2 steps", "Stage 1 runs 3 steps"),
-                    ("remaining 4 steps", "remaining 5 steps"),
-                    ("remaining 4 steps", "remaining 3 steps"),
+                    ("3+3", "3+5"),
+                    ("3+3", "2+4"),
+                    ("Stage 1 runs 3 steps", "Stage 1 runs 2 steps"),
+                    ("remaining 3 steps", "remaining 4 steps"),
+                    ("remaining 3 steps", "remaining 5 steps"),
+                    ("跑 3 步", "跑 2 步"),
+                    ("剩余 3 步", "剩余 4 步"),
                     ("independent Stage 2 RandomNoise", "shared RandomNoise"),
                 ])
             for old_s, new_s in stale_replacements:
@@ -2819,7 +2832,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
 
                     with self.assertRaisesRegex(ValueError, "MarkdownNote"):
                         validate_workflow(wf, self._mutate_doc(wf, mut_note), self.schemas)
-            for stale_tok in ("res_multistep", "BasicScheduler", "quality_enhance off"):
+            for stale_tok in ("2+4", "res_multistep", "BasicScheduler", "quality_enhance off"):
                 with self.subTest(case="note_stale_flex_append", wf=wf, stale=stale_tok):
                     with self.assertRaisesRegex(ValueError, "contains stale"):
                         validate_workflow(wf, self._mutate_doc(wf, lambda d, s=stale_tok: _sync_note(d, lambda t: t + f"\n{s}")), self.schemas)
@@ -3009,6 +3022,23 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                         )
                         with self.assertRaisesRegex(ValueError, h3_wf):
                             _validate_docs_bilingual_and_guidance(rel, mut)
+                    if H3_FLEX_6STEP_SPECS[h3_wf]["double_sampling"]:
+                        with self.subTest(doc=rel, flex_row_3plus3=h3_wf):
+                            mut = "\n".join(
+                                ln.replace("3+3", "2+4") if needle in ln else ln
+                                for ln in raw.splitlines()
+                            )
+                            with self.assertRaisesRegex(ValueError, "3\\+3"):
+                                _validate_docs_bilingual_and_guidance(rel, mut)
+                        if rel == "docs/USER_GUIDE.md":
+                            for old_st, new_st in (("3 steps at 768x768", "2 steps at 768x768"), ("3 steps at 1152x1152", "4 steps at 1152x1152")):
+                                with self.subTest(doc=rel, flex_row_steps=h3_wf, old=old_st):
+                                    mut = "\n".join(
+                                        ln.replace(old_st, new_st) if needle in ln else ln
+                                        for ln in raw.splitlines()
+                                    )
+                                    with self.assertRaisesRegex(ValueError, "3 steps at 768x768"):
+                                        _validate_docs_bilingual_and_guidance(rel, mut)
             if rel == "docs/USER_GUIDE.md":
                 with self.subTest(doc=rel, case="ltx25_row_missing_preset"):
                     mut = raw.replace("; `attention_backend` int8, `sparse_attn` fast", "", 1)
