@@ -48,7 +48,8 @@ EXPECTED_WORKFLOWS = {
     "QuantFunc-QwenImage21-t2i-transparent.json",
 }
 
-H3_FLEX_MANUAL_SIGMAS = "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0"
+H3_FLEX_SCHEDULER_TYPE = "QuantFuncH3FlexScheduler"
+H3_FLEX_DEFAULT_STEPS = "6"
 
 H3_STANDARD_8STEP_SPECS = {
     "QuantFunc-MiniMaxH3-fl2va.json": {
@@ -857,22 +858,26 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
             f"{name}: expected {expected_guiders} active BasicGuider nodes, got {len(active_guiders)}/{len(all_guiders)}"
         )
 
-    stale_scheds = [n for n in doc["nodes"] if n.get("type") == "BasicScheduler"]
+    stale_scheds = [n for n in doc["nodes"] if n.get("type") in ("BasicScheduler", "ManualSigmas")]
     if stale_scheds:
         raise ValueError(
-            f"{name}: Flex 6-step workflow must use ManualSigmas, not BasicScheduler (got ids {[n.get('id') for n in stale_scheds]!r})"
+            f"{name}: Flex 6-step workflow must use {H3_FLEX_SCHEDULER_TYPE}, not "
+            f"{sorted({n.get('type') for n in stale_scheds})!r} (got ids {[n.get('id') for n in stale_scheds]!r})"
         )
 
-    all_sigmas = [n for n in doc["nodes"] if n.get("type") == "ManualSigmas"]
+    all_sigmas = [n for n in doc["nodes"] if n.get("type") == H3_FLEX_SCHEDULER_TYPE]
     if len(all_sigmas) != 1:
-        raise ValueError(f"{name}: expected unique ManualSigmas, got {len(all_sigmas)}")
+        raise ValueError(f"{name}: expected unique {H3_FLEX_SCHEDULER_TYPE}, got {len(all_sigmas)}")
     sig_node = all_sigmas[0]
     if sig_node.get("mode", 0) != 0:
-        raise ValueError(f"{name}: ManualSigmas id={sig_node['id']} must be active (mode=0)")
-    if sig_node.get("inputs"):
-        raise ValueError(f"{name}: ManualSigmas id={sig_node['id']} must have empty inputs, got {sig_node.get('inputs')!r}")
+        raise ValueError(f"{name}: {H3_FLEX_SCHEDULER_TYPE} id={sig_node['id']} must be active (mode=0)")
+    sig_inputs = sig_node.get("inputs") or []
+    if len(sig_inputs) != 1 or sig_inputs[0].get("name") != "model" or sig_inputs[0].get("type") != "MODEL":
+        raise ValueError(
+            f"{name}: {H3_FLEX_SCHEDULER_TYPE} id={sig_node['id']} must have single MODEL input 'model', got {sig_inputs!r}"
+        )
 
-    for consumer in active_guiders:
+    for consumer in active_guiders + [sig_node]:
         cid = consumer["id"]
         in_srcs = [src for src, dst in model_edges if dst == cid]
         if in_srcs != [lora_id]:
@@ -882,11 +887,15 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
             )
 
     swv = sig_node.get("widgets_values")
-    if not isinstance(swv, list) or len(swv) != 1 or swv[0] != H3_FLEX_MANUAL_SIGMAS:
-        raise ValueError(f"{name}: ManualSigmas widgets_values={swv!r} != [{H3_FLEX_MANUAL_SIGMAS!r}]")
+    if not isinstance(swv, list) or len(swv) != 1 or swv[0] != H3_FLEX_DEFAULT_STEPS:
+        raise ValueError(
+            f"{name}: {H3_FLEX_SCHEDULER_TYPE} widgets_values={swv!r} != [{H3_FLEX_DEFAULT_STEPS!r}]"
+        )
     swvn = sig_node.get("widgets_values_named")
-    if not isinstance(swvn, dict) or set(swvn) != {"sigmas"} or swvn["sigmas"] != H3_FLEX_MANUAL_SIGMAS:
-        raise ValueError(f"{name}: ManualSigmas widgets_values_named={swvn!r} out of sync with {swv!r}")
+    if not isinstance(swvn, dict) or set(swvn) != {"steps"} or swvn["steps"] != H3_FLEX_DEFAULT_STEPS:
+        raise ValueError(
+            f"{name}: {H3_FLEX_SCHEDULER_TYPE} widgets_values_named={swvn!r} out of sync with {swv!r}"
+        )
 
     splits = [n for n in doc["nodes"] if n.get("type") == "SplitSigmas"]
     upscales = [n for n in doc["nodes"] if n.get("type") == "QuantFuncH3LatentUpscale"]
@@ -900,7 +909,7 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
         scas = [n for n in doc["nodes"] if n.get("type") == "SamplerCustomAdvanced"]
         if len(scas) != 1 or sigmas_edges != {(sig_node["id"], 0, scas[0]["id"])}:
             raise ValueError(
-                f"{name}: single-sampling ManualSigmas SIGMAS wiring mismatch (got {sorted(sigmas_edges)!r})"
+                f"{name}: single-sampling {H3_FLEX_SCHEDULER_TYPE} SIGMAS wiring mismatch (got {sorted(sigmas_edges)!r})"
             )
     else:
         if len(splits) != 1:
@@ -921,7 +930,7 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
         }
         if sigmas_edges != expected_sig_edges:
             raise ValueError(
-                f"{name}: double-sampling ManualSigmas -> SplitSigmas -> Stage 1/2 SIGMAS wiring mismatch "
+                f"{name}: double-sampling {H3_FLEX_SCHEDULER_TYPE} -> SplitSigmas -> Stage 1/2 SIGMAS wiring mismatch "
                 f"(got {sorted(sigmas_edges)!r}, expected {sorted(expected_sig_edges)!r})"
             )
 
@@ -1078,8 +1087,8 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
         spec["lora"],
         "6 total steps",
         "lcm",
-        "ManualSigmas",
-        H3_FLEX_MANUAL_SIGMAS,
+        H3_FLEX_SCHEDULER_TYPE,
+        "6 / 7 / 8 / 9 / 10",
         spec["expected_note_mode"],
         spec["expected_note_qe"],
     ]
@@ -1098,6 +1107,7 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
         "剩余 3 步",
         "res_multistep",
         "BasicScheduler",
+        "ManualSigmas",
         "quality_enhance off",
     ):
         if stale in note_text:
@@ -1310,8 +1320,11 @@ def _validate_docs_bilingual_and_guidance(doc_name, text):
         row = next((ln for ln in text.splitlines() if needle in ln), "")
         if "`attention_backend` int8, `sparse_attn` fast, `quality_enhance` on" not in row:
             raise ValueError(f"{doc_name}: {h3_wf} row must document int8 + fast + quality_enhance on")
-        if h3_wf in H3_FLEX_6STEP_SPECS and "`lcm` + `ManualSigmas`" not in row:
-            raise ValueError(f"{doc_name}: {h3_wf} row must document `lcm` + `ManualSigmas`")
+        if h3_wf in H3_FLEX_6STEP_SPECS:
+            if "`lcm` + `QuantFuncH3FlexScheduler`" not in row or "6/7/8/9/10" not in row or "ManualSigmas" in row:
+                raise ValueError(
+                    f"{doc_name}: {h3_wf} row must document `lcm` + `QuantFuncH3FlexScheduler` with 6/7/8/9/10 (not stale ManualSigmas)"
+                )
         if h3_wf in H3_FLEX_6STEP_SPECS and H3_FLEX_6STEP_SPECS[h3_wf]["double_sampling"]:
             if "2+4" not in row or "3+3" in row:
                 raise ValueError(f"{doc_name}: {h3_wf} row must document 2+4 split (not stale 3+3)")
@@ -2376,69 +2389,117 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "bypass|wire.*QuantFuncNativeLoRA|MODEL"):
                     validate_workflow(wf, self._mutate_doc(wf, mut_indirect_after_lora), self.schemas)
 
-        # (#15) ManualSigmas missing/duplicate/bypassed/non-empty inputs/wrong sigmas/wvn drift & stale BasicScheduler rejected
+        # (#15) QuantFuncH3FlexScheduler missing/duplicate/bypassed/bad steps/wvn drift/wrong model wire & stale ManualSigmas/BasicScheduler rejected
         wf_sched = "QuantFunc-MiniMaxH3-fl2va-flex-6step.json"
-        for bad_sigmas in (
-            "1.0, 0.5, 0.0",
-            "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.0",
-            "",
-        ):
-            with self.subTest(case="manual_sigmas_value", bad_sigmas=bad_sigmas):
-                def mut_sigmas_val(doc, s=bad_sigmas):
-                    ms = next(n for n in doc["nodes"] if n["type"] == "ManualSigmas")
+        for bad_steps in ("5", "7", "10", "11", 6, ""):
+            with self.subTest(case="flex_sched_steps", bad_steps=bad_steps):
+                def mut_sched_steps(doc, s=bad_steps):
+                    ms = next(n for n in doc["nodes"] if n["type"] == H3_FLEX_SCHEDULER_TYPE)
                     ms["widgets_values"] = [s]
-                    ms["widgets_values_named"] = {"sigmas": s}
+                    ms["widgets_values_named"] = {"steps": s}
 
-                with self.assertRaisesRegex(ValueError, "ManualSigmas"):
-                    validate_workflow(wf_sched, self._mutate_doc(wf_sched, mut_sigmas_val), self.schemas)
+                with self.assertRaisesRegex(ValueError, H3_FLEX_SCHEDULER_TYPE):
+                    validate_workflow(wf_sched, self._mutate_doc(wf_sched, mut_sched_steps), self.schemas)
 
         for mut_fn in (
-            lambda doc: next(n for n in doc["nodes"] if n["type"] == "ManualSigmas").__setitem__("mode", 4),
-            lambda doc: next(n for n in doc["nodes"] if n["type"] == "ManualSigmas").__setitem__(
-                "inputs", [{"name": "model", "type": "MODEL", "link": None}]
-            ),
-            lambda doc: next(n for n in doc["nodes"] if n["type"] == "ManualSigmas")["widgets_values_named"].__setitem__(
-                "sigmas", "1.0, 0.5, 0.0"
+            lambda doc: next(n for n in doc["nodes"] if n["type"] == H3_FLEX_SCHEDULER_TYPE).__setitem__("mode", 4),
+            lambda doc: next(n for n in doc["nodes"] if n["type"] == H3_FLEX_SCHEDULER_TYPE).__setitem__(
+                "widgets_values_named", {"steps": "8"}
             ),
         ):
-            with self.subTest(case="manual_sigmas_param_or_bypass"):
-                with self.assertRaisesRegex(ValueError, "ManualSigmas"):
+            with self.subTest(case="flex_sched_param_or_bypass"):
+                with self.assertRaisesRegex(ValueError, H3_FLEX_SCHEDULER_TYPE):
                     validate_workflow(wf_sched, self._mutate_doc(wf_sched, mut_fn), self.schemas)
 
-        with self.subTest(case="manual_sigmas_delete"):
+        for bad_inp_case, bad_inputs_fn in (
+            ("empty_inputs", lambda inp0: []),
+            ("extra_input", lambda inp0: [inp0, {"name": "extra", "type": "INT", "link": None}]),
+            ("wrong_name", lambda inp0: [{"name": "conditioning", "type": "MODEL", "link": inp0["link"]}]),
+            ("wrong_type", lambda inp0: [{"name": "model", "type": "SIGMAS", "link": None}]),
+        ):
+            with self.subTest(case=f"flex_sched_inputs_{bad_inp_case}"):
+                def mut_sched_inputs(doc, fn=bad_inputs_fn):
+                    ms = next(n for n in doc["nodes"] if n["type"] == H3_FLEX_SCHEDULER_TYPE)
+                    old_inp = ms["inputs"][0]
+                    new_inputs = fn(old_inp)
+                    ms["inputs"] = new_inputs
+                    if not new_inputs or new_inputs[0].get("link") is None:
+                        old_lid = old_inp["link"]
+                        for n in doc["nodes"]:
+                            for out in n.get("outputs") or []:
+                                out["links"] = [x for x in (out.get("links") or []) if x != old_lid]
+                        doc["links"] = [l for l in doc["links"] if l[0] != old_lid]
+
+                with self.assertRaisesRegex(ValueError, "single MODEL input 'model'"):
+                    validate_workflow(wf_sched, self._mutate_doc(wf_sched, mut_sched_inputs), self.schemas)
+
+        with self.subTest(case="flex_sched_disconnected_model_wire"):
+            def mut_sched_disconnect(doc):
+                ms = next(n for n in doc["nodes"] if n["type"] == H3_FLEX_SCHEDULER_TYPE)
+                old_lid = ms["inputs"][0]["link"]
+                ms["inputs"][0]["link"] = None
+                for n in doc["nodes"]:
+                    for out in n.get("outputs") or []:
+                        out["links"] = [x for x in (out.get("links") or []) if x != old_lid]
+                doc["links"] = [l for l in doc["links"] if l[0] != old_lid]
+
+            with self.assertRaisesRegex(ValueError, "QuantFuncNativeLoRA|MODEL"):
+                validate_workflow(wf_sched, self._mutate_doc(wf_sched, mut_sched_disconnect), self.schemas)
+
+        with self.subTest(case="flex_sched_bypass_lora_model_wire"):
+            def mut_sched_direct_loader(doc):
+                loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")
+                lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
+                ms = next(n for n in doc["nodes"] if n["type"] == H3_FLEX_SCHEDULER_TYPE)
+                mlid = ms["inputs"][0]["link"]
+                lora["outputs"][0]["links"] = [x for x in lora["outputs"][0]["links"] if x != mlid]
+                loader["outputs"][0]["links"].append(mlid)
+                for l in doc["links"]:
+                    if l[0] == mlid:
+                        l[1] = loader["id"]
+
+            with self.assertRaisesRegex(ValueError, "QuantFuncNativeLoRA|MODEL"):
+                validate_workflow(wf_sched, self._mutate_doc(wf_sched, mut_sched_direct_loader), self.schemas)
+
+        with self.subTest(case="flex_sched_delete"):
             def mut_del_ms(doc):
-                ms = next(n for n in doc["nodes"] if n["type"] == "ManualSigmas")
+                ms = next(n for n in doc["nodes"] if n["type"] == H3_FLEX_SCHEDULER_TYPE)
                 sid = ms["id"]
+                in_lid = ms["inputs"][0]["link"]
                 out_lids = set(ms["outputs"][0]["links"])
                 doc["nodes"] = [n for n in doc["nodes"] if n["id"] != sid]
                 for n in doc["nodes"]:
+                    for out in n.get("outputs") or []:
+                        out["links"] = [x for x in (out.get("links") or []) if x != in_lid]
                     for inp in n.get("inputs") or []:
                         if inp.get("link") in out_lids:
                             inp["link"] = None
-                doc["links"] = [l for l in doc["links"] if l[0] not in out_lids]
+                doc["links"] = [l for l in doc["links"] if l[0] != in_lid and l[0] not in out_lids]
 
-            with self.assertRaisesRegex(ValueError, "ManualSigmas"):
+            with self.assertRaisesRegex(ValueError, H3_FLEX_SCHEDULER_TYPE):
                 validate_workflow(wf_sched, self._mutate_doc(wf_sched, mut_del_ms), self.schemas)
 
-        with self.subTest(case="manual_sigmas_duplicate"):
+        with self.subTest(case="flex_sched_duplicate"):
             def mut_dup_ms(doc):
-                ms = next(n for n in doc["nodes"] if n["type"] == "ManualSigmas")
+                ms = next(n for n in doc["nodes"] if n["type"] == H3_FLEX_SCHEDULER_TYPE)
+                lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
                 sca = next(n for n in doc["nodes"] if n["type"] == "SamplerCustomAdvanced")
                 old_lid = next(inp["link"] for inp in sca["inputs"] if inp.get("name") == "sigmas")
                 nid = doc["last_node_id"] + 1
-                lid = doc["last_link_id"] + 1
+                lid_sig = doc["last_link_id"] + 1
+                lid_mod = lid_sig + 1
                 m2 = copy.deepcopy(ms)
                 m2["id"] = nid
-                m2["outputs"][0]["links"] = [lid]
+                m2["inputs"][0]["link"] = lid_mod
+                m2["outputs"][0]["links"] = [lid_sig]
                 doc["nodes"].append(m2)
+                lora["outputs"][0]["links"].append(lid_mod)
                 for inp in sca["inputs"]:
                     if inp.get("name") == "sigmas":
-                        inp["link"] = lid
+                        inp["link"] = lid_sig
                 ms["outputs"][0]["links"] = [old_lid]
-                doc["links"].append([lid, nid, 0, sca["id"], 3, "SIGMAS"])
-                doc["last_node_id"] = nid
-                doc["last_link_id"] = lid
-                # Keep ms non-orphan by linking it to an extra dummy SplitSigmas consumer
+                doc["links"].append([lid_sig, nid, 0, sca["id"], 3, "SIGMAS"])
+                doc["links"].append([lid_mod, lora["id"], 0, nid, 0, "MODEL"])
                 nid2 = nid + 1
                 doc["nodes"].append({
                     "id": nid2,
@@ -2453,25 +2514,31 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                         l[3] = nid2
                         l[4] = 0
                 doc["last_node_id"] = nid2
+                doc["last_link_id"] = lid_mod
 
-            with self.assertRaisesRegex(ValueError, "ManualSigmas"):
+            with self.assertRaisesRegex(ValueError, H3_FLEX_SCHEDULER_TYPE):
                 validate_workflow(wf_sched, self._mutate_doc(wf_sched, mut_dup_ms), self.schemas)
 
-        with self.subTest(case="stale_basic_scheduler_rejected"):
-            def mut_inject_bs(doc):
-                ms = next(n for n in doc["nodes"] if n["type"] == "ManualSigmas")
-                lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
-                lid = doc["last_link_id"] + 1
-                ms["type"] = "BasicScheduler"
-                ms["inputs"] = [{"name": "model", "type": "MODEL", "link": lid}]
-                ms["widgets_values"] = ["simple", 6, 1]
-                ms["widgets_values_named"] = {"scheduler": "simple", "steps": 6, "denoise": 1}
-                lora["outputs"][0]["links"].append(lid)
-                doc["links"].append([lid, lora["id"], 0, ms["id"], 0, "MODEL"])
-                doc["last_link_id"] = lid
+        for stale_cls in ("BasicScheduler", "ManualSigmas"):
+            with self.subTest(case="stale_sched_rejected", stale_cls=stale_cls):
+                def mut_inject_stale(doc, cls=stale_cls):
+                    ms = next(n for n in doc["nodes"] if n["type"] == H3_FLEX_SCHEDULER_TYPE)
+                    ms["type"] = cls
+                    if cls == "ManualSigmas":
+                        in_lid = ms["inputs"][0]["link"]
+                        ms["inputs"] = []
+                        ms["widgets_values"] = ["1.0, 0.5, 0.0"]
+                        ms["widgets_values_named"] = {"sigmas": "1.0, 0.5, 0.0"}
+                        for n in doc["nodes"]:
+                            for out in n.get("outputs") or []:
+                                out["links"] = [x for x in (out.get("links") or []) if x != in_lid]
+                        doc["links"] = [l for l in doc["links"] if l[0] != in_lid]
+                    else:
+                        ms["widgets_values"] = ["simple", 6, 1]
+                        ms["widgets_values_named"] = {"scheduler": "simple", "steps": 6, "denoise": 1}
 
-            with self.assertRaisesRegex(ValueError, "BasicScheduler"):
-                validate_workflow(wf_sched, self._mutate_doc(wf_sched, mut_inject_bs), self.schemas)
+                with self.assertRaisesRegex(ValueError, stale_cls):
+                    validate_workflow(wf_sched, self._mutate_doc(wf_sched, mut_inject_stale), self.schemas)
 
         # (#16) Double-sampling SplitSigmas & QuantFuncH3LatentUpscale
         for wf in flex_double:
@@ -2502,7 +2569,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             with self.subTest(case="split_delete", wf=wf):
                 def mut_split_delete(doc):
                     sp = next(n for n in doc["nodes"] if n["type"] == "SplitSigmas")
-                    sched = next(n for n in doc["nodes"] if n["type"] == "ManualSigmas")
+                    sched = next(n for n in doc["nodes"] if n["type"] == H3_FLEX_SCHEDULER_TYPE)
                     in_lid = sp["inputs"][0]["link"]
                     out_lids = [lid for out in sp["outputs"] for lid in (out.get("links") or [])]
                     doc["nodes"] = [n for n in doc["nodes"] if n["id"] != sp["id"]]
@@ -2518,7 +2585,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
 
             with self.subTest(case="sigmas_bypass_split_stage1_rejected", wf=wf):
                 def mut_bypass_split_s1(doc):
-                    ms = next(n for n in doc["nodes"] if n["type"] == "ManualSigmas")
+                    ms = next(n for n in doc["nodes"] if n["type"] == H3_FLEX_SCHEDULER_TYPE)
                     sp = next(n for n in doc["nodes"] if n["type"] == "SplitSigmas")
                     s1_sca = next(n for n in doc["nodes"] if n["type"] == "SamplerCustomAdvanced" and n["id"] == 13)
                     s1_sig_lid = next(inp["link"] for inp in s1_sca["inputs"] if inp.get("name") == "sigmas")
@@ -2643,7 +2710,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         for wf in flex_single:
             with self.subTest(case="single_forbids_split", wf=wf):
                 def inject_split(doc):
-                    sched = next(n for n in doc["nodes"] if n["type"] == "ManualSigmas")
+                    sched = next(n for n in doc["nodes"] if n["type"] == H3_FLEX_SCHEDULER_TYPE)
                     sig_lid = sched["outputs"][0]["links"][0]
                     nid = doc["last_node_id"] + 1
                     lid = doc["last_link_id"] + 1
@@ -2671,7 +2738,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
 
             with self.subTest(case="single_sigmas_indirect_rejected", wf=wf):
                 def inject_flip_sigmas(doc):
-                    ms = next(n for n in doc["nodes"] if n["type"] == "ManualSigmas")
+                    ms = next(n for n in doc["nodes"] if n["type"] == H3_FLEX_SCHEDULER_TYPE)
                     sig_lid = ms["outputs"][0]["links"][0]
                     nid = doc["last_node_id"] + 1
                     lid = doc["last_link_id"] + 1
@@ -2803,8 +2870,8 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 ("6 total steps", "8 total steps"),
                 ("6 total steps", "3+3"),
                 ("lcm", "res_multistep"),
-                ("ManualSigmas", "BasicScheduler"),
-                (H3_FLEX_MANUAL_SIGMAS, "1.0, 0.5, 0.0"),
+                (H3_FLEX_SCHEDULER_TYPE, "BasicScheduler"),
+                ("6 / 7 / 8 / 9 / 10", "1.0, 0.5, 0.0"),
                 (spec["transformer"], "minimax_h3_fl2va_4step_quantfunc_int4_r128.safetensors"),
                 (spec["lora"], "other_lora.safetensors"),
                 (spec["expected_note_mode"], "sparse_attn balanced"),
@@ -2835,7 +2902,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
 
                     with self.assertRaisesRegex(ValueError, "MarkdownNote"):
                         validate_workflow(wf, self._mutate_doc(wf, mut_note), self.schemas)
-            for stale_tok in ("3+3", "res_multistep", "BasicScheduler", "quality_enhance off"):
+            for stale_tok in ("3+3", "res_multistep", "BasicScheduler", "ManualSigmas", "quality_enhance off"):
                 with self.subTest(case="note_stale_flex_append", wf=wf, stale=stale_tok):
                     with self.assertRaisesRegex(ValueError, "contains stale"):
                         validate_workflow(wf, self._mutate_doc(wf, lambda d, s=stale_tok: _sync_note(d, lambda t: t + f"\n{s}")), self.schemas)
@@ -3038,13 +3105,18 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, h3_wf):
                         _validate_docs_bilingual_and_guidance(rel, mut)
                 if h3_wf in H3_FLEX_6STEP_SPECS:
-                    with self.subTest(doc=rel, flex_row_lcm=h3_wf):
-                        mut = "\n".join(
-                            ln.replace("`lcm` + `ManualSigmas`", "`res_multistep`") if needle in ln else ln
-                            for ln in raw.splitlines()
-                        )
-                        with self.assertRaisesRegex(ValueError, h3_wf):
-                            _validate_docs_bilingual_and_guidance(rel, mut)
+                    for doc_case, old_s, new_s in (
+                        ("flex_row_lcm", "`lcm` + `QuantFuncH3FlexScheduler`", "`res_multistep`"),
+                        ("flex_row_range", "6/7/8/9/10", "6/8"),
+                        ("flex_row_stale_manual", "6/7/8/9/10 dropdown", "6/7/8/9/10 dropdown (ManualSigmas)"),
+                    ):
+                        with self.subTest(doc=rel, case=doc_case, h3_wf=h3_wf):
+                            mut = "\n".join(
+                                ln.replace(old_s, new_s) if needle in ln else ln
+                                for ln in raw.splitlines()
+                            )
+                            with self.assertRaisesRegex(ValueError, h3_wf):
+                                _validate_docs_bilingual_and_guidance(rel, mut)
                     if H3_FLEX_6STEP_SPECS[h3_wf]["double_sampling"]:
                         with self.subTest(doc=rel, flex_row_2plus4=h3_wf):
                             mut = "\n".join(
