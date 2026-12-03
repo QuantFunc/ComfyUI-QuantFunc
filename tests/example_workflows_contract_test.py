@@ -1198,6 +1198,14 @@ _H3_QE_SCENE_TOKENS = (
     "武戏",
 )
 _H3_QE_STALE_DEFAULT_OFF_TOKENS = ("`OFF` (default)", "默认关闭")
+_H3_REF2VA_COMBAT_TOKENS = (
+    "combat / fighting scenes",
+    "set `sparse_attn` to `off`",
+    "balance speed vs. quality",
+    "打斗场景",
+    "稀疏注意力（`sparse_attn`）调到 **`off`**",
+    "自行测试与平衡",
+)
 _DOCS_REQUIRED_TOKENS = (
     "480p",
     "single-stage",
@@ -1264,6 +1272,12 @@ def _validate_bilingual_usage_and_quality_notes(name, doc, loaders):
                 raise ValueError(
                     f"{name}: MiniMax-H3 MarkdownNote id=1 missing quality_enhance scene guidance {qe_tok!r}"
                 )
+        if name.startswith("QuantFunc-MiniMaxH3-ref2va"):
+            for combat_tok in _H3_REF2VA_COMBAT_TOKENS:
+                if combat_tok not in text:
+                    raise ValueError(
+                        f"{name}: MiniMax-H3 Ref2VA MarkdownNote id=1 missing combat sparse_attn off guidance {combat_tok!r}"
+                    )
 
 
 def _validate_docs_bilingual_and_guidance(doc_name, text):
@@ -2915,6 +2929,18 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 with self.subTest(wf=h3_wf, stale_default_off=stale_off):
                     with self.assertRaisesRegex(ValueError, "stale default-off wording"):
                         validate_workflow(h3_wf, self._mutate_doc(h3_wf, lambda d, s=stale_off: _append_note(d, f"\n{s}")), self.schemas)
+
+        # 5b. All 4/4 Ref2VA combat/fighting sparse_attn=off tokens across all 4 Ref2VA variants
+        for ref_wf in (
+            "QuantFunc-MiniMaxH3-ref2va.json",
+            "QuantFunc-MiniMaxH3-ref2va-double-sampling.json",
+            "QuantFunc-MiniMaxH3-ref2va-flex-6step.json",
+            "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json",
+        ):
+            for combat_tok in _H3_REF2VA_COMBAT_TOKENS:
+                with self.subTest(wf=ref_wf, stripped_combat=combat_tok):
+                    with self.assertRaisesRegex(ValueError, "combat sparse_attn off guidance"):
+                        validate_workflow(ref_wf, self._mutate_doc(ref_wf, lambda d, t=combat_tok: _replace_note(d, t, "REMOVED")), self.schemas)
 
         # 6. NOTE_PARTS inner-vocab canary rejected across ALL 4 model families (without spelling banned words)
         with mock.patch.object(bt, "NOTE_PARTS", bt.NOTE_PARTS | {bt.h("zqvcanary")}):
