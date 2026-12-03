@@ -52,14 +52,18 @@ Reference images included with the example workflows.
 
 | Workflow | Use |
 |---|---|
-| [FL2VA](example_workflows/QuantFunc-MiniMaxH3-fl2va.json) | First/last-frame video with audio |
-| [FL2VA · double sampling](example_workflows/QuantFunc-MiniMaxH3-fl2va-double-sampling.json) | Two-stage generation and latent upscale; image inputs are bypassed by default |
-| [Ref2VA](example_workflows/QuantFunc-MiniMaxH3-ref2va.json) | Reference-image video with audio |
-| [Ref2VA · double sampling](example_workflows/QuantFunc-MiniMaxH3-ref2va-double-sampling.json) | Reference-image generation with two-stage sampling and latent upscale |
-| [FL2VA · Flex 6-step](example_workflows/QuantFunc-MiniMaxH3-fl2va-flex-6step.json) | First/last-frame video with audio (`r64_base` + `flex_bf16` LoRA, 6 steps, `sparse_attn` off) |
-| [FL2VA · Flex 6-step · double sampling](example_workflows/QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json) | Two-stage 2+4 generation and 1.5x latent upscale (`r64_base` + `flex_bf16` LoRA, `sparse_attn` balanced); image inputs are bypassed by default |
-| [Ref2VA · Flex 6-step](example_workflows/QuantFunc-MiniMaxH3-ref2va-flex-6step.json) | Reference-image video with audio (`r64_base` + `flex_bf16` LoRA, 6 steps, `sparse_attn` off) |
-| [Ref2VA · Flex 6-step · double sampling](example_workflows/QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json) | Reference-image two-stage 2+4 generation and 1.5x latent upscale (`r64_base` + `flex_bf16` LoRA, `sparse_attn` balanced) |
+| [FL2VA](example_workflows/QuantFunc-MiniMaxH3-fl2va.json) | First/last-frame video with audio (8 steps, `attention_backend` int8, `sparse_attn` fast, `quality_enhance` on; recommended for `<= 480p`) |
+| [FL2VA · double sampling](example_workflows/QuantFunc-MiniMaxH3-fl2va-double-sampling.json) | Two-stage 3+5 generation and 1.5x latent upscale (`attention_backend` int8, `sparse_attn` fast; recommended for `> 480p`); image inputs are bypassed by default |
+| [Ref2VA](example_workflows/QuantFunc-MiniMaxH3-ref2va.json) | Reference-image video with audio (8 steps, `attention_backend` int8, `sparse_attn` fast, `quality_enhance` on; recommended for `<= 480p`) |
+| [Ref2VA · double sampling](example_workflows/QuantFunc-MiniMaxH3-ref2va-double-sampling.json) | Reference-image two-stage 3+5 generation and 1.5x latent upscale (`attention_backend` int8, `sparse_attn` fast; recommended for `> 480p`) |
+| [FL2VA · Flex 6-step](example_workflows/QuantFunc-MiniMaxH3-fl2va-flex-6step.json) | First/last-frame video with audio (`r64_base` + `flex_bf16` LoRA, 6 steps, `sparse_attn` off, `quality_enhance` on; recommended for `<= 480p`) |
+| [FL2VA · Flex 6-step · double sampling](example_workflows/QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json) | Two-stage 2+4 generation and 1.5x latent upscale (`r64_base` + `flex_bf16` LoRA, `attention_backend` int8, `sparse_attn` fast; recommended for `> 480p`); image inputs are bypassed by default |
+| [Ref2VA · Flex 6-step](example_workflows/QuantFunc-MiniMaxH3-ref2va-flex-6step.json) | Reference-image video with audio (`r64_base` + `flex_bf16` LoRA, 6 steps, `sparse_attn` off, `quality_enhance` on; recommended for `<= 480p`) |
+| [Ref2VA · Flex 6-step · double sampling](example_workflows/QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json) | Reference-image two-stage 2+4 generation and 1.5x latent upscale (`r64_base` + `flex_bf16` LoRA, `attention_backend` int8, `sparse_attn` fast; recommended for `> 480p`) |
+
+> **MiniMax-H3 Tip / 使用建议:**
+> - **English:** Use **single-stage** workflows for MiniMax-H3 videos up to **480p**; for **above 480p** (e.g. 720p / 768p / 1080p), use **double-sampling** workflows for the best balance of quality and speed. For highest quality across all workflows, switch `attention_backend` to `int8` or `fp16`, turn `quality_enhance` ON, set `sparse_attn` to `quality` or `off`, and on video loaders (`LTX-2.5` / `MiniMax-H3`) disable `block_cache` and `step_cache` (`0`). Every shipped workflow embeds a bilingual (EN/中文) usage and best-quality note.
+> - **中文：** MiniMax-H3 生成 **480p 及以内**视频推荐使用**单采**工作流；生成 **480p 以上**（如 720p / 768p / 1080p）视频推荐使用**双采**工作流以平衡画质与性能。各工作流追求最佳画质时，可将 `attention_backend` 手动调整为 `int8` 或 `fp16`，开启 `quality_enhance`，将 `sparse_attn` 调为 `quality` 或 `off`，并在视频加载器（`LTX-2.5` / `MiniMax-H3`）上将 `block_cache` / `step_cache` 设为 `0` 关闭。所有内置工作流均自带中英文用法与最佳画质调优说明。
 
 [All example workflows →](example_workflows/)
 

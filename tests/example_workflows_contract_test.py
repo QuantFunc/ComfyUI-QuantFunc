@@ -18,10 +18,14 @@ from pathlib import Path
 import re
 import sys
 import unittest
+from unittest import mock
 
-PLUGIN = Path(__file__).resolve().parents[1]
+TESTS_DIR = Path(__file__).resolve().parent
+PLUGIN = TESTS_DIR.parent
 WORKFLOW_DIR = PLUGIN / "example_workflows"
 sys.path.insert(0, str(PLUGIN))
+sys.path.insert(0, str(TESTS_DIR))
+import _banned_terms as bt  # noqa: E402
 from qf_file_hints import name_matches_hints  # noqa: E402
 import qf_sol  # noqa: E402
 
@@ -44,54 +48,121 @@ EXPECTED_WORKFLOWS = {
     "QuantFunc-QwenImage21-t2i-transparent.json",
 }
 
+H3_STANDARD_8STEP_SPECS = {
+    "QuantFunc-MiniMaxH3-fl2va.json": {
+        "attention_backend": "int8",
+        "sparse_attn": "fast",
+        "quality_enhance": True,
+        "step_cache": 0.0,
+        "block_cache": 0.03,
+        "audio_enhance": False,
+        "pinned_memory": True,
+        "expected_note_attn": "attention int8.",
+        "expected_note_mode": "sparse_attn fast",
+        "expected_note_qe": "quality_enhance on",
+    },
+    "QuantFunc-MiniMaxH3-fl2va-double-sampling.json": {
+        "attention_backend": "int8",
+        "sparse_attn": "fast",
+        "quality_enhance": False,
+        "step_cache": 0.0,
+        "block_cache": 0.0,
+        "audio_enhance": False,
+        "pinned_memory": True,
+        "expected_note_attn": "attention int8.",
+        "expected_note_mode": "sparse_attn fast",
+        "expected_note_qe": "quality_enhance off",
+    },
+    "QuantFunc-MiniMaxH3-ref2va.json": {
+        "attention_backend": "int8",
+        "sparse_attn": "fast",
+        "quality_enhance": True,
+        "step_cache": 0.0,
+        "block_cache": 0.03,
+        "audio_enhance": False,
+        "pinned_memory": True,
+        "expected_note_attn": "attention int8.",
+        "expected_note_mode": "sparse_attn fast",
+        "expected_note_qe": "quality_enhance on",
+    },
+    "QuantFunc-MiniMaxH3-ref2va-double-sampling.json": {
+        "attention_backend": "int8",
+        "sparse_attn": "fast",
+        "quality_enhance": False,
+        "step_cache": 0.0,
+        "block_cache": 0.0,
+        "audio_enhance": False,
+        "pinned_memory": True,
+        "expected_note_attn": "attention int8.",
+        "expected_note_mode": "sparse_attn fast",
+        "expected_note_qe": "quality_enhance off",
+    },
+}
+
 H3_FLEX_6STEP_SPECS = {
     "QuantFunc-MiniMaxH3-fl2va-flex-6step.json": {
         "transformer": "minimax_h3_fl2va_quantfunc_int4_r64_base.safetensors",
         "lora": "flex_fl2av_adapter-qf-bf16.safetensors",
         "double_sampling": False,
+        "attention_backend": "auto",
         "sparse_attn": "off",
+        "quality_enhance": True,
         "stage1_type": "MiniMaxH3ImageToVideo",
         "stage2_type": None,
         "canvas": (768, 768, 124),
         "ref_image_size": None,
         "save_prefix": "video/QuantFunc_H3_fl2va_flex_6step",
+        "expected_note_attn": "attention auto.",
         "expected_note_mode": "sparse_attn off",
+        "expected_note_qe": "quality_enhance on",
     },
     "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json": {
         "transformer": "minimax_h3_fl2va_quantfunc_int4_r64_base.safetensors",
         "lora": "flex_fl2av_adapter-qf-bf16.safetensors",
         "double_sampling": True,
-        "sparse_attn": "balanced",
+        "attention_backend": "int8",
+        "sparse_attn": "fast",
+        "quality_enhance": False,
         "stage1_type": "MiniMaxH3ImageToVideo",
         "stage2_type": "QuantFuncH3ImageToVideoStage2",
         "canvas": (768, 768, 124),
         "ref_image_size": None,
         "save_prefix": "video/QuantFunc_H3_fl2va_flex_6step_two_stage",
-        "expected_note_mode": "sparse_attn balanced",
+        "expected_note_attn": "attention int8.",
+        "expected_note_mode": "sparse_attn fast",
+        "expected_note_qe": "quality_enhance off",
     },
     "QuantFunc-MiniMaxH3-ref2va-flex-6step.json": {
         "transformer": "minimax_h3_ref2va_quantfunc_int4_r64_base.safetensors",
         "lora": "flex_ref2av_adapter-qf-bf16.safetensors",
         "double_sampling": False,
+        "attention_backend": "auto",
         "sparse_attn": "off",
+        "quality_enhance": True,
         "stage1_type": "MiniMaxH3ReferenceToVideo",
         "stage2_type": None,
         "canvas": (1024, 1024, 124),
         "ref_image_size": "match",
         "save_prefix": "video/QuantFunc_H3_ref2va_flex_6step",
+        "expected_note_attn": "attention auto.",
         "expected_note_mode": "sparse_attn off",
+        "expected_note_qe": "quality_enhance on",
     },
     "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json": {
         "transformer": "minimax_h3_ref2va_quantfunc_int4_r64_base.safetensors",
         "lora": "flex_ref2av_adapter-qf-bf16.safetensors",
         "double_sampling": True,
-        "sparse_attn": "balanced",
+        "attention_backend": "int8",
+        "sparse_attn": "fast",
+        "quality_enhance": False,
         "stage1_type": "MiniMaxH3ReferenceToVideo",
         "stage2_type": "QuantFuncH3ReferenceToVideoStage2",
         "canvas": (768, 768, 124),
         "ref_image_size": "match",
         "save_prefix": "video/QuantFunc_H3_ref2va_flex_6step_two_stage",
-        "expected_note_mode": "sparse_attn balanced",
+        "expected_note_attn": "attention int8.",
+        "expected_note_mode": "sparse_attn fast",
+        "expected_note_qe": "quality_enhance off",
     },
 }
 
@@ -370,6 +441,14 @@ class _ContractSampling:
         return 2.0 / (1.0 + 3.0 * float(p))
 
 
+def _expected_attention_backend(name):
+    if name in H3_FLEX_6STEP_SPECS:
+        return H3_FLEX_6STEP_SPECS[name]["attention_backend"]
+    if name in H3_STANDARD_8STEP_SPECS:
+        return H3_STANDARD_8STEP_SPECS[name]["attention_backend"]
+    return "auto"
+
+
 def _validate_loader_node(name, node, loader_schemas):
     nid = node["id"]
     ntype = node["type"]
@@ -439,8 +518,11 @@ def _validate_loader_node(name, node, loader_schemas):
             if isinstance(v, bool) != isinstance(ref, bool) or v != ref:
                 raise ValueError(f"{name}: node {nid} ({ntype}).widgets_values_named[{k!r}]={v!r} != {ref!r}")
 
-    if by_name.get("attention_backend") != "auto":
-        raise ValueError(f"{name}: node {nid} ({ntype}).attention_backend={by_name.get('attention_backend')!r} != 'auto'")
+    expected_attn = _expected_attention_backend(name)
+    if by_name.get("attention_backend") != expected_attn:
+        raise ValueError(
+            f"{name}: node {nid} ({ntype}).attention_backend={by_name.get('attention_backend')!r} != {expected_attn!r}"
+        )
     if "block_cache" in by_name and by_name["block_cache"] > 0.5:
         raise ValueError(f"{name}: node {nid} ({ntype}).block_cache={by_name['block_cache']!r} > 0.5")
 
@@ -610,10 +692,36 @@ def _validate_minimax_h3(name, raw_text, doc, loaders):
         raise ValueError(f"{name}: MarkdownNote id=1 widgets_values_named['text'] out of sync")
     if H3_VIDEO_VAE_FILE not in text:
         raise ValueError(f"{name}: MarkdownNote id=1 must mention {H3_VIDEO_VAE_FILE!r}")
-    if "attention auto." not in text:
-        raise ValueError(f"{name}: MarkdownNote id=1 must state 'attention auto.'")
-    if re.search(r"\battention\s+(?:sage|int8)\b", text, re.I):
+    expected_attn = _expected_attention_backend(name)
+    if f"attention {expected_attn}." not in text:
+        raise ValueError(f"{name}: MarkdownNote id=1 must state 'attention {expected_attn}.'")
+    stale_attn_alts = ("sage", "auto") if expected_attn == "int8" else ("sage", "int8")
+    if re.search(r"\battention\s+(?:" + "|".join(stale_attn_alts) + r")\b", text, re.I):
         raise ValueError(f"{name}: MarkdownNote id=1 contains stale attention backend")
+    if name in H3_STANDARD_8STEP_SPECS:
+        sspec = H3_STANDARD_8STEP_SPECS[name]
+        for _ln, lvals in h3_loaders:
+            for field in ("attention_backend", "sparse_attn", "quality_enhance",
+                          "step_cache", "block_cache", "audio_enhance", "pinned_memory"):
+                expected = sspec[field]
+                actual = lvals.get(field)
+                if isinstance(expected, bool):
+                    if actual is not expected:
+                        raise ValueError(f"{name}: QuantFuncH3Loader.{field}={actual!r} is not {expected!r}")
+                elif isinstance(expected, float):
+                    if not _is_finite_number(actual) or actual != expected:
+                        raise ValueError(f"{name}: QuantFuncH3Loader.{field}={actual!r} != {expected!r}")
+                elif actual != expected:
+                    raise ValueError(f"{name}: QuantFuncH3Loader.{field}={actual!r} != {expected!r}")
+        for tok in (sspec["expected_note_mode"], sspec["expected_note_qe"]):
+            if tok not in text:
+                raise ValueError(f"{name}: MarkdownNote id=1 missing {tok!r}")
+        for wrong_sp in ("off", "balanced", "quality", "fast"):
+            if wrong_sp != sspec["sparse_attn"] and f"sparse_attn {wrong_sp}" in text:
+                raise ValueError(f"{name}: MarkdownNote id=1 contains wrong mode 'sparse_attn {wrong_sp}'")
+        wrong_qe = "quality_enhance off" if sspec["quality_enhance"] else "quality_enhance on"
+        if wrong_qe in text:
+            raise ValueError(f"{name}: MarkdownNote id=1 contains wrong quality_enhance mode {wrong_qe!r}")
     if re.search(r"Saved seed:.*\(fixed\)", text, re.I):
         raise ValueError(f"{name}: MarkdownNote id=1 contains stale '(fixed)' seed description")
     if "Saved seed:" in text and "(randomize)" not in text:
@@ -648,11 +756,11 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
         )
     expected_dials = {
         "model_config": "minimax-h3-fl2va",
-        "attention_backend": "auto",
+        "attention_backend": spec["attention_backend"],
         "sparse_attn": spec["sparse_attn"],
         "step_cache": 0.0,
         "block_cache": 0.0,
-        "quality_enhance": False,
+        "quality_enhance": spec["quality_enhance"],
         "audio_enhance": False,
         "pinned_memory": True,
     }
@@ -892,7 +1000,7 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
     if not isinstance(svwvn, dict) or svwvn.get("filename_prefix") != spec["save_prefix"]:
         raise ValueError(f"{name}: SaveVideo widgets_values_named['filename_prefix']={svwvn!r} != {spec['save_prefix']!r}")
 
-    required_note = [spec["transformer"], spec["lora"], "6 total steps", spec["expected_note_mode"]]
+    required_note = [spec["transformer"], spec["lora"], "6 total steps", spec["expected_note_mode"], spec["expected_note_qe"]]
     if spec["double_sampling"]:
         required_note.extend(["2+4", "Stage 1 runs 2 steps", "remaining 4 steps"])
     for token in required_note:
@@ -901,9 +1009,12 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
     for stale in ("8 total steps", "3+3", "remaining 5 steps", "remaining 3 steps"):
         if stale in note_text:
             raise ValueError(f"{name}: MarkdownNote id=1 contains stale {stale!r}")
-    wrong_mode = "sparse_attn balanced" if spec["sparse_attn"] == "off" else "sparse_attn off"
-    if wrong_mode in note_text:
-        raise ValueError(f"{name}: MarkdownNote id=1 contains wrong mode {wrong_mode!r}")
+    for wrong_sp in ("off", "balanced", "quality", "fast"):
+        if wrong_sp != spec["sparse_attn"] and f"sparse_attn {wrong_sp}" in note_text:
+            raise ValueError(f"{name}: MarkdownNote id=1 contains wrong mode 'sparse_attn {wrong_sp}'")
+    wrong_qe = "quality_enhance off" if spec["quality_enhance"] else "quality_enhance on"
+    if wrong_qe in note_text:
+        raise ValueError(f"{name}: MarkdownNote id=1 contains wrong quality_enhance mode {wrong_qe!r}")
 
 
 def _validate_all_samplers_res_multistep(name, doc):
@@ -971,6 +1082,99 @@ def _validate_all_seeds_randomize(name, doc):
         raise ValueError(f"{name}: workflow contains zero KSampler/RandomNoise seed nodes")
 
 
+_BILINGUAL_NOTE_REQUIRED_TOKENS = (
+    "Usage (English)",
+    "Best Quality Tips (English)",
+    "用法说明（中文）",
+    "实现最佳画质建议（中文）",
+    "attention_backend",
+    "int8",
+    "fp16",
+    "quality_enhance",
+    "sparse_attn",
+)
+_VIDEO_CACHE_NOTE_TOKENS = ("block_cache", "step_cache", "0.0")
+_H3_480P_NOTE_TOKENS = ("480p", "single-stage", "double-sampling", "单采", "双采")
+_DOCS_REQUIRED_TOKENS = (
+    "480p",
+    "single-stage",
+    "double-sampling",
+    "单采",
+    "双采",
+    "attention_backend",
+    "int8",
+    "fp16",
+    "quality_enhance",
+    "sparse_attn",
+    "block_cache",
+    "step_cache",
+    "LTX-2.5",
+    "MiniMax-H3",
+)
+_DOCS_PLAIN_RE = re.compile(r"(?<![\d.])0\.\d+\b(?!\.)|\d\s*%|\bquality`? option", re.I)
+
+
+def _validate_bilingual_usage_and_quality_notes(name, doc, loaders):
+    """Ensure every shipped workflow carries clean bilingual (EN + ZH) usage & best-quality tuning notes."""
+    note = next((n for n in doc["nodes"] if n.get("id") == 1 and n.get("type") == "MarkdownNote"), None)
+    if note is None:
+        raise ValueError(f"{name}: missing MarkdownNote id=1")
+    wv = note.get("widgets_values")
+    if not isinstance(wv, list) or not wv or not isinstance(wv[0], str):
+        raise ValueError(f"{name}: MarkdownNote id=1 missing widgets_values[0] text")
+    text = wv[0]
+    wvn = note.get("widgets_values_named")
+    if isinstance(wvn, dict) and "text" in wvn and wvn["text"] != text:
+        raise ValueError(f"{name}: MarkdownNote id=1 widgets_values_named['text'] out of sync")
+    for tok in _BILINGUAL_NOTE_REQUIRED_TOKENS:
+        if tok not in text:
+            raise ValueError(f"{name}: MarkdownNote id=1 missing bilingual/quality token {tok!r}")
+    banned = bt.term_hits(text) + bt.mode_id_hits(text) + bt.desc_hits(text, set(), bt.NOTE_PARTS, set())
+    if banned:
+        raise ValueError(f"{name}: MarkdownNote id=1 contains banned/inner-vocab terms {banned!r}")
+    has_caches = any("block_cache" in named and "step_cache" in named for _node, named in loaders)
+    if has_caches:
+        for cache_tok in _VIDEO_CACHE_NOTE_TOKENS:
+            if cache_tok not in text:
+                raise ValueError(f"{name}: MarkdownNote id=1 missing video cache token {cache_tok!r}")
+    else:
+        for cache_tok in ("block_cache", "step_cache"):
+            if cache_tok in text:
+                raise ValueError(
+                    f"{name}: MarkdownNote id=1 mentions {cache_tok!r} even though its loader has no cache widget"
+                )
+    if name.startswith("QuantFunc-MiniMaxH3-"):
+        for h3_tok in _H3_480P_NOTE_TOKENS:
+            if h3_tok not in text:
+                raise ValueError(
+                    f"{name}: MiniMax-H3 MarkdownNote id=1 missing 480p single/double-sampling guidance {h3_tok!r}"
+                )
+
+
+def _validate_docs_bilingual_and_guidance(doc_name, text):
+    """Validate README.md / docs/USER_GUIDE.md bilingual guidance, video-scoped cache tips, and clean wording."""
+    for tok in _DOCS_REQUIRED_TOKENS:
+        if tok not in text:
+            raise ValueError(f"{doc_name}: missing required guidance token {tok!r}")
+    qe_paras = [p for p in re.split(r"\n\s*\n", text) if "quality_enhance" in p]
+    video_scoped_cache = any(
+        ("block_cache" in p and "step_cache" in p and "LTX-2.5" in p and "MiniMax-H3" in p
+         and "video loaders" in p.lower() and "视频加载器" in p)
+        for p in qe_paras
+    )
+    if not video_scoped_cache:
+        raise ValueError(
+            f"{doc_name}: block_cache/step_cache guidance must explicitly scope to video loaders (LTX-2.5 & MiniMax-H3) in EN+ZH"
+        )
+    for p in qe_paras:
+        m = _DOCS_PLAIN_RE.search(p)
+        if m:
+            raise ValueError(f"{doc_name}: quality_enhance paragraph carries disallowed plain pattern {m.group(0)!r}")
+        banned = bt.term_hits(p) + bt.mode_id_hits(p) + bt.desc_hits(p, set(), bt.NOTE_PARTS, set())
+        if banned:
+            raise ValueError(f"{doc_name}: quality_enhance paragraph carries banned/NOTE_PARTS terms {banned!r}")
+
+
 def validate_workflow(name, raw_text, loader_schemas):
     """Validate one shipped example workflow JSON against all plugin contracts."""
     if not isinstance(raw_text, str):
@@ -991,6 +1195,8 @@ def validate_workflow(name, raw_text, loader_schemas):
             loaders.append((node, _validate_loader_node(name, node, loader_schemas)))
     if not loaders:
         raise ValueError(f"{name}: workflow contains zero QuantFunc*Loader nodes")
+
+    _validate_bilingual_usage_and_quality_notes(name, doc, loaders)
 
     if name.startswith("QuantFunc-QwenImage21-"):
         _validate_qi21(name, doc, loaders)
@@ -1073,7 +1279,14 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
     def test_mutation_stale_attention_backend_rejected(self):
         attn_idx = self._widget_index("QuantFuncH3Loader", "attention_backend")
         for wf, bad in (("QuantFunc-MiniMaxH3-fl2va.json", "sage"),
-                        ("QuantFunc-MiniMaxH3-ref2va.json", "int8")):
+                        ("QuantFunc-MiniMaxH3-fl2va.json", "auto"),
+                        ("QuantFunc-MiniMaxH3-ref2va.json", "auto"),
+                        ("QuantFunc-MiniMaxH3-fl2va-double-sampling.json", "auto"),
+                        ("QuantFunc-MiniMaxH3-ref2va-double-sampling.json", "auto"),
+                        ("QuantFunc-MiniMaxH3-fl2va-flex-6step.json", "int8"),
+                        ("QuantFunc-MiniMaxH3-ref2va-flex-6step.json", "sage"),
+                        ("QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json", "auto"),
+                        ("QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json", "auto")):
             with self.subTest(wf=wf, bad=bad):
                 def m(doc, b=bad):
                     loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")
@@ -1383,8 +1596,50 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "sol_vae"):
             validate_workflow(h3_wf, self._mutate_doc(h3_wf, restore_sol_vae), self.schemas)
 
+        # All 4 standard 8-step H3 workflows expect attention int8 + sparse_attn fast
+        # (single-stage: block_cache 0.03 + quality_enhance on; double-sampling: block_cache 0.0 + quality_enhance off)
+        for swf, sspec in sorted(H3_STANDARD_8STEP_SPECS.items()):
+            bad_bc = 0.0 if sspec["block_cache"] != 0.0 else 0.03
+            for field, bad_val in (
+                ("sparse_attn", "balanced"),
+                ("sparse_attn", "off"),
+                ("step_cache", 0.05),
+                ("block_cache", bad_bc),
+                ("quality_enhance", not sspec["quality_enhance"]),
+                ("audio_enhance", True),
+                ("pinned_memory", False),
+            ):
+                idx = self._widget_index("QuantFuncH3Loader", field)
+                with self.subTest(wf=swf, field=field, bad_val=bad_val):
+                    def mut_s(doc, i=idx, v=bad_val):
+                        next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")["widgets_values"][i] = v
+
+                    with self.assertRaisesRegex(ValueError, field):
+                        validate_workflow(swf, self._mutate_doc(swf, mut_s), self.schemas)
+
+            wrong_qe = "quality_enhance off" if sspec["quality_enhance"] else "quality_enhance on"
+            for old_s, new_s in (
+                ("attention int8.", "attention sage."),
+                ("attention int8.", "attention auto."),
+                ("sparse_attn fast", "sparse_attn balanced"),
+                ("sparse_attn fast", "sparse_attn off"),
+                (sspec["expected_note_qe"], wrong_qe),
+            ):
+                with self.subTest(wf=swf, old=old_s, new=new_s):
+                    def mut_snote(doc, o=old_s, n=new_s):
+                        note = next(nd for nd in doc["nodes"] if nd["id"] == 1)
+                        txt = note["widgets_values"][0].replace(o, n)
+                        note["widgets_values"][0] = txt
+                        if isinstance(note.get("widgets_values_named"), dict) and "text" in note["widgets_values_named"]:
+                            note["widgets_values_named"]["text"] = txt
+
+                    with self.assertRaisesRegex(ValueError, "MarkdownNote"):
+                        validate_workflow(swf, self._mutate_doc(swf, mut_snote), self.schemas)
+
+        # Flex 6-step single-stage H3 workflows still expect attention auto.
+        h3_auto = "QuantFunc-MiniMaxH3-fl2va-flex-6step.json"
         for stale in ("attention sage.", "attention int8."):
-            with self.subTest(stale=stale):
+            with self.subTest(wf=h3_auto, stale=stale):
                 def restore_note(doc, s=stale):
                     note = next(n for n in doc["nodes"] if n["id"] == 1)
                     txt = note["widgets_values"][0].replace("attention auto.", s)
@@ -1392,7 +1647,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     note["widgets_values_named"]["text"] = txt
 
                 with self.assertRaisesRegex(ValueError, "MarkdownNote"):
-                    validate_workflow(h3_wf, self._mutate_doc(h3_wf, restore_note), self.schemas)
+                    validate_workflow(h3_auto, self._mutate_doc(h3_auto, restore_note), self.schemas)
 
     def test_mutation_corrupted_block_cache_and_switches_rejected(self):
         def high_bc(doc):
@@ -1664,8 +1919,8 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         sol_idx = self._widget_index("QuantFuncH3Loader", "sparse_attn")
         for wf in flex_all:
             spec = H3_FLEX_6STEP_SPECS[wf]
-            flipped = "off" if spec["sparse_attn"] == "balanced" else "balanced"
-            for bad_sol in (flipped, "turbo", True, 1):
+            flipped = ("balanced", "fast") if spec["sparse_attn"] == "off" else ("balanced", "off")
+            for bad_sol in (*flipped, "turbo", True, 1):
                 with self.subTest(case="sparse_attn", wf=wf, bad_sol=bad_sol):
                     def mut_sol(doc, v=bad_sol):
                         next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")["widgets_values"][sol_idx] = v
@@ -1720,14 +1975,15 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     validate_workflow(wf, self._mutate_doc(wf, mut_dup_loader), self.schemas)
 
         # (#12) Loader remaining dials shifted
-        dial_cases = [
-            ("block_cache", 0.03),
-            ("step_cache", 0.05),
-            ("quality_enhance", True),
-            ("audio_enhance", True),
-            ("pinned_memory", False),
-        ]
         for wf in ("QuantFunc-MiniMaxH3-fl2va-flex-6step.json", "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json"):
+            dial_cases = [
+                ("attention_backend", "int8" if H3_FLEX_6STEP_SPECS[wf]["attention_backend"] == "auto" else "auto"),
+                ("block_cache", 0.03),
+                ("step_cache", 0.05),
+                ("quality_enhance", not H3_FLEX_6STEP_SPECS[wf]["quality_enhance"]),
+                ("audio_enhance", True),
+                ("pinned_memory", False),
+            ]
             for field, bad_val in dial_cases:
                 idx = self._widget_index("QuantFuncH3Loader", field)
                 with self.subTest(case="loader_dial", wf=wf, field=field):
@@ -2192,16 +2448,20 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "SaveVideo.*filename_prefix"):
                     validate_workflow(wf, self._mutate_doc(wf, mut_save_wvn), self.schemas)
 
-        # (#20) MarkdownNote stale steps / missing fields / wrong sparse_attn mode
+        # (#20) MarkdownNote stale steps / missing fields / wrong sparse_attn or attention mode
         for wf in flex_all:
             spec = H3_FLEX_6STEP_SPECS[wf]
+            wrong_attn = "attention auto." if spec["attention_backend"] == "int8" else "attention int8."
             stale_replacements = [
                 ("6 total steps", "8 total steps"),
                 ("6 total steps", "3+3"),
                 (spec["transformer"], "minimax_h3_fl2va_4step_quantfunc_int4_r128.safetensors"),
                 (spec["lora"], "other_lora.safetensors"),
-                (spec["expected_note_mode"], "sparse_attn balanced" if spec["sparse_attn"] == "off" else "sparse_attn off"),
-                ("attention auto.", "attention auto"),
+                (spec["expected_note_mode"], "sparse_attn balanced"),
+                (spec["expected_note_mode"], "sparse_attn fast" if spec["sparse_attn"] == "off" else "sparse_attn off"),
+                (spec["expected_note_qe"], "quality_enhance off" if spec["quality_enhance"] else "quality_enhance on"),
+                (spec["expected_note_attn"], spec["expected_note_attn"][:-1]),
+                (spec["expected_note_attn"], wrong_attn),
             ]
             if spec["double_sampling"]:
                 stale_replacements.extend([
@@ -2234,8 +2494,87 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "randomize"):
                             validate_workflow(wf, self._mutate_doc(wf, m), self.schemas)
 
-        # widgets_values_named drift, truncated widgets_values, and zero seed nodes
+    def test_docs_bilingual_and_guidance_parity(self):
+        for rel in ("README.md", "docs/USER_GUIDE.md"):
+            with self.subTest(doc=rel):
+                _validate_docs_bilingual_and_guidance(rel, (PLUGIN / rel).read_text(encoding="utf-8"))
+
+    def test_mutation_bilingual_quality_note_rejected(self):
+        def _replace_note(doc, old_s, new_s):
+            note = next(n for n in doc["nodes"] if n.get("id") == 1 and n.get("type") == "MarkdownNote")
+            text = note["widgets_values"][0].replace(old_s, new_s)
+            note["widgets_values"][0] = text
+            if isinstance(note.get("widgets_values_named"), dict) and "text" in note["widgets_values_named"]:
+                note["widgets_values_named"]["text"] = text
+
+        def _append_note(doc, suffix):
+            note = next(n for n in doc["nodes"] if n.get("id") == 1 and n.get("type") == "MarkdownNote")
+            text = note["widgets_values"][0] + suffix
+            note["widgets_values"][0] = text
+            if isinstance(note.get("widgets_values_named"), dict) and "text" in note["widgets_values_named"]:
+                note["widgets_values_named"]["text"] = text
+
+        # 1. Missing MarkdownNote id=1, malformed widgets_values, and widgets_values_named['text'] drift
         wf_krea = "QuantFunc-Krea2-t2i.json"
+        with self.assertRaisesRegex(ValueError, "missing MarkdownNote id=1"):
+            validate_workflow(
+                wf_krea,
+                self._mutate_doc(wf_krea, lambda d: d["nodes"].__setitem__(slice(None), [n for n in d["nodes"] if n.get("id") != 1])),
+                self.schemas,
+            )
+
+        for bad_wv in (None, [], [123]):
+            with self.subTest(case="bad_note_wv", bad_wv=bad_wv):
+                def m_bad_wv(doc, val=bad_wv):
+                    note = next(n for n in doc["nodes"] if n.get("id") == 1 and n.get("type") == "MarkdownNote")
+                    note["widgets_values"] = val
+
+                with self.assertRaisesRegex(ValueError, "missing widgets_values\\[0\\] text"):
+                    validate_workflow(wf_krea, self._mutate_doc(wf_krea, m_bad_wv), self.schemas)
+
+        def m_note_wvn_drift(doc):
+            note = next(n for n in doc["nodes"] if n.get("id") == 1 and n.get("type") == "MarkdownNote")
+            note["widgets_values_named"] = {"text": "stale note"}
+
+        with self.assertRaisesRegex(ValueError, "widgets_values_named\\['text'\\] out of sync"):
+            validate_workflow(wf_krea, self._mutate_doc(wf_krea, m_note_wvn_drift), self.schemas)
+
+        # 2. All 9/9 general bilingual/quality tokens must be present
+        for wf in (wf_krea, "QuantFunc-LTX25-t2v.json", "QuantFunc-QwenImage21-t2i.json"):
+            for bad_tok in _BILINGUAL_NOTE_REQUIRED_TOKENS:
+                with self.subTest(wf=wf, stripped=bad_tok):
+                    with self.assertRaisesRegex(ValueError, "missing bilingual/quality token"):
+                        validate_workflow(wf, self._mutate_doc(wf, lambda d, t=bad_tok: _replace_note(d, t, "REMOVED")), self.schemas)
+
+        # 3. All 3/3 video cache tokens required on video loaders (LTX-2.5, MiniMax-H3)
+        for v_wf in ("QuantFunc-LTX25-t2v.json", "QuantFunc-MiniMaxH3-fl2va.json"):
+            for cache_tok in _VIDEO_CACHE_NOTE_TOKENS:
+                with self.subTest(wf=v_wf, stripped_cache=cache_tok):
+                    with self.assertRaisesRegex(ValueError, "missing video cache token"):
+                        validate_workflow(v_wf, self._mutate_doc(v_wf, lambda d, t=cache_tok: _replace_note(d, t, "REMOVED")), self.schemas)
+
+        # 4. Cache widgets must NOT be documented on image loaders (Krea-2, Qwen-Image-2.1)
+        for img_wf in (wf_krea, "QuantFunc-QwenImage21-t2i.json"):
+            for bad_cache in ("block_cache", "step_cache"):
+                with self.subTest(wf=img_wf, planted_cache=bad_cache):
+                    with self.assertRaisesRegex(ValueError, "has no cache widget"):
+                        validate_workflow(img_wf, self._mutate_doc(img_wf, lambda d, c=bad_cache: _append_note(d, f"\n- {c}")), self.schemas)
+
+        # 5. All 5/5 MiniMax-H3 480p single-stage vs double-sampling tokens
+        for h3_wf in ("QuantFunc-MiniMaxH3-fl2va.json", "QuantFunc-MiniMaxH3-fl2va-flex-6step.json"):
+            for bad_tok in _H3_480P_NOTE_TOKENS:
+                with self.subTest(wf=h3_wf, stripped=bad_tok):
+                    with self.assertRaisesRegex(ValueError, "480p"):
+                        validate_workflow(h3_wf, self._mutate_doc(h3_wf, lambda d, t=bad_tok: _replace_note(d, t, "REMOVED")), self.schemas)
+
+        # 6. NOTE_PARTS inner-vocab canary rejected across ALL 4 model families (without spelling banned words)
+        with mock.patch.object(bt, "NOTE_PARTS", bt.NOTE_PARTS | {bt.h("zqvcanary")}):
+            for wf in (wf_krea, "QuantFunc-LTX25-t2v.json", "QuantFunc-MiniMaxH3-fl2va.json", "QuantFunc-QwenImage21-t2i.json"):
+                with self.subTest(case="note_parts_canary", wf=wf):
+                    with self.assertRaisesRegex(ValueError, "banned/inner-vocab terms"):
+                        validate_workflow(wf, self._mutate_doc(wf, lambda d: _append_note(d, "\nzqvcanary")), self.schemas)
+
+        # 7. Seed widgets_values_named drift, truncated widgets_values, and zero seed nodes
         def m_wvn_drift(doc):
             ks = next(n for n in doc["nodes"] if n["type"] == "KSampler")
             ks["widgets_values_named"] = {"control_after_generate": "fixed"}
@@ -2252,6 +2591,27 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "zero KSampler/RandomNoise seed nodes"):
             _validate_all_seeds_randomize("empty.json", {"nodes": []})
+
+    def test_mutation_docs_bilingual_and_guidance_rejected(self):
+        for rel in ("README.md", "docs/USER_GUIDE.md"):
+            raw = (PLUGIN / rel).read_text(encoding="utf-8")
+            for tok in _DOCS_REQUIRED_TOKENS:
+                with self.subTest(doc=rel, stripped=tok):
+                    with self.assertRaisesRegex(ValueError, "missing required guidance token"):
+                        _validate_docs_bilingual_and_guidance(rel, raw.replace(tok, "REMOVED"))
+            for scope_tok in ("video loaders", "视频加载器"):
+                with self.subTest(doc=rel, stripped_scope=scope_tok):
+                    with self.assertRaisesRegex(ValueError, "scope to video loaders"):
+                        _validate_docs_bilingual_and_guidance(rel, re.sub(re.escape(scope_tok), "all loaders", raw, flags=re.I))
+            with self.subTest(doc=rel, case="plain_decimal_in_qe_para"):
+                mut = raw.replace("(`0`)", "(`0.0`)", 1) if "(`0`)" in raw else raw.replace("`0`", "`0.0`", 1)
+                with self.assertRaisesRegex(ValueError, "disallowed plain pattern"):
+                    _validate_docs_bilingual_and_guidance(rel, mut)
+            with self.subTest(doc=rel, case="note_parts_canary"):
+                with mock.patch.object(bt, "NOTE_PARTS", bt.NOTE_PARTS | {bt.h("zqvcanary")}):
+                    mut = raw.replace("quality_enhance", "quality_enhance zqvcanary", 1)
+                    with self.assertRaisesRegex(ValueError, "banned/NOTE_PARTS terms"):
+                        _validate_docs_bilingual_and_guidance(rel, mut)
 
 
 if __name__ == "__main__":

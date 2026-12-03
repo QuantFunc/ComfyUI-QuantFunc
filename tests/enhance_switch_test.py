@@ -118,22 +118,33 @@ check(not _claims, "arm1b: no text claims the faster default gives almost / near
 
 _PLAIN = re.compile(r"(?<![\d.])0\.\d+\b(?!\.)|\d\s*%|\bquality`? option", re.I)
 _notes = []
-for _wf in sorted(glob.glob(os.path.join(_PLUGIN, "example_workflows", "QuantFunc-QwenImage21-*.json"))):
+_all_wf_notes = []
+for _wf in sorted(glob.glob(os.path.join(_PLUGIN, "example_workflows", "*.json"))):
     with open(_wf, encoding="utf-8") as _f:
         _doc = json.load(_f)
+    _bn = os.path.basename(_wf)
     _txt = " ".join(str(v) for n in _doc.get("nodes", [])
                     for v in (n.get("widgets_values") or []) if isinstance(v, str) and "`quality_enhance`" in v)
-    _notes.append((os.path.basename(_wf), _txt))
-with open(os.path.join(_PLUGIN, "README.md"), encoding="utf-8") as _f:
-    _readme = _f.read()
-_readme_qe = [p for p in re.split(r"\n\s*\n", _readme) if "quality_enhance" in p]
+    _all_wf_notes.append((_bn, _txt))
+    if _bn.startswith("QuantFunc-QwenImage21-"):
+        _notes.append((_bn, _txt))
+_doc_qe = []
+for _rel in ("README.md", os.path.join("docs", "USER_GUIDE.md")):
+    with open(os.path.join(_PLUGIN, _rel), encoding="utf-8") as _f:
+        _doc_txt = _f.read()
+    _paras = [p for p in re.split(r"\n\s*\n", _doc_txt) if "quality_enhance" in p]
+    _doc_qe.extend((_rel, p) for p in _paras)
+    if not _paras:
+        _doc_qe.append((_rel, ""))
 _bad = [(w, t[:80]) for w, t in _notes if not t or "subject and scene stay the same" not in t or "highest quality" not in t]
-for _w, _t in _notes + [("README.md", p) for p in _readme_qe]:
+_bad += [(w, "no quality_enhance paragraph") for w, p in _doc_qe if not p]
+for _w, _t in _notes + [(w, p) for w, p in _doc_qe if p]:
     _bad += [(_w, m.group(0)) for m in [_PLAIN.search(_t)] if m]
+for _w, _t in _all_wf_notes + [(w, p) for w, p in _doc_qe if p]:
     _bad += [(_w, x) for x in bt.term_hits(_t) + bt.mode_id_hits(_t) + bt.desc_hits(_t, set(), bt.NOTE_PARTS, set())]
-_bad += [("README.md", "no quality_enhance paragraph")] if not _readme_qe else []
-check(len(_notes) == 5 and not _bad, "arm1b: the 5 QI-2.1 workflow notes and the README describe quality_enhance with the "
-      "measured trade and carry no banned term, number or earlier option name (%s)" % (_bad or "clean"))
+check(len(_notes) == 5 and len(_all_wf_notes) == 16 and not _bad,
+      "arm1b: all 16 workflow notes, README and USER_GUIDE describe quality_enhance cleanly and carry no banned term, "
+      "NOTE_PARTS hit, number or earlier option name (%s)" % (_bad or "clean"))
 
 try:
     sys.argv = [sys.argv[0], "--cpu"]
