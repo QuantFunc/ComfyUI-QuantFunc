@@ -104,16 +104,16 @@ H3_FLEX_6STEP_SPECS = {
         "transformer": "minimax_h3_fl2va_quantfunc_int4_r64_base.safetensors",
         "lora": "flex_fl2av_adapter-qf-bf16.safetensors",
         "double_sampling": False,
-        "attention_backend": "auto",
-        "sparse_attn": "off",
+        "attention_backend": "int8",
+        "sparse_attn": "fast",
         "quality_enhance": True,
         "stage1_type": "MiniMaxH3ImageToVideo",
         "stage2_type": None,
         "canvas": (768, 768, 124),
         "ref_image_size": None,
         "save_prefix": "video/QuantFunc_H3_fl2va_flex_6step",
-        "expected_note_attn": "attention auto.",
-        "expected_note_mode": "sparse_attn off",
+        "expected_note_attn": "attention int8.",
+        "expected_note_mode": "sparse_attn fast",
         "expected_note_qe": "quality_enhance on",
     },
     "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json": {
@@ -136,16 +136,16 @@ H3_FLEX_6STEP_SPECS = {
         "transformer": "minimax_h3_ref2va_quantfunc_int4_r64_base.safetensors",
         "lora": "flex_ref2av_adapter-qf-bf16.safetensors",
         "double_sampling": False,
-        "attention_backend": "auto",
-        "sparse_attn": "off",
+        "attention_backend": "int8",
+        "sparse_attn": "fast",
         "quality_enhance": True,
         "stage1_type": "MiniMaxH3ReferenceToVideo",
         "stage2_type": None,
         "canvas": (1024, 1024, 124),
         "ref_image_size": "match",
         "save_prefix": "video/QuantFunc_H3_ref2va_flex_6step",
-        "expected_note_attn": "attention auto.",
-        "expected_note_mode": "sparse_attn off",
+        "expected_note_attn": "attention int8.",
+        "expected_note_mode": "sparse_attn fast",
         "expected_note_qe": "quality_enhance on",
     },
     "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json": {
@@ -721,8 +721,7 @@ def _validate_minimax_h3(name, raw_text, doc, loaders):
     expected_attn = _expected_attention_backend(name)
     if f"attention {expected_attn}." not in text:
         raise ValueError(f"{name}: MarkdownNote id=1 must state 'attention {expected_attn}.'")
-    stale_attn_alts = ("sage", "auto") if expected_attn == "int8" else ("sage", "int8")
-    if re.search(r"\battention\s+(?:" + "|".join(stale_attn_alts) + r")\b", text, re.I):
+    if re.search(r"\battention\s+(?:sage|auto)\b", text, re.I):
         raise ValueError(f"{name}: MarkdownNote id=1 contains stale attention backend")
     if name in H3_STANDARD_8STEP_SPECS:
         sspec = H3_STANDARD_8STEP_SPECS[name]
@@ -1038,6 +1037,12 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
     for wrong_sp in ("off", "balanced", "quality", "fast"):
         if wrong_sp != spec["sparse_attn"] and f"sparse_attn {wrong_sp}" in note_text:
             raise ValueError(f"{name}: MarkdownNote id=1 contains wrong mode 'sparse_attn {wrong_sp}'")
+    for tok in ("saved as `int8`", "saved as `fast`", "本工作流预置 **`int8`**", "本工作流预置 **`fast`**"):
+        if tok not in note_text:
+            raise ValueError(f"{name}: MarkdownNote id=1 missing preset token {tok!r}")
+    for stale in ("default `auto`", "kept `off` by default", "默认 `auto`", "默认关闭（**`off`**）"):
+        if stale in note_text:
+            raise ValueError(f"{name}: MarkdownNote id=1 contains stale default {stale!r}")
     wrong_qe = "quality_enhance off" if spec["quality_enhance"] else "quality_enhance on"
     if wrong_qe in note_text:
         raise ValueError(f"{name}: MarkdownNote id=1 contains wrong quality_enhance mode {wrong_qe!r}")
@@ -1192,13 +1197,22 @@ def _validate_docs_bilingual_and_guidance(doc_name, text):
         raise ValueError(
             f"{doc_name}: block_cache/step_cache guidance must explicitly scope to video loaders (LTX-2.5 & MiniMax-H3) in EN+ZH"
         )
+    if doc_name == "README.md":
+        for flex_single_wf in ("QuantFunc-MiniMaxH3-fl2va-flex-6step.json", "QuantFunc-MiniMaxH3-ref2va-flex-6step.json"):
+            row = next((ln for ln in text.splitlines() if flex_single_wf in ln), "")
+            if "`attention_backend` int8, `sparse_attn` fast, `quality_enhance` on" not in row:
+                raise ValueError(f"{doc_name}: {flex_single_wf} row must document int8 + fast + quality_enhance on")
     if doc_name == "docs/USER_GUIDE.md":
         ltx_row = next((ln for ln in text.splitlines() if "`QuantFunc-LTX25-t2v.json`" in ln), "")
         if "`attention_backend` int8, `sparse_attn` fast" not in ltx_row:
             raise ValueError(f"{doc_name}: QuantFunc-LTX25-t2v.json row must document int8 + fast preset")
-        for ltx_tip in ("LTX-2.5, MiniMax-H3", "LTX-2.5、MiniMax-H3"):
-            if ltx_tip not in text:
-                raise ValueError(f"{doc_name}: missing LTX-2.5 preset mention {ltx_tip!r}")
+        for flex_single_wf in ("QuantFunc-MiniMaxH3-fl2va-flex-6step.json", "QuantFunc-MiniMaxH3-ref2va-flex-6step.json"):
+            row = next((ln for ln in text.splitlines() if f"`{flex_single_wf}`" in ln), "")
+            if "`attention_backend` int8, `sparse_attn` fast, `quality_enhance` on" not in row:
+                raise ValueError(f"{doc_name}: {flex_single_wf} row must document int8 + fast + quality_enhance on")
+        for video_tip in ("LTX-2.5 and MiniMax-H3", "LTX-2.5 与 MiniMax-H3"):
+            if video_tip not in text:
+                raise ValueError(f"{doc_name}: missing unified video preset mention {video_tip!r}")
     for p in qe_paras:
         m = _DOCS_PLAIN_RE.search(p)
         if m:
@@ -1316,7 +1330,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                         ("QuantFunc-MiniMaxH3-ref2va.json", "auto"),
                         ("QuantFunc-MiniMaxH3-fl2va-double-sampling.json", "auto"),
                         ("QuantFunc-MiniMaxH3-ref2va-double-sampling.json", "auto"),
-                        ("QuantFunc-MiniMaxH3-fl2va-flex-6step.json", "int8"),
+                        ("QuantFunc-MiniMaxH3-fl2va-flex-6step.json", "auto"),
                         ("QuantFunc-MiniMaxH3-ref2va-flex-6step.json", "sage"),
                         ("QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json", "auto"),
                         ("QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json", "auto")):
@@ -1328,6 +1342,16 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 raw = self._mutate_doc(wf, m)
                 with self.assertRaisesRegex(ValueError, "attention_backend"):
                     validate_workflow(wf, raw, self.schemas)
+        for wf, loader_cls, bad in (("QuantFunc-Krea2-t2i.json", "QuantFuncKrea2Loader", "int8"),
+                                    ("QuantFunc-QwenImage21-t2i.json", "QuantFuncQwenImage21Loader", "int8")):
+            idx = self._widget_index(loader_cls, "attention_backend")
+            with self.subTest(wf=wf, bad=bad):
+                def m_img(doc, cls_n=loader_cls, i=idx, b=bad):
+                    loader = next(n for n in doc["nodes"] if n["type"] == cls_n)
+                    loader["widgets_values"][i] = b
+
+                with self.assertRaisesRegex(ValueError, "attention_backend"):
+                    validate_workflow(wf, self._mutate_doc(wf, m_img), self.schemas)
 
     def test_mutation_qi21_loader_dials_rejected(self):
         qi_wf = "QuantFunc-QwenImage21-t2i.json"
@@ -1669,19 +1693,6 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "MarkdownNote"):
                         validate_workflow(swf, self._mutate_doc(swf, mut_snote), self.schemas)
 
-        # Flex 6-step single-stage H3 workflows still expect attention auto.
-        h3_auto = "QuantFunc-MiniMaxH3-fl2va-flex-6step.json"
-        for stale in ("attention sage.", "attention int8."):
-            with self.subTest(wf=h3_auto, stale=stale):
-                def restore_note(doc, s=stale):
-                    note = next(n for n in doc["nodes"] if n["id"] == 1)
-                    txt = note["widgets_values"][0].replace("attention auto.", s)
-                    note["widgets_values"][0] = txt
-                    note["widgets_values_named"]["text"] = txt
-
-                with self.assertRaisesRegex(ValueError, "MarkdownNote"):
-                    validate_workflow(h3_auto, self._mutate_doc(h3_auto, restore_note), self.schemas)
-
     def test_mutation_corrupted_block_cache_and_switches_rejected(self):
         def high_bc(doc):
             loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncLTXLoader")
@@ -1991,9 +2002,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         # (#10) sparse_attn flipped & invalid
         sol_idx = self._widget_index("QuantFuncH3Loader", "sparse_attn")
         for wf in flex_all:
-            spec = H3_FLEX_6STEP_SPECS[wf]
-            flipped = ("balanced", "fast") if spec["sparse_attn"] == "off" else ("balanced", "off")
-            for bad_sol in (*flipped, "turbo", True, 1):
+            for bad_sol in ("balanced", "off", "turbo", True, 1):
                 with self.subTest(case="sparse_attn", wf=wf, bad_sol=bad_sol):
                     def mut_sol(doc, v=bad_sol):
                         next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")["widgets_values"][sol_idx] = v
@@ -2050,7 +2059,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         # (#12) Loader remaining dials shifted
         for wf in ("QuantFunc-MiniMaxH3-fl2va-flex-6step.json", "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json"):
             dial_cases = [
-                ("attention_backend", "int8" if H3_FLEX_6STEP_SPECS[wf]["attention_backend"] == "auto" else "auto"),
+                ("attention_backend", "auto"),
                 ("block_cache", 0.03),
                 ("step_cache", 0.05),
                 ("quality_enhance", not H3_FLEX_6STEP_SPECS[wf]["quality_enhance"]),
@@ -2524,17 +2533,20 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         # (#20) MarkdownNote stale steps / missing fields / wrong sparse_attn or attention mode
         for wf in flex_all:
             spec = H3_FLEX_6STEP_SPECS[wf]
-            wrong_attn = "attention auto." if spec["attention_backend"] == "int8" else "attention int8."
             stale_replacements = [
                 ("6 total steps", "8 total steps"),
                 ("6 total steps", "3+3"),
                 (spec["transformer"], "minimax_h3_fl2va_4step_quantfunc_int4_r128.safetensors"),
                 (spec["lora"], "other_lora.safetensors"),
                 (spec["expected_note_mode"], "sparse_attn balanced"),
-                (spec["expected_note_mode"], "sparse_attn fast" if spec["sparse_attn"] == "off" else "sparse_attn off"),
+                (spec["expected_note_mode"], "sparse_attn off"),
                 (spec["expected_note_qe"], "quality_enhance off" if spec["quality_enhance"] else "quality_enhance on"),
                 (spec["expected_note_attn"], spec["expected_note_attn"][:-1]),
-                (spec["expected_note_attn"], wrong_attn),
+                (spec["expected_note_attn"], "attention auto."),
+                ("saved as `int8`", "default `auto`"),
+                ("saved as `fast`", "kept `off` by default"),
+                ("本工作流预置 **`int8`**", "默认 `auto`"),
+                ("本工作流预置 **`fast`**", "默认关闭（**`off`**）"),
             ]
             if spec["double_sampling"]:
                 stale_replacements.extend([
@@ -2550,6 +2562,10 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
 
                     with self.assertRaisesRegex(ValueError, "MarkdownNote"):
                         validate_workflow(wf, self._mutate_doc(wf, mut_note), self.schemas)
+            for stale_append in ("default `auto`", "kept `off` by default", "默认 `auto`", "默认关闭（**`off`**）"):
+                with self.subTest(case="note_stale_append", wf=wf, stale=stale_append):
+                    with self.assertRaisesRegex(ValueError, "contains stale default"):
+                        validate_workflow(wf, self._mutate_doc(wf, lambda d, s=stale_append: _sync_note(d, lambda t: t + f"\n{s}")), self.schemas)
 
     def test_mutation_fixed_seed_rejected(self):
         # Every seed node across all 16 workflows (including Stage 2 KSampler[11] in Krea2 double-sampling)
@@ -2685,15 +2701,36 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     mut = raw.replace("quality_enhance", "quality_enhance zqvcanary", 1)
                     with self.assertRaisesRegex(ValueError, "banned/NOTE_PARTS terms"):
                         _validate_docs_bilingual_and_guidance(rel, mut)
+            if rel == "README.md":
+                for flex_single_wf in ("QuantFunc-MiniMaxH3-fl2va-flex-6step.json", "QuantFunc-MiniMaxH3-ref2va-flex-6step.json"):
+                    with self.subTest(doc=rel, flex_single_row=flex_single_wf):
+                        lines = raw.splitlines()
+                        mut = "\n".join(
+                            ln.replace("`attention_backend` int8, `sparse_attn` fast, ", "`sparse_attn` off, ")
+                            if flex_single_wf in ln else ln
+                            for ln in lines
+                        )
+                        with self.assertRaisesRegex(ValueError, flex_single_wf):
+                            _validate_docs_bilingual_and_guidance(rel, mut)
             if rel == "docs/USER_GUIDE.md":
                 with self.subTest(doc=rel, case="ltx25_row_missing_preset"):
                     mut = raw.replace("; `attention_backend` int8, `sparse_attn` fast", "", 1)
                     with self.assertRaisesRegex(ValueError, "QuantFunc-LTX25-t2v.json row"):
                         _validate_docs_bilingual_and_guidance(rel, mut)
-                for ltx_tip in ("LTX-2.5, MiniMax-H3", "LTX-2.5、MiniMax-H3"):
-                    with self.subTest(doc=rel, stripped_ltx_tip=ltx_tip):
-                        with self.assertRaisesRegex(ValueError, "LTX-2.5 preset mention"):
-                            _validate_docs_bilingual_and_guidance(rel, raw.replace(ltx_tip, "MiniMax-H3"))
+                for flex_single_wf in ("QuantFunc-MiniMaxH3-fl2va-flex-6step.json", "QuantFunc-MiniMaxH3-ref2va-flex-6step.json"):
+                    with self.subTest(doc=rel, flex_single_row=flex_single_wf):
+                        lines = raw.splitlines()
+                        mut = "\n".join(
+                            ln.replace("`attention_backend` int8, `sparse_attn` fast, ", "`sparse_attn` off, ")
+                            if f"`{flex_single_wf}`" in ln else ln
+                            for ln in lines
+                        )
+                        with self.assertRaisesRegex(ValueError, flex_single_wf):
+                            _validate_docs_bilingual_and_guidance(rel, mut)
+                for video_tip in ("LTX-2.5 and MiniMax-H3", "LTX-2.5 与 MiniMax-H3"):
+                    with self.subTest(doc=rel, stripped_video_tip=video_tip):
+                        with self.assertRaisesRegex(ValueError, "unified video preset mention"):
+                            _validate_docs_bilingual_and_guidance(rel, raw.replace(video_tip, "MiniMax-H3"))
 
 
 if __name__ == "__main__":

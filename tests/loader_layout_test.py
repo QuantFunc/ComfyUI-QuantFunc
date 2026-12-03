@@ -560,9 +560,9 @@ class LoaderLayout(unittest.TestCase):
             "QuantFunc-MiniMaxH3-ref2va.json": "fast",
             "QuantFunc-MiniMaxH3-fl2va-double-sampling.json": "fast",
             "QuantFunc-MiniMaxH3-ref2va-double-sampling.json": "fast",
-            "QuantFunc-MiniMaxH3-fl2va-flex-6step.json": "off",
+            "QuantFunc-MiniMaxH3-fl2va-flex-6step.json": "fast",
             "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json": "fast",
-            "QuantFunc-MiniMaxH3-ref2va-flex-6step.json": "off",
+            "QuantFunc-MiniMaxH3-ref2va-flex-6step.json": "fast",
             "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json": "fast",
         }
         zero_bc_h3 = {
