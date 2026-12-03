@@ -1194,12 +1194,13 @@ _VIDEO_CACHE_NOTE_TOKENS = ("block_cache", "step_cache", "0.0")
 _H3_480P_NOTE_TOKENS = ("480p", "single-stage", "double-sampling", "单采", "双采")
 _H3_QE_SCENE_TOKENS = (
     "enabled (`ON`) by default",
-    "本工作流默认已**开启（`ON`）**",
+    "本工作流默认已**开启**（`ON`）",
     "calm dialogue",
     "action",
     "文戏",
     "武戏",
 )
+_BROKEN_CJK_BOLD_RE = re.compile(r"\*\*[^\n*]*[（(][^\n*]*[）)]\*\*(?=\w)")
 _H3_QE_STALE_DEFAULT_OFF_TOKENS = ("`OFF` (default)", "默认关闭")
 _H3_REF2VA_COMBAT_TOKENS = (
     "combat / fighting scenes",
@@ -1247,6 +1248,8 @@ def _validate_bilingual_usage_and_quality_notes(name, doc, loaders):
     wvn = note.get("widgets_values_named")
     if isinstance(wvn, dict) and "text" in wvn and wvn["text"] != text:
         raise ValueError(f"{name}: MarkdownNote id=1 widgets_values_named['text'] out of sync")
+    if "**开启（`ON`）**" in text or _BROKEN_CJK_BOLD_RE.search(text):
+        raise ValueError(f"{name}: MarkdownNote id=1 contains broken CommonMark CJK bold formatting")
     for tok in _BILINGUAL_NOTE_REQUIRED_TOKENS:
         if tok not in text:
             raise ValueError(f"{name}: MarkdownNote id=1 missing bilingual/quality token {tok!r}")
@@ -2954,6 +2957,26 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 with self.subTest(wf=ref_wf, stripped_combat=combat_tok):
                     with self.assertRaisesRegex(ValueError, "combat sparse_attn off guidance"):
                         validate_workflow(ref_wf, self._mutate_doc(ref_wf, lambda d, t=combat_tok: _replace_note(d, t, "REMOVED")), self.schemas)
+
+        # 5c. Reject broken CommonMark CJK bold formatting on MiniMax-H3 and Qwen-Image-2.1
+        for bold_wf in ("QuantFunc-MiniMaxH3-fl2va.json", "QuantFunc-QwenImage21-t2i.json"):
+            with self.subTest(case="reverted_broken_cjk_bold", wf=bold_wf):
+                with self.assertRaisesRegex(ValueError, "broken CommonMark CJK bold"):
+                    validate_workflow(
+                        bold_wf,
+                        self._mutate_doc(
+                            bold_wf,
+                            lambda d: _replace_note(d, "本工作流默认已**开启**（`ON`）以", "本工作流默认已**开启（`ON`）**以"),
+                        ),
+                        self.schemas,
+                    )
+            with self.subTest(case="generic_broken_cjk_bold", wf=bold_wf):
+                with self.assertRaisesRegex(ValueError, "broken CommonMark CJK bold"):
+                    validate_workflow(
+                        bold_wf,
+                        self._mutate_doc(bold_wf, lambda d: _append_note(d, "\n**测试（`X`）**字")),
+                        self.schemas,
+                    )
 
         # 6. NOTE_PARTS inner-vocab canary rejected across ALL 4 model families (without spelling banned words)
         with mock.patch.object(bt, "NOTE_PARTS", bt.NOTE_PARTS | {bt.h("zqvcanary")}):
