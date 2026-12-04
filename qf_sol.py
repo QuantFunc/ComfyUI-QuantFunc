@@ -5,6 +5,8 @@ from typing import Optional
 
 _PROFILES = ("off", "balanced", "quality", "fast")
 _SINK_MODES = ("off", "exact_kv", "exact_kv_and_rows")
+_SHORT_SCHEDULE_MAX_STEPS = 6
+_MIN_SPARSE_STEPS_BEFORE_TAIL = 4
 
 
 def _number(value, default, name):
@@ -32,17 +34,27 @@ class Options:
     def enabled(self) -> bool:
         return self.profile != "off"
 
-    def native(self, sampling=None):
+    def native(self, sampling=None, *, total_steps=None):
+        if total_steps is not None and (isinstance(total_steps, bool) or not isinstance(total_steps, int)):
+            raise ValueError("Sol total_steps must be an integer")
         if not self.enabled:
             return None
+        first_steps_dense = 1
+        last_steps_dense = 0 if self.profile == "fast" else 1
+        steps = total_steps if (total_steps is not None and total_steps > 0) else None
+        if steps is not None and last_steps_dense > 0:
+            avail = max(0, steps - first_steps_dense - _MIN_SPARSE_STEPS_BEFORE_TAIL)
+            last_steps_dense = min(last_steps_dense, avail)
         out = {
             "enabled": True,
             "profile": self.profile,
-            "first_steps_dense": 0,
-            "last_steps_dense": 1,
+            "first_steps_dense": first_steps_dense,
+            "last_steps_dense": last_steps_dense,
             "window": None,
             "min_tokens": self.min_tokens,
         }
+        if steps is not None and steps <= _SHORT_SCHEDULE_MAX_STEPS:
+            out["plan_interval"] = 1
         if self.sink_conditioning is not None:
             out["sink_conditioning"] = self.sink_conditioning
         return out

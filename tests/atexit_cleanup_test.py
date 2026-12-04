@@ -875,9 +875,9 @@ class AtexitCleanupTests(unittest.TestCase):
         section = readme.split("## Recent Updates", 1)[1].split("\n## ", 1)[0]
         headings = re.findall(r"^### Engine .+$", section, flags=re.M)
         self.assertLessEqual(len(headings), 3, f"Recent Updates headings={headings}")
-        self.assertTrue(headings and headings[0].startswith("### Engine 0.0.22 · Plugin 0.0.10"), headings)
+        self.assertTrue(headings and headings[0].startswith("### Engine 0.0.23 · Plugin 0.0.11"), headings)
         user_guide = (_PLUGIN_DIR / "docs" / "USER_GUIDE.md").read_text(encoding="utf-8")
-        self.assertIn("(0.0.22, Linux & Windows)", user_guide)
+        self.assertIn("(0.0.23, Linux & Windows)", user_guide)
         forbidden_gpu_pat = re.compile(
             r"\b(?:" + "|".join(p + n for p, n in (("A", "100"), ("H", "100"), ("H", "200"),
                                                    ("B", "100"), ("B", "200"), ("GB", "300"))) + r")\b"

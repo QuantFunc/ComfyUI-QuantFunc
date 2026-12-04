@@ -1298,22 +1298,48 @@ if _IMPORT_OK:
         @classmethod
         def INPUT_TYPES(cls):
             import nodes as _comfy_nodes
-            return {"required": {
-                "samples": ("LATENT", {"tooltip": "The stage 1 sampler's output (MiniMax-H3 audio+video latent)."}),
-                "scale_by": ("FLOAT", {"default": 2.0, "min": 1.0, "max": 4.0, "step": 0.05,
-                                       "tooltip": "High-res size = the stage 1 size x this, rounded to a multiple of 32."}),
-                "upscale_method": (_comfy_nodes.LatentUpscaleBy.upscale_methods, {"default": "bilinear"}),
-            }}
+            return {
+                "required": {
+                    "samples": ("LATENT", {"tooltip": "The stage 1 sampler's output (MiniMax-H3 audio+video latent)."}),
+                    "scale_by": ("FLOAT", {"default": 2.0, "min": 1.0, "max": 4.0, "step": 0.05,
+                                           "advanced": True,
+                                           "tooltip": (
+                                               "Standalone fallback scale multiplier (high-res size = the stage 1 size x this, "
+                                               "rounded to a multiple of 32) when target_width/target_height are unconnected."
+                                           )}),
+                    "upscale_method": (_comfy_nodes.LatentUpscaleBy.upscale_methods, {
+                        "default": "bilinear",
+                        "tooltip": "Latent interpolation method (connect from QuantFunc Video Resolution upscale_method in two-stage workflows).",
+                    }),
+                },
+                "optional": {
+                    "target_width": ("INT", {
+                        "forceInput": True,
+                        "tooltip": (
+                            "Optional exact Stage 2 width (multiple of 32). Connect together with target_height "
+                            "from QuantFunc Video Resolution to override scale_by with zero rounding drift."
+                        ),
+                    }),
+                    "target_height": ("INT", {
+                        "forceInput": True,
+                        "tooltip": (
+                            "Optional exact Stage 2 height (multiple of 32). Connect together with target_width "
+                            "from QuantFunc Video Resolution to override scale_by with zero rounding drift."
+                        ),
+                    }),
+                },
+            }
 
         RETURN_TYPES = ("LATENT", "INT", "INT")
         RETURN_NAMES = ("samples", "width", "height")
         FUNCTION = "upscale"
         CATEGORY = "model/latent"
 
-        def upscale(self, samples, scale_by, upscale_method):
+        def upscale(self, samples, scale_by, upscale_method, target_width=None, target_height=None):
             import comfy.latent_formats
             import comfy.nested_tensor
             import comfy.utils
+            import nodes as _comfy_nodes
             from comfy_extras.nodes_minimax_h3 import CANVAS_MULTIPLE
             fmt = comfy.latent_formats.MiniMaxH3Video
             parts = samples["samples"].unbind() if isinstance(samples["samples"], comfy.nested_tensor.NestedTensor) else ()
@@ -1326,14 +1352,46 @@ if _IMPORT_OK:
                 raise ValueError(f"QuantFunc MiniMax-H3 Latent Upscale: canvas multiple {CANVAS_MULTIPLE} is not a whole "
                                  f"number of {px}-pixel latent cells")
             video, audio = parts
-            out_w, out_h = (max(CANVAS_MULTIPLE, round(n * px * scale_by / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
-                            for n in (video.shape[-1], video.shape[-2]))
+            in_w, in_h = int(video.shape[-1]) * px, int(video.shape[-2]) * px
+            if in_w <= 0 or in_h <= 0:
+                raise ValueError("QuantFunc MiniMax-H3 Latent Upscale: input video latent must have positive spatial dimensions")
+            if (target_width is None) != (target_height is None):
+                raise ValueError(
+                    "QuantFunc MiniMax-H3 Latent Upscale: connect both target_width and target_height together, "
+                    "or leave both unconnected to use scale_by"
+                )
+            if target_width is not None:
+                for axis, val in (("target_width", target_width), ("target_height", target_height)):
+                    if isinstance(val, bool) or not isinstance(val, int):
+                        raise ValueError(
+                            f"QuantFunc MiniMax-H3 Latent Upscale: {axis} must be an integer, got {val!r}"
+                        )
+                    if val < CANVAS_MULTIPLE or val > _comfy_nodes.MAX_RESOLUTION or val % CANVAS_MULTIPLE != 0:
+                        raise ValueError(
+                            f"QuantFunc MiniMax-H3 Latent Upscale: {axis}={val} must be a multiple of "
+                            f"{CANVAS_MULTIPLE} in [{CANVAS_MULTIPLE}, {_comfy_nodes.MAX_RESOLUTION}]"
+                        )
+                if target_width < in_w or target_height < in_h:
+                    raise ValueError(
+                        f"QuantFunc MiniMax-H3 Latent Upscale: target size {target_width}x{target_height} "
+                        f"must be >= input size {in_w}x{in_h} on both axes"
+                    )
+                out_w, out_h = target_width, target_height
+            else:
+                out_w, out_h = (max(CANVAS_MULTIPLE, round(n * px * scale_by / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+                                for n in (video.shape[-1], video.shape[-2]))
+            if not isinstance(upscale_method, str) or upscale_method not in _comfy_nodes.LatentUpscaleBy.upscale_methods:
+                raise ValueError(
+                    f"QuantFunc MiniMax-H3 Latent Upscale: upscale_method must be one of "
+                    f"{list(_comfy_nodes.LatentUpscaleBy.upscale_methods)}, got {upscale_method!r}"
+                )
             video = comfy.utils.common_upscale(video, out_w // px, out_h // px, upscale_method, "disabled")
             out = samples.copy()
             out["samples"] = comfy.nested_tensor.NestedTensor((video, audio))
             return (out, out_w, out_h)
 
     from .qf_h3_flex_scheduler import QuantFuncH3FlexScheduler
+    from .qf_video_resolution import QuantFuncVideoResolution
 
     NODE_CLASS_MAPPINGS.update({
         "QuantFuncLTXLoader": QuantFuncLTXLoader,
@@ -1343,6 +1401,7 @@ if _IMPORT_OK:
         "QuantFuncNativeLoRA": QuantFuncNativeLoRA,
         "QuantFuncH3LatentUpscale": QuantFuncH3LatentUpscale,
         "QuantFuncH3FlexScheduler": QuantFuncH3FlexScheduler,
+        "QuantFuncVideoResolution": QuantFuncVideoResolution,
     })
     NODE_DISPLAY_NAME_MAPPINGS.update({
         "QuantFuncLTXLoader": "QuantFunc LTX-2 Loader",
@@ -1352,6 +1411,7 @@ if _IMPORT_OK:
         "QuantFuncNativeLoRA": qfmp.NATIVE_LORA_NODE,
         "QuantFuncH3LatentUpscale": "QuantFunc MiniMax-H3 Latent Upscale",
         "QuantFuncH3FlexScheduler": "QuantFunc MiniMax-H3 Flex Scheduler",
+        "QuantFuncVideoResolution": "QuantFunc Video Resolution",
     })
 
     try:

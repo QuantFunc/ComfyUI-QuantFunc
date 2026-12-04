@@ -28,6 +28,7 @@ sys.path.insert(0, str(TESTS_DIR))
 import _banned_terms as bt  # noqa: E402
 from qf_file_hints import name_matches_hints  # noqa: E402
 import qf_sol  # noqa: E402
+from qf_video_resolution import compute_video_resolution  # noqa: E402
 
 EXPECTED_WORKFLOWS = {
     "QuantFunc-Krea2-t2i.json",
@@ -107,12 +108,13 @@ H3_FLEX_6STEP_SPECS = {
         "transformer": "minimax_h3_fl2va_quantfunc_int4_r64_base.safetensors",
         "lora": "flex_fl2av_adapter-qf-bf16.safetensors",
         "double_sampling": False,
+        "split_step": None,
         "attention_backend": "int8",
         "sparse_attn": "fast",
         "quality_enhance": True,
         "stage1_type": "MiniMaxH3ImageToVideo",
         "stage2_type": None,
-        "canvas": (768, 768, 124),
+        "canvas": (640, 640, 124),
         "ref_image_size": None,
         "save_prefix": "video/QuantFunc_H3_fl2va_flex_6step",
         "expected_note_attn": "attention int8.",
@@ -123,12 +125,13 @@ H3_FLEX_6STEP_SPECS = {
         "transformer": "minimax_h3_fl2va_quantfunc_int4_r64_base.safetensors",
         "lora": "flex_fl2av_adapter-qf-bf16.safetensors",
         "double_sampling": True,
+        "split_step": 3,
         "attention_backend": "int8",
         "sparse_attn": "fast",
         "quality_enhance": True,
         "stage1_type": "MiniMaxH3ImageToVideo",
         "stage2_type": "QuantFuncH3ImageToVideoStage2",
-        "canvas": (768, 768, 124),
+        "canvas": (896, 512, 124),
         "ref_image_size": None,
         "save_prefix": "video/QuantFunc_H3_fl2va_flex_6step_two_stage",
         "expected_note_attn": "attention int8.",
@@ -139,12 +142,13 @@ H3_FLEX_6STEP_SPECS = {
         "transformer": "minimax_h3_ref2va_quantfunc_int4_r64_base.safetensors",
         "lora": "flex_ref2av_adapter-qf-bf16.safetensors",
         "double_sampling": False,
+        "split_step": None,
         "attention_backend": "int8",
         "sparse_attn": "fast",
         "quality_enhance": True,
         "stage1_type": "MiniMaxH3ReferenceToVideo",
         "stage2_type": None,
-        "canvas": (1024, 1024, 124),
+        "canvas": (640, 640, 124),
         "ref_image_size": "match",
         "save_prefix": "video/QuantFunc_H3_ref2va_flex_6step",
         "expected_note_attn": "attention int8.",
@@ -155,17 +159,75 @@ H3_FLEX_6STEP_SPECS = {
         "transformer": "minimax_h3_ref2va_quantfunc_int4_r64_base.safetensors",
         "lora": "flex_ref2av_adapter-qf-bf16.safetensors",
         "double_sampling": True,
+        "split_step": 3,
         "attention_backend": "int8",
         "sparse_attn": "fast",
         "quality_enhance": True,
         "stage1_type": "MiniMaxH3ReferenceToVideo",
         "stage2_type": "QuantFuncH3ReferenceToVideoStage2",
-        "canvas": (768, 768, 124),
+        "canvas": (896, 512, 124),
         "ref_image_size": "match",
         "save_prefix": "video/QuantFunc_H3_ref2va_flex_6step_two_stage",
         "expected_note_attn": "attention int8.",
         "expected_note_mode": "sparse_attn fast",
         "expected_note_qe": "quality_enhance on",
+    },
+}
+
+VIDEO_RESOLUTION_SPECS = {
+    "QuantFunc-LTX25-t2v.json": {
+        "kind": "ltx",
+        "expected_widgets": ["720p", "16:9 (Widescreen)", 2.0, "nearest-exact"],
+        "stage1_type": "EmptyLTXVLatentVideo",
+        "stage2_type": None,
+    },
+    "QuantFunc-MiniMaxH3-fl2va.json": {
+        "kind": "h3_single",
+        "expected_widgets": ["480p", "1:1 (Square)", 1.5, "nearest-exact"],
+        "stage1_type": "MiniMaxH3ImageToVideo",
+        "stage2_type": None,
+    },
+    "QuantFunc-MiniMaxH3-fl2va-flex-6step.json": {
+        "kind": "h3_single",
+        "expected_widgets": ["480p", "1:1 (Square)", 1.5, "nearest-exact"],
+        "stage1_type": "MiniMaxH3ImageToVideo",
+        "stage2_type": None,
+    },
+    "QuantFunc-MiniMaxH3-ref2va.json": {
+        "kind": "h3_single",
+        "expected_widgets": ["480p", "1:1 (Square)", 1.5, "nearest-exact"],
+        "stage1_type": "MiniMaxH3ReferenceToVideo",
+        "stage2_type": None,
+    },
+    "QuantFunc-MiniMaxH3-ref2va-flex-6step.json": {
+        "kind": "h3_single",
+        "expected_widgets": ["480p", "1:1 (Square)", 1.5, "nearest-exact"],
+        "stage1_type": "MiniMaxH3ReferenceToVideo",
+        "stage2_type": None,
+    },
+    "QuantFunc-MiniMaxH3-fl2va-double-sampling.json": {
+        "kind": "h3_double",
+        "expected_widgets": ["768p", "16:9 (Widescreen)", 1.5, "nearest-exact"],
+        "stage1_type": "MiniMaxH3ImageToVideo",
+        "stage2_type": "QuantFuncH3ImageToVideoStage2",
+    },
+    "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json": {
+        "kind": "h3_double",
+        "expected_widgets": ["768p", "16:9 (Widescreen)", 1.5, "nearest-exact"],
+        "stage1_type": "MiniMaxH3ImageToVideo",
+        "stage2_type": "QuantFuncH3ImageToVideoStage2",
+    },
+    "QuantFunc-MiniMaxH3-ref2va-double-sampling.json": {
+        "kind": "h3_double",
+        "expected_widgets": ["768p", "16:9 (Widescreen)", 1.5, "nearest-exact"],
+        "stage1_type": "MiniMaxH3ReferenceToVideo",
+        "stage2_type": "QuantFuncH3ReferenceToVideoStage2",
+    },
+    "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json": {
+        "kind": "h3_double",
+        "expected_widgets": ["768p", "16:9 (Widescreen)", 1.5, "nearest-exact"],
+        "stage1_type": "MiniMaxH3ReferenceToVideo",
+        "stage2_type": "QuantFuncH3ReferenceToVideoStage2",
     },
 }
 
@@ -539,10 +601,11 @@ def _validate_loader_node(name, node, loader_schemas):
     opt = qf_sol.from_loader(**sol_kwargs)
     if opt.enabled:
         payload = opt.native()
+        expected_lsd = 0 if by_name["sparse_attn"] == "fast" else 1
         if (payload != opt.native(_ContractSampling)
                 or payload.get("profile") != by_name["sparse_attn"]
-                or payload.get("first_steps_dense") != 0
-                or payload.get("last_steps_dense") != 1
+                or payload.get("first_steps_dense") != 1
+                or payload.get("last_steps_dense") != expected_lsd
                 or payload.get("window") is not None
                 or "tau" in payload or "selector" in payload):
             raise ValueError(f"{name}: node {nid} ({ntype}) invalid sparse payload {payload!r}")
@@ -648,6 +711,246 @@ def _validate_qi21(name, doc, loaders):
         raise ValueError(f"{name}: QI-2.1 must not bypass QuantFuncNativeLoRA with direct Loader -> KSampler link")
 
 
+def _validate_video_resolution_wiring(name, doc):
+    spec = VIDEO_RESOLUTION_SPECS[name]
+    vr_nodes = [n for n in doc["nodes"] if n.get("type") == "QuantFuncVideoResolution"]
+    if len(vr_nodes) != 1:
+        raise ValueError(f"{name}: expected unique QuantFuncVideoResolution node, got {len(vr_nodes)}")
+    vr = vr_nodes[0]
+    if vr.get("mode", 0) != 0:
+        raise ValueError(f"{name}: QuantFuncVideoResolution id={vr['id']} must be active (mode=0)")
+    if vr.get("inputs") != []:
+        raise ValueError(f"{name}: QuantFuncVideoResolution id={vr['id']} must declare inputs == []")
+    if vr.get("size") != [340, 290]:
+        raise ValueError(f"{name}: QuantFuncVideoResolution id={vr['id']} size={vr.get('size')!r} != [340, 290]")
+    if (vr.get("properties") or {}).get("Node name for S&R") != "QuantFuncVideoResolution":
+        raise ValueError(f"{name}: QuantFuncVideoResolution id={vr['id']} S&R property mismatch")
+
+    vx, vy = vr.get("pos") or [0, 0]
+    vw, vh = vr["size"]
+    vr_box = (vx, vy - 30, vx + vw, vy + vh)
+    for other in doc["nodes"]:
+        if other.get("id") == vr["id"]:
+            continue
+        ox, oy = other.get("pos") or [0, 0]
+        ow, oh = other.get("size") or [0, 0]
+        obox = (ox, oy - 30, ox + ow, oy + oh)
+        if not (obox[2] <= vr_box[0] or vr_box[2] <= obox[0] or obox[3] <= vr_box[1] or vr_box[3] <= obox[1]):
+            raise ValueError(
+                f"{name}: QuantFuncVideoResolution id={vr['id']} overlaps node {other.get('id')} ({other.get('type')})"
+            )
+
+    wv = vr.get("widgets_values")
+    if (
+        not isinstance(wv, list)
+        or len(wv) != 4
+        or not isinstance(wv[0], str)
+        or not isinstance(wv[1], str)
+        or not _is_finite_number(wv[2])
+        or not isinstance(wv[3], str)
+    ):
+        raise ValueError(f"{name}: QuantFuncVideoResolution widgets_values malformed {wv!r}")
+    if (
+        wv[:2] != spec["expected_widgets"][:2]
+        or float(wv[2]) != float(spec["expected_widgets"][2])
+        or wv[3] != spec["expected_widgets"][3]
+    ):
+        raise ValueError(
+            f"{name}: QuantFuncVideoResolution widgets_values={wv!r} != {spec['expected_widgets']!r}"
+        )
+    wvn = vr.get("widgets_values_named")
+    expected_named = {
+        "resolution": wv[0],
+        "aspect_ratio": wv[1],
+        "upscale_ratio": wv[2],
+        "upscale_method": wv[3],
+    }
+    if (
+        not isinstance(wvn, dict)
+        or set(wvn) != set(expected_named)
+        or wvn["resolution"] != wv[0]
+        or wvn["aspect_ratio"] != wv[1]
+        or not _is_finite_number(wvn["upscale_ratio"])
+        or float(wvn["upscale_ratio"]) != float(wv[2])
+        or wvn["upscale_method"] != wv[3]
+    ):
+        raise ValueError(
+            f"{name}: QuantFuncVideoResolution widgets_values_named={wvn!r} != {expected_named!r}"
+        )
+
+    exp_w, exp_h, exp_s1w, exp_s1h = compute_video_resolution(wv[0], wv[1], wv[2])
+    links_by_id = {l[0]: l for l in doc["links"]}
+
+    def _assert_wire(src_node, src_slot, dst_node, input_name, expected_type="INT"):
+        dst_inputs = dst_node.get("inputs") or []
+        match = next(((idx, inp) for idx, inp in enumerate(dst_inputs) if inp.get("name") == input_name), None)
+        if match is None:
+            raise ValueError(f"{name}: node {dst_node['id']} ({dst_node['type']}) missing input {input_name!r}")
+        dst_slot, inp = match
+        lid = inp.get("link")
+        if lid not in links_by_id:
+            raise ValueError(
+                f"{name}: node {dst_node['id']} ({dst_node['type']}).{input_name} is unwired"
+            )
+        link = links_by_id[lid]
+        if (
+            link[1] != src_node["id"]
+            or link[2] != src_slot
+            or link[3] != dst_node["id"]
+            or link[4] != dst_slot
+            or link[5] != expected_type
+        ):
+            raise ValueError(
+                f"{name}: {expected_type} wire mismatch for {dst_node['type']}.{input_name}: "
+                f"expected ({src_node['id']}:{src_slot} -> {dst_node['id']}:{dst_slot}), got {link!r}"
+            )
+        return inp
+
+    s1_nodes = [n for n in doc["nodes"] if n.get("type") == spec["stage1_type"] and n.get("mode", 0) == 0]
+    if len(s1_nodes) != 1:
+        raise ValueError(f"{name}: expected unique active Stage 1 node {spec['stage1_type']}")
+    s1 = s1_nodes[0]
+
+    vr_outputs = vr.get("outputs") or []
+    expected_vr_outputs = ["stage1_width", "stage1_height", "output_width", "output_height", "upscale_method"]
+    expected_vr_types = ["INT", "INT", "INT", "INT", "COMBO"]
+    if [out.get("name") for out in vr_outputs] != expected_vr_outputs:
+        raise ValueError(
+            f"{name}: QuantFuncVideoResolution outputs={[out.get('name') for out in vr_outputs]!r} != {expected_vr_outputs!r}"
+        )
+    if [out.get("type") for out in vr_outputs] != expected_vr_types:
+        raise ValueError(
+            f"{name}: QuantFuncVideoResolution output types={[out.get('type') for out in vr_outputs]!r} != {expected_vr_types!r}"
+        )
+
+    kind = spec["kind"]
+    if kind == "ltx":
+        _assert_wire(vr, 0, s1, "width")
+        _assert_wire(vr, 1, s1, "height")
+        for slot in (2, 3, 4):
+            if vr_outputs[slot].get("links"):
+                raise ValueError(f"{name}: LTX QuantFuncVideoResolution slot {slot} should stay unwired")
+        s1_wv = s1.get("widgets_values") or []
+        s1_wvn = s1.get("widgets_values_named") or {}
+        if len(s1_wv) < 2 or s1_wv[0] != exp_s1w or s1_wv[1] != exp_s1h:
+            raise ValueError(
+                f"{name}: EmptyLTXVLatentVideo fallback size={s1_wv[:2]!r} != [{exp_s1w}, {exp_s1h}]"
+            )
+        if s1_wvn.get("width") != exp_s1w or s1_wvn.get("height") != exp_s1h:
+            raise ValueError(f"{name}: EmptyLTXVLatentVideo widgets_values_named width/height out of sync")
+    elif kind == "h3_single":
+        _assert_wire(vr, 2, s1, "width")
+        _assert_wire(vr, 3, s1, "height")
+        for slot in (0, 1, 4):
+            if vr_outputs[slot].get("links"):
+                raise ValueError(f"{name}: single-stage H3 QuantFuncVideoResolution slot {slot} should stay unwired")
+        s1_wv = s1.get("widgets_values") or []
+        s1_wvn = s1.get("widgets_values_named") or {}
+        if len(s1_wv) < 3 or s1_wv[1] != exp_w or s1_wv[2] != exp_h:
+            raise ValueError(
+                f"{name}: Stage 1 fallback size={s1_wv[1:3]!r} != [{exp_w}, {exp_h}]"
+            )
+        if s1_wvn.get("width") != exp_w or s1_wvn.get("height") != exp_h:
+            raise ValueError(f"{name}: Stage 1 widgets_values_named width/height out of sync")
+    else:
+        if any(n.get("type") == "VAEEncode" for n in doc["nodes"]):
+            raise ValueError(f"{name}: double-sampling MiniMax-H3 must stay pure latent-space (no VAEEncode)")
+        _assert_wire(vr, 0, s1, "width")
+        _assert_wire(vr, 1, s1, "height")
+        s1_wv = s1.get("widgets_values") or []
+        s1_wvn = s1.get("widgets_values_named") or {}
+        if len(s1_wv) < 3 or s1_wv[1] != exp_s1w or s1_wv[2] != exp_s1h:
+            raise ValueError(
+                f"{name}: double-sampling Stage 1 fallback size={s1_wv[1:3]!r} != [{exp_s1w}, {exp_s1h}]"
+            )
+        if s1_wvn.get("width") != exp_s1w or s1_wvn.get("height") != exp_s1h:
+            raise ValueError(f"{name}: Stage 1 widgets_values_named width/height out of sync")
+
+        upscales = [n for n in doc["nodes"] if n.get("type") == "QuantFuncH3LatentUpscale" and n.get("mode", 0) == 0]
+        if len(upscales) != 1:
+            raise ValueError(f"{name}: expected unique active QuantFuncH3LatentUpscale")
+        up = upscales[0]
+        uwv = up.get("widgets_values")
+        uwvn = up.get("widgets_values_named")
+        if (
+            not isinstance(uwv, list)
+            or len(uwv) != 2
+            or not _is_finite_number(uwv[0])
+            or uwv[0] != 1.5
+            or uwv[1] != "nearest-exact"
+        ):
+            raise ValueError(f"{name}: QuantFuncH3LatentUpscale widgets_values={uwv!r} != [1.5, 'nearest-exact']")
+        if (
+            not isinstance(uwvn, dict)
+            or set(uwvn) != {"scale_by", "upscale_method"}
+            or not _is_finite_number(uwvn["scale_by"])
+            or uwvn["scale_by"] != 1.5
+            or uwvn["upscale_method"] != "nearest-exact"
+        ):
+            raise ValueError(f"{name}: QuantFuncH3LatentUpscale widgets_values_named={uwvn!r} out of sync")
+
+        tw_inp = _assert_wire(vr, 2, up, "target_width")
+        th_inp = _assert_wire(vr, 3, up, "target_height")
+        for slot_name, inp in (("target_width", tw_inp), ("target_height", th_inp)):
+            if inp.get("shape") != 7 or "widget" in inp:
+                raise ValueError(
+                    f"{name}: QuantFuncH3LatentUpscale.{slot_name} must be optional forceInput socket (shape=7, no widget)"
+                )
+        um_inp = _assert_wire(vr, 4, up, "upscale_method", expected_type="COMBO")
+        if (um_inp.get("widget") or {}).get("name") != "upscale_method":
+            raise ValueError(
+                f"{name}: QuantFuncH3LatentUpscale.upscale_method must retain widget binding"
+            )
+
+        s2_nodes = [n for n in doc["nodes"] if n.get("type") == spec["stage2_type"] and n.get("mode", 0) == 0]
+        if len(s2_nodes) != 1:
+            raise ValueError(f"{name}: expected unique active Stage 2 node {spec['stage2_type']}")
+        s2 = s2_nodes[0]
+        _assert_wire(up, 1, s2, "width")
+        _assert_wire(up, 2, s2, "height")
+        s2_wv = s2.get("widgets_values") or []
+        s2_wvn = s2.get("widgets_values_named") or {}
+        if len(s2_wv) < 2 or s2_wv[0] != exp_w or s2_wv[1] != exp_h:
+            raise ValueError(
+                f"{name}: Stage 2 fallback size={s2_wv[:2]!r} != [{exp_w}, {exp_h}]"
+            )
+        if s2_wvn.get("width") != exp_w or s2_wvn.get("height") != exp_h:
+            raise ValueError(f"{name}: Stage 2 widgets_values_named width/height out of sync")
+
+    note = next(n for n in doc["nodes"] if n.get("id") == 1 and n.get("type") == "MarkdownNote")
+    note_text = note["widgets_values"][0]
+    if "QuantFunc Video Resolution" not in note_text:
+        raise ValueError(f"{name}: MarkdownNote id=1 must document 'QuantFunc Video Resolution'")
+    stale_tokens = [
+        "768x768",
+        "1152x1152",
+        "1024x1024",
+        "768\u00d7768",
+        "1152\u00d71152",
+        "512x512",
+        "512\u00d7512",
+        "480x480",
+        "480\u00d7480",
+        "704x704",
+        "704\u00d7704",
+        "model_family",
+    ]
+    if kind == "h3_double":
+        stale_tokens.extend(["640x640", "960x960", "640\u00d7640", "960\u00d7960"])
+        for req_tok in ("896x512", "1344x768", "768p", "16:9 (Widescreen)", "nearest-exact", "upscale_method"):
+            if req_tok not in note_text:
+                raise ValueError(f"{name}: double-sampling MarkdownNote id=1 missing {req_tok!r}")
+    for stale in stale_tokens:
+        if stale in note_text:
+            raise ValueError(f"{name}: MarkdownNote id=1 contains stale text {stale!r}")
+    for lineno, line in enumerate(note_text.splitlines(), 1):
+        if all(t in line for t in ("480p", "720p", "1080p")):
+            if not ("320p" in line and "768p" in line):
+                raise ValueError(
+                    f"{name}: MarkdownNote line {lineno} mentions 480p/720p/1080p without 320p and 768p: {line!r}"
+                )
+
+
 def _validate_ltx25(name, doc, loaders):
     ltx_loaders = [(n, vals) for n, vals in loaders if n.get("type") == "QuantFuncLTXLoader"]
     if not ltx_loaders:
@@ -674,9 +977,9 @@ def _validate_ltx25(name, doc, loaders):
         opt = qf_sol.from_loader(sparse_attn=vals.get("sparse_attn"))
         payload = opt.native()
         if (opt.min_tokens != 0 or payload.get("min_tokens") != 0
-                or payload.get("first_steps_dense") != 0 or payload.get("last_steps_dense") != 1
+                or payload.get("first_steps_dense") != 1 or payload.get("last_steps_dense") != 0
                 or payload.get("window") is not None):
-            raise ValueError(f"{name}: LTX-2.5 loader must emit min_tokens=0, first_steps_dense=0, last_steps_dense=1, window=None (got {payload!r})")
+            raise ValueError(f"{name}: LTX-2.5 loader must emit min_tokens=0, first_steps_dense=1, last_steps_dense=0, window=None (got {payload!r})")
     note = next(n for n in doc["nodes"] if n.get("id") == 1 and n.get("type") == "MarkdownNote")
     note_text = note["widgets_values"][0]
     for tok in ("saved as `int8`", "saved as `fast`", "本工作流预置 **`int8`**", "本工作流预置 **`fast`**"):
@@ -685,6 +988,7 @@ def _validate_ltx25(name, doc, loaders):
     for stale in ("default `auto`", "default `balanced`", "默认 `auto`", "默认 **`balanced`**"):
         if stale in note_text:
             raise ValueError(f"{name}: LTX-2.5 MarkdownNote id=1 contains stale default {stale!r}")
+    _validate_video_resolution_wiring(name, doc)
 
 
 def _validate_minimax_h3(name, raw_text, doc, loaders):
@@ -694,9 +998,10 @@ def _validate_minimax_h3(name, raw_text, doc, loaders):
     for n, vals in h3_loaders:
         opt = qf_sol.from_loader(sparse_attn=vals.get("sparse_attn"))
         payload = opt.native() if opt.enabled else None
+        expected_lsd = 0 if vals.get("sparse_attn") == "fast" else 1
         if opt.min_tokens != 0 or (opt.enabled and (
-                payload.get("min_tokens") != 0 or payload.get("first_steps_dense") != 0
-                or payload.get("last_steps_dense") != 1 or payload.get("window") is not None)):
+                payload.get("min_tokens") != 0 or payload.get("first_steps_dense") != 1
+                or payload.get("last_steps_dense") != expected_lsd or payload.get("window") is not None)):
             raise ValueError(f"{name}: MiniMax-H3 loader invalid sparse payload (got {payload!r})")
     if "sol_vae" in raw_text.lower():
         raise ValueError(f"{name}: forbidden 'sol_vae' reference in MiniMax-H3 workflow")
@@ -775,6 +1080,7 @@ def _validate_minimax_h3(name, raw_text, doc, loaders):
     for stale_off in _H3_QE_STALE_DEFAULT_OFF_TOKENS:
         if stale_off in text:
             raise ValueError(f"{name}: MiniMax-H3 MarkdownNote id=1 contains stale default-off wording {stale_off!r}")
+    _validate_video_resolution_wiring(name, doc)
 
 
 def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
@@ -917,12 +1223,13 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
         split = splits[0]
         if split.get("mode", 0) != 0:
             raise ValueError(f"{name}: SplitSigmas id={split['id']} must be active (mode=0)")
+        expected_split = spec["split_step"]
         spwv = split.get("widgets_values")
-        if not isinstance(spwv, list) or len(spwv) != 1 or not _is_strict_int(spwv[0]) or spwv[0] != 2:
-            raise ValueError(f"{name}: SplitSigmas step={spwv!r} must be strict int [2] (2+4)")
+        if not isinstance(spwv, list) or len(spwv) != 1 or not _is_strict_int(spwv[0]) or spwv[0] != expected_split:
+            raise ValueError(f"{name}: SplitSigmas step={spwv!r} must be strict int [{expected_split}] (3+3)")
         spwvn = split.get("widgets_values_named")
-        if not isinstance(spwvn, dict) or set(spwvn) != {"step"} or not _is_strict_int(spwvn["step"]) or spwvn["step"] != 2:
-            raise ValueError(f"{name}: SplitSigmas widgets_values_named={spwvn!r} must be {{'step': 2}}")
+        if not isinstance(spwvn, dict) or set(spwvn) != {"step"} or not _is_strict_int(spwvn["step"]) or spwvn["step"] != expected_split:
+            raise ValueError(f"{name}: SplitSigmas widgets_values_named={spwvn!r} must be {{'step': {expected_split}}}")
         expected_sig_edges = {
             (sig_node["id"], 0, split["id"]),
             (split["id"], 0, 13),
@@ -1093,23 +1400,32 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
         spec["expected_note_qe"],
     ]
     if spec["double_sampling"]:
-        required_note.extend(["2+4", "Stage 1 runs 2 steps", "remaining 4 steps", "跑 2 步", "剩余 4 步", "independent Stage 2 RandomNoise"])
+        required_note.extend(["3+3", "Stage 1 runs 3 steps", "remaining 3 steps", "跑 3 步", "剩余 3 步", "independent Stage 2 RandomNoise"])
     for token in required_note:
         if token not in note_text:
             raise ValueError(f"{name}: MarkdownNote id=1 missing {token!r}")
-    for stale in (
+    stale_note = [
         "8 total steps",
-        "3+3",
-        "Stage 1 runs 3 steps",
+        "2+4",
+        "Stage 1 runs 2 steps",
+        "remaining 4 steps",
         "remaining 5 steps",
-        "remaining 3 steps",
-        "跑 3 步",
-        "剩余 3 步",
+        "跑 2 步",
+        "剩余 4 步",
         "res_multistep",
         "BasicScheduler",
         "ManualSigmas",
         "quality_enhance off",
-    ):
+    ]
+    if not spec["double_sampling"]:
+        stale_note.extend([
+            "3+3",
+            "Stage 1 runs 3 steps",
+            "remaining 3 steps",
+            "跑 3 步",
+            "剩余 3 步",
+        ])
+    for stale in stale_note:
         if stale in note_text:
             raise ValueError(f"{name}: MarkdownNote id=1 contains stale {stale!r}")
     for wrong_sp in ("off", "balanced", "quality", "fast"):
@@ -1326,16 +1642,38 @@ def _validate_docs_bilingual_and_guidance(doc_name, text):
                     f"{doc_name}: {h3_wf} row must document `lcm` + `QuantFuncH3FlexScheduler` with 6/7/8/9/10 (not stale ManualSigmas)"
                 )
         if h3_wf in H3_FLEX_6STEP_SPECS and H3_FLEX_6STEP_SPECS[h3_wf]["double_sampling"]:
-            if "2+4" not in row or "3+3" in row:
-                raise ValueError(f"{doc_name}: {h3_wf} row must document 2+4 split (not stale 3+3)")
-            if doc_name == "docs/USER_GUIDE.md" and (
-                "2 steps at 768x768" not in row or "4 steps at 1152x1152" not in row
+            if "3+3" not in row or "2+4" in row:
+                raise ValueError(f"{doc_name}: {h3_wf} row must document 3+3 split (not stale 2+4)")
+            if (
+                "3 steps at 896x512" not in row
+                or "and 3 steps at 1344x768" not in row
+                or "2 steps at " in row
+                or "4 steps at " in row
             ):
-                raise ValueError(f"{doc_name}: {h3_wf} row must document 2 steps at 768x768 and 4 steps at 1152x1152")
+                raise ValueError(
+                    f"{doc_name}: {h3_wf} row must document 3 steps at 896x512 and 3 steps at 1344x768 (not stale 2/4 steps or 640x640/960x960)"
+                )
+        if "double-sampling" in h3_wf:
+            for req_d in ("768p 16:9", "896x512", "1344x768", "nearest-exact"):
+                if req_d not in row:
+                    raise ValueError(f"{doc_name}: {h3_wf} row missing {req_d!r}")
+            for bad_d in ("720p 1:1", "640x640", "960x960"):
+                if bad_d in row:
+                    raise ValueError(f"{doc_name}: {h3_wf} row contains stale {bad_d!r}")
+    if "QuantFunc Video Resolution" not in text or "QuantFuncVideoResolution" not in text:
+        raise ValueError(f"{doc_name}: must document QuantFunc Video Resolution (QuantFuncVideoResolution)")
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if all(t in line for t in ("480p", "720p", "1080p")):
+            if not ("320p" in line and "768p" in line):
+                raise ValueError(
+                    f"{doc_name}: line {lineno} mentions 480p/720p/1080p without 320p and 768p: {line!r}"
+                )
     if doc_name == "docs/USER_GUIDE.md":
         ltx_row = next((ln for ln in text.splitlines() if "`QuantFunc-LTX25-t2v.json`" in ln), "")
         if "`attention_backend` int8, `sparse_attn` fast" not in ltx_row:
             raise ValueError(f"{doc_name}: QuantFunc-LTX25-t2v.json row must document int8 + fast preset")
+        if "model_family" in text:
+            raise ValueError(f"{doc_name}: must not document removed model_family dropdown")
         for video_tip in ("LTX-2.5 and MiniMax-H3", "LTX-2.5 与 MiniMax-H3"):
             if video_tip not in text:
                 raise ValueError(f"{doc_name}: missing unified video preset mention {video_tip!r}")
@@ -1980,7 +2318,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, field):
                     validate_workflow("QuantFunc-LTX25-t2v.json", self._mutate_doc("QuantFunc-LTX25-t2v.json", m_ltx_dial), self.schemas)
 
-        # Explicitly verify every shipped LTX & H3 workflow produces min_tokens=0, first_steps_dense=0, last_steps_dense=1, window=None
+        # Explicitly verify every shipped LTX & H3 workflow produces min_tokens=0, first_steps_dense=1, last_steps_dense=0 (fast), window=None
         for wf, cls_name in (
             ("QuantFunc-LTX25-t2v.json", "QuantFuncLTXLoader"),
             ("QuantFunc-MiniMaxH3-fl2va.json", "QuantFuncH3Loader"),
@@ -2000,9 +2338,33 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             if opt.enabled:
                 payload = opt.native()
                 self.assertEqual(payload["min_tokens"], 0, wf)
-                self.assertEqual(payload["first_steps_dense"], 0, wf)
-                self.assertEqual(payload["last_steps_dense"], 1, wf)
+                self.assertEqual(payload["first_steps_dense"], 1, wf)
+                self.assertEqual(payload["last_steps_dense"], 0 if vals["sparse_attn"] == "fast" else 1, wf)
                 self.assertIsNone(payload["window"], wf)
+                self.assertNotIn("plan_interval", payload, wf)
+                nodes = doc["nodes"]
+                split_n = next((n for n in nodes if n["type"] == "SplitSigmas"), None)
+                flex_n = next((n for n in nodes if n["type"] == "QuantFuncH3FlexScheduler"), None)
+                basic_n = next((n for n in nodes if n["type"] == "BasicScheduler"), None)
+                manual_ns = [n for n in nodes if n["type"] == "ManualSigmas"]
+                if flex_n is not None:
+                    total = int(flex_n["widgets_values"][0])
+                    stage_steps = (int(split_n["widgets_values"][0]), total - int(split_n["widgets_values"][0])) if split_n is not None else (total,)
+                elif basic_n is not None:
+                    total = int(basic_n["widgets_values"][1])
+                    stage_steps = (int(split_n["widgets_values"][0]), total - int(split_n["widgets_values"][0])) if split_n is not None else (total,)
+                else:
+                    stage_steps = tuple(
+                        len([x for x in n["widgets_values"][0].split(",") if x.strip()]) - 1
+                        for n in manual_ns
+                    )
+                self.assertTrue(stage_steps, wf)
+                for s in stage_steps:
+                    sp = opt.native(total_steps=s)
+                    if s <= 6:
+                        self.assertEqual(sp.get("plan_interval"), 1, f"{wf} steps={s}")
+                    else:
+                        self.assertNotIn("plan_interval", sp, f"{wf} steps={s}")
 
         # LTX-2.5 MarkdownNote id=1 preset parity (EN + ZH)
         for old_s, new_s in (
@@ -2542,7 +2904,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
 
         # (#16) Double-sampling SplitSigmas & QuantFuncH3LatentUpscale
         for wf in flex_double:
-            for bad_split in (3, 1, 4, 2.0, True):
+            for bad_split in (2, 1, 4, 3.0, True):
                 with self.subTest(case="split_step", wf=wf, bad_split=bad_split):
                     def mut_split(doc, s=bad_split):
                         sp = next(n for n in doc["nodes"] if n["type"] == "SplitSigmas")
@@ -2554,7 +2916,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
 
             with self.subTest(case="split_wvn_drift", wf=wf):
                 def mut_split_wvn(doc):
-                    next(n for n in doc["nodes"] if n["type"] == "SplitSigmas")["widgets_values_named"] = {"step": 3}
+                    next(n for n in doc["nodes"] if n["type"] == "SplitSigmas")["widgets_values_named"] = {"step": 2}
 
                 with self.assertRaisesRegex(ValueError, "SplitSigmas"):
                     validate_workflow(wf, self._mutate_doc(wf, mut_split_wvn), self.schemas)
@@ -2688,16 +3050,18 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 def mut_up_delete(doc):
                     up = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3LatentUpscale")
                     s1_samp = next(n for n in doc["nodes"] if n["type"] == "SamplerCustomAdvanced" and n["id"] == 13)
-                    in_lid = up["inputs"][0]["link"]
+                    in_lids = {inp["link"] for inp in (up.get("inputs") or []) if inp.get("link") is not None}
                     lat_out_lid = up["outputs"][0]["links"][0]
                     int_lids = set(up["outputs"][1]["links"] + up["outputs"][2]["links"])
                     doc["nodes"] = [n for n in doc["nodes"] if n["id"] != up["id"]]
                     s1_samp["outputs"][1]["links"] = [lat_out_lid]
                     for n in doc["nodes"]:
+                        for out in n.get("outputs") or []:
+                            out["links"] = [x for x in (out.get("links") or []) if x not in in_lids]
                         for inp in n.get("inputs") or []:
                             if inp.get("link") in int_lids:
                                 inp["link"] = None
-                    doc["links"] = [l for l in doc["links"] if l[0] != in_lid and l[0] not in int_lids]
+                    doc["links"] = [l for l in doc["links"] if l[0] not in in_lids and l[0] not in int_lids]
                     for l in doc["links"]:
                         if l[0] == lat_out_lid:
                             l[1] = s1_samp["id"]
@@ -2793,7 +3157,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 with self.subTest(case=f"stage1_{label}", wf=wf):
                     def mut_canvas(doc, i=idx, st=spec["stage1_type"]):
                         s1 = next(n for n in doc["nodes"] if n["type"] == st)
-                        s1["widgets_values"][i] = 512
+                        s1["widgets_values"][i] = 768
 
                     with self.assertRaisesRegex(ValueError, f"canvas|{label}"):
                         validate_workflow(wf, self._mutate_doc(wf, mut_canvas), self.schemas)
@@ -2801,7 +3165,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             with self.subTest(case="stage1_wvn_drift", wf=wf):
                 def mut_canvas_wvn(doc, st=spec["stage1_type"]):
                     s1 = next(n for n in doc["nodes"] if n["type"] == st)
-                    s1["widgets_values_named"]["width"] = 512
+                    s1["widgets_values_named"]["width"] = 768
 
                 with self.assertRaisesRegex(ValueError, "canvas|width"):
                     validate_workflow(wf, self._mutate_doc(wf, mut_canvas_wvn), self.schemas)
@@ -2868,7 +3232,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             spec = H3_FLEX_6STEP_SPECS[wf]
             stale_replacements = [
                 ("6 total steps", "8 total steps"),
-                ("6 total steps", "3+3"),
+                ("6 total steps", "2+4"),
                 ("lcm", "res_multistep"),
                 (H3_FLEX_SCHEDULER_TYPE, "BasicScheduler"),
                 ("6 / 7 / 8 / 9 / 10", "1.0, 0.5, 0.0"),
@@ -2884,17 +3248,21 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 ("本工作流预置 **`int8`**", "默认 `auto`"),
                 ("本工作流预置 **`fast`**", "默认关闭（**`off`**）"),
             ]
-            if spec["double_sampling"]:
+            if not spec["double_sampling"]:
+                stale_replacements.append(("6 total steps", "3+3"))
+                stale_append_tokens = ("3+3", "2+4", "res_multistep", "BasicScheduler", "ManualSigmas", "quality_enhance off")
+            else:
                 stale_replacements.extend([
-                    ("2+4", "3+5"),
-                    ("2+4", "3+3"),
-                    ("Stage 1 runs 2 steps", "Stage 1 runs 3 steps"),
-                    ("remaining 4 steps", "remaining 5 steps"),
-                    ("remaining 4 steps", "remaining 3 steps"),
-                    ("跑 2 步", "跑 3 步"),
-                    ("剩余 4 步", "剩余 3 步"),
+                    ("3+3", "3+5"),
+                    ("3+3", "2+4"),
+                    ("Stage 1 runs 3 steps", "Stage 1 runs 2 steps"),
+                    ("remaining 3 steps", "remaining 5 steps"),
+                    ("remaining 3 steps", "remaining 4 steps"),
+                    ("跑 3 步", "跑 2 步"),
+                    ("剩余 3 步", "剩余 4 步"),
                     ("independent Stage 2 RandomNoise", "shared RandomNoise"),
                 ])
+                stale_append_tokens = ("2+4", "Stage 1 runs 2 steps", "remaining 4 steps", "跑 2 步", "剩余 4 步", "res_multistep", "BasicScheduler", "ManualSigmas", "quality_enhance off")
             for old_s, new_s in stale_replacements:
                 with self.subTest(case="note_parity", wf=wf, old=old_s, new=new_s):
                     def mut_note(doc, o=old_s, n=new_s):
@@ -2902,7 +3270,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
 
                     with self.assertRaisesRegex(ValueError, "MarkdownNote"):
                         validate_workflow(wf, self._mutate_doc(wf, mut_note), self.schemas)
-            for stale_tok in ("3+3", "res_multistep", "BasicScheduler", "ManualSigmas", "quality_enhance off"):
+            for stale_tok in stale_append_tokens:
                 with self.subTest(case="note_stale_flex_append", wf=wf, stale=stale_tok):
                     with self.assertRaisesRegex(ValueError, "contains stale"):
                         validate_workflow(wf, self._mutate_doc(wf, lambda d, s=stale_tok: _sync_note(d, lambda t: t + f"\n{s}")), self.schemas)
@@ -3118,31 +3486,239 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                             with self.assertRaisesRegex(ValueError, h3_wf):
                                 _validate_docs_bilingual_and_guidance(rel, mut)
                     if H3_FLEX_6STEP_SPECS[h3_wf]["double_sampling"]:
-                        with self.subTest(doc=rel, flex_row_2plus4=h3_wf):
+                        with self.subTest(doc=rel, flex_row_3plus3=h3_wf):
                             mut = "\n".join(
-                                ln.replace("2+4", "3+3") if needle in ln else ln
+                                ln.replace("3+3", "2+4") if needle in ln else ln
                                 for ln in raw.splitlines()
                             )
-                            with self.assertRaisesRegex(ValueError, "2\\+4"):
+                            with self.assertRaisesRegex(ValueError, "3\\+3"):
                                 _validate_docs_bilingual_and_guidance(rel, mut)
-                        if rel == "docs/USER_GUIDE.md":
-                            for old_st, new_st in (("2 steps at 768x768", "3 steps at 768x768"), ("4 steps at 1152x1152", "3 steps at 1152x1152")):
-                                with self.subTest(doc=rel, flex_row_steps=h3_wf, old=old_st):
-                                    mut = "\n".join(
-                                        ln.replace(old_st, new_st) if needle in ln else ln
-                                        for ln in raw.splitlines()
-                                    )
-                                    with self.assertRaisesRegex(ValueError, "2 steps at 768x768"):
-                                        _validate_docs_bilingual_and_guidance(rel, mut)
+                        for old_st, new_st in (("3 steps at 896x512", "2 steps at 896x512"), ("3 steps at 1344x768", "4 steps at 1344x768")):
+                            with self.subTest(doc=rel, flex_row_steps=h3_wf, old=old_st):
+                                mut = "\n".join(
+                                    ln.replace(old_st, new_st) if needle in ln else ln
+                                    for ln in raw.splitlines()
+                                )
+                                with self.assertRaisesRegex(ValueError, "3 steps at 896x512"):
+                                    _validate_docs_bilingual_and_guidance(rel, mut)
+            with self.subTest(doc=rel, case="missing_320p_with_tier_list"):
+                with self.assertRaisesRegex(ValueError, "without 320p and 768p"):
+                    _validate_docs_bilingual_and_guidance(rel, raw.replace("320p", "240p"))
+            for vr_tok in ("QuantFunc Video Resolution", "QuantFuncVideoResolution"):
+                with self.subTest(doc=rel, stripped_vr=vr_tok):
+                    with self.assertRaisesRegex(ValueError, "QuantFunc Video Resolution"):
+                        _validate_docs_bilingual_and_guidance(rel, raw.replace(vr_tok, "ManualPixelInput"))
             if rel == "docs/USER_GUIDE.md":
                 with self.subTest(doc=rel, case="ltx25_row_missing_preset"):
                     mut = raw.replace("; `attention_backend` int8, `sparse_attn` fast", "", 1)
                     with self.assertRaisesRegex(ValueError, "QuantFunc-LTX25-t2v.json row"):
                         _validate_docs_bilingual_and_guidance(rel, mut)
+                with self.subTest(doc=rel, case="stale_model_family_rejected"):
+                    with self.assertRaisesRegex(ValueError, "model_family"):
+                        _validate_docs_bilingual_and_guidance(rel, raw + "\npick model_family\n")
                 for video_tip in ("LTX-2.5 and MiniMax-H3", "LTX-2.5 与 MiniMax-H3"):
                     with self.subTest(doc=rel, stripped_video_tip=video_tip):
                         with self.assertRaisesRegex(ValueError, "unified video preset mention"):
                             _validate_docs_bilingual_and_guidance(rel, raw.replace(video_tip, "MiniMax-H3"))
+
+    def test_video_resolution_wiring_mutations_fail(self):
+        # M08: all 8 mutation classes across all 9 video workflows must fail loudly.
+        for wf, spec in sorted(VIDEO_RESOLUTION_SPECS.items()):
+            # (1) Unplug each outgoing link from QuantFuncVideoResolution individually
+            doc0 = json.loads(self.raw_workflows[wf])
+            vr0 = next(n for n in doc0["nodes"] if n["type"] == "QuantFuncVideoResolution")
+            out_links = [
+                (s_idx, lid)
+                for s_idx, out in enumerate(vr0["outputs"])
+                for lid in (out.get("links") or [])
+            ]
+            self.assertGreaterEqual(len(out_links), 2, wf)
+            for s_idx, lid in out_links:
+                with self.subTest(case="unplug_vr_link", wf=wf, slot=s_idx, lid=lid):
+                    def mut_unplug(doc, slot=s_idx, target_lid=lid):
+                        vr = next(n for n in doc["nodes"] if n["type"] == "QuantFuncVideoResolution")
+                        vr["outputs"][slot]["links"] = [x for x in vr["outputs"][slot]["links"] if x != target_lid]
+                        for n in doc["nodes"]:
+                            for inp in n.get("inputs") or []:
+                                if inp.get("link") == target_lid:
+                                    inp["link"] = None
+                        doc["links"] = [l for l in doc["links"] if l[0] != target_lid]
+
+                    with self.assertRaises(ValueError):
+                        validate_workflow(wf, self._mutate_doc(wf, mut_unplug), self.schemas)
+
+            # (2) Swap width (slot 0) and stage1_width (slot 2)
+            with self.subTest(case="swap_width_and_stage1_width", wf=wf):
+                def mut_swap_w(doc):
+                    vr = next(n for n in doc["nodes"] if n["type"] == "QuantFuncVideoResolution")
+                    l0 = list(vr["outputs"][0]["links"])
+                    l2 = list(vr["outputs"][2]["links"])
+                    vr["outputs"][0]["links"] = l2
+                    vr["outputs"][2]["links"] = l0
+                    for l in doc["links"]:
+                        if l[0] in l0:
+                            l[2] = 2
+                        elif l[0] in l2:
+                            l[2] = 0
+
+                with self.assertRaises(ValueError):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_swap_w), self.schemas)
+
+            # (3) Wrong upscale_ratio, stale model_family, bad output port name, or wrong size
+            wrong_ratio = 1.5 if spec["kind"] == "ltx" else 2.0
+            for bad_ratio in (wrong_ratio, True, "1.5"):
+                with self.subTest(case="wrong_upscale_ratio", wf=wf, bad_ratio=bad_ratio):
+                    def mut_ratio(doc, br=bad_ratio):
+                        vr = next(n for n in doc["nodes"] if n["type"] == "QuantFuncVideoResolution")
+                        vr["widgets_values"][2] = br
+                        vr["widgets_values_named"]["upscale_ratio"] = br
+
+                    with self.assertRaises(ValueError):
+                        validate_workflow(wf, self._mutate_doc(wf, mut_ratio), self.schemas)
+
+            with self.subTest(case="stale_model_family_named", wf=wf):
+                def mut_stale_fam(doc):
+                    vr = next(n for n in doc["nodes"] if n["type"] == "QuantFuncVideoResolution")
+                    vr["widgets_values_named"]["model_family"] = "MiniMax-H3"
+
+                with self.assertRaises(ValueError):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_stale_fam), self.schemas)
+
+            with self.subTest(case="stale_output_port_name", wf=wf):
+                def mut_out_name(doc):
+                    vr = next(n for n in doc["nodes"] if n["type"] == "QuantFuncVideoResolution")
+                    vr["outputs"][0]["name"] = "width"
+
+                with self.assertRaises(ValueError):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_out_name), self.schemas)
+
+            with self.subTest(case="vr_stale_size", wf=wf):
+                def mut_vr_size(doc):
+                    vr = next(n for n in doc["nodes"] if n["type"] == "QuantFuncVideoResolution")
+                    vr["size"] = [320, 236]
+
+                with self.assertRaises(ValueError):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_vr_size), self.schemas)
+
+            # (4) Unplug target_width / target_height / upscale_method individually on double-sampling workflows
+            if spec["kind"] == "h3_double":
+                for slot_name in ("target_width", "target_height", "upscale_method"):
+                    with self.subTest(case="unplug_upscale_target", wf=wf, slot=slot_name):
+                        def mut_unplug_up(doc, sn=slot_name):
+                            vr = next(n for n in doc["nodes"] if n["type"] == "QuantFuncVideoResolution")
+                            up = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3LatentUpscale")
+                            inp = next(i for i in up["inputs"] if i.get("name") == sn)
+                            lid = inp["link"]
+                            inp["link"] = None
+                            for out in vr["outputs"]:
+                                out["links"] = [x for x in (out.get("links") or []) if x != lid]
+                            doc["links"] = [l for l in doc["links"] if l[0] != lid]
+
+                        with self.assertRaises(ValueError):
+                            validate_workflow(wf, self._mutate_doc(wf, mut_unplug_up), self.schemas)
+
+                with self.subTest(case="upscale_method_wrong_link_type", wf=wf):
+                    def mut_method_type(doc):
+                        vr = next(n for n in doc["nodes"] if n["type"] == "QuantFuncVideoResolution")
+                        up = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3LatentUpscale")
+                        lid = next(i["link"] for i in up["inputs"] if i.get("name") == "upscale_method")
+                        vr["outputs"][4]["type"] = "INT"
+                        for i in up["inputs"]:
+                            if i.get("name") == "upscale_method":
+                                i["type"] = "INT"
+                        for l in doc["links"]:
+                            if l[0] == lid:
+                                l[5] = "INT"
+
+                    with self.assertRaises(ValueError):
+                        validate_workflow(wf, self._mutate_doc(wf, mut_method_type), self.schemas)
+
+                with self.subTest(case="upscale_method_wrong_slot", wf=wf):
+                    def mut_method_slot(doc):
+                        vr = next(n for n in doc["nodes"] if n["type"] == "QuantFuncVideoResolution")
+                        up = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3LatentUpscale")
+                        lid = next(i["link"] for i in up["inputs"] if i.get("name") == "upscale_method")
+                        vr["outputs"][4]["links"] = []
+                        vr["outputs"][0]["links"].append(lid)
+                        for l in doc["links"]:
+                            if l[0] == lid:
+                                l[2] = 0
+
+                    with self.assertRaises(ValueError):
+                        validate_workflow(wf, self._mutate_doc(wf, mut_method_slot), self.schemas)
+
+                # (8) Mutate QuantFuncH3LatentUpscale widgets_values length and drop shape:7
+                with self.subTest(case="upscale_widget_len_3", wf=wf):
+                    def mut_up_len(doc):
+                        up = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3LatentUpscale")
+                        up["widgets_values"].append(704)
+
+                    with self.assertRaises(ValueError):
+                        validate_workflow(wf, self._mutate_doc(wf, mut_up_len), self.schemas)
+
+                with self.subTest(case="upscale_drop_shape7", wf=wf):
+                    def mut_shape(doc):
+                        up = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3LatentUpscale")
+                        for inp in up["inputs"]:
+                            if inp.get("name") == "target_width":
+                                inp.pop("shape", None)
+
+                    with self.assertRaises(ValueError):
+                        validate_workflow(wf, self._mutate_doc(wf, mut_shape), self.schemas)
+
+            with self.subTest(case="vr_wvn_method_drift", wf=wf):
+                def mut_wvn_method(doc):
+                    vr = next(n for n in doc["nodes"] if n["type"] == "QuantFuncVideoResolution")
+                    vr["widgets_values_named"]["upscale_method"] = "bilinear"
+
+                with self.assertRaises(ValueError):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_wvn_method), self.schemas)
+
+            with self.subTest(case="vr_overlap_detected", wf=wf):
+                def mut_overlap(doc):
+                    vr = next(n for n in doc["nodes"] if n["type"] == "QuantFuncVideoResolution")
+                    s1 = next(n for n in doc["nodes"] if n.get("type") == spec["stage1_type"])
+                    vr["pos"] = list(s1["pos"])
+
+                with self.assertRaisesRegex(ValueError, "overlaps"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_overlap), self.schemas)
+
+            # (5) Desync resolution/aspect_ratio vs Stage 1/Stage 2 fallback dimensions
+            with self.subTest(case="fallback_desync", wf=wf):
+                def mut_res(doc):
+                    vr = next(n for n in doc["nodes"] if n["type"] == "QuantFuncVideoResolution")
+                    vr["widgets_values"][0] = "1080p"
+                    vr["widgets_values_named"]["resolution"] = "1080p"
+
+                with self.assertRaises(ValueError):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_res), self.schemas)
+
+            # (6) Non-active QuantFuncVideoResolution mode (bypass=4 / mute=2)
+            for bad_mode in (4, 2):
+                with self.subTest(case="vr_inactive_mode", wf=wf, mode=bad_mode):
+                    def mut_mode(doc, m=bad_mode):
+                        vr = next(n for n in doc["nodes"] if n["type"] == "QuantFuncVideoResolution")
+                        vr["mode"] = m
+
+                    with self.assertRaises(ValueError):
+                        validate_workflow(wf, self._mutate_doc(wf, mut_mode), self.schemas)
+
+            # (7) Drift widgets_values vs widgets_values_named on QuantFuncVideoResolution
+            with self.subTest(case="vr_wvn_drift", wf=wf):
+                def mut_wvn(doc):
+                    vr = next(n for n in doc["nodes"] if n["type"] == "QuantFuncVideoResolution")
+                    vr["widgets_values_named"]["aspect_ratio"] = "21:9 (Ultrawide)"
+
+                with self.assertRaises(ValueError):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_wvn), self.schemas)
+
+            with self.subTest(case="vr_wvn_ratio_drift", wf=wf):
+                def mut_wvn_ratio(doc):
+                    vr = next(n for n in doc["nodes"] if n["type"] == "QuantFuncVideoResolution")
+                    vr["widgets_values_named"]["upscale_ratio"] = 1.75
+
+                with self.assertRaises(ValueError):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_wvn_ratio), self.schemas)
 
 
 if __name__ == "__main__":

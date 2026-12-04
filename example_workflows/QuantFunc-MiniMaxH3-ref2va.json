@@ -1,8 +1,8 @@
 {
   "id": "7cf5a794-1087-4fad-83b5-7c6d25a3942c",
   "revision": 0,
-  "last_node_id": 17,
-  "last_link_id": 20,
+  "last_node_id": 18,
+  "last_link_id": 22,
   "nodes": [
     {
       "id": 1,
@@ -22,10 +22,10 @@
       "outputs": [],
       "properties": {},
       "widgets_values": [
-        "## QuantFunc MiniMax-H3 — Ref2VA Single-Stage (参考图音视频·单采)\n\n### Usage (English)\nQuantFunc runs the H3 transformer and joint video/audio sampling. CLIPLoader (type minimax), the VAEs, conditioning, scheduler and sampler are stock ComfyUI.\n\n- Transformer: `minimax_h3_ref2va_8steps_quantfunc_int4_r128.safetensors`, from [QuantFunc on ModelScope](https://modelscope.cn/models/QuantFunc/Minimax-H3-Quantfunc-4bit), in models/diffusion_models.\n- Text encoder: `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`. Video VAE: `minimax_h3_video_vae_int8_convrot.safetensors`. Audio VAE: `minimax_h3_audio_vae_fp32.safetensors`, from [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3).\n- Saved canvas: 1024x1024, 124 frames.\n- Saved sampling: 8 total steps, res_multistep / simple, denoise 1, attention int8.\n- Saved loader mode: sparse_attn fast, block_cache 0.03, quality_enhance on.\n- Saved seed: 42 (randomize).\n- References: `ComfyUI_temp_tupev_00031_.png` is active (`<Picture 1>`); `mecha_dragon_lightning.png` is bypassed. Reference sizing: `match`; connect more references in order as needed.\n- **Single-stage vs Double-sampling (MiniMax-H3):** use **single-stage** for videos up to **480p**; for **above 480p** (e.g. 720p / 768p / 1080p), use the **double-sampling** workflow for the best balance of quality and speed.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: saved as `int8` here for sharp subject and audio fidelity. Switch `attention_backend` to `fp16` for full-fidelity attention (slower, higher VRAM), or `auto` (`i4xi8`) for extra speed.\n- **`quality_enhance`**: enabled (`ON`) by default for highest subject consistency & fine details (no model reload). Turning it `OFF` speeds up generation with some fine-detail loss — recommended `OFF` for calm dialogue / low-motion scenes, and `ON` for action / high-motion scenes.\n- **`sparse_attn`**: saved as `fast` here to pair with `int8` for fast generation. Switch `sparse_attn` to `balanced`, `quality`, or `off` for maximum quality. For combat / fighting scenes, set `sparse_attn` to `off` (`off` gives the best quality; test and balance speed vs. quality for your scene).\n- **Caches (`block_cache` / `step_cache`)**: default `block_cache = 0.03`, `step_cache = 0.0`; set both to `0.0` for maximum fidelity.\n\n---\n\n### 用法说明（中文）\n- QuantFunc 引擎负责 MiniMax-H3 参考图音视频主干推理；文本编码器、音视频 VAE 与采样器均保持 ComfyUI 原生节点。\n- 权重放置：`minimax_h3_ref2va_8steps_quantfunc_int4_r128.safetensors` 放入 `models/diffusion_models`；文本编码器与音视频 VAE 来自 Hugging Face `Comfy-Org/MiniMax-H3`。\n- 参考图默认启用 `ComfyUI_temp_tupev_00031_.png`（对应提示词中 `<Picture 1>`），第二张参考图默认 Bypass，按顺序接入即可扩展多参考图。\n- **MiniMax-H3 单采 vs 双采建议**：生成 **480p 及以内**视频可直接使用本**单采工作流**；生成 **480p 以上**（如 720p / 768p / 1080p）视频建议改用**双采工作流**，以平衡画质与生成性能。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：本工作流预置 **`int8`** 以兼顾主体一致性与速度；追求最高无损画质可手动改为 **`fp16`**（速度较慢、显存略增），追求更高速度可改为 `auto`（`i4xi8`）。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以保障最佳主体一致性与细节画质（切换不重载模型）；关闭（`OFF`）可加速但细节会有损失，**建议文戏关闭、武戏开启**。\n- **`sparse_attn`**：本工作流预置 **`fast`** 配合 `int8` 提速；追求极致画质可调为 **`balanced`**、**`quality`** 或 **`off`**。如有**打斗场景**，建议将稀疏注意力（`sparse_attn`）调到 **`off`**（`off` 为最佳画质，用户可结合速度自行测试与平衡）。\n- **缓存开关**：默认 `block_cache = 0.03`、`step_cache = 0.0`；追求最佳画质建议将两项缓存均设为 **`0.0`**。"
+        "## QuantFunc MiniMax-H3 — Ref2VA Single-Stage (参考图音视频·单采)\n\n### Usage (English)\nQuantFunc runs the H3 transformer and joint video/audio sampling. CLIPLoader (type minimax), the VAEs, conditioning, scheduler and sampler are stock ComfyUI.\n\n- Transformer: `minimax_h3_ref2va_8steps_quantfunc_int4_r128.safetensors`, from [QuantFunc on ModelScope](https://modelscope.cn/models/QuantFunc/Minimax-H3-Quantfunc-4bit), in models/diffusion_models.\n- Text encoder: `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`. Video VAE: `minimax_h3_video_vae_int8_convrot.safetensors`. Audio VAE: `minimax_h3_audio_vae_fp32.safetensors`, from [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3).\n- Saved canvas: 640x640, 124 frames (`QuantFunc Video Resolution`: `480p`, `1:1 (Square)`).\n- Saved sampling: 8 total steps, res_multistep / simple, denoise 1, attention int8.\n- Saved loader mode: sparse_attn fast, block_cache 0.03, quality_enhance on.\n- Saved seed: 42 (randomize).\n- References: `ComfyUI_temp_tupev_00031_.png` is active (`<Picture 1>`); `mecha_dragon_lightning.png` is bypassed. Reference sizing: `match`; connect more references in order as needed.\n- **Single-stage vs Double-sampling (MiniMax-H3):** `QuantFunc Video Resolution` (`320p` / `480p` / `720p` / `768p` / `1080p`) converges `resolution`, `aspect_ratio`, `upscale_ratio`, and `upscale_method` in one node with bottom outputs (`stage1_width`, `stage1_height`, `output_width`, `output_height`, `upscale_method`). Use **single-stage** for videos up to **480p** (`320p` / `480p`) or smaller square / `4:3` / `3:2` ratios (to avoid native low-res pure-latent upscale streak/ring artifacts), and pure-latent **double-sampling** (`1.5x` `nearest-exact`, zero VAE decode/encode) for `768p` / `1080p` widescreen (`16:9` / `9:16`) or `1080p 1:1`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: saved as `int8` here for sharp subject and audio fidelity. Switch `attention_backend` to `fp16` for full-fidelity attention (slower, higher VRAM), or `auto` (`i4xi8`) for extra speed.\n- **`quality_enhance`**: enabled (`ON`) by default for highest subject consistency & fine details (no model reload). Turning it `OFF` speeds up generation with some fine-detail loss — recommended `OFF` for calm dialogue / low-motion scenes, and `ON` for action / high-motion scenes.\n- **`sparse_attn`**: saved as `fast` here to pair with `int8` for fast generation. Switch `sparse_attn` to `balanced`, `quality`, or `off` for maximum quality. For combat / fighting scenes, set `sparse_attn` to `off` (`off` gives the best quality; test and balance speed vs. quality for your scene).\n- **Caches (`block_cache` / `step_cache`)**: default `block_cache = 0.03`, `step_cache = 0.0`; set both to `0.0` for maximum fidelity.\n\n---\n\n### 用法说明（中文）\n- QuantFunc 引擎负责 MiniMax-H3 参考图音视频主干推理；文本编码器、音视频 VAE 与采样器均保持 ComfyUI 原生节点。\n- 权重放置：`minimax_h3_ref2va_8steps_quantfunc_int4_r128.safetensors` 放入 `models/diffusion_models`；文本编码器与音视频 VAE 来自 Hugging Face `Comfy-Org/MiniMax-H3`。\n- 参考图默认启用 `ComfyUI_temp_tupev_00031_.png`（对应提示词中 `<Picture 1>`），第二张参考图默认 Bypass，按顺序接入即可扩展多参考图。\n- **分辨率预设（`QuantFunc Video Resolution`）**：已预置 `480p`、`1:1 (Square)`（`640×640`），直接选择档位与宽高比即可自动换算。\n- **MiniMax-H3 单采 vs 双采建议**：`QuantFunc Video Resolution`（`320p` / `480p` / `720p` / `768p` / `1080p`）已在同一节点内收敛分辨率、宽高比、放大倍率与放大算法，底部统一输出 `stage1_width`、`stage1_height`、`output_width`、`output_height` 与 `upscale_method`；生成 **480p 及以内**（`320p` / `480p`）或较小的方形 / `4:3` / `3:2` 比例推荐使用本**单采工作流**（避免原生低分辨率纯潜空间放大产生条纹或振铃伪影）；`768p` / `1080p` 宽屏（`16:9` / `9:16`）或 `1080p 1:1` 场景下推荐使用纯潜空间**双采工作流**（`1.5x` `nearest-exact`，零 VAE 解码/重编码）。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：本工作流预置 **`int8`** 以兼顾主体一致性与速度；追求最高无损画质可手动改为 **`fp16`**（速度较慢、显存略增），追求更高速度可改为 `auto`（`i4xi8`）。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以保障最佳主体一致性与细节画质（切换不重载模型）；关闭（`OFF`）可加速但细节会有损失，**建议文戏关闭、武戏开启**。\n- **`sparse_attn`**：本工作流预置 **`fast`** 配合 `int8` 提速；追求极致画质可调为 **`balanced`**、**`quality`** 或 **`off`**。如有**打斗场景**，建议将稀疏注意力（`sparse_attn`）调到 **`off`**（`off` 为最佳画质，用户可结合速度自行测试与平衡）。\n- **缓存开关**：默认 `block_cache = 0.03`、`step_cache = 0.0`；追求最佳画质建议将两项缓存均设为 **`0.0`**。"
       ],
       "widgets_values_named": {
-        "text": "## QuantFunc MiniMax-H3 — Ref2VA Single-Stage (参考图音视频·单采)\n\n### Usage (English)\nQuantFunc runs the H3 transformer and joint video/audio sampling. CLIPLoader (type minimax), the VAEs, conditioning, scheduler and sampler are stock ComfyUI.\n\n- Transformer: `minimax_h3_ref2va_8steps_quantfunc_int4_r128.safetensors`, from [QuantFunc on ModelScope](https://modelscope.cn/models/QuantFunc/Minimax-H3-Quantfunc-4bit), in models/diffusion_models.\n- Text encoder: `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`. Video VAE: `minimax_h3_video_vae_int8_convrot.safetensors`. Audio VAE: `minimax_h3_audio_vae_fp32.safetensors`, from [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3).\n- Saved canvas: 1024x1024, 124 frames.\n- Saved sampling: 8 total steps, res_multistep / simple, denoise 1, attention int8.\n- Saved loader mode: sparse_attn fast, block_cache 0.03, quality_enhance on.\n- Saved seed: 42 (randomize).\n- References: `ComfyUI_temp_tupev_00031_.png` is active (`<Picture 1>`); `mecha_dragon_lightning.png` is bypassed. Reference sizing: `match`; connect more references in order as needed.\n- **Single-stage vs Double-sampling (MiniMax-H3):** use **single-stage** for videos up to **480p**; for **above 480p** (e.g. 720p / 768p / 1080p), use the **double-sampling** workflow for the best balance of quality and speed.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: saved as `int8` here for sharp subject and audio fidelity. Switch `attention_backend` to `fp16` for full-fidelity attention (slower, higher VRAM), or `auto` (`i4xi8`) for extra speed.\n- **`quality_enhance`**: enabled (`ON`) by default for highest subject consistency & fine details (no model reload). Turning it `OFF` speeds up generation with some fine-detail loss — recommended `OFF` for calm dialogue / low-motion scenes, and `ON` for action / high-motion scenes.\n- **`sparse_attn`**: saved as `fast` here to pair with `int8` for fast generation. Switch `sparse_attn` to `balanced`, `quality`, or `off` for maximum quality. For combat / fighting scenes, set `sparse_attn` to `off` (`off` gives the best quality; test and balance speed vs. quality for your scene).\n- **Caches (`block_cache` / `step_cache`)**: default `block_cache = 0.03`, `step_cache = 0.0`; set both to `0.0` for maximum fidelity.\n\n---\n\n### 用法说明（中文）\n- QuantFunc 引擎负责 MiniMax-H3 参考图音视频主干推理；文本编码器、音视频 VAE 与采样器均保持 ComfyUI 原生节点。\n- 权重放置：`minimax_h3_ref2va_8steps_quantfunc_int4_r128.safetensors` 放入 `models/diffusion_models`；文本编码器与音视频 VAE 来自 Hugging Face `Comfy-Org/MiniMax-H3`。\n- 参考图默认启用 `ComfyUI_temp_tupev_00031_.png`（对应提示词中 `<Picture 1>`），第二张参考图默认 Bypass，按顺序接入即可扩展多参考图。\n- **MiniMax-H3 单采 vs 双采建议**：生成 **480p 及以内**视频可直接使用本**单采工作流**；生成 **480p 以上**（如 720p / 768p / 1080p）视频建议改用**双采工作流**，以平衡画质与生成性能。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：本工作流预置 **`int8`** 以兼顾主体一致性与速度；追求最高无损画质可手动改为 **`fp16`**（速度较慢、显存略增），追求更高速度可改为 `auto`（`i4xi8`）。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以保障最佳主体一致性与细节画质（切换不重载模型）；关闭（`OFF`）可加速但细节会有损失，**建议文戏关闭、武戏开启**。\n- **`sparse_attn`**：本工作流预置 **`fast`** 配合 `int8` 提速；追求极致画质可调为 **`balanced`**、**`quality`** 或 **`off`**。如有**打斗场景**，建议将稀疏注意力（`sparse_attn`）调到 **`off`**（`off` 为最佳画质，用户可结合速度自行测试与平衡）。\n- **缓存开关**：默认 `block_cache = 0.03`、`step_cache = 0.0`；追求最佳画质建议将两项缓存均设为 **`0.0`**。"
+        "text": "## QuantFunc MiniMax-H3 — Ref2VA Single-Stage (参考图音视频·单采)\n\n### Usage (English)\nQuantFunc runs the H3 transformer and joint video/audio sampling. CLIPLoader (type minimax), the VAEs, conditioning, scheduler and sampler are stock ComfyUI.\n\n- Transformer: `minimax_h3_ref2va_8steps_quantfunc_int4_r128.safetensors`, from [QuantFunc on ModelScope](https://modelscope.cn/models/QuantFunc/Minimax-H3-Quantfunc-4bit), in models/diffusion_models.\n- Text encoder: `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`. Video VAE: `minimax_h3_video_vae_int8_convrot.safetensors`. Audio VAE: `minimax_h3_audio_vae_fp32.safetensors`, from [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3).\n- Saved canvas: 640x640, 124 frames (`QuantFunc Video Resolution`: `480p`, `1:1 (Square)`).\n- Saved sampling: 8 total steps, res_multistep / simple, denoise 1, attention int8.\n- Saved loader mode: sparse_attn fast, block_cache 0.03, quality_enhance on.\n- Saved seed: 42 (randomize).\n- References: `ComfyUI_temp_tupev_00031_.png` is active (`<Picture 1>`); `mecha_dragon_lightning.png` is bypassed. Reference sizing: `match`; connect more references in order as needed.\n- **Single-stage vs Double-sampling (MiniMax-H3):** `QuantFunc Video Resolution` (`320p` / `480p` / `720p` / `768p` / `1080p`) converges `resolution`, `aspect_ratio`, `upscale_ratio`, and `upscale_method` in one node with bottom outputs (`stage1_width`, `stage1_height`, `output_width`, `output_height`, `upscale_method`). Use **single-stage** for videos up to **480p** (`320p` / `480p`) or smaller square / `4:3` / `3:2` ratios (to avoid native low-res pure-latent upscale streak/ring artifacts), and pure-latent **double-sampling** (`1.5x` `nearest-exact`, zero VAE decode/encode) for `768p` / `1080p` widescreen (`16:9` / `9:16`) or `1080p 1:1`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: saved as `int8` here for sharp subject and audio fidelity. Switch `attention_backend` to `fp16` for full-fidelity attention (slower, higher VRAM), or `auto` (`i4xi8`) for extra speed.\n- **`quality_enhance`**: enabled (`ON`) by default for highest subject consistency & fine details (no model reload). Turning it `OFF` speeds up generation with some fine-detail loss — recommended `OFF` for calm dialogue / low-motion scenes, and `ON` for action / high-motion scenes.\n- **`sparse_attn`**: saved as `fast` here to pair with `int8` for fast generation. Switch `sparse_attn` to `balanced`, `quality`, or `off` for maximum quality. For combat / fighting scenes, set `sparse_attn` to `off` (`off` gives the best quality; test and balance speed vs. quality for your scene).\n- **Caches (`block_cache` / `step_cache`)**: default `block_cache = 0.03`, `step_cache = 0.0`; set both to `0.0` for maximum fidelity.\n\n---\n\n### 用法说明（中文）\n- QuantFunc 引擎负责 MiniMax-H3 参考图音视频主干推理；文本编码器、音视频 VAE 与采样器均保持 ComfyUI 原生节点。\n- 权重放置：`minimax_h3_ref2va_8steps_quantfunc_int4_r128.safetensors` 放入 `models/diffusion_models`；文本编码器与音视频 VAE 来自 Hugging Face `Comfy-Org/MiniMax-H3`。\n- 参考图默认启用 `ComfyUI_temp_tupev_00031_.png`（对应提示词中 `<Picture 1>`），第二张参考图默认 Bypass，按顺序接入即可扩展多参考图。\n- **分辨率预设（`QuantFunc Video Resolution`）**：已预置 `480p`、`1:1 (Square)`（`640×640`），直接选择档位与宽高比即可自动换算。\n- **MiniMax-H3 单采 vs 双采建议**：`QuantFunc Video Resolution`（`320p` / `480p` / `720p` / `768p` / `1080p`）已在同一节点内收敛分辨率、宽高比、放大倍率与放大算法，底部统一输出 `stage1_width`、`stage1_height`、`output_width`、`output_height` 与 `upscale_method`；生成 **480p 及以内**（`320p` / `480p`）或较小的方形 / `4:3` / `3:2` 比例推荐使用本**单采工作流**（避免原生低分辨率纯潜空间放大产生条纹或振铃伪影）；`768p` / `1080p` 宽屏（`16:9` / `9:16`）或 `1080p 1:1` 场景下推荐使用纯潜空间**双采工作流**（`1.5x` `nearest-exact`，零 VAE 解码/重编码）。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：本工作流预置 **`int8`** 以兼顾主体一致性与速度；追求最高无损画质可手动改为 **`fp16`**（速度较慢、显存略增），追求更高速度可改为 `auto`（`i4xi8`）。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以保障最佳主体一致性与细节画质（切换不重载模型）；关闭（`OFF`）可加速但细节会有损失，**建议文戏关闭、武戏开启**。\n- **`sparse_attn`**：本工作流预置 **`fast`** 配合 `int8` 提速；追求极致画质可调为 **`balanced`**、**`quality`** 或 **`off`**。如有**打斗场景**，建议将稀疏注意力（`sparse_attn`）调到 **`off`**（`off` 为最佳画质，用户可结合速度自行测试与平衡）。\n- **缓存开关**：默认 `block_cache = 0.03`、`step_cache = 0.0`；追求最佳画质建议将两项缓存均设为 **`0.0`**。"
       },
       "color": "#432",
       "bgcolor": "#653"
@@ -544,7 +544,7 @@
           "widget": {
             "name": "width"
           },
-          "link": null
+          "link": 21
         },
         {
           "localized_name": "高度",
@@ -553,7 +553,7 @@
           "widget": {
             "name": "height"
           },
-          "link": null
+          "link": 22
         },
         {
           "localized_name": "长度",
@@ -597,15 +597,15 @@
       },
       "widgets_values": [
         "subject_definitions: <Subject 1> is the woman in the supplied <Picture 1>, with long black hair and white-and-purple armor with glowing violet details.\n\nsummary: [reference generation] A five-second video of <Subject 1> dancing on a peaceful beach.\n\nretention_analysis: <Subject 1>: fully_preserved - Keep her face, hair, and original armor. Place her on a beach.\n\ndetailed_description: [Shot 1] Photorealistic. <Subject 1> dances gently on a quiet beach at golden hour. She sways her torso and makes graceful arm gestures, ending with a soft smile. Her hair flows in the sea breeze, and the armor plates retain their shape. Warm sunlight, soft ocean waves, pale sand, and a clear sky.\n\noverall_soundscape: Gentle ocean waves and a soft sea breeze.\n\nnon_diegetic_music: Light piano and fingerpicked acoustic guitar at 85 BPM, with delicate percussion and a gentle ending.",
-        1024,
-        1024,
+        640,
+        640,
         124,
         "match"
       ],
       "widgets_values_named": {
         "prompt": "subject_definitions: <Subject 1> is the woman in the supplied <Picture 1>, with long black hair and white-and-purple armor with glowing violet details.\n\nsummary: [reference generation] A five-second video of <Subject 1> dancing on a peaceful beach.\n\nretention_analysis: <Subject 1>: fully_preserved - Keep her face, hair, and original armor. Place her on a beach.\n\ndetailed_description: [Shot 1] Photorealistic. <Subject 1> dances gently on a quiet beach at golden hour. She sways her torso and makes graceful arm gestures, ending with a soft smile. Her hair flows in the sea breeze, and the armor plates retain their shape. Warm sunlight, soft ocean waves, pale sand, and a clear sky.\n\noverall_soundscape: Gentle ocean waves and a soft sea breeze.\n\nnon_diegetic_music: Light piano and fingerpicked acoustic guitar at 85 BPM, with delicate percussion and a gentle ending.",
-        "width": 1024,
-        "height": 1024,
+        "width": 640,
+        "height": 640,
         "length": 124,
         "ref_image_size": "match"
       }
@@ -1142,6 +1142,73 @@
         "format.codec": "auto",
         "codec": "auto"
       }
+    },
+    {
+      "id": 18,
+      "type": "QuantFuncVideoResolution",
+      "pos": [
+        905.6,
+        -540
+      ],
+      "size": [
+        340,
+        290
+      ],
+      "flags": {},
+      "order": 17,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "localized_name": "stage1_width",
+          "name": "stage1_width",
+          "type": "INT",
+          "links": []
+        },
+        {
+          "localized_name": "stage1_height",
+          "name": "stage1_height",
+          "type": "INT",
+          "links": []
+        },
+        {
+          "localized_name": "output_width",
+          "name": "output_width",
+          "type": "INT",
+          "links": [
+            21
+          ]
+        },
+        {
+          "localized_name": "output_height",
+          "name": "output_height",
+          "type": "INT",
+          "links": [
+            22
+          ]
+        },
+        {
+          "localized_name": "upscale_method",
+          "name": "upscale_method",
+          "type": "COMBO",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "QuantFuncVideoResolution"
+      },
+      "widgets_values": [
+        "480p",
+        "1:1 (Square)",
+        1.5,
+        "nearest-exact"
+      ],
+      "widgets_values_named": {
+        "resolution": "480p",
+        "aspect_ratio": "1:1 (Square)",
+        "upscale_ratio": 1.5,
+        "upscale_method": "nearest-exact"
+      }
     }
   ],
   "links": [
@@ -1304,6 +1371,22 @@
       8,
       4,
       "IMAGE"
+    ],
+    [
+      21,
+      18,
+      2,
+      8,
+      10,
+      "INT"
+    ],
+    [
+      22,
+      18,
+      3,
+      8,
+      11,
+      "INT"
     ]
   ],
   "groups": [],

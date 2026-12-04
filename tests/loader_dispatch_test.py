@@ -5,6 +5,7 @@ workflow coercion, and liveness substrate.
 Run: COMFY_ROOT=... python3 tests/loader_dispatch_test.py
 """
 import ast
+import ctypes
 import fnmatch
 import gc
 import importlib.util
@@ -159,18 +160,40 @@ def main():
         def __init__(self):
             super().__init__(self, object(), capacity_bytes=4096)
             self._resident = 4096
+            self._begins = []
 
         @staticmethod
         def qf_xfm_set_loras(_xfm, payload):
             _lora_log.append(json.loads(payload))
             return _lora_status[0]
 
+        def qf_xfm_session_begin(self, _xfm, bpx_ref, sess_ref):
+            bpx = ctypes.cast(bpx_ref, ctypes.POINTER(qfn.qfe.QFSessionBeginParams)).contents
+            sess = ctypes.cast(sess_ref, ctypes.POINTER(ctypes.c_void_p)).contents
+            sess.value = 0x1000 + len(self._begins) + 1
+            self._begins.append((int(bpx.num_steps), json.loads(bpx.options_json.decode("utf-8"))))
+            return qfn.qfe.QF_OK
+
+        @staticmethod
+        def qf_xfm_session_end(_sess):
+            return qfn.qfe.QF_OK
+
+        @staticmethod
+        def qf_xfm_step(_sess, _p):
+            return qfn.qfe.QF_OK
+
+        @staticmethod
+        def qf_xfm_step_av(_sess, _mp):
+            return qfn.qfe.QF_OK
+
         @staticmethod
         def qf_last_error():
             return b"transformer busy"
 
         def end_session_if_open(self):
-            return (False, True)
+            was_open = self.current_session is not None
+            self.current_session = None
+            return (was_open, True)
 
         def resident_vram_bytes(self):
             return self._resident
@@ -553,7 +576,7 @@ def main():
           and _h3l.model._audio_enhance is True
           and _h3_sparse_lora.model.dial_opts().get("sparse") == {
               "enabled": True, "profile": "quality",
-              "first_steps_dense": 0, "last_steps_dense": 1, "window": None, "min_tokens": 0})
+              "first_steps_dense": 1, "last_steps_dense": 1, "window": None, "min_tokens": 0})
 
     class _CompatSampling(torch.nn.Module):
         def __init__(self):
@@ -594,7 +617,8 @@ def main():
             _ps = _ldr.load(_xfm, _cfg, sparse_attn=_prof)[0]
             if _ps.model.dial_opts().get("sparse") != {
                 "enabled": True, "profile": _prof,
-                "first_steps_dense": 0, "last_steps_dense": 1, "window": None, "min_tokens": 0,
+                "first_steps_dense": 1, "last_steps_dense": 0 if _prof == "fast" else 1,
+                "window": None, "min_tokens": 0,
             }:
                 _all_profiles_ok = False
         if "sparse" in _ldr.load(_xfm, _cfg, sparse_attn="off")[0].model.dial_opts():
@@ -634,18 +658,18 @@ def main():
                 _bad_p = {"1": {"class_type": _n, "inputs": _bad_ins}}
                 if _asyncio.run(_cexec.validate_inputs("p", _bad_p, "1", {}))[0]:
                     _exec_val_ok = False
-    check("test_legacy_api_prompt_load_compat: all 4 loaders handle profiles (first=0,last=1,window=None) + v1/v2/v4 API prompts & reject invalid sparse",
+    check("test_legacy_api_prompt_load_compat: all 4 loaders handle profiles (first=1,last=0 if fast else 1,window=None) + v1/v2/v4 API prompts & reject invalid sparse",
           "sparse" not in _h3_v2_off.model.dial_opts()
           and "sparse" not in _h3_v1_off.model.dial_opts()
           and "sparse" not in _h3_bare.model.dial_opts()
           and _samp_v2.calls == []
           and _v2_on_sparse == {
               "enabled": True, "profile": "balanced",
-              "first_steps_dense": 0, "last_steps_dense": 1, "window": None,
+              "first_steps_dense": 1, "last_steps_dense": 1, "window": None,
               "min_tokens": 12288, "sink_conditioning": "exact_kv_and_rows"}
           and _h3_v1_on.model.dial_opts().get("sparse") == {
               "enabled": True, "profile": "balanced",
-              "first_steps_dense": 0, "last_steps_dense": 1, "window": None,
+              "first_steps_dense": 1, "last_steps_dense": 1, "window": None,
               "min_tokens": 0, "sink_conditioning": "off"}
           and _all_profiles_ok
           and _api_compat_ok
@@ -851,6 +875,70 @@ def main():
           and all(issubclass(qfn.NODE_CLASS_MAPPINGS[n], qfn._QuantFuncLoaderBase) for n in _FOUR)
           and _load_sigs_ok
           and _ltx_plain._pending_frame_t_scale is None and _ltx_plain._pending_audio_frame_t_scale is None)
+
+    # ── 10) P05/P06: _num_steps lifecycle, LoRA isolation & live session JSON multi-stage ──
+    _h3_bal = H3L.load("fx-minimax-h3-quantfunc-int4.safetensors", "minimax-h3-fl2va", sparse_attn="balanced")[0]
+    _m_h3 = _h3_bal.model
+    _init_num_steps_ok = _m_h3._num_steps == 0 and "plan_interval" not in _m_h3.dial_opts()["sparse"]
+    _m_h3._num_steps = 3
+    _h3_bal_lora = LoraNode.apply(_h3_bal, "a.safetensors", 0.5)[0]
+    _lora_num_steps_ok = (
+        _h3_bal_lora.model._num_steps == 0
+        and "plan_interval" not in _h3_bal_lora.model.dial_opts()["sparse"]
+    )
+    _bad_sol_type_ok = False
+    try:
+        _m_h3.set_sol_options("bad")
+    except TypeError:
+        _bad_sol_type_ok = True
+    check("P05 initial _num_steps=0, LoRA clone isolates _num_steps=0, set_sol_options refuses non-Options",
+          _init_num_steps_ok and _lora_num_steps_ok and _bad_sol_type_ok)
+
+    _m_h3._num_steps = 0
+    _h3_begins = _m_h3._qf.ensure()._begins
+    _h3_begins.clear()
+    _h3_x = _cnt.NestedTensor((torch.ones(1, 32, 2, 2, 2), torch.ones(1, 32, 2, 4)))
+    for _st in (3, 5, 8, 3):
+        _c_h3 = _m_h3.extra_conds(cross_attn=torch.randn(1, 4, 16, dtype=torch.bfloat16))
+        _sigs = torch.linspace(1.0, 0.0, _st + 1)
+        _m_h3._apply_model(_h3_x, torch.tensor([0.9]), c_crossattn=_c_h3["c_crossattn"].cond,
+                           transformer_options={"sample_sigmas": _sigs})
+        _m_h3._close_session_on_latent_out("H3", "qf_xfm_step_av")
+    _h3_got = [(n, o["sparse"].get("plan_interval"), o["sparse"]["last_steps_dense"])
+               for n, o in _h3_begins]
+    _h3_want = [(3, 1, 0), (5, 1, 0), (8, None, 1), (3, 1, 0)]
+
+    _ltx_bal = LtxL.load(_allin_name, "ltx2-2.5-22b", sparse_attn="balanced")[0].model
+    _ltx_begins = _ltx_bal._qf.ensure()._begins
+    _ltx_begins.clear()
+    _ltx_x = _cnt.NestedTensor((torch.ones(1, 128, 1, 2, 2), torch.ones(1, 8, 2, 16)))
+    for _st in (3, 8):
+        _c_ltx = _ltx_bal.extra_conds(
+            cross_attn=torch.randn(1, 4, 3840), frame_rate=24.0, unprocessed_ltxav_embeds=True)
+        _sigs = torch.linspace(1.0, 0.0, _st + 1)
+        _ltx_bal._apply_model(_ltx_x, torch.tensor([0.9]), c_crossattn=_c_ltx["c_crossattn"].cond,
+                              frame_rate=_c_ltx["frame_rate"].cond,
+                              transformer_options={"sample_sigmas": _sigs})
+        _ltx_bal._close_session_on_latent_out("LTX", "qf_xfm_step_av")
+    _ltx_got = [(n, o["sparse"].get("plan_interval"), o["sparse"]["last_steps_dense"])
+                for n, o in _ltx_begins]
+
+    _krea_bal = KreaL.load("fx-krea2-turbo-quantfunc-int4.safetensors", "krea2-turbo-int4", sparse_attn="balanced")[0].model
+    _krea_begins = _krea_bal._qf.ensure()._begins
+    _krea_begins.clear()
+    _krea_x = torch.ones(1, 16, 4, 4)
+    for _st in (3, 8):
+        _c_krea = _krea_bal.extra_conds(cross_attn=torch.randn(1, 4, 3072))
+        _sigs = torch.linspace(1.0, 0.0, _st + 1)
+        _krea_bal._apply_model(_krea_x, torch.tensor([0.9]), c_crossattn=_c_krea["c_crossattn"].cond,
+                               transformer_options={"sample_sigmas": _sigs})
+        _krea_bal._close_session_on_latent_out("KREA2", "qf_xfm_step")
+    _krea_got = [(n, o["sparse"].get("plan_interval"), o["sparse"]["last_steps_dense"])
+                 for n, o in _krea_begins]
+
+    check("P06 live session begin JSON captures plan_interval & cropped tail across H3 3->5->8->3, LTXAV, Image",
+          _h3_got == _h3_want and _ltx_got == [(3, 1, 0), (8, None, 1)] and _krea_got == [(3, 1, 0), (8, None, 1)],
+          f"h3={_h3_got} ltx={_ltx_got} img={_krea_got}")
 
     shutil.rmtree(tmp, ignore_errors=True)
     print("LOADER_DISPATCH:", "PASS" if bad == 0 else f"FAIL ({bad} wrong)")

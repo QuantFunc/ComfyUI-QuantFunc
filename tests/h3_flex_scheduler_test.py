@@ -293,7 +293,7 @@ class TestSchedules(unittest.TestCase):
         self.node = sched_mod.QuantFuncH3FlexScheduler()
         self.h3_model = _wrap_model(_FakeModelSamplingAV(shift=12.0))
 
-    def test_6step_exact_pika_and_manual_sigmas_parity_plus_split_2_4(self):
+    def test_6step_exact_pika_and_manual_sigmas_parity_plus_split_3_3(self):
         (sig6,) = self.node.get_sigmas(self.h3_model, "6")
         (sig_default,) = self.node.get_sigmas(self.h3_model)
         self.assertTrue(torch.equal(sig6, sig_default))
@@ -308,16 +308,22 @@ class TestSchedules(unittest.TestCase):
         manual = torch.tensor(_MANUAL_6STEP_STR, dtype=torch.float32)
         self.assertLess(float((sig6 - manual).abs().max().item()), 5e-7)
 
-        # SplitSigmas(step=2) compatibility (2 + 4 double-sampling) & QFH3Model._stage_schedule contract
-        hi = sig6[:3]
-        lo = sig6[2:]
-        self.assertEqual(len(hi), 3)
-        self.assertEqual(len(lo), 5)
-        self.assertTrue(torch.equal(hi[-1], lo[0]))
-        for seg in (hi, lo):
-            self.assertGreaterEqual(len(seg), 2)
-            self.assertGreater(seg[0].item(), seg[-1].item())
-            self.assertTrue(bool(torch.all(seg[:-1] > seg[1:])))
+        # SplitSigmas(step=3) (3 + 3 Flex double-sampling) & generic SplitSigmas(step=2) compatibility
+        for step, exp_hi_len, exp_lo_len, exp_split in (
+            (3, 4, 4, 0.8),
+            (2, 3, 5, 0.9230769276618958),
+        ):
+            hi = sig6[: step + 1]
+            lo = sig6[step:]
+            self.assertEqual(len(hi), exp_hi_len)
+            self.assertEqual(len(lo), exp_lo_len)
+            self.assertTrue(torch.equal(hi[-1], lo[0]))
+            self.assertAlmostEqual(hi[-1].item(), exp_split, delta=1e-6)
+            for seg in (hi, lo):
+                self.assertGreaterEqual(len(seg), 2)
+                self.assertTrue(bool(torch.all(torch.isfinite(seg))))
+                self.assertGreater(seg[0].item(), seg[-1].item())
+                self.assertTrue(bool(torch.all(seg[:-1] > seg[1:])))
 
         pika_src = Path("/media/jonathan/Data/code/Pika-H3-Flex/src")
         if (pika_src / "pika_h3/core/schedules.py").is_file():
@@ -345,10 +351,21 @@ class TestSchedules(unittest.TestCase):
             self.assertTrue(torch.equal(live_sig6, ref))
             self.assertLess(float((live_sig6 - manual_live).abs().max().item()), 5e-7)
 
-            hi_live, lo_live = comfy_env["SplitSigmas"].execute(live_sig6, 2)
-            self.assertEqual(hi_live.shape, (3,))
-            self.assertEqual(lo_live.shape, (5,))
-            self.assertTrue(torch.equal(hi_live[-1], lo_live[0]))
+            hi3_live, lo3_live = comfy_env["SplitSigmas"].execute(live_sig6, 3)
+            self.assertEqual(hi3_live.shape, (4,))
+            self.assertEqual(lo3_live.shape, (4,))
+            self.assertTrue(torch.equal(hi3_live, ref[:4]))
+            self.assertTrue(torch.equal(lo3_live, ref[3:]))
+            self.assertTrue(torch.equal(hi3_live[-1], lo3_live[0]))
+            self.assertAlmostEqual(hi3_live[-1].item(), 0.8, delta=1e-6)
+            for seg in (hi3_live, lo3_live):
+                self.assertTrue(bool(torch.all(torch.isfinite(seg))))
+                self.assertTrue(bool(torch.all(seg[:-1] > seg[1:])))
+
+            hi2_live, lo2_live = comfy_env["SplitSigmas"].execute(live_sig6, 2)
+            self.assertEqual(hi2_live.shape, (3,))
+            self.assertEqual(lo2_live.shape, (5,))
+            self.assertTrue(torch.equal(hi2_live[-1], lo2_live[0]))
 
     def test_all_five_dropdown_choices_6_to_10(self):
         comfy_env = _maybe_get_comfy_env()

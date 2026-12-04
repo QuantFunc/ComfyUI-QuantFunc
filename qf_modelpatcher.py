@@ -449,7 +449,9 @@ class QFSessionModelMixin:
         options = getattr(self, "_sol_options", None)
         if options is None:
             options = qf_sol.from_loader(sol_tau=getattr(self, "_sol_tau", None))
-        sparse = options.native(getattr(self, "model_sampling", None))
+        ns = getattr(self, "_num_steps", None)
+        total_steps = ns if isinstance(ns, int) and not isinstance(ns, bool) and ns > 0 else None
+        sparse = options.native(getattr(self, "model_sampling", None), total_steps=total_steps)
         if sparse is not None:
             out["sparse"] = sparse
         return out

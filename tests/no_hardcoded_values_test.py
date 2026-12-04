@@ -82,6 +82,17 @@ ALLOWED = {
     ("qf_ltx_modelpatcher.py", "_REF_AUDIO_MAX_NUMEL"): "upper bound on reference audio token buffer (input validation)",
     ("qf_ltx_modelpatcher.py", "_ST_HEADER_MAX_BYTES"): "upper bound on safetensors JSON header read (input validation)",
     ("qf_sol.py", "min_tokens"): "UI/protocol default for Sol sparse-attention options (not a model fact)",
+    ("qf_sol.py", "_SHORT_SCHEDULE_MAX_STEPS"): "short-schedule step threshold for Sol plan_interval=1 policy",
+    ("qf_sol.py", "_MIN_SPARSE_STEPS_BEFORE_TAIL"): "minimum dense-head + sparse-body steps before adding a dense tail step",
+    ("qf_video_resolution.py", "ASPECT_RATIO_SPECS"): "UI aspect-ratio dropdown labels and canonical ratio pairs (not a model fact)",
+    ("qf_video_resolution.py", "RESOLUTION_TIER_PIXELS"): "UI constant-area resolution tier pixel targets (320p/480p/720p/768p/1080p, not a model fact)",
+    ("qf_video_resolution.py", "OUTPUT_MULTIPLE"): "universal 64px output alignment grid for video resolution presets (not a single model fact)",
+    ("qf_video_resolution.py", "MIN_OUTPUT_DIM"): "UI minimum output dimension floor for universal video resolution presets",
+    ("qf_video_resolution.py", "STAGE1_MULTIPLE"): "universal 32px Stage 1 alignment grid for two-stage video resolution presets",
+    ("qf_video_resolution.py", "UPSCALE_RATIO_MIN"): "UI minimum bound for Stage 1->2 upscale_ratio widget",
+    ("qf_video_resolution.py", "UPSCALE_RATIO_MAX"): "UI maximum bound for Stage 1->2 upscale_ratio widget",
+    ("qf_video_resolution.py", "UPSCALE_RATIO_DEFAULT"): "UI default Stage 1->2 upscale_ratio widget value",
+    ("qf_video_resolution.py", "UPSCALE_RATIO_STEP"): "UI step increment for Stage 1->2 upscale_ratio widget",
 }
 
 

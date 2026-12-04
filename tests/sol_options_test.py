@@ -47,8 +47,8 @@ class SolOptionsTest(unittest.TestCase):
             expected = {
                 "enabled": True,
                 "profile": profile,
-                "first_steps_dense": 0,
-                "last_steps_dense": 1,
+                "first_steps_dense": 1,
+                "last_steps_dense": 0 if profile == "fast" else 1,
                 "window": None,
                 "min_tokens": 0,
             }
@@ -59,7 +59,7 @@ class SolOptionsTest(unittest.TestCase):
             self.assertNotIn("selector", expected)
             self.assertNotIn("sink_conditioning", expected)
 
-        # Legacy sol_start_percent / sol_end_percent are ignored for window (always step 0..last-1 dense)
+        # Legacy sol_start_percent / sol_end_percent are ignored for window (first_steps_dense=1; fast last=0, balanced/quality last=1)
         sampling_full = Sampling()
         full_payload = qf_sol.from_loader(
             sparse_attn="balanced",
@@ -70,7 +70,7 @@ class SolOptionsTest(unittest.TestCase):
         self.assertEqual(full_payload, {
             "enabled": True,
             "profile": "balanced",
-            "first_steps_dense": 0,
+            "first_steps_dense": 1,
             "last_steps_dense": 1,
             "window": None,
             "min_tokens": 0,
@@ -87,7 +87,7 @@ class SolOptionsTest(unittest.TestCase):
         self.assertEqual(ov_payload, {
             "enabled": True,
             "profile": "quality",
-            "first_steps_dense": 0,
+            "first_steps_dense": 1,
             "last_steps_dense": 1,
             "window": None,
             "min_tokens": 4096,
@@ -111,8 +111,8 @@ class SolOptionsTest(unittest.TestCase):
         self.assertEqual(mix_payload, {
             "enabled": True,
             "profile": "fast",
-            "first_steps_dense": 0,
-            "last_steps_dense": 1,
+            "first_steps_dense": 1,
+            "last_steps_dense": 0,
             "window": None,
             "min_tokens": 2048,
             "sink_conditioning": "off",
@@ -135,7 +135,7 @@ class SolOptionsTest(unittest.TestCase):
             self.assertEqual(opts["sparse"], {
                 "enabled": True,
                 "profile": "balanced",
-                "first_steps_dense": 0,
+                "first_steps_dense": 1,
                 "last_steps_dense": 1,
                 "window": None,
                 "min_tokens": 0,
@@ -148,7 +148,7 @@ class SolOptionsTest(unittest.TestCase):
         self.assertEqual(model.dial_opts()["sparse"], {
             "enabled": True,
             "profile": "quality",
-            "first_steps_dense": 0,
+            "first_steps_dense": 1,
             "last_steps_dense": 1,
             "window": None,
             "min_tokens": 0,
@@ -159,7 +159,7 @@ class SolOptionsTest(unittest.TestCase):
         self.assertEqual(model.dial_opts()["sparse"], {
             "enabled": True,
             "profile": "balanced",
-            "first_steps_dense": 0,
+            "first_steps_dense": 1,
             "last_steps_dense": 1,
             "window": None,
             "min_tokens": 0,
@@ -181,7 +181,7 @@ class SolOptionsTest(unittest.TestCase):
         self.assertEqual(qf_sol.from_loader(sol_tau=0.75).native(), {
             "enabled": True,
             "profile": "balanced",
-            "first_steps_dense": 0,
+            "first_steps_dense": 1,
             "last_steps_dense": 1,
             "window": None,
             "min_tokens": 0,
@@ -195,7 +195,7 @@ class SolOptionsTest(unittest.TestCase):
         self.assertEqual(new.native(), {
             "enabled": True,
             "profile": "balanced",
-            "first_steps_dense": 0,
+            "first_steps_dense": 1,
             "last_steps_dense": 1,
             "window": None,
             "min_tokens": 12288,
@@ -223,7 +223,7 @@ class SolOptionsTest(unittest.TestCase):
         self.assertEqual(opts, {
             "enabled": True,
             "profile": "balanced",
-            "first_steps_dense": 0,
+            "first_steps_dense": 1,
             "last_steps_dense": 1,
             "window": None,
             "min_tokens": 12288,
@@ -233,7 +233,7 @@ class SolOptionsTest(unittest.TestCase):
         self.assertNotIn("tau", opts)
         model.set_sol_options(qf_sol.from_loader(sol_version=2, sol_enabled=True, sol_window_enabled=False))
         self.assertIsNone(model.dial_opts()["sparse"]["window"])
-        self.assertEqual(model.dial_opts()["sparse"]["first_steps_dense"], 0)
+        self.assertEqual(model.dial_opts()["sparse"]["first_steps_dense"], 1)
         self.assertEqual(model.dial_opts()["sparse"]["last_steps_dense"], 1)
         model.set_sol_options(qf_sol.from_loader(sol_version=2, sol_enabled=False))
         self.assertNotIn("sparse", model.dial_opts())
@@ -251,7 +251,7 @@ class SolOptionsTest(unittest.TestCase):
                 {
                     "enabled": True,
                     "profile": "balanced",
-                    "first_steps_dense": 0,
+                    "first_steps_dense": 1,
                     "last_steps_dense": 1,
                     "window": None,
                     "min_tokens": 0,
@@ -302,7 +302,7 @@ class SolOptionsTest(unittest.TestCase):
         self.assertEqual(first["sparse"], {
             "enabled": True,
             "profile": "quality",
-            "first_steps_dense": 0,
+            "first_steps_dense": 1,
             "last_steps_dense": 1,
             "window": None,
             "min_tokens": 0,
@@ -317,7 +317,7 @@ class SolOptionsTest(unittest.TestCase):
         self.assertEqual(qf_sol.from_loader(sol_tau=0.25).native(), {
             "enabled": True,
             "profile": "balanced",
-            "first_steps_dense": 0,
+            "first_steps_dense": 1,
             "last_steps_dense": 1,
             "window": None,
             "min_tokens": 0,
@@ -325,6 +325,70 @@ class SolOptionsTest(unittest.TestCase):
         })
         self.assertEqual(qf_sol.from_loader(sol_version=2, sol_enabled=True).sink_conditioning,
                          "exact_kv_and_rows")
+
+    def test_total_steps_short_schedule_matrix_and_tail_cropping(self):
+        steps_cases = (None, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 20, 10**18)
+        for steps in steps_cases:
+            self.assertIsNone(qf_sol.from_loader(sparse_attn="off").native(total_steps=steps))
+            expect_short = steps is not None and 0 < steps <= 6
+            variants = [
+                ("fast", qf_sol.from_loader(sparse_attn="fast"), 0, None),
+                ("balanced", qf_sol.from_loader(sparse_attn="balanced"), 0, None),
+                ("quality", qf_sol.from_loader(sparse_attn="quality"), 0, None),
+                ("balanced", qf_sol.from_loader(sol_tau=0.25), 0, "off"),
+                ("balanced", qf_sol.from_loader(sol_version=2, sol_enabled=True), 12288, "exact_kv_and_rows"),
+            ]
+            for prof, opt, min_tokens, sink in variants:
+                payload = opt.native(total_steps=steps)
+                is_short_cropped = steps is not None and 0 < steps <= 5
+                expected_last = 0 if (prof == "fast" or is_short_cropped) else 1
+                expected = {
+                    "enabled": True,
+                    "profile": prof,
+                    "first_steps_dense": 1,
+                    "last_steps_dense": expected_last,
+                    "window": None,
+                    "min_tokens": min_tokens,
+                }
+                if expect_short:
+                    expected["plan_interval"] = 1
+                if sink is not None:
+                    expected["sink_conditioning"] = sink
+                self.assertEqual(payload, expected, f"profile={prof} steps={steps} sink={sink}")
+
+    def test_total_steps_validation_runs_before_enabled_check(self):
+        bad_values = (True, False, 3.0, 6.5, "6", [], object())
+        for prof in ("off", "fast", "balanced", "quality"):
+            opt = qf_sol.from_loader(sparse_attn=prof)
+            for bad in bad_values:
+                with self.assertRaisesRegex(ValueError, "Sol total_steps must be an integer"):
+                    opt.native(total_steps=bad)
+
+    def test_dial_opts_and_residency_opts_forward_valid_num_steps(self):
+        m = mixin()
+        m.set_sol_options(qf_sol.from_loader(sparse_attn="balanced"))
+        baseline = m.dial_opts()["sparse"]
+        self.assertEqual(baseline["last_steps_dense"], 1)
+        self.assertNotIn("plan_interval", baseline)
+
+        for ns in (None, -1, 0, True, False, 3.5, "6", 1, 3, 5, 6, 7, 8, 20):
+            m._num_steps = ns
+            expected_steps = ns if isinstance(ns, int) and not isinstance(ns, bool) and ns > 0 else None
+            expected = qf_sol.from_loader(sparse_attn="balanced").native(total_steps=expected_steps)
+            self.assertEqual(m.dial_opts()["sparse"], expected, f"_num_steps={ns!r}")
+            self.assertEqual(m.residency_opts()["sparse"], expected, f"residency _num_steps={ns!r}")
+
+        src = mixin()
+        src.set_sol_options(qf_sol.from_loader(sparse_attn="balanced"))
+        src._num_steps = 3
+        dst = mixin()
+        dst.set_sol_options(qf_sol.from_loader(sparse_attn="fast"))
+        dst._num_steps = 8
+        dst.adopt_session_dials_from(src)
+        adopted = dst.dial_opts()["sparse"]
+        self.assertEqual(adopted["profile"], "balanced")
+        self.assertEqual(adopted["last_steps_dense"], 1)
+        self.assertNotIn("plan_interval", adopted)
 
 
 if __name__ == "__main__":
