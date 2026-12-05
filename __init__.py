@@ -1292,6 +1292,8 @@ if _IMPORT_OK:
             rebuilt = rebuild(stack)
             return (rebuilt.adopt_comfy_state_from(model),)
 
+    from . import qf_h3_latent_upscaler as qfh3up
+
     class QuantFuncH3LatentUpscale:
         """Latent-space upscale for MiniMax-H3 two-stage workflows."""
 
@@ -1309,7 +1311,10 @@ if _IMPORT_OK:
                                            )}),
                     "upscale_method": (_comfy_nodes.LatentUpscaleBy.upscale_methods, {
                         "default": "bilinear",
-                        "tooltip": "Latent interpolation method (connect from QuantFunc Video Resolution upscale_method in two-stage workflows).",
+                        "tooltip": (
+                            "Classic latent interpolation method used when upscale_model is 'none' "
+                            "(connect from QuantFunc Video Resolution upscale_method in two-stage workflows)."
+                        ),
                     }),
                 },
                 "optional": {
@@ -1327,6 +1332,23 @@ if _IMPORT_OK:
                             "from QuantFunc Video Resolution to override scale_by with zero rounding drift."
                         ),
                     }),
+                    "upscale_model": (qfh3up.latent_upscale_model_choices(_folder_paths), {
+                        "default": qfh3up.UPSCALE_MODEL_NONE,
+                        "tooltip": (
+                            "Optional MiniMax-H3 2D neural latent upscaler checkpoint in models/latent_upscale_models/ "
+                            "(set to 'none' to use classic upscale_method interpolation)."
+                        ),
+                    }),
+                    "sharpness": ("INT", {
+                        "default": qfh3up.SHARPNESS_DEFAULT,
+                        "min": qfh3up.SHARPNESS_MIN,
+                        "max": qfh3up.SHARPNESS_MAX,
+                        "step": 1,
+                        "tooltip": (
+                            "Neural upscaler sharpness tier (1 = softest/most faithful, 3 = balanced default, 6 = sharpest; "
+                            "applied when upscale_model is selected)."
+                        ),
+                    }),
                 },
             }
 
@@ -1334,15 +1356,30 @@ if _IMPORT_OK:
         RETURN_NAMES = ("samples", "width", "height")
         FUNCTION = "upscale"
         CATEGORY = "model/latent"
+        DESCRIPTION = (
+            "Upscales MiniMax-H3 Stage 1 video latents in latent space (preserving audio verbatim) "
+            "using either a 2D neural latent upscaler from models/latent_upscale_models/ or classic latent interpolation."
+        )
 
-        def upscale(self, samples, scale_by, upscale_method, target_width=None, target_height=None):
+        @classmethod
+        def VALIDATE_INPUTS(cls, upscale_model=qfh3up.UPSCALE_MODEL_NONE):
+            if upscale_model is None:
+                return True
+            try:
+                qfh3up.resolve_latent_upscale_model_path(upscale_model, _folder_paths)
+            except (FileNotFoundError, ValueError) as exc:
+                return str(exc)
+            return True
+
+        def upscale(self, samples, scale_by, upscale_method, target_width=None, target_height=None, upscale_model=qfh3up.UPSCALE_MODEL_NONE, sharpness=qfh3up.SHARPNESS_DEFAULT):
+            import math as _math
             import comfy.latent_formats
             import comfy.nested_tensor
             import comfy.utils
             import nodes as _comfy_nodes
             from comfy_extras.nodes_minimax_h3 import CANVAS_MULTIPLE
             fmt = comfy.latent_formats.MiniMaxH3Video
-            parts = samples["samples"].unbind() if isinstance(samples["samples"], comfy.nested_tensor.NestedTensor) else ()
+            parts = samples["samples"].unbind() if isinstance(samples, dict) and isinstance(samples.get("samples"), comfy.nested_tensor.NestedTensor) else ()
             if len(parts) != 2 or parts[0].ndim != 5 or parts[0].shape[1] != fmt.latent_channels:
                 raise ValueError("QuantFunc MiniMax-H3 Latent Upscale takes the audio+video latent a MiniMax-H3 sampler outputs")
             if samples.get("noise_mask") is not None:
@@ -1352,6 +1389,8 @@ if _IMPORT_OK:
                 raise ValueError(f"QuantFunc MiniMax-H3 Latent Upscale: canvas multiple {CANVAS_MULTIPLE} is not a whole "
                                  f"number of {px}-pixel latent cells")
             video, audio = parts
+            if int(video.shape[0]) <= 0 or int(video.shape[2]) <= 0:
+                raise ValueError("QuantFunc MiniMax-H3 Latent Upscale: input video latent must have positive batch and frame dimensions")
             in_w, in_h = int(video.shape[-1]) * px, int(video.shape[-2]) * px
             if in_w <= 0 or in_h <= 0:
                 raise ValueError("QuantFunc MiniMax-H3 Latent Upscale: input video latent must have positive spatial dimensions")
@@ -1378,14 +1417,43 @@ if _IMPORT_OK:
                     )
                 out_w, out_h = target_width, target_height
             else:
-                out_w, out_h = (max(CANVAS_MULTIPLE, round(n * px * scale_by / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+                if isinstance(scale_by, bool) or not isinstance(scale_by, (int, float)):
+                    raise ValueError(
+                        f"QuantFunc MiniMax-H3 Latent Upscale: scale_by must be a finite number in [1.0, 4.0], got {scale_by!r}"
+                    )
+                try:
+                    sb = float(scale_by)
+                except OverflowError as exc:
+                    raise ValueError(
+                        f"QuantFunc MiniMax-H3 Latent Upscale: scale_by out of range: {scale_by!r}"
+                    ) from exc
+                if not _math.isfinite(sb) or sb < 1.0 or sb > 4.0:
+                    raise ValueError(
+                        f"QuantFunc MiniMax-H3 Latent Upscale: scale_by={sb!r} must be finite and in [1.0, 4.0]"
+                    )
+                out_w, out_h = (max(CANVAS_MULTIPLE, round(n * px * sb / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
                                 for n in (video.shape[-1], video.shape[-2]))
+                if out_w < in_w or out_h < in_h:
+                    raise ValueError(
+                        f"QuantFunc MiniMax-H3 Latent Upscale: rounded target size {out_w}x{out_h} "
+                        f"must be >= input size {in_w}x{in_h} on both axes"
+                    )
+                if out_w > _comfy_nodes.MAX_RESOLUTION or out_h > _comfy_nodes.MAX_RESOLUTION:
+                    raise ValueError(
+                        f"QuantFunc MiniMax-H3 Latent Upscale: rounded target size {out_w}x{out_h} "
+                        f"exceeds MAX_RESOLUTION ({_comfy_nodes.MAX_RESOLUTION})"
+                    )
             if not isinstance(upscale_method, str) or upscale_method not in _comfy_nodes.LatentUpscaleBy.upscale_methods:
                 raise ValueError(
                     f"QuantFunc MiniMax-H3 Latent Upscale: upscale_method must be one of "
                     f"{list(_comfy_nodes.LatentUpscaleBy.upscale_methods)}, got {upscale_method!r}"
                 )
-            video = comfy.utils.common_upscale(video, out_w // px, out_h // px, upscale_method, "disabled")
+            sharp = qfh3up.validate_sharpness(sharpness)
+            model_path = qfh3up.resolve_latent_upscale_model_path(upscale_model, _folder_paths)
+            if model_path is None:
+                video = comfy.utils.common_upscale(video, out_w // px, out_h // px, upscale_method, "disabled")
+            else:
+                video = qfh3up.upscale_video_latent(video, out_h // px, out_w // px, model_path, sharpness=sharp)
             out = samples.copy()
             out["samples"] = comfy.nested_tensor.NestedTensor((video, audio))
             return (out, out_w, out_h)
@@ -1455,6 +1523,12 @@ if _IMPORT_OK:
         _install_host_ram_release()
     except Exception as _qf_hr_exc:  # noqa: BLE001
         _log.warning("[qf_native] host-RAM release hook not installed: %s", ascii(_qf_hr_exc))
+    try:
+        from . import qf_image_cas as _qf_image_cas
+        qfe.logger(_qf_image_cas.__name__)
+        _qf_image_cas.install()
+    except Exception as _qf_cas_exc:  # noqa: BLE001
+        _log.warning("[qf_native] MiniMax-H3 post-decode CAS not installed: %s", ascii(_qf_cas_exc))
 
 try:
     from . import qf_ltx_ancestral_audio_fix as _qf_ltx_afix

@@ -51,6 +51,9 @@ EXPECTED_WORKFLOWS = {
 
 H3_FLEX_SCHEDULER_TYPE = "QuantFuncH3FlexScheduler"
 H3_FLEX_DEFAULT_STEPS = "6"
+H3_NEURAL_UPSCALER_FILE = "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors"
+H3_NEURAL_UPSCALER_SHARPNESS = 3
+FORBIDDEN_CAS_NODE_TYPE = "QuantFuncImageCAS"
 
 H3_STANDARD_8STEP_SPECS = {
     "QuantFunc-MiniMaxH3-fl2va.json": {
@@ -131,7 +134,7 @@ H3_FLEX_6STEP_SPECS = {
         "quality_enhance": True,
         "stage1_type": "MiniMaxH3ImageToVideo",
         "stage2_type": "QuantFuncH3ImageToVideoStage2",
-        "canvas": (896, 512, 124),
+        "canvas": (672, 384, 124),
         "ref_image_size": None,
         "save_prefix": "video/QuantFunc_H3_fl2va_flex_6step_two_stage",
         "expected_note_attn": "attention int8.",
@@ -207,13 +210,13 @@ VIDEO_RESOLUTION_SPECS = {
     },
     "QuantFunc-MiniMaxH3-fl2va-double-sampling.json": {
         "kind": "h3_double",
-        "expected_widgets": ["768p", "16:9 (Widescreen)", 1.5, "nearest-exact"],
+        "expected_widgets": ["768p", "16:9 (Widescreen)", 2.0, "nearest-exact"],
         "stage1_type": "MiniMaxH3ImageToVideo",
         "stage2_type": "QuantFuncH3ImageToVideoStage2",
     },
     "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json": {
         "kind": "h3_double",
-        "expected_widgets": ["768p", "16:9 (Widescreen)", 1.5, "nearest-exact"],
+        "expected_widgets": ["768p", "16:9 (Widescreen)", 2.0, "nearest-exact"],
         "stage1_type": "MiniMaxH3ImageToVideo",
         "stage2_type": "QuantFuncH3ImageToVideoStage2",
     },
@@ -233,7 +236,9 @@ VIDEO_RESOLUTION_SPECS = {
 
 
 def _expected_sampler_name(name):
-    return "lcm" if name in H3_FLEX_6STEP_SPECS else "res_multistep"
+    if name in H3_FLEX_6STEP_SPECS or name == "QuantFunc-MiniMaxH3-fl2va-double-sampling.json":
+        return "lcm"
+    return "res_multistep"
 
 QI21_LORA_FILE = "qwen_image_21_lightning_v2_rl_4steps_lora_rank64.safetensors"
 H3_VIDEO_VAE_FILE = "minimax_h3_video_vae_int8_convrot.safetensors"
@@ -242,6 +247,7 @@ _PATH_WIDGET_NODES = {
     "CLIPLoader": 0,
     "VAELoader": 0,
     "QuantFuncNativeLoRA": 0,
+    "QuantFuncH3LatentUpscale": 2,
     "LatentUpscaleModelLoader": 0,
     "LoadImage": 0,
     "SaveImage": 0,
@@ -249,7 +255,7 @@ _PATH_WIDGET_NODES = {
 }
 _PATH_NAMED_KEYS = {
     "transformer", "model_config", "vae_name", "clip_name",
-    "lora_name", "model_name", "image", "filename_prefix",
+    "lora_name", "model_name", "upscale_model", "image", "filename_prefix",
 }
 _ASSET_EXT_RE = re.compile(r"\.(?:safetensors|ckpt|gguf|pth?|bin|onnx|png|jpe?g|webp)$", re.I)
 _QF_KEY_RE = re.compile(r"\bqf_[0-9a-f]{64}\b")
@@ -399,6 +405,11 @@ def _check_hygiene(name, raw_text, doc):
         ntype = node.get("type") or ""
         if ntype == "QuantFuncApiKey" or "api_key" in ntype.lower():
             raise ValueError(f"{name}: forbidden API-key node id={nid} type={ntype!r}")
+        if ntype == FORBIDDEN_CAS_NODE_TYPE:
+            raise ValueError(
+                f"{name}: forbidden {FORBIDDEN_CAS_NODE_TYPE} node id={nid} "
+                f"(MiniMax-H3 post-decode CAS is automatic and requires no workflow node)"
+            )
         for inp in node.get("inputs") or []:
             if str(inp.get("name", "")).lower() == "api_key":
                 raise ValueError(f"{name}: forbidden 'api_key' input slot on node id={nid}")
@@ -866,6 +877,7 @@ def _validate_video_resolution_wiring(name, doc):
         if s1_wvn.get("width") != exp_s1w or s1_wvn.get("height") != exp_s1h:
             raise ValueError(f"{name}: Stage 1 widgets_values_named width/height out of sync")
 
+        expected_ratio = float(spec["expected_widgets"][2])
         upscales = [n for n in doc["nodes"] if n.get("type") == "QuantFuncH3LatentUpscale" and n.get("mode", 0) == 0]
         if len(upscales) != 1:
             raise ValueError(f"{name}: expected unique active QuantFuncH3LatentUpscale")
@@ -874,18 +886,27 @@ def _validate_video_resolution_wiring(name, doc):
         uwvn = up.get("widgets_values_named")
         if (
             not isinstance(uwv, list)
-            or len(uwv) != 2
+            or len(uwv) != 4
             or not _is_finite_number(uwv[0])
-            or uwv[0] != 1.5
+            or float(uwv[0]) != expected_ratio
             or uwv[1] != "nearest-exact"
+            or uwv[2] != H3_NEURAL_UPSCALER_FILE
+            or not _is_strict_int(uwv[3])
+            or uwv[3] != H3_NEURAL_UPSCALER_SHARPNESS
         ):
-            raise ValueError(f"{name}: QuantFuncH3LatentUpscale widgets_values={uwv!r} != [1.5, 'nearest-exact']")
+            raise ValueError(
+                f"{name}: QuantFuncH3LatentUpscale widgets_values={uwv!r} != "
+                f"[{expected_ratio}, 'nearest-exact', {H3_NEURAL_UPSCALER_FILE!r}, {H3_NEURAL_UPSCALER_SHARPNESS}]"
+            )
         if (
             not isinstance(uwvn, dict)
-            or set(uwvn) != {"scale_by", "upscale_method"}
+            or set(uwvn) != {"scale_by", "upscale_method", "upscale_model", "sharpness"}
             or not _is_finite_number(uwvn["scale_by"])
-            or uwvn["scale_by"] != 1.5
+            or float(uwvn["scale_by"]) != expected_ratio
             or uwvn["upscale_method"] != "nearest-exact"
+            or uwvn["upscale_model"] != H3_NEURAL_UPSCALER_FILE
+            or not _is_strict_int(uwvn["sharpness"])
+            or uwvn["sharpness"] != H3_NEURAL_UPSCALER_SHARPNESS
         ):
             raise ValueError(f"{name}: QuantFuncH3LatentUpscale widgets_values_named={uwvn!r} out of sync")
 
@@ -917,6 +938,17 @@ def _validate_video_resolution_wiring(name, doc):
         if s2_wvn.get("width") != exp_w or s2_wvn.get("height") != exp_h:
             raise ValueError(f"{name}: Stage 2 widgets_values_named width/height out of sync")
 
+        # Verify direct VAEDecode (17) -> CreateVideo (19) via link 36 (CAS runs transparently post-decode)
+        vdec_nodes = [n for n in doc["nodes"] if n.get("type") == "VAEDecode" and n.get("mode", 0) == 0]
+        cvideo_nodes = [n for n in doc["nodes"] if n.get("type") == "CreateVideo" and n.get("mode", 0) == 0]
+        if len(vdec_nodes) != 1 or len(cvideo_nodes) != 1:
+            raise ValueError(f"{name}: expected unique active VAEDecode and CreateVideo nodes")
+        cv_img_inp = _assert_wire(vdec_nodes[0], 0, cvideo_nodes[0], "images", expected_type="IMAGE")
+        if cv_img_inp.get("link") != 36:
+            raise ValueError(
+                f"{name}: expected direct VAEDecode -> CreateVideo on link 36, got link {cv_img_inp.get('link')!r}"
+            )
+
     note = next(n for n in doc["nodes"] if n.get("id") == 1 and n.get("type") == "MarkdownNote")
     note_text = note["widgets_values"][0]
     if "QuantFunc Video Resolution" not in note_text:
@@ -936,8 +968,21 @@ def _validate_video_resolution_wiring(name, doc):
         "model_family",
     ]
     if kind == "h3_double":
-        stale_tokens.extend(["640x640", "960x960", "640\u00d7640", "960\u00d7960"])
-        for req_tok in ("896x512", "1344x768", "768p", "16:9 (Widescreen)", "nearest-exact", "upscale_method"):
+        stale_tokens.extend(["640x640", "960x960", "640\u00d7640", "960\u00d7960", FORBIDDEN_CAS_NODE_TYPE])
+        stage1_str = f"{exp_s1w}x{exp_s1h}"
+        ratio_str = f"{float(spec['expected_widgets'][2]):.1f}"
+        if float(spec["expected_widgets"][2]) == 2.0:
+            stale_tokens.extend(["896x512", "896\u00d7512"])
+        for req_tok in (
+            stage1_str,
+            "1344x768",
+            "768p",
+            "16:9 (Widescreen)",
+            f"upscale_ratio {ratio_str}",
+            "nearest-exact",
+            "upscale_method",
+            H3_NEURAL_UPSCALER_FILE,
+        ):
             if req_tok not in note_text:
                 raise ValueError(f"{name}: double-sampling MarkdownNote id=1 missing {req_tok!r}")
     for stale in stale_tokens:
@@ -1075,6 +1120,49 @@ def _validate_minimax_h3(name, raw_text, doc, loaders):
                 raise ValueError(
                     f"{name}: PrimitiveInt node {node.get('id')} widgets_values_named['fixed'] must stay 'fixed'"
                 )
+    if name == "QuantFunc-MiniMaxH3-fl2va-double-sampling.json":
+        stale_scheds = [n for n in doc["nodes"] if n.get("type") in ("BasicScheduler", "ManualSigmas")]
+        if stale_scheds:
+            raise ValueError(
+                f"{name}: FL2VA 8-step double-sampling must use {H3_FLEX_SCHEDULER_TYPE}, not "
+                f"{sorted({n.get('type') for n in stale_scheds})!r}"
+            )
+        scheds = [n for n in doc["nodes"] if n.get("type") == H3_FLEX_SCHEDULER_TYPE]
+        if len(scheds) != 1 or scheds[0].get("mode", 0) != 0:
+            raise ValueError(f"{name}: expected unique active {H3_FLEX_SCHEDULER_TYPE}")
+        sc = scheds[0]
+        sc_inputs = sc.get("inputs") or []
+        if len(sc_inputs) != 1 or sc_inputs[0].get("name") != "model" or sc_inputs[0].get("type") != "MODEL":
+            raise ValueError(f"{name}: {H3_FLEX_SCHEDULER_TYPE} must have single MODEL input 'model'")
+        if sc.get("widgets_values") != ["8", "two_stage_sharp"]:
+            raise ValueError(
+                f"{name}: {H3_FLEX_SCHEDULER_TYPE} widgets_values={sc.get('widgets_values')!r} != ['8', 'two_stage_sharp']"
+            )
+        if sc.get("widgets_values_named") != {"steps": "8", "schedule": "two_stage_sharp"}:
+            raise ValueError(f"{name}: {H3_FLEX_SCHEDULER_TYPE} widgets_values_named out of sync")
+        for req_tok in (H3_FLEX_SCHEDULER_TYPE, "two_stage_sharp", "lcm"):
+            if req_tok not in text:
+                raise ValueError(f"{name}: MarkdownNote id=1 missing {req_tok!r}")
+        for stale_tok in ("BasicScheduler", "res_multistep"):
+            if stale_tok in text:
+                raise ValueError(f"{name}: MarkdownNote id=1 contains stale {stale_tok!r}")
+    elif name == "QuantFunc-MiniMaxH3-ref2va-double-sampling.json":
+        forbidden_scheds = [n for n in doc["nodes"] if n.get("type") in (H3_FLEX_SCHEDULER_TYPE, "ManualSigmas")]
+        if forbidden_scheds:
+            raise ValueError(
+                f"{name}: Ref2VA 8-step double-sampling must keep BasicScheduler, not "
+                f"{sorted({n.get('type') for n in forbidden_scheds})!r}"
+            )
+        bscheds = [n for n in doc["nodes"] if n.get("type") == "BasicScheduler"]
+        if len(bscheds) != 1 or bscheds[0].get("mode", 0) != 0:
+            raise ValueError(f"{name}: expected unique active BasicScheduler")
+        bs = bscheds[0]
+        bwv = bs.get("widgets_values")
+        if bwv != ["simple", 8, 1]:
+            raise ValueError(f"{name}: BasicScheduler widgets_values={bwv!r} != ['simple', 8, 1]")
+        if bs.get("widgets_values_named") != {"scheduler": "simple", "steps": 8, "denoise": 1}:
+            raise ValueError(f"{name}: BasicScheduler widgets_values_named out of sync")
+
     if name in H3_FLEX_6STEP_SPECS:
         _validate_minimax_h3_flex_6step(name, doc, h3_loaders, text)
     for stale_off in _H3_QE_STALE_DEFAULT_OFF_TOKENS:
@@ -1193,15 +1281,27 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
             )
 
     swv = sig_node.get("widgets_values")
-    if not isinstance(swv, list) or len(swv) != 1 or swv[0] != H3_FLEX_DEFAULT_STEPS:
-        raise ValueError(
-            f"{name}: {H3_FLEX_SCHEDULER_TYPE} widgets_values={swv!r} != [{H3_FLEX_DEFAULT_STEPS!r}]"
-        )
     swvn = sig_node.get("widgets_values_named")
-    if not isinstance(swvn, dict) or set(swvn) != {"steps"} or swvn["steps"] != H3_FLEX_DEFAULT_STEPS:
-        raise ValueError(
-            f"{name}: {H3_FLEX_SCHEDULER_TYPE} widgets_values_named={swvn!r} out of sync with {swv!r}"
-        )
+    if spec["double_sampling"]:
+        expected_swv = [H3_FLEX_DEFAULT_STEPS, "two_stage_sharp"]
+        expected_swvn = {"steps": H3_FLEX_DEFAULT_STEPS, "schedule": "two_stage_sharp"}
+        if not isinstance(swv, list) or swv != expected_swv:
+            raise ValueError(
+                f"{name}: {H3_FLEX_SCHEDULER_TYPE} widgets_values={swv!r} != {expected_swv!r}"
+            )
+        if not isinstance(swvn, dict) or swvn != expected_swvn:
+            raise ValueError(
+                f"{name}: {H3_FLEX_SCHEDULER_TYPE} widgets_values_named={swvn!r} != {expected_swvn!r}"
+            )
+    else:
+        if not isinstance(swv, list) or len(swv) != 1 or swv[0] != H3_FLEX_DEFAULT_STEPS:
+            raise ValueError(
+                f"{name}: {H3_FLEX_SCHEDULER_TYPE} widgets_values={swv!r} != [{H3_FLEX_DEFAULT_STEPS!r}]"
+            )
+        if not isinstance(swvn, dict) or set(swvn) != {"steps"} or swvn["steps"] != H3_FLEX_DEFAULT_STEPS:
+            raise ValueError(
+                f"{name}: {H3_FLEX_SCHEDULER_TYPE} widgets_values_named={swvn!r} out of sync with {swv!r}"
+            )
 
     splits = [n for n in doc["nodes"] if n.get("type") == "SplitSigmas"]
     upscales = [n for n in doc["nodes"] if n.get("type") == "QuantFuncH3LatentUpscale"]
@@ -1246,22 +1346,32 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
         up = upscales[0]
         if up.get("mode", 0) != 0:
             raise ValueError(f"{name}: QuantFuncH3LatentUpscale id={up['id']} must be active (mode=0)")
+        expected_ratio = float(VIDEO_RESOLUTION_SPECS[name]["expected_widgets"][2])
         uwv = up.get("widgets_values")
         if (
             not isinstance(uwv, list)
-            or len(uwv) != 2
+            or len(uwv) != 4
             or not _is_finite_number(uwv[0])
-            or uwv[0] != 1.5
+            or float(uwv[0]) != expected_ratio
             or uwv[1] != "nearest-exact"
+            or uwv[2] != H3_NEURAL_UPSCALER_FILE
+            or not _is_strict_int(uwv[3])
+            or uwv[3] != H3_NEURAL_UPSCALER_SHARPNESS
         ):
-            raise ValueError(f"{name}: QuantFuncH3LatentUpscale widgets_values={uwv!r} != [1.5, 'nearest-exact']")
+            raise ValueError(
+                f"{name}: QuantFuncH3LatentUpscale widgets_values={uwv!r} != "
+                f"[{expected_ratio}, 'nearest-exact', {H3_NEURAL_UPSCALER_FILE!r}, {H3_NEURAL_UPSCALER_SHARPNESS}]"
+            )
         uwvn = up.get("widgets_values_named")
         if (
             not isinstance(uwvn, dict)
-            or set(uwvn) != {"scale_by", "upscale_method"}
+            or set(uwvn) != {"scale_by", "upscale_method", "upscale_model", "sharpness"}
             or not _is_finite_number(uwvn["scale_by"])
-            or uwvn["scale_by"] != 1.5
+            or float(uwvn["scale_by"]) != expected_ratio
             or uwvn["upscale_method"] != "nearest-exact"
+            or uwvn["upscale_model"] != H3_NEURAL_UPSCALER_FILE
+            or not _is_strict_int(uwvn["sharpness"])
+            or uwvn["sharpness"] != H3_NEURAL_UPSCALER_SHARPNESS
         ):
             raise ValueError(f"{name}: QuantFuncH3LatentUpscale widgets_values_named={uwvn!r} out of sync")
 
@@ -1641,25 +1751,44 @@ def _validate_docs_bilingual_and_guidance(doc_name, text):
                 raise ValueError(
                     f"{doc_name}: {h3_wf} row must document `lcm` + `QuantFuncH3FlexScheduler` with 6/7/8/9/10 (not stale ManualSigmas)"
                 )
+        if h3_wf == "QuantFunc-MiniMaxH3-fl2va-double-sampling.json":
+            if "`lcm` + `QuantFuncH3FlexScheduler`" not in row or "two_stage_sharp" not in row:
+                raise ValueError(
+                    f"{doc_name}: {h3_wf} row must document `lcm` + `QuantFuncH3FlexScheduler` with `two_stage_sharp`"
+                )
         if h3_wf in H3_FLEX_6STEP_SPECS and H3_FLEX_6STEP_SPECS[h3_wf]["double_sampling"]:
+            exp_s1_str = "672x384" if "fl2va" in h3_wf else "896x512"
             if "3+3" not in row or "2+4" in row:
                 raise ValueError(f"{doc_name}: {h3_wf} row must document 3+3 split (not stale 2+4)")
             if (
-                "3 steps at 896x512" not in row
+                f"3 steps at {exp_s1_str}" not in row
                 or "and 3 steps at 1344x768" not in row
                 or "2 steps at " in row
                 or "4 steps at " in row
             ):
                 raise ValueError(
-                    f"{doc_name}: {h3_wf} row must document 3 steps at 896x512 and 3 steps at 1344x768 (not stale 2/4 steps or 640x640/960x960)"
+                    f"{doc_name}: {h3_wf} row must document 3 steps at {exp_s1_str} and 3 steps at 1344x768 (not stale 2/4 steps or 640x640/960x960)"
                 )
         if "double-sampling" in h3_wf:
-            for req_d in ("768p 16:9", "896x512", "1344x768", "nearest-exact"):
+            exp_s1_str = "672x384" if "fl2va" in h3_wf else "896x512"
+            exp_ratio_tok = "2.0x" if "fl2va" in h3_wf else "1.5x"
+            for req_d in ("768p 16:9", exp_s1_str, "1344x768", exp_ratio_tok, "nearest-exact", "QuantFuncH3LatentUpscale"):
                 if req_d not in row:
                     raise ValueError(f"{doc_name}: {h3_wf} row missing {req_d!r}")
-            for bad_d in ("720p 1:1", "640x640", "960x960"):
+            for bad_d in ("720p 1:1", "640x640", "960x960", FORBIDDEN_CAS_NODE_TYPE):
                 if bad_d in row:
                     raise ValueError(f"{doc_name}: {h3_wf} row contains stale {bad_d!r}")
+            if "fl2va" in h3_wf and "896x512" in row:
+                raise ValueError(f"{doc_name}: {h3_wf} row contains stale '896x512' (FL2VA double-sampling is 2.0x 672x384)")
+    for req_upscaler_tok in (H3_NEURAL_UPSCALER_FILE, "models/latent_upscale_models/"):
+        if req_upscaler_tok not in text:
+            raise ValueError(f"{doc_name}: missing neural upscaler guidance token {req_upscaler_tok!r}")
+    if FORBIDDEN_CAS_NODE_TYPE in text:
+        raise ValueError(f"{doc_name}: must not document removed node {FORBIDDEN_CAS_NODE_TYPE!r}")
+    if doc_name == "README.md":
+        for attr_tok in ("LBH-123-AI", "MIT License", "Apache-2.0"):
+            if attr_tok not in text:
+                raise ValueError(f"{doc_name}: missing third-party attribution token {attr_tok!r}")
     if "QuantFunc Video Resolution" not in text or "QuantFuncVideoResolution" not in text:
         raise ValueError(f"{doc_name}: must document QuantFunc Video Resolution (QuantFuncVideoResolution)")
     for lineno, line in enumerate(text.splitlines(), 1):
@@ -2045,6 +2174,9 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             ("QuantFunc-MiniMaxH3-ref2va.json", "euler"),
             ("QuantFunc-MiniMaxH3-ref2va.json", "lcm"),
             ("QuantFunc-MiniMaxH3-ref2va-double-sampling.json", "euler"),
+            ("QuantFunc-MiniMaxH3-ref2va-double-sampling.json", "lcm"),
+            ("QuantFunc-MiniMaxH3-fl2va-double-sampling.json", "res_multistep"),
+            ("QuantFunc-MiniMaxH3-fl2va-double-sampling.json", "euler"),
             ("QuantFunc-MiniMaxH3-fl2va-flex-6step.json", "res_multistep"),
             ("QuantFunc-MiniMaxH3-fl2va-flex-6step.json", "euler"),
             ("QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json", "res_multistep"),
@@ -3031,11 +3163,21 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "RandomNoise seeds must be distinct"):
                     validate_workflow(wf, self._mutate_doc(wf, mut_dup_rn_seed), self.schemas)
 
+            wrong_scale = 1.5 if float(VIDEO_RESOLUTION_SPECS[wf]["expected_widgets"][2]) == 2.0 else 2.0
             for field, val, target in (
-                ("scale", 2.0, lambda u, v: u["widgets_values"].__setitem__(0, v)),
+                ("scale", wrong_scale, lambda u, v: u["widgets_values"].__setitem__(0, v)),
                 ("scale_bool", True, lambda u, v: u["widgets_values"].__setitem__(0, v)),
                 ("method", "bilinear", lambda u, v: u["widgets_values"].__setitem__(1, v)),
-                ("wvn", {"scale_by": 2.0, "upscale_method": "nearest-exact"}, lambda u, v: u.__setitem__("widgets_values_named", v)),
+                (
+                    "wvn",
+                    {
+                        "scale_by": wrong_scale,
+                        "upscale_method": "nearest-exact",
+                        "upscale_model": H3_NEURAL_UPSCALER_FILE,
+                        "sharpness": H3_NEURAL_UPSCALER_SHARPNESS,
+                    },
+                    lambda u, v: u.__setitem__("widgets_values_named", v),
+                ),
                 ("bypass", 4, lambda u, v: u.__setitem__("mode", v)),
             ):
                 with self.subTest(case=f"upscale_{field}", wf=wf):
@@ -3493,13 +3635,14 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                             )
                             with self.assertRaisesRegex(ValueError, "3\\+3"):
                                 _validate_docs_bilingual_and_guidance(rel, mut)
-                        for old_st, new_st in (("3 steps at 896x512", "2 steps at 896x512"), ("3 steps at 1344x768", "4 steps at 1344x768")):
+                        exp_s1_str = "672x384" if "fl2va" in h3_wf else "896x512"
+                        for old_st, new_st in ((f"3 steps at {exp_s1_str}", f"2 steps at {exp_s1_str}"), ("3 steps at 1344x768", "4 steps at 1344x768")):
                             with self.subTest(doc=rel, flex_row_steps=h3_wf, old=old_st):
                                 mut = "\n".join(
                                     ln.replace(old_st, new_st) if needle in ln else ln
                                     for ln in raw.splitlines()
                                 )
-                                with self.assertRaisesRegex(ValueError, "3 steps at 896x512"):
+                                with self.assertRaisesRegex(ValueError, f"3 steps at {exp_s1_str}"):
                                     _validate_docs_bilingual_and_guidance(rel, mut)
             with self.subTest(doc=rel, case="missing_320p_with_tier_list"):
                 with self.assertRaisesRegex(ValueError, "without 320p and 768p"):
@@ -3565,7 +3708,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     validate_workflow(wf, self._mutate_doc(wf, mut_swap_w), self.schemas)
 
             # (3) Wrong upscale_ratio, stale model_family, bad output port name, or wrong size
-            wrong_ratio = 1.5 if spec["kind"] == "ltx" else 2.0
+            wrong_ratio = 1.5 if float(spec["expected_widgets"][2]) == 2.0 else 2.0
             for bad_ratio in (wrong_ratio, True, "1.5"):
                 with self.subTest(case="wrong_upscale_ratio", wf=wf, bad_ratio=bad_ratio):
                     def mut_ratio(doc, br=bad_ratio):
@@ -3719,6 +3862,162 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
 
                 with self.assertRaises(ValueError):
                     validate_workflow(wf, self._mutate_doc(wf, mut_wvn_ratio), self.schemas)
+
+    # M07: Double-sampling neural upscaler, per-workflow ratios/schedules, CAS wiring, and path-traversal mutations
+    def test_mutation_h3_double_sampling_neural_upscaler_schedules_and_cas_rejected(self):
+        all_double = (
+            "QuantFunc-MiniMaxH3-fl2va-double-sampling.json",
+            "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json",
+            "QuantFunc-MiniMaxH3-ref2va-double-sampling.json",
+            "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json",
+        )
+        for wf in all_double:
+            # (1) upscale_model reverted to "none"
+            with self.subTest(case="upscale_model_none", wf=wf):
+                def mut_none(doc):
+                    up = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3LatentUpscale")
+                    up["widgets_values"][2] = "none"
+                    up["widgets_values_named"]["upscale_model"] = "none"
+
+                with self.assertRaisesRegex(ValueError, "QuantFuncH3LatentUpscale"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_none), self.schemas)
+
+            # (2) sharpness dropped or altered
+            for bad_sh in (1, 0, 7, True):
+                with self.subTest(case="bad_sharpness", wf=wf, bad_sh=bad_sh):
+                    def mut_sh(doc, s=bad_sh):
+                        up = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3LatentUpscale")
+                        up["widgets_values"][3] = s
+                        up["widgets_values_named"]["sharpness"] = s
+
+                    with self.assertRaisesRegex(ValueError, "QuantFuncH3LatentUpscale"):
+                        validate_workflow(wf, self._mutate_doc(wf, mut_sh), self.schemas)
+
+            with self.subTest(case="drop_sharpness_widget", wf=wf):
+                def mut_drop_sh(doc):
+                    up = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3LatentUpscale")
+                    up["widgets_values"] = up["widgets_values"][:3]
+                    up["widgets_values_named"].pop("sharpness", None)
+
+                with self.assertRaisesRegex(ValueError, "QuantFuncH3LatentUpscale"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_drop_sh), self.schemas)
+
+            # (3) path traversal in upscale_model rejected by hygiene
+            with self.subTest(case="upscale_model_traversal", wf=wf):
+                def mut_trav(doc):
+                    up = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3LatentUpscale")
+                    up["widgets_values"][2] = "../evil.safetensors"
+                    up["widgets_values_named"]["upscale_model"] = "../evil.safetensors"
+
+                with self.assertRaisesRegex(ValueError, "path traversal"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_trav), self.schemas)
+
+            # (4) Direct VAEDecode -> CreateVideo link broken or removed QuantFuncImageCAS node re-injected
+            with self.subTest(case="forbid_cas_node_reinserted", wf=wf):
+                def mut_reinsert_cas(doc):
+                    new_nid = doc["last_node_id"] + 1
+                    new_lid = doc["last_link_id"] + 1
+                    doc["last_node_id"] = new_nid
+                    doc["last_link_id"] = new_lid
+                    doc["nodes"].append({
+                        "id": new_nid,
+                        "type": FORBIDDEN_CAS_NODE_TYPE,
+                        "pos": [2173, 390],
+                        "size": [270, 82],
+                        "mode": 0,
+                        "inputs": [{"name": "images", "type": "IMAGE", "link": 36}],
+                        "outputs": [{"name": "IMAGE", "type": "IMAGE", "links": [new_lid]}],
+                        "properties": {"Node name for S&R": FORBIDDEN_CAS_NODE_TYPE},
+                        "widgets_values": [0.25],
+                    })
+                    for l in doc["links"]:
+                        if l[0] == 36:
+                            l[3] = new_nid
+                            l[4] = 0
+                    doc["links"].append([new_lid, new_nid, 0, 19, 0, "IMAGE"])
+                    cv = next(n for n in doc["nodes"] if n["id"] == 19)
+                    cv["inputs"][0]["link"] = new_lid
+
+                with self.assertRaisesRegex(ValueError, FORBIDDEN_CAS_NODE_TYPE):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_reinsert_cas), self.schemas)
+
+            with self.subTest(case="unwire_vaedecode_to_createvideo", wf=wf):
+                def mut_unwire_vdec(doc):
+                    vdec = next(n for n in doc["nodes"] if n["type"] == "VAEDecode")
+                    cv = next(n for n in doc["nodes"] if n["type"] == "CreateVideo")
+                    vdec["outputs"][0]["links"] = []
+                    cv["inputs"][0]["link"] = None
+                    doc["links"] = [l for l in doc["links"] if l[0] != 36]
+
+                with self.assertRaises(ValueError):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_unwire_vdec), self.schemas)
+
+            with self.subTest(case="wrong_vaedecode_link_id", wf=wf):
+                def mut_wrong_lid(doc):
+                    new_lid = doc["last_link_id"] + 1
+                    doc["last_link_id"] = new_lid
+                    vdec = next(n for n in doc["nodes"] if n["type"] == "VAEDecode")
+                    cv = next(n for n in doc["nodes"] if n["type"] == "CreateVideo")
+                    vdec["outputs"][0]["links"] = [new_lid]
+                    cv["inputs"][0]["link"] = new_lid
+                    for l in doc["links"]:
+                        if l[0] == 36:
+                            l[0] = new_lid
+
+                with self.assertRaisesRegex(ValueError, "link 36"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_wrong_lid), self.schemas)
+
+        # (5) Flex double-sampling reverting schedule to standard or dropping schedule
+        for wf in (
+            "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json",
+            "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json",
+        ):
+            for bad_wv, bad_wvn in (
+                (["6", "standard"], {"steps": "6", "schedule": "standard"}),
+                (["6"], {"steps": "6"}),
+            ):
+                with self.subTest(case="flex_double_bad_schedule", wf=wf, bad_wv=bad_wv):
+                    def mut_flex_sched(doc, wv=bad_wv, wvn=bad_wvn):
+                        sc = next(n for n in doc["nodes"] if n["type"] == H3_FLEX_SCHEDULER_TYPE)
+                        sc["widgets_values"] = list(wv)
+                        sc["widgets_values_named"] = dict(wvn)
+
+                    with self.assertRaisesRegex(ValueError, H3_FLEX_SCHEDULER_TYPE):
+                        validate_workflow(wf, self._mutate_doc(wf, mut_flex_sched), self.schemas)
+
+        # (6) FL2VA 8-step double-sampling reverting to BasicScheduler or standard schedule
+        wf_fl8 = "QuantFunc-MiniMaxH3-fl2va-double-sampling.json"
+        with self.subTest(case="fl2va_8step_revert_basic_scheduler"):
+            def mut_fl8_basic(doc):
+                sc = next(n for n in doc["nodes"] if n["type"] == H3_FLEX_SCHEDULER_TYPE)
+                sc["type"] = "BasicScheduler"
+                sc["widgets_values"] = ["simple", 8, 1]
+                sc["widgets_values_named"] = {"scheduler": "simple", "steps": 8, "denoise": 1}
+
+            with self.assertRaisesRegex(ValueError, "BasicScheduler"):
+                validate_workflow(wf_fl8, self._mutate_doc(wf_fl8, mut_fl8_basic), self.schemas)
+
+        with self.subTest(case="fl2va_8step_wrong_schedule"):
+            def mut_fl8_std(doc):
+                sc = next(n for n in doc["nodes"] if n["type"] == H3_FLEX_SCHEDULER_TYPE)
+                sc["widgets_values"] = ["8", "standard"]
+                sc["widgets_values_named"] = {"steps": "8", "schedule": "standard"}
+
+            with self.assertRaisesRegex(ValueError, H3_FLEX_SCHEDULER_TYPE):
+                validate_workflow(wf_fl8, self._mutate_doc(wf_fl8, mut_fl8_std), self.schemas)
+
+        # (7) Ref2VA 8-step double-sampling mutated to QuantFuncH3FlexScheduler
+        wf_ref8 = "QuantFunc-MiniMaxH3-ref2va-double-sampling.json"
+        with self.subTest(case="ref2va_8step_mutated_to_flex_sched"):
+            def mut_ref8_flex(doc):
+                bs = next(n for n in doc["nodes"] if n["type"] == "BasicScheduler")
+                bs["type"] = H3_FLEX_SCHEDULER_TYPE
+                bs["inputs"] = [bs["inputs"][0]]
+                bs["widgets_values"] = ["8", "two_stage_sharp"]
+                bs["widgets_values_named"] = {"steps": "8", "schedule": "two_stage_sharp"}
+
+            with self.assertRaisesRegex(ValueError, "BasicScheduler"):
+                validate_workflow(wf_ref8, self._mutate_doc(wf_ref8, mut_ref8_flex), self.schemas)
 
 
 if __name__ == "__main__":

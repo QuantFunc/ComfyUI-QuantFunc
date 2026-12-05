@@ -1,0 +1,806 @@
+#!/usr/bin/env python3
+"""Unit, transparent VAEDecode hook, GPU-offload/OOM-fallback, negative, degraded-import,
+and mutation tests for qf_image_cas.py.
+
+100% CPU-only (mocked CUDA device for offload/OOM arms), zero SKIP.
+
+Run:
+  CUDA_VISIBLE_DEVICES="" COMFY_ROOT=/media/jonathan/Data/ComfyUI python3 tests/image_cas_test.py -v
+"""
+
+from contextlib import contextmanager
+import importlib.util
+import inspect
+import os
+from pathlib import Path
+import subprocess
+import sys
+import types
+import unittest
+from unittest import mock
+import weakref
+
+import torch
+
+TESTS_DIR = Path(__file__).resolve().parent
+PLUGIN_ROOT = TESTS_DIR.parent
+MODULE_PATH = PLUGIN_ROOT / "qf_image_cas.py"
+INIT_PATH = PLUGIN_ROOT / "__init__.py"
+
+sys.path.insert(0, str(PLUGIN_ROOT))
+sys.path.insert(0, str(TESTS_DIR))
+import _banned_terms as bt  # noqa: E402
+import qf_image_cas as cas_mod  # noqa: E402
+
+_COMFY_ENV_CACHE = None
+
+
+def _get_comfy_env():
+    global _COMFY_ENV_CACHE
+    if _COMFY_ENV_CACHE is not None:
+        return _COMFY_ENV_CACHE
+
+    candidates = []
+    if os.environ.get("COMFY_ROOT"):
+        candidates.append(Path(os.environ["COMFY_ROOT"]))
+    candidates.append(PLUGIN_ROOT.parent.parent)
+    comfy_root = next(
+        (c for c in candidates if (c / "comfy" / "model_management.py").is_file() and (c / "execution.py").is_file()),
+        None,
+    )
+    if comfy_root is None:
+        raise RuntimeError("COMFY_ROOT is required for ComfyUI integration tests (zero-SKIP policy)")
+
+    saved_argv = sys.argv
+    sys.argv = [sys.argv[0], "--cpu"]
+    if str(comfy_root) not in sys.path:
+        sys.path.insert(0, str(comfy_root))
+    try:
+        import comfy.options
+        comfy.options.enable_args_parsing()
+        import comfy.ldm.minimax.audio_vae as minimax_audio_vae
+        import comfy.ldm.minimax.vae as minimax_vae
+        import comfy.model_management as mm
+        import nodes
+    finally:
+        sys.argv = saved_argv
+
+    raw_vae_decode = nodes.VAEDecode.decode
+    raw_vae_decode_tiled = nodes.VAEDecodeTiled.decode
+
+    pkg_name = "qf_image_cas_plugin_under_test"
+    if pkg_name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            pkg_name,
+            str(INIT_PATH),
+            submodule_search_locations=[str(PLUGIN_ROOT)],
+        )
+        plugin = importlib.util.module_from_spec(spec)
+        sys.modules[pkg_name] = plugin
+        spec.loader.exec_module(plugin)
+    else:
+        plugin = sys.modules[pkg_name]
+
+    if not getattr(plugin, "_IMPORT_OK", False):
+        raise RuntimeError("plugin _IMPORT_OK is False")
+
+    _COMFY_ENV_CACHE = {
+        "plugin": plugin,
+        "nodes": nodes,
+        "mm": mm,
+        "minimax_vae": minimax_vae,
+        "minimax_audio_vae": minimax_audio_vae,
+        "raw_vae_decode": raw_vae_decode,
+        "raw_vae_decode_tiled": raw_vae_decode_tiled,
+    }
+    return _COMFY_ENV_CACHE
+
+
+@contextmanager
+def _clean_vae_hooks(env, mod):
+    """Temporarily restore raw ComfyUI VAEDecode/VAEDecodeTiled methods for isolated hook tests."""
+    nodes = env["nodes"]
+    prev_dec = nodes.VAEDecode.decode
+    prev_tiled = nodes.VAEDecodeTiled.decode
+    prev_state = (mod._installed, mod._ORIG_VAE_DECODE, mod._ORIG_VAE_DECODE_TILED)
+    nodes.VAEDecode.decode = env["raw_vae_decode"]
+    nodes.VAEDecodeTiled.decode = env["raw_vae_decode_tiled"]
+    mod._installed = False
+    mod._ORIG_VAE_DECODE = None
+    mod._ORIG_VAE_DECODE_TILED = None
+    try:
+        yield nodes
+    finally:
+        try:
+            mod.uninstall()
+        except Exception:
+            pass
+        nodes.VAEDecode.decode = prev_dec
+        nodes.VAEDecodeTiled.decode = prev_tiled
+        mod._installed, mod._ORIG_VAE_DECODE, mod._ORIG_VAE_DECODE_TILED = prev_state
+
+
+def _make_edge_image(b=2, h=16, w=16):
+    edge = torch.full((b, h, w, 3), 0.3, dtype=torch.float32)
+    edge[:, :, w // 2 :, :] = 0.7
+    return edge
+
+
+def _make_h3_vae_stub(env, out_img, *, oom_fallback_to_tiled=False):
+    class _H3VideoStub(env["minimax_vae"].MiniMaxH3VideoVAE):
+        pass
+
+    first_stage = object.__new__(_H3VideoStub)
+
+    class _VAEWrapper:
+        def __init__(self):
+            self.first_stage_model = first_stage
+            self.decode_calls = 0
+            self.decode_tiled_calls = 0
+
+        def temporal_compression_decode(self):
+            return 4
+
+        def spacial_compression_decode(self):
+            return 16
+
+        def decode(self, latent):
+            self.decode_calls += 1
+            if oom_fallback_to_tiled:
+                return self.decode_tiled(latent)
+            return out_img
+
+        def decode_tiled(self, latent, **kwargs):
+            self.decode_tiled_calls += 1
+            return out_img
+
+    return _VAEWrapper()
+
+
+def _make_other_vae_stub(out_img, first_stage=None):
+    class _OtherVAEWrapper:
+        def __init__(self):
+            self.first_stage_model = first_stage
+
+        def temporal_compression_decode(self):
+            return 4
+
+        def spacial_compression_decode(self):
+            return 16
+
+        def decode(self, latent):
+            return out_img
+
+        def decode_tiled(self, latent, **kwargs):
+            return out_img
+
+    return _OtherVAEWrapper()
+
+
+def _laplacian_var(img_bhwc):
+    x = img_bhwc.to(torch.float32).permute(0, 3, 1, 2)
+    lap = -4.0 * x[:, :, 1:-1, 1:-1] + x[:, :, :-2, 1:-1] + x[:, :, 2:, 1:-1] + x[:, :, 1:-1, :-2] + x[:, :, 1:-1, 2:]
+    return float(lap.var().item())
+
+
+class TestImageCASCore(unittest.TestCase):
+    def test_shapes_dtypes_noncontiguous_zero_copy_and_range(self):
+        self.assertEqual(cas_mod.CAS_CHUNK_FRAMES, 2)
+        self.assertEqual(cas_mod.CAS_STRENGTH_DEFAULT, 0.25)
+
+        for shape in ((1, 1, 1, 3), (1, 1, 7, 3), (1, 7, 1, 3), (1, 16, 24, 3), (17, 12, 16, 3), (32, 8, 8, 3)):
+            for dt in (torch.float32, torch.float16, torch.bfloat16):
+                with self.subTest(shape=shape, dtype=dt):
+                    img = torch.rand(shape, dtype=dt)
+                    out = cas_mod.apply_image_cas(img, strength=0.25)
+                    self.assertEqual((out.device, out.dtype, tuple(out.shape)), (img.device, dt, shape))
+                    self.assertGreaterEqual(float(out.min().item()), 0.0)
+                    self.assertLessEqual(float(out.max().item()), 1.0)
+                    self.assertFalse(out.is_inference())
+                    out_copy = out.clone()
+                    out_copy.add_(0.0)
+
+        # Non-contiguous tensor
+        nc = torch.rand(4, 20, 16, 3).transpose(1, 2)
+        self.assertFalse(nc.is_contiguous())
+        out_nc = cas_mod.apply_image_cas(nc, strength=0.25)
+        self.assertEqual((out_nc.device, out_nc.dtype, tuple(out_nc.shape)), (nc.device, nc.dtype, tuple(nc.shape)))
+
+        # Zero-copy bypass when strength == 0.0
+        src = torch.rand(3, 8, 8, 3)
+        bypass = cas_mod.apply_image_cas(src, strength=0.0)
+        self.assertIs(bypass, src)
+
+        # Out-of-[0, 1] finite inputs get clamped to [0.0, 1.0] on output without mutating caller's tensor
+        over = torch.full((2, 8, 8, 3), 1.5)
+        over[:, :, 4:, :] = -0.3
+        over_orig = over.clone()
+        out_over = cas_mod.apply_image_cas(over, strength=0.5)
+        self.assertGreaterEqual(float(out_over.min().item()), 0.0)
+        self.assertLessEqual(float(out_over.max().item()), 1.0)
+        self.assertTrue(torch.equal(over, over_orig))
+
+    def test_chunked_finiteness_validation_bounds_batch_size(self):
+        img7 = torch.rand(7, 8, 8, 3, dtype=torch.float16)
+        orig_isfinite = torch.isfinite
+        for s in (0.25, 0.0):
+            seen_b = []
+
+            def spy_isfinite(t, *args, **kwargs):
+                seen_b.append(int(t.shape[0]))
+                return orig_isfinite(t, *args, **kwargs)
+
+            with self.subTest(strength=s):
+                with mock.patch.object(torch, "isfinite", side_effect=spy_isfinite):
+                    out = cas_mod.apply_image_cas(img7, strength=s, chunk_frames=2)
+                self.assertEqual(tuple(out.shape), (7, 8, 8, 3))
+                self.assertTrue(seen_b, "torch.isfinite was never called")
+                self.assertLessEqual(max(seen_b), 2, f"isfinite saw batch > chunk_frames: {seen_b}")
+                self.assertEqual(sum(seen_b), 7, f"isfinite did not check all frames: {seen_b}")
+
+        seen_direct = []
+
+        def spy_isfinite_direct(t, *args, **kwargs):
+            seen_direct.append(int(t.shape[0]))
+            return orig_isfinite(t, *args, **kwargs)
+
+        with mock.patch.object(torch, "isfinite", side_effect=spy_isfinite_direct):
+            cas_mod.validate_cas_images(img7, chunk_frames=3)
+        self.assertEqual(seen_direct, [3, 3, 1])
+
+    def test_constant_invariance_anti_ringing_mid_contrast_and_chunk_parity(self):
+        for val in (0.0, 0.5, 1.0):
+            img = torch.full((2, 16, 16, 3), val, dtype=torch.float32)
+            out = cas_mod.apply_image_cas(img, strength=1.0)
+            max_diff = float((out - img).abs().max().item())
+            self.assertLess(max_diff, 1e-6, f"constant {val} drifted by {max_diff}")
+
+        # 0/1 high-contrast checkerboard -> anti-ringing forces amp == 0 => max_diff == 0.0
+        yy, xx = torch.meshgrid(torch.arange(16), torch.arange(16), indexing="ij")
+        checker = ((yy + xx) % 2).to(torch.float32).unsqueeze(0).unsqueeze(-1).expand(2, 16, 16, 3).contiguous()
+        out_chk = cas_mod.apply_image_cas(checker, strength=1.0)
+        self.assertEqual(float((out_chk - checker).abs().max().item()), 0.0)
+
+        # Mid-contrast edge (0.3 / 0.7) -> Laplacian variance strictly increases, exact analytic CAS match, & linear blend
+        edge = _make_edge_image()
+        out_025 = cas_mod.apply_image_cas(edge, strength=0.25)
+        out_100 = cas_mod.apply_image_cas(edge, strength=1.0)
+        v_in = _laplacian_var(edge)
+        v_025 = _laplacian_var(out_025)
+        v_100 = _laplacian_var(out_100)
+        self.assertGreater(v_025, v_in)
+        self.assertGreater(v_100, v_025)
+        amp_ref = (0.3 / 0.7) ** 0.5
+        w_ref = -0.125 * amp_ref
+        exp_left_edge = (0.3 + w_ref * (0.3 + 0.3 + 0.3 + 0.7)) / (1.0 + 4.0 * w_ref)
+        exp_right_edge = (0.7 + w_ref * (0.7 + 0.7 + 0.3 + 0.7)) / (1.0 + 4.0 * w_ref)
+        self.assertAlmostEqual(float(out_100[0, 8, 7, 0].item()), exp_left_edge, delta=1e-5)
+        self.assertAlmostEqual(float(out_100[0, 8, 8, 0].item()), exp_right_edge, delta=1e-5)
+        expected_025 = (0.75 * edge + 0.25 * out_100).clamp(0.0, 1.0)
+        self.assertLess(float((out_025 - expected_025).abs().max().item()), 1e-6)
+
+        # Exact chunk parity: chunk_frames=2 (default) and chunk_frames=4 vs unchunked chunk_frames=100
+        batch17 = torch.rand(17, 16, 20, 3, dtype=torch.float32)
+        ref_full = cas_mod.apply_image_cas(batch17, strength=0.25, chunk_frames=100)
+        got_c2 = cas_mod.apply_image_cas(batch17, strength=0.25, chunk_frames=cas_mod.CAS_CHUNK_FRAMES)
+        got_c4 = cas_mod.apply_image_cas(batch17, strength=0.25, chunk_frames=4)
+        self.assertEqual(float((got_c2 - ref_full).abs().max().item()), 0.0)
+        self.assertEqual(float((got_c4 - ref_full).abs().max().item()), 0.0)
+
+
+class TestImageCASGpuOffloadAndOOM(unittest.TestCase):
+    def test_compute_device_resolution_gpu_offload_and_oom_cpu_fallback(self):
+        env = _get_comfy_env()
+        mm = env["mm"]
+        img_cpu = _make_edge_image(b=5, h=12, w=12)
+        ref_cpu = cas_mod.apply_image_cas(img_cpu, strength=0.25, chunk_frames=2)
+
+        # 1. _resolve_cas_compute_device: CPU input + CUDA Comfy -> CUDA; CPU Comfy -> CPU;
+        #    non-CPU input on cuda:1 must preserve cuda:1 even when Comfy reports cuda:0
+        fake_cuda = types.SimpleNamespace(type="cuda")
+        cuda0 = torch.device("cuda:0")
+        cuda1 = torch.device("cuda:1")
+        with mock.patch.object(mm, "get_torch_device", return_value=fake_cuda):
+            self.assertIs(cas_mod._resolve_cas_compute_device(img_cpu), fake_cuda)
+        with mock.patch.object(mm, "get_torch_device", return_value=torch.device("cpu")):
+            self.assertEqual(cas_mod._resolve_cas_compute_device(img_cpu), torch.device("cpu"))
+        fake_cuda1_tensor = types.SimpleNamespace(device=cuda1)
+        with mock.patch.object(mm, "get_torch_device", return_value=cuda0):
+            self.assertEqual(cas_mod._resolve_cas_compute_device(fake_cuda1_tensor), cuda1)
+
+        # 2. GPU chunk offload executes every chunk on mocked CUDA device and returns exact CPU (device, dtype, shape)
+        orig_chunk = cas_mod._cas_chunk
+        seen_devs = []
+
+        def fake_gpu_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod):
+            seen_devs.append(getattr(compute_dev, "type", "cpu"))
+            actual_dev = torch.device("cpu") if compute_dev is fake_cuda else compute_dev
+            return orig_chunk(chunk, s, actual_dev, orig_device, orig_dtype, torch_mod, F_mod)
+
+        with (
+            mock.patch.object(mm, "get_torch_device", return_value=fake_cuda),
+            mock.patch.object(cas_mod, "_cas_chunk", side_effect=fake_gpu_chunk),
+        ):
+            out_gpu = cas_mod.apply_image_cas(img_cpu, strength=0.25, chunk_frames=2)
+        self.assertEqual(seen_devs, ["cuda", "cuda", "cuda"])
+        self.assertEqual((out_gpu.device, out_gpu.dtype, tuple(out_gpu.shape)), (img_cpu.device, img_cpu.dtype, tuple(img_cpu.shape)))
+        self.assertEqual(float((out_gpu - ref_cpu).abs().max().item()), 0.0)
+
+        # 3. CUDA OOM (both mm.OOM_EXCEPTION and RuntimeError("CUDA out of memory")) triggers soft_empty_cache
+        #    AFTER exiting `except` (sys.exc_info()[2] is None & OOM frame locals released) and falls back to CPU
+        class _FrameLocalSentinel:
+            pass
+
+        for oom_tag, make_oom_exc in (
+            ("mm_oom_exception", lambda: mm.OOM_EXCEPTION("CUDA OOM")),
+            ("runtime_oom_str", lambda: RuntimeError("CUDA out of memory while allocating chunk")),
+        ):
+            with self.subTest(oom=oom_tag):
+                chunk_devs = []
+                soft_empty_calls = []
+                tb_at_empty = []
+                sentinel_alive_at_empty = []
+                sentinel_holder = [None]
+
+                def oom_on_second_gpu_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod, factory=make_oom_exc):
+                    dtype_tag = getattr(compute_dev, "type", "cpu")
+                    chunk_devs.append(dtype_tag)
+                    if compute_dev is fake_cuda and len(chunk_devs) == 2:
+                        local_buf = _FrameLocalSentinel()
+                        sentinel_holder[0] = weakref.ref(local_buf)
+                        raise factory()
+                    actual_dev = torch.device("cpu") if compute_dev is fake_cuda else compute_dev
+                    return orig_chunk(chunk, s, actual_dev, orig_device, orig_dtype, torch_mod, F_mod)
+
+                def spy_soft_empty():
+                    soft_empty_calls.append(1)
+                    tb_at_empty.append(sys.exc_info()[2])
+                    sentinel_alive_at_empty.append(sentinel_holder[0] is not None and sentinel_holder[0]() is not None)
+
+                with (
+                    mock.patch.object(mm, "get_torch_device", return_value=fake_cuda),
+                    mock.patch.object(mm, "soft_empty_cache", side_effect=spy_soft_empty),
+                    mock.patch.object(cas_mod, "_cas_chunk", side_effect=oom_on_second_gpu_chunk),
+                ):
+                    out_fb = cas_mod.apply_image_cas(img_cpu, strength=0.25, chunk_frames=2)
+                # Chunk 0: cuda -> ok; Chunk 1: cuda -> OOM -> exit except -> soft_empty_cache -> retry cpu; Chunk 2: stays cpu
+                self.assertEqual(chunk_devs, ["cuda", "cuda", "cpu", "cpu"])
+                self.assertEqual(len(soft_empty_calls), 1)
+                self.assertEqual(tb_at_empty, [None], "soft_empty_cache must run AFTER exiting except block")
+                self.assertEqual(sentinel_alive_at_empty, [False], "OOM frame locals must be freed before soft_empty_cache")
+                self.assertEqual((out_fb.device, out_fb.dtype, tuple(out_fb.shape)), (img_cpu.device, img_cpu.dtype, tuple(img_cpu.shape)))
+                self.assertEqual(float((out_fb - ref_cpu).abs().max().item()), 0.0)
+
+        # 4. Non-OOM GPU error must NEVER trigger CPU retry or soft_empty_cache (conditional on compute_dev so non-tautological!)
+        non_oom_devs = []
+        non_oom_empty = []
+
+        def non_oom_gpu_only(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod):
+            dev_type = getattr(compute_dev, "type", "cpu")
+            non_oom_devs.append(dev_type)
+            if dev_type != "cpu":
+                raise RuntimeError("illegal memory access")
+            return orig_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod)
+
+        with (
+            mock.patch.object(mm, "get_torch_device", return_value=fake_cuda),
+            mock.patch.object(mm, "soft_empty_cache", side_effect=lambda: non_oom_empty.append(1)),
+            mock.patch.object(cas_mod, "_cas_chunk", side_effect=non_oom_gpu_only),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "illegal memory access"):
+                cas_mod.apply_image_cas(img_cpu, strength=0.25, chunk_frames=2)
+        self.assertEqual(non_oom_devs, ["cuda"])
+        self.assertEqual(len(non_oom_empty), 0)
+
+        # 5. CPU-side OOM must NOT retry or call soft_empty_cache (raises on call 1, succeeds if retried on call 2)
+        cpu_oom_calls = []
+        cpu_oom_empty = []
+
+        def cpu_oom_first_call_only(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod):
+            cpu_oom_calls.append(getattr(compute_dev, "type", "cpu"))
+            if len(cpu_oom_calls) == 1:
+                raise RuntimeError("out of memory")
+            return orig_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod)
+
+        with (
+            mock.patch.object(mm, "get_torch_device", return_value=torch.device("cpu")),
+            mock.patch.object(mm, "soft_empty_cache", side_effect=lambda: cpu_oom_empty.append(1)),
+            mock.patch.object(cas_mod, "_cas_chunk", side_effect=cpu_oom_first_call_only),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "out of memory"):
+                cas_mod.apply_image_cas(img_cpu, strength=0.25, chunk_frames=2)
+        self.assertEqual(cpu_oom_calls, ["cpu"])
+        self.assertEqual(len(cpu_oom_empty), 0)
+
+
+class TestImageCASTransparentHook(unittest.TestCase):
+    def test_no_comfy_node_exposed_plugin_auto_installs_hook_and_hygiene(self):
+        env = _get_comfy_env()
+        plugin = env["plugin"]
+        nodes = env["nodes"]
+
+        self.assertNotIn("QuantFuncImageCAS", plugin.NODE_CLASS_MAPPINGS)
+        self.assertNotIn("QuantFuncImageCAS", plugin.NODE_DISPLAY_NAME_MAPPINGS)
+        self.assertFalse(hasattr(cas_mod, "QuantFuncImageCAS"))
+        self.assertTrue(getattr(nodes.VAEDecode.decode, "_qf_h3_cas_wrapped", False))
+        self.assertTrue(getattr(nodes.VAEDecodeTiled.decode, "_qf_h3_cas_wrapped", False))
+
+        # Banned terms hygiene on module & test file
+        for p in (MODULE_PATH, Path(__file__).resolve()):
+            txt = p.read_text(encoding="utf-8")
+            self.assertEqual(bt.term_hits(txt) + bt.mode_id_hits(txt), [], f"banned term in {p.name}")
+
+    def test_install_idempotency_signature_and_uninstall_restore(self):
+        env = _get_comfy_env()
+        edge = _make_edge_image()
+        single_ref = cas_mod.apply_image_cas(edge, strength=cas_mod.CAS_STRENGTH_DEFAULT)
+        double_ref = cas_mod.apply_image_cas(single_ref, strength=cas_mod.CAS_STRENGTH_DEFAULT)
+        self.assertGreater(float((double_ref - single_ref).abs().max().item()), 1e-3)
+
+        h3_vae = _make_h3_vae_stub(env, edge)
+        samples = {"samples": torch.zeros(1, 24, 1, 2, 2)}
+
+        with _clean_vae_hooks(env, cas_mod) as nodes:
+            raw_dec = nodes.VAEDecode.decode
+            raw_tiled = nodes.VAEDecodeTiled.decode
+            raw_dec_sig = inspect.signature(raw_dec)
+            raw_tiled_sig = inspect.signature(raw_tiled)
+
+            # Idempotent repeated install must NEVER double-wrap or double-apply CAS
+            cas_mod.install()
+            cas_mod.install()
+            self.assertEqual(inspect.signature(nodes.VAEDecode.decode), raw_dec_sig)
+            self.assertEqual(inspect.signature(nodes.VAEDecodeTiled.decode), raw_tiled_sig)
+
+            # Positional call and keyword-arg call (as ComfyUI execution.py invokes) both apply CAS exactly once
+            (out_pos,) = nodes.VAEDecode().decode(h3_vae, samples)
+            (out_kw,) = nodes.VAEDecode().decode(vae=h3_vae, samples=samples)
+            for out in (out_pos, out_kw):
+                self.assertLess(float((out - single_ref).abs().max().item()), 1e-6)
+                self.assertGreater(float((out - double_ref).abs().max().item()), 1e-3)
+                self.assertGreater(float((out - edge).abs().max().item()), 1e-3)
+
+            # uninstall() restores exact original methods cleanly
+            cas_mod.uninstall()
+            self.assertIs(nodes.VAEDecode.decode, raw_dec)
+            self.assertIs(nodes.VAEDecodeTiled.decode, raw_tiled)
+            (out_raw,) = nodes.VAEDecode().decode(h3_vae, samples)
+            self.assertIs(out_raw, edge)
+
+    def test_vaedecode_tiled_non_h3_byte_unchanged_and_oom_fallback_once(self):
+        env = _get_comfy_env()
+        edge = _make_edge_image()
+        single_ref = cas_mod.apply_image_cas(edge, strength=cas_mod.CAS_STRENGTH_DEFAULT)
+        samples = {"samples": torch.zeros(1, 24, 1, 2, 2)}
+
+        class _AudioVAEStub(env["minimax_audio_vae"].MiniMaxH3AudioVAE):
+            pass
+
+        audio_first_stage = object.__new__(_AudioVAEStub)
+        h3_vae = _make_h3_vae_stub(env, edge)
+        h3_oom_vae = _make_h3_vae_stub(env, edge, oom_fallback_to_tiled=True)
+        non_h3_vaes = (
+            ("dummy_obj", _make_other_vae_stub(edge, first_stage=object())),
+            ("none_first_stage", _make_other_vae_stub(edge, first_stage=None)),
+            ("h3_audio_vae", _make_other_vae_stub(edge, first_stage=audio_first_stage)),
+        )
+
+        with _clean_vae_hooks(env, cas_mod) as nodes:
+            cas_mod.install()
+
+            # 1. VAEDecodeTiled on MiniMaxH3VideoVAE applies exact single CAS
+            (out_tiled,) = nodes.VAEDecodeTiled().decode(h3_vae, samples, tile_size=512)
+            self.assertLess(float((out_tiled - single_ref).abs().max().item()), 1e-6)
+            self.assertGreater(float((out_tiled - edge).abs().max().item()), 1e-3)
+
+            # 2. Non-H3 VAEs return exact original tensor object byte-unchanged on BOTH VAEDecode & VAEDecodeTiled
+            for tag, other_vae in non_h3_vaes:
+                with self.subTest(non_h3=tag):
+                    (out_d,) = nodes.VAEDecode().decode(other_vae, samples)
+                    (out_t,) = nodes.VAEDecodeTiled().decode(other_vae, samples, tile_size=512)
+                    self.assertIs(out_d, edge)
+                    self.assertIs(out_t, edge)
+
+            # 3. Internal VAE.decode -> decode_tiled OOM fallback applies CAS EXACTLY ONCE
+            with mock.patch.object(cas_mod, "apply_image_cas", wraps=cas_mod.apply_image_cas) as cas_spy:
+                (out_oom,) = nodes.VAEDecode().decode(h3_oom_vae, samples)
+            self.assertEqual(h3_oom_vae.decode_calls, 1)
+            self.assertEqual(h3_oom_vae.decode_tiled_calls, 1)
+            self.assertEqual(cas_spy.call_count, 1)
+            self.assertLess(float((out_oom - single_ref).abs().max().item()), 1e-6)
+
+            # 4. _wrap_vae_decode guard passthroughs on MiniMaxH3VideoVAE: 3D, uint8, B=0, RGBA -> untouched;
+            #    4D float RGB with NaN -> ValueError propagates through the hook
+            for g_tag, weird_img in (
+                ("rgba_4ch", torch.rand(2, 8, 8, 4)),
+                ("rank_3d", torch.rand(4, 4, 3)),
+                ("dtype_uint8", torch.zeros(2, 8, 8, 3, dtype=torch.uint8)),
+                ("batch_zero", torch.zeros(0, 4, 4, 3, dtype=torch.float32)),
+            ):
+                with self.subTest(hook_passthrough=g_tag):
+                    h3_weird = _make_h3_vae_stub(env, weird_img)
+                    (out_weird,) = nodes.VAEDecode().decode(h3_weird, samples)
+                    self.assertIs(out_weird, weird_img)
+
+            nan_img = edge.clone()
+            nan_img[0, 1, 1, 0] = float("nan")
+            h3_nan = _make_h3_vae_stub(env, nan_img)
+            with self.assertRaises(ValueError):
+                nodes.VAEDecode().decode(h3_nan, samples)
+
+        # 5. Non-tuple and empty-tuple returns from wrapped decode pass through verbatim
+        for raw_tag, raw_ret in (("non_tuple", "not-tuple"), ("empty_tuple", ())):
+            with self.subTest(hook_raw_return=raw_tag):
+                with _clean_vae_hooks(env, cas_mod) as nodes:
+                    def _stub_decode(self_node, vae, s, ret=raw_ret):
+                        return ret
+
+                    nodes.VAEDecode.decode = _stub_decode
+                    cas_mod.install()
+                    got = nodes.VAEDecode().decode(h3_vae, samples)
+                    self.assertIs(got, raw_ret)
+
+
+class TestImageCASNegative(unittest.TestCase):
+    def test_invalid_images_strength_and_chunks_rejected(self):
+        good_img = torch.rand(2, 8, 8, 3)
+
+        bad_imgs = (
+            None,
+            [[[0.5, 0.5, 0.5]]],
+            torch.rand(8, 8, 3),            # 3D
+            torch.rand(1, 2, 8, 8, 3),      # 5D
+            torch.zeros(0, 8, 8, 3),        # B=0
+            torch.zeros(2, 0, 8, 3),        # H=0
+            torch.zeros(2, 8, 0, 3),        # W=0
+            torch.rand(2, 8, 8, 1),         # C=1
+            torch.rand(2, 8, 8, 4),         # C=4 RGBA
+            torch.zeros(2, 8, 8, 3, dtype=torch.uint8),
+            torch.zeros(2, 8, 8, 3, dtype=torch.int32),
+            torch.zeros(2, 8, 8, 3, dtype=torch.bool),
+        )
+        for bad in bad_imgs:
+            for s in (0.25, 0.0):  # Must fail even when strength == 0.0!
+                with self.subTest(bad_type=type(bad).__name__, s=s):
+                    with self.assertRaises(ValueError):
+                        cas_mod.apply_image_cas(bad, strength=s)
+
+        for nonfin in (float("nan"), float("inf"), float("-inf")):
+            img_nf = good_img.clone()
+            img_nf[0, 1, 2, 1] = nonfin
+            for s in (0.25, 0.0):
+                with self.subTest(nonfin=nonfin, s=s):
+                    with self.assertRaises(ValueError):
+                        cas_mod.apply_image_cas(img_nf, strength=s)
+
+            # Non-finite value in the LAST frame (index 4 of B=5 with chunk_frames=2) must be rejected even at strength=0.0
+            img_last = torch.rand(5, 8, 8, 3)
+            img_last[4, 3, 5, 2] = nonfin
+            for s in (0.25, 0.0):
+                with self.subTest(last_frame_nonfin=nonfin, s=s):
+                    with self.assertRaises(ValueError):
+                        cas_mod.apply_image_cas(img_last, strength=s, chunk_frames=2)
+
+        for bad_s in (-0.01, 1.01, True, False, None, "0.25", float("nan"), float("inf"), float("-inf"), 10**400):
+            with self.subTest(bad_strength=bad_s):
+                with self.assertRaises(ValueError):
+                    cas_mod.apply_image_cas(good_img, strength=bad_s)
+
+        for bad_c in (0, -2, True, False, 1.5, "2"):
+            with self.subTest(bad_chunk=bad_c):
+                with self.assertRaises(ValueError):
+                    cas_mod.apply_image_cas(good_img, strength=0.25, chunk_frames=bad_c)
+                with self.assertRaises(ValueError):
+                    cas_mod.validate_cas_images(good_img, chunk_frames=bad_c)
+
+    def test_degraded_import_without_torch_or_comfy(self):
+        child_code = (
+            "import importlib.util, sys\n"
+            "sys.modules['torch'] = None\n"
+            "sys.modules['comfy'] = None\n"
+            "sys.modules['nodes'] = None\n"
+            f"spec = importlib.util.spec_from_file_location('qf_cas_pure', {str(MODULE_PATH)!r})\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            "assert mod.validate_cas_strength(0.25) == 0.25\n"
+            "assert mod.CAS_CHUNK_FRAMES == 2\n"
+            "assert not hasattr(mod, 'QuantFuncImageCAS')\n"
+            "mod.install()\n"
+            "mod.uninstall()\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", child_code], capture_output=True, encoding="utf-8")
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}")
+
+
+class TestImageCASMutations(unittest.TestCase):
+    def _exec_mutated(self, mutator_fn):
+        orig_src = MODULE_PATH.read_text(encoding="utf-8")
+        mut_src = mutator_fn(orig_src)
+        self.assertNotEqual(mut_src, orig_src, "mutation did not alter source")
+        mod = types.ModuleType("qf_image_cas_mutated")
+        mod.__file__ = str(MODULE_PATH)
+        exec(compile(mut_src, str(MODULE_PATH), "exec"), mod.__dict__)
+        return mod
+
+    def test_cas_math_guard_hook_and_oom_mutations_caught(self):
+        mutations = [
+            (
+                "wrong_peak_coeff",
+                "_CAS_PEAK = -0.125",
+                "_CAS_PEAK = -0.2",
+                TestImageCASCore,
+                "test_constant_invariance_anti_ringing_mid_contrast_and_chunk_parity",
+                AssertionError,
+            ),
+            (
+                "drop_strength_blend",
+                "blended = cas0.mul_(s).add_(c, alpha=1.0 - s).clamp_(0.0, 1.0).permute(0, 2, 3, 1)",
+                "blended = cas0.clamp_(0.0, 1.0).permute(0, 2, 3, 1)",
+                TestImageCASCore,
+                "test_constant_invariance_anti_ringing_mid_contrast_and_chunk_parity",
+                AssertionError,
+            ),
+            (
+                "bypass_before_validate",
+                "    s = validate_cas_strength(strength)\n    if s == 0.0:\n        validate_cas_images(images, chunk_frames=chunk_frames)\n        return images",
+                "    if strength == 0.0:\n        return images\n    s = validate_cas_strength(strength)",
+                TestImageCASNegative,
+                "test_invalid_images_strength_and_chunks_rejected",
+                AssertionError,
+            ),
+            (
+                "drop_output_clamp",
+                "x.clamp_(0.0, 1.0)",
+                "pass",
+                TestImageCASCore,
+                "test_shapes_dtypes_noncontiguous_zero_copy_and_range",
+                AssertionError,
+            ),
+            (
+                "drop_anti_ringing_min",
+                "w = mn.clamp_(0.0, 1.0).sqrt_().mul_(_CAS_PEAK)",
+                "w = torch_mod.full_like(c, _CAS_PEAK)",
+                TestImageCASCore,
+                "test_constant_invariance_anti_ringing_mid_contrast_and_chunk_parity",
+                AssertionError,
+            ),
+            (
+                "unchunked_isfinite",
+                '    with torch.no_grad():\n        for start in range(0, b, chunk_frames):\n            end = min(b, start + chunk_frames)\n            if not bool(torch.isfinite(images[start:end]).all()):\n                raise ValueError("qf_image_cas: images tensor contains NaN or Inf values")',
+                '    if not bool(torch.isfinite(images).all()):\n        raise ValueError("qf_image_cas: images tensor contains NaN or Inf values")',
+                TestImageCASCore,
+                "test_chunked_finiteness_validation_bounds_batch_size",
+                AssertionError,
+            ),
+            (
+                "hook_non_h3_vae",
+                "    return isinstance(first_stage, MiniMaxH3VideoVAE)",
+                "    return True",
+                TestImageCASTransparentHook,
+                "test_vaedecode_tiled_non_h3_byte_unchanged_and_oom_fallback_once",
+                AssertionError,
+            ),
+            (
+                "skip_vaedecode_tiled_hook",
+                "    if vae_dec_tiled is not None:",
+                "    if False:",
+                TestImageCASTransparentHook,
+                "test_vaedecode_tiled_non_h3_byte_unchanged_and_oom_fallback_once",
+                AssertionError,
+            ),
+            (
+                "double_apply_on_repeat_install",
+                "    if _installed:\n        return",
+                "    pass",
+                TestImageCASTransparentHook,
+                "test_install_idempotency_signature_and_uninstall_restore",
+                AssertionError,
+            ),
+            (
+                "drop_gpu_oom_cpu_fallback",
+                '                if getattr(compute_dev, "type", "cpu") == "cpu" or not _is_oom_error(exc):',
+                "                if True:",
+                TestImageCASGpuOffloadAndOOM,
+                "test_compute_device_resolution_gpu_offload_and_oom_cpu_fallback",
+                (AssertionError, RuntimeError),
+            ),
+            (
+                "drop_non_oom_guard",
+                '                if getattr(compute_dev, "type", "cpu") == "cpu" or not _is_oom_error(exc):',
+                '                if getattr(compute_dev, "type", "cpu") == "cpu":',
+                TestImageCASGpuOffloadAndOOM,
+                "test_compute_device_resolution_gpu_offload_and_oom_cpu_fallback",
+                AssertionError,
+            ),
+            (
+                "drop_cpu_oom_skip_guard",
+                '                if getattr(compute_dev, "type", "cpu") == "cpu" or not _is_oom_error(exc):',
+                "                if not _is_oom_error(exc):",
+                TestImageCASGpuOffloadAndOOM,
+                "test_compute_device_resolution_gpu_offload_and_oom_cpu_fallback",
+                AssertionError,
+            ),
+            (
+                "soft_empty_inside_except",
+                "                oom_fallback = True\n            if oom_fallback:\n                _soft_empty_cache()\n                compute_dev = cpu_dev\n                chunk_out = _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch, F)",
+                "                _soft_empty_cache()\n                compute_dev = cpu_dev\n                chunk_out = _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch, F)",
+                TestImageCASGpuOffloadAndOOM,
+                "test_compute_device_resolution_gpu_offload_and_oom_cpu_fallback",
+                AssertionError,
+            ),
+            (
+                "drop_non_cpu_input_dev",
+                '    if getattr(images.device, "type", "cpu") != "cpu":',
+                "    if False:",
+                TestImageCASGpuOffloadAndOOM,
+                "test_compute_device_resolution_gpu_offload_and_oom_cpu_fallback",
+                AssertionError,
+            ),
+            (
+                "drop_wrap_tuple_guard",
+                "        if isinstance(res, tuple) and len(res) >= 1:",
+                "        if True:",
+                TestImageCASTransparentHook,
+                "test_vaedecode_tiled_non_h3_byte_unchanged_and_oom_fallback_once",
+                (AssertionError, IndexError, TypeError),
+            ),
+            (
+                "drop_wrap_ndim4_guard",
+                "                and imgs.ndim == 4",
+                "                and True",
+                TestImageCASTransparentHook,
+                "test_vaedecode_tiled_non_h3_byte_unchanged_and_oom_fallback_once",
+                (AssertionError, ValueError, IndexError),
+            ),
+            (
+                "drop_wrap_float_guard",
+                "                and imgs.is_floating_point()",
+                "                and True",
+                TestImageCASTransparentHook,
+                "test_vaedecode_tiled_non_h3_byte_unchanged_and_oom_fallback_once",
+                (AssertionError, ValueError),
+            ),
+            (
+                "drop_wrap_pos_b_guard",
+                "                and imgs.shape[0] > 0",
+                "                and True",
+                TestImageCASTransparentHook,
+                "test_vaedecode_tiled_non_h3_byte_unchanged_and_oom_fallback_once",
+                (AssertionError, ValueError),
+            ),
+            (
+                "drop_wrap_rgb3_guard",
+                "                and imgs.shape[3] == 3",
+                "                and True",
+                TestImageCASTransparentHook,
+                "test_vaedecode_tiled_non_h3_byte_unchanged_and_oom_fallback_once",
+                (AssertionError, ValueError),
+            ),
+        ]
+        for label, old, new, target_cls, target_method, expected_exc in mutations:
+            with self.subTest(mutation=label):
+                def _mut(src, o=old, n=new, lbl=label):
+                    self.assertIn(o, src)
+                    out = src.replace(o, n, 1)
+                    if lbl == "drop_output_clamp":
+                        out = out.replace(
+                            "cas0.mul_(s).add_(c, alpha=1.0 - s).clamp_(0.0, 1.0)",
+                            "cas0.mul_(s).add_(c, alpha=1.0 - s)",
+                            1,
+                        )
+                    elif lbl == "double_apply_on_repeat_install":
+                        out = out.replace(
+                            'if callable(orig_dec) and not getattr(orig_dec, "_qf_h3_cas_wrapped", False):',
+                            "if callable(orig_dec):",
+                            1,
+                        )
+                    return out
+
+                mut_mod = self._exec_mutated(_mut)
+                with mock.patch.object(sys.modules[__name__], "cas_mod", mut_mod):
+                    with self.assertRaises(expected_exc):
+                        target_cls(target_method).debug()
+
+
+if __name__ == "__main__":
+    unittest.main()

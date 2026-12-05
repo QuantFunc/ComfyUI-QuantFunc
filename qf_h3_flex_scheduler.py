@@ -4,12 +4,25 @@ import math
 
 STEP_CHOICES = ("6", "7", "8", "9", "10")
 DEFAULT_FLEX_ANCHORS = "1.0, 0.75, 0.5, 0.25, 0.1, 0.04, 0.0"
+DEFAULT_SCHEDULE = "standard"
+TWO_STAGE_SHARP_ANCHORS = "1.0, 0.80, 0.60, 0.42, 0.15, 0.03, 0.0"
+SCHEDULE_CHOICES = ("standard", "two_stage_sharp")
+SCHEDULE_ANCHORS = {
+    "standard": DEFAULT_FLEX_ANCHORS,
+    "two_stage_sharp": TWO_STAGE_SHARP_ANCHORS,
+}
 
 
 def _validate_step_choice(steps):
     if not isinstance(steps, str) or steps not in STEP_CHOICES:
         raise ValueError(f"steps must be one of {list(STEP_CHOICES)}, got {steps!r}")
     return int(steps)
+
+
+def _validate_schedule_choice(schedule):
+    if not isinstance(schedule, str) or schedule not in SCHEDULE_CHOICES:
+        raise ValueError(f"schedule must be one of {list(SCHEDULE_CHOICES)}, got {schedule!r}")
+    return schedule
 
 
 def flex_interp_knots(steps, anchors=None):
@@ -105,11 +118,13 @@ def _sigma_from_q(model_sampling, q):
     return _as_scalar_float(raw, "model_sampling.percent_to_sigma")
 
 
-def compute_sigmas_list(model, steps="6"):
+def compute_sigmas_list(model, steps="6", schedule=DEFAULT_SCHEDULE):
     """Pure-Python core returning strictly decreasing float64 sigmas mapped via model_sampling."""
     num_steps = _validate_step_choice(steps)
+    sched_key = _validate_schedule_choice(schedule)
     model_sampling = _resolve_model_sampling(model)
-    knots = flex_interp_knots(num_steps)
+    anchors = [float(part.strip()) for part in SCHEDULE_ANCHORS[sched_key].split(",")]
+    knots = flex_interp_knots(num_steps, anchors=anchors)
     sigmas = [_sigma_from_q(model_sampling, q) for q in knots]
     if any(not (a > b) for a, b in zip(sigmas, sigmas[1:])):
         raise ValueError("QuantFuncH3FlexScheduler: generated sigmas must be strictly decreasing")
@@ -135,6 +150,18 @@ class QuantFuncH3FlexScheduler:
                     },
                 ),
             },
+            "optional": {
+                "schedule": (
+                    list(SCHEDULE_CHOICES),
+                    {
+                        "default": DEFAULT_SCHEDULE,
+                        "tooltip": (
+                            "Sigma curve preset (standard = single-stage Flex curve; "
+                            "two_stage_sharp = sharper Stage 1->2 handoff curve for double-sampling workflows)."
+                        ),
+                    },
+                ),
+            },
         }
 
     RETURN_TYPES = ("SIGMAS",)
@@ -145,10 +172,10 @@ class QuantFuncH3FlexScheduler:
         "derived dynamically from the model's live model_sampling shift."
     )
 
-    def get_sigmas(self, model, steps="6"):
+    def get_sigmas(self, model, steps="6", schedule=DEFAULT_SCHEDULE):
         import torch
 
-        sigmas = compute_sigmas_list(model, steps=steps)
+        sigmas = compute_sigmas_list(model, steps=steps, schedule=schedule)
         out = torch.tensor(sigmas, dtype=torch.float32, device="cpu")
         if out.numel() >= 2 and not (bool(torch.all(torch.isfinite(out))) and bool(torch.all(out[:-1] > out[1:]))):
             raise ValueError(

@@ -410,6 +410,42 @@ class TestSchedules(unittest.TestCase):
         self.assertEqual(knots22[15], anchors22[15])
         self.assertEqual(knots22, anchors22)
 
+    def test_two_stage_sharp_preset_6step_kn897_8step_kn8_and_all_step_counts(self):
+        # 6-step two_stage_sharp == kn897 exact shift=12 curve
+        kn897_anchors = [1.0, 0.80, 0.60, 0.42, 0.15, 0.03, 0.0]
+        ref_kn897 = torch.tensor([_time_snr_shift(12.0, q) for q in kn897_anchors], dtype=torch.float32)
+        (sig6_sharp,) = self.node.get_sigmas(self.h3_model, "6", "two_stage_sharp")
+        self.assertTrue(torch.equal(sig6_sharp, ref_kn897))
+        self.assertAlmostEqual(sig6_sharp[3].item(), 0.8967971801757812, delta=1e-6)
+        (sig6_std,) = self.node.get_sigmas(self.h3_model, "6", "standard")
+        self.assertGreater(sig6_sharp[3].item(), sig6_std[3].item() + 0.09)
+
+        # 8-step two_stage_sharp == kn8 exact float32 match
+        kn8_knots = [1.0, 0.85, 0.70, 0.555, 0.42, 0.2175, 0.09, 0.0225, 0.0]
+        ref_kn8 = torch.tensor([_time_snr_shift(12.0, q) for q in kn8_knots], dtype=torch.float32)
+        (sig8_sharp,) = self.node.get_sigmas(self.h3_model, "8", "two_stage_sharp")
+        self.assertTrue(torch.equal(sig8_sharp, ref_kn8))
+        self.assertAlmostEqual(sig8_sharp[3].item(), 0.9373680949211121, delta=1e-5)
+        self.assertAlmostEqual(sig8_sharp[5].item(), 0.7693440914154053, delta=1e-5)
+
+        # All 5 choices (6/7/8/9/10) strictly decreasing and finite under two_stage_sharp
+        for choice in ("6", "7", "8", "9", "10"):
+            k = int(choice)
+            (sig,) = self.node.get_sigmas(self.h3_model, choice, "two_stage_sharp")
+            self.assertEqual(sig.shape, (k + 1,))
+            self.assertEqual(sig[0].item(), 1.0)
+            self.assertEqual(sig[-1].item(), 0.0)
+            self.assertTrue(bool(torch.all(torch.isfinite(sig))))
+            self.assertTrue(bool(torch.all(sig[:-1] > sig[1:])), f"two_stage_sharp not decreasing for {choice}")
+
+        # Live arbitrary shift polymorphism under two_stage_sharp
+        for live_shift in (5.0, 3.7, 1.0):
+            m_live = _wrap_model(_FakeDiscreteFlow(shift=live_shift))
+            (sig_live,) = self.node.get_sigmas(m_live, "8", "two_stage_sharp")
+            exp_live = torch.tensor([_time_snr_shift(live_shift, q) for q in kn8_knots], dtype=torch.float32)
+            self.assertTrue(torch.equal(sig_live, exp_live))
+            self.assertGreater(float((sig_live - sig8_sharp).abs().max().item()), 0.03)
+
 
 class TestModelSampling(unittest.TestCase):
     def setUp(self):
@@ -505,7 +541,7 @@ class TestNodeContract(unittest.TestCase):
     def test_node_schema_registration_execution_and_console_safe(self):
         cls = sched_mod.QuantFuncH3FlexScheduler
         spec = cls.INPUT_TYPES()
-        self.assertEqual(set(spec), {"required"})
+        self.assertEqual(set(spec), {"required", "optional"})
         self.assertEqual(list(spec["required"]), ["model", "steps"])
         self.assertEqual(spec["required"]["model"], ("MODEL",))
         choices, opts = spec["required"]["steps"]
@@ -513,7 +549,12 @@ class TestNodeContract(unittest.TestCase):
         self.assertEqual(opts.get("default"), "6")
         self.assertIsInstance(opts.get("tooltip"), str)
         self.assertTrue(opts.get("tooltip"))
-        self.assertNotIn("optional", spec)
+        self.assertEqual(list(spec["optional"]), ["schedule"])
+        s_choices, s_opts = spec["optional"]["schedule"]
+        self.assertEqual(s_choices, ["standard", "two_stage_sharp"])
+        self.assertEqual(s_opts.get("default"), "standard")
+        self.assertIsInstance(s_opts.get("tooltip"), str)
+        self.assertTrue(s_opts.get("tooltip"))
         self.assertNotIn("hidden", spec)
 
         self.assertEqual(cls.RETURN_TYPES, ("SIGMAS",))
@@ -605,10 +646,26 @@ class TestNodeContract(unittest.TestCase):
                     )
                     self.assertFalse(ok, f"validate_inputs unexpectedly accepted {bad_choice!r}")
 
+                prompt["12"]["inputs"]["steps"] = "8"
+                for sched_choice in ("standard", "two_stage_sharp"):
+                    prompt["12"]["inputs"]["schedule"] = sched_choice
+                    ok, errs, _ = asyncio.run(
+                        comfy_env["execution"].validate_inputs("p", prompt, "12", {"1": (True, [], [])})
+                    )
+                    self.assertTrue(ok, f"validate_inputs failed for schedule={sched_choice}: {errs}")
+
+                for bad_sched in ("lowtail", "STANDARD", "", None, True, 123):
+                    prompt["12"]["inputs"]["schedule"] = bad_sched
+                    ok, errs, _ = asyncio.run(
+                        comfy_env["execution"].validate_inputs("p", prompt, "12", {"1": (True, [], [])})
+                    )
+                    self.assertFalse(ok, f"validate_inputs unexpectedly accepted schedule={bad_sched!r}")
+
             inputs, _, _ = comfy_env["execution"].get_input_data(
-                {"model": ["1", 0], "steps": "8"}, live_cls, "12"
+                {"model": ["1", 0], "steps": "8", "schedule": "two_stage_sharp"}, live_cls, "12"
             )
             self.assertEqual(inputs["steps"], ["8"])
+            self.assertEqual(inputs["schedule"], ["two_stage_sharp"])
 
     def test_degraded_import_keeps_node_mappings_empty(self):
         child_code = (
@@ -640,7 +697,7 @@ class TestNodeContract(unittest.TestCase):
             "    percent_to_sigma=lambda p: 12.0 * (1.0 - p) / (1.0 + 11.0 * (1.0 - p)),\n"
             ")\n"
             "m = types.SimpleNamespace(get_model_object=lambda k: ms if k == 'model_sampling' else None)\n"
-            "out = {s: mod.compute_sigmas_list(m, s) for s in mod.STEP_CHOICES}\n"
+            "out = {s: mod.compute_sigmas_list(m, s, 'two_stage_sharp') for s in mod.STEP_CHOICES}\n"
             "assert all(len(v) == int(s) + 1 and v[0] == 1.0 and v[-1] == 0.0 for s, v in out.items())\n"
             "print(json.dumps(out))\n"
         )
@@ -662,6 +719,14 @@ class TestNegative(unittest.TestCase):
                     sched_mod.compute_sigmas_list(self.h3_model, bad_steps)
                 with self.assertRaises(ValueError):
                     self.node.get_sigmas(self.h3_model, bad_steps)
+
+    def test_invalid_schedule_rejected(self):
+        for bad_sched in ("lowtail", "STANDARD", " two_stage_sharp ", "", None, True, False, 123, ["standard"]):
+            with self.subTest(bad_schedule=bad_sched):
+                with self.assertRaises(ValueError):
+                    sched_mod.compute_sigmas_list(self.h3_model, "6", bad_sched)
+                with self.assertRaises(ValueError):
+                    self.node.get_sigmas(self.h3_model, "6", bad_sched)
 
     def test_flex_interp_knots_bad_inputs_rejected(self):
         for bad_steps in (0, -1, True, False, 5.5, 10001, 10 ** 400):
@@ -887,6 +952,33 @@ class TestMutations(unittest.TestCase):
             return src.replace(target, replacement, 1)
 
         self._run_with_mutated_module(mutate, TestSchedules, "test_flex_interp_knots_exact_divmod_hits")
+
+    # M08 (Design M06): ignoring schedule="two_stage_sharp" or dropping _validate_schedule_choice must fail
+    def test_mutation_schedule_preset_and_guard_caught(self):
+        def mut_ignore_schedule(src):
+            target = "anchors = [float(part.strip()) for part in SCHEDULE_ANCHORS[sched_key].split(\",\")]"
+            self.assertIn(target, src)
+            return src.replace(
+                target,
+                "anchors = [float(part.strip()) for part in DEFAULT_FLEX_ANCHORS.split(\",\")]",
+                1,
+            )
+
+        self._run_with_mutated_module(
+            mut_ignore_schedule,
+            TestSchedules,
+            "test_two_stage_sharp_preset_6step_kn897_8step_kn8_and_all_step_counts",
+        )
+
+        mutated_validator = (
+            "def _validate_schedule_choice(schedule):\n"
+            "    return 'standard'\n"
+        )
+        self._run_with_mutated_module(
+            lambda src: self._replace_func_ast(src, "_validate_schedule_choice", mutated_validator),
+            TestNegative,
+            "test_invalid_schedule_rejected",
+        )
 
 
 if __name__ == "__main__":

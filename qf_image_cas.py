@@ -1,0 +1,299 @@
+"""Transparent post-decode AMD FidelityFX Contrast-Adaptive Sharpening (CAS) for MiniMax-H3 video."""
+
+import functools
+import logging
+import math
+
+CAS_STRENGTH_MIN = 0.0
+CAS_STRENGTH_MAX = 1.0
+CAS_STRENGTH_DEFAULT = 0.25
+CAS_CHUNK_FRAMES = 2
+_CAS_PEAK = -0.125
+_CAS_EPS = 1e-6
+
+_log = logging.getLogger(__name__)
+
+_installed = False
+_ORIG_VAE_DECODE = None
+_ORIG_VAE_DECODE_TILED = None
+
+
+def validate_cas_strength(strength):
+    """Validate CAS blend strength as a finite real number in [0.0, 1.0]."""
+    if isinstance(strength, bool) or not isinstance(strength, (int, float)):
+        raise ValueError(
+            f"qf_image_cas: strength must be a real number in "
+            f"[{CAS_STRENGTH_MIN}, {CAS_STRENGTH_MAX}], got {strength!r}"
+        )
+    try:
+        val = float(strength)
+    except OverflowError as exc:
+        raise ValueError(f"qf_image_cas: strength out of float range: {strength!r}") from exc
+    if not math.isfinite(val) or val < CAS_STRENGTH_MIN or val > CAS_STRENGTH_MAX:
+        raise ValueError(
+            f"qf_image_cas: strength must be finite and in "
+            f"[{CAS_STRENGTH_MIN}, {CAS_STRENGTH_MAX}], got {strength!r}"
+        )
+    return val
+
+
+def _validate_cas_image_meta(images, chunk_frames=CAS_CHUNK_FRAMES):
+    """Validate chunk_frames and ComfyUI IMAGE tensor rank/shape/dtype without scanning elements."""
+    if isinstance(chunk_frames, bool) or not isinstance(chunk_frames, int) or chunk_frames < 1:
+        raise ValueError(
+            f"qf_image_cas: chunk_frames must be a positive int, got {chunk_frames!r}"
+        )
+    import torch  # noqa: PLC0415
+
+    if not isinstance(images, torch.Tensor):
+        raise ValueError(
+            f"qf_image_cas: images must be a torch.Tensor, got {type(images).__name__}"
+        )
+    if images.ndim != 4:
+        raise ValueError(
+            f"qf_image_cas: images must be 4D [B, H, W, 3], got {images.ndim}D shape {tuple(images.shape)}"
+        )
+    b, h, w, c = images.shape
+    if b <= 0 or h <= 0 or w <= 0:
+        raise ValueError(
+            f"qf_image_cas: images batch/height/width must be positive, got {tuple(images.shape)}"
+        )
+    if c != 3:
+        raise ValueError(
+            f"qf_image_cas: images must have 3 RGB channels, got {c} (shape {tuple(images.shape)})"
+        )
+    if not images.is_floating_point():
+        raise ValueError(
+            f"qf_image_cas: images must be floating-point, got dtype {images.dtype}"
+        )
+    return int(b)
+
+
+def validate_cas_images(images, chunk_frames=CAS_CHUNK_FRAMES):
+    """Validate ComfyUI IMAGE tensor [B, H, W, 3] with chunked finiteness checks."""
+    b = _validate_cas_image_meta(images, chunk_frames=chunk_frames)
+    import torch  # noqa: PLC0415
+
+    with torch.no_grad():
+        for start in range(0, b, chunk_frames):
+            end = min(b, start + chunk_frames)
+            if not bool(torch.isfinite(images[start:end]).all()):
+                raise ValueError("qf_image_cas: images tensor contains NaN or Inf values")
+
+
+def _resolve_cas_compute_device(images):
+    """Prefer CUDA for 2-frame CAS chunks when input is on CPU and ComfyUI's compute device is CUDA."""
+    if getattr(images.device, "type", "cpu") != "cpu":
+        return images.device
+    try:
+        import comfy.model_management as mm  # noqa: PLC0415
+
+        dev = mm.get_torch_device()
+        if getattr(dev, "type", "cpu") == "cuda":
+            return dev
+    except Exception:  # noqa: BLE001
+        pass
+    return images.device
+
+
+def _is_oom_error(exc):
+    """Return True if exc represents a device out-of-memory error."""
+    try:
+        import comfy.model_management as mm  # noqa: PLC0415
+
+        oom_cls = getattr(mm, "OOM_EXCEPTION", None)
+        if oom_cls is not None and isinstance(exc, oom_cls):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import torch  # noqa: PLC0415
+
+        torch_oom = getattr(torch, "OutOfMemoryError", None)
+        if torch_oom is not None and isinstance(exc, torch_oom):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    return "out of memory" in str(exc).lower()
+
+
+def _soft_empty_cache():
+    try:
+        import comfy.model_management as mm  # noqa: PLC0415
+
+        mm.soft_empty_cache()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod):
+    """Run finiteness validation and 5-tap cross FidelityFX CAS on one small frame chunk."""
+    x = chunk.to(device=compute_dev, dtype=torch_mod.float32, copy=True)
+    if not bool(torch_mod.isfinite(x).all()):
+        raise ValueError("qf_image_cas: images tensor contains NaN or Inf values")
+    x.clamp_(0.0, 1.0)
+    p = F_mod.pad(x.permute(0, 3, 1, 2), (1, 1, 1, 1), mode="replicate")
+    del x
+    c = p[:, :, 1:-1, 1:-1]
+    u = p[:, :, :-2, 1:-1]
+    d = p[:, :, 2:, 1:-1]
+    l = p[:, :, 1:-1, :-2]
+    r = p[:, :, 1:-1, 2:]
+    mn = torch_mod.minimum(u, d)
+    torch_mod.minimum(mn, l, out=mn)
+    torch_mod.minimum(mn, r, out=mn)
+    torch_mod.minimum(mn, c, out=mn)
+    mx = torch_mod.maximum(u, d)
+    torch_mod.maximum(mx, l, out=mx)
+    torch_mod.maximum(mx, r, out=mx)
+    torch_mod.maximum(mx, c, out=mx)
+    torch_mod.minimum(mn, 1.0 - mx, out=mn)
+    mx.clamp_min_(_CAS_EPS)
+    mn.div_(mx)
+    del mx
+    w = mn.clamp_(0.0, 1.0).sqrt_().mul_(_CAS_PEAK)
+    del mn
+    cas0 = (u + d).add_(l).add_(r).mul_(w).add_(c)
+    cas0.div_(w.mul_(4.0).add_(1.0))
+    del w
+    blended = cas0.mul_(s).add_(c, alpha=1.0 - s).clamp_(0.0, 1.0).permute(0, 2, 3, 1)
+    del p, c, u, d, l, r
+    res = blended.to(device=orig_device, dtype=orig_dtype)
+    del blended, cas0
+    return res
+
+
+def apply_image_cas(images, strength=CAS_STRENGTH_DEFAULT, chunk_frames=CAS_CHUNK_FRAMES):
+    """Apply chunked 5-tap cross AMD FidelityFX CAS to ComfyUI [B, H, W, 3] images."""
+    s = validate_cas_strength(strength)
+    if s == 0.0:
+        validate_cas_images(images, chunk_frames=chunk_frames)
+        return images
+    n = _validate_cas_image_meta(images, chunk_frames=chunk_frames)
+
+    import torch  # noqa: PLC0415
+    import torch.nn.functional as F  # noqa: PLC0415
+
+    orig_device = images.device
+    orig_dtype = images.dtype
+    compute_dev = _resolve_cas_compute_device(images)
+    cpu_dev = torch.device("cpu")
+    out = torch.empty_like(images)
+    with torch.no_grad():
+        for start in range(0, n, chunk_frames):
+            end = min(n, start + chunk_frames)
+            chunk = images[start:end]
+            oom_fallback = False
+            try:
+                chunk_out = _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch, F)
+            except Exception as exc:  # noqa: BLE001
+                if getattr(compute_dev, "type", "cpu") == "cpu" or not _is_oom_error(exc):
+                    raise
+                oom_fallback = True
+            if oom_fallback:
+                _soft_empty_cache()
+                compute_dev = cpu_dev
+                chunk_out = _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch, F)
+            out[start:end] = chunk_out
+            del chunk_out
+    return out
+
+
+def _is_minimax_h3_video_vae(vae):
+    """Return True only when ComfyUI's VAE wrapper holds a MiniMaxH3VideoVAE."""
+    first_stage = getattr(vae, "first_stage_model", None)
+    if first_stage is None:
+        return False
+    try:
+        from comfy.ldm.minimax.vae import MiniMaxH3VideoVAE  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        return False
+    return isinstance(first_stage, MiniMaxH3VideoVAE)
+
+
+def _wrap_vae_decode(orig):
+    @functools.wraps(orig)
+    def wrapped(self, *args, **kwargs):
+        res = orig(self, *args, **kwargs)
+        vae = kwargs.get("vae") if "vae" in kwargs else (args[0] if args else None)
+        if not _is_minimax_h3_video_vae(vae):
+            return res
+        if isinstance(res, tuple) and len(res) >= 1:
+            import torch  # noqa: PLC0415
+
+            imgs = res[0]
+            if (
+                isinstance(imgs, torch.Tensor)
+                and imgs.ndim == 4
+                and imgs.is_floating_point()
+                and imgs.shape[0] > 0
+                and imgs.shape[1] > 0
+                and imgs.shape[2] > 0
+                and imgs.shape[3] == 3
+            ):
+                sharpened = apply_image_cas(imgs, strength=CAS_STRENGTH_DEFAULT)
+                return (sharpened,) + res[1:]
+        return res
+
+    wrapped._qf_h3_cas_wrapped = True
+    return wrapped
+
+
+def install():
+    """Transparently wrap nodes.VAEDecode.decode and nodes.VAEDecodeTiled.decode for MiniMax-H3 video VAEs.
+
+    Idempotent; non-MiniMax-H3 VAEs return byte-unchanged; safe no-op if ComfyUI `nodes` is unavailable.
+    """
+    global _installed, _ORIG_VAE_DECODE, _ORIG_VAE_DECODE_TILED
+    if _installed:
+        return
+    try:
+        import nodes  # noqa: PLC0415
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("[qf_native] MiniMax-H3 post-decode CAS: ComfyUI nodes import failed (%r); not installed.", exc)
+        return
+
+    vae_dec = getattr(nodes, "VAEDecode", None)
+    vae_dec_tiled = getattr(nodes, "VAEDecodeTiled", None)
+    wrapped_any = False
+
+    if vae_dec is not None:
+        orig_dec = getattr(vae_dec, "decode", None)
+        if callable(orig_dec) and not getattr(orig_dec, "_qf_h3_cas_wrapped", False):
+            _ORIG_VAE_DECODE = orig_dec
+            vae_dec.decode = _wrap_vae_decode(orig_dec)
+            wrapped_any = True
+
+    if vae_dec_tiled is not None:
+        orig_tiled = getattr(vae_dec_tiled, "decode", None)
+        if callable(orig_tiled) and not getattr(orig_tiled, "_qf_h3_cas_wrapped", False):
+            _ORIG_VAE_DECODE_TILED = orig_tiled
+            vae_dec_tiled.decode = _wrap_vae_decode(orig_tiled)
+            wrapped_any = True
+
+    _installed = True
+    if wrapped_any:
+        _log.debug(
+            "[qf_native] MiniMax-H3 post-decode CAS installed (strength=%.2f; non-H3 VAEs unaffected).",
+            CAS_STRENGTH_DEFAULT,
+        )
+
+
+def uninstall():
+    """Restore original nodes.VAEDecode.decode and nodes.VAEDecodeTiled.decode hooks."""
+    global _installed, _ORIG_VAE_DECODE, _ORIG_VAE_DECODE_TILED
+    try:
+        import nodes  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        _installed = False
+        _ORIG_VAE_DECODE = None
+        _ORIG_VAE_DECODE_TILED = None
+        return
+
+    if _ORIG_VAE_DECODE is not None and hasattr(nodes, "VAEDecode"):
+        nodes.VAEDecode.decode = _ORIG_VAE_DECODE
+    if _ORIG_VAE_DECODE_TILED is not None and hasattr(nodes, "VAEDecodeTiled"):
+        nodes.VAEDecodeTiled.decode = _ORIG_VAE_DECODE_TILED
+    _ORIG_VAE_DECODE = None
+    _ORIG_VAE_DECODE_TILED = None
+    _installed = False

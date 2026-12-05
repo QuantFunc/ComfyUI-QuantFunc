@@ -93,6 +93,18 @@ ALLOWED = {
     ("qf_video_resolution.py", "UPSCALE_RATIO_MAX"): "UI maximum bound for Stage 1->2 upscale_ratio widget",
     ("qf_video_resolution.py", "UPSCALE_RATIO_DEFAULT"): "UI default Stage 1->2 upscale_ratio widget value",
     ("qf_video_resolution.py", "UPSCALE_RATIO_STEP"): "UI step increment for Stage 1->2 upscale_ratio widget",
+    ("qf_h3_latent_upscaler.py", "SHARPNESS_MIN"): "UI minimum sharpness tier for neural latent upscaler (not a model fact)",
+    ("qf_h3_latent_upscaler.py", "SHARPNESS_MAX"): "UI maximum sharpness tier for neural latent upscaler (not a model fact)",
+    ("qf_h3_latent_upscaler.py", "SHARPNESS_DEFAULT"): "UI default sharpness tier for neural latent upscaler (not a model fact)",
+    ("qf_h3_latent_upscaler.py", "DEFAULT_CHUNK_FRAMES"): "temporal chunking window length for host/VRAM headroom policy (not a model fact)",
+    ("qf_h3_latent_upscaler.py", "_MAX_MODEL_CACHE_ENTRIES"): "single-slot CPU cache capacity policy for neural latent upscaler",
+    ("qf_h3_latent_upscaler.py", "_MAX_SAFETENSORS_HEADER_BYTES"): "upper bound on safetensors JSON header read (input validation at trust boundary)",
+    ("qf_image_cas.py", "CAS_STRENGTH_MIN"): "minimum bound for transparent post-decode CAS blend strength",
+    ("qf_image_cas.py", "CAS_STRENGTH_MAX"): "maximum bound for transparent post-decode CAS blend strength",
+    ("qf_image_cas.py", "CAS_STRENGTH_DEFAULT"): "default post-decode CAS blend strength for MiniMax-H3 video outputs",
+    ("qf_image_cas.py", "CAS_CHUNK_FRAMES"): "frame chunk size for bounded-memory CAS post-processing (host/VRAM policy)",
+    ("qf_image_cas.py", "_CAS_PEAK"): "AMD FidelityFX CAS sharpening peak kernel coefficient (-1/8, algorithm constant)",
+    ("qf_image_cas.py", "_CAS_EPS"): "numerical stability floor in AMD FidelityFX CAS denominator (algorithm constant)",
 }
 
 

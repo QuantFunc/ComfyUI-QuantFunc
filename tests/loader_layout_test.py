@@ -600,14 +600,15 @@ class LoaderLayout(unittest.TestCase):
     def test_l7_all_16_shipped_example_workflows_use_expected_samplers(self):
         wf_files = sorted((PLUGIN / "example_workflows").glob("*.json"))
         self.assertEqual(len(wf_files), 16)
-        flex_6step_wfs = {
+        lcm_wfs = {
+            "QuantFunc-MiniMaxH3-fl2va-double-sampling.json",
             "QuantFunc-MiniMaxH3-fl2va-flex-6step.json",
             "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json",
             "QuantFunc-MiniMaxH3-ref2va-flex-6step.json",
             "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json",
         }
         for wf_path in wf_files:
-            expected_sampler = "lcm" if wf_path.name in flex_6step_wfs else "res_multistep"
+            expected_sampler = "lcm" if wf_path.name in lcm_wfs else "res_multistep"
             data = json.loads(wf_path.read_text(encoding="utf-8"))
             sampler_hits = 0
             for node in data.get("nodes", []):

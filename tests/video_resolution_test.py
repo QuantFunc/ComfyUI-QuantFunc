@@ -809,11 +809,26 @@ class H3LatentUpscaleTargetOverrideTest(unittest.TestCase):
         self.assertEqual(list(method_choices), list(env["nodes"].LatentUpscaleBy.upscale_methods))
         self.assertEqual(method_opts["default"], "bilinear")
         self.assertTrue(method_opts["tooltip"].strip())
-        self.assertEqual(list(spec["optional"]), ["target_width", "target_height"])
+        self.assertEqual(
+            list(spec["optional"]),
+            ["target_width", "target_height", "upscale_model", "sharpness"],
+        )
         for name in ("target_width", "target_height"):
             typ, opts = spec["optional"][name]
             self.assertEqual(typ, "INT")
             self.assertIs(opts["forceInput"], True)
+        um_choices, um_opts = spec["optional"]["upscale_model"]
+        self.assertIsInstance(um_choices, list)
+        self.assertEqual(um_choices[0], "none")
+        self.assertEqual(um_opts["default"], "none")
+        self.assertTrue(um_opts["tooltip"].strip())
+        sh_typ, sh_opts = spec["optional"]["sharpness"]
+        self.assertEqual(sh_typ, "INT")
+        self.assertEqual((sh_opts["default"], sh_opts["min"], sh_opts["max"], sh_opts["step"]), (3, 1, 6, 1))
+        self.assertTrue(sh_opts["tooltip"].strip())
+        self.assertIsInstance(cls.DESCRIPTION, str)
+        self.assertTrue(cls.DESCRIPTION.strip())
+        self.assertTrue(callable(getattr(cls, "VALIDATE_INPUTS", None)))
 
     # U09
     def test_exact_target_width_height_zero_drift_and_audio_preserved(self):
@@ -947,6 +962,16 @@ class H3LatentUpscaleTargetOverrideTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 upscaler.upscale(bad_s, 1.5, "nearest-exact", target_width=704, target_height=704)
 
+        # 14: invalid scale_by and invalid sharpness (even when upscale_model='none')
+        for bad_sb in (0.5, 4.5, True, False, None, "1.5", float("nan"), float("inf"), 10**400):
+            with self.subTest(bad_scale_by=bad_sb):
+                with self.assertRaises(ValueError):
+                    upscaler.upscale(samples, bad_sb, "nearest-exact")
+        for bad_sh in (0, 7, -1, True, False, 3.0, "3", None):
+            with self.subTest(bad_sharpness=bad_sh):
+                with self.assertRaises(ValueError):
+                    upscaler.upscale(samples, 1.5, "nearest-exact", sharpness=bad_sh)
+
     # M06
     def test_upscale_override_mutation_caught(self):
         env = _require_comfy(self)
@@ -961,7 +986,7 @@ class H3LatentUpscaleTargetOverrideTest(unittest.TestCase):
             1,
         )
         self.assertNotEqual(mutated_src, src)
-        ns = {}
+        ns = dict(vars(env["plugin"]))
         start = mutated_src.index("        def upscale(self, samples, scale_by, upscale_method")
         end = mutated_src.index("\n    from .qf_h3_flex_scheduler", start)
         fn_src = "\n".join(line[8:] for line in mutated_src[start:end].splitlines())
@@ -1016,6 +1041,18 @@ class H3LatentUpscaleTargetOverrideTest(unittest.TestCase):
                 "if False:",
                 (ValueError, KeyError, TypeError, AssertionError, RuntimeError),
             ),
+            (
+                "drop_scale_by_range_guard",
+                "if not _math.isfinite(sb) or sb < 1.0 or sb > 4.0:",
+                "if False:",
+                (AssertionError, OverflowError),
+            ),
+            (
+                "drop_sharpness_guard",
+                "sharp = qfh3up.validate_sharpness(sharpness)",
+                "sharp = sharpness",
+                AssertionError,
+            ),
         ]
         for label, old, new, expected_exc in mutations:
             with self.subTest(mutation=label):
@@ -1027,7 +1064,7 @@ class H3LatentUpscaleTargetOverrideTest(unittest.TestCase):
                         "if target_width is not None and target_height is not None:",
                         1,
                     )
-                ns = {}
+                ns = dict(vars(env["plugin"]))
                 exec(compile(mut_fn, str(INIT_PATH), "exec"), ns)
                 with mock.patch.object(env["plugin"].QuantFuncH3LatentUpscale, "upscale", ns["upscale"]):
                     target_test = (
