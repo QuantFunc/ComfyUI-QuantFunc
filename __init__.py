@@ -1469,6 +1469,7 @@ if _IMPORT_OK:
             return (out, out_w, out_h)
 
     from .qf_h3_flex_scheduler import QuantFuncH3FlexScheduler
+    from .qf_h3_vae import QuantFuncH3VAE
     from .qf_video_resolution import QuantFuncVideoResolution
 
     NODE_CLASS_MAPPINGS.update({
@@ -1479,6 +1480,7 @@ if _IMPORT_OK:
         "QuantFuncNativeLoRA": QuantFuncNativeLoRA,
         "QuantFuncH3LatentUpscale": QuantFuncH3LatentUpscale,
         "QuantFuncH3FlexScheduler": QuantFuncH3FlexScheduler,
+        "QuantFuncH3VAE": QuantFuncH3VAE,
         "QuantFuncVideoResolution": QuantFuncVideoResolution,
     })
     NODE_DISPLAY_NAME_MAPPINGS.update({
@@ -1489,6 +1491,7 @@ if _IMPORT_OK:
         "QuantFuncNativeLoRA": qfmp.NATIVE_LORA_NODE,
         "QuantFuncH3LatentUpscale": "QuantFunc MiniMax-H3 Latent Upscale",
         "QuantFuncH3FlexScheduler": "QuantFunc MiniMax-H3 Flex Scheduler",
+        "QuantFuncH3VAE": "QuantFunc MiniMax-H3 VAE",
         "QuantFuncVideoResolution": "QuantFunc Video Resolution",
     })
 

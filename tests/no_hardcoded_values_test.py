@@ -105,6 +105,16 @@ ALLOWED = {
     ("qf_image_cas.py", "CAS_CHUNK_FRAMES"): "frame chunk size for bounded-memory CAS post-processing (host/VRAM policy)",
     ("qf_image_cas.py", "_CAS_PEAK"): "AMD FidelityFX CAS sharpening peak kernel coefficient (-1/8, algorithm constant)",
     ("qf_image_cas.py", "_CAS_EPS"): "numerical stability floor in AMD FidelityFX CAS denominator (algorithm constant)",
+    ("qf_h3_vae.py", "_MAX_SAFETENSORS_HEADER_BYTES"): "upper bound on safetensors JSON header read (input validation at trust boundary)",
+    ("qf_h3_vae.py", "_MAX_COMFY_QUANT_BYTES"): "upper bound on .comfy_quant JSON tensor payload read (input validation at trust boundary)",
+    ("qf_h3_vae.py", "_GEOM_CACHE_MAX_ENTRIES"): "bounded LRU cache capacity for 3D shifted-window geometry plans (host memory policy)",
+    ("qf_h3_vae.py", "_MAX_TILE_BATCH"): "upper bound on adaptive batched tile decode group size (VRAM budget policy)",
+    ("qf_h3_vae.py", "_MAX_FFN_CHUNK_ROWS"): "upper bound on row-chunked FFN slice size (VRAM budget policy)",
+    ("qf_h3_vae.py", "_MIN_FFN_CHUNK_ROWS"): "lower bound on row-chunked FFN slice size (VRAM budget policy)",
+    ("qf_h3_vae.py", "_VRAM_HEADROOM_MIN_BYTES"): "minimum VRAM headroom reserve before adaptive chunk sizing (host VRAM policy)",
+    ("qf_h3_vae.py", "_VRAM_HEADROOM_MAX_BYTES"): "maximum VRAM headroom reserve before adaptive chunk sizing (host VRAM policy)",
+    ("qf_h3_vae.py", "_VRAM_BUDGET_FRAC"): "usable free-VRAM safety fraction for adaptive batch planning (host VRAM policy)",
+    ("qf_h3_vae.py", "_SPATIAL_OVERLAP_LATENT_DEFAULT"): "default spatial overlap in latent cells for OOM tiling fallback (tiling policy)",
 }
 
 

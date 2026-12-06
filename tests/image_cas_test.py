@@ -540,6 +540,43 @@ class TestImageCASTransparentHook(unittest.TestCase):
                     got = nodes.VAEDecode().decode(h3_vae, samples)
                     self.assertIs(got, raw_ret)
 
+    def test_qf_marker_triggers_cas_and_magicmock_never_false_triggers(self):
+        env = _get_comfy_env()
+        edge = _make_edge_image()
+        single_ref = cas_mod.apply_image_cas(edge, strength=cas_mod.CAS_STRENGTH_DEFAULT)
+        samples = {"samples": torch.zeros(1, 24, 1, 2, 2)}
+
+        class _MarkedSolStub:
+            _qf_is_minimax_h3_video_vae = True
+
+        marked_vae = _make_other_vae_stub(edge, first_stage=_MarkedSolStub())
+        mock_vae = _make_other_vae_stub(edge, first_stage=mock.MagicMock())
+        int_marker_vae = _make_other_vae_stub(
+            edge, first_stage=types.SimpleNamespace(_qf_is_minimax_h3_video_vae=1)
+        )
+        false_marker_vae = _make_other_vae_stub(
+            edge, first_stage=types.SimpleNamespace(_qf_is_minimax_h3_video_vae=False)
+        )
+
+        self.assertTrue(cas_mod._is_minimax_h3_video_vae(marked_vae))
+        self.assertFalse(cas_mod._is_minimax_h3_video_vae(mock_vae))
+        self.assertFalse(cas_mod._is_minimax_h3_video_vae(int_marker_vae))
+        self.assertFalse(cas_mod._is_minimax_h3_video_vae(false_marker_vae))
+
+        with _clean_vae_hooks(env, cas_mod) as nodes:
+            cas_mod.install()
+            (out_d,) = nodes.VAEDecode().decode(marked_vae, samples)
+            (out_t,) = nodes.VAEDecodeTiled().decode(marked_vae, samples, tile_size=512)
+            self.assertLess(float((out_d - single_ref).abs().max().item()), 1e-6)
+            self.assertLess(float((out_t - single_ref).abs().max().item()), 1e-6)
+
+            for tag, non_h3 in (("magicmock", mock_vae), ("int_1", int_marker_vae), ("false", false_marker_vae)):
+                with self.subTest(marker_neg=tag):
+                    (out_nd,) = nodes.VAEDecode().decode(non_h3, samples)
+                    (out_nt,) = nodes.VAEDecodeTiled().decode(non_h3, samples, tile_size=512)
+                    self.assertIs(out_nd, edge)
+                    self.assertIs(out_nt, edge)
+
 
 class TestImageCASNegative(unittest.TestCase):
     def test_invalid_images_strength_and_chunks_rejected(self):
@@ -775,6 +812,14 @@ class TestImageCASMutations(unittest.TestCase):
                 TestImageCASTransparentHook,
                 "test_vaedecode_tiled_non_h3_byte_unchanged_and_oom_fallback_once",
                 (AssertionError, ValueError),
+            ),
+            (
+                "qf_marker_truthy_instead_of_is_true",
+                '    if getattr(first_stage, "_qf_is_minimax_h3_video_vae", False) is True:',
+                '    if bool(getattr(first_stage, "_qf_is_minimax_h3_video_vae", False)):',
+                TestImageCASTransparentHook,
+                "test_qf_marker_triggers_cas_and_magicmock_never_false_triggers",
+                AssertionError,
             ),
         ]
         for label, old, new, target_cls, target_method, expected_exc in mutations:

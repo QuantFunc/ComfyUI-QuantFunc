@@ -1,0 +1,3565 @@
+"""QuantFunc MiniMax-H3 VAE loader and accelerated decoder for ComfyUI.
+
+Supports automatic detection and decoding of:
+  - 24-layer Sol INT8 ConvRot and dense FP16/BF16/FP32 MiniMax-H3 video/image VAEs
+  - 36-layer ViT3D INT8 ConvRot, INT8 tensorwise, and dense FP16/BF16/FP32 VAEs
+
+All checkpoint metadata, quantization formats, and path boundaries are validated
+fail-closed before tensor payload loading.
+"""
+
+from collections import OrderedDict
+from contextlib import contextmanager
+import gc
+import inspect
+import json
+import math
+import os
+import re
+import stat
+import struct
+import threading
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+try:
+    from . import qf_engine as qfe
+    _log = qfe.logger(__name__)
+    _console_safe_methods = qfe.console_safe_methods
+except Exception:  # noqa: BLE001
+    import logging
+    qfe = None
+    _log = logging.getLogger(__name__)
+
+    def _console_safe_methods(cls):
+        return cls
+
+try:
+    import folder_paths as _folder_paths
+except Exception:  # noqa: BLE001
+    _folder_paths = None
+
+
+# Policy and trust-boundary constants (registered in tests/no_hardcoded_values_test.py::ALLOWED).
+_MAX_SAFETENSORS_HEADER_BYTES = 64 * 1024 * 1024
+_MAX_COMFY_QUANT_BYTES = 64 * 1024
+_GEOM_CACHE_MAX_ENTRIES = 8
+_MAX_TILE_BATCH = 64
+_MAX_FFN_CHUNK_ROWS = 65536
+_MIN_FFN_CHUNK_ROWS = 1024
+_VRAM_HEADROOM_MIN_BYTES = 384 * 1024 * 1024
+_VRAM_HEADROOM_MAX_BYTES = 1024 * 1024 * 1024
+_VRAM_BUDGET_FRAC = 0.80
+_SPATIAL_OVERLAP_LATENT_DEFAULT = 2
+
+VAE_FOLDER = "vae"
+_NO_VAE_HINT = "(no .safetensors in models/vae)"
+_VALID_DTYPES = ("auto", "fp16", "bf16", "fp32")
+_VALID_ATTENTION_MODES = ("auto", "sdpa")
+_DENSE_SAFETENSORS_DTYPES = frozenset({"F16", "BF16", "F32"})
+_SCALE_SAFETENSORS_DTYPES = frozenset({"F16", "BF16", "F32"})
+_SUPPORTED_QUANT_FORMATS = frozenset({"int8_tensorwise"})
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+_SOL_DEC_BLOCK_RE = re.compile(r"^decoder\.blocks\.(\d+)\.attn\.to_qkv\.weight$")
+_SOL_RAW_BLOCK_RE = re.compile(r"^blocks\.(\d+)\.attn\.to_qkv\.weight$")
+_VIT_DEC_BLOCK_RE = re.compile(r"^decoder\.transformer_blocks\.(\d+)\.attn\.to_qkv\.weight$")
+_VIT_RAW_BLOCK_RE = re.compile(r"^transformer_blocks\.(\d+)\.attn\.to_qkv\.weight$")
+_ENC_DOWN_BLOCK_RE = re.compile(r"^encoder\.down\.(\d+)\.block\.(\d+)\.conv2\.weight$")
+
+_ORTHO_CACHE = {}
+_ORTHO_CACHE_LOCK = threading.Lock()
+_ROPE_LUT_CACHE = {}
+_ROPE_LUT_CACHE_LOCK = threading.Lock()
+_GEOM_CACHE = OrderedDict()
+_GEOM_CACHE_LOCK = threading.Lock()
+_COMFY_CLASSES_CACHE = None
+_COMFY_CLASSES_LOCK = threading.Lock()
+
+
+# -- General helpers ----------------------------------------------------------
+
+def _reject_json_constant(val):
+    raise ValueError(f"QuantFuncH3VAE: non-standard JSON constant {val!r} is not allowed")
+
+
+def _strict_json_loads(raw_text, context="JSON"):
+    try:
+        return json.loads(raw_text, parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"QuantFuncH3VAE: invalid {context}: {exc}") from exc
+
+
+def _is_power_of_four(value):
+    return (
+        type(value) is int
+        and value >= 4
+        and (value & (value - 1)) == 0
+        and (value & 0x5555555555555555) != 0
+    )
+
+
+def _parse_pos_int(mapping, key, default):
+    if key not in mapping:
+        return int(default)
+    val = mapping[key]
+    if type(val) is not int or val <= 0:
+        raise ValueError(f"QuantFuncH3VAE: config field {key!r} must be a positive int, got {val!r}")
+    return val
+
+
+def _parse_pos_float(mapping, key, default):
+    if key not in mapping:
+        return float(default)
+    val = mapping[key]
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"QuantFuncH3VAE: config field {key!r} must be a positive number, got {val!r}")
+    try:
+        fval = float(val)
+    except OverflowError as exc:
+        raise ValueError(f"QuantFuncH3VAE: config field {key!r} out of float range: {val!r}") from exc
+    if not math.isfinite(fval) or fval <= 0.0:
+        raise ValueError(f"QuantFuncH3VAE: config field {key!r} must be finite and > 0, got {val!r}")
+    return fval
+
+
+def _parse_pos_int_seq(mapping, key, default):
+    if key not in mapping:
+        return tuple(int(x) for x in default)
+    val = mapping[key]
+    if not isinstance(val, (list, tuple)) or not val or not all(type(x) is int and x > 0 for x in val):
+        raise ValueError(
+            f"QuantFuncH3VAE: config field {key!r} must be a non-empty list of positive ints, got {val!r}"
+        )
+    return tuple(val)
+
+
+def _parse_num_res_blocks(mapping, key, default):
+    if key not in mapping:
+        return default
+    val = mapping[key]
+    if type(val) is int and val > 0:
+        return val
+    if isinstance(val, (list, tuple)) and val and all(type(x) is int and x > 0 for x in val):
+        return tuple(val)
+    raise ValueError(
+        f"QuantFuncH3VAE: config field {key!r} must be a positive int or list of positive ints, got {val!r}"
+    )
+
+
+def _safetensors_dtype_nbytes(dtype_name):
+    table = {
+        "BOOL": 1, "U8": 1, "I8": 1, "F8_E4M3": 1, "F8_E5M2": 1,
+        "I16": 2, "U16": 2, "F16": 2, "BF16": 2,
+        "I32": 4, "U32": 4, "F32": 4,
+        "I64": 8, "U64": 8, "F64": 8,
+    }
+    return table.get(dtype_name)
+
+
+def _torch_dtype_size(dtype):
+    if dtype in (torch.float16, torch.bfloat16, torch.int16):
+        return 2
+    if dtype in (torch.float32, torch.int32):
+        return 4
+    if dtype in (torch.float64, torch.int64):
+        return 8
+    return 1
+
+
+def _get_comfy_kitchen():
+    try:
+        import comfy_kitchen as ck  # noqa: PLC0415
+        return ck
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _is_cuda_tensor(t):
+    return bool(getattr(t, "is_cuda", False))
+
+
+def _cuda_supports_int8_fast(device):
+    if device is None or getattr(device, "type", "cpu") != "cuda":
+        return False
+    try:
+        idx = 0 if device.index is None else int(device.index)
+        if not torch.cuda.is_available():
+            return True
+        major, minor = torch.cuda.get_device_capability(idx)
+        return (major, minor) >= (7, 5)
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _ck_int8_attention_available(device):
+    ck = _get_comfy_kitchen()
+    if ck is None:
+        return False
+    fn = getattr(ck, "int8_attention_is_available", None)
+    attn_fn = getattr(ck, "int8_attention", None)
+    if not callable(fn) or not callable(attn_fn):
+        return False
+    try:
+        return bool(fn(device))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _is_oom_error(exc):
+    try:
+        import comfy.model_management as mm  # noqa: PLC0415
+        oom_cls = getattr(mm, "OOM_EXCEPTION", None)
+        if oom_cls is not None and isinstance(exc, oom_cls):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    torch_oom = getattr(torch, "OutOfMemoryError", None)
+    if torch_oom is not None and isinstance(exc, torch_oom):
+        return True
+    return "out of memory" in str(exc).lower()
+
+
+def _empty_device_cache(device=None):
+    try:
+        import comfy.model_management as mm  # noqa: PLC0415
+        mm.soft_empty_cache()
+        return
+    except Exception:  # noqa: BLE001
+        pass
+    if device is not None and getattr(device, "type", "cpu") == "cuda" and torch.cuda.is_available():
+        try:
+            torch.cuda.empty_cache()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _query_vram_stats(device):
+    if device is None or getattr(device, "type", "cpu") != "cuda":
+        return None, None
+    try:
+        import comfy.model_management as mm  # noqa: PLC0415
+        free_b = mm.get_free_memory(device)
+        total_b = mm.get_total_memory(device)
+        return int(free_b), int(total_b)
+    except Exception:  # noqa: BLE001
+        pass
+    if torch.cuda.is_available():
+        try:
+            free_b, total_b = torch.cuda.mem_get_info(device)
+            return int(free_b), int(total_b)
+        except Exception:  # noqa: BLE001
+            pass
+    return None, None
+
+
+def _intermediate_device():
+    try:
+        import comfy.model_management as mm  # noqa: PLC0415
+        return mm.intermediate_device()
+    except Exception:  # noqa: BLE001
+        return torch.device("cpu")
+
+
+def _minimax_h3_defaults():
+    """Derive MiniMax-H3 structural defaults from ComfyUI modules without hardcoding model facts."""
+    defaults = {
+        "vae_ratio": 16,
+        "vae_ratio_t": 4,
+        "in_channels": 3,
+        "out_channels": 3,
+        "latent_channels": 24,
+        "latent_dim": 3,
+        "clip_length": 17,
+        "token_drop": 3,
+        "time_block": 5,
+        "time_shift": 2,
+        "tile_size": 256,
+        "tile_overlap_min": 64,
+        "ch": 128,
+        "ch_mult": (1, 2, 2, 4, 4, 8),
+        "num_res_blocks": 2,
+        "space_down": (2, 2, 2, 2, 1, 1),
+        "time_down": (1, 2, 2, 1, 1, 1),
+        "dim_head": 64,
+        "rope_theta": 100.0,
+        "rope_dim_ratio": 0.75,
+        "eps": 1e-5,
+        "pixel_mean": (0.485, 0.456, 0.406),
+        "pixel_std": (0.229, 0.224, 0.225),
+        "latents_mean": None,
+        "latents_std": None,
+    }
+    try:
+        import comfy.latent_formats as lf  # noqa: PLC0415
+        fmt = lf.MiniMaxH3Video
+        defaults["latent_channels"] = int(fmt.latent_channels)
+        defaults["latent_dim"] = int(fmt.latent_dimensions)
+        defaults["vae_ratio"] = int(fmt.spacial_downscale_ratio)
+        defaults["vae_ratio_t"] = int(fmt.temporal_downscale_ratio)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import comfy.ldm.minimax.vae as mv  # noqa: PLC0415
+        defaults["pixel_mean"] = tuple(float(x) for x in mv.IMAGENET_MEAN)
+        defaults["pixel_std"] = tuple(float(x) for x in mv.IMAGENET_STD)
+        defaults["latents_mean"] = [float(x) for x in mv.LATENTS_MEAN]
+        defaults["latents_std"] = [float(x) for x in mv.LATENTS_STD]
+        v_sig = inspect.signature(mv.MiniMaxH3VideoVAE.__init__).parameters
+        for k in ("in_channels", "ch", "num_res_blocks", "clip_length", "token_drop", "tile_size", "tile_overlap_min"):
+            if k in v_sig and v_sig[k].default is not inspect.Parameter.empty:
+                defaults[k] = v_sig[k].default
+        if "out_ch" in v_sig:
+            defaults["out_channels"] = int(v_sig["out_ch"].default)
+        for k in ("ch_mult", "space_down", "time_down"):
+            if k in v_sig and v_sig[k].default is not inspect.Parameter.empty:
+                defaults[k] = tuple(v_sig[k].default)
+        d_sig = inspect.signature(mv.ViT3DDecoder.__init__).parameters
+        for k in ("dim_head", "rope_theta", "rope_dim_ratio", "eps"):
+            if k in d_sig and d_sig[k].default is not inspect.Parameter.empty:
+                defaults[k] = d_sig[k].default
+        defaults["time_block"] = int(math.ceil(defaults["clip_length"] / defaults["vae_ratio_t"]))
+        defaults["time_shift"] = int((-defaults["token_drop"]) % defaults["time_block"])
+    except Exception:  # noqa: BLE001
+        pass
+    return defaults
+
+
+def sol_output_frames(t_lat, t_global_offset=0, time_block=5, patch_t=4):
+    """Exact output frame count matching 4*T - 3*((T+4)//5) at t_global_offset=0."""
+    t_lat = int(t_lat)
+    t_global_offset = int(t_global_offset)
+    time_block = int(time_block)
+    patch_t = int(patch_t)
+    if t_lat <= 0:
+        raise ValueError(f"QuantFuncH3VAE: latent temporal length must be positive, got {t_lat}")
+    if t_global_offset < 0:
+        raise ValueError(f"QuantFuncH3VAE: t_global_offset must be non-negative, got {t_global_offset}")
+    total = 0
+    for tt in range(t_lat):
+        total += 1 if ((t_global_offset + tt) % time_block) == 0 else patch_t
+    return total
+
+
+# -- Trust-boundary path & choice validation ----------------------------------
+
+def vae_choices(folder_paths_mod=None):
+    """Return sorted .safetensors filenames in ComfyUI/models/vae/."""
+    fp = folder_paths_mod if folder_paths_mod is not None else _folder_paths
+    if fp is None:
+        return [_NO_VAE_HINT]
+    try:
+        files = fp.get_filename_list(VAE_FOLDER)
+    except Exception:  # noqa: BLE001
+        return [_NO_VAE_HINT]
+    filtered = sorted(
+        {
+            f
+            for f in (files or ())
+            if isinstance(f, str)
+            and f != _NO_VAE_HINT
+            and f.lower().endswith(".safetensors")
+        }
+    )
+    return filtered or [_NO_VAE_HINT]
+
+
+def validate_dtype_choice(dtype):
+    if not isinstance(dtype, str) or dtype not in _VALID_DTYPES:
+        raise ValueError(
+            f"QuantFuncH3VAE: dtype must be one of {list(_VALID_DTYPES)}, got {dtype!r}"
+        )
+    return dtype
+
+
+def validate_attention_mode(attention_mode):
+    if not isinstance(attention_mode, str) or attention_mode not in _VALID_ATTENTION_MODES:
+        raise ValueError(
+            f"QuantFuncH3VAE: attention_mode must be one of {list(_VALID_ATTENTION_MODES)}, "
+            f"got {attention_mode!r}"
+        )
+    return attention_mode
+
+
+def validate_vae_name(vae_name):
+    """Validate relative .safetensors VAE filename before any folder_paths lookup."""
+    if not isinstance(vae_name, str):
+        raise ValueError(
+            f"QuantFuncH3VAE: vae_name must be a string, got {type(vae_name).__name__}"
+        )
+    if not vae_name or vae_name == _NO_VAE_HINT or vae_name != vae_name.strip():
+        raise ValueError(
+            f"QuantFuncH3VAE: vae_name must be a non-empty filename without leading/trailing "
+            f"whitespace, got {vae_name!r}"
+        )
+    if "\x00" in vae_name:
+        raise ValueError("QuantFuncH3VAE: vae_name must not contain NUL bytes")
+    if _DRIVE_PREFIX_RE.match(vae_name):
+        raise ValueError(f"QuantFuncH3VAE: drive-prefixed path is not allowed: {vae_name!r}")
+    if os.path.isabs(vae_name) or vae_name.startswith(("/", "\\")):
+        raise ValueError(f"QuantFuncH3VAE: absolute or UNC path is not allowed: {vae_name!r}")
+    if os.sep != "\\" and "\\" in vae_name:
+        raise ValueError(f"QuantFuncH3VAE: backslash is not allowed in vae_name: {vae_name!r}")
+    norm = vae_name.replace("\\", "/") if os.sep == "\\" else vae_name
+    parts = norm.split("/")
+    for seg in parts:
+        if seg in ("", ".", ".."):
+            raise ValueError(f"QuantFuncH3VAE: invalid path segment in vae_name: {vae_name!r}")
+    base = parts[-1]
+    if not base.lower().endswith(".safetensors"):
+        raise ValueError(
+            f"QuantFuncH3VAE: vae_name must end with '.safetensors', got {vae_name!r}"
+        )
+    stem = base[: -len(".safetensors")]
+    if not stem or not stem.strip():
+        raise ValueError(
+            f"QuantFuncH3VAE: vae_name must have a non-empty filename stem, got {vae_name!r}"
+        )
+    return tuple(parts)
+
+
+def _verify_vae_candidate(candidate, real_roots, vae_name):
+    if os.path.isdir(candidate):
+        raise ValueError(
+            f"QuantFuncH3VAE: vae_name {vae_name!r} resolves to a directory, not a .safetensors file"
+        )
+    if os.path.islink(candidate) and not os.path.exists(candidate):
+        raise ValueError(f"QuantFuncH3VAE: vae_name {vae_name!r} is a broken symlink")
+    try:
+        st = os.stat(candidate)
+    except OSError as exc:
+        raise FileNotFoundError(
+            f"QuantFuncH3VAE: vae_name {vae_name!r} is not accessible: {exc}"
+        ) from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"QuantFuncH3VAE: vae_name {vae_name!r} is not a regular file")
+    cand_real = os.path.realpath(candidate)
+    contained = False
+    for root_real in real_roots:
+        try:
+            if os.path.commonpath([root_real, cand_real]) == root_real:
+                contained = True
+                break
+        except ValueError:
+            continue
+    if not contained:
+        raise ValueError(
+            f"QuantFuncH3VAE: vae_name {vae_name!r} resolves outside registered {VAE_FOLDER} directories"
+        )
+    return cand_real
+
+
+def resolve_vae_path(vae_name, folder_paths_mod=None):
+    """Resolve vae_name to a validated real file path confined within registered vae roots."""
+    parts = validate_vae_name(vae_name)
+    rel_os = os.path.join(*parts)
+    rel_posix = "/".join(parts)
+
+    fp = folder_paths_mod if folder_paths_mod is not None else _folder_paths
+    if fp is None:
+        try:
+            import folder_paths as fp  # noqa: PLC0415
+        except Exception:  # noqa: BLE001
+            fp = None
+
+    roots = []
+    if fp is not None and hasattr(fp, "get_folder_paths"):
+        try:
+            raw_roots = fp.get_folder_paths(VAE_FOLDER)
+        except Exception:  # noqa: BLE001
+            raw_roots = ()
+        for root in raw_roots or ():
+            if isinstance(root, (str, os.PathLike)):
+                root_s = os.fspath(root)
+                if root_s:
+                    roots.append(root_s)
+    real_roots = [os.path.realpath(r) for r in roots]
+
+    for root in roots:
+        candidate = os.path.join(root, rel_os)
+        if os.path.lexists(candidate):
+            return _verify_vae_candidate(candidate, real_roots, vae_name)
+
+    if fp is not None and hasattr(fp, "get_full_path"):
+        full = None
+        for rel_try in (rel_posix, rel_os):
+            try:
+                full = fp.get_full_path(VAE_FOLDER, rel_try)
+            except Exception:  # noqa: BLE001
+                full = None
+            if full:
+                break
+        if full and os.path.lexists(full):
+            return _verify_vae_candidate(full, real_roots, vae_name)
+
+    raise FileNotFoundError(
+        f"QuantFuncH3VAE: VAE checkpoint {vae_name!r} was not found in ComfyUI/models/{VAE_FOLDER}/."
+    )
+
+
+# -- Safetensors trust-boundary sniffer & checkpoint detector (S1-S7) ---------
+
+@contextmanager
+def _open_validated_safetensors_fd(path):
+    """Open a regular safetensors file once via O_NONBLOCK + fstat(S_ISREG) (zero TOCTOU)."""
+    if not isinstance(path, (str, os.PathLike)) or not os.fspath(path):
+        raise ValueError("QuantFuncH3VAE: checkpoint path must be a non-empty path")
+    path_s = os.fspath(path)
+    if os.path.islink(path_s) and not os.path.exists(path_s):
+        raise ValueError(f"QuantFuncH3VAE: checkpoint path is a broken symlink: {path_s!r}")
+    try:
+        st = os.stat(path_s)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"QuantFuncH3VAE: cannot stat checkpoint {path_s!r}: {exc}") from exc
+    if stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"QuantFuncH3VAE: checkpoint path is a directory: {path_s!r}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"QuantFuncH3VAE: checkpoint path is not a regular file: {path_s!r}")
+
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path_s, flags)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"QuantFuncH3VAE: cannot open checkpoint {path_s!r}: {exc}") from exc
+
+    fh = None
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ValueError(f"QuantFuncH3VAE: checkpoint path is not a regular file: {path_s!r}")
+        file_size = int(fst.st_size)
+        fh = os.fdopen(fd, "rb")
+        fd = -1
+        yield fh, file_size
+    finally:
+        if fh is not None:
+            fh.close()
+        elif fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _parse_safetensors_header_from_fh(fh, file_size):
+    """Parse and validate safetensors JSON header and tensor offsets from an open binary handle."""
+    fh.seek(0)
+    raw_len = fh.read(8)
+    if len(raw_len) < 8:
+        raise ValueError("QuantFuncH3VAE: truncated safetensors header (< 8 bytes)")
+    header_len = struct.unpack("<Q", raw_len)[0]
+    if header_len == 0 or header_len > _MAX_SAFETENSORS_HEADER_BYTES:
+        raise ValueError(
+            f"QuantFuncH3VAE: invalid safetensors header size {header_len} "
+            f"(allowed 1..{_MAX_SAFETENSORS_HEADER_BYTES})"
+        )
+    data_start = 8 + header_len
+    if data_start > file_size:
+        raise ValueError("QuantFuncH3VAE: safetensors header exceeds file size")
+    header_bytes = fh.read(header_len)
+    if len(header_bytes) != header_len:
+        raise ValueError("QuantFuncH3VAE: truncated safetensors header payload")
+
+    try:
+        header_text = header_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"QuantFuncH3VAE: safetensors header is not valid UTF-8: {exc}") from exc
+
+    header_obj = _strict_json_loads(header_text, context="safetensors header")
+    if not isinstance(header_obj, dict):
+        raise ValueError("QuantFuncH3VAE: safetensors header must be a JSON object")
+
+    raw_meta = header_obj.pop("__metadata__", None)
+    if raw_meta is None:
+        metadata = {}
+    elif isinstance(raw_meta, dict):
+        metadata = raw_meta
+    else:
+        raise ValueError("QuantFuncH3VAE: safetensors __metadata__ must be a JSON object")
+
+    data_size = file_size - data_start
+    tensors = {}
+    for name, info in header_obj.items():
+        if not isinstance(name, str) or not isinstance(info, dict):
+            raise ValueError(f"QuantFuncH3VAE: malformed safetensors tensor entry {name!r}")
+        dtype_name = info.get("dtype")
+        shape = info.get("shape")
+        offsets = info.get("data_offsets")
+        if not isinstance(dtype_name, str) or not dtype_name:
+            raise ValueError(f"QuantFuncH3VAE: missing/invalid dtype for tensor {name!r}")
+        if not isinstance(shape, list) or not all(type(d) is int and d >= 0 for d in shape):
+            raise ValueError(f"QuantFuncH3VAE: invalid shape for tensor {name!r}: {shape!r}")
+        if (
+            not isinstance(offsets, list)
+            or len(offsets) != 2
+            or not all(type(o) is int and o >= 0 for o in offsets)
+        ):
+            raise ValueError(f"QuantFuncH3VAE: invalid data_offsets for tensor {name!r}: {offsets!r}")
+        off0, off1 = offsets
+        if off0 > off1 or off1 > data_size:
+            raise ValueError(
+                f"QuantFuncH3VAE: data_offsets {offsets!r} out of bounds (payload size {data_size}) "
+                f"for tensor {name!r}"
+            )
+        bpe = _safetensors_dtype_nbytes(dtype_name)
+        if bpe is not None:
+            numel = 1
+            for d in shape:
+                numel *= d
+            expected_bytes = numel * bpe
+            if (off1 - off0) != expected_bytes:
+                raise ValueError(
+                    f"QuantFuncH3VAE: tensor {name!r} byte span {off1 - off0} does not match "
+                    f"dtype {dtype_name} shape {shape!r} (expected {expected_bytes})"
+                )
+        tensors[name] = {
+            "dtype": dtype_name,
+            "shape": tuple(shape),
+            "data_offsets": (off0, off1),
+        }
+
+    return tensors, metadata, data_start, file_size
+
+
+def read_safetensors_header(path):
+    """Read and validate safetensors JSON header and data_offsets without mapping payload."""
+    with _open_validated_safetensors_fd(path) as (fh, file_size):
+        return _parse_safetensors_header_from_fh(fh, file_size)
+
+
+def _read_tensor_bytes(fh, data_start, info):
+    off0, off1 = info["data_offsets"]
+    fh.seek(data_start + off0)
+    raw = fh.read(off1 - off0)
+    if len(raw) != (off1 - off0):
+        raise ValueError("QuantFuncH3VAE: unexpected EOF while reading tensor slice")
+    return raw
+
+
+def _require_float_tensor(tensors, key, expected_shapes=None, *, optional=False):
+    if key not in tensors:
+        if optional:
+            return None
+        raise ValueError(f"QuantFuncH3VAE: missing required tensor {key!r}")
+    info = tensors[key]
+    if info["dtype"] not in _DENSE_SAFETENSORS_DTYPES:
+        raise ValueError(
+            f"QuantFuncH3VAE: tensor {key!r} must have floating-point dtype "
+            f"{sorted(_DENSE_SAFETENSORS_DTYPES)}, got {info['dtype']!r}"
+        )
+    if expected_shapes is not None and info["shape"] not in expected_shapes:
+        raise ValueError(
+            f"QuantFuncH3VAE: tensor {key!r} has invalid shape {info['shape']!r} "
+            f"(expected one of {expected_shapes})"
+        )
+    return info
+
+
+def _parse_quant_descriptor(raw_obj, layer_name, in_features=None):
+    if not isinstance(raw_obj, dict):
+        raise ValueError(
+            f"QuantFuncH3VAE: quantization config for {layer_name!r} must be a JSON object"
+        )
+    fmt = raw_obj.get("format")
+    if fmt not in _SUPPORTED_QUANT_FORMATS:
+        raise ValueError(
+            f"QuantFuncH3VAE: unsupported quantization format {fmt!r} on {layer_name!r} "
+            f"(supported: {sorted(_SUPPORTED_QUANT_FORMATS)})"
+        )
+    convrot = raw_obj.get("convrot", False)
+    if not isinstance(convrot, bool):
+        raise ValueError(
+            f"QuantFuncH3VAE: convrot must be a boolean on {layer_name!r}, got {convrot!r}"
+        )
+    gs = raw_obj.get("convrot_groupsize", 256 if convrot else 0)
+    if isinstance(gs, bool):
+        raise ValueError(
+            f"QuantFuncH3VAE: convrot_groupsize must not be a boolean on {layer_name!r}, got {gs!r}"
+        )
+    if convrot:
+        if not _is_power_of_four(gs):
+            raise ValueError(
+                f"QuantFuncH3VAE: convrot_groupsize must be a power-of-4 int >= 4 on "
+                f"{layer_name!r}, got {gs!r}"
+            )
+        if in_features is not None and in_features % gs != 0:
+            raise ValueError(
+                f"QuantFuncH3VAE: convrot_groupsize={gs} does not divide in_features="
+                f"{in_features} on {layer_name!r}"
+            )
+    else:
+        if gs is not None and gs != 0:
+            if not _is_power_of_four(gs):
+                raise ValueError(
+                    f"QuantFuncH3VAE: invalid convrot_groupsize {gs!r} on {layer_name!r}"
+                )
+        gs = 0
+    return {"format": fmt, "convrot": convrot, "convrot_groupsize": gs}
+
+
+def _decode_scale_tensor_from_bytes(raw_bytes, dtype_name, shape, key_name):
+    if dtype_name not in _SCALE_SAFETENSORS_DTYPES:
+        raise ValueError(
+            f"QuantFuncH3VAE: weight_scale {key_name!r} must be floating-point, got {dtype_name!r}"
+        )
+    dt_map = {"F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16}
+    t = torch.frombuffer(bytearray(raw_bytes), dtype=dt_map[dtype_name]).reshape(shape).float()
+    if t.numel() == 0 or not bool(torch.isfinite(t).all()) or not bool((t > 0).all()):
+        raise ValueError(
+            f"QuantFuncH3VAE: weight_scale {key_name!r} must contain strictly positive finite values"
+        )
+    return t
+
+
+class H3VAECheckpointSpec:
+    """Validated structural specification derived from a MiniMax-H3 VAE checkpoint."""
+
+    def __init__(
+        self,
+        *,
+        path,
+        arch,
+        decoder_prefix,
+        block_prefix,
+        num_layers,
+        quant,
+        group_size,
+        has_encoder,
+        dim,
+        ffn_dim,
+        heads,
+        dim_head,
+        latent_channels,
+        out_channels,
+        vae_ratio,
+        vae_ratio_t,
+        register_count,
+        rope_theta,
+        rope_dim_ratio,
+        eps,
+        post_quant_conv_prefix,
+        quant_conv_prefix,
+        layer_quants,
+        latents_mean,
+        latents_std,
+        source_config,
+        encoder_config,
+    ):
+        self.path = path
+        self.arch = arch
+        self.decoder_prefix = decoder_prefix
+        self.block_prefix = block_prefix
+        self.num_layers = num_layers
+        self.quant = quant
+        self.group_size = group_size
+        self.has_encoder = has_encoder
+        self.dim = dim
+        self.ffn_dim = ffn_dim
+        self.heads = heads
+        self.dim_head = dim_head
+        self.latent_channels = latent_channels
+        self.out_channels = out_channels
+        self.vae_ratio = vae_ratio
+        self.vae_ratio_t = vae_ratio_t
+        self.register_count = register_count
+        self.rope_theta = rope_theta
+        self.rope_dim_ratio = rope_dim_ratio
+        self.eps = eps
+        self.post_quant_conv_prefix = post_quant_conv_prefix
+        self.quant_conv_prefix = quant_conv_prefix
+        self.layer_quants = layer_quants
+        self.latents_mean = latents_mean
+        self.latents_std = latents_std
+        self.source_config = source_config
+        self.encoder_config = encoder_config
+
+
+def _validate_latent_stats(mean_vals, std_vals, latent_channels):
+    try:
+        mean_t = torch.as_tensor(mean_vals, dtype=torch.float32).reshape(-1)
+        std_t = torch.as_tensor(std_vals, dtype=torch.float32).reshape(-1)
+    except (TypeError, ValueError, RuntimeError) as exc:
+        raise ValueError(f"QuantFuncH3VAE: invalid latents_mean/latents_std values: {exc}") from exc
+    if mean_t.numel() != latent_channels or std_t.numel() != latent_channels:
+        raise ValueError(
+            f"QuantFuncH3VAE: latents_mean/std length ({mean_t.numel()}/{std_t.numel()}) "
+            f"does not match latent_channels={latent_channels}"
+        )
+    if not bool(torch.isfinite(mean_t).all()) or not bool(torch.isfinite(std_t).all()):
+        raise ValueError("QuantFuncH3VAE: latents_mean/latents_std must be finite")
+    if not bool((std_t > 0).all()):
+        raise ValueError("QuantFuncH3VAE: latents_std must be strictly positive")
+    return mean_t.tolist(), std_t.tolist()
+
+
+def _infer_encoder_config(tensors, source_cfg, defaults, latent_channels):
+    enc_cfg = {
+        "ch": _parse_pos_int(source_cfg, "ch", defaults["ch"]),
+        "ch_mult": _parse_pos_int_seq(source_cfg, "ch_mult", defaults["ch_mult"]),
+        "space_down": _parse_pos_int_seq(source_cfg, "space_down", defaults["space_down"]),
+        "time_down": _parse_pos_int_seq(source_cfg, "time_down", defaults["time_down"]),
+        "num_res_blocks": _parse_num_res_blocks(source_cfg, "num_res_blocks", defaults["num_res_blocks"]),
+        "in_channels": _parse_pos_int(source_cfg, "in_channels", defaults["in_channels"]),
+        "z_channels": int(latent_channels),
+    }
+    if not (len(enc_cfg["ch_mult"]) == len(enc_cfg["space_down"]) == len(enc_cfg["time_down"])):
+        raise ValueError("QuantFuncH3VAE: encoder ch_mult/space_down/time_down lengths must match")
+    conv_in = tensors.get("encoder.conv_in.weight")
+    if conv_in is not None and len(conv_in["shape"]) == 5:
+        enc_cfg["in_channels"] = int(conv_in["shape"][1])
+        first_ch = int(conv_in["shape"][0])
+        if first_ch <= 0:
+            raise ValueError("QuantFuncH3VAE: encoder.conv_in.weight output channels must be positive")
+        if first_ch != enc_cfg["ch"] * enc_cfg["ch_mult"][0]:
+            lvl_blocks = {}
+            for k, info in tensors.items():
+                m = _ENC_DOWN_BLOCK_RE.match(k)
+                if m and len(info["shape"]) == 5:
+                    lvl, blk = int(m.group(1)), int(m.group(2))
+                    lvl_blocks.setdefault(lvl, {})[blk] = int(info["shape"][0])
+            if lvl_blocks:
+                n_lvls = max(lvl_blocks) + 1
+                enc_cfg["ch"] = first_ch
+                ch_mult = []
+                res_counts = []
+                for lvl in range(n_lvls):
+                    blks = lvl_blocks.get(lvl, {})
+                    if not blks:
+                        raise ValueError(f"QuantFuncH3VAE: missing encoder.down.{lvl} blocks")
+                    out_c = blks[0]
+                    if out_c % first_ch != 0:
+                        raise ValueError(
+                            f"QuantFuncH3VAE: encoder channel {out_c} not divisible by base ch {first_ch}"
+                        )
+                    ch_mult.append(out_c // first_ch)
+                    res_counts.append(len(blks))
+                enc_cfg["ch_mult"] = tuple(ch_mult)
+                enc_cfg["num_res_blocks"] = (
+                    res_counts[0] if len(set(res_counts)) == 1 else tuple(res_counts)
+                )
+    return enc_cfg
+
+
+def detect_h3_vae_checkpoint(path, *, validate_scales=True):
+    """Detect and fail-closed validate a MiniMax-H3 VAE checkpoint (S1-S7) on a single FD."""
+    defaults = _minimax_h3_defaults()
+
+    with _open_validated_safetensors_fd(path) as (fh, file_size):
+        tensors, metadata, data_start, _file_size = _parse_safetensors_header_from_fh(fh, file_size)
+
+        # Explicitly reject known non-MiniMax-H3-video architectures.
+        if "pre_block.attn.zero_k_bias" in tensors:
+            raise ValueError(
+                "QuantFuncH3VAE: checkpoint is a MiniMax-H3 Audio VAE, not a video/image VAE"
+            )
+        if any(
+            k.startswith(("decoder.up_blocks.", "encoder.down_blocks.", "decoder.mid.", "model.diffusion_model."))
+            for k in tensors
+        ):
+            raise ValueError(
+                "QuantFuncH3VAE: checkpoint is not a MiniMax-H3 video/image VAE (foreign VAE/DiT keys)"
+            )
+
+        # Identify architecture purely from actual tensor keys (never from metadata num_layers).
+        matches = []
+        for arch, dec_pref, blk_pref, rx in (
+            ("sol", "decoder.", "decoder.blocks.", _SOL_DEC_BLOCK_RE),
+            ("sol", "", "blocks.", _SOL_RAW_BLOCK_RE),
+            ("vit3d", "decoder.", "decoder.transformer_blocks.", _VIT_DEC_BLOCK_RE),
+            ("vit3d", "", "transformer_blocks.", _VIT_RAW_BLOCK_RE),
+        ):
+            idxs = sorted({int(m.group(1)) for k in tensors for m in (rx.match(k),) if m})
+            if idxs:
+                matches.append((arch, dec_pref, blk_pref, idxs))
+
+        if len(matches) != 1:
+            raise ValueError(
+                "QuantFuncH3VAE: checkpoint does not match a supported MiniMax-H3 video/image VAE layout"
+            )
+        arch, dec_prefix, block_prefix, block_indices = matches[0]
+        if block_indices != list(range(len(block_indices))):
+            raise ValueError(
+                f"QuantFuncH3VAE: non-contiguous decoder block indices {block_indices!r} "
+                f"(expected 0..{len(block_indices) - 1})"
+            )
+        num_layers = len(block_indices)
+
+        # Parse optional metadata (strict JSON; never trust num_layers from metadata).
+        meta_cfg = {}
+        if "minimax_h3_video_vae" in metadata:
+            raw_h3_meta = metadata["minimax_h3_video_vae"]
+            if not isinstance(raw_h3_meta, str):
+                raise ValueError("QuantFuncH3VAE: minimax_h3_video_vae metadata must be a JSON string")
+            parsed = _strict_json_loads(raw_h3_meta, context="minimax_h3_video_vae metadata")
+            if not isinstance(parsed, dict):
+                raise ValueError("QuantFuncH3VAE: minimax_h3_video_vae metadata must be a JSON object")
+            meta_cfg = parsed
+
+        if "source_config" in meta_cfg:
+            if not isinstance(meta_cfg["source_config"], dict):
+                raise ValueError("QuantFuncH3VAE: minimax_h3_video_vae.source_config must be a JSON object")
+            source_cfg = meta_cfg["source_config"]
+        else:
+            source_cfg = {}
+
+        if "vit_decoder_kwargs" in source_cfg:
+            if not isinstance(source_cfg["vit_decoder_kwargs"], dict):
+                raise ValueError("QuantFuncH3VAE: source_config.vit_decoder_kwargs must be a JSON object")
+            vit_kw = source_cfg["vit_decoder_kwargs"]
+        else:
+            vit_kw = {}
+
+        # Parse optional v2 _quantization_metadata.
+        v2_layers = {}
+        if "_quantization_metadata" in metadata:
+            raw_qmeta = metadata["_quantization_metadata"]
+            if not isinstance(raw_qmeta, str):
+                raise ValueError("QuantFuncH3VAE: _quantization_metadata must be a JSON string")
+            qmeta = _strict_json_loads(raw_qmeta, context="_quantization_metadata")
+            if not isinstance(qmeta, dict):
+                raise ValueError("QuantFuncH3VAE: _quantization_metadata must be a JSON object")
+            layers_obj = qmeta.get("layers", {})
+            if not isinstance(layers_obj, dict):
+                raise ValueError("QuantFuncH3VAE: _quantization_metadata.layers must be a JSON object")
+            v2_layers = layers_obj
+
+        # Validate required decoder head/tail keys (both shape AND floating-point dtype).
+        x_emb_info = _require_float_tensor(tensors, f"{dec_prefix}x_embedder.weight")
+        proj_out_info = _require_float_tensor(tensors, f"{dec_prefix}proj_out.weight")
+        if len(x_emb_info["shape"]) != 2 or len(proj_out_info["shape"]) != 2:
+            raise ValueError("QuantFuncH3VAE: x_embedder.weight and proj_out.weight must be 2D")
+        dim, latent_channels = x_emb_info["shape"]
+        out_proj_dim, proj_in = proj_out_info["shape"]
+        if dim <= 0 or latent_channels <= 0 or proj_in != dim:
+            raise ValueError(
+                f"QuantFuncH3VAE: inconsistent decoder dimensions dim={dim}, "
+                f"latent_channels={latent_channels}, proj_in={proj_in}"
+            )
+        _require_float_tensor(tensors, f"{dec_prefix}x_embedder.bias", ((dim,),), optional=True)
+        _require_float_tensor(tensors, f"{dec_prefix}norm_out.weight", ((dim,),))
+        _require_float_tensor(tensors, f"{dec_prefix}norm_out.bias", ((dim,),), optional=True)
+        _require_float_tensor(tensors, f"{dec_prefix}proj_out.bias", ((out_proj_dim,),), optional=True)
+
+        w1_0_key = f"{block_prefix}0.ff.w1.weight"
+        if w1_0_key not in tensors or len(tensors[w1_0_key]["shape"]) != 2:
+            raise ValueError(f"QuantFuncH3VAE: missing/invalid {w1_0_key!r}")
+        w1_out, w1_in = tensors[w1_0_key]["shape"]
+        if w1_in != dim or w1_out <= 0 or w1_out % 2 != 0:
+            raise ValueError(
+                f"QuantFuncH3VAE: invalid ff.w1 shape {tensors[w1_0_key]['shape']!r} for dim={dim}"
+            )
+        ffn_dim = w1_out // 2
+
+        reg_info = _require_float_tensor(tensors, f"{dec_prefix}register_tokens", optional=True)
+        if reg_info is not None:
+            reg_shape = reg_info["shape"]
+            if len(reg_shape) not in (2, 3) or reg_shape[-1] != dim or (len(reg_shape) == 3 and reg_shape[0] != 1):
+                raise ValueError(f"QuantFuncH3VAE: invalid register_tokens shape {reg_shape!r}")
+            register_count = int(reg_shape[-2])
+        else:
+            register_count = 0
+
+        # Derive heads & dim_head with strict type validation.
+        if "dim_head" in vit_kw or "heads" in vit_kw:
+            dh = vit_kw.get("dim_head")
+            hd = vit_kw.get("heads")
+            if type(dh) is not int or type(hd) is not int or dh <= 0 or hd <= 0 or hd * dh != dim:
+                raise ValueError(
+                    f"QuantFuncH3VAE: invalid vit_decoder_kwargs dim_head={dh!r}, heads={hd!r} for dim={dim}"
+                )
+            dim_head, heads = dh, hd
+        else:
+            dim_head = int(defaults["dim_head"])
+            if dim % dim_head != 0:
+                raise ValueError(
+                    f"QuantFuncH3VAE: dim={dim} is not divisible by default dim_head={dim_head}"
+                )
+            heads = dim // dim_head
+
+        vae_ratio = _parse_pos_int(source_cfg, "vae_ratio", defaults["vae_ratio"])
+        vae_ratio_t = _parse_pos_int(source_cfg, "vae_ratio_t", defaults["vae_ratio_t"])
+        out_channels = _parse_pos_int(source_cfg, "out_ch", defaults["out_channels"])
+        expected_out_proj = out_channels * vae_ratio_t * vae_ratio * vae_ratio
+        if out_proj_dim != expected_out_proj:
+            raise ValueError(
+                f"QuantFuncH3VAE: proj_out dim {out_proj_dim} != expected {expected_out_proj}"
+            )
+
+        rope_theta = _parse_pos_float(vit_kw, "rope_theta", defaults["rope_theta"])
+        rope_dim_ratio = _parse_pos_float(vit_kw, "rope_dim_ratio", defaults["rope_dim_ratio"])
+        rot_dim = int(round(dim_head * rope_dim_ratio))
+        if rot_dim <= 0 or rot_dim > dim_head or rot_dim % 6 != 0:
+            raise ValueError(
+                f"QuantFuncH3VAE: invalid rotary config theta={rope_theta!r}, ratio={rope_dim_ratio!r}, dim_head={dim_head}"
+            )
+        eps = float(defaults["eps"])
+
+        # Dual-prefix post_quant_conv and quant_conv probing (shape + float dtype + optional bias).
+        pqc_prefix = None
+        for cand in (dec_prefix, ""):
+            k_pqc = f"{cand}post_quant_conv.weight"
+            if k_pqc in tensors:
+                _require_float_tensor(
+                    tensors,
+                    k_pqc,
+                    ((latent_channels, latent_channels, 1, 1, 1), (latent_channels, latent_channels)),
+                )
+                _require_float_tensor(tensors, f"{cand}post_quant_conv.bias", ((latent_channels,),), optional=True)
+                pqc_prefix = cand
+                break
+        if pqc_prefix is None and arch == "vit3d":
+            raise ValueError("QuantFuncH3VAE: 36L ViT3D checkpoint is missing post_quant_conv.weight")
+
+        has_encoder = "encoder.conv_in.weight" in tensors
+        qc_prefix = None
+        if has_encoder:
+            for k in tensors:
+                if k.startswith("encoder."):
+                    _require_float_tensor(tensors, k)
+            for cand in ("", dec_prefix):
+                k_qc = f"{cand}quant_conv.weight"
+                if k_qc in tensors:
+                    _require_float_tensor(
+                        tensors,
+                        k_qc,
+                        ((2 * latent_channels, 2 * latent_channels, 1, 1, 1), (2 * latent_channels, 2 * latent_channels)),
+                    )
+                    _require_float_tensor(tensors, f"{cand}quant_conv.bias", ((2 * latent_channels,),), optional=True)
+                    qc_prefix = cand
+                    break
+            if qc_prefix is None:
+                raise ValueError("QuantFuncH3VAE: checkpoint has encoder but is missing quant_conv.weight")
+
+        # Validate every .comfy_quant tensor on the SAME open file handle.
+        comfy_quant_map = {}
+        for k, info in tensors.items():
+            if not k.endswith(".comfy_quant"):
+                continue
+            nbytes = info["data_offsets"][1] - info["data_offsets"][0]
+            if nbytes <= 0 or nbytes > _MAX_COMFY_QUANT_BYTES:
+                raise ValueError(
+                    f"QuantFuncH3VAE: .comfy_quant tensor {k!r} size {nbytes} exceeds "
+                    f"limit 1..{_MAX_COMFY_QUANT_BYTES}"
+                )
+            if info["dtype"] not in ("U8", "I8"):
+                raise ValueError(
+                    f"QuantFuncH3VAE: .comfy_quant tensor {k!r} must be U8/I8, got {info['dtype']!r}"
+                )
+            raw_cq = _read_tensor_bytes(fh, data_start, info)
+            try:
+                cq_text = raw_cq.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError(
+                    f"QuantFuncH3VAE: .comfy_quant tensor {k!r} is not valid UTF-8: {exc}"
+                ) from exc
+            cq_obj = _strict_json_loads(cq_text, context=f".comfy_quant ({k})")
+            layer_base = k[: -len(".comfy_quant")]
+            w_info = tensors.get(f"{layer_base}.weight")
+            in_f = w_info["shape"][1] if (w_info is not None and len(w_info["shape"]) == 2) else None
+            comfy_quant_map[layer_base] = _parse_quant_descriptor(cq_obj, layer_base, in_features=in_f)
+
+        v2_quant_map = {}
+        for layer_base, desc in v2_layers.items():
+            w_info = tensors.get(f"{layer_base}.weight")
+            in_f = w_info["shape"][1] if (w_info is not None and len(w_info["shape"]) == 2) else None
+            v2_quant_map[layer_base] = _parse_quant_descriptor(desc, layer_base, in_features=in_f)
+
+        # Validate every block's dense vectors, biases, and linear weights/scales.
+        layer_quants = {}
+        any_int8 = False
+        any_convrot = False
+        detected_gs = 0
+
+        for idx in range(num_layers):
+            bp = f"{block_prefix}{idx}."
+            for vec_name in ("norm1.weight", "norm2.weight", "scale1", "scale2"):
+                _require_float_tensor(tensors, bp + vec_name, ((dim,),))
+            for proj_rel, exp_out, exp_in in (
+                ("attn.to_qkv", 3 * dim, dim),
+                ("attn.to_out", dim, dim),
+                ("ff.w1", 2 * ffn_dim, dim),
+                ("ff.w2", dim, ffn_dim),
+            ):
+                layer_base = bp + proj_rel
+                wk = f"{layer_base}.weight"
+                if wk not in tensors:
+                    raise ValueError(f"QuantFuncH3VAE: missing weight tensor {wk!r}")
+                w_info = tensors[wk]
+                if w_info["shape"] != (exp_out, exp_in):
+                    raise ValueError(
+                        f"QuantFuncH3VAE: weight {wk!r} shape {w_info['shape']!r} != ({exp_out}, {exp_in})"
+                    )
+                _require_float_tensor(tensors, f"{layer_base}.bias", ((exp_out,),), optional=True)
+                w_dtype = w_info["dtype"]
+                if w_dtype == "I8":
+                    any_int8 = True
+                    sk = f"{layer_base}.weight_scale"
+                    if sk not in tensors:
+                        raise ValueError(f"QuantFuncH3VAE: I8 weight {wk!r} is missing {sk!r}")
+                    s_info = tensors[sk]
+                    if s_info["dtype"] not in _SCALE_SAFETENSORS_DTYPES:
+                        raise ValueError(
+                            f"QuantFuncH3VAE: weight_scale {sk!r} must be floating-point, got {s_info['dtype']!r}"
+                        )
+                    if s_info["shape"] not in ((), (1,), (exp_out,), (exp_out, 1)):
+                        raise ValueError(
+                            f"QuantFuncH3VAE: invalid weight_scale shape {s_info['shape']!r} for {wk!r}"
+                        )
+                    if validate_scales:
+                        raw_s = _read_tensor_bytes(fh, data_start, s_info)
+                        _decode_scale_tensor_from_bytes(raw_s, s_info["dtype"], s_info["shape"], sk)
+                    qdesc = comfy_quant_map.get(layer_base) or v2_quant_map.get(layer_base)
+                    if qdesc is None:
+                        qdesc = {"format": "int8_tensorwise", "convrot": False, "convrot_groupsize": 0}
+                    else:
+                        qdesc = _parse_quant_descriptor(qdesc, layer_base, in_features=exp_in)
+                    if qdesc["convrot"]:
+                        any_convrot = True
+                        if detected_gs == 0:
+                            detected_gs = qdesc["convrot_groupsize"]
+                    layer_quants[layer_base] = qdesc
+                elif w_dtype in _DENSE_SAFETENSORS_DTYPES:
+                    if layer_base in comfy_quant_map or layer_base in v2_quant_map:
+                        raise ValueError(
+                            f"QuantFuncH3VAE: dense weight {wk!r} ({w_dtype}) unexpectedly has quantization metadata"
+                        )
+                    layer_quants[layer_base] = None
+                else:
+                    raise ValueError(
+                        f"QuantFuncH3VAE: unsupported weight dtype {w_dtype!r} on {wk!r}"
+                    )
+
+        # Resolve latents_mean / latents_std by priority: tensor > metadata > upstream defaults.
+        if ("latents_mean" in tensors) != ("latents_std" in tensors):
+            raise ValueError(
+                "QuantFuncH3VAE: checkpoint must include both latents_mean and latents_std tensors or neither"
+            )
+        if "latents_mean" in tensors and "latents_std" in tensors:
+            m_info = _require_float_tensor(tensors, "latents_mean")
+            s_info = _require_float_tensor(tensors, "latents_std")
+            dt_map = {"F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16}
+            m_t = torch.frombuffer(
+                bytearray(_read_tensor_bytes(fh, data_start, m_info)),
+                dtype=dt_map[m_info["dtype"]],
+            ).reshape(m_info["shape"]).float()
+            s_t = torch.frombuffer(
+                bytearray(_read_tensor_bytes(fh, data_start, s_info)),
+                dtype=dt_map[s_info["dtype"]],
+            ).reshape(s_info["shape"]).float()
+            latents_mean, latents_std = _validate_latent_stats(m_t, s_t, latent_channels)
+        elif "latents_mean" in meta_cfg and "latents_std" in meta_cfg:
+            latents_mean, latents_std = _validate_latent_stats(
+                meta_cfg["latents_mean"], meta_cfg["latents_std"], latent_channels
+            )
+        elif defaults["latents_mean"] is not None and len(defaults["latents_mean"]) == latent_channels:
+            latents_mean, latents_std = _validate_latent_stats(
+                defaults["latents_mean"], defaults["latents_std"], latent_channels
+            )
+        else:
+            latents_mean = [0.0] * latent_channels
+            latents_std = [1.0] * latent_channels
+
+    if any_int8:
+        quant = "int8_convrot" if any_convrot else "int8_tensorwise"
+    else:
+        quant = "dense"
+
+    encoder_cfg = _infer_encoder_config(tensors, source_cfg, defaults, latent_channels) if has_encoder else None
+
+    return H3VAECheckpointSpec(
+        path=os.fspath(path),
+        arch=arch,
+        decoder_prefix=dec_prefix,
+        block_prefix=block_prefix,
+        num_layers=num_layers,
+        quant=quant,
+        group_size=detected_gs,
+        has_encoder=has_encoder,
+        dim=dim,
+        ffn_dim=ffn_dim,
+        heads=heads,
+        dim_head=dim_head,
+        latent_channels=latent_channels,
+        out_channels=out_channels,
+        vae_ratio=vae_ratio,
+        vae_ratio_t=vae_ratio_t,
+        register_count=register_count,
+        rope_theta=rope_theta,
+        rope_dim_ratio=rope_dim_ratio,
+        eps=eps,
+        post_quant_conv_prefix=pqc_prefix,
+        quant_conv_prefix=qc_prefix,
+        layer_quants=layer_quants,
+        latents_mean=latents_mean,
+        latents_std=latents_std,
+        source_config=source_cfg,
+        encoder_config=encoder_cfg,
+    )
+
+
+# -- INT8 ConvRot linear & fused activation/RoPE primitives -------------------
+
+def regular_orthogonal_matrix(group_size, device=None, dtype=torch.float32):
+    """Build normalized regular orthogonal transform matrix H_g = H_4^(kron log4(g)) / sqrt(g)."""
+    if not _is_power_of_four(group_size):
+        raise ValueError(f"QuantFuncH3VAE: group_size must be a power-of-4 int >= 4, got {group_size!r}")
+    dev = torch.device("cpu") if device is None else torch.device(device)
+    key = (group_size, str(dev), dtype)
+    with _ORTHO_CACHE_LOCK:
+        cached = _ORTHO_CACHE.get(key)
+        if cached is not None:
+            return cached
+    base = torch.tensor(
+        [[1.0, 1.0, 1.0, -1.0],
+         [1.0, 1.0, -1.0, 1.0],
+         [1.0, -1.0, 1.0, 1.0],
+         [-1.0, 1.0, 1.0, 1.0]],
+        dtype=torch.float32,
+        device=dev,
+    )
+    mat = base
+    cur = 4
+    while cur < group_size:
+        mat = torch.kron(mat, base)
+        cur *= 4
+    mat = (mat / math.sqrt(float(group_size))).to(dtype=dtype)
+    with _ORTHO_CACHE_LOCK:
+        if len(_ORTHO_CACHE) >= _GEOM_CACHE_MAX_ENTRIES * 2:
+            _ORTHO_CACHE.pop(next(iter(_ORTHO_CACHE)), None)
+        _ORTHO_CACHE[key] = mat
+    return mat
+
+
+def rotate_activation(x, group_size):
+    """Apply online group-wise regular orthogonal rotation to activation tensor [..., K]."""
+    orig_shape = x.shape
+    k = orig_shape[-1]
+    if k % group_size != 0:
+        raise ValueError(f"QuantFuncH3VAE: features {k} not divisible by group_size {group_size}")
+    h = regular_orthogonal_matrix(group_size, device=x.device, dtype=x.dtype)
+    n_groups = k // group_size
+    return torch.matmul(x.reshape(-1, n_groups, group_size), h).reshape(orig_shape)
+
+
+def _apply_input_act(x, input_act, input_act_weight=None, input_act_eps=0.0):
+    if input_act in (None, "none"):
+        return x
+    if input_act == "rms_norm":
+        if input_act_weight is None:
+            raise ValueError("QuantFuncH3VAE: input_act='rms_norm' requires input_act_weight")
+        w = input_act_weight.to(device=x.device, dtype=x.dtype)
+        if hasattr(F, "rms_norm"):
+            return F.rms_norm(x, (x.shape[-1],), weight=w, eps=float(input_act_eps))
+        xf = x.float()
+        inv = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + float(input_act_eps))
+        return (xf * inv).to(x.dtype) * w
+    if input_act == "swiglu":
+        gate, up = x.chunk(2, dim=-1)
+        return F.silu(gate) * up
+    if input_act == "gelu_tanh":
+        return F.gelu(x, approximate="tanh")
+    raise ValueError(f"QuantFuncH3VAE: unsupported input_act {input_act!r}")
+
+
+def fused_int8_linear(
+    x,
+    weight,
+    weight_scale,
+    bias=None,
+    *,
+    out_dtype=None,
+    convrot=False,
+    convrot_groupsize=256,
+    input_act=None,
+    input_act_weight=None,
+    input_act_eps=0.0,
+    residual=None,
+    residual_scale=None,
+    use_comfy_kitchen=True,
+):
+    """INT8 linear projection with explicit out_dtype, fused CUDA path, and pure PyTorch fallbacks."""
+    if residual is not None and residual_scale is None:
+        raise ValueError("QuantFuncH3VAE: residual requires residual_scale")
+    target_out_dtype = x.dtype if out_dtype is None else out_dtype
+
+    ck = _get_comfy_kitchen() if use_comfy_kitchen else None
+    if (
+        ck is not None
+        and callable(getattr(ck, "int8_linear", None))
+        and _is_cuda_tensor(x)
+        and _cuda_supports_int8_fast(x.device)
+    ):
+        w_arg = weight if weight.device == x.device else weight.to(device=x.device)
+        ws_arg = (
+            weight_scale
+            if (weight_scale.device == x.device and weight_scale.dtype == torch.float32)
+            else weight_scale.to(device=x.device, dtype=torch.float32)
+        )
+        b_arg = (
+            None
+            if bias is None
+            else (
+                bias
+                if (bias.device == x.device and bias.dtype == target_out_dtype)
+                else bias.to(device=x.device, dtype=target_out_dtype)
+            )
+        )
+        iaw_arg = (
+            None
+            if input_act_weight is None
+            else (
+                input_act_weight
+                if (input_act_weight.device == x.device and input_act_weight.dtype == x.dtype)
+                else input_act_weight.to(device=x.device, dtype=x.dtype)
+            )
+        )
+        rs_arg = (
+            None
+            if residual_scale is None
+            else (
+                residual_scale
+                if (residual_scale.device == x.device and residual_scale.dtype == target_out_dtype)
+                else residual_scale.to(device=x.device, dtype=target_out_dtype)
+            )
+        )
+        return ck.int8_linear(
+            x,
+            w_arg,
+            ws_arg,
+            bias=b_arg,
+            out_dtype=target_out_dtype,
+            convrot=convrot,
+            convrot_groupsize=convrot_groupsize,
+            input_act=input_act,
+            input_act_weight=iaw_arg,
+            input_act_eps=input_act_eps,
+            residual=residual,
+            residual_scale=rs_arg,
+        )
+
+    # Pure PyTorch fallback path.
+    x_act = _apply_input_act(x, input_act, input_act_weight, input_act_eps)
+    if convrot:
+        x_act = rotate_activation(x_act, convrot_groupsize)
+
+    orig_shape = x_act.shape
+    x_2d = x_act.reshape(-1, orig_shape[-1])
+    m, k = x_2d.shape
+    n, k_w = weight.shape
+    if k != k_w:
+        raise ValueError(f"QuantFuncH3VAE: inner dim mismatch {k} != {k_w}")
+
+    if (
+        _is_cuda_tensor(x_2d)
+        and m > 0
+        and n % 8 == 0
+        and k % 8 == 0
+        and hasattr(torch, "_int_mm")
+        and _cuda_supports_int8_fast(x_2d.device)
+    ):
+        # Path A: CUDA torch._int_mm with column-major weight.t() view and M<=16 zero-pad to 17.
+        x_scale = x_2d.abs().max(dim=-1, keepdim=True).values.float().clamp_min(1e-30) / 127.0
+        x_q = (x_2d.float() / x_scale).round().clamp(-128.0, 127.0).to(torch.int8)
+        x_q_mm = F.pad(x_q, (0, 0, 0, 17 - m)) if m <= 16 else x_q
+        w_col_major = weight.to(device=x_2d.device).contiguous().t()
+        acc = torch._int_mm(x_q_mm, w_col_major)[:m]
+        ws = weight_scale.to(device=x_2d.device, dtype=torch.float32).reshape(1, -1)
+        out_2d = acc.float() * x_scale * ws
+        if bias is not None:
+            out_2d = out_2d + bias.to(device=x_2d.device, dtype=torch.float32).reshape(1, -1)
+        out = out_2d.to(target_out_dtype).reshape(*orig_shape[:-1], n)
+    else:
+        # Path B: general CPU / non-multiple-of-8 fallback with online dequantization.
+        work_dt = torch.float32 if not _is_cuda_tensor(x_2d) else target_out_dtype
+        ws = weight_scale.to(device=x_2d.device, dtype=torch.float32)
+        if ws.ndim == 1 and ws.numel() == n:
+            ws = ws.unsqueeze(1)
+        w_f = (weight.to(device=x_2d.device, dtype=torch.float32) * ws).to(work_dt)
+        b_f = bias.to(device=x_2d.device, dtype=work_dt) if bias is not None else None
+        out = F.linear(x_2d.to(work_dt), w_f, b_f).to(target_out_dtype).reshape(*orig_shape[:-1], n)
+
+    if residual is not None:
+        res_t = residual.to(device=out.device, dtype=target_out_dtype)
+        rscale_t = residual_scale.to(device=out.device, dtype=target_out_dtype)
+        out = torch.addcmul(res_t, out, rscale_t)
+    return out
+
+
+class Int8ConvRotLinear(nn.Module):
+    """INT8 linear layer locking weight=int8 and weight_scale=float32 across _apply/device casts."""
+
+    def __init__(
+        self,
+        in_features,
+        out_features,
+        bias=True,
+        *,
+        convrot=False,
+        convrot_groupsize=256,
+        dtype=torch.float16,
+    ):
+        super().__init__()
+        self.in_features = int(in_features)
+        self.out_features = int(out_features)
+        self.convrot = bool(convrot)
+        self.convrot_groupsize = int(convrot_groupsize) if self.convrot else 0
+        self.register_buffer(
+            "weight",
+            torch.zeros((self.out_features, self.in_features), dtype=torch.int8),
+        )
+        self.register_buffer(
+            "weight_scale",
+            torch.ones((self.out_features, 1), dtype=torch.float32),
+        )
+        if bias:
+            self.bias = nn.Parameter(torch.zeros(self.out_features, dtype=dtype))
+        else:
+            self.register_parameter("bias", None)
+
+    def _apply(self, fn, recurse=True):
+        probe_dev = self.weight.device if self.weight is not None else torch.device("cpu")
+        target_device = fn(torch.empty(0, dtype=torch.float32, device=probe_dev)).device
+        if self.weight is not None:
+            self._buffers["weight"] = self.weight.to(device=target_device, dtype=torch.int8)
+        if self.weight_scale is not None:
+            self._buffers["weight_scale"] = self.weight_scale.to(
+                device=target_device, dtype=torch.float32
+            )
+        if self.bias is not None:
+            with torch.no_grad():
+                self.bias.data = fn(self.bias.data)
+                if self.bias.grad is not None:
+                    self.bias.grad.data = fn(self.bias.grad.data)
+        return self
+
+    def forward(
+        self,
+        x,
+        *,
+        input_act=None,
+        input_act_weight=None,
+        input_act_eps=0.0,
+        residual=None,
+        residual_scale=None,
+        use_comfy_kitchen=True,
+    ):
+        return fused_int8_linear(
+            x,
+            self.weight,
+            self.weight_scale,
+            self.bias,
+            out_dtype=x.dtype,
+            convrot=self.convrot,
+            convrot_groupsize=self.convrot_groupsize,
+            input_act=input_act,
+            input_act_weight=input_act_weight,
+            input_act_eps=input_act_eps,
+            residual=residual,
+            residual_scale=residual_scale,
+            use_comfy_kitchen=use_comfy_kitchen,
+        )
+
+
+def _apply_split_half_rope_eager(x, freqs_cis, rot_dim):
+    head_dim = x.shape[-1]
+    rot = head_dim if not rot_dim else int(rot_dim)
+    half = rot // 2
+    x_rot = x[..., :rot].float()
+    x0 = x_rot[..., :half]
+    x1 = x_rot[..., half:]
+    fc = freqs_cis.to(device=x.device, dtype=torch.float32)
+    y0 = x0 * fc[..., 0, 0] + x1 * fc[..., 0, 1]
+    y1 = x0 * fc[..., 1, 0] + x1 * fc[..., 1, 1]
+    if rot < head_dim:
+        return torch.cat([y0.to(x.dtype), y1.to(x.dtype), x[..., rot:]], dim=-1)
+    return torch.cat([y0.to(x.dtype), y1.to(x.dtype)], dim=-1)
+
+
+def fused_rms_rope_split_half(
+    q,
+    k,
+    freqs_cis,
+    qk_scale,
+    *,
+    eps=1e-5,
+    rot_dim=0,
+    inplace=True,
+    use_comfy_kitchen=True,
+):
+    """Apply per-head rms_norm + partial split-half RoPE to packed Q and K [B, S, H, D]."""
+    ck = _get_comfy_kitchen() if use_comfy_kitchen else None
+    scale_d = qk_scale.to(device=q.device, dtype=q.dtype)
+    if ck is not None:
+        fn = (
+            getattr(ck, "rms_rope_split_half_", None)
+            if (inplace and not torch.is_grad_enabled())
+            else getattr(ck, "rms_rope_split_half", None)
+        )
+        if callable(fn):
+            return fn(q, k, freqs_cis, scale_d, epsilon=float(eps), rot_dim=int(rot_dim))
+
+    q_norm = _apply_input_act(q, "rms_norm", scale_d, eps)
+    k_norm = _apply_input_act(k, "rms_norm", scale_d, eps)
+    q_out = _apply_split_half_rope_eager(q_norm, freqs_cis, rot_dim)
+    k_out = _apply_split_half_rope_eager(k_norm, freqs_cis, rot_dim)
+    if inplace and not torch.is_grad_enabled():
+        q.copy_(q_out)
+        k.copy_(k_out)
+        return q, k
+    return q_out, k_out
+
+
+# -- Sol 3D shifted-window geometry & periodic 3D RoPE LUT --------------------
+
+class SolAttnBucket:
+    def __init__(self, query_length, key_length, q_idx, k_idx):
+        self.query_length = int(query_length)
+        self.key_length = int(key_length)
+        self.sequences = int(q_idx.shape[0])
+        self.q_idx = q_idx
+        self.k_idx = k_idx
+
+
+class SolWindowPlan:
+    def __init__(self, t, h, w, globals_per_block, pixels, num_globals, rows, local_buckets, global_buckets):
+        self.t = int(t)
+        self.h = int(h)
+        self.w = int(w)
+        self.globals_per_block = int(globals_per_block)
+        self.pixels = int(pixels)
+        self.num_globals = int(num_globals)
+        self.rows = int(rows)
+        self.local = local_buckets
+        self.global_buckets = global_buckets
+
+
+def build_shifted_window_3d_plan(
+    t,
+    h,
+    w,
+    *,
+    window_time=5,
+    window_spatial=16,
+    time_shift=2,
+    globals_per_block=5,
+):
+    """Build exact 24L Sol 3D shifted-window local & global attention buckets (cached LRU)."""
+    t, h, w = int(t), int(h), int(w)
+    window_time, window_spatial = int(window_time), int(window_spatial)
+    time_shift, globals_per_block = int(time_shift), int(globals_per_block)
+    if t <= 0 or h <= 0 or w <= 0 or globals_per_block <= 0:
+        raise ValueError("QuantFuncH3VAE: T, H, W, and globals_per_block must be positive")
+
+    key = (t, h, w, window_time, window_spatial, time_shift, globals_per_block)
+    with _GEOM_CACHE_LOCK:
+        hit = _GEOM_CACHE.get(key)
+        if hit is not None:
+            _GEOM_CACHE.move_to_end(key)
+            return hit
+
+    hw = h * w
+    n_pixels = t * hw
+    nb = (t + window_time - 1) // window_time
+    n_globals = nb * globals_per_block
+    rows = n_pixels + n_globals
+
+    def _finish_buckets(bucket_map, sort_desc):
+        items = []
+        for (sq, sk), (q_list, k_list) in bucket_map.items():
+            q_t = torch.tensor(q_list, dtype=torch.long)
+            k_t = torch.tensor(k_list, dtype=torch.long)
+            items.append(SolAttnBucket(sq, sk, q_t, k_t))
+        if sort_desc:
+            items.sort(key=lambda b: (b.query_length * b.key_length, b.query_length, b.key_length), reverse=True)
+        return tuple(items)
+
+    local_by_parity = []
+    for parity in (0, 1):
+        s = (window_spatial // 2) if parity else 0
+        st = time_shift if parity else 0
+        nt = (t + st + window_time - 1) // window_time
+        nh = (h + s + window_spatial - 1) // window_spatial
+        nw = (w + s + window_spatial - 1) // window_spatial
+        bm = {}
+        for tw in range(nt):
+            t0 = max(0, tw * window_time - st)
+            t1 = min(t, (tw + 1) * window_time - st)
+            if t0 >= t1:
+                continue
+            b0 = t0 // window_time
+            b1 = (t1 - 1) // window_time
+            g_tail = [
+                n_pixels + b * globals_per_block + j
+                for b in range(b0, b1 + 1)
+                for j in range(globals_per_block)
+            ]
+            for yw in range(nh):
+                y0 = max(0, yw * window_spatial - s)
+                y1 = min(h, (yw + 1) * window_spatial - s)
+                if y0 >= y1:
+                    continue
+                for xw in range(nw):
+                    x0 = max(0, xw * window_spatial - s)
+                    x1 = min(w, (xw + 1) * window_spatial - s)
+                    if x0 >= x1:
+                        continue
+                    q_seq = [
+                        (tt * h + yy) * w + xx
+                        for tt in range(t0, t1)
+                        for yy in range(y0, y1)
+                        for xx in range(x0, x1)
+                    ]
+                    k_seq = q_seq + g_tail
+                    entry = bm.setdefault((len(q_seq), len(k_seq)), ([], []))
+                    entry[0].append(q_seq)
+                    entry[1].append(k_seq)
+        local_by_parity.append(_finish_buckets(bm, sort_desc=True))
+
+    gbm = {}
+    for b in range(nb):
+        q_seq = [n_pixels + b * globals_per_block + j for j in range(globals_per_block)]
+        first = b * window_time * hw
+        last = min((b + 1) * window_time, t) * hw
+        k_seq = list(range(first, last)) + q_seq
+        entry = gbm.setdefault((len(q_seq), len(k_seq)), ([], []))
+        entry[0].append(q_seq)
+        entry[1].append(k_seq)
+    global_buckets = _finish_buckets(gbm, sort_desc=False)
+
+    plan = SolWindowPlan(
+        t, h, w, globals_per_block, n_pixels, n_globals, rows,
+        tuple(local_by_parity), global_buckets,
+    )
+    with _GEOM_CACHE_LOCK:
+        if len(_GEOM_CACHE) >= _GEOM_CACHE_MAX_ENTRIES:
+            _GEOM_CACHE.popitem(last=False)
+        _GEOM_CACHE[key] = plan
+    return plan
+
+
+def _get_periodic_3d_rope_base_lut(window_time, window_spatial, rot_dim, rope_theta, device, dtype):
+    dev = torch.device(device)
+    key = (int(window_time), int(window_spatial), int(rot_dim), float(rope_theta), str(dev), dtype)
+    with _ROPE_LUT_CACHE_LOCK:
+        hit = _ROPE_LUT_CACHE.get(key)
+        if hit is not None:
+            return hit
+
+    freq_dim = rot_dim // 6
+    inv_freq = 1.0 / (float(rope_theta) ** (torch.arange(freq_dim, dtype=torch.float64) / float(freq_dim)))
+    c_t = ((torch.arange(window_time, dtype=torch.float64) + 0.5) / float(window_time)) * 2.0 - 1.0
+    c_y = ((torch.arange(window_spatial, dtype=torch.float64) + 0.5) / float(window_spatial)) * 2.0 - 1.0
+    c_x = ((torch.arange(window_spatial, dtype=torch.float64) + 0.5) / float(window_spatial)) * 2.0 - 1.0
+    grid = torch.stack(torch.meshgrid(c_t, c_y, c_x, indexing="ij"), dim=-1).reshape(-1, 3)
+    angles = (2.0 * math.pi) * grid[:, :, None] * inv_freq[None, None, :]
+    angles = angles.reshape(grid.shape[0], -1)
+    c = torch.cos(angles).to(torch.float32)
+    s = torch.sin(angles).to(torch.float32)
+    lut = torch.stack([c, -s, s, c], dim=-1).reshape(grid.shape[0], 1, rot_dim // 2, 2, 2)
+    lut = lut.to(device=dev, dtype=dtype)
+
+    with _ROPE_LUT_CACHE_LOCK:
+        if len(_ROPE_LUT_CACHE) >= _GEOM_CACHE_MAX_ENTRIES * 2:
+            _ROPE_LUT_CACHE.pop(next(iter(_ROPE_LUT_CACHE)), None)
+        _ROPE_LUT_CACHE[key] = lut
+    return lut
+
+
+def build_periodic_3d_rope_table(
+    t,
+    h,
+    w,
+    *,
+    window_time=5,
+    window_spatial=16,
+    time_shift=2,
+    rot_dim=48,
+    rope_theta=100.0,
+    parity=0,
+    t_global_offset=0,
+    num_globals=0,
+    device=None,
+    dtype=torch.float32,
+):
+    """Build [1, T*H*W + num_globals, 1, rot_dim//2, 2, 2] periodic 3D RoPE table with identity globals."""
+    dev = torch.device("cpu") if device is None else torch.device(device)
+    base_lut = _get_periodic_3d_rope_base_lut(window_time, window_spatial, rot_dim, rope_theta, dev, dtype)
+    s = (window_spatial // 2) if parity else 0
+    st = time_shift if parity else 0
+    tm = (torch.arange(t, device=dev, dtype=torch.long) + int(t_global_offset) + st) % window_time
+    ym = (torch.arange(h, device=dev, dtype=torch.long) + s) % window_spatial
+    xm = (torch.arange(w, device=dev, dtype=torch.long) + s) % window_spatial
+    lut_idx = ((tm[:, None, None] * window_spatial + ym[None, :, None]) * window_spatial + xm[None, None, :]).reshape(-1)
+    freqs_pix = base_lut.index_select(0, lut_idx)
+    if num_globals > 0:
+        eye = torch.eye(2, device=dev, dtype=dtype).view(1, 1, 1, 2, 2).expand(
+            int(num_globals), 1, rot_dim // 2, 2, 2
+        )
+        freqs = torch.cat([freqs_pix, eye], dim=0)
+    else:
+        freqs = freqs_pix
+    return freqs.unsqueeze(0)
+
+
+# -- Memory-adaptive planners & strictly monotonic OOM backoff ----------------
+
+def plan_ffn_chunk_rows(free_vram, rows, dim, ffn_dim, dtype, batch_size=1):
+    """Choose row-chunk slice size keeping FFN temporary peak bounded while feeding Tensor Cores."""
+    rows = max(1, int(rows))
+    eb = _torch_dtype_size(dtype)
+    bytes_per_row = max(1, int(batch_size) * (2 * int(ffn_dim) * eb + int(ffn_dim) + int(dim) * eb))
+    if free_vram is None or free_vram <= 0:
+        cap = min(_MAX_FFN_CHUNK_ROWS, max(_MIN_FFN_CHUNK_ROWS, 8192))
+        return min(rows, cap)
+    ffn_budget = min(512 * 1024 * 1024, max(bytes_per_row, int(free_vram * 0.25)))
+    raw = int(ffn_budget // bytes_per_row)
+    clamped = max(_MIN_FFN_CHUNK_ROWS, min(_MAX_FFN_CHUNK_ROWS, raw))
+    aligned = (clamped // 256) * 256 if clamped >= 256 else clamped
+    return max(1, min(rows, max(_MIN_FFN_CHUNK_ROWS, aligned)))
+
+
+def plan_adaptive_temporal_chunk(
+    free_vram,
+    total_vram,
+    batch_size,
+    t_lat,
+    h_lat,
+    w_lat,
+    dim,
+    ffn_dim,
+    dtype,
+    *,
+    time_block=5,
+    globals_per_block=5,
+):
+    """Plan initial temporal chunk length chunk_t aligned to time_block when memory-bounded."""
+    t_lat = max(1, int(t_lat))
+    if free_vram is None:
+        return t_lat
+    eb = _torch_dtype_size(dtype)
+    n_rows = max(1, int(t_lat) * int(h_lat) * int(w_lat))
+    chunk_rows = plan_ffn_chunk_rows(free_vram, n_rows, dim, ffn_dim, dtype, batch_size=batch_size)
+    m_ffn = int(batch_size) * chunk_rows * (2 * int(ffn_dim) * eb + int(ffn_dim) + int(dim) * eb)
+    nb_full = (t_lat + time_block - 1) // time_block
+    m_seq_full = int(
+        int(batch_size) * (t_lat * int(h_lat) * int(w_lat) + nb_full * int(globals_per_block))
+        * int(dim) * eb * 6.5
+    )
+    headroom = min(
+        _VRAM_HEADROOM_MAX_BYTES,
+        max(_VRAM_HEADROOM_MIN_BYTES, int((total_vram or 0) * 0.12)),
+    )
+    budget = int(max(0, int(free_vram) - headroom) * _VRAM_BUDGET_FRAC)
+    if m_seq_full + m_ffn <= budget:
+        return t_lat
+    raw_t = int(t_lat * max(0, budget - m_ffn) // max(1, m_seq_full))
+    if raw_t >= time_block:
+        return min(t_lat, (raw_t // time_block) * time_block)
+    return max(1, min(t_lat, raw_t))
+
+
+def next_oom_temporal_chunk(cur, time_block=5):
+    """Strictly monotonic OOM temporal backoff: cur > time_block -> aligned half >= time_block; <= time_block -> 1."""
+    cur = int(cur)
+    time_block = int(time_block)
+    if cur <= 1:
+        return 1
+    if time_block <= 1:
+        return max(1, cur // 2)
+    if cur > time_block:
+        aligned = ((cur // 2) // time_block) * time_block
+        return max(time_block, aligned)
+    return 1
+
+
+def plan_adaptive_tile_batch(
+    free_vram,
+    total_vram,
+    batch_size,
+    seq_len_tile,
+    dim,
+    ffn_dim,
+    dtype,
+    *,
+    max_tile_batch=_MAX_TILE_BATCH,
+):
+    """Plan L2-friendly adaptive tile batch size for 36L 2D+T batch tile decode."""
+    cap = max(1, int(max_tile_batch))
+    # Cap multi-frame clips (seq_len_tile >= 1000, e.g. T_clip >= 5 at 16x16) to <= 8 tiles
+    # so 36L stays L2-warm and peak VRAM stays bounded on 480p/768p video.
+    eff_cap = min(cap, 8) if int(seq_len_tile) >= 1000 else cap
+    if free_vram is None:
+        return min(eff_cap, 16)
+    eb = _torch_dtype_size(dtype)
+    bytes_per_tile = max(
+        1,
+        int(int(batch_size) * int(seq_len_tile) * (22 * int(dim) * eb + 1.5 * int(ffn_dim))),
+    )
+    headroom = min(
+        _VRAM_HEADROOM_MAX_BYTES,
+        max(_VRAM_HEADROOM_MIN_BYTES, int((total_vram or 0) * 0.12)),
+    )
+    budget = int(max(0, int(free_vram) - headroom) * _VRAM_BUDGET_FRAC)
+    return max(1, min(eff_cap, int(budget // bytes_per_tile)))
+
+
+def _split_axis_with_zero_overlap_guard(input_len, tile_size, overlap_min, unit=1):
+    """Split axis of length input_len into unit-aligned tiles; overlap_min==0 yields exact non-overlapping slices."""
+    unit = max(1, int(unit))
+    input_len = int(input_len)
+    if input_len <= 0 or (unit > 1 and input_len % unit != 0):
+        raise ValueError(
+            f"QuantFuncH3VAE: spatial dimension {input_len} must be a positive multiple of {unit}"
+        )
+    if unit > 1:
+        tile_size = max(unit, (int(tile_size) // unit) * unit)
+        ov_min = (max(0, int(overlap_min)) // unit) * unit
+    else:
+        tile_size = max(1, int(tile_size))
+        ov_min = max(0, int(overlap_min))
+    if tile_size >= input_len:
+        return [0], [input_len], []
+    ov_min = min(ov_min, tile_size - unit)
+    if ov_min == 0:
+        starts = list(range(0, input_len, tile_size))
+        lens = [min(tile_size, input_len - s) for s in starts]
+        return starts, lens, [0] * max(0, len(starts) - 1)
+    n = math.ceil(input_len / tile_size)
+    while True:
+        overlaps = [ov_min] * (n - 1)
+        remaining = tile_size * n - sum(overlaps) - input_len
+        if remaining < 0:
+            n += 1
+        else:
+            break
+    rem_units = remaining // unit
+    for i in range(rem_units):
+        overlaps[i % (n - 1)] += unit
+    starts = [0]
+    for i in range(n - 1):
+        starts.append(starts[-1] + tile_size - overlaps[i])
+    return starts, [tile_size] * n, overlaps
+
+
+def _blend_tiles_linear(a, b, blend_extent, dim):
+    blend_extent = min(a.shape[dim], b.shape[dim], int(blend_extent))
+    if blend_extent <= 0:
+        return b
+    pos = torch.arange(blend_extent, device=b.device, dtype=torch.float32)
+    wa = (1.0 - pos / float(blend_extent)).to(b.dtype)
+    wb = (pos / float(blend_extent)).to(b.dtype)
+    shape = [1] * a.ndim
+    shape[dim] = blend_extent
+    wa = wa.view(shape)
+    wb = wb.view(shape)
+    sa = [slice(None)] * a.ndim
+    sa[dim] = slice(-blend_extent, None)
+    sb = [slice(None)] * b.ndim
+    sb[dim] = slice(0, blend_extent)
+    blended = a[tuple(sa)] * wa + b[tuple(sb)] * wb
+    if blend_extent < b.shape[dim]:
+        sb_rest = [slice(None)] * b.ndim
+        sb_rest[dim] = slice(blend_extent, None)
+        return torch.cat([blended, b[tuple(sb_rest)]], dim=dim)
+    return blended
+
+
+def _stitch_2d_tile_grid(tiles_2d, y_idx, y_len, y_overlap, x_idx, x_len, x_overlap, height, width):
+    """Stitch 2D grid of decoded/encoded tiles with explicit ov > 0 guards and full-canvas verification."""
+    canvas = None
+    strip = None
+    out_y = 0
+    ny = len(y_idx)
+    nx = len(x_idx)
+    for i in range(ny):
+        new_strip = None
+        left_tail = None
+        out_x = 0
+        tile_h = 0
+        ov_up = y_overlap[i - 1] if i > 0 else 0
+        ov_down = y_overlap[i] if i < ny - 1 else 0
+        for j in range(nx):
+            tile = tiles_2d[i][j]
+            ov_left = x_overlap[j - 1] if j > 0 else 0
+            ov_right = x_overlap[j] if j < nx - 1 else 0
+            if i > 0 and ov_up > 0:
+                tile = _blend_tiles_linear(
+                    strip[..., :, x_idx[j] : x_idx[j] + x_len[j]], tile, ov_up, dim=-2
+                )
+            if j > 0 and ov_left > 0:
+                tile = _blend_tiles_linear(left_tail, tile, ov_left, dim=-1)
+            if j < nx - 1 and ov_right > 0:
+                left_tail = tile[..., :, -ov_right:].clone()
+                tile = tile[..., :, :-ov_right]
+            else:
+                left_tail = None
+            if canvas is None:
+                canvas = torch.empty(*tile.shape[:-2], height, width, dtype=tile.dtype, device=tile.device)
+            if i < ny - 1 and ov_down > 0:
+                if new_strip is None:
+                    new_strip = torch.empty(
+                        *tile.shape[:-2], ov_down, width, dtype=tile.dtype, device=tile.device
+                    )
+                new_strip[..., :, out_x : out_x + tile.shape[-1]] = tile[..., -ov_down:, :]
+                tile = tile[..., :-ov_down, :]
+            canvas[..., out_y : out_y + tile.shape[-2], out_x : out_x + tile.shape[-1]].copy_(tile)
+            tile_h = tile.shape[-2]
+            out_x += tile.shape[-1]
+            del tile
+        if out_x != width:
+            raise ValueError(
+                f"QuantFuncH3VAE: stitched tile row width {out_x} != expected canvas width {width}"
+            )
+        strip = new_strip
+        out_y += tile_h
+    if out_y != height:
+        raise ValueError(
+            f"QuantFuncH3VAE: stitched tile height {out_y} != expected canvas height {height}"
+        )
+    return canvas
+
+
+# -- Shared linear slot, decoder core, _apply guard, and encoder helpers ------
+
+def _make_linear_slot(in_f, out_f, bias, qdesc, dtype):
+    if qdesc is not None:
+        return Int8ConvRotLinear(
+            in_f,
+            out_f,
+            bias=bias,
+            convrot=qdesc["convrot"],
+            convrot_groupsize=qdesc["convrot_groupsize"],
+            dtype=dtype,
+        )
+    return nn.Linear(in_f, out_f, bias=bias, dtype=dtype)
+
+
+def _call_linear_slot(
+    mod,
+    x,
+    *,
+    input_act=None,
+    input_act_weight=None,
+    input_act_eps=0.0,
+    residual=None,
+    residual_scale=None,
+):
+    if isinstance(mod, Int8ConvRotLinear):
+        return mod(
+            x,
+            input_act=input_act,
+            input_act_weight=input_act_weight,
+            input_act_eps=input_act_eps,
+            residual=residual,
+            residual_scale=residual_scale,
+        )
+    x_in = _apply_input_act(x, input_act, input_act_weight, input_act_eps)
+    out = F.linear(
+        x_in,
+        mod.weight.to(device=x_in.device, dtype=x_in.dtype),
+        None if mod.bias is None else mod.bias.to(device=x_in.device, dtype=x_in.dtype),
+    )
+    if residual is not None:
+        out = torch.addcmul(
+            residual.to(device=out.device, dtype=out.dtype),
+            out,
+            residual_scale.to(device=out.device, dtype=out.dtype),
+        )
+    return out
+
+
+class _H3DecoderBlock(nn.Module):
+    """Unified ViT3D / Sol block with Int8ConvRotLinear or dense nn.Linear slots."""
+
+    def __init__(self, dim, ffn_dim, heads, dim_head, eps, block_qdescs, has_biases, dtype):
+        super().__init__()
+        self.dim = int(dim)
+        self.ffn_dim = int(ffn_dim)
+        self.heads = int(heads)
+        self.dim_head = int(dim_head)
+        self.eps = float(eps)
+        self.is_int8 = any(q is not None for q in block_qdescs.values())
+
+        self.norm1 = nn.Module()
+        self.norm1.weight = nn.Parameter(torch.ones(self.dim, dtype=dtype))
+        self.norm2 = nn.Module()
+        self.norm2.weight = nn.Parameter(torch.ones(self.dim, dtype=dtype))
+        self.scale1 = nn.Parameter(torch.ones(self.dim, dtype=dtype))
+        self.scale2 = nn.Parameter(torch.ones(self.dim, dtype=dtype))
+
+        self.to_qkv = _make_linear_slot(
+            self.dim, 3 * self.dim, has_biases["attn.to_qkv"], block_qdescs["attn.to_qkv"], dtype
+        )
+        self.to_out = _make_linear_slot(
+            self.dim, self.dim, has_biases["attn.to_out"], block_qdescs["attn.to_out"], dtype
+        )
+        self.ff_w1 = _make_linear_slot(
+            self.dim, 2 * self.ffn_dim, has_biases["ff.w1"], block_qdescs["ff.w1"], dtype
+        )
+        self.ff_w2 = _make_linear_slot(
+            self.ffn_dim, self.dim, has_biases["ff.w2"], block_qdescs["ff.w2"], dtype
+        )
+
+
+def _load_linear_slot_from_sd(mod, sd, layer_base, target_dtype):
+    wk = f"{layer_base}.weight"
+    bk = f"{layer_base}.bias"
+    w = sd[wk]
+    if isinstance(mod, Int8ConvRotLinear):
+        sk = f"{layer_base}.weight_scale"
+        s = sd[sk].float()
+        if not bool(torch.isfinite(s).all()) or not bool((s > 0).all()):
+            raise ValueError(f"QuantFuncH3VAE: non-positive or non-finite weight_scale on {sk!r}")
+        if s.ndim == 0 or s.numel() == 1:
+            s = s.reshape(1, 1).expand(mod.out_features, 1).contiguous()
+        elif s.ndim == 1 and s.numel() == mod.out_features:
+            s = s.reshape(mod.out_features, 1).contiguous()
+        elif s.shape == (mod.out_features, 1):
+            s = s.contiguous()
+        else:
+            raise ValueError(f"QuantFuncH3VAE: invalid weight_scale shape {tuple(s.shape)} on {sk!r}")
+        mod._buffers["weight"] = w.to(dtype=torch.int8).contiguous()
+        mod._buffers["weight_scale"] = s.to(dtype=torch.float32)
+    else:
+        with torch.no_grad():
+            mod.weight.data = w.to(dtype=target_dtype).contiguous()
+    if bk in sd:
+        if mod.bias is None:
+            mod.bias = nn.Parameter(sd[bk].to(dtype=target_dtype).contiguous())
+        else:
+            with torch.no_grad():
+                mod.bias.data = sd[bk].to(dtype=target_dtype).contiguous()
+    else:
+        mod.register_parameter("bias", None)
+
+
+def _load_conv3d_1x1_from_sd(conv, sd, prefix, name, target_dtype):
+    w = sd[f"{prefix}{name}.weight"]
+    if w.ndim == 2:
+        w = w.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
+    with torch.no_grad():
+        conv.weight.data = w.to(dtype=target_dtype).contiguous()
+    bk = f"{prefix}{name}.bias"
+    if bk in sd:
+        if conv.bias is None:
+            conv.bias = nn.Parameter(sd[bk].to(dtype=target_dtype).contiguous())
+        else:
+            with torch.no_grad():
+                conv.bias.data = sd[bk].to(dtype=target_dtype).contiguous()
+    else:
+        # Never retain uninitialized torch.empty bias when optional bias is omitted.
+        conv.register_parameter("bias", None)
+
+
+def _check_proj_out_fp16_safety(proj_w, proj_b, target_dtype):
+    if not bool(torch.isfinite(proj_w).all()):
+        raise ValueError("QuantFuncH3VAE: proj_out.weight contains non-finite values")
+    if proj_b is not None and not bool(torch.isfinite(proj_b).all()):
+        raise ValueError("QuantFuncH3VAE: proj_out.bias contains non-finite values")
+    if target_dtype != torch.float16:
+        return False
+    max_w = float(proj_w.float().abs().max().item()) if proj_w.numel() > 0 else 0.0
+    max_b = float(proj_b.float().abs().max().item()) if (proj_b is not None and proj_b.numel() > 0) else 0.0
+    return max(max_w, max_b) > 60000.0
+
+
+def _build_and_load_decoder_core(spec, target_dtype, sd):
+    """Shared decoder module builder & weight loader for both 24L Sol and 36L ViT3D."""
+    dim = int(spec.dim)
+    ffn_dim = int(spec.ffn_dim)
+    heads = int(spec.heads)
+    dim_head = int(spec.dim_head)
+    eps = float(spec.eps)
+    dp = spec.decoder_prefix
+
+    has_xe_b = f"{dp}x_embedder.bias" in sd
+    x_embedder = nn.Linear(spec.latent_channels, dim, bias=has_xe_b, dtype=target_dtype)
+    with torch.no_grad():
+        x_embedder.weight.data = sd[f"{dp}x_embedder.weight"].to(dtype=target_dtype).contiguous()
+        if has_xe_b:
+            x_embedder.bias.data = sd[f"{dp}x_embedder.bias"].to(dtype=target_dtype).contiguous()
+
+    reg_k = f"{dp}register_tokens"
+    if spec.register_count > 0 and reg_k in sd:
+        rt = sd[reg_k].to(dtype=target_dtype).contiguous()
+        if rt.ndim == 2:
+            rt = rt.unsqueeze(0)
+        register_tokens = nn.Parameter(rt)
+    else:
+        register_tokens = None
+
+    blocks = []
+    for idx in range(spec.num_layers):
+        bp = f"{spec.block_prefix}{idx}."
+        bq = {
+            rel: spec.layer_quants[bp + rel]
+            for rel in ("attn.to_qkv", "attn.to_out", "ff.w1", "ff.w2")
+        }
+        hb = {
+            rel: (f"{bp}{rel}.bias" in sd)
+            for rel in ("attn.to_qkv", "attn.to_out", "ff.w1", "ff.w2")
+        }
+        blk = _H3DecoderBlock(dim, ffn_dim, heads, dim_head, eps, bq, hb, target_dtype)
+        with torch.no_grad():
+            blk.norm1.weight.data = sd[f"{bp}norm1.weight"].to(dtype=target_dtype).contiguous()
+            blk.norm2.weight.data = sd[f"{bp}norm2.weight"].to(dtype=target_dtype).contiguous()
+            blk.scale1.data = sd[f"{bp}scale1"].to(dtype=target_dtype).contiguous()
+            blk.scale2.data = sd[f"{bp}scale2"].to(dtype=target_dtype).contiguous()
+        _load_linear_slot_from_sd(blk.to_qkv, sd, f"{bp}attn.to_qkv", target_dtype)
+        _load_linear_slot_from_sd(blk.to_out, sd, f"{bp}attn.to_out", target_dtype)
+        _load_linear_slot_from_sd(blk.ff_w1, sd, f"{bp}ff.w1", target_dtype)
+        _load_linear_slot_from_sd(blk.ff_w2, sd, f"{bp}ff.w2", target_dtype)
+        blocks.append(blk)
+    blocks_list = nn.ModuleList(blocks)
+
+    has_no_b = f"{dp}norm_out.bias" in sd
+    norm_out = nn.LayerNorm(dim, eps=eps, elementwise_affine=True, bias=has_no_b, dtype=target_dtype)
+    with torch.no_grad():
+        norm_out.weight.data = sd[f"{dp}norm_out.weight"].to(dtype=target_dtype).contiguous()
+        if has_no_b and norm_out.bias is not None:
+            norm_out.bias.data = sd[f"{dp}norm_out.bias"].to(dtype=target_dtype).contiguous()
+
+    proj_w = sd[f"{dp}proj_out.weight"]
+    proj_b = sd.get(f"{dp}proj_out.bias")
+    proj_out_fp32 = _check_proj_out_fp16_safety(proj_w, proj_b, target_dtype)
+    proj_dt = torch.float32 if proj_out_fp32 else target_dtype
+    out_proj_dim = int(spec.out_channels) * int(spec.vae_ratio_t) * int(spec.vae_ratio) * int(spec.vae_ratio)
+    proj_out = nn.Linear(dim, out_proj_dim, bias=(proj_b is not None), dtype=proj_dt)
+    with torch.no_grad():
+        proj_out.weight.data = proj_w.to(dtype=proj_dt).contiguous()
+        if proj_b is not None:
+            proj_out.bias.data = proj_b.to(dtype=proj_dt).contiguous()
+
+    return x_embedder, register_tokens, blocks_list, norm_out, proj_out, proj_out_fp32
+
+
+def _apply_with_fp32_guard(module, super_apply_fn, fn, recurse, proj_out_mod):
+    """Shared _apply implementation protecting FP32 norm/stat buffers and FP32-locked proj_out."""
+    protected = ("latents_mean", "latents_std", "pixel_mean", "pixel_std")
+    saved = {k: module._buffers[k] for k in protected if module._buffers.get(k) is not None}
+    probe_dev = next((b.device for b in saved.values()), torch.device("cpu"))
+    target_device = fn(torch.empty(0, dtype=torch.float32, device=probe_dev)).device
+    proj_saved = None
+    if getattr(module, "_proj_out_fp32", False) and proj_out_mod is not None:
+        proj_saved = (
+            proj_out_mod.weight.data.clone(),
+            None if proj_out_mod.bias is None else proj_out_mod.bias.data.clone(),
+        )
+    super_apply_fn(fn, recurse=recurse)
+    for k, buf in saved.items():
+        module._buffers[k] = buf.to(device=target_device, dtype=torch.float32)
+    if proj_saved is not None:
+        pw, pb = proj_saved
+        with torch.no_grad():
+            proj_out_mod.weight.data = pw.to(device=target_device, dtype=torch.float32)
+            if pb is not None and proj_out_mod.bias is not None:
+                proj_out_mod.bias.data = pb.to(device=target_device, dtype=torch.float32)
+    return module
+
+
+def _build_upstream_encoder(encoder_cfg, target_dtype):
+    from comfy.ldm.minimax.vae import EncoderFCN3D  # noqa: PLC0415
+    enc = EncoderFCN3D(
+        ch=int(encoder_cfg["ch"]),
+        ch_mult=list(encoder_cfg["ch_mult"]),
+        space_down=list(encoder_cfg["space_down"]),
+        time_down=list(encoder_cfg["time_down"]),
+        num_res_blocks=encoder_cfg["num_res_blocks"],
+        in_channels=int(encoder_cfg["in_channels"]),
+        z_channels=int(encoder_cfg["z_channels"]),
+        double_z=True,
+    )
+    return enc.to(dtype=target_dtype)
+
+
+def _load_encoder_state(encoder, sd, target_dtype):
+    enc_sd = {
+        k[len("encoder."):]: v.to(dtype=target_dtype).contiguous()
+        for k, v in sd.items()
+        if k.startswith("encoder.")
+    }
+    missing, unexpected = encoder.load_state_dict(enc_sd, strict=True)
+    if missing or unexpected:
+        raise ValueError(
+            f"QuantFuncH3VAE: encoder state_dict mismatch missing={missing[:4]} unexpected={unexpected[:4]}"
+        )
+
+
+def _validate_finite_tensor(tensor, name):
+    if not isinstance(tensor, torch.Tensor) or not tensor.is_floating_point():
+        raise ValueError(f"QuantFuncH3VAE: {name} must be a floating-point torch.Tensor")
+    if not bool(torch.isfinite(tensor).all()):
+        raise ValueError(f"QuantFuncH3VAE: {name} contains NaN or Inf values")
+
+
+def _encode_moments_safe(encoder, quant_conv, x):
+    """Run EncoderFCN3D + quant_conv with lossless FP32 execution for CPU bfloat16."""
+    if x.device.type == "cpu" and (
+        x.dtype == torch.bfloat16 or quant_conv.weight.dtype == torch.bfloat16
+    ):
+        # PyTorch CPU backend rejects cudnn_convolution on BFloat16 inside CausalConv3d;
+        # bf16 -> fp32 -> bf16 is bit-exact and keeps CPU dtype="bf16" encode working cleanly.
+        orig_dtypes = {p: p.dtype for p in encoder.parameters()}
+        try:
+            encoder.float()
+            h = encoder(x.float())
+            qw = quant_conv.weight.to(device=h.device, dtype=torch.float32)
+            qb = None if quant_conv.bias is None else quant_conv.bias.to(device=h.device, dtype=torch.float32)
+            return F.conv3d(h, qw, qb)
+        finally:
+            with torch.no_grad():
+                for p, dt in orig_dtypes.items():
+                    if p.dtype != dt:
+                        p.data = p.data.to(dtype=dt)
+    h = encoder(x)
+    qw = quant_conv.weight.to(device=h.device, dtype=h.dtype)
+    qb = None if quant_conv.bias is None else quant_conv.bias.to(device=h.device, dtype=h.dtype)
+    return F.conv3d(h, qw, qb)
+
+
+def _encode_video_or_tiled(module, x, *, device=None, tile_x=None, tile_y=None, overlap=None):
+    """Shared encoder path for both Sol and 36L (4D/5D, T=1/video, aligned tiled encode, CPU bf16)."""
+    if not module.has_encoder or module.encoder is None or module.quant_conv is None:
+        raise RuntimeError(
+            "QuantFuncH3VAE: loaded VAE checkpoint is decoder-only and does not include an encoder"
+        )
+    _validate_finite_tensor(x, "pixels x")
+    if x.ndim == 4:
+        x = x.unsqueeze(2)
+    if x.ndim != 5:
+        raise ValueError(f"QuantFuncH3VAE: expected 4D/5D pixels tensor, got {x.ndim}D")
+    h_px, w_px = int(x.shape[-2]), int(x.shape[-1])
+    if h_px <= 0 or w_px <= 0 or h_px % module.vae_ratio != 0 or w_px % module.vae_ratio != 0:
+        raise ValueError(
+            f"QuantFuncH3VAE: encode spatial dims ({h_px}, {w_px}) must be positive multiples "
+            f"of {module.vae_ratio}"
+        )
+    target_dev = x.device if device is None else device
+
+    th = module.tile_size if tile_y is None else int(tile_y)
+    tw = module.tile_size if tile_x is None else int(tile_x)
+    ov = module.tile_overlap_min if overlap is None else max(0, int(overlap))
+
+    def _norm_pixels(clip):
+        return (
+            clip.add(1.0)
+            .mul_(0.5)
+            .sub_(module.pixel_mean.to(device=clip.device, dtype=clip.dtype))
+            .div_(module.pixel_std.to(device=clip.device, dtype=clip.dtype))
+        )
+
+    def _encode_clip(clip_x):
+        norm_x = _norm_pixels(clip_x)
+        yi, yl, yo = _split_axis_with_zero_overlap_guard(h_px, th, ov, unit=module.vae_ratio)
+        xi, xl, xo = _split_axis_with_zero_overlap_guard(w_px, tw, ov, unit=module.vae_ratio)
+        if len(yi) == 1 and len(xi) == 1:
+            return _encode_moments_safe(module.encoder, module.quant_conv, norm_x)
+        rows = [
+            [
+                _encode_moments_safe(
+                    module.encoder, module.quant_conv, norm_x[..., yp : yp + ylen, xp : xp + xlen]
+                )
+                for xp, xlen in zip(xi, xl)
+            ]
+            for yp, ylen in zip(yi, yl)
+        ]
+        return _stitch_2d_tile_grid(
+            rows,
+            [p // module.vae_ratio for p in yi],
+            [l // module.vae_ratio for l in yl],
+            [o // module.vae_ratio for o in yo],
+            [p // module.vae_ratio for p in xi],
+            [l // module.vae_ratio for l in xl],
+            [o // module.vae_ratio for o in xo],
+            h_px // module.vae_ratio,
+            w_px // module.vae_ratio,
+        )
+
+    if x.shape[2] == 1:
+        moments = _encode_clip(x.to(target_dev))[:, :, -1:, :, :]
+    else:
+        z_list = []
+        for i in range(math.ceil(x.shape[2] / module.clip_length)):
+            clip_x = x[:, :, i * module.clip_length : (i + 1) * module.clip_length, :, :].to(target_dev)
+            if clip_x.shape[2] < module.clip_length:
+                pad_f = clip_x[:, :, -1:].repeat(1, 1, module.clip_length - clip_x.shape[2], 1, 1)
+                clip_x = torch.cat([clip_x, pad_f], dim=2)
+            z_list.append(_encode_clip(clip_x))
+        moments = torch.cat(z_list, dim=2)
+        if module.token_drop > 0:
+            moments = moments[:, :, : -module.token_drop]
+
+    mean = torch.chunk(moments.float(), 2, dim=1)[0]
+    lm = module.latents_mean.view(1, -1, 1, 1, 1).to(mean)
+    ls = module.latents_std.view(1, -1, 1, 1, 1).to(mean)
+    return (mean - lm) / ls
+
+
+# -- 24L Sol fused video/image VAE --------------------------------------------
+
+@_console_safe_methods
+class _QuantFuncSolVideoVAE(nn.Module):
+    """24L Sol MiniMax-H3 video/image VAE with shifted-window fusion and monotonic OOM backoff."""
+
+    comfy_has_chunked_io = True
+    _qf_is_minimax_h3_video_vae = True
+
+    def __init__(self, spec, target_dtype, attention_mode, sd):
+        super().__init__()
+        defaults = _minimax_h3_defaults()
+        self.arch = "sol"
+        self.spec = spec
+        self.attention_mode = attention_mode
+        self.compute_dtype = target_dtype
+        self.dim = int(spec.dim)
+        self.ffn_dim = int(spec.ffn_dim)
+        self.heads = int(spec.heads)
+        self.dim_head = int(spec.dim_head)
+        self.latent_channels = int(spec.latent_channels)
+        self.out_channels = int(spec.out_channels)
+        self.vae_ratio = int(spec.vae_ratio)
+        self.vae_ratio_t = int(spec.vae_ratio_t)
+        self.register_count = int(spec.register_count)
+        self.globals_per_block = self.register_count + 1
+        self.rope_theta = float(spec.rope_theta)
+        self.rot_dim = int(round(self.dim_head * spec.rope_dim_ratio))
+        self.eps = float(spec.eps)
+        self.time_block = int(defaults["time_block"])
+        self.time_shift = int(defaults["time_shift"])
+        self.noncausal = True
+        self.still_frame = None
+        self.window_spatial = int(self.vae_ratio)
+        self.clip_length = int(defaults["clip_length"])
+        self.token_drop = int(defaults["token_drop"])
+        self.tokens_chunk_size = self.time_block
+        self.token_overlap = self.time_shift
+        self.tile_size = int(defaults["tile_size"])
+        self.tile_overlap_min = int(defaults["tile_overlap_min"])
+        self.has_encoder = bool(spec.has_encoder)
+        self._ffn_chunk_rows_override = None
+        self._vram_override = None
+
+        self.register_buffer("latents_mean", torch.tensor(spec.latents_mean, dtype=torch.float32))
+        self.register_buffer("latents_std", torch.tensor(spec.latents_std, dtype=torch.float32))
+        self.register_buffer(
+            "pixel_mean",
+            torch.tensor(defaults["pixel_mean"], dtype=torch.float32).view(1, 3, 1, 1, 1),
+            persistent=False,
+        )
+        self.register_buffer(
+            "pixel_std",
+            torch.tensor(defaults["pixel_std"], dtype=torch.float32).view(1, 3, 1, 1, 1),
+            persistent=False,
+        )
+        self.register_buffer(
+            "qk_norm_scale", torch.ones(self.dim_head, dtype=target_dtype), persistent=False
+        )
+
+        if spec.post_quant_conv_prefix is not None:
+            has_pqc_b = f"{spec.post_quant_conv_prefix}post_quant_conv.bias" in sd
+            self.post_quant_conv = nn.Conv3d(
+                self.latent_channels, self.latent_channels, 1, bias=has_pqc_b, dtype=target_dtype
+            )
+            _load_conv3d_1x1_from_sd(
+                self.post_quant_conv, sd, spec.post_quant_conv_prefix, "post_quant_conv", target_dtype
+            )
+        else:
+            self.post_quant_conv = None
+
+        if self.has_encoder:
+            self.encoder = _build_upstream_encoder(spec.encoder_config, target_dtype)
+            _load_encoder_state(self.encoder, sd, target_dtype)
+            has_qc_b = f"{spec.quant_conv_prefix}quant_conv.bias" in sd
+            self.quant_conv = nn.Conv3d(
+                2 * self.latent_channels, 2 * self.latent_channels, 1, bias=has_qc_b, dtype=target_dtype
+            )
+            _load_conv3d_1x1_from_sd(
+                self.quant_conv, sd, spec.quant_conv_prefix, "quant_conv", target_dtype
+            )
+        else:
+            self.encoder = None
+            self.quant_conv = None
+
+        (
+            self.x_embedder,
+            reg_param,
+            self.blocks,
+            self.norm_out,
+            self.proj_out,
+            self._proj_out_fp32,
+        ) = _build_and_load_decoder_core(spec, target_dtype, sd)
+        if reg_param is not None:
+            self.register_tokens = reg_param
+        else:
+            self.register_parameter("register_tokens", None)
+
+    def _apply(self, fn, recurse=True):
+        return _apply_with_fp32_guard(self, super()._apply, fn, recurse, self.proj_out)
+
+    def decode_output_shape(self, input_shape):
+        if len(input_shape) != 5:
+            raise ValueError(f"QuantFuncH3VAE: expected 5D latent shape, got {tuple(input_shape)}")
+        b, c, t, h, w = (int(v) for v in input_shape)
+        if b <= 0 or c != self.latent_channels or t <= 0 or h <= 0 or w <= 0:
+            raise ValueError(
+                f"QuantFuncH3VAE: invalid latent shape {tuple(input_shape)} "
+                f"(expected [B>0, {self.latent_channels}, T>0, H>0, W>0])"
+            )
+        frames = sol_output_frames(t, t_global_offset=0, time_block=self.time_block, patch_t=self.vae_ratio_t)
+        return (b, self.out_channels, frames, h * self.vae_ratio, w * self.vae_ratio)
+
+    def _finalize_pixels(self, raw):
+        p = raw.float() * self.pixel_std.to(device=raw.device, dtype=torch.float32)
+        return p.add_(self.pixel_mean.to(device=raw.device, dtype=torch.float32)).clamp_(0.0, 1.0)
+
+    def _decode_sol_raw_chunk(self, z_denorm_sub, t_global_offset, *, first_frame_only=False):
+        """Run full 24L Sol shifted-window decoder on a chunk -> raw ImageNet [B,3,F_sub,H*16,W*16]."""
+        b, _c, t_sub, h, w = z_denorm_sub.shape
+        device = z_denorm_sub.device
+        dtype = z_denorm_sub.dtype
+
+        if self.post_quant_conv is not None:
+            z_in = F.conv3d(
+                z_denorm_sub,
+                self.post_quant_conv.weight.to(device=device, dtype=dtype),
+                None if self.post_quant_conv.bias is None else self.post_quant_conv.bias.to(device=device, dtype=dtype),
+            )
+        else:
+            z_in = z_denorm_sub
+
+        h_pix = F.linear(
+            z_in.flatten(2).transpose(1, 2),
+            self.x_embedder.weight.to(device=device, dtype=dtype),
+            None if self.x_embedder.bias is None else self.x_embedder.bias.to(device=device, dtype=dtype),
+        )
+        plan = build_shifted_window_3d_plan(
+            t_sub,
+            h,
+            w,
+            window_time=self.time_block,
+            window_spatial=self.window_spatial,
+            time_shift=self.time_shift,
+            globals_per_block=self.globals_per_block,
+        )
+        nb = (t_sub + self.time_block - 1) // self.time_block
+        zero_tok = torch.zeros((b, 1, self.dim), device=device, dtype=dtype)
+        if self.register_tokens is not None and self.register_count > 0:
+            one_block = torch.cat(
+                [self.register_tokens.to(device=device, dtype=dtype).expand(b, -1, -1), zero_tok],
+                dim=1,
+            )
+        else:
+            one_block = zero_tok
+        h_glob = one_block.repeat(1, nb, 1)
+        x = torch.cat([h_pix, h_glob], dim=1)
+        del h_pix, h_glob, z_in
+
+        freqs_by_parity = (
+            build_periodic_3d_rope_table(
+                t_sub, h, w,
+                window_time=self.time_block, window_spatial=self.window_spatial,
+                time_shift=self.time_shift, rot_dim=self.rot_dim, rope_theta=self.rope_theta,
+                parity=0, t_global_offset=t_global_offset, num_globals=plan.num_globals,
+                device=device, dtype=dtype,
+            ),
+            build_periodic_3d_rope_table(
+                t_sub, h, w,
+                window_time=self.time_block, window_spatial=self.window_spatial,
+                time_shift=self.time_shift, rot_dim=self.rot_dim, rope_theta=self.rope_theta,
+                parity=1, t_global_offset=t_global_offset, num_globals=plan.num_globals,
+                device=device, dtype=dtype,
+            ),
+        )
+
+        dev_local = (
+            [(bk.query_length, bk.key_length, bk.q_idx.to(device), bk.k_idx.to(device)) for bk in plan.local[0]],
+            [(bk.query_length, bk.key_length, bk.q_idx.to(device), bk.k_idx.to(device)) for bk in plan.local[1]],
+        )
+        dev_global = [
+            (bk.query_length, bk.key_length, bk.q_idx.to(device), bk.k_idx.to(device))
+            for bk in plan.global_buckets
+        ]
+
+        ck = _get_comfy_kitchen()
+        can_int8_attn = self.attention_mode == "auto" and _is_cuda_tensor(x) and _ck_int8_attention_available(device)
+        free_vram, _total_vram = self._vram_override if self._vram_override is not None else _query_vram_stats(device)
+        if self._ffn_chunk_rows_override is not None:
+            chunk_rows = max(1, min(plan.rows, int(self._ffn_chunk_rows_override)))
+        else:
+            chunk_rows = plan_ffn_chunk_rows(free_vram, plan.rows, self.dim, self.ffn_dim, dtype, batch_size=b)
+
+        qk_scale = self.qk_norm_scale.to(device=device, dtype=dtype)
+        for layer_idx, blk in enumerate(self.blocks):
+            parity = layer_idx & 1
+            qkv = _call_linear_slot(
+                blk.to_qkv,
+                x,
+                input_act="rms_norm",
+                input_act_weight=blk.norm1.weight,
+                input_act_eps=blk.eps,
+            )
+            qkv = qkv.view(b, plan.rows, self.heads, 3 * self.dim_head)
+            q, k, v = torch.chunk(qkv, 3, dim=-1)
+            q, k = fused_rms_rope_split_half(
+                q, k, freqs_by_parity[parity], qk_scale, eps=blk.eps, rot_dim=self.rot_dim, inplace=True
+            )
+
+            attn_out = torch.empty((b, plan.rows, self.dim), device=device, dtype=dtype)
+            use_int8_local = can_int8_attn and blk.is_int8 and ck is not None
+
+            for sq, sk, q_idx_d, k_idx_d in dev_local[parity]:
+                n_seq = q_idx_d.shape[0]
+                qb = q[:, q_idx_d].reshape(b * n_seq, sq, self.heads, self.dim_head).transpose(1, 2)
+                kb = k[:, k_idx_d].reshape(b * n_seq, sk, self.heads, self.dim_head).transpose(1, 2)
+                vb = v[:, k_idx_d].reshape(b * n_seq, sk, self.heads, self.dim_head).transpose(1, 2)
+                if use_int8_local and sq >= 64:
+                    ob = ck.int8_attention(qb, kb, vb)
+                else:
+                    ob = F.scaled_dot_product_attention(qb, kb, vb)
+                ob = ob.transpose(1, 2).reshape(b, n_seq * sq, self.dim)
+                attn_out.index_copy_(1, q_idx_d.reshape(-1), ob)
+                del qb, kb, vb, ob
+
+            # Global buckets always run exact FP16/BF16/FP32 SDPA (never quantized attention).
+            for sq, sk, q_idx_d, k_idx_d in dev_global:
+                n_seq = q_idx_d.shape[0]
+                qb = q[:, q_idx_d].reshape(b * n_seq, sq, self.heads, self.dim_head).transpose(1, 2)
+                kb = k[:, k_idx_d].reshape(b * n_seq, sk, self.heads, self.dim_head).transpose(1, 2)
+                vb = v[:, k_idx_d].reshape(b * n_seq, sk, self.heads, self.dim_head).transpose(1, 2)
+                ob = F.scaled_dot_product_attention(qb, kb, vb)
+                ob = ob.transpose(1, 2).reshape(b, n_seq * sq, self.dim)
+                attn_out.index_copy_(1, q_idx_d.reshape(-1), ob)
+                del qb, kb, vb, ob
+
+            del qkv, q, k, v
+
+            s1 = blk.scale1.to(device=device, dtype=dtype)
+            s2 = blk.scale2.to(device=device, dtype=dtype)
+            for r0 in range(0, plan.rows, chunk_rows):
+                r1 = min(plan.rows, r0 + chunk_rows)
+                x_sub = x[:, r0:r1, :]
+                a_sub = attn_out[:, r0:r1, :]
+                x_sub = _call_linear_slot(blk.to_out, a_sub, residual=x_sub, residual_scale=s1)
+                h_sub = _call_linear_slot(
+                    blk.ff_w1,
+                    x_sub,
+                    input_act="rms_norm",
+                    input_act_weight=blk.norm2.weight,
+                    input_act_eps=blk.eps,
+                )
+                x_sub = _call_linear_slot(
+                    blk.ff_w2, h_sub, input_act="swiglu", residual=x_sub, residual_scale=s2
+                )
+                x[:, r0:r1, :] = x_sub
+                del x_sub, a_sub, h_sub
+            del attn_out
+
+        # Streaming tail: for first_frame_only (repeated T=1 still image), project only tt=0 keeping pt==3.
+        x_pix = x[:, : plan.pixels, :].view(b, t_sub, h, w, self.dim)
+        no_w = self.norm_out.weight.to(device=device, dtype=torch.float32)
+        no_b = None if self.norm_out.bias is None else self.norm_out.bias.to(device=device, dtype=torch.float32)
+        proj_dt = torch.float32 if self._proj_out_fp32 else dtype
+        pw = self.proj_out.weight.to(device=device, dtype=proj_dt)
+        pb = None if self.proj_out.bias is None else self.proj_out.bias.to(device=device, dtype=proj_dt)
+
+        t_limit = 1 if first_frame_only else t_sub
+        frame_parts = []
+        for tt in range(t_limit):
+            h_seg = x_pix[:, tt : tt + 1, :, :, :]
+            h_norm = F.layer_norm(h_seg.float(), (self.dim,), weight=no_w, bias=no_b, eps=self.eps)
+            out_seg = F.linear(h_norm.to(proj_dt), pw, pb)
+            out_seg = out_seg.view(
+                b, 1, h, w, self.out_channels, self.vae_ratio_t, self.vae_ratio, self.vae_ratio
+            )
+            out_seg = out_seg.permute(0, 4, 1, 5, 2, 6, 3, 7).contiguous()
+            out_seg = out_seg.reshape(
+                b, self.out_channels, self.vae_ratio_t, h * self.vae_ratio, w * self.vae_ratio
+            )
+            tg = int(t_global_offset) + tt
+            if first_frame_only or (tg % self.time_block) == 0:
+                out_seg = out_seg[:, :, self.vae_ratio_t - 1 : self.vae_ratio_t, :, :]
+            frame_parts.append(out_seg)
+        del x, x_pix
+        return torch.cat(frame_parts, dim=2)
+
+    def _decode_sol_spatial_tiled_chunk(
+        self,
+        z_denorm_sub,
+        t_global_offset,
+        tile_h_lat,
+        tile_w_lat,
+        ov_h_lat,
+        ov_w_lat,
+        *,
+        first_frame_only=False,
+    ):
+        _b, _c, _t, h, w = z_denorm_sub.shape
+        y_starts, y_lens, y_ovs = _split_axis_with_zero_overlap_guard(h, tile_h_lat, ov_h_lat, unit=1)
+        x_starts, x_lens, x_ovs = _split_axis_with_zero_overlap_guard(w, tile_w_lat, ov_w_lat, unit=1)
+        if len(y_starts) == 1 and len(x_starts) == 1:
+            return self._decode_sol_raw_chunk(z_denorm_sub, t_global_offset, first_frame_only=first_frame_only)
+        tiles_2d = []
+        for y0, yl in zip(y_starts, y_lens):
+            row = []
+            for x0, xl in zip(x_starts, x_lens):
+                tile_raw = self._decode_sol_raw_chunk(
+                    z_denorm_sub[:, :, :, y0 : y0 + yl, x0 : x0 + xl],
+                    t_global_offset,
+                    first_frame_only=first_frame_only,
+                )
+                row.append(tile_raw)
+            tiles_2d.append(row)
+        y_idx_px = [s * self.vae_ratio for s in y_starts]
+        y_len_px = [l * self.vae_ratio for l in y_lens]
+        y_ov_px = [o * self.vae_ratio for o in y_ovs]
+        x_idx_px = [s * self.vae_ratio for s in x_starts]
+        x_len_px = [l * self.vae_ratio for l in x_lens]
+        x_ov_px = [o * self.vae_ratio for o in x_ovs]
+        return _stitch_2d_tile_grid(
+            tiles_2d, y_idx_px, y_len_px, y_ov_px, x_idx_px, x_len_px, x_ov_px,
+            h * self.vae_ratio, w * self.vae_ratio,
+        )
+
+    def _execute_sol_plan(
+        self, z_denorm, output_buffer, cur_batch, chunk_t, spatial_tile, spatial_overlap, *, first_frame_only=False
+    ):
+        b, _c, t_lat, _h, _w = z_denorm.shape
+        for b0 in range(0, b, cur_batch):
+            b1 = min(b, b0 + cur_batch)
+            write_pos = 0
+            for t0 in range(0, t_lat, chunk_t):
+                t1 = min(t_lat, t0 + chunk_t)
+                z_sub = z_denorm[b0:b1, :, t0:t1, :, :]
+                if spatial_tile is None:
+                    raw = self._decode_sol_raw_chunk(z_sub, t0, first_frame_only=first_frame_only)
+                else:
+                    th, tw = spatial_tile
+                    ov_h, ov_w = spatial_overlap
+                    raw = self._decode_sol_spatial_tiled_chunk(
+                        z_sub, t0, th, tw, ov_h, ov_w, first_frame_only=first_frame_only
+                    )
+                fin = self._finalize_pixels(raw)
+                nf = fin.shape[2]
+                output_buffer[b0:b1, :, write_pos : write_pos + nf, :, :].copy_(
+                    fin.to(device=output_buffer.device, dtype=output_buffer.dtype)
+                )
+                write_pos += nf
+                del raw, fin, z_sub
+                if first_frame_only:
+                    break
+        return output_buffer
+
+    def _decode_sol_with_backoff(
+        self,
+        z_denorm,
+        output_buffer,
+        *,
+        initial_chunk_t=None,
+        explicit_spatial_tile=None,
+        explicit_spatial_overlap=None,
+        first_frame_only=False,
+    ):
+        b, _c, t_lat, h, w = z_denorm.shape
+        free_vram, total_vram = (
+            self._vram_override if self._vram_override is not None else _query_vram_stats(z_denorm.device)
+        )
+        cur_batch = b
+        if first_frame_only:
+            # Keep the repeated 5-latent still-image block intact; OOM falls back to batch=1 then spatial tiling.
+            chunk_t = t_lat
+        elif initial_chunk_t is not None:
+            chunk_t = max(1, min(t_lat, int(initial_chunk_t)))
+        else:
+            chunk_t = plan_adaptive_temporal_chunk(
+                free_vram,
+                total_vram,
+                b,
+                t_lat,
+                h,
+                w,
+                self.dim,
+                self.ffn_dim,
+                z_denorm.dtype,
+                time_block=self.time_block,
+                globals_per_block=self.globals_per_block,
+            )
+        spatial_mode = explicit_spatial_tile is not None
+        if spatial_mode:
+            tile_h, tile_w = int(explicit_spatial_tile[0]), int(explicit_spatial_tile[1])
+            ov_h, ov_w = (
+                (int(explicit_spatial_overlap[0]), int(explicit_spatial_overlap[1]))
+                if explicit_spatial_overlap is not None
+                else (_SPATIAL_OVERLAP_LATENT_DEFAULT, _SPATIAL_OVERLAP_LATENT_DEFAULT)
+            )
+        else:
+            tile_h, tile_w = h, w
+            ov_h = ov_w = _SPATIAL_OVERLAP_LATENT_DEFAULT
+
+        while True:
+            oom_hit = False
+            oom_cls = None
+            oom_msg = ""
+            try:
+                eff_ov = (min(ov_h, max(0, tile_h - 1)), min(ov_w, max(0, tile_w - 1)))
+                return self._execute_sol_plan(
+                    z_denorm,
+                    output_buffer,
+                    cur_batch,
+                    chunk_t,
+                    (tile_h, tile_w) if spatial_mode else None,
+                    eff_ov,
+                    first_frame_only=first_frame_only,
+                )
+            except Exception as exc:  # noqa: BLE001
+                if not _is_oom_error(exc):
+                    raise
+                oom_hit = True
+                oom_cls = type(exc)
+                oom_msg = str(exc)
+
+            # Exited except block: traceback frame references are now released before cleanup.
+            if oom_hit:
+                gc.collect()
+                _empty_device_cache(z_denorm.device)
+                if cur_batch > 1:
+                    cur_batch = 1
+                elif not first_frame_only and chunk_t > self.time_block:
+                    chunk_t = next_oom_temporal_chunk(chunk_t, self.time_block)
+                elif not first_frame_only and chunk_t > 1:
+                    chunk_t = 1
+                elif not spatial_mode and (h > 1 or w > 1):
+                    spatial_mode = True
+                    tile_h = max(1, (h + 1) // 2) if h > 1 else 1
+                    tile_w = max(1, (w + 1) // 2) if w > 1 else 1
+                elif spatial_mode and (tile_h > 1 or tile_w > 1):
+                    if tile_h >= tile_w and tile_h > 1:
+                        nxt = max(1, (tile_h + 1) // 2)
+                        tile_h = nxt if nxt < tile_h else tile_h - 1
+                    else:
+                        nxt = max(1, (tile_w + 1) // 2)
+                        tile_w = nxt if nxt < tile_w else tile_w - 1
+                else:
+                    raise oom_cls(oom_msg)
+
+    def decode(self, z, output_buffer=None):
+        _validate_finite_tensor(z, "latent z")
+        out_shape = self.decode_output_shape(z.shape)
+        if output_buffer is None:
+            output_buffer = torch.empty(out_shape, dtype=torch.float32, device=_intermediate_device())
+        lm = self.latents_mean.view(1, -1, 1, 1, 1).to(device=z.device, dtype=torch.float32)
+        ls = self.latents_std.view(1, -1, 1, 1, 1).to(device=z.device, dtype=torch.float32)
+        z_denorm = (z.float() * ls + lm).to(dtype=z.dtype)
+        # Repeat lone still latent T==1 to a full time_block (5) before decoding; emit only 1st valid frame.
+        is_still = z_denorm.shape[2] == 1
+        if is_still:
+            z_denorm = z_denorm.repeat(1, 1, self.time_block, 1, 1)
+        return self._decode_sol_with_backoff(z_denorm, output_buffer, first_frame_only=is_still)
+
+    def decode_tiled(self, z, tile_x=None, tile_y=None, overlap=None, tile_t=None, overlap_t=None):
+        _validate_finite_tensor(z, "latent z")
+        out_shape = self.decode_output_shape(z.shape)
+        output_buffer = torch.empty(out_shape, dtype=torch.float32, device=_intermediate_device())
+        lm = self.latents_mean.view(1, -1, 1, 1, 1).to(device=z.device, dtype=torch.float32)
+        ls = self.latents_std.view(1, -1, 1, 1, 1).to(device=z.device, dtype=torch.float32)
+        z_denorm = (z.float() * ls + lm).to(dtype=z.dtype)
+
+        is_still = z_denorm.shape[2] == 1
+        if is_still:
+            z_denorm = z_denorm.repeat(1, 1, self.time_block, 1, 1)
+
+        _b, _c, t_lat, h, w = z_denorm.shape
+        # ComfyUI VAEDecodeTiled passes tile_x, tile_y, overlap in latent-cell units.
+        tx_lat = h if tile_y is None else max(1, int(tile_y))
+        tw_lat = w if tile_x is None else max(1, int(tile_x))
+        if overlap is None:
+            ov_h = min(_SPATIAL_OVERLAP_LATENT_DEFAULT, max(0, tx_lat - 1))
+            ov_w = min(_SPATIAL_OVERLAP_LATENT_DEFAULT, max(0, tw_lat - 1))
+        else:
+            ov_req = max(0, int(overlap))
+            ov_h = min(ov_req, max(0, tx_lat - 1))
+            ov_w = min(ov_req, max(0, tw_lat - 1))
+        init_t = None
+        if not is_still and tile_t is not None:
+            t_req = max(1, int(tile_t))
+            init_t = (t_req // self.time_block) * self.time_block if t_req >= self.time_block else t_req
+            init_t = max(1, min(t_lat, init_t))
+
+        spatial_tile = (tx_lat, tw_lat) if (tile_x is not None or tile_y is not None) else None
+        return self._decode_sol_with_backoff(
+            z_denorm,
+            output_buffer,
+            initial_chunk_t=init_t,
+            explicit_spatial_tile=spatial_tile,
+            explicit_spatial_overlap=(ov_h, ov_w),
+            first_frame_only=is_still,
+        )
+
+    def encode(self, x, device=None):
+        return _encode_video_or_tiled(self, x, device=device)
+
+    def encode_tiled(self, x, tile_x=None, tile_y=None, overlap=None, tile_t=None, overlap_t=None):
+        return _encode_video_or_tiled(self, x, tile_x=tile_x, tile_y=tile_y, overlap=overlap)
+
+
+# -- 36L ViT3D decoder helper & lazy ComfyUI subclasses -----------------------
+
+class _QuantFunc36LDecoder(nn.Module):
+    """36L ViT3D decoder using Int8ConvRotLinear/dense slots, attention_mode, and FP32 norm_out."""
+
+    def __init__(self, spec, target_dtype, attention_mode, sd):
+        super().__init__()
+        self.dim = int(spec.dim)
+        self.ffn_dim = int(spec.ffn_dim)
+        self.heads = int(spec.heads)
+        self.dim_head = int(spec.dim_head)
+        self.patch_size = int(spec.vae_ratio)
+        self.patch_size_t = int(spec.vae_ratio_t)
+        self.out_channels = int(spec.out_channels)
+        self.register_count = int(spec.register_count)
+        self.rope_theta = float(spec.rope_theta)
+        self.rot_dim = int(round(self.dim_head * spec.rope_dim_ratio))
+        self.eps = float(spec.eps)
+        self.attention_mode = attention_mode
+
+        freq_dim = self.rot_dim // 6
+        inv_freq = 1.0 / (self.rope_theta ** (torch.arange(freq_dim, dtype=torch.float32) / float(freq_dim)))
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+        self.register_buffer("qk_norm_scale", torch.ones(self.dim_head, dtype=target_dtype), persistent=False)
+
+        (
+            self.x_embedder,
+            reg_param,
+            self.transformer_blocks,
+            self.norm_out,
+            self.proj_out,
+            self._proj_out_fp32,
+        ) = _build_and_load_decoder_core(spec, target_dtype, sd)
+        if reg_param is not None:
+            self.register_tokens = reg_param
+        else:
+            self.register_parameter("register_tokens", None)
+
+    def _build_rope(self, t, h, w, num_suffix, device, dtype):
+        coords_list = []
+        for dim_sz in (t, h, w):
+            coords = (torch.arange(0.5, dim_sz, dtype=torch.float32, device=device) / float(dim_sz)) * 2.0 - 1.0
+            coords_list.append(coords)
+        img_ids = torch.stack(torch.meshgrid(*coords_list, indexing="ij"), dim=-1).reshape(1, -1, 3)
+        suffix_ids = torch.zeros((1, num_suffix, 3), device=device, dtype=torch.float32)
+        all_ids = torch.cat([img_ids, suffix_ids], dim=1)
+        angles = (2.0 * math.pi) * all_ids[:, :, :, None] * self.inv_freq.to(device=device, dtype=torch.float32)[None, None, None, :]
+        angles = angles.flatten(2, 3)
+        c, s = torch.cos(angles), torch.sin(angles)
+        table = torch.stack([c, -s, s, c], dim=-1).reshape(1, all_ids.shape[1], 1, angles.shape[-1], 2, 2)
+        return table.to(dtype=dtype)
+
+    def forward(self, x, *, first_token_only=False):
+        b, _c, lt, lh, lw = x.shape
+        device, dtype = x.device, x.dtype
+        h = F.linear(
+            x.flatten(2).transpose(1, 2),
+            self.x_embedder.weight.to(device=device, dtype=dtype),
+            None if self.x_embedder.bias is None else self.x_embedder.bias.to(device=device, dtype=dtype),
+        )
+        num_patches = h.shape[1]
+        num_suffix = 1 + self.register_count
+        zero_tok = torch.zeros((b, 1, self.dim), device=device, dtype=dtype)
+        if self.register_tokens is not None and self.register_count > 0:
+            h = torch.cat(
+                [h, self.register_tokens.to(device=device, dtype=dtype).expand(b, -1, -1), zero_tok],
+                dim=1,
+            )
+        else:
+            h = torch.cat([h, zero_tok], dim=1)
+        seq_len = h.shape[1]
+
+        rotary = self._build_rope(lt, lh, lw, num_suffix, device, dtype)
+        qk_scale = self.qk_norm_scale.to(device=device, dtype=dtype)
+        ck = _get_comfy_kitchen()
+        can_int8_attn = self.attention_mode == "auto" and _is_cuda_tensor(h) and _ck_int8_attention_available(device)
+
+        for blk in self.transformer_blocks:
+            qkv = _call_linear_slot(
+                blk.to_qkv,
+                h,
+                input_act="rms_norm",
+                input_act_weight=blk.norm1.weight,
+                input_act_eps=blk.eps,
+            )
+            qkv = qkv.view(b, seq_len, self.heads, 3 * self.dim_head)
+            q, k, v = torch.chunk(qkv, 3, dim=-1)
+            q, k = fused_rms_rope_split_half(
+                q, k, rotary, qk_scale, eps=blk.eps, rot_dim=self.rot_dim, inplace=True
+            )
+            q, k, v = (t_i.transpose(1, 2) for t_i in (q, k, v))
+            if can_int8_attn and blk.is_int8 and ck is not None:
+                out = ck.int8_attention(q, k, v)
+            else:
+                out = F.scaled_dot_product_attention(q, k, v)
+            out = out.transpose(1, 2).reshape(b, seq_len, self.dim)
+            s1 = blk.scale1.to(device=device, dtype=dtype)
+            s2 = blk.scale2.to(device=device, dtype=dtype)
+            h = _call_linear_slot(blk.to_out, out, residual=h, residual_scale=s1)
+            h_ff = _call_linear_slot(
+                blk.ff_w1,
+                h,
+                input_act="rms_norm",
+                input_act_weight=blk.norm2.weight,
+                input_act_eps=blk.eps,
+            )
+            h = _call_linear_slot(blk.ff_w2, h_ff, input_act="swiglu", residual=h, residual_scale=s2)
+            del qkv, q, k, v, out, h_ff
+
+        out_lt = 1 if first_token_only else lt
+        h_pix = h[:, : out_lt * lh * lw, :] if first_token_only else h[:, :num_patches, :]
+        no_w = self.norm_out.weight.to(device=device, dtype=torch.float32)
+        no_b = None if self.norm_out.bias is None else self.norm_out.bias.to(device=device, dtype=torch.float32)
+        h_norm = F.layer_norm(h_pix.float(), (self.dim,), weight=no_w, bias=no_b, eps=self.eps)
+        proj_dt = torch.float32 if self._proj_out_fp32 else dtype
+        out = F.linear(
+            h_norm.to(proj_dt),
+            self.proj_out.weight.to(device=device, dtype=proj_dt),
+            None if self.proj_out.bias is None else self.proj_out.bias.to(device=device, dtype=proj_dt),
+        )
+        out = out.view(
+            b, out_lt, lh, lw, self.out_channels, self.patch_size_t, self.patch_size, self.patch_size
+        )
+        out = out.permute(0, 4, 1, 5, 2, 6, 3, 7).contiguous()
+        return out.reshape(
+            b, self.out_channels, out_lt * self.patch_size_t, lh * self.patch_size, lw * self.patch_size
+        )
+
+
+def _get_comfy_vae_classes():
+    """Lazily build and cache ComfyUI-facing subclasses decorated with @console_safe_methods."""
+    global _COMFY_CLASSES_CACHE
+    if _COMFY_CLASSES_CACHE is not None:
+        return _COMFY_CLASSES_CACHE
+    with _COMFY_CLASSES_LOCK:
+        if _COMFY_CLASSES_CACHE is not None:
+            return _COMFY_CLASSES_CACHE
+        import comfy.model_management as mm  # noqa: PLC0415
+        import comfy.model_patcher as mp  # noqa: PLC0415
+        import comfy.sd as csd  # noqa: PLC0415
+        from comfy.ldm.minimax.vae import MiniMaxH3VideoVAE  # noqa: PLC0415
+
+        @_console_safe_methods
+        class _QuantFunc36LVideoVAE(MiniMaxH3VideoVAE):
+            """Subclass of ComfyUI MiniMaxH3VideoVAE with L2-friendly 2D+T batch decode & zero wasted init."""
+
+            comfy_has_chunked_io = True
+            _qf_is_minimax_h3_video_vae = True
+
+            def __init__(self, spec, target_dtype, attention_mode, sd):
+                # Initialize nn.Module directly (bypassing MiniMaxH3VideoVAE.__init__'s unused ViT3DDecoder
+                # & unconditional EncoderFCN3D allocation) while preserving full MiniMaxH3VideoVAE contract.
+                nn.Module.__init__(self)
+                defaults = _minimax_h3_defaults()
+                self.arch = "vit3d"
+                self.spec = spec
+                self.vae_ratio = int(spec.vae_ratio)
+                self.vae_ratio_t = int(spec.vae_ratio_t)
+                self.latent_channels = int(spec.latent_channels)
+                self.out_channels = int(spec.out_channels)
+                self.clip_length = int(defaults["clip_length"])
+                self.token_drop = int(defaults["token_drop"])
+                self.frame_pre_padding = (-self.clip_length) % self.vae_ratio_t
+                self.tokens_chunk_size = int(math.ceil(self.clip_length / self.vae_ratio_t))
+                self.token_overlap = (-self.token_drop) % self.tokens_chunk_size
+                self.frame_overlap = max(self.token_overlap * self.vae_ratio_t - self.frame_pre_padding, 0)
+                self.time_block = self.tokens_chunk_size
+                self.noncausal = False
+                self.still_frame = None
+                self.tiling = True
+                self.tile_size = int(defaults["tile_size"])
+                self.tile_overlap_min = int(defaults["tile_overlap_min"])
+                self.attention_mode = attention_mode
+                self.compute_dtype = target_dtype
+                self.has_encoder = bool(spec.has_encoder)
+                self._tile_batch_override = None
+                self._t_batch_override = None
+                self._vram_override = None
+
+                self.decoder = _QuantFunc36LDecoder(spec, target_dtype, attention_mode, sd)
+                self._proj_out_fp32 = bool(self.decoder._proj_out_fp32)
+
+                has_pqc_b = f"{spec.post_quant_conv_prefix}post_quant_conv.bias" in sd
+                self.post_quant_conv = nn.Conv3d(
+                    self.latent_channels, self.latent_channels, 1, bias=has_pqc_b, dtype=target_dtype
+                )
+                _load_conv3d_1x1_from_sd(
+                    self.post_quant_conv, sd, spec.post_quant_conv_prefix, "post_quant_conv", target_dtype
+                )
+
+                if self.has_encoder:
+                    self.encoder = _build_upstream_encoder(spec.encoder_config, target_dtype)
+                    _load_encoder_state(self.encoder, sd, target_dtype)
+                    has_qc_b = f"{spec.quant_conv_prefix}quant_conv.bias" in sd
+                    self.quant_conv = nn.Conv3d(
+                        2 * self.latent_channels, 2 * self.latent_channels, 1, bias=has_qc_b, dtype=target_dtype
+                    )
+                    _load_conv3d_1x1_from_sd(
+                        self.quant_conv, sd, spec.quant_conv_prefix, "quant_conv", target_dtype
+                    )
+                else:
+                    self.encoder = None
+                    self.quant_conv = None
+
+                self.register_buffer("latents_mean", torch.tensor(spec.latents_mean, dtype=torch.float32))
+                self.register_buffer("latents_std", torch.tensor(spec.latents_std, dtype=torch.float32))
+                self.register_buffer(
+                    "pixel_mean",
+                    torch.tensor(defaults["pixel_mean"], dtype=torch.float32).view(1, 3, 1, 1, 1),
+                    persistent=False,
+                )
+                self.register_buffer(
+                    "pixel_std",
+                    torch.tensor(defaults["pixel_std"], dtype=torch.float32).view(1, 3, 1, 1, 1),
+                    persistent=False,
+                )
+
+            def _apply(self, fn, recurse=True):
+                return _apply_with_fp32_guard(self, super()._apply, fn, recurse, self.decoder.proj_out)
+
+            def _encode_moments(self, x):
+                if not self.has_encoder or self.encoder is None or self.quant_conv is None:
+                    raise RuntimeError(
+                        "QuantFuncH3VAE: loaded VAE checkpoint is decoder-only and does not include an encoder"
+                    )
+                return _encode_moments_safe(self.encoder, self.quant_conv, x)
+
+            def _decode_pixels(self, z, *, first_token_only=False):
+                z_pqc = F.conv3d(
+                    z,
+                    self.post_quant_conv.weight.to(device=z.device, dtype=z.dtype),
+                    None if self.post_quant_conv.bias is None else self.post_quant_conv.bias.to(device=z.device, dtype=z.dtype),
+                )
+                return self.decoder(z_pqc, first_token_only=first_token_only)
+
+            def _decode_tile_groups_with_backoff(
+                self, clip_tensors, y_idx, y_len, x_idx, x_len, *, first_token_only=False
+            ):
+                """Decode 1..t_batch temporal clips across full 2D grid with L2-friendly batching & OOM backoff."""
+                device = clip_tensors[0].device
+                dtype = clip_tensors[0].dtype
+                b = int(clip_tensors[0].shape[0])
+                t_clip = int(clip_tensors[0].shape[2])
+                ny, nx = len(y_idx), len(x_idx)
+                tiles_per_clip = ny * nx
+                max_tile_h = max(y_len) // self.vae_ratio
+                max_tile_w = max(x_len) // self.vae_ratio
+                seq_len_tile = t_clip * max_tile_h * max_tile_w + 1 + self.decoder.register_count
+
+                if self._tile_batch_override is not None:
+                    tile_batch = max(1, min(_MAX_TILE_BATCH, int(self._tile_batch_override)))
+                else:
+                    free_v, total_v = (
+                        self._vram_override if self._vram_override is not None else _query_vram_stats(device)
+                    )
+                    tile_batch = plan_adaptive_tile_batch(
+                        free_v, total_v, b, seq_len_tile, self.decoder.dim, self.decoder.ffn_dim, dtype
+                    )
+
+                cur_t_batch = len(clip_tensors)
+                if self._t_batch_override is not None:
+                    cur_t_batch = max(1, min(cur_t_batch, int(self._t_batch_override)))
+                elif tile_batch <= tiles_per_clip:
+                    cur_t_batch = 1
+                else:
+                    cur_t_batch = min(cur_t_batch, max(1, tile_batch // tiles_per_clip))
+                    if seq_len_tile >= 1000 and tiles_per_clip * cur_t_batch > 8:
+                        cur_t_batch = min(cur_t_batch, 2)
+
+                while True:
+                    oom_hit = False
+                    oom_cls = None
+                    oom_msg = ""
+                    last_actual_batch = tile_batch
+                    try:
+                        active_clips = clip_tensors[:cur_t_batch]
+                        by_shape = OrderedDict()
+                        for ci, clip_z in enumerate(active_clips):
+                            for i, (yp, yl) in enumerate(zip(y_idx, y_len)):
+                                zy, zyl = yp // self.vae_ratio, yl // self.vae_ratio
+                                for j, (xp, xl) in enumerate(zip(x_idx, x_len)):
+                                    zx, zxl = xp // self.vae_ratio, xl // self.vae_ratio
+                                    sl = clip_z[..., zy : zy + zyl, zx : zx + zxl]
+                                    by_shape.setdefault((zyl, zxl), []).append((ci, i, j, sl))
+
+                        results = [[[None] * nx for _ in range(ny)] for _ in range(cur_t_batch)]
+                        for _shape_key, items in by_shape.items():
+                            for k0 in range(0, len(items), tile_batch):
+                                batch_items = items[k0 : k0 + tile_batch]
+                                last_actual_batch = len(batch_items)
+                                if len(batch_items) == 1:
+                                    ci, i, j, sl = batch_items[0]
+                                    results[ci][i][j] = (
+                                        self._decode_pixels(sl, first_token_only=True)
+                                        if first_token_only
+                                        else self._decode_pixels(sl)
+                                    )
+                                else:
+                                    stacked = torch.cat([it[3] for it in batch_items], dim=0)
+                                    dec_batch = (
+                                        self._decode_pixels(stacked, first_token_only=True)
+                                        if first_token_only
+                                        else self._decode_pixels(stacked)
+                                    )
+                                    decoded_chunks = dec_batch.chunk(len(batch_items), dim=0)
+                                    for (ci, i, j, _sl), dec_t in zip(batch_items, decoded_chunks):
+                                        results[ci][i][j] = dec_t
+                                    del stacked, dec_batch, decoded_chunks
+                        return results
+                    except Exception as exc:  # noqa: BLE001
+                        if not _is_oom_error(exc):
+                            raise
+                        oom_hit = True
+                        oom_cls = type(exc)
+                        oom_msg = str(exc)
+
+                    if oom_hit:
+                        gc.collect()
+                        _empty_device_cache(device)
+                        if cur_t_batch > 1:
+                            cur_t_batch = 1
+                        elif min(tile_batch, last_actual_batch) > 1:
+                            tile_batch = max(1, min(tile_batch, last_actual_batch) // 2)
+                        else:
+                            raise oom_cls(oom_msg)
+
+            def tiled_decode(
+                self,
+                z,
+                *,
+                tile_y_px=None,
+                tile_x_px=None,
+                overlap_y_px=None,
+                overlap_x_px=None,
+                first_token_only=False,
+            ):
+                height = int(z.shape[-2]) * self.vae_ratio
+                width = int(z.shape[-1]) * self.vae_ratio
+                ty = self.tile_size if tile_y_px is None else max(self.vae_ratio, int(tile_y_px))
+                tx = self.tile_size if tile_x_px is None else max(self.vae_ratio, int(tile_x_px))
+                oy = self.tile_overlap_min if overlap_y_px is None else max(0, int(overlap_y_px))
+                ox = self.tile_overlap_min if overlap_x_px is None else max(0, int(overlap_x_px))
+                y_idx, y_len, y_ov = _split_axis_with_zero_overlap_guard(height, ty, oy, unit=self.vae_ratio)
+                x_idx, x_len, x_ov = _split_axis_with_zero_overlap_guard(width, tx, ox, unit=self.vae_ratio)
+                decoded_grids = self._decode_tile_groups_with_backoff(
+                    [z], y_idx, y_len, x_idx, x_len, first_token_only=first_token_only
+                )
+                return _stitch_2d_tile_grid(decoded_grids[0], y_idx, y_len, y_ov, x_idx, x_len, x_ov, height, width)
+
+            def decode_temporal(
+                self, z, output_buffer=None, *, tile_y_px=None, tile_x_px=None, overlap_y_px=None, overlap_x_px=None
+            ):
+                chunk_dec = self.tokens_chunk_size * self.vae_ratio_t
+                split_count = int(self.token_drop > 0) + 1
+                if output_buffer is None:
+                    output_buffer = torch.empty(
+                        self.decode_output_shape(z.shape), dtype=torch.float32, device=_intermediate_device()
+                    )
+                pad_tokens, num_chunks = self._decode_temporal_chunks(z.shape[2])
+                if pad_tokens > 0:
+                    pad_z = z[:, :, -1:, :, :].repeat(1, 1, pad_tokens, 1, 1)
+                    z = torch.cat([z, pad_z], dim=2)
+
+                height = int(z.shape[-2]) * self.vae_ratio
+                width = int(z.shape[-1]) * self.vae_ratio
+                ty = self.tile_size if tile_y_px is None else max(self.vae_ratio, int(tile_y_px))
+                tx = self.tile_size if tile_x_px is None else max(self.vae_ratio, int(tile_x_px))
+                oy = self.tile_overlap_min if overlap_y_px is None else max(0, int(overlap_y_px))
+                ox = self.tile_overlap_min if overlap_x_px is None else max(0, int(overlap_x_px))
+                y_idx, y_len, y_ov = _split_axis_with_zero_overlap_guard(height, ty, oy, unit=self.vae_ratio)
+                x_idx, x_len, x_ov = _split_axis_with_zero_overlap_guard(width, tx, ox, unit=self.vae_ratio)
+
+                clip_ranges = [
+                    (i * self.tokens_chunk_size, i * self.tokens_chunk_size + self.tokens_chunk_size + self.token_overlap)
+                    for i in range(num_chunks)
+                ]
+                dec = output_buffer
+                dec_overlap = None
+                write_pos = 0
+
+                def _write_part(part):
+                    nonlocal write_pos
+                    part_frames = part.shape[2]
+                    if part_frames <= 0:
+                        return
+                    fin = self._finalize_pixels(part)
+                    copy_frames = min(part_frames, max(0, dec.shape[2] - write_pos))
+                    if copy_frames > 0:
+                        dec[:, :, write_pos : write_pos + copy_frames, :, :].copy_(
+                            fin[:, :, :copy_frames, :, :].to(device=dec.device, dtype=dec.dtype)
+                        )
+                        write_pos += copy_frames
+
+                ci = 0
+                while ci < num_chunks:
+                    t0_base, t1_base = clip_ranges[ci]
+                    base_slice = z[:, :, t0_base:t1_base, :, :]
+                    base_t = base_slice.shape[2]
+                    group_clips = [base_slice]
+                    cj = ci + 1
+                    while cj < num_chunks:
+                        ts, te = clip_ranges[cj]
+                        nxt = z[:, :, ts:te, :, :]
+                        if nxt.shape[2] != base_t:
+                            break
+                        group_clips.append(nxt)
+                        cj += 1
+
+                    decoded_grids = self._decode_tile_groups_with_backoff(
+                        group_clips, y_idx, y_len, x_idx, x_len
+                    )
+                    consumed = len(decoded_grids)
+                    for local_idx in range(consumed):
+                        chunk_idx = ci + local_idx
+                        clip_dec = _stitch_2d_tile_grid(
+                            decoded_grids[local_idx], y_idx, y_len, y_ov, x_idx, x_len, x_ov, height, width
+                        )
+                        for j in range(split_count):
+                            f_start = j * chunk_dec
+                            f_end = min(f_start + chunk_dec, clip_dec.shape[2])
+                            sub = clip_dec[:, :, f_start:f_end, :, :]
+                            sub = sub[:, :, self.frame_pre_padding :, :, :]
+                            if j == 0:
+                                if dec_overlap is not None:
+                                    if self.frame_overlap > 0:
+                                        sub = _blend_tiles_linear(dec_overlap, sub, self.frame_overlap, dim=-3)
+                                    dec_overlap = None
+                                _write_part(sub)
+                            else:
+                                dec_overlap = sub.contiguous()
+                        if chunk_idx == num_chunks - 1 and dec_overlap is not None:
+                            _write_part(dec_overlap)
+                            dec_overlap = None
+                        del clip_dec
+                    del group_clips, decoded_grids
+                    ci += consumed
+                return dec
+
+            def _decode_still_frame(self, z_denorm, *, tile_y_px=None, tile_x_px=None, overlap_y_px=None, overlap_x_px=None):
+                # Upstream ComfyUI repeats lone still latent T==1 to tokens_chunk_size (5),
+                # decodes the full 5-latent temporal block, and keeps the 1st valid frame (slice(3, 4)).
+                z_rep = z_denorm.repeat(1, 1, self.tokens_chunk_size, 1, 1)
+                raw = self.tiled_decode(
+                    z_rep,
+                    tile_y_px=tile_y_px,
+                    tile_x_px=tile_x_px,
+                    overlap_y_px=overlap_y_px,
+                    overlap_x_px=overlap_x_px,
+                    first_token_only=True,
+                )
+                return self._finalize_pixels(raw[:, :, self.frame_pre_padding : self.frame_pre_padding + 1, :, :])
+
+            def _validate_latent_z(self, z):
+                _validate_finite_tensor(z, "latent z")
+                if (
+                    z.ndim != 5
+                    or int(z.shape[0]) <= 0
+                    or int(z.shape[1]) != self.latent_channels
+                    or int(z.shape[2]) <= 0
+                    or int(z.shape[3]) <= 0
+                    or int(z.shape[4]) <= 0
+                ):
+                    raise ValueError(
+                        f"QuantFuncH3VAE: invalid latent shape {tuple(z.shape)} "
+                        f"(expected [B>0, {self.latent_channels}, T>0, H>0, W>0])"
+                    )
+
+            def decode(self, z, output_buffer=None):
+                self._validate_latent_z(z)
+                lm = self.latents_mean.view(1, -1, 1, 1, 1).to(device=z.device, dtype=torch.float32)
+                ls = self.latents_std.view(1, -1, 1, 1, 1).to(device=z.device, dtype=torch.float32)
+                z_denorm = (z.float() * ls + lm).to(dtype=z.dtype)
+                if z_denorm.shape[2] == 1:
+                    dec = self._decode_still_frame(z_denorm)
+                    if output_buffer is None:
+                        return dec.to(device=_intermediate_device(), dtype=torch.float32)
+                    output_buffer.copy_(dec.to(device=output_buffer.device, dtype=output_buffer.dtype))
+                    return output_buffer
+                return self.decode_temporal(z_denorm, output_buffer=output_buffer)
+
+            def decode_tiled(self, z, tile_x=None, tile_y=None, overlap=None, tile_t=None, overlap_t=None):
+                self._validate_latent_z(z)
+                lm = self.latents_mean.view(1, -1, 1, 1, 1).to(device=z.device, dtype=torch.float32)
+                ls = self.latents_std.view(1, -1, 1, 1, 1).to(device=z.device, dtype=torch.float32)
+                z_denorm = (z.float() * ls + lm).to(dtype=z.dtype)
+                # ComfyUI VAEDecodeTiled passes tile_x, tile_y, overlap in latent-cell units.
+                tx_px = None if tile_x is None else max(self.vae_ratio, int(tile_x) * self.vae_ratio)
+                ty_px = None if tile_y is None else max(self.vae_ratio, int(tile_y) * self.vae_ratio)
+                eff_tx = self.tile_size if tx_px is None else tx_px
+                eff_ty = self.tile_size if ty_px is None else ty_px
+                if overlap is None:
+                    ov_x = min(self.tile_overlap_min, max(0, eff_tx - self.vae_ratio))
+                    ov_y = min(self.tile_overlap_min, max(0, eff_ty - self.vae_ratio))
+                else:
+                    ov_px = max(0, int(overlap) * self.vae_ratio)
+                    ov_x = min(ov_px, max(0, eff_tx - self.vae_ratio))
+                    ov_y = min(ov_px, max(0, eff_ty - self.vae_ratio))
+                output_buffer = torch.empty(
+                    self.decode_output_shape(z_denorm.shape), dtype=torch.float32, device=_intermediate_device()
+                )
+                if z_denorm.shape[2] == 1:
+                    fin = self._decode_still_frame(
+                        z_denorm, tile_y_px=eff_ty, tile_x_px=eff_tx, overlap_y_px=ov_y, overlap_x_px=ov_x
+                    )
+                    output_buffer.copy_(fin.to(device=output_buffer.device, dtype=output_buffer.dtype))
+                    return output_buffer
+                return self.decode_temporal(
+                    z_denorm,
+                    output_buffer=output_buffer,
+                    tile_y_px=eff_ty,
+                    tile_x_px=eff_tx,
+                    overlap_y_px=ov_y,
+                    overlap_x_px=ov_x,
+                )
+
+            def encode(self, x, device=None):
+                return _encode_video_or_tiled(self, x, device=device)
+
+            def encode_tiled(self, x, tile_x=None, tile_y=None, overlap=None, tile_t=None, overlap_t=None):
+                return _encode_video_or_tiled(self, x, tile_x=tile_x, tile_y=tile_y, overlap=overlap)
+
+        @_console_safe_methods
+        class _QuantFuncH3ComfyVAE(csd.VAE):
+            """ComfyUI comfy.sd.VAE wrapper around _QuantFuncSolVideoVAE / _QuantFunc36LVideoVAE."""
+
+            def __init__(self, first_stage_model, *, device, vae_dtype):
+                self.first_stage_model = first_stage_model.eval()
+                defaults = _minimax_h3_defaults()
+                vae_ratio = int(first_stage_model.vae_ratio)
+                vae_ratio_t = int(first_stage_model.vae_ratio_t)
+                time_block = int(getattr(first_stage_model, "time_block", defaults["time_block"]))
+                clip_length = int(getattr(first_stage_model, "clip_length", defaults["clip_length"]))
+                token_overlap = int(getattr(first_stage_model, "token_overlap", defaults["time_shift"]))
+
+                self.latent_channels = int(first_stage_model.latent_channels)
+                self.latent_dim = int(defaults["latent_dim"])
+                self.output_channels = int(first_stage_model.out_channels)
+                self.pad_channel_value = None
+                self.extra_1d_channel = None
+                self.disable_offload = False
+                self.not_video = False
+                self.crop_input = True
+                self.handles_tiling = True
+                self.format_encoded = None
+                self.size = None
+                self.audio_sample_rate = 44100
+                self.working_dtypes = [torch.float16, torch.bfloat16, torch.float32]
+                self.process_input = lambda image: image * 2.0 - 1.0
+                self.process_output = lambda image: image
+
+                self.upscale_ratio = (
+                    lambda a: max(1, vae_ratio_t * a - (vae_ratio_t - 1) * ((a + time_block - 1) // time_block)),
+                    vae_ratio,
+                    vae_ratio,
+                )
+                self.upscale_index_formula = (vae_ratio_t, vae_ratio, vae_ratio)
+                self.downscale_ratio = (
+                    lambda a: max(
+                        1,
+                        (a - (vae_ratio_t + 1))
+                        // (time_block * vae_ratio_t - (vae_ratio_t - 1))
+                        * time_block
+                        + 2,
+                    )
+                    if a > 1
+                    else 1,
+                    vae_ratio,
+                    vae_ratio,
+                )
+                self.downscale_index_formula = (vae_ratio_t, vae_ratio, vae_ratio)
+
+                chunk_frames = (time_block + token_overlap) * vae_ratio_t
+
+                def _estimate_encode_memory(frames, height, width, dt):
+                    fixed = 110_000_000 if frames == 1 else 1_300_000_000
+                    epp = 7 if frames == 1 else 9.5
+                    f_eff = min(frames, clip_length)
+                    return (epp * f_eff * height * width + fixed) * mm.dtype_size(dt) * 1.03
+
+                def _estimate_decode_memory(frames, height, width, dt):
+                    fixed = 110_000_000 if frames <= 22 else 270_000_000
+                    f_eff = min(frames, chunk_frames + 2)
+                    return (9.5 * f_eff * height * width + fixed) * mm.dtype_size(dt) * 1.03
+
+                self.memory_used_encode = lambda shape, dt: _estimate_encode_memory(
+                    shape[2], shape[3], shape[4], dt
+                )
+                self.memory_used_decode = lambda shape, dt: _estimate_decode_memory(
+                    self.upscale_ratio[0](shape[2]),
+                    shape[3] * self.upscale_ratio[1],
+                    shape[4] * self.upscale_ratio[2],
+                    dt,
+                )
+
+                self.device = device
+                self.vae_dtype = vae_dtype
+                self.output_device = mm.intermediate_device()
+                offload_device = mm.vae_offload_device()
+                mm.archive_model_dtypes(self.first_stage_model)
+                self.patcher = mp.CoreModelPatcher(
+                    self.first_stage_model,
+                    load_device=self.device,
+                    offload_device=offload_device,
+                )
+                self.model_size()
+
+            def _decode_tiled_owned(self, samples, **kwargs):
+                out = self.first_stage_model.decode_tiled(
+                    samples.to(device=self.device, dtype=self.vae_dtype), **kwargs
+                )
+                target_dt = self.vae_output_dtype()
+                if out.device != self.output_device or out.dtype != target_dt:
+                    out = out.to(device=self.output_device, dtype=target_dt)
+                return self.process_output(out)
+
+        _COMFY_CLASSES_CACHE = (_QuantFunc36LVideoVAE, _QuantFuncH3ComfyVAE)
+        return _COMFY_CLASSES_CACHE
+
+
+# -- Unified loader entry point -----------------------------------------------
+
+def resolve_compute_dtype(dtype_choice, device):
+    """Resolve user dtype choice ('auto'/'fp16'/'bf16'/'fp32') for target device."""
+    choice = validate_dtype_choice(dtype_choice)
+    dev = torch.device(device)
+    if choice == "auto":
+        return torch.float16 if dev.type == "cuda" else torch.float32
+    mapping = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}
+    resolved = mapping[choice]
+    if dev.type == "cpu" and resolved == torch.float16:
+        raise ValueError(
+            "QuantFuncH3VAE: dtype='fp16' is not supported on CPU; select 'auto', 'fp32', or 'bf16'"
+        )
+    return resolved
+
+
+def load_h3_vae_model(path, *, device=None, dtype="auto", attention_mode="auto"):
+    """Load and validate a MiniMax-H3 VAE checkpoint into its first-stage nn.Module."""
+    validate_attention_mode(attention_mode)
+    spec = detect_h3_vae_checkpoint(path, validate_scales=True)
+
+    if device is None:
+        try:
+            import comfy.model_management as mm  # noqa: PLC0415
+            target_device = mm.vae_device()
+        except Exception:  # noqa: BLE001
+            target_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        target_device = torch.device(device)
+
+    target_dtype = resolve_compute_dtype(dtype, target_device)
+
+    from safetensors.torch import load_file  # noqa: PLC0415
+    sd = load_file(spec.path, device="cpu")
+
+    if spec.arch == "sol":
+        model = _QuantFuncSolVideoVAE(spec, target_dtype, attention_mode, sd)
+    else:
+        cls_36l, _cls_comfy = _get_comfy_vae_classes()
+        model = cls_36l(spec, target_dtype, attention_mode, sd)
+
+    del sd
+    return model.eval(), target_device, target_dtype, spec
+
+
+def load_h3_comfy_vae(path, *, device=None, dtype="auto", attention_mode="auto"):
+    """Load a MiniMax-H3 VAE checkpoint and wrap it in a full comfy.sd.VAE instance."""
+    model, target_device, target_dtype, spec = load_h3_vae_model(
+        path, device=device, dtype=dtype, attention_mode=attention_mode
+    )
+    _cls_36l, cls_comfy = _get_comfy_vae_classes()
+    vae = cls_comfy(model, device=target_device, vae_dtype=target_dtype)
+    _log.info(
+        "[qf_native] QuantFuncH3VAE loaded arch=%s layers=%d quant=%s dtype=%s device=%s attention=%s",
+        spec.arch,
+        spec.num_layers,
+        spec.quant,
+        target_dtype,
+        target_device,
+        attention_mode,
+    )
+    return vae
+
+
+# -- ComfyUI node (local, zero API-key, zero log_level) -----------------------
+
+class QuantFuncH3VAE:
+    """Loads MiniMax-H3 24-layer Sol and 36-layer video/image VAEs from ComfyUI/models/vae/."""
+
+    RETURN_TYPES = ("VAE",)
+    RETURN_NAMES = ("vae",)
+    OUTPUT_TOOLTIPS = (
+        "Loaded MiniMax-H3 VAE compatible with VAEDecode, VAEDecodeTiled, VAEEncode, "
+        "and MiniMax-H3 conditioning nodes.",
+    )
+    FUNCTION = "load_vae"
+    CATEGORY = "model/loaders"
+    DESCRIPTION = (
+        "Loads MiniMax-H3 video and image VAEs (24-layer fast Sol and 36-layer variants) "
+        "from models/vae/ with automatic format detection and memory-adaptive decoding."
+    )
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "vae_name": (
+                    vae_choices(_folder_paths),
+                    {
+                        "tooltip": (
+                            "MiniMax-H3 VAE checkpoint in ComfyUI/models/vae/ "
+                            "(supports 24-layer Sol and 36-layer variants)."
+                        )
+                    },
+                ),
+            },
+            "optional": {
+                "dtype": (
+                    list(_VALID_DTYPES),
+                    {
+                        "default": "auto",
+                        "tooltip": (
+                            "Compute dtype: auto selects float16 on CUDA "
+                            "(matching ComfyUI MiniMax-H3 VAE default) or float32 on CPU."
+                        ),
+                    },
+                ),
+                "attention_mode": (
+                    list(_VALID_ATTENTION_MODES),
+                    {
+                        "default": "auto",
+                        "tooltip": (
+                            "Attention execution mode: auto uses the fastest supported path "
+                            "for the loaded checkpoint; sdpa uses PyTorch scaled dot-product attention."
+                        ),
+                    },
+                ),
+            },
+        }
+
+    @classmethod
+    def VALIDATE_INPUTS(cls, vae_name=None, dtype="auto", attention_mode="auto"):
+        try:
+            validate_dtype_choice(dtype)
+            validate_attention_mode(attention_mode)
+            if vae_name is not None:
+                resolve_vae_path(vae_name, _folder_paths)
+        except (FileNotFoundError, ValueError) as exc:
+            return str(exc)
+        return True
+
+    def load_vae(self, vae_name, dtype="auto", attention_mode="auto"):
+        # Unconditionally enforce trust-boundary path and parameter checks inside load_vae().
+        validate_dtype_choice(dtype)
+        validate_attention_mode(attention_mode)
+        path = resolve_vae_path(vae_name, _folder_paths)
+        return (load_h3_comfy_vae(path, dtype=dtype, attention_mode=attention_mode),)

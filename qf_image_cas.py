@@ -204,6 +204,8 @@ def _is_minimax_h3_video_vae(vae):
     first_stage = getattr(vae, "first_stage_model", None)
     if first_stage is None:
         return False
+    if getattr(first_stage, "_qf_is_minimax_h3_video_vae", False) is True:
+        return True
     try:
         from comfy.ldm.minimax.vae import MiniMaxH3VideoVAE  # noqa: PLC0415
     except Exception:  # noqa: BLE001
