@@ -7,11 +7,13 @@ history and "Export (API)". It has no secret widget a custom node can use: its o
 two comfy.org keys (execution.SENSITIVE_EXTRA_DATA_KEYS). So the key is never a widget value or a prompt value:
 
   * web/quantfunc_api_key.js: the field is ComfyUI's native text row, never saved (serialize = false) and showing only
-    the shortened key. It POSTs a typed key to /quantfunc/api_key and queues only the reference it gets back;
+    "" (default) or the shortened key. It POSTs a typed key to /quantfunc/api_key and queues only the reference it gets
+    back (or POSTs {"key": "", "clear": true} to clear a previously saved personal key);
   * this module keeps the key in this ComfyUI process, behind that reference, and turns the reference back into the key
     for the loader (field_key). A reference means nothing to another process, or after a restart.
-config.json is where the key persists (user 2026-09-27): a well-formed key the field POSTs is saved there, and a field
-with nothing typed shows config.json's key, shortened (GET). The whole key never goes back to the browser.
+User config.json is where a personal key persists (user 2026-09-27): a well-formed key the field POSTs is saved there,
+and a field with nothing typed shows only the user's own config.json key, shortened (GET, empty by default when no
+personal key is saved - never config.default.json's starter key). The whole key never goes back to the browser.
 Every QuantFunc loader gets the hidden `api_key` input from add_api_key_input, in the same post-registration loop that
 gives it `log_level`; the field's script draws the field on exactly the QuantFunc nodes that declare it.
 """
@@ -80,9 +82,13 @@ def shortened(key):
     return "" if not key else f"{head}{body[:4]}\u2026{body[-4:]}" if len(body) > 8 else f"{head}\u2026"
 
 
+def _defaults_path(keyfile):
+    return os.path.join(os.path.dirname(keyfile), DEFAULTS_NAME)
+
+
 def config_to_read(keyfile):
     """The user's config.json, or before the first save the shipped defaults beside it."""
-    default = os.path.join(os.path.dirname(keyfile), DEFAULTS_NAME)
+    default = _defaults_path(keyfile)
     return default if not os.path.exists(keyfile) and os.path.exists(default) else keyfile
 
 
@@ -98,9 +104,23 @@ def _load(path):
     return c if isinstance(c, dict) else None
 
 
+def load_defaults(keyfile):
+    """The shipped defaults JSON object beside `keyfile`, or {} when absent or unreadable."""
+    return _load(_defaults_path(keyfile)) or {}
+
+
 def saved_key(keyfile):
-    key = (_load(config_to_read(keyfile)) or {}).get("api_key", "")
-    return key if isinstance(key, str) else ""
+    """Only the user's own config.json api_key (never the shipped starter key in config.default.json),
+    so loader nodes default to an empty api_key field until the user explicitly saves a personal key."""
+    key = (_load(keyfile) or {}).get("api_key", "")
+    return key.strip() if isinstance(key, str) else ""
+
+
+def clear_key(keyfile):
+    """Clear api_key in an existing user config.json, keeping every other field. No-op when absent."""
+    if not os.path.exists(keyfile):
+        return False
+    return save_key(keyfile, "")
 
 
 def save_key(keyfile, key):
@@ -159,9 +179,10 @@ def add_api_key_input(cls, published):
 
 def register_route(routes, keyfile):
     """Add /quantfunc/api_key to ComfyUI's route table (PromptServer.instance.routes); `keyfile()` is config.json's path.
-    GET -> {"shown": config.json's key, shortened}. POST {"key": text} -> {"ref": reference ("" for an empty key),
-    "saved": whether the key went to config.json (only a well-formed one does), "shown": ...}. Neither ever answers
-    with, or logs, the whole key."""
+    GET -> {"shown": user config.json's key shortened, or "" when unset}. POST {"key": text, "clear": bool?} -> {"ref":
+    reference ("" for an empty key), "saved": whether config.json was updated (true for a well-formed key or an explicit
+    clear: true on an existing config.json), "shown": ...}; contradictory clear: true with non-empty key -> 400. Neither
+    ever answers with, or logs, the whole key."""
     from aiohttp import web
 
     async def get_key(request):
@@ -173,11 +194,19 @@ def register_route(routes, keyfile):
         except ValueError:
             body = None
         key = body.get("key") if isinstance(body, dict) else None
-        if not isinstance(key, str) or len(key) > _MAX_FIELD:
+        clear_flag = body.get("clear", False) if isinstance(body, dict) else False
+        if not isinstance(key, str) or len(key) > _MAX_FIELD or not isinstance(clear_flag, bool):
             return web.json_response({"error": 'expected a JSON object {"key": "<the API key>"}'}, status=400)
         key = key.strip()
+        if clear_flag and key:
+            return web.json_response({"error": "clear cannot be combined with a non-empty key"}, status=400)
         saved = False
-        if KEY_FORMAT.fullmatch(key):
+        if clear_flag:
+            try:
+                saved = clear_key(keyfile())
+            except OSError:
+                pass
+        elif KEY_FORMAT.fullmatch(key):
             try:
                 saved = save_key(keyfile(), key)
             except OSError:

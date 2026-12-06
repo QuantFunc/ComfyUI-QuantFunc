@@ -180,7 +180,8 @@ def _read_auth(ui_key=None):
     if ui_key:
         return ui_key, surl
     key = os.environ.get("QUANTFUNC_API_KEY", "")
-    keyfile = qf_api_key.config_to_read(_resolve_keyfile())
+    raw_keyfile = _resolve_keyfile()
+    keyfile = qf_api_key.config_to_read(raw_keyfile)
     if not key and keyfile and os.path.exists(keyfile):
         try:
             with open(keyfile, encoding="utf-8") as fh:
@@ -193,7 +194,16 @@ def _read_auth(ui_key=None):
             raise RuntimeError(
                 f"qf_native: the keyfile {keyfile} must hold a JSON object. Set QUANTFUNC_API_KEY (the file "
                 f"is then not read), or restore the file: reinstall or update the QuantFunc plugin.")
-        key, surl = c.get("api_key", ""), c.get("server_url", surl)
+        raw_key = c.get("api_key", "")
+        key = raw_key.strip() if isinstance(raw_key, str) else ""
+        if isinstance(c.get("server_url"), str) and c.get("server_url"):
+            surl = c["server_url"]
+        if not key and keyfile == raw_keyfile:
+            dc = qf_api_key.load_defaults(raw_keyfile)
+            dkey = dc.get("api_key", "")
+            key = dkey.strip() if isinstance(dkey, str) else ""
+            if not c.get("server_url") and isinstance(dc.get("server_url"), str) and dc.get("server_url"):
+                surl = dc["server_url"]
     return key, surl
 
 
