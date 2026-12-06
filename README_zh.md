@@ -386,7 +386,7 @@
   </tbody>
 </table>
 
-**双采神经超分模型：** 下载 [`minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors`](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler)（Apache-2.0）至 `ComfyUI/models/latent_upscale_models/`（`sharpness = 3`，零 VAE 解码/重编码，解码后自动清晰度增强），或将 `upscale_model` 设为 `none` 回退 `nearest-exact`。[查看全部示例工作流 →](example_workflows/)
+**双采神经超分模型：** 下载 [`minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors`](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler/resolve/main/minimax_h3_latent_upscaler_2d_conv_v1/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors)（Apache-2.0，[模型仓库](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler)）至 `ComfyUI/models/latent_upscale_models/`（`sharpness = 3`，零 VAE 解码/重编码，解码后自动清晰度增强），或将 `upscale_model` 设为 `none` 回退 `nearest-exact`。[查看全部示例工作流 →](example_workflows/)
 
 > **调优提示：** `quality_enhance` 默认开启（**建议文戏关闭提速、武戏开启保细节**）；追求极限画质可将 `attention_backend` 调为 `int8`/`fp16`、`sparse_attn` 调为 `quality`/`off`，并关闭 `block_cache`/`step_cache`（`0`）。
 

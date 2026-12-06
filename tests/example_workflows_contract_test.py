@@ -52,6 +52,17 @@ EXPECTED_WORKFLOWS = {
 H3_FLEX_SCHEDULER_TYPE = "QuantFuncH3FlexScheduler"
 H3_FLEX_DEFAULT_STEPS = "6"
 H3_NEURAL_UPSCALER_FILE = "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors"
+H3_NEURAL_UPSCALER_DIR = "latent_upscale_models"
+H3_NEURAL_UPSCALER_URL = (
+    "https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler/resolve/main/"
+    "minimax_h3_latent_upscaler_2d_conv_v1/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors"
+)
+H3_NEURAL_UPSCALER_TITLE = "QuantFunc MiniMax-H3 Latent Upscale (Neural Model / Resolution)"
+H3_NEURAL_UPSCALER_MODEL_ENTRY = {
+    "name": H3_NEURAL_UPSCALER_FILE,
+    "url": H3_NEURAL_UPSCALER_URL,
+    "directory": H3_NEURAL_UPSCALER_DIR,
+}
 H3_NEURAL_UPSCALER_SHARPNESS = 3
 FORBIDDEN_CAS_NODE_TYPE = "QuantFuncImageCAS"
 
@@ -910,6 +921,17 @@ def _validate_video_resolution_wiring(name, doc):
         ):
             raise ValueError(f"{name}: QuantFuncH3LatentUpscale widgets_values_named={uwvn!r} out of sync")
 
+        if up.get("title") != H3_NEURAL_UPSCALER_TITLE:
+            raise ValueError(
+                f"{name}: QuantFuncH3LatentUpscale title={up.get('title')!r} != {H3_NEURAL_UPSCALER_TITLE!r}"
+            )
+        up_props = up.get("properties")
+        up_models = up_props.get("models") if isinstance(up_props, dict) else None
+        if not isinstance(up_models, list) or up_models != [H3_NEURAL_UPSCALER_MODEL_ENTRY]:
+            raise ValueError(
+                f"{name}: QuantFuncH3LatentUpscale properties.models={up_models!r} != {[H3_NEURAL_UPSCALER_MODEL_ENTRY]!r}"
+            )
+
         tw_inp = _assert_wire(vr, 2, up, "target_width")
         th_inp = _assert_wire(vr, 3, up, "target_height")
         for slot_name, inp in (("target_width", tw_inp), ("target_height", th_inp)):
@@ -982,9 +1004,27 @@ def _validate_video_resolution_wiring(name, doc):
             "nearest-exact",
             "upscale_method",
             H3_NEURAL_UPSCALER_FILE,
+            H3_NEURAL_UPSCALER_URL,
+            "ComfyUI/models/latent_upscale_models/",
         ):
             if req_tok not in note_text:
                 raise ValueError(f"{name}: double-sampling MarkdownNote id=1 missing {req_tok!r}")
+        zh_marker = "### 用法说明（中文）"
+        if zh_marker not in note_text:
+            raise ValueError(f"{name}: double-sampling MarkdownNote id=1 missing {zh_marker!r}")
+        en_section, zh_section = note_text.split(zh_marker, 1)
+        for sec_label, sec_text in (("EN", en_section), ("ZH", zh_section)):
+            for sec_tok in (
+                H3_NEURAL_UPSCALER_FILE,
+                H3_NEURAL_UPSCALER_URL,
+                "ComfyUI/models/latent_upscale_models/",
+                "QuantFunc MiniMax-H3 Latent Upscale",
+                "`upscale_model`",
+            ):
+                if sec_tok not in sec_text:
+                    raise ValueError(
+                        f"{name}: double-sampling MarkdownNote id=1 {sec_label} section missing {sec_tok!r}"
+                    )
     for stale in stale_tokens:
         if stale in note_text:
             raise ValueError(f"{name}: MarkdownNote id=1 contains stale text {stale!r}")
@@ -1722,6 +1762,17 @@ def _validate_bilingual_usage_and_quality_notes(name, doc, loaders):
                     )
 
 
+def _validate_doc_upscaler_guidance(doc_name, text):
+    """Validate direct H3 neural upscaler download URL and placement folder across shipped docs."""
+    for req_upscaler_tok in (
+        H3_NEURAL_UPSCALER_FILE,
+        H3_NEURAL_UPSCALER_URL,
+        "ComfyUI/models/latent_upscale_models/",
+    ):
+        if req_upscaler_tok not in text:
+            raise ValueError(f"{doc_name}: missing neural upscaler guidance token {req_upscaler_tok!r}")
+
+
 def _validate_docs_bilingual_and_guidance(doc_name, text):
     """Validate README.md / docs/USER_GUIDE.md bilingual guidance, video-scoped cache tips, and clean wording."""
     for tok in _DOCS_REQUIRED_TOKENS:
@@ -1780,9 +1831,7 @@ def _validate_docs_bilingual_and_guidance(doc_name, text):
                     raise ValueError(f"{doc_name}: {h3_wf} row contains stale {bad_d!r}")
             if "fl2va" in h3_wf and "896x512" in row:
                 raise ValueError(f"{doc_name}: {h3_wf} row contains stale '896x512' (FL2VA double-sampling is 2.0x 672x384)")
-    for req_upscaler_tok in (H3_NEURAL_UPSCALER_FILE, "models/latent_upscale_models/"):
-        if req_upscaler_tok not in text:
-            raise ValueError(f"{doc_name}: missing neural upscaler guidance token {req_upscaler_tok!r}")
+    _validate_doc_upscaler_guidance(doc_name, text)
     if FORBIDDEN_CAS_NODE_TYPE in text:
         raise ValueError(f"{doc_name}: must not document removed node {FORBIDDEN_CAS_NODE_TYPE!r}")
     if doc_name == "README.md":
@@ -3441,6 +3490,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         for rel in ("README.md", "docs/USER_GUIDE.md"):
             with self.subTest(doc=rel):
                 _validate_docs_bilingual_and_guidance(rel, (PLUGIN / rel).read_text(encoding="utf-8"))
+        _validate_doc_upscaler_guidance("README_zh.md", (PLUGIN / "README_zh.md").read_text(encoding="utf-8"))
 
     def test_mutation_bilingual_quality_note_rejected(self):
         def _replace_note(doc, old_s, new_s):
@@ -3651,6 +3701,13 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 with self.subTest(doc=rel, stripped_vr=vr_tok):
                     with self.assertRaisesRegex(ValueError, "QuantFunc Video Resolution"):
                         _validate_docs_bilingual_and_guidance(rel, raw.replace(vr_tok, "ManualPixelInput"))
+            for up_tok in (H3_NEURAL_UPSCALER_URL, "ComfyUI/models/latent_upscale_models/"):
+                with self.subTest(doc=rel, stripped_upscaler_doc=up_tok):
+                    with self.assertRaisesRegex(ValueError, "missing neural upscaler guidance token"):
+                        _validate_docs_bilingual_and_guidance(
+                            rel,
+                            raw.replace(up_tok, "https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler"),
+                        )
             if rel == "docs/USER_GUIDE.md":
                 with self.subTest(doc=rel, case="ltx25_row_missing_preset"):
                     mut = raw.replace("; `attention_backend` int8, `sparse_attn` fast", "", 1)
@@ -3663,6 +3720,18 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     with self.subTest(doc=rel, stripped_video_tip=video_tip):
                         with self.assertRaisesRegex(ValueError, "unified video preset mention"):
                             _validate_docs_bilingual_and_guidance(rel, raw.replace(video_tip, "MiniMax-H3"))
+        zh_raw = (PLUGIN / "README_zh.md").read_text(encoding="utf-8")
+        for up_tok in (
+            H3_NEURAL_UPSCALER_FILE,
+            H3_NEURAL_UPSCALER_URL,
+            "ComfyUI/models/latent_upscale_models/",
+        ):
+            with self.subTest(doc="README_zh.md", stripped_upscaler_doc=up_tok):
+                with self.assertRaisesRegex(ValueError, "missing neural upscaler guidance token"):
+                    _validate_doc_upscaler_guidance(
+                        "README_zh.md",
+                        zh_raw.replace(up_tok, "https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler"),
+                    )
 
     def test_video_resolution_wiring_mutations_fail(self):
         # M08: all 8 mutation classes across all 9 video workflows must fail loudly.
@@ -3911,6 +3980,66 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
 
                 with self.assertRaisesRegex(ValueError, "path traversal"):
                     validate_workflow(wf, self._mutate_doc(wf, mut_trav), self.schemas)
+
+            # (3b) node title, properties.models auto-download metadata & EN/ZH MarkdownNote guidance enforced
+            for bad_title_case, bad_title in (
+                ("stale_upscale_title", "Upscale latent (size & method from QuantFunc Video Resolution)"),
+                ("missing_upscale_title", None),
+            ):
+                with self.subTest(case=bad_title_case, wf=wf):
+                    def mut_title(doc, t=bad_title):
+                        up = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3LatentUpscale")
+                        if t is None:
+                            up.pop("title", None)
+                        else:
+                            up["title"] = t
+
+                    with self.assertRaisesRegex(ValueError, "QuantFuncH3LatentUpscale title"):
+                        validate_workflow(wf, self._mutate_doc(wf, mut_title), self.schemas)
+
+            for bad_case, mut_fn in (
+                ("missing_properties", lambda u: u.pop("properties", None)),
+                ("non_dict_properties", lambda u: u.__setitem__("properties", [])),
+                ("missing_models_prop", lambda u: u.get("properties", {}).pop("models", None)),
+                ("non_list_models", lambda u: u["properties"].__setitem__("models", {})),
+                ("empty_models_list", lambda u: u["properties"].__setitem__("models", [])),
+                ("duplicate_models_entry", lambda u: u["properties"]["models"].append(dict(u["properties"]["models"][0]))),
+                ("extra_model_key", lambda u: u["properties"]["models"][0].__setitem__("extra", "unexpected")),
+                ("wrong_model_dir", lambda u: u["properties"]["models"][0].__setitem__("directory", "diffusion_models")),
+                ("wrong_model_url", lambda u: u["properties"]["models"][0].__setitem__("url", "https://example.com/bad.safetensors")),
+                ("wrong_model_name", lambda u: u["properties"]["models"][0].__setitem__("name", "other.safetensors")),
+            ):
+                with self.subTest(case=bad_case, wf=wf):
+                    def mut_props(doc, fn=mut_fn):
+                        up = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3LatentUpscale")
+                        fn(up)
+
+                    with self.assertRaisesRegex(ValueError, "properties\\.models"):
+                        validate_workflow(wf, self._mutate_doc(wf, mut_props), self.schemas)
+
+            zh_marker = "### 用法说明（中文）"
+            for sec_label in ("EN", "ZH"):
+                for missing_tok in (
+                    "ComfyUI/models/latent_upscale_models/",
+                    H3_NEURAL_UPSCALER_URL,
+                    "QuantFunc MiniMax-H3 Latent Upscale",
+                    "`upscale_model`",
+                ):
+                    with self.subTest(case=f"missing_{sec_label}_note_guidance", wf=wf, missing_tok=missing_tok):
+                        def mut_note(doc, sec=sec_label, tok=missing_tok):
+                            note = next(n for n in doc["nodes"] if n["id"] == 1 and n["type"] == "MarkdownNote")
+                            en_part, zh_part = note["widgets_values"][0].split(zh_marker, 1)
+                            if sec == "EN":
+                                en_part = en_part.replace(tok, "REMOVED")
+                            else:
+                                zh_part = zh_part.replace(tok, "REMOVED")
+                            updated = en_part + zh_marker + zh_part
+                            note["widgets_values"][0] = updated
+                            if isinstance(note.get("widgets_values_named"), dict) and "text" in note["widgets_values_named"]:
+                                note["widgets_values_named"]["text"] = updated
+
+                        with self.assertRaisesRegex(ValueError, f"MarkdownNote id=1 {sec_label} section missing"):
+                            validate_workflow(wf, self._mutate_doc(wf, mut_note), self.schemas)
 
             # (4) Direct VAEDecode -> CreateVideo link broken or removed QuantFuncImageCAS node re-injected
             with self.subTest(case="forbid_cas_node_reinserted", wf=wf):
