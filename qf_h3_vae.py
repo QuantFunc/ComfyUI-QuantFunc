@@ -10,6 +10,7 @@ fail-closed before tensor payload loading.
 
 from collections import OrderedDict
 from contextlib import contextmanager
+import ctypes
 import gc
 import inspect
 import json
@@ -18,7 +19,9 @@ import os
 import re
 import stat
 import struct
+import sys
 import threading
+import weakref
 
 import torch
 import torch.nn as nn
@@ -58,6 +61,8 @@ VAE_FOLDER = "vae"
 _NO_VAE_HINT = "(no .safetensors in models/vae)"
 _VALID_DTYPES = ("auto", "fp16", "bf16", "fp32")
 _VALID_ATTENTION_MODES = ("auto", "sdpa")
+_VALID_VAE_BACKENDS = ("auto", "native", "python")
+_ENV_VAE_BACKEND = "QF_VAE_BACKEND"
 _DENSE_SAFETENSORS_DTYPES = frozenset({"F16", "BF16", "F32"})
 _SCALE_SAFETENSORS_DTYPES = frozenset({"F16", "BF16", "F32"})
 _SUPPORTED_QUANT_FORMATS = frozenset({"int8_tensorwise"})
@@ -2190,6 +2195,46 @@ def _load_encoder_state(encoder, sd, target_dtype):
         )
 
 
+def _build_and_load_h3_encoder(spec, sd, target_dtype):
+    """Construct upstream EncoderFCN3D + 1x1x1 quant_conv from checkpoint state_dict."""
+    enc = _build_upstream_encoder(spec.encoder_config, target_dtype)
+    _load_encoder_state(enc, sd, target_dtype)
+    latent_ch = int(spec.latent_channels)
+    has_qc_b = f"{spec.quant_conv_prefix}quant_conv.bias" in sd
+    qc = nn.Conv3d(2 * latent_ch, 2 * latent_ch, 1, bias=has_qc_b, dtype=target_dtype)
+    _load_conv3d_1x1_from_sd(qc, sd, spec.quant_conv_prefix, "quant_conv", target_dtype)
+    return enc, qc
+
+
+def _h3_decode_output_shape(input_shape, *, latent_channels, out_channels, time_block, vae_ratio_t, vae_ratio):
+    if len(input_shape) != 5:
+        raise ValueError(f"QuantFuncH3VAE: expected 5D latent shape, got {tuple(input_shape)}")
+    b, c, t, h, w = (int(v) for v in input_shape)
+    if b <= 0 or c != latent_channels or t <= 0 or h <= 0 or w <= 0:
+        raise ValueError(
+            f"QuantFuncH3VAE: invalid latent shape {tuple(input_shape)} "
+            f"(expected [B>0, {latent_channels}, T>0, H>0, W>0])"
+        )
+    frames = sol_output_frames(t, t_global_offset=0, time_block=time_block, patch_t=vae_ratio_t)
+    return (b, out_channels, frames, h * vae_ratio, w * vae_ratio)
+
+
+def _validate_h3_latent_z(z, latent_channels):
+    _validate_finite_tensor(z, "latent z")
+    if (
+        z.ndim != 5
+        or int(z.shape[0]) <= 0
+        or int(z.shape[1]) != latent_channels
+        or int(z.shape[2]) <= 0
+        or int(z.shape[3]) <= 0
+        or int(z.shape[4]) <= 0
+    ):
+        raise ValueError(
+            f"QuantFuncH3VAE: invalid latent shape {tuple(z.shape)} "
+            f"(expected [B>0, {latent_channels}, T>0, H>0, W>0])"
+        )
+
+
 def _validate_finite_tensor(tensor, name):
     if not isinstance(tensor, torch.Tensor) or not tensor.is_floating_point():
         raise ValueError(f"QuantFuncH3VAE: {name} must be a floating-point torch.Tensor")
@@ -2198,9 +2243,10 @@ def _validate_finite_tensor(tensor, name):
 
 
 def _encode_moments_safe(encoder, quant_conv, x):
-    """Run EncoderFCN3D + quant_conv with lossless FP32 execution for CPU bfloat16."""
+    """Run EncoderFCN3D + quant_conv with lossless FP32 execution for CPU fp16/bf16."""
     if x.device.type == "cpu" and (
-        x.dtype == torch.bfloat16 or quant_conv.weight.dtype == torch.bfloat16
+        x.dtype in (torch.bfloat16, torch.float16)
+        or quant_conv.weight.dtype in (torch.bfloat16, torch.float16)
     ):
         # PyTorch CPU backend rejects cudnn_convolution on BFloat16 inside CausalConv3d;
         # bf16 -> fp32 -> bf16 is bit-exact and keeps CPU dtype="bf16" encode working cleanly.
@@ -2372,15 +2418,7 @@ class _QuantFuncSolVideoVAE(nn.Module):
             self.post_quant_conv = None
 
         if self.has_encoder:
-            self.encoder = _build_upstream_encoder(spec.encoder_config, target_dtype)
-            _load_encoder_state(self.encoder, sd, target_dtype)
-            has_qc_b = f"{spec.quant_conv_prefix}quant_conv.bias" in sd
-            self.quant_conv = nn.Conv3d(
-                2 * self.latent_channels, 2 * self.latent_channels, 1, bias=has_qc_b, dtype=target_dtype
-            )
-            _load_conv3d_1x1_from_sd(
-                self.quant_conv, sd, spec.quant_conv_prefix, "quant_conv", target_dtype
-            )
+            self.encoder, self.quant_conv = _build_and_load_h3_encoder(spec, sd, target_dtype)
         else:
             self.encoder = None
             self.quant_conv = None
@@ -2402,16 +2440,14 @@ class _QuantFuncSolVideoVAE(nn.Module):
         return _apply_with_fp32_guard(self, super()._apply, fn, recurse, self.proj_out)
 
     def decode_output_shape(self, input_shape):
-        if len(input_shape) != 5:
-            raise ValueError(f"QuantFuncH3VAE: expected 5D latent shape, got {tuple(input_shape)}")
-        b, c, t, h, w = (int(v) for v in input_shape)
-        if b <= 0 or c != self.latent_channels or t <= 0 or h <= 0 or w <= 0:
-            raise ValueError(
-                f"QuantFuncH3VAE: invalid latent shape {tuple(input_shape)} "
-                f"(expected [B>0, {self.latent_channels}, T>0, H>0, W>0])"
-            )
-        frames = sol_output_frames(t, t_global_offset=0, time_block=self.time_block, patch_t=self.vae_ratio_t)
-        return (b, self.out_channels, frames, h * self.vae_ratio, w * self.vae_ratio)
+        return _h3_decode_output_shape(
+            input_shape,
+            latent_channels=self.latent_channels,
+            out_channels=self.out_channels,
+            time_block=self.time_block,
+            vae_ratio_t=self.vae_ratio_t,
+            vae_ratio=self.vae_ratio,
+        )
 
     def _finalize_pixels(self, raw):
         p = raw.float() * self.pixel_std.to(device=raw.device, dtype=torch.float32)
@@ -2997,15 +3033,7 @@ def _get_comfy_vae_classes():
                 )
 
                 if self.has_encoder:
-                    self.encoder = _build_upstream_encoder(spec.encoder_config, target_dtype)
-                    _load_encoder_state(self.encoder, sd, target_dtype)
-                    has_qc_b = f"{spec.quant_conv_prefix}quant_conv.bias" in sd
-                    self.quant_conv = nn.Conv3d(
-                        2 * self.latent_channels, 2 * self.latent_channels, 1, bias=has_qc_b, dtype=target_dtype
-                    )
-                    _load_conv3d_1x1_from_sd(
-                        self.quant_conv, sd, spec.quant_conv_prefix, "quant_conv", target_dtype
-                    )
+                    self.encoder, self.quant_conv = _build_and_load_h3_encoder(spec, sd, target_dtype)
                 else:
                     self.encoder = None
                     self.quant_conv = None
@@ -3259,19 +3287,7 @@ def _get_comfy_vae_classes():
                 return self._finalize_pixels(raw[:, :, self.frame_pre_padding : self.frame_pre_padding + 1, :, :])
 
             def _validate_latent_z(self, z):
-                _validate_finite_tensor(z, "latent z")
-                if (
-                    z.ndim != 5
-                    or int(z.shape[0]) <= 0
-                    or int(z.shape[1]) != self.latent_channels
-                    or int(z.shape[2]) <= 0
-                    or int(z.shape[3]) <= 0
-                    or int(z.shape[4]) <= 0
-                ):
-                    raise ValueError(
-                        f"QuantFuncH3VAE: invalid latent shape {tuple(z.shape)} "
-                        f"(expected [B>0, {self.latent_channels}, T>0, H>0, W>0])"
-                    )
+                _validate_h3_latent_z(z, self.latent_channels)
 
             def decode(self, z, output_buffer=None):
                 self._validate_latent_z(z)
@@ -3328,8 +3344,115 @@ def _get_comfy_vae_classes():
                 return _encode_video_or_tiled(self, x, tile_x=tile_x, tile_y=tile_y, overlap=overlap)
 
         @_console_safe_methods
+        class _QuantFuncNativeVaePatcher(mp.CoreModelPatcher):
+            """ComfyUI CoreModelPatcher bridge tracking native qf_vae_t VRAM without unpatch_model self-eviction."""
+
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._qf_torch_size_enc_id = id(getattr(self.model, "encoder", None))
+                patchers = getattr(self.model, "_qf_patchers", None)
+                if patchers is not None:
+                    patchers.add(self)
+
+            def _engine(self):
+                return getattr(getattr(self, "model", None), "_qf", None)
+
+            def _torch_model_size(self):
+                enc_id = id(getattr(self.model, "encoder", None))
+                if enc_id != getattr(self, "_qf_torch_size_enc_id", None):
+                    self.size = 0
+                    self._qf_torch_size_enc_id = enc_id
+                return super().model_size()
+
+            def clone(self, *args, **kwargs):
+                cloned = super().clone(*args, **kwargs)
+                if isinstance(cloned, _QuantFuncNativeVaePatcher):
+                    cloned.size = 0
+                    cloned._qf_torch_size_enc_id = id(getattr(cloned.model, "encoder", None))
+                    patchers = getattr(cloned.model, "_qf_patchers", None)
+                    if patchers is not None:
+                        patchers.add(cloned)
+                return cloned
+
+            def is_dynamic(self):
+                return False
+
+            def loaded_size(self):
+                base = super().loaded_size()
+                eng = self._engine()
+                if eng is None:
+                    return base
+                return base + int(eng.resident_vram_bytes())
+
+            def model_size(self):
+                base = int(self._torch_model_size())
+                eng = self._engine()
+                if eng is None:
+                    return max(1, base)
+                resident = int(eng.resident_vram_bytes())
+                cap = int(getattr(eng, "capacity_bytes", 0) or 0)
+                cold_est = 0
+                cold_fn = getattr(eng, "cold_vram_need_bytes", None)
+                cold = cold_fn() if callable(cold_fn) else getattr(eng, "cold_estimate", None)
+                if cold is not None:
+                    cold_est = int(getattr(cold, "bytes", 0) or 0)
+                known_native = max(resident, cap, cold_est)
+                fallback = int(getattr(self.model, "_qf_cold_fallback_bytes", 0) or 0)
+                native_sz = known_native if known_native > 0 else fallback
+                return max(1, base + native_sz)
+
+            def partially_load(self, device_to, extra_memory=0, force_patch_weights=False):
+                if device_to != self.load_device:
+                    raise ValueError("a QuantFunc native VAE cannot migrate its native resources")
+                if extra_memory < 0:
+                    self.partially_unload(self.offload_device, -extra_memory, force_patch_weights=force_patch_weights)
+                    return 0
+                eng = self._engine()
+                before_native = int(eng.resident_vram_bytes()) if eng is not None else 0
+                before_torch = int(getattr(self.model, "model_loaded_weight_memory", 0))
+                super().partially_load(device_to, extra_memory, force_patch_weights=force_patch_weights)
+                # ComfyUI's full_load path writes self.model_size() (which includes native bytes) into
+                # model_loaded_weight_memory; clamp to Torch-only size so loaded_size() never double-counts.
+                torch_size = int(self._torch_model_size())
+                if getattr(self.model, "model_loaded_weight_memory", 0) > torch_size:
+                    self.model.model_loaded_weight_memory = torch_size
+                after_torch = int(getattr(self.model, "model_loaded_weight_memory", 0))
+                after_native = int(eng.resident_vram_bytes()) if eng is not None else 0
+                return max(0, (after_torch - before_torch) + (after_native - before_native))
+
+            def partially_unload(self, device_to, memory_to_free=0, force_patch_weights=False):
+                freed_native = 0
+                u64_max = qfe.QF_UINT64_MAX if qfe is not None else (1 << 64) - 1
+                if isinstance(memory_to_free, float) and math.isinf(memory_to_free):
+                    want = u64_max if memory_to_free > 0 else 0
+                else:
+                    want = max(0, min(int(memory_to_free), u64_max))
+                eng = self._engine()
+                if want > 0 and eng is not None and callable(getattr(eng, "unload_vram", None)):
+                    try:
+                        freed_native = int(eng.unload_vram(want))
+                    except Exception as exc:  # noqa: BLE001 - busy / OOM handler must not crash unload
+                        _log.warning("[qf_native] VAE partial VRAM unload skipped (busy or error): %s", exc)
+                return freed_native + super().partially_unload(
+                    device_to, memory_to_free, force_patch_weights=force_patch_weights
+                )
+
+            def detach(self, unpatch_all=True):
+                if unpatch_all:
+                    eng = self._engine()
+                    if eng is not None and callable(getattr(eng, "unload_vram", None)):
+                        try:
+                            u64_max = qfe.QF_UINT64_MAX if qfe is not None else (1 << 64) - 1
+                            eng.unload_vram(u64_max)
+                        except Exception as exc:  # noqa: BLE001 - OOM / POST /free must not raise
+                            _log.warning("[qf_native] VAE full VRAM unload during detach returned error: %s", exc)
+                if sys is None or sys.is_finalizing():
+                    return self.model
+                return super().detach(unpatch_all=unpatch_all)
+
+        @_console_safe_methods
         class _QuantFuncH3ComfyVAE(csd.VAE):
-            """ComfyUI comfy.sd.VAE wrapper around _QuantFuncSolVideoVAE / _QuantFunc36LVideoVAE."""
+            """ComfyUI comfy.sd.VAE wrapper around _QuantFuncSolVideoVAE / _QuantFunc36LVideoVAE / native VAE."""
 
             def __init__(self, first_stage_model, *, device, vae_dtype):
                 self.first_stage_model = first_stage_model.eval()
@@ -3405,12 +3528,21 @@ def _get_comfy_vae_classes():
                 self.output_device = mm.intermediate_device()
                 offload_device = mm.vae_offload_device()
                 mm.archive_model_dtypes(self.first_stage_model)
-                self.patcher = mp.CoreModelPatcher(
+                patcher_cls = (
+                    _QuantFuncNativeVaePatcher
+                    if getattr(self.first_stage_model, "_qf_is_native_vae", False)
+                    else mp.CoreModelPatcher
+                )
+                self.patcher = patcher_cls(
                     self.first_stage_model,
                     load_device=self.device,
                     offload_device=offload_device,
                 )
                 self.model_size()
+
+            def model_size(self):
+                self.size = int(self.patcher.model_size())
+                return self.size
 
             def _decode_tiled_owned(self, samples, **kwargs):
                 out = self.first_stage_model.decode_tiled(
@@ -3423,6 +3555,293 @@ def _get_comfy_vae_classes():
 
         _COMFY_CLASSES_CACHE = (_QuantFunc36LVideoVAE, _QuantFuncH3ComfyVAE)
         return _COMFY_CLASSES_CACHE
+
+
+def _resolve_vae_backend():
+    raw = os.environ.get(_ENV_VAE_BACKEND, "auto")
+    mode = raw.strip().lower() if isinstance(raw, str) else ""
+    if not mode:
+        return "auto"
+    if mode not in _VALID_VAE_BACKENDS:
+        raise ValueError(
+            f"QuantFuncH3VAE: {_ENV_VAE_BACKEND} must be one of {list(_VALID_VAE_BACKENDS)}, got {raw!r}"
+        )
+    return mode
+
+
+def _resolve_vae_producer_stream(z_in):
+    if getattr(z_in.device, "type", None) != "cuda" or not torch.cuda.is_available():
+        return 0
+    try:
+        cs = torch.cuda.current_stream(z_in.device)
+        raw = int(getattr(cs, "cuda_stream", 0) or 0)
+        return raw if raw != 0 else 1
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _torch_to_qf_vae_dtype(dt):
+    return {
+        torch.float32: qfe.QF_DTYPE_FP32,
+        torch.float16: qfe.QF_DTYPE_FP16,
+        torch.bfloat16: qfe.QF_DTYPE_BF16,
+    }.get(dt)
+
+
+@_console_safe_methods
+class _QuantFuncNativeVaeModel(nn.Module):
+    """ComfyUI first_stage_model backed by PC Engine qf_vae_t with dtype-aware output_buffer writes."""
+
+    comfy_has_chunked_io = True
+    _qf_is_minimax_h3_video_vae = True
+    _qf_is_native_vae = True
+
+    def __init__(self, spec, target_dtype, attention_mode, handle, *, cold_fallback_bytes=0):
+        super().__init__()
+        defaults = _minimax_h3_defaults()
+        self.spec = spec
+        self.arch = spec.arch
+        self.attention_mode = attention_mode
+        self.compute_dtype = target_dtype
+        self._qf = handle
+        self._qf_cold_fallback_bytes = int(cold_fallback_bytes or 0)
+        self.latent_channels = int(spec.latent_channels)
+        self.out_channels = int(spec.out_channels)
+        self.vae_ratio = int(spec.vae_ratio)
+        self.vae_ratio_t = int(spec.vae_ratio_t)
+        self.time_block = int(defaults["time_block"])
+        self.time_shift = int(defaults["time_shift"])
+        self.clip_length = int(defaults["clip_length"])
+        self.token_drop = int(defaults["token_drop"])
+        self.tokens_chunk_size = self.time_block
+        self.token_overlap = self.time_shift
+        self.tile_size = int(defaults["tile_size"])
+        self.tile_overlap_min = int(defaults["tile_overlap_min"])
+        self.noncausal = (spec.arch == "sol")
+        self.still_frame = None
+        self.has_encoder = bool(spec.has_encoder)
+        self.encoder = None
+        self.quant_conv = None
+        self._encoder_lock = threading.Lock()
+        self._qf_patchers = weakref.WeakSet()
+
+        self.register_buffer("latents_mean", torch.tensor(spec.latents_mean, dtype=torch.float32))
+        self.register_buffer("latents_std", torch.tensor(spec.latents_std, dtype=torch.float32))
+        self.register_buffer(
+            "pixel_mean",
+            torch.tensor(defaults["pixel_mean"], dtype=torch.float32).view(1, 3, 1, 1, 1),
+            persistent=False,
+        )
+        self.register_buffer(
+            "pixel_std",
+            torch.tensor(defaults["pixel_std"], dtype=torch.float32).view(1, 3, 1, 1, 1),
+            persistent=False,
+        )
+
+    def _apply(self, fn, recurse=True):
+        return _apply_with_fp32_guard(self, super()._apply, fn, recurse, None)
+
+    def decode_output_shape(self, input_shape):
+        return _h3_decode_output_shape(
+            input_shape,
+            latent_channels=self.latent_channels,
+            out_channels=self.out_channels,
+            time_block=self.time_block,
+            vae_ratio_t=self.vae_ratio_t,
+            vae_ratio=self.vae_ratio,
+        )
+
+    def _validate_latent_z(self, z):
+        if isinstance(z, torch.Tensor) and z.device.type not in ("cpu", "cuda"):
+            raise ValueError(
+                f"QuantFuncH3VAE: unsupported latent device {z.device!r}; expected 'cpu' or 'cuda'"
+            )
+        _validate_h3_latent_z(z, self.latent_channels)
+
+    def _decode_native(
+        self,
+        z,
+        *,
+        output_buffer=None,
+        tile_h=0,
+        tile_w=0,
+        tile_overlap=0,
+        tile_t=0,
+    ):
+        if not isinstance(z, torch.Tensor):
+            raise ValueError("QuantFuncH3VAE: latent z must be a floating-point torch.Tensor")
+        if z.device.type not in ("cpu", "cuda"):
+            raise ValueError(
+                f"QuantFuncH3VAE: unsupported latent device {z.device!r}; expected 'cpu' or 'cuda'"
+            )
+        self._validate_latent_z(z)
+        out_shape = self.decode_output_shape(z.shape)
+        if output_buffer is None:
+            output_buffer = torch.empty(out_shape, dtype=torch.float32, device=_intermediate_device())
+        elif not isinstance(output_buffer, torch.Tensor) or tuple(output_buffer.shape) != out_shape:
+            raise ValueError(
+                f"QuantFuncH3VAE: output_buffer shape {getattr(output_buffer, 'shape', None)!r} "
+                f"!= expected {out_shape!r}"
+            )
+        if output_buffer.device.type not in ("cpu", "cuda"):
+            raise ValueError(
+                f"QuantFuncH3VAE: unsupported output_buffer device {output_buffer.device!r}; expected 'cpu' or 'cuda'"
+            )
+
+        in_qf_dt = _torch_to_qf_vae_dtype(z.dtype)
+        if in_qf_dt is None:
+            z_in = z.to(dtype=self.compute_dtype if self.compute_dtype in (torch.float16, torch.bfloat16) else torch.float32)
+            in_qf_dt = _torch_to_qf_vae_dtype(z_in.dtype)
+        else:
+            z_in = z
+        if z_in.device.type == "cuda" and int(z_in.device.index or 0) != self._qf.device_id:
+            z_in = z_in.to(device=torch.device("cuda", self._qf.device_id))
+        if not z_in.is_contiguous():
+            z_in = z_in.contiguous()
+
+        out_qf_dt = _torch_to_qf_vae_dtype(output_buffer.dtype)
+        direct_write = (
+            out_qf_dt is not None
+            and output_buffer.is_contiguous()
+            and (
+                output_buffer.device.type == "cpu"
+                or (
+                    output_buffer.device.type == "cuda"
+                    and int(output_buffer.device.index or 0) == self._qf.device_id
+                )
+            )
+        )
+        if direct_write:
+            write_buf = output_buffer
+        else:
+            write_buf = torch.empty(out_shape, dtype=torch.float32, device=torch.device("cpu"))
+            out_qf_dt = qfe.QF_DTYPE_FP32
+
+        flags = qfe._QF_VAE_FLAG_APPLY_LATENT_DENORM
+        if z_in.device.type == "cpu":
+            flags |= qfe._QF_VAE_FLAG_LATENT_IS_HOST
+        if write_buf.device.type == "cpu":
+            flags |= qfe._QF_VAE_FLAG_OUTPUT_IS_HOST
+        if int(z_in.shape[2]) == 1:
+            flags |= qfe._QF_VAE_FLAG_STILL_FRAME_SINGLE
+
+        params = qfe._QFVaeDecodeParams(
+            struct_size=ctypes.sizeof(qfe._QFVaeDecodeParams),
+            latent_in=z_in.data_ptr(),
+            pixels_out=write_buf.data_ptr(),
+            pixels_out_capacity=int(write_buf.numel()) * int(write_buf.element_size()),
+            dims=(ctypes.c_int32 * 5)(*(int(d) for d in z_in.shape)),
+            latent_dtype=int(in_qf_dt),
+            out_dtype=int(out_qf_dt),
+            out_layout=qfe._QF_VAE_LAYOUT_BCTHW,
+            color_space=qfe._QF_VAE_COLOR_RGB_01,
+            temporal_mode=qfe._QF_VAE_TEMPORAL_AUTO,
+            flags=flags,
+            t_global_offset=0,
+            tile_h=int(tile_h),
+            tile_w=int(tile_w),
+            tile_overlap=int(tile_overlap),
+            tile_t=int(tile_t),
+            producer_stream=_resolve_vae_producer_stream(z_in),
+            options_json=None,
+        )
+        # Keep z_in and write_buf alive across the synchronous C-API decode call.
+        self._qf.decode(params)
+        if not direct_write:
+            output_buffer.copy_(write_buf.to(device=output_buffer.device, dtype=output_buffer.dtype))
+        return output_buffer
+
+    def decode(self, z, output_buffer=None):
+        return self._decode_native(z, output_buffer=output_buffer)
+
+    def decode_tiled(self, z, tile_x=None, tile_y=None, overlap=None, tile_t=None, overlap_t=None, output_buffer=None):
+        self._validate_latent_z(z)
+        _b, _c, t_lat, h, w = (int(v) for v in z.shape)
+        is_still = t_lat == 1
+        if tile_x is not None or tile_y is not None:
+            req_h = h if tile_y is None else max(1, int(tile_y))
+            req_w = w if tile_x is None else max(1, int(tile_x))
+            if req_h >= h and req_w >= w:
+                th_lat, tw_lat, ov_lat = 0, 0, 0
+            else:
+                active_h = min(req_h, h)
+                active_w = min(req_w, w)
+                th_lat = 0 if req_h >= h else active_h
+                tw_lat = 0 if req_w >= w else active_w
+                edge_min = min(th_lat if th_lat > 0 else h, tw_lat if tw_lat > 0 else w)
+                ov_req = _SPATIAL_OVERLAP_LATENT_DEFAULT if overlap is None else max(0, int(overlap))
+                ov_lat = min(ov_req, max(0, edge_min - 1))
+        else:
+            th_lat, tw_lat, ov_lat = 0, 0, 0
+        if not is_still and tile_t is not None:
+            t_req = max(1, int(tile_t))
+            aligned_t = (t_req // self.time_block) * self.time_block if t_req >= self.time_block else t_req
+            tt_lat = max(1, min(t_lat, aligned_t))
+        else:
+            tt_lat = 0
+        return self._decode_native(
+            z,
+            output_buffer=output_buffer,
+            tile_h=th_lat,
+            tile_w=tw_lat,
+            tile_overlap=ov_lat,
+            tile_t=tt_lat,
+        )
+
+    def _resolve_encode_target(self, x, device=None):
+        dev = torch.device(x.device if device is None else device) if isinstance(x, torch.Tensor) else None
+        dt = (
+            torch.float32
+            if (dev is not None and dev.type == "cpu" and self.compute_dtype == torch.float16)
+            else self.compute_dtype
+        )
+        return dev, dt
+
+    def _ensure_encoder(self, target_device=None):
+        if not self.has_encoder:
+            raise RuntimeError(
+                "QuantFuncH3VAE: loaded VAE checkpoint is decoder-only and does not include an encoder"
+            )
+        dev = None if target_device is None else torch.device(target_device)
+        dt = (
+            torch.float32
+            if (dev is not None and dev.type == "cpu" and self.compute_dtype == torch.float16)
+            else self.compute_dtype
+        )
+        with self._encoder_lock:
+            created = False
+            if self.encoder is None or self.quant_conv is None:
+                from safetensors.torch import load_file  # noqa: PLC0415
+                sd = load_file(self.spec.path, device="cpu")
+                try:
+                    enc, qc = _build_and_load_h3_encoder(self.spec, sd, dt)
+                finally:
+                    del sd
+                self.encoder = enc.eval()
+                self.quant_conv = qc.eval()
+                created = True
+            if dev is not None:
+                cur_p = next(self.encoder.parameters(), None)
+                if cur_p is None or cur_p.device != dev or (dev.type == "cpu" and cur_p.dtype == torch.float16):
+                    self.encoder.to(device=dev, dtype=dt)
+                cur_q = self.quant_conv.weight
+                if cur_q.device != dev or (dev.type == "cpu" and cur_q.dtype == torch.float16):
+                    self.quant_conv.to(device=dev, dtype=dt)
+            if created:
+                for patcher in list(getattr(self, "_qf_patchers", ())):
+                    patcher.size = 0
+
+    def encode(self, x, device=None):
+        dev, dt = self._resolve_encode_target(x, device=device)
+        self._ensure_encoder(target_device=dev)
+        x_in = x.to(dtype=dt) if (isinstance(x, torch.Tensor) and x.is_floating_point() and x.dtype != dt) else x
+        return _encode_video_or_tiled(self, x_in, device=dev)
+
+    def encode_tiled(self, x, tile_x=None, tile_y=None, overlap=None, tile_t=None, overlap_t=None):
+        dev, dt = self._resolve_encode_target(x, device=None)
+        self._ensure_encoder(target_device=dev)
+        x_in = x.to(dtype=dt) if (isinstance(x, torch.Tensor) and x.is_floating_point() and x.dtype != dt) else x
+        return _encode_video_or_tiled(self, x_in, device=dev, tile_x=tile_x, tile_y=tile_y, overlap=overlap)
 
 
 # -- Unified loader entry point -----------------------------------------------
@@ -3442,6 +3861,88 @@ def resolve_compute_dtype(dtype_choice, device):
     return resolved
 
 
+def _try_load_native_vae_model(spec, target_device, target_dtype, *, dtype, attention_mode):
+    backend_mode = _resolve_vae_backend()
+    if backend_mode == "python":
+        return None
+    require_native = backend_mode == "native"
+
+    if target_device.type != "cuda":
+        if require_native:
+            raise RuntimeError(
+                f"QuantFuncH3VAE: {_ENV_VAE_BACKEND}='native' requires a CUDA device, got {target_device}"
+            )
+        return None
+    if dtype == "fp32":
+        if require_native:
+            raise RuntimeError(
+                f"QuantFuncH3VAE: {_ENV_VAE_BACKEND}='native' supports dtype 'auto', 'fp16', or 'bf16' (got 'fp32')"
+            )
+        return None
+    if attention_mode == "sdpa":
+        if require_native:
+            raise RuntimeError(
+                f"QuantFuncH3VAE: {_ENV_VAE_BACKEND}='native' does not support attention_mode='sdpa'"
+            )
+        return None
+    if qfe is None:
+        if require_native:
+            raise RuntimeError(f"QuantFuncH3VAE: {_ENV_VAE_BACKEND}='native' requires qf_engine")
+        return None
+
+    dev_id = 0 if target_device.index is None else int(target_device.index)
+    if not require_native:
+        try:
+            if not qfe.has_ready_so(device_id=dev_id):
+                return None
+            lib = qfe.load_lib(device_id=dev_id)
+        except Exception as exc:  # noqa: BLE001
+            _log.info("[qf_native] QuantFuncH3VAE native probe unavailable, using Python fallback: %s", exc)
+            return None
+        if not qfe.has_native_vae_api(lib):
+            _log.info("[qf_native] Loaded QuantFunc engine lacks native VAE C-API, using Python fallback")
+            return None
+    else:
+        lib = qfe.load_lib(device_id=dev_id)
+        if not qfe.has_native_vae_api(lib):
+            raise RuntimeError(
+                f"QuantFuncH3VAE: {_ENV_VAE_BACKEND}='native' requested, but loaded engine library lacks qf_vae_* C-API symbols"
+            )
+
+    create_cfg = {
+        "vae_arch": "minimax_h3_sol" if spec.arch == "sol" else "minimax_h3_native",
+        "compute_dtype": "auto" if dtype == "auto" else dtype,
+        "attention_mode": "auto",
+        "temporal_mode": "sol_aligned",
+        "latents_mean": [float(x) for x in spec.latents_mean],
+        "latents_std": [float(x) for x in spec.latents_std],
+    }
+    try:
+        handle = qfe.QFVaeEngineHandle.create(
+            lib,
+            weights_path=spec.path,
+            device_id=dev_id,
+            config_json=create_cfg,
+        )
+    except qfe.QFVaeUnsupportedError as exc:
+        if require_native:
+            raise RuntimeError(str(exc)) from exc
+        _log.info("[qf_native] Native VAE refused checkpoint/config, falling back to Python: %s", exc)
+        return None
+
+    try:
+        file_bytes = int(os.path.getsize(spec.path))
+    except OSError:
+        file_bytes = 0
+    return _QuantFuncNativeVaeModel(
+        spec,
+        target_dtype,
+        attention_mode,
+        handle,
+        cold_fallback_bytes=file_bytes,
+    )
+
+
 def load_h3_vae_model(path, *, device=None, dtype="auto", attention_mode="auto"):
     """Load and validate a MiniMax-H3 VAE checkpoint into its first-stage nn.Module."""
     validate_attention_mode(attention_mode)
@@ -3457,6 +3958,16 @@ def load_h3_vae_model(path, *, device=None, dtype="auto", attention_mode="auto")
         target_device = torch.device(device)
 
     target_dtype = resolve_compute_dtype(dtype, target_device)
+
+    native_model = _try_load_native_vae_model(
+        spec,
+        target_device,
+        target_dtype,
+        dtype=dtype,
+        attention_mode=attention_mode,
+    )
+    if native_model is not None:
+        return native_model.eval(), target_device, target_dtype, spec
 
     from safetensors.torch import load_file  # noqa: PLC0415
     sd = load_file(spec.path, device="cpu")
@@ -3479,8 +3990,9 @@ def load_h3_comfy_vae(path, *, device=None, dtype="auto", attention_mode="auto")
     _cls_36l, cls_comfy = _get_comfy_vae_classes()
     vae = cls_comfy(model, device=target_device, vae_dtype=target_dtype)
     _log.info(
-        "[qf_native] QuantFuncH3VAE loaded arch=%s layers=%d quant=%s dtype=%s device=%s attention=%s",
+        "[qf_native] QuantFuncH3VAE loaded arch=%s backend=%s layers=%d quant=%s dtype=%s device=%s attention=%s",
         spec.arch,
+        "native" if getattr(model, "_qf_is_native_vae", False) else "python",
         spec.num_layers,
         spec.quant,
         target_dtype,

@@ -53,6 +53,14 @@ ALLOWED = {
         "QF_ATTN_CAP_FP16", "QF_ATTN_CAP_INT8", "QF_ATTN_CAP_INT4",
         "QF_MAX_STEP_REFS", "QF_UINT64_MAX")},
     ("qf_engine.py", "_LOG_INFO"): _ABI,
+    **{("qf_engine.py", n): _ABI for n in (
+        "_QF_DTYPE_UINT8",
+        "_QF_VAE_LAYOUT_BCTHW", "_QF_VAE_LAYOUT_BTHWC",
+        "_QF_VAE_COLOR_RAW", "_QF_VAE_COLOR_RGB_01", "_QF_VAE_COLOR_RGB_U8",
+        "_QF_VAE_TEMPORAL_AUTO", "_QF_VAE_TEMPORAL_SOL_ALIGNED", "_QF_VAE_TEMPORAL_CAUSAL_CONTINUOUS",
+        "_QF_VAE_FLAG_APPLY_LATENT_DENORM", "_QF_VAE_FLAG_LATENT_IS_HOST",
+        "_QF_VAE_FLAG_OUTPUT_IS_HOST", "_QF_VAE_FLAG_STILL_FRAME_SINGLE",
+        "_QF_VAE_FLAG_FIRST_FRAME_DWD", "_QF_VAE_FLAGS_KNOWN_MASK")},
     **{("qf_engine.py", n): "ELF / dlinfo format constant (the library-file format, not a model fact)"
        for n in ("_SHT_DYNAMIC", "_DT_NULL", "_DT_NEEDED", "_RTLD_DI_LINKMAP")},
     ("qf_engine.py", "_CONSUMER_SMS"): "QuantFunc PC Engine supported consumer GPU SM set (O6 product scope)",

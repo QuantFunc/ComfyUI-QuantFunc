@@ -4,6 +4,7 @@ Structs and function signatures mirror include/qf_capi.h verbatim.
 Host libquantfunc.so has zero CUDA DT_NEEDED imports; CUDA lives in the per-SM
 consumer kernel plugin libquantfunc_kernels.so (or libquantfunc_kernels-12.so for CUDA 12).
 """
+import atexit
 import builtins
 import contextlib
 import ctypes
@@ -153,6 +154,185 @@ def library_identity(lib):
     return ("dso", int(handle)) if handle is not None else ("library", lib)
 
 
+# ── Optional Host OOM Reclaim Callback & 11-symbol Native VAE C-API ────────────
+# Deliberately kept outside qf_capi.py (_CAPI_SIGNATURES=25, __all__=35) so
+# older 0.0.24 host libraries remain 100% compatible without ABI mismatch.
+
+_QF_DTYPE_UINT8 = 9
+_QF_VAE_LAYOUT_BCTHW = 0
+_QF_VAE_LAYOUT_BTHWC = 1
+_QF_VAE_COLOR_RAW = 0
+_QF_VAE_COLOR_RGB_01 = 1
+_QF_VAE_COLOR_RGB_U8 = 2
+_QF_VAE_TEMPORAL_AUTO = 0
+_QF_VAE_TEMPORAL_SOL_ALIGNED = 1
+_QF_VAE_TEMPORAL_CAUSAL_CONTINUOUS = 2
+
+_QF_VAE_FLAG_APPLY_LATENT_DENORM = 1 << 0
+_QF_VAE_FLAG_LATENT_IS_HOST = 1 << 1
+_QF_VAE_FLAG_OUTPUT_IS_HOST = 1 << 2
+_QF_VAE_FLAG_STILL_FRAME_SINGLE = 1 << 3
+_QF_VAE_FLAG_FIRST_FRAME_DWD = 1 << 4
+_QF_VAE_FLAGS_KNOWN_MASK = 0x1F
+
+
+class _QFVaeCreateParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("weights_path", ctypes.c_char_p),
+        ("device_id", ctypes.c_int32),
+        ("config_json", ctypes.c_char_p),
+    ]
+
+
+class _QFVaeDecodeParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("latent_in", ctypes.c_void_p),
+        ("pixels_out", ctypes.c_void_p),
+        ("pixels_out_capacity", ctypes.c_uint64),
+        ("dims", ctypes.c_int32 * 5),
+        ("latent_dtype", ctypes.c_int32),
+        ("out_dtype", ctypes.c_int32),
+        ("out_layout", ctypes.c_int32),
+        ("color_space", ctypes.c_int32),
+        ("temporal_mode", ctypes.c_int32),
+        ("flags", ctypes.c_uint32),
+        ("t_global_offset", ctypes.c_int32),
+        ("tile_h", ctypes.c_int32),
+        ("tile_w", ctypes.c_int32),
+        ("tile_overlap", ctypes.c_int32),
+        ("tile_t", ctypes.c_int32),
+        ("producer_stream", ctypes.c_size_t),
+        ("options_json", ctypes.c_char_p),
+    ]
+
+
+class _QFVaeDecodeBatchParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("base", _QFVaeDecodeParams),
+        ("num_items", ctypes.c_int32),
+        ("latents_in", ctypes.POINTER(ctypes.c_void_p)),
+        ("pixels_out", ctypes.POINTER(ctypes.c_void_p)),
+        ("out_capacities", ctypes.POINTER(ctypes.c_uint64)),
+    ]
+
+
+_V_OPT = ctypes.c_void_p
+_OPTIONAL_VAE_CAPI_SIGNATURES = (
+    ("qf_default_vae_create_params", _QFVaeCreateParams, []),
+    ("qf_default_vae_decode_params", _QFVaeDecodeParams, []),
+    ("qf_default_vae_decode_batch_params", _QFVaeDecodeBatchParams, []),
+    ("qf_vae_estimate_vram", ctypes.c_int, [ctypes.POINTER(_QFVaeCreateParams), ctypes.POINTER(QFVramEstimate)]),
+    ("qf_vae_create", ctypes.c_int, [ctypes.POINTER(_QFVaeCreateParams), ctypes.POINTER(_V_OPT)]),
+    ("qf_vae_destroy", None, [_V_OPT]),
+    ("qf_vae_query_output_shape", ctypes.c_int,
+     [_V_OPT, ctypes.POINTER(_QFVaeDecodeParams), ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_uint64)]),
+    ("qf_vae_decode", ctypes.c_int, [_V_OPT, ctypes.POINTER(_QFVaeDecodeParams)]),
+    ("qf_vae_decode_batch", ctypes.c_int, [_V_OPT, ctypes.POINTER(_QFVaeDecodeBatchParams)]),
+    ("qf_vae_unload_vram", ctypes.c_int, [_V_OPT, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)]),
+    ("qf_vae_resident_vram_bytes", ctypes.c_int, [_V_OPT, ctypes.POINTER(ctypes.c_uint64)]),
+)
+
+_HOST_OOM_CB_TYPE = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+_HOST_OOM_CB_LOCK = threading.Lock()
+_HOST_OOM_CB_REF = None
+_HOST_OOM_CB_FN = None
+_HOST_OOM_CB_ATEXIT_REGISTERED = False
+
+
+def _host_oom_reclaim_trampoline(_user_data):
+    """Host OOM reclaim callback invoked by the engine outside allocator locks; never raises into C."""
+    try:
+        _sys = sys
+        if _sys is None or _sys.is_finalizing():
+            return
+        import torch  # noqa: PLC0415
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except BaseException:  # noqa: BLE001
+        pass
+
+
+def _unregister_host_oom_reclaim_cb():
+    """Unregister host OOM callback so C++ drains in-flight calls before dropping the trampoline ref."""
+    global _HOST_OOM_CB_REF, _HOST_OOM_CB_FN
+    with _HOST_OOM_CB_LOCK:
+        fn = _HOST_OOM_CB_FN
+        _HOST_OOM_CB_FN = None
+        if fn is not None:
+            try:
+                fn(None, None)
+            except BaseException:  # noqa: BLE001
+                pass
+        _HOST_OOM_CB_REF = None
+
+
+def _register_host_oom_reclaim_cb(lib):
+    """Optionally probe and register qf_set_host_oom_reclaim_cb (compatible with 25-symbol 0.0.24 engines)."""
+    global _HOST_OOM_CB_REF, _HOST_OOM_CB_FN, _HOST_OOM_CB_ATEXIT_REGISTERED
+    fn = getattr(lib, "qf_set_host_oom_reclaim_cb", None)
+    if fn is None or not callable(fn):
+        return False
+    try:
+        fn.restype = ctypes.c_int
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    except (AttributeError, TypeError):
+        pass
+    with _HOST_OOM_CB_LOCK:
+        if _HOST_OOM_CB_REF is None:
+            _HOST_OOM_CB_REF = _HOST_OOM_CB_TYPE(_host_oom_reclaim_trampoline)
+        cb = _HOST_OOM_CB_REF
+        try:
+            st = fn(cb, None)
+        except Exception:  # noqa: BLE001
+            return False
+        if st is not None and st != QF_OK:
+            return False
+        _HOST_OOM_CB_FN = fn
+        if not _HOST_OOM_CB_ATEXIT_REGISTERED:
+            atexit.register(_unregister_host_oom_reclaim_cb)
+            _HOST_OOM_CB_ATEXIT_REGISTERED = True
+        return True
+
+
+def _bind_optional_vae(lib):
+    """Non-intrusively probe and bind all 11 optional qf_vae_* symbols; sets lib._qf_has_vae_api."""
+    fns = []
+    for name, restype, argtypes in _OPTIONAL_VAE_CAPI_SIGNATURES:
+        fn = getattr(lib, name, None)
+        if fn is None or not callable(fn):
+            try:
+                lib._qf_has_vae_api = False
+            except (AttributeError, TypeError):
+                pass
+            return False
+        fns.append((fn, restype, argtypes))
+    for fn, restype, argtypes in fns:
+        try:
+            fn.restype = restype
+            fn.argtypes = argtypes
+        except (AttributeError, TypeError):
+            pass
+    try:
+        lib._qf_has_vae_api = True
+    except (AttributeError, TypeError):
+        pass
+    return True
+
+
+def has_native_vae_api(lib=None):
+    """Return True iff lib (or the process-wide loaded _LIB) exposes all 11 qf_vae_* symbols."""
+    target = _LIB if lib is None else lib
+    if target is None:
+        return False
+    cached = getattr(target, "_qf_has_vae_api", None)
+    if isinstance(cached, bool):
+        return cached
+    return all(callable(getattr(target, name, None)) for name, _, _ in _OPTIONAL_VAE_CAPI_SIGNATURES)
+
+
 def _bind(lib):
     missing = [name for name, _, _ in _CAPI_SIGNATURES if not hasattr(lib, name)]
     if missing:
@@ -165,6 +345,8 @@ def _bind(lib):
         fn = getattr(lib, name)
         fn.restype = restype
         fn.argtypes = argtypes
+    _register_host_oom_reclaim_cb(lib)
+    _bind_optional_vae(lib)
     return lib
 
 
@@ -1700,6 +1882,25 @@ def create_transformer(lib, *, create_params=None, **create_kwargs):
     return handle
 
 
+def _is_interpreter_finalizing(obj, g):
+    """Return True if Python is shutting down or sys module refs have been cleared."""
+    inst_dict = getattr(obj, "__dict__", None)
+    has_inst_sys = isinstance(inst_dict, dict) and "_sys" in inst_dict
+    has_mod_sys = "sys" in g
+    if not has_inst_sys and not has_mod_sys:
+        return True
+    for sys_mod in ((inst_dict["_sys"],) if has_inst_sys else ()) + ((g["sys"],) if has_mod_sys else ()):
+        if sys_mod is None:
+            return True
+        try:
+            is_fin = getattr(sys_mod, "is_finalizing", None)
+            if callable(is_fin) and is_fin():
+                return True
+        except Exception:  # noqa: BLE001
+            return True
+    return False
+
+
 class QFEngineHandle:
     """Owns the loaded library, live qf_xfm_t handle, and single open session."""
 
@@ -1943,21 +2144,9 @@ class QFEngineHandle:
                     flush_fn(pending)
 
     def __del__(self):
-        inst_dict = getattr(self, "__dict__", None)
-        has_inst_sys = isinstance(inst_dict, dict) and "_sys" in inst_dict
         g = globals()
-        has_mod_sys = "sys" in g
-        if not has_inst_sys and not has_mod_sys:
+        if _is_interpreter_finalizing(self, g):
             return
-        for sys_mod in ((inst_dict["_sys"],) if has_inst_sys else ()) + ((g["sys"],) if has_mod_sys else ()):
-            if sys_mod is None:
-                return
-            try:
-                is_fin = getattr(sys_mod, "is_finalizing", None)
-                if callable(is_fin) and is_fin():
-                    return
-            except Exception:  # noqa: BLE001
-                return
         if getattr(self, "_destroying", False):
             return
         if getattr(self, "_reference_audio_pending", False):
@@ -1999,3 +2188,201 @@ class QFEngineHandle:
                         flush_fn(pending)
                 except Exception:  # noqa: BLE001
                     pass
+
+
+class QFVaeUnsupportedError(RuntimeError):
+    """Raised when the loaded PC Engine refuses a VAE checkpoint/config (QF_ERR_UNSUPPORTED)."""
+
+
+def make_vae_create_params(*, weights_path, device_id=0, config_json=None):
+    """Build _QFVaeCreateParams without mutating caller dicts or injecting non-allowlisted keys."""
+    device_id = operator.index(device_id)
+    if not 0 <= device_id < (1 << 31):
+        raise ValueError("device_id must fit nonnegative int32")
+    _refuse_second_arch(device_id)
+    p = _QFVaeCreateParams(struct_size=ctypes.sizeof(_QFVaeCreateParams), device_id=device_id)
+    p._keep = [_enc(weights_path)]
+    p.weights_path = p._keep[0]
+    if config_json is not None:
+        cj = json.dumps(config_json) if isinstance(config_json, dict) else config_json
+        p._keep.append(_enc(cj))
+        p.config_json = p._keep[-1]
+    return p
+
+
+def estimate_vae_vram(lib, create_params):
+    """Header-only VAE VRAM estimate via qf_vae_estimate_vram (no GPU allocation)."""
+    if not has_native_vae_api(lib):
+        return ColdNeed(None, None)
+    fn = getattr(lib, "qf_vae_estimate_vram", None)
+    if fn is None or not callable(fn):
+        return ColdNeed(None, None)
+    est = QFVramEstimate(struct_size=ctypes.sizeof(QFVramEstimate))
+    st = fn(ctypes.byref(create_params), ctypes.byref(est))
+    if st == QF_OK and (est.resident_weight_bytes or est.working_set_floor_bytes):
+        return ColdNeed(
+            int(est.resident_weight_bytes),
+            None,
+            int(est.min_offload_bytes),
+            int(est.working_set_floor_bytes),
+            int(est.recommended_offload_mode),
+        )
+    return ColdNeed(None, f"status {st}: {last_err(lib)}")
+
+
+class QFVaeEngineHandle:
+    """Owns the loaded library and live qf_vae_t handle for native Video VAE execution."""
+
+    @classmethod
+    def create(cls, lib, *, weights_path, device_id=0, config_json=None, capacity_bytes=0):
+        if not has_native_vae_api(lib):
+            raise QFVaeUnsupportedError(
+                "QuantFunc engine library does not provide native VAE C-API symbols"
+            )
+        p = make_vae_create_params(weights_path=weights_path, device_id=device_id, config_json=config_json)
+        cold = None
+        try:
+            cold = estimate_vae_vram(lib, p)
+        except Exception:  # noqa: BLE001
+            cold = None
+        handle = ctypes.c_void_p()
+        st = lib.qf_vae_create(ctypes.byref(p), ctypes.byref(handle))
+        if st == QF_ERR_UNSUPPORTED:
+            raise QFVaeUnsupportedError(
+                f"QuantFunc PC Engine native VAE unsupported for this configuration or checkpoint: {last_err(lib)}"
+            )
+        if st != QF_OK or not handle:
+            raise RuntimeError(
+                f"QuantFunc PC Engine failed to create native VAE (status {st}): {last_err(lib)}"
+            )
+        cap = int(capacity_bytes or 0)
+        if cap <= 0 and cold is not None and cold.bytes:
+            cap = int(cold.bytes)
+        inst = cls(lib, handle, capacity_bytes=cap, cold_estimate=cold, device_id=device_id)
+        if inst.capacity_bytes <= 0:
+            try:
+                inst.capacity_bytes = int(inst.resident_vram_bytes())
+            except Exception:  # noqa: BLE001
+                pass
+        return inst
+
+    def __init__(self, lib, vae, *, capacity_bytes=0, cold_estimate=None, device_id=0):
+        self.lib = lib
+        self.vae = vae
+        self.capacity_bytes = int(capacity_bytes)
+        self.cold_estimate = cold_estimate
+        self.device_id = int(device_id)
+        self._destroy_lock = threading.RLock()
+        self._destroying = False
+        self._sys = sys
+
+    def cold_vram_need_bytes(self):
+        return self.cold_estimate if self.cold_estimate is not None else ColdNeed(None, None)
+
+    def resident_vram_bytes(self):
+        if self.vae is None:
+            return 0
+        out = ctypes.c_uint64(0)
+        st = self.lib.qf_vae_resident_vram_bytes(self.vae, ctypes.byref(out))
+        if st != QF_OK:
+            raise RuntimeError(f"QuantFunc VAE residency query failed: {last_err(self.lib)}")
+        return int(out.value)
+
+    def unload_vram(self, bytes_requested=QF_UINT64_MAX):
+        if self.vae is None:
+            return 0
+        req = operator.index(bytes_requested)
+        if not 0 <= req <= QF_UINT64_MAX:
+            raise ValueError("unload_vram bytes_requested must fit uint64")
+        freed = ctypes.c_uint64(0)
+        st = self.lib.qf_vae_unload_vram(self.vae, req, ctypes.byref(freed))
+        if st != QF_OK:
+            raise RuntimeError(f"qf_vae_unload_vram failed (status {st}): {last_err(self.lib)}")
+        return int(freed.value)
+
+    def query_output_shape(self, params):
+        if self.vae is None:
+            raise RuntimeError("qf_native VAE: no live qf_vae_t handle")
+        out_dims = (ctypes.c_int32 * 5)()
+        out_bytes = ctypes.c_uint64(0)
+        st = self.lib.qf_vae_query_output_shape(
+            self.vae, ctypes.byref(params), out_dims, ctypes.byref(out_bytes)
+        )
+        if st == QF_ERR_UNSUPPORTED:
+            raise QFVaeUnsupportedError(f"qf_vae_query_output_shape unsupported: {last_err(self.lib)}")
+        if st != QF_OK:
+            raise RuntimeError(f"qf_vae_query_output_shape failed (status {st}): {last_err(self.lib)}")
+        return tuple(int(d) for d in out_dims), int(out_bytes.value)
+
+    def decode(self, params):
+        if self.vae is None:
+            raise RuntimeError("qf_native VAE: no live qf_vae_t handle")
+        st = self.lib.qf_vae_decode(self.vae, ctypes.byref(params))
+        if st == QF_OK:
+            return
+        detail = last_err(self.lib)
+        if st == QF_ERR_UNSUPPORTED:
+            raise QFVaeUnsupportedError(f"qf_vae_decode unsupported: {detail}")
+        if st == QF_ERR_OOM:
+            try:
+                import torch  # noqa: PLC0415
+                oom_cls = getattr(torch.cuda, "OutOfMemoryError", None) or getattr(torch, "OutOfMemoryError", None)
+            except Exception:  # noqa: BLE001
+                oom_cls = None
+            msg = f"QuantFunc native VAE out of memory (QF_ERR_OOM): {detail}"
+            if oom_cls is not None:
+                raise oom_cls(msg)
+            raise RuntimeError(msg)
+        raise RuntimeError(f"qf_vae_decode failed (status {st}): {detail}")
+
+    def _destroy_native_unlocked(self):
+        vae = getattr(self, "vae", None)
+        self.vae = None
+        if vae is not None:
+            destroy_fn = getattr(getattr(self, "lib", None), "qf_vae_destroy", None)
+            if callable(destroy_fn):
+                try:
+                    destroy_fn(vae)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def destroy(self):
+        lock = getattr(self, "_destroy_lock", None)
+        if lock is not None:
+            lock.acquire()
+        try:
+            if getattr(self, "_destroying", False):
+                return
+            self._destroying = True
+            try:
+                self._destroy_native_unlocked()
+            finally:
+                self._destroying = False
+        finally:
+            if lock is not None:
+                lock.release()
+
+    def __del__(self):
+        if _is_interpreter_finalizing(self, globals()):
+            return
+        if getattr(self, "_destroying", False) or getattr(self, "vae", None) is None:
+            return
+        lock = getattr(self, "_destroy_lock", None)
+        acquired = False
+        if lock is not None:
+            acquired = lock.acquire(blocking=False)
+            if not acquired:
+                return
+        try:
+            if getattr(self, "_destroying", False) or getattr(self, "vae", None) is None:
+                return
+            self._destroying = True
+            try:
+                self._destroy_native_unlocked()
+            finally:
+                self._destroying = False
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            if acquired and lock is not None:
+                lock.release()
