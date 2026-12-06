@@ -9,7 +9,17 @@
       "*ltx25*quantfunc*",
       "ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
       "ltx-2.5-22b-distilled-transformer-bf16.safetensors",
-      "ltx-2.5-22b-dev-transformer-bf16.safetensors"
+      "ltx-2.5-22b-dev-transformer-bf16.safetensors",
+      "*ltx*2.5*distilled*transformer*convrot*",
+      "*ltx*2.5*distilled*transformer*mixed*",
+      "*ltx*2.5*distilled*transformer*w4a8*",
+      "*ltx*2.5*distilled*transformer*a8w4*",
+      "*ltx*2.5*distilled*transformer*nvfp4*",
+      "*ltx25*distilled*transformer*convrot*",
+      "*ltx25*distilled*transformer*mixed*",
+      "*ltx25*distilled*transformer*w4a8*",
+      "*ltx25*distilled*transformer*a8w4*",
+      "*ltx25*distilled*transformer*nvfp4*"
     ]
   }
 }

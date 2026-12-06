@@ -36,10 +36,18 @@ plugin is PROPRIETARY and closed-source. This includes (non-exhaustively):
     bin/windows/quantfunc.dll      (and the corresponding CLI executables)
 
 These binaries are NOT covered by the open-source terms in section 1. They are
-licensed separately under the QuantFunc End User License Agreement (EULA), and
-their use requires a valid QuantFunc license key (api_key). You may not
-reverse-engineer, decompile, disassemble, or redistribute the engine binaries
-except to the extent expressly permitted by the EULA or by applicable law.
+licensed separately under the QuantFunc End User License Agreement (EULA).
+Network and offline behavior:
+  - Running official / standard quantized formats (INT8 ConvRot, A8W4 ConvRot,
+    SM120 NVFP4, dense BF16/FP16) operates 100% offline with no API key and no
+    network access required.
+  - QuantFunc INT4 checkpoints perform a single on-demand HTTPS metadata
+    download on first load and cache it locally; all subsequent loads and
+    inference runs execute 100% offline with zero background heartbeats.
+See doc/NETWORK.md for the full network and offline policy.
+
+You may not reverse-engineer, decompile, disassemble, or redistribute the engine
+binaries except to the extent expressly permitted by the EULA or by applicable law.
 
     QuantFunc EULA: [PENDING MAINTAINER CONFIRMATION — insert the canonical EULA
     URL. Until then, the published terms at the ModelScope link above govern.]

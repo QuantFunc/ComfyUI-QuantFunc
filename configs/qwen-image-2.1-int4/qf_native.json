@@ -7,7 +7,27 @@
    "*qwen-image-2.1*quantfunc*int4*",
    "*qwen_image_2.1*quantfunc*int4*",
    "*qwen-image-2.1*quantfunc*",
-   "*qwen_image_21*quantfunc*int4*"
+   "*qwen_image_21*quantfunc*int4*",
+   "*qwen*image*2.1*convrot*",
+   "*qwen*image*2.1*w4a8*",
+   "*qwen*image*2.1*a8w4*",
+   "*qwen*image*2.1*mixed*",
+   "*qwen*image*2.1*nvfp4*",
+   "*qwenimage21*convrot*",
+   "*qwenimage21*w4a8*",
+   "*qwenimage21*a8w4*",
+   "*qwenimage21*mixed*",
+   "*qwenimage21*nvfp4*",
+   "*qwen_image_21*convrot*",
+   "*qwen_image_21*w4a8*",
+   "*qwen_image_21*a8w4*",
+   "*qwen_image_21*mixed*",
+   "*qwen_image_21*nvfp4*",
+   "*qwen-image-21*convrot*",
+   "*qwen-image-21*w4a8*",
+   "*qwen-image-21*a8w4*",
+   "*qwen-image-21*mixed*",
+   "*qwen-image-21*nvfp4*"
   ]
  }
 }

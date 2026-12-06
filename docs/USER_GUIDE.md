@@ -51,13 +51,13 @@ ComfyUI/
 | Requirement | Minimum |
 |-------------|---------|
 | **GPU** | NVIDIA, on an x86_64 host. Linux and Windows: consumer compute capability 7.5 / 8.6 / 8.9 / 12.0 (RTX 20/30/40/50, T4, A10/A40, L4/L40, RTX PRO 6000 Blackwell). Not published: server SM 8.0/9.0/10.0/10.3, embedded 8.7/11.0/12.1, and Grace (aarch64) systems |
-| **VRAM** | 8 GB |
+| **VRAM** | 6 GB+ (low-VRAM GPUs stream blocks automatically with `pinned_memory` ON) |
 | **Driver** | NVIDIA ≥ 575 (CUDA 12 engine) or ≥ 580 (CUDA 13 engine) |
 | **CUDA Runtime** | PyTorch built for CUDA 12.6 or newer (CUDA 12 engine) or CUDA 13.0 or newer (CUDA 13 engine); the engine matches PyTorch's CUDA major |
 | **cuDNN** | 9.x |
 | **OS** | Linux (glibc 2.31+) or Windows 10/11 |
 | **Python** | 3.9+ (ComfyUI's embedded Python) |
-| **Engine build** (0.0.23, Linux & Windows) | CUDA 13.0 (CUDA 13 engine) and CUDA 12.9 (CUDA 12 engine); OpenSSL / curl linked statically |
+| **Engine build** (0.0.24, Linux & Windows) | CUDA 13.0 (CUDA 13 engine) and CUDA 12.9 (CUDA 12 engine); OpenSSL / curl linked statically |
 
 ### 2.4 Runtime Dependencies
 
@@ -143,6 +143,13 @@ A loader run during the first download stops with "still downloading": queue the
 - A workflow saved with the old nodes opens with those nodes missing: replace them with the loader for its model and a
   stock KSampler. The workflows in [`example_workflows/`](../example_workflows/) show the wiring.
 - The first ComfyUI start after the automatic update can show no QuantFunc nodes at all. Restart ComfyUI once more.
+
+### 2.8 Network, Offline Mode & User Terms
+
+- **Official / Standard Quantized Models (`INT8 ConvRot`, `A8W4 ConvRot`, `SM120 NVFP4`, dense `BF16/FP16`):** Run **100% offline** with **zero network requests** and **no API key required**.
+- **QuantFunc INT4 Series Models:** Only perform a **one-time HTTPS metadata download on the first load** of a model and cache it locally; all subsequent loads and inference runs execute **100% offline** with zero background heartbeats and zero telemetry.
+- **Engine Auto-Update Opt-Out (Air-Gapped Machines):** Place an empty `.dev_lib_lock` file beside your engine binary in `bin/linux/` or `bin/windows/` (see [2.5](#25-engine-install-linux-and-windows)) to disable startup update checks completely.
+- Full details: [`doc/NETWORK.md`](../doc/NETWORK.md) · [`LICENSE`](../LICENSE) · [`SECURITY.md`](../SECURITY.md).
 
 ## 3. Usage
 

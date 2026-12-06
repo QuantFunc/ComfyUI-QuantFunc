@@ -6,7 +6,27 @@
     "transformer1": [
       "*minimax*h3*quantfunc*",
       "*h3*quantfunc*int4*",
-      "*mmh3*quantfunc*"
+      "*mmh3*quantfunc*",
+      "*minimax*h3*fl2va*convrot*",
+      "*minimax*h3*ref2va*convrot*",
+      "*minimax*h3*fl2va*mixed*",
+      "*minimax*h3*ref2va*mixed*",
+      "*minimax*h3*fl2va*w4a8*",
+      "*minimax*h3*ref2va*w4a8*",
+      "*minimax*h3*fl2va*a8w4*",
+      "*minimax*h3*ref2va*a8w4*",
+      "*minimax*h3*fl2va*nvfp4*",
+      "*minimax*h3*ref2va*nvfp4*",
+      "*mmh3*fl2va*convrot*",
+      "*mmh3*ref2va*convrot*",
+      "*mmh3*fl2va*mixed*",
+      "*mmh3*ref2va*mixed*",
+      "*mmh3*fl2va*w4a8*",
+      "*mmh3*ref2va*w4a8*",
+      "*mmh3*fl2va*a8w4*",
+      "*mmh3*ref2va*a8w4*",
+      "*mmh3*fl2va*nvfp4*",
+      "*mmh3*ref2va*nvfp4*"
     ]
   }
 }

@@ -5,9 +5,10 @@ closed-source native engine that runs on your machine, we hold ourselves to a cl
 public security process. This document explains how to report a vulnerability and what
 to expect in return.
 
-> **Companion documents:** [`doc/NETWORK.md`](doc/NETWORK.md) enumerates exactly what the
-> engine sends over the network (and how to verify it yourself); [`doc/PRIVACY.md`](doc/PRIVACY.md)
-> states what the license server stores.
+> **Companion document:** [`doc/NETWORK.md`](doc/NETWORK.md) enumerates the exact
+> offline-first network policy (100% offline for official `INT8 ConvRot`, `A8W4 ConvRot`,
+> and `NVFP4` models; one-time metadata download cached locally on first load of QuantFunc
+> INT4 models; zero telemetry or heartbeats).
 
 ## Reporting a vulnerability
 

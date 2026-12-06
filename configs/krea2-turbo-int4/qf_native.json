@@ -6,7 +6,22 @@
   "transformer1": [
    "*krea2*quantfunc*int4*",
    "*krea*turbo*quantfunc*",
-   "*krea2*quantfunc*"
+   "*krea2*quantfunc*",
+   "*krea2*convrot*",
+   "*krea2*mixed*",
+   "*krea2*w4a8*",
+   "*krea2*a8w4*",
+   "*krea2*nvfp4*",
+   "*krea-2*convrot*",
+   "*krea-2*mixed*",
+   "*krea-2*w4a8*",
+   "*krea-2*a8w4*",
+   "*krea-2*nvfp4*",
+   "*krea_2*convrot*",
+   "*krea_2*mixed*",
+   "*krea_2*w4a8*",
+   "*krea_2*a8w4*",
+   "*krea_2*nvfp4*"
   ]
  }
 }

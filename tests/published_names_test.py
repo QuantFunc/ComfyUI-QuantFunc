@@ -78,8 +78,212 @@ def main():
           [f"{p}:{a}" for p, a, pats in slots if name_matches_hints(official, pats)] ==
           ["ltx2-2.5-22b:transformer1"])
     for unsupported in (official.replace("distilled", "dev"), official.replace("2.5", "2.3"),
-                        official.replace("int8-convrot", "fp8"), "unrelated-int8-convrot.safetensors"):
-        check(f"unsupported filename remains refused: {unsupported}", not name_matches_hints(unsupported, ltx))
+                        official.replace("int8-convrot", "fp8"), "unrelated-int8-convrot.safetensors",
+                        "ltx-2.5-22b-dev-transformer-mixed.safetensors",
+                        "ltx-2.5-22b-dev-transformer-w4a8.safetensors",
+                        "ltx-2.5-22b-dev-transformer-a8w4.safetensors",
+                        "ltx-2.5-22b-dev-transformer-nvfp4.safetensors",
+                        "ltx-2.5-22b-distilled-connectors-comfy-int8-convrot.safetensors",
+                        "ltx-2.5-22b-distilled-lora-nvfp4.safetensors"):
+        check(f"unsupported filename remains refused by LTX preset: {unsupported}",
+              not name_matches_hints(unsupported, ltx))
+
+    # M06 in-test mutation self-check: removing *distilled* from LTX's convrot pattern must fail the dev guard.
+    m06_mutated_ltx = [
+        "*ltx*2.5*convrot*" if p == "*ltx*2.5*distilled*transformer*convrot*" else p
+        for p in ltx
+    ]
+    check("M06 mutation self-check: dropping *distilled* wrongly admits dev INT8-convrot",
+          m06_mutated_ltx != ltx and name_matches_hints(official.replace("distilled", "dev"), m06_mutated_ltx))
+
+    # Pre-existing hints before adding ConvRot / W4A8 / A8W4 / mixed / NVFP4 support;
+    # every pattern outside this frozen baseline MUST have a unique non-redundant witness below.
+    pre_format_hints = {
+        "krea2-turbo-int4": {"*krea2*quantfunc*int4*", "*krea*turbo*quantfunc*", "*krea2*quantfunc*"},
+        "ltx2-2.5-22b": {
+            "*ltx*2.5*quantfunc*4bit*",
+            "*ltx*2.5*quantfunc*int4*",
+            "*ltx25*quantfunc*",
+            "ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
+            "ltx-2.5-22b-distilled-transformer-bf16.safetensors",
+            "ltx-2.5-22b-dev-transformer-bf16.safetensors",
+        },
+        "minimax-h3-fl2va": {"*minimax*h3*quantfunc*", "*h3*quantfunc*int4*", "*mmh3*quantfunc*"},
+        "qwen-image-2.1-int4": {
+            "*qwen-image-2.1*quantfunc*int4*",
+            "*qwen_image_2.1*quantfunc*int4*",
+            "*qwen-image-2.1*quantfunc*",
+            "*qwen_image_21*quantfunc*int4*",
+        },
+    }
+
+    # Exact 1-to-1 non-redundant positive witnesses for every newly added pattern across all 4 presets.
+    pattern_witnesses = [
+        # krea2-turbo-int4 (15)
+        ("krea2-turbo-int4", "*krea2*convrot*", "krea2_turbo_int8_convrot.safetensors"),
+        ("krea2-turbo-int4", "*krea2*mixed*", "krea2_turbo_mixed.safetensors"),
+        ("krea2-turbo-int4", "*krea2*w4a8*", "krea2_turbo_w4a8.safetensors"),
+        ("krea2-turbo-int4", "*krea2*a8w4*", "krea2_turbo_a8w4.safetensors"),
+        ("krea2-turbo-int4", "*krea2*nvfp4*", "krea2_turbo_nvfp4.safetensors"),
+        ("krea2-turbo-int4", "*krea-2*convrot*", "krea-2-turbo-int8-convrot.safetensors"),
+        ("krea2-turbo-int4", "*krea-2*mixed*", "krea-2-turbo-mixed.safetensors"),
+        ("krea2-turbo-int4", "*krea-2*w4a8*", "krea-2-turbo-w4a8.safetensors"),
+        ("krea2-turbo-int4", "*krea-2*a8w4*", "krea-2-turbo-a8w4.safetensors"),
+        ("krea2-turbo-int4", "*krea-2*nvfp4*", "krea-2-turbo-nvfp4.safetensors"),
+        ("krea2-turbo-int4", "*krea_2*convrot*", "krea_2_turbo_int8_convrot.safetensors"),
+        ("krea2-turbo-int4", "*krea_2*mixed*", "krea_2_turbo_mixed.safetensors"),
+        ("krea2-turbo-int4", "*krea_2*w4a8*", "krea_2_turbo_w4a8.safetensors"),
+        ("krea2-turbo-int4", "*krea_2*a8w4*", "krea_2_turbo_a8w4.safetensors"),
+        ("krea2-turbo-int4", "*krea_2*nvfp4*", "krea_2_turbo_nvfp4.safetensors"),
+        # ltx2-2.5-22b (10)
+        ("ltx2-2.5-22b", "*ltx*2.5*distilled*transformer*convrot*",
+         "ltx-2.5-22b-distilled-transformer-int8-convrot.safetensors"),
+        ("ltx2-2.5-22b", "*ltx*2.5*distilled*transformer*mixed*",
+         "ltx-2.5-22b-distilled-transformer-mixed.safetensors"),
+        ("ltx2-2.5-22b", "*ltx*2.5*distilled*transformer*w4a8*",
+         "ltx-2.5-22b-distilled-transformer-w4a8.safetensors"),
+        ("ltx2-2.5-22b", "*ltx*2.5*distilled*transformer*a8w4*",
+         "ltx-2.5-22b-distilled-transformer-a8w4.safetensors"),
+        ("ltx2-2.5-22b", "*ltx*2.5*distilled*transformer*nvfp4*",
+         "ltx-2.5-22b-distilled-transformer-nvfp4.safetensors"),
+        ("ltx2-2.5-22b", "*ltx25*distilled*transformer*convrot*",
+         "ltx25_distilled_transformer_int8_convrot.safetensors"),
+        ("ltx2-2.5-22b", "*ltx25*distilled*transformer*mixed*",
+         "ltx25_distilled_transformer_mixed.safetensors"),
+        ("ltx2-2.5-22b", "*ltx25*distilled*transformer*w4a8*",
+         "ltx25_distilled_transformer_w4a8.safetensors"),
+        ("ltx2-2.5-22b", "*ltx25*distilled*transformer*a8w4*",
+         "ltx25_distilled_transformer_a8w4.safetensors"),
+        ("ltx2-2.5-22b", "*ltx25*distilled*transformer*nvfp4*",
+         "ltx25_distilled_transformer_nvfp4.safetensors"),
+        # minimax-h3-fl2va (20)
+        ("minimax-h3-fl2va", "*minimax*h3*fl2va*convrot*", "minimax_h3_fl2va_pruned_int8_convrot.safetensors"),
+        ("minimax-h3-fl2va", "*minimax*h3*ref2va*convrot*", "minimax_h3_ref2va_pruned_int8_convrot.safetensors"),
+        ("minimax-h3-fl2va", "*minimax*h3*fl2va*mixed*", "minimax_h3_fl2va_pruned_mixed.safetensors"),
+        ("minimax-h3-fl2va", "*minimax*h3*ref2va*mixed*", "minimax_h3_ref2va_pruned_mixed.safetensors"),
+        ("minimax-h3-fl2va", "*minimax*h3*fl2va*w4a8*", "minimax_h3_fl2va_w4a8.safetensors"),
+        ("minimax-h3-fl2va", "*minimax*h3*ref2va*w4a8*", "minimax_h3_ref2va_w4a8.safetensors"),
+        ("minimax-h3-fl2va", "*minimax*h3*fl2va*a8w4*", "minimax_h3_fl2va_a8w4.safetensors"),
+        ("minimax-h3-fl2va", "*minimax*h3*ref2va*a8w4*", "minimax_h3_ref2va_a8w4.safetensors"),
+        ("minimax-h3-fl2va", "*minimax*h3*fl2va*nvfp4*", "minimax_h3_fl2va_pruned_nvfp4.safetensors"),
+        ("minimax-h3-fl2va", "*minimax*h3*ref2va*nvfp4*", "minimax_h3_ref2va_pruned_nvfp4.safetensors"),
+        ("minimax-h3-fl2va", "*mmh3*fl2va*convrot*", "mmh3_fl2va_int8_convrot.safetensors"),
+        ("minimax-h3-fl2va", "*mmh3*ref2va*convrot*", "mmh3_ref2va_int8_convrot.safetensors"),
+        ("minimax-h3-fl2va", "*mmh3*fl2va*mixed*", "mmh3_fl2va_mixed.safetensors"),
+        ("minimax-h3-fl2va", "*mmh3*ref2va*mixed*", "mmh3_ref2va_mixed.safetensors"),
+        ("minimax-h3-fl2va", "*mmh3*fl2va*w4a8*", "mmh3_fl2va_w4a8.safetensors"),
+        ("minimax-h3-fl2va", "*mmh3*ref2va*w4a8*", "mmh3_ref2va_w4a8.safetensors"),
+        ("minimax-h3-fl2va", "*mmh3*fl2va*a8w4*", "mmh3_fl2va_a8w4.safetensors"),
+        ("minimax-h3-fl2va", "*mmh3*ref2va*a8w4*", "mmh3_ref2va_a8w4.safetensors"),
+        ("minimax-h3-fl2va", "*mmh3*fl2va*nvfp4*", "mmh3_fl2va_nvfp4.safetensors"),
+        ("minimax-h3-fl2va", "*mmh3*ref2va*nvfp4*", "mmh3_ref2va_nvfp4.safetensors"),
+        # qwen-image-2.1-int4 (20)
+        ("qwen-image-2.1-int4", "*qwen*image*2.1*convrot*", "qwen_image_2.1_int8_convrot.safetensors"),
+        ("qwen-image-2.1-int4", "*qwen*image*2.1*w4a8*", "qwen_image_2.1_w4a8.safetensors"),
+        ("qwen-image-2.1-int4", "*qwen*image*2.1*a8w4*", "qwen_image_2.1_a8w4.safetensors"),
+        ("qwen-image-2.1-int4", "*qwen*image*2.1*mixed*", "qwen_image_2.1_mixed.safetensors"),
+        ("qwen-image-2.1-int4", "*qwen*image*2.1*nvfp4*", "qwen_image_2.1_nvfp4.safetensors"),
+        ("qwen-image-2.1-int4", "*qwenimage21*convrot*", "qwenImage21_int8_convrot.safetensors"),
+        ("qwen-image-2.1-int4", "*qwenimage21*w4a8*", "qwenImage21INT8INT4_int4W4A8.safetensors"),
+        ("qwen-image-2.1-int4", "*qwenimage21*a8w4*", "qwenImage21_a8w4.safetensors"),
+        ("qwen-image-2.1-int4", "*qwenimage21*mixed*", "qwenImage21_mixed.safetensors"),
+        ("qwen-image-2.1-int4", "*qwenimage21*nvfp4*", "qwenImage21_nvfp4.safetensors"),
+        ("qwen-image-2.1-int4", "*qwen_image_21*convrot*", "qwen_image_21_int8_convrot.safetensors"),
+        ("qwen-image-2.1-int4", "*qwen_image_21*w4a8*", "qwen_image_21_w4a8.safetensors"),
+        ("qwen-image-2.1-int4", "*qwen_image_21*a8w4*", "qwen_image_21_a8w4.safetensors"),
+        ("qwen-image-2.1-int4", "*qwen_image_21*mixed*", "qwen_image_21_mixed.safetensors"),
+        ("qwen-image-2.1-int4", "*qwen_image_21*nvfp4*", "qwen_image_21_nvfp4.safetensors"),
+        ("qwen-image-2.1-int4", "*qwen-image-21*convrot*", "qwen-image-21-int8-convrot.safetensors"),
+        ("qwen-image-2.1-int4", "*qwen-image-21*w4a8*", "qwen-image-21-w4a8.safetensors"),
+        ("qwen-image-2.1-int4", "*qwen-image-21*a8w4*", "qwen-image-21-a8w4.safetensors"),
+        ("qwen-image-2.1-int4", "*qwen-image-21*mixed*", "qwen-image-21-mixed.safetensors"),
+        ("qwen-image-2.1-int4", "*qwen-image-21*nvfp4*", "qwen-image-21-nvfp4.safetensors"),
+    ]
+    all_preset_names = sorted(presets)
+    actual_added = {
+        (p, pat)
+        for p in all_preset_names
+        for pat in presets[p]["transformer1"]
+        if pat not in pre_format_hints.get(p, set())
+    }
+    witness_pairs = {(p, pat) for p, pat, _ in pattern_witnesses}
+    check("every newly added pattern has a 1-to-1 witness and no stale witness entries exist",
+          actual_added == witness_pairs,
+          f"missing={sorted(actual_added - witness_pairs)} extra={sorted(witness_pairs - actual_added)}")
+
+    for want_preset, pat, fname in pattern_witnesses:
+        want = f"{want_preset}:transformer1"
+        accepted = [f"{p}:{a}" for p, a, pats in slots if name_matches_hints(fname, pats)]
+        check(f"witness accepted solely by {want}: {fname}", accepted == [want], f"-> {accepted}")
+        accepted_dir = [f"{p}:{a}" for p, a, pats in slots
+                        if name_matches_hints(f"/models/diffusion_models/{fname}", pats)]
+        check(f"basename-only matching holds: {fname}", accepted_dir == [want], f"-> {accepted_dir}")
+        for other in all_preset_names:
+            if other != want_preset:
+                check(f"cross-family mismatch refused ({other} refuses {fname})",
+                      not name_matches_hints(fname, presets[other]["transformer1"]))
+        # Ablation self-check: removing this single pattern MUST drop its witness.
+        ablated = [x for x in presets[want_preset]["transformer1"] if x != pat]
+        check(f"ablation self-check: removing {pat!r} rejects {fname}",
+              len(ablated) == len(presets[want_preset]["transformer1"]) - 1
+              and not name_matches_hints(fname, ablated))
+
+    # Additional real / multi-token checkpoint names (all .safetensors witnesses).
+    extra_official_cases = [
+        ("MiniMax_H3_FL2VA_pruned_mixed_int4_int8_convrot.safetensors", "minimax-h3-fl2va"),
+        ("minimax_h3_fl2va_convrot_w4a4.safetensors", "minimax-h3-fl2va"),
+        ("minimax_h3_ref2va_convrot_w4a4.safetensors", "minimax-h3-fl2va"),
+        ("krea2_turbo_convrot_w4a4.safetensors", "krea2-turbo-int4"),
+        ("krea-2-turbo-convrot-w4a4.safetensors", "krea2-turbo-int4"),
+        ("krea_2_turbo_convrot_w4a4.safetensors", "krea2-turbo-int4"),
+        ("mmh3_fl2va_convrot_w4a4.safetensors", "minimax-h3-fl2va"),
+        ("mmh3_ref2va_convrot_w4a4.safetensors", "minimax-h3-fl2va"),
+        ("ltx-2.5-22b-distilled-transformer-comfy-mixed-int4-int8.safetensors", "ltx2-2.5-22b"),
+        ("ltx-2.5-22b-distilled-transformer-convrot-w4a4.safetensors", "ltx2-2.5-22b"),
+        ("ltx25_distilled_transformer_convrot_w4a4.safetensors", "ltx2-2.5-22b"),
+        ("qwen_image_2.1_convrot_w4a4.safetensors", "qwen-image-2.1-int4"),
+        ("qwenImage21_convrot_w4a4.safetensors", "qwen-image-2.1-int4"),
+        ("qwen_image_21_convrot_w4a4.safetensors", "qwen-image-2.1-int4"),
+        ("qwen-image-21-convrot-w4a4.safetensors", "qwen-image-2.1-int4"),
+    ]
+    for fname, want_preset in extra_official_cases:
+        want = f"{want_preset}:transformer1"
+        accepted = [f"{p}:{a}" for p, a, pats in slots if name_matches_hints(fname, pats)]
+        check(f"official/multi-token name accepted solely by {want}: {fname}", accepted == [want], f"-> {accepted}")
+
+    check("case-insensitive pattern + filename matching in name_matches_hints",
+          name_matches_hints("qwenImage21INT8INT4_int4W4A8.safetensors", ["*QWENIMAGE21*W4A8*"])
+          and name_matches_hints("MiniMax_H3_FL2VA_pruned_mixed_int4_int8_convrot.safetensors",
+                                 ["*MINIMAX*H3*FL2VA*MIXED*"]))
+
+    refused_by_all = [
+        official.replace("distilled", "dev"),
+        "ltx-2.5-22b-dev-transformer-mixed.safetensors",
+        "ltx-2.5-22b-dev-transformer-w4a8.safetensors",
+        "ltx-2.5-22b-dev-transformer-a8w4.safetensors",
+        "ltx-2.5-22b-dev-transformer-nvfp4.safetensors",
+        "ltx-2.5-22b-distilled-connectors-comfy-int8-convrot.safetensors",
+        "ltx-2.5-22b-distilled-lora-nvfp4.safetensors",
+        "ltx-2.5-connectors-comfy-int8-convrot.safetensors",
+        "qwen_image_edit_2511_r21_w4a8.safetensors",
+        "qwen3_32b_20251221_w4a8.safetensors",
+        "qwen_2.1_vae_nvfp4.safetensors",
+        "qwen_vl_2.1_a8w4.safetensors",
+        "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "minimax_h3_sol_vae_int8_convrot.safetensors",
+        "minimax_h3_video_vae_int8_convrot.safetensors",
+        "flux-2-klein-base-4b-nvfp4.safetensors",
+        "flux1-krea-dev-v2-nvfp4.safetensors",
+        "flux1-krea-dev-2025-w4a8.safetensors",
+        "krea_dev_v2_int8_convrot.safetensors",
+        "krea2_turbo_fp8_scaled.safetensors",
+        "qwen_image_2.1_bf16.safetensors",
+    ]
+    for fname in refused_by_all:
+        accepted = [f"{p}:{a}" for p, a, pats in slots if name_matches_hints(fname, pats)]
+        check(f"unsupported/non-DiT checkpoint refused by all 4 families: {fname}",
+              accepted == [], f"-> accepted by {accepted}")
 
     for h3_base in ("minimax_h3_fl2va_quantfunc_int4_r64_base.safetensors",
                     "minimax_h3_ref2va_quantfunc_int4_r64_base.safetensors"):
