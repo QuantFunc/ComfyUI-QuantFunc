@@ -66,4 +66,4 @@ python3 qf_lora_convert.py --self-test-names
 
 `--self-test` 在本机 5/5 真实 LoRA 上通过(krea2 × 2、LTX-2.5 × 2、LTX-2.3-22b 的 3320 模块 AV 巨件),
 模块集合与张量字节逐一相同;转换产物喂给引擎与原生 diffusers 文件**逐模块合并数一致**(263/263),
-同种子出图收敛在 svdq 前向自噪包络内。
+同种子出图收敛在 QuantFunc INT4 前向自噪包络内。

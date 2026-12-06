@@ -149,7 +149,7 @@ A loader run during the first download stops with "still downloading": queue the
 - **Official / Standard Quantized Models (`INT8 ConvRot`, `A8W4 ConvRot`, `SM120 NVFP4`, dense `BF16/FP16`):** Run **100% offline** with **zero network requests** and **no API key required**.
 - **QuantFunc INT4 Series Models:** Only perform a **one-time HTTPS metadata download on the first load** of a model and cache it locally; all subsequent loads and inference runs execute **100% offline** with zero background heartbeats and zero telemetry.
 - **Engine Auto-Update Opt-Out (Air-Gapped Machines):** Place an empty `.dev_lib_lock` file beside your engine binary in `bin/linux/` or `bin/windows/` (see [2.5](#25-engine-install-linux-and-windows)) to disable startup update checks completely.
-- Full details: [`doc/NETWORK.md`](../doc/NETWORK.md) · [`LICENSE`](../LICENSE) · [`SECURITY.md`](../SECURITY.md).
+- Full details: [`docs/NETWORK.md`](NETWORK.md) · [`LICENSE`](../LICENSE) · [`SECURITY.md`](../SECURITY.md).
 
 ## 3. Usage
 
@@ -175,7 +175,7 @@ torch, no GPU, lossless byte-copy):
 python3 scripts/qf_lora_convert.py --in my_kohya_lora.safetensors --out my_lora-diff.safetensors
 ```
 
-> **[LoRA Format Converter →](../doc/lora-convert.md)**
+> **[LoRA Format Converter →](lora-convert.md)**
 
 ### 3.3 Example Workflows
 

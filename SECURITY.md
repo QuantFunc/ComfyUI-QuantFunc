@@ -5,7 +5,7 @@ closed-source native engine that runs on your machine, we hold ourselves to a cl
 public security process. This document explains how to report a vulnerability and what
 to expect in return.
 
-> **Companion document:** [`doc/NETWORK.md`](doc/NETWORK.md) enumerates the exact
+> **Companion document:** [`docs/NETWORK.md`](docs/NETWORK.md) enumerates the exact
 > offline-first network policy (100% offline for official `INT8 ConvRot`, `A8W4 ConvRot`,
 > and `NVFP4` models; one-time metadata download cached locally on first load of QuantFunc
 > INT4 models; zero telemetry or heartbeats).
@@ -51,8 +51,7 @@ with no sensitive details.
 - The model-obfuscation / key-map DRM handling.
 - Memory-safety or injection issues at the worker ↔ engine IPC boundary (`worker.py`) and at
   any path/file handling (e.g. zip-slip, path traversal).
-- Any behavior that contradicts the network/privacy guarantees in `doc/NETWORK.md` /
-  `doc/PRIVACY.md`.
+- Any behavior that contradicts the network/privacy guarantees in `docs/NETWORK.md`.
 
 **Out of scope / please note:**
 

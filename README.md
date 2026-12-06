@@ -416,7 +416,7 @@ Format detection is **100% automatic** from `.safetensors` metadata — drop any
   </tbody>
 </table>
 
-Full policy: [`doc/NETWORK.md`](doc/NETWORK.md) · Terms: [`LICENSE`](LICENSE) · Security: [`SECURITY.md`](SECURITY.md)
+Full policy: [`docs/NETWORK.md`](docs/NETWORK.md) · Terms: [`LICENSE`](LICENSE) · Security: [`SECURITY.md`](SECURITY.md)
 
 ---
 

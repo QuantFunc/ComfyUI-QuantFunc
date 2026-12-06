@@ -23,7 +23,7 @@ QuantFunc plugin at:
  open-source license and the copyright-holding legal entity.]
 
 The open source is provided deliberately: everything in this plugin that touches
-your machine, your files, and the network is auditable Python. See doc/NETWORK.md
+your machine, your files, and the network is auditable Python. See docs/NETWORK.md
 for exactly what the engine sends over the network and how to verify it yourself.
 
 ------------------------------------------------------------------------------
@@ -44,7 +44,7 @@ Network and offline behavior:
   - QuantFunc INT4 checkpoints perform a single on-demand HTTPS metadata
     download on first load and cache it locally; all subsequent loads and
     inference runs execute 100% offline with zero background heartbeats.
-See doc/NETWORK.md for the full network and offline policy.
+See docs/NETWORK.md for the full network and offline policy.
 
 You may not reverse-engineer, decompile, disassemble, or redistribute the engine
 binaries except to the extent expressly permitted by the EULA or by applicable law.

@@ -424,7 +424,7 @@
   </tbody>
 </table>
 
-完整网络规范：[`doc/NETWORK.md`](doc/NETWORK.md) · 使用条款：[`LICENSE`](LICENSE) · 安全说明：[`SECURITY.md`](SECURITY.md)
+完整网络规范：[`docs/NETWORK.md`](docs/NETWORK.md) · 使用条款：[`LICENSE`](LICENSE) · 安全说明：[`SECURITY.md`](SECURITY.md)
 
 ---
 
