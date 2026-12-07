@@ -806,6 +806,97 @@ class TestNativeRoutingAndFallback(unittest.TestCase):
                 )
         self.assertFalse(getattr(m_gs64_v2_py, "_qf_is_native_vae", False))
 
+    def test_auto_routes_image_variants_and_unsupported_fallback_and_create_leak_guard(self):
+        lib37 = _MockEngineLibrary(self.qfe, include_oom_cb=True, include_vae=True)
+        self.qfe._bind(lib37)
+
+        ckpt_vit2d = self.tmp_dir / "img_vit2d.safetensors"
+        h3_vae_test._write_synthetic_h3_vae(
+            ckpt_vit2d, arch="vit2d", vae_ratio_t=1, num_layers=2, post_quant_conv_ndim=4, include_mask_token=True, include_encoder=False
+        )
+        ckpt_ph3 = self.tmp_dir / "img_ph3.safetensors"
+        h3_vae_test._write_synthetic_h3_vae(
+            ckpt_ph3, arch="ph3_vit", vae_ratio_t=1, num_layers=2, post_quant_conv_ndim=5, include_mask_token=False, include_encoder=False
+        )
+
+        with (
+            mock.patch.object(self.qfe, "has_ready_so", return_value=True),
+            mock.patch.object(self.qfe, "load_lib", return_value=lib37),
+            mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "auto"}),
+        ):
+            m_2d, _, _, _ = self.qfh3.load_h3_vae_model(ckpt_vit2d, device=torch.device("cuda", 0), dtype="fp16")
+            m_ph3, _, _, _ = self.qfh3.load_h3_vae_model(ckpt_ph3, device=torch.device("cuda", 0), dtype="bf16")
+        try:
+            self.assertTrue(getattr(m_2d, "_qf_is_native_vae", False))
+            self.assertTrue(getattr(m_ph3, "_qf_is_native_vae", False))
+            self.assertEqual([c["config"]["vae_arch"] for c in lib37.created_configs], ["minimax_h3_image", "minimax_ph3_image"])
+            for m in (m_2d, m_ph3):
+                self.assertEqual(m.vae_ratio_t, 1)
+                self.assertEqual(m.token_drop, 0)
+                self.assertEqual(m.clip_length, 1)
+                self.assertEqual(m.time_block, 1)
+        finally:
+            m_2d._qf.destroy()
+            m_ph3._qf.destroy()
+
+        # Old engine refusing new image VAE arch with QF_ERR_UNSUPPORTED falls back cleanly under backend='auto'
+        lib37_unsup = _MockEngineLibrary(
+            self.qfe, include_oom_cb=True, include_vae=True, create_rc=self.qfe.QF_ERR_UNSUPPORTED
+        )
+        self.qfe._bind(lib37_unsup)
+        with (
+            mock.patch.object(self.qfe, "has_ready_so", return_value=True),
+            mock.patch.object(self.qfe, "load_lib", return_value=lib37_unsup),
+        ):
+            with mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "auto"}):
+                m_fb, _, _, _ = self.qfh3.load_h3_vae_model(ckpt_vit2d, device=torch.device("cuda", 0), dtype="bf16")
+            self.assertFalse(getattr(m_fb, "_qf_is_native_vae", False))
+            self.assertEqual(m_fb.vae_ratio_t, 1)
+            with mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "native"}):
+                with self.assertRaises(RuntimeError):
+                    self.qfh3.load_h3_vae_model(ckpt_vit2d, device=torch.device("cuda", 0), dtype="bf16")
+
+        # Post-create exception inside _try_load_native_vae_model must immediately destroy qf_vae_t handle (0 leaks)
+        lib37_leak = _MockEngineLibrary(self.qfe, include_oom_cb=True, include_vae=True)
+        self.qfe._bind(lib37_leak)
+        with (
+            mock.patch.object(self.qfe, "has_ready_so", return_value=True),
+            mock.patch.object(self.qfe, "load_lib", return_value=lib37_leak),
+            mock.patch.object(self.qfh3, "_QuantFuncNativeVaeModel", side_effect=RuntimeError("post-create error")),
+            mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "native"}),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "post-create error"):
+                self.qfh3.load_h3_vae_model(ckpt_vit2d, device=torch.device("cuda", 0), dtype="fp16")
+        self.assertEqual(len(lib37_leak.destroyed_handles), 1)
+        self.assertEqual(lib37_leak.handles, {})
+
+        # Reject unknown spec.arch & non-finite/overflowing latents stats BEFORE creating engine handle
+        spec_bad = self.qfh3.detect_h3_vae_checkpoint(ckpt_vit2d)
+        spec_bad.arch = "unknown_arch"
+        with (
+            mock.patch.object(self.qfe, "has_ready_so", return_value=True),
+            mock.patch.object(self.qfe, "load_lib", return_value=lib37_leak),
+            mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "native"}),
+        ):
+            with self.assertRaisesRegex(ValueError, "unsupported VAE arch"):
+                self.qfh3._try_load_native_vae_model(
+                    spec_bad, torch.device("cuda", 0), torch.float16, dtype="fp16", attention_mode="auto"
+                )
+            for bad_mean, bad_std in (
+                ([1e40] * 24, [1.0] * 24),
+                ([0.0] * 24, [1e-46] * 24),
+                ([0.0] * 24, [1e40] * 24),
+            ):
+                spec_stats = self.qfh3.detect_h3_vae_checkpoint(ckpt_vit2d)
+                spec_stats.latents_mean = bad_mean
+                spec_stats.latents_std = bad_std
+                with self.assertRaises(ValueError):
+                    self.qfh3._try_load_native_vae_model(
+                        spec_stats, torch.device("cuda", 0), torch.float16, dtype="fp16", attention_mode="auto"
+                    )
+        self.assertEqual(len(lib37_leak.created_configs), 1)
+        self.assertEqual(lib37_leak.handles, {})
+
 
 class TestDecodeOutputBufferAndComfyIntegration(unittest.TestCase):
     def setUp(self):
@@ -816,7 +907,17 @@ class TestDecodeOutputBufferAndComfyIntegration(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def _load_native_pair(self, *, include_encoder=True, resident_bytes=512 * 1024 * 1024, decode_value=0.625):
+    def _load_native_pair(
+        self,
+        *,
+        arch="sol",
+        vae_ratio_t=4,
+        post_quant_conv_ndim=5,
+        include_mask_token=False,
+        include_encoder=True,
+        resident_bytes=512 * 1024 * 1024,
+        decode_value=0.625,
+    ):
         lib37 = _MockEngineLibrary(
             self.qfe,
             include_oom_cb=True,
@@ -825,11 +926,16 @@ class TestDecodeOutputBufferAndComfyIntegration(unittest.TestCase):
             decode_value=decode_value,
         )
         self.qfe._bind(lib37)
-        ckpt = self.tmp_dir / ("enc_dec.safetensors" if include_encoder else "dec_only.safetensors")
+        ckpt = self.tmp_dir / (
+            f"{arch}_{'enc' if include_encoder else 'dec'}.safetensors"
+        )
         h3_vae_test._write_synthetic_h3_vae(
             ckpt,
-            arch="sol",
+            arch=arch,
+            vae_ratio_t=vae_ratio_t,
             num_layers=2,
+            post_quant_conv_ndim=post_quant_conv_ndim,
+            include_mask_token=include_mask_token,
             include_encoder=include_encoder,
         )
         with (
@@ -1133,6 +1239,150 @@ class TestDecodeOutputBufferAndComfyIntegration(unittest.TestCase):
             self.assertEqual(move_calls[0][1]["dtype"], torch.float16)
         finally:
             model._qf.destroy()
+
+    def test_native_image_vae_4d_normalization_tiled_and_no_still_frame_flag(self):
+        """U37e: Native Image VAE normalizes 4D z & output_buffer, omits STILL_FRAME_SINGLE, integrates VAEDecode."""
+        nodes = self.env["nodes"]
+        lib_img, vae_img = self._load_native_pair(
+            arch="vit2d", vae_ratio_t=1, post_quant_conv_ndim=4, include_mask_token=True, include_encoder=False, decode_value=0.375
+        )
+        m_img = vae_img.first_stage_model
+        lib_ph3, vae_ph3 = self._load_native_pair(
+            arch="ph3_vit", vae_ratio_t=1, post_quant_conv_ndim=5, include_mask_token=False, include_encoder=True, decode_value=0.5
+        )
+        m_ph3 = vae_ph3.first_stage_model
+        lib_vid, vae_vid = self._load_native_pair(arch="sol", vae_ratio_t=4, include_encoder=False)
+        m_vid = vae_vid.first_stage_model
+
+        ckpt_enc4 = self.tmp_dir / "native_enc4.safetensors"
+        h3_vae_test._write_synthetic_h3_vae(
+            ckpt_enc4,
+            arch="vit2d",
+            vae_ratio_t=1,
+            num_layers=2,
+            post_quant_conv_ndim=4,
+            conv_in_ndim=4,
+            quant_conv_ndim=4,
+            include_mask_token=True,
+            include_encoder=True,
+        )
+        with (
+            mock.patch.object(self.qfe, "has_ready_so", return_value=True),
+            mock.patch.object(self.qfe, "load_lib", return_value=lib_img),
+            mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "native"}),
+        ):
+            m_enc4, _, _, _ = self.qfh3.load_h3_vae_model(ckpt_enc4, device=torch.device("cuda", 0), dtype="fp16")
+        try:
+            self.assertTrue(vae_img.not_video)
+            self.assertEqual(vae_img.temporal_compression_decode(), 1)
+            self.assertGreater(vae_img.memory_used_decode((1, 24, 2, 2), torch.float16), 0)
+            self.assertGreater(vae_ph3.memory_used_encode((1, 3, 32, 32), torch.float16), 0)
+
+            # Video VAE T==1 keeps QF_VAE_FLAG_STILL_FRAME_SINGLE; Image VAE omits it
+            m_vid.decode(torch.zeros((1, 24, 1, 2, 2), dtype=torch.float16))
+            self.assertTrue(lib_vid.decode_records[-1]["flags"] & self.qfe._QF_VAE_FLAG_STILL_FRAME_SINGLE)
+
+            z_4d = torch.zeros((1, 24, 2, 2), dtype=torch.float16)
+            out_4d = m_img.decode(z_4d)
+            self.assertEqual(tuple(out_4d.shape), (1, 3, 32, 32))
+            self.assertTrue(torch.allclose(out_4d.float(), torch.full((1, 3, 32, 32), 0.375), atol=1e-3))
+            rec_img = lib_img.decode_records[-1]
+            self.assertEqual(rec_img["dims"], (1, 24, 1, 2, 2))
+            self.assertFalse(rec_img["flags"] & self.qfe._QF_VAE_FLAG_STILL_FRAME_SINGLE)
+
+            # 5D native image decode + PH3 native decode/decode_tiled + native image encode/encode_tiled
+            out_5d = m_img.decode(torch.zeros((1, 24, 1, 2, 2), dtype=torch.float16))
+            self.assertEqual(tuple(out_5d.shape), (1, 3, 1, 32, 32))
+            self.assertFalse(lib_img.decode_records[-1]["flags"] & self.qfe._QF_VAE_FLAG_STILL_FRAME_SINGLE)
+            self.assertEqual(tuple(m_ph3.decode(z_4d).shape), (1, 3, 32, 32))
+            self.assertEqual(tuple(m_ph3.decode_tiled(z_4d, tile_x=2, tile_y=2, overlap=1).shape), (1, 3, 32, 32))
+
+            img_pixels = torch.rand((1, 32, 32, 3), dtype=torch.float32)
+            with (
+                mock.patch.object(vae_ph3.patcher, "partially_load", return_value=0),
+                mock.patch.object(vae_ph3, "device", torch.device("cpu")),
+            ):
+                vae_ph3.patcher.load_device = torch.device("cpu")
+                lat_ph3 = vae_ph3.encode(img_pixels)
+                lat_ph3_tiled = vae_ph3.encode_tiled(img_pixels, tile_x=32, tile_y=32, overlap=0)
+            self.assertEqual(tuple(lat_ph3.shape), (1, 24, 1, 2, 2))
+            self.assertEqual(tuple(lat_ph3_tiled.shape), (1, 24, 1, 2, 2))
+
+            # 4D encoder.conv_in + 4D quant_conv loads natively for decode and fails closed ValueError on encode
+            self.assertEqual(tuple(m_enc4.decode(z_4d).shape), (1, 3, 32, 32))
+            with self.assertRaisesRegex(ValueError, "4D"):
+                m_enc4.encode(torch.zeros((1, 3, 1, 32, 32), dtype=torch.float32))
+
+            # Non-contiguous + float64 4D with 4D float64 & 4D non-contiguous bfloat16 output_buffers (triggers :3989 squeeze(2))
+            z_nc = torch.zeros((1, 24, 2, 4), dtype=torch.float64)[..., ::2]
+            buf_4d = torch.empty((1, 3, 32, 32), dtype=torch.float64)
+            res_buf = m_img.decode(z_nc, output_buffer=buf_4d)
+            self.assertIs(res_buf, buf_4d)
+            self.assertNotEqual(lib_img.decode_records[-1]["pixels_out"], buf_4d.data_ptr())
+            self.assertEqual(lib_img.decode_records[-1]["out_dtype"], self.qfe.QF_DTYPE_FP32)
+            self.assertTrue(torch.allclose(buf_4d.float(), torch.full((1, 3, 32, 32), 0.375), atol=1e-2))
+
+            buf_4d_nc = torch.empty((1, 3, 32, 64), dtype=torch.bfloat16)[..., ::2]
+            self.assertFalse(buf_4d_nc.is_contiguous())
+            res_nc_buf = m_img.decode(z_4d, output_buffer=buf_4d_nc)
+            self.assertIs(res_nc_buf, buf_4d_nc)
+            self.assertNotEqual(lib_img.decode_records[-1]["pixels_out"], buf_4d_nc.data_ptr())
+            self.assertTrue(torch.allclose(buf_4d_nc.float(), torch.full((1, 3, 32, 32), 0.375), atol=1e-2))
+
+            # Memory-aliased 4D z_alias overlapping output_buffer must force direct_write=False (never latent_in == pixels_out)
+            buf_alias = torch.empty((1, 3, 32, 32), dtype=torch.float16)
+            z_alias = buf_alias.view(-1)[:96].view(1, 24, 2, 2)
+            z_alias.zero_()
+            res_alias = m_img.decode(z_alias, output_buffer=buf_alias)
+            self.assertIs(res_alias, buf_alias)
+            rec_al = lib_img.decode_records[-1]
+            self.assertNotEqual(rec_al["pixels_out"], rec_al["latent_in"])
+            self.assertNotEqual(rec_al["pixels_out"], buf_alias.data_ptr())
+            self.assertTrue(torch.allclose(buf_alias.float(), torch.full((1, 3, 32, 32), 0.375), atol=1e-2))
+
+            # Downcast overflow to fp16 +inf must fail closed BEFORE calling qf_vae_decode
+            n_before = len(lib_img.decode_records)
+            for z_ov in (
+                torch.full((1, 24, 2, 2), 1e40, dtype=torch.float64),
+                torch.full((1, 24, 2, 2), 1e30, dtype=torch.float64),
+            ):
+                with self.assertRaisesRegex(ValueError, "non-finite"):
+                    m_img.decode(z_ov)
+            with (
+                mock.patch.object(vae_img.patcher, "partially_load", return_value=0),
+                mock.patch.object(m_img, "to", return_value=m_img),
+            ):
+                with self.assertRaises(ValueError):
+                    nodes.VAEDecode().decode(vae_img, {"samples": torch.full((1, 24, 2, 2), 1e30, dtype=torch.float32)})
+            self.assertEqual(len(lib_img.decode_records), n_before)
+
+            # Negative rank/buffer/T>1 checks
+            with self.assertRaises(ValueError):
+                m_img.decode(z_4d, output_buffer=torch.empty((1, 3, 1, 32, 32), dtype=torch.float32))
+            with self.assertRaises(ValueError):
+                m_img.decode(torch.zeros((1, 24, 2, 2, 2), dtype=torch.float16))
+
+            # decode_tiled on 4D latent forwards tile_t=0 and returns 4D output
+            out_tiled = m_img.decode_tiled(torch.zeros((1, 24, 4, 4), dtype=torch.float16), tile_x=2, tile_y=2, overlap=1)
+            self.assertEqual(tuple(out_tiled.shape), (1, 3, 64, 64))
+            rec_t = lib_img.decode_records[-1]
+            self.assertEqual((rec_t["dims"], rec_t["tile_h"], rec_t["tile_w"], rec_t["tile_overlap"], rec_t["tile_t"]), ((1, 24, 1, 4, 4), 2, 2, 1, 0))
+            self.assertFalse(rec_t["flags"] & self.qfe._QF_VAE_FLAG_STILL_FRAME_SINGLE)
+
+            # Full ComfyUI VAEDecode & VAEDecodeTiled with 4D latent
+            with (
+                mock.patch.object(vae_img.patcher, "partially_load", return_value=0),
+                mock.patch.object(m_img, "to", return_value=m_img),
+            ):
+                (dec_img,) = nodes.VAEDecode().decode(vae_img, {"samples": z_4d})
+                (dec_tiled,) = nodes.VAEDecodeTiled().decode(vae_img, {"samples": z_4d}, tile_size=64, overlap=16)
+            self.assertEqual(tuple(dec_img.shape), (1, 32, 32, 3))
+            self.assertEqual(tuple(dec_tiled.shape), (1, 32, 32, 3))
+        finally:
+            m_img._qf.destroy()
+            m_ph3._qf.destroy()
+            m_vid._qf.destroy()
+            m_enc4._qf.destroy()
 
 
 class TestNativeVaePatcherLifecycle(unittest.TestCase):
@@ -1458,6 +1708,63 @@ class TestNativeVaeMutations(unittest.TestCase):
             self._assert_test_fails(
                 TestNativeVaePatcherLifecycle,
                 "test_native_vae_patcher_bypasses_dynamic_under_aimdo_and_is_clone",
+            )
+
+    def test_m_native_image_still_frame_flag_and_post_create_handle_leak_guards(self):
+        cls = self.qfh3._QuantFuncNativeVaeModel
+        dec_src = textwrap.dedent(inspect.getsource(cls._decode_native))
+
+        # 1. Removing vae_ratio_t != 1 guard on STILL_FRAME_SINGLE kills native image decode test
+        flag_guard = "if int(z_in.shape[2]) == 1 and int(self.vae_ratio_t) != 1:"
+        self.assertIn(flag_guard, dec_src)
+        ns_flag = {}
+        exec(compile(dec_src.replace(flag_guard, "if int(z_in.shape[2]) == 1:", 1), "<mut_img_flag>", "exec"), self.qfh3.__dict__, ns_flag)
+        with mock.patch.object(cls, "_decode_native", ns_flag["_decode_native"]):
+            self._assert_test_fails(
+                TestDecodeOutputBufferAndComfyIntegration,
+                "test_native_image_vae_4d_normalization_tiled_and_no_still_frame_flag",
+            )
+
+        # 2. Removing 4D z_in / output_buffer normalization kills native image decode test
+        norm_target = "z_5d = z.unsqueeze(2) if is_4d else z"
+        self.assertIn(norm_target, dec_src)
+        ns_norm = {}
+        exec(compile(dec_src.replace(norm_target, "z_5d = z", 1), "<mut_img_4d>", "exec"), self.qfh3.__dict__, ns_norm)
+        with mock.patch.object(cls, "_decode_native", ns_norm["_decode_native"]):
+            self._assert_test_fails(
+                TestDecodeOutputBufferAndComfyIntegration,
+                "test_native_image_vae_4d_normalization_tiled_and_no_still_frame_flag",
+            )
+
+        # 3. Removing 4D fallback writeback squeeze(2), alias guard, or downcast finiteness kills native image decode
+        for mut_old, mut_new, label in (
+            ("src_out = write_buf.squeeze(2) if is_4d else write_buf", "src_out = write_buf", "<mut_squeeze>"),
+            ("not mem_aliased", "True", "<mut_alias>"),
+            (
+                "if z_in.dtype != z_5d.dtype and not bool(torch.isfinite(z_in).all().item()):",
+                "if False:",
+                "<mut_downcast_fin>",
+            ),
+        ):
+            self.assertIn(mut_old, dec_src)
+            ns_m = {}
+            exec(compile(dec_src.replace(mut_old, mut_new, 1), label, "exec"), self.qfh3.__dict__, ns_m)
+            with mock.patch.object(cls, "_decode_native", ns_m["_decode_native"]):
+                self._assert_test_fails(
+                    TestDecodeOutputBufferAndComfyIntegration,
+                    "test_native_image_vae_4d_normalization_tiled_and_no_still_frame_flag",
+                )
+
+        # 4. Removing post-create handle.destroy() cleanup kills handle leak test
+        load_src = textwrap.dedent(inspect.getsource(self.qfh3._try_load_native_vae_model))
+        leak_guard = "    except BaseException:\n        handle.destroy()"
+        self.assertIn(leak_guard, load_src)
+        ns_leak = {}
+        exec(compile(load_src.replace(leak_guard, "    except BaseException:\n        pass", 1), "<mut_leak>", "exec"), self.qfh3.__dict__, ns_leak)
+        with mock.patch.object(self.qfh3, "_try_load_native_vae_model", ns_leak["_try_load_native_vae_model"]):
+            self._assert_test_fails(
+                TestNativeRoutingAndFallback,
+                "test_auto_routes_image_variants_and_unsupported_fallback_and_create_leak_guard",
             )
 
 

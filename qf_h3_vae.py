@@ -802,20 +802,23 @@ def _validate_latent_stats(mean_vals, std_vals, latent_channels):
     return mean_t.tolist(), std_t.tolist()
 
 
-def _infer_encoder_config(tensors, source_cfg, defaults, latent_channels):
+def _infer_encoder_config(tensors, source_cfg, defaults, latent_channels, *, vae_ratio=None, vae_ratio_t=None):
+    eff_ratio = int(defaults["vae_ratio"] if vae_ratio is None else vae_ratio)
+    eff_ratio_t = int(defaults["vae_ratio_t"] if vae_ratio_t is None else vae_ratio_t)
+    ch_mult = _parse_pos_int_seq(source_cfg, "ch_mult", defaults["ch_mult"])
+    default_td = (1,) * len(ch_mult) if eff_ratio_t == 1 else defaults["time_down"]
     enc_cfg = {
         "ch": _parse_pos_int(source_cfg, "ch", defaults["ch"]),
-        "ch_mult": _parse_pos_int_seq(source_cfg, "ch_mult", defaults["ch_mult"]),
+        "ch_mult": ch_mult,
         "space_down": _parse_pos_int_seq(source_cfg, "space_down", defaults["space_down"]),
-        "time_down": _parse_pos_int_seq(source_cfg, "time_down", defaults["time_down"]),
+        "time_down": _parse_pos_int_seq(source_cfg, "time_down", default_td),
         "num_res_blocks": _parse_num_res_blocks(source_cfg, "num_res_blocks", defaults["num_res_blocks"]),
         "in_channels": _parse_pos_int(source_cfg, "in_channels", defaults["in_channels"]),
         "z_channels": int(latent_channels),
     }
-    if not (len(enc_cfg["ch_mult"]) == len(enc_cfg["space_down"]) == len(enc_cfg["time_down"])):
-        raise ValueError("QuantFuncH3VAE: encoder ch_mult/space_down/time_down lengths must match")
     conv_in = tensors.get("encoder.conv_in.weight")
-    if conv_in is not None and len(conv_in["shape"]) == 5:
+    if conv_in is not None and len(conv_in["shape"]) in (4, 5):
+        enc_cfg["conv_in_ndim"] = len(conv_in["shape"])
         enc_cfg["in_channels"] = int(conv_in["shape"][1])
         first_ch = int(conv_in["shape"][0])
         if first_ch <= 0:
@@ -824,13 +827,13 @@ def _infer_encoder_config(tensors, source_cfg, defaults, latent_channels):
             lvl_blocks = {}
             for k, info in tensors.items():
                 m = _ENC_DOWN_BLOCK_RE.match(k)
-                if m and len(info["shape"]) == 5:
+                if m and len(info["shape"]) in (4, 5):
                     lvl, blk = int(m.group(1)), int(m.group(2))
                     lvl_blocks.setdefault(lvl, {})[blk] = int(info["shape"][0])
             if lvl_blocks:
                 n_lvls = max(lvl_blocks) + 1
                 enc_cfg["ch"] = first_ch
-                ch_mult = []
+                inferred_mult = []
                 res_counts = []
                 for lvl in range(n_lvls):
                     blks = lvl_blocks.get(lvl, {})
@@ -841,12 +844,24 @@ def _infer_encoder_config(tensors, source_cfg, defaults, latent_channels):
                         raise ValueError(
                             f"QuantFuncH3VAE: encoder channel {out_c} not divisible by base ch {first_ch}"
                         )
-                    ch_mult.append(out_c // first_ch)
+                    inferred_mult.append(out_c // first_ch)
                     res_counts.append(len(blks))
-                enc_cfg["ch_mult"] = tuple(ch_mult)
+                enc_cfg["ch_mult"] = tuple(inferred_mult)
                 enc_cfg["num_res_blocks"] = (
                     res_counts[0] if len(set(res_counts)) == 1 else tuple(res_counts)
                 )
+                if "time_down" not in source_cfg and eff_ratio_t == 1:
+                    enc_cfg["time_down"] = (1,) * len(enc_cfg["ch_mult"])
+    if not (len(enc_cfg["ch_mult"]) == len(enc_cfg["space_down"]) == len(enc_cfg["time_down"])):
+        raise ValueError("QuantFuncH3VAE: encoder ch_mult/space_down/time_down lengths must match")
+    if math.prod(enc_cfg["time_down"]) != eff_ratio_t:
+        raise ValueError(
+            f"QuantFuncH3VAE: encoder time_down product {math.prod(enc_cfg['time_down'])} != vae_ratio_t={eff_ratio_t}"
+        )
+    if math.prod(enc_cfg["space_down"]) != eff_ratio:
+        raise ValueError(
+            f"QuantFuncH3VAE: encoder space_down product {math.prod(enc_cfg['space_down'])} != vae_ratio={eff_ratio}"
+        )
     return enc_cfg
 
 
@@ -857,13 +872,17 @@ def detect_h3_vae_checkpoint(path, *, validate_scales=True):
     with _open_validated_safetensors_fd(path) as (fh, file_size):
         tensors, metadata, data_start, _file_size = _parse_safetensors_header_from_fh(fh, file_size)
 
-        # Explicitly reject known non-MiniMax-H3-video architectures.
+        # Explicitly reject known non-MiniMax-H3-video/image architectures.
         if "pre_block.attn.zero_k_bias" in tensors:
             raise ValueError(
                 "QuantFuncH3VAE: checkpoint is a MiniMax-H3 Audio VAE, not a video/image VAE"
             )
         if any(
-            k.startswith(("decoder.up_blocks.", "encoder.down_blocks.", "decoder.mid.", "model.diffusion_model."))
+            k.startswith((
+                "decoder.up_blocks.", "up_blocks.",
+                "encoder.down_blocks.", "down_blocks.",
+                "decoder.mid.", "model.diffusion_model.",
+            ))
             for k in tensors
         ):
             raise ValueError(
@@ -872,7 +891,7 @@ def detect_h3_vae_checkpoint(path, *, validate_scales=True):
 
         # Identify architecture purely from actual tensor keys (never from metadata num_layers).
         matches = []
-        for arch, dec_pref, blk_pref, rx in (
+        for raw_arch, dec_pref, blk_pref, rx in (
             ("sol", "decoder.", "decoder.blocks.", _SOL_DEC_BLOCK_RE),
             ("sol", "", "blocks.", _SOL_RAW_BLOCK_RE),
             ("vit3d", "decoder.", "decoder.transformer_blocks.", _VIT_DEC_BLOCK_RE),
@@ -880,13 +899,13 @@ def detect_h3_vae_checkpoint(path, *, validate_scales=True):
         ):
             idxs = sorted({int(m.group(1)) for k in tensors for m in (rx.match(k),) if m})
             if idxs:
-                matches.append((arch, dec_pref, blk_pref, idxs))
+                matches.append((raw_arch, dec_pref, blk_pref, idxs))
 
         if len(matches) != 1:
             raise ValueError(
                 "QuantFuncH3VAE: checkpoint does not match a supported MiniMax-H3 video/image VAE layout"
             )
-        arch, dec_prefix, block_prefix, block_indices = matches[0]
+        raw_arch, dec_prefix, block_prefix, block_indices = matches[0]
         if block_indices != list(range(len(block_indices))):
             raise ValueError(
                 f"QuantFuncH3VAE: non-contiguous decoder block indices {block_indices!r} "
@@ -949,6 +968,9 @@ def detect_h3_vae_checkpoint(path, *, validate_scales=True):
         _require_float_tensor(tensors, f"{dec_prefix}norm_out.weight", ((dim,),))
         _require_float_tensor(tensors, f"{dec_prefix}norm_out.bias", ((dim,),), optional=True)
         _require_float_tensor(tensors, f"{dec_prefix}proj_out.bias", ((out_proj_dim,),), optional=True)
+        has_mask_token = f"{dec_prefix}mask_token" in tensors
+        if has_mask_token:
+            _require_float_tensor(tensors, f"{dec_prefix}mask_token")
 
         w1_0_key = f"{block_prefix}0.ff.w1.weight"
         if w1_0_key not in tensors or len(tensors[w1_0_key]["shape"]) != 2:
@@ -987,38 +1009,64 @@ def detect_h3_vae_checkpoint(path, *, validate_scales=True):
             heads = dim // dim_head
 
         vae_ratio = _parse_pos_int(source_cfg, "vae_ratio", defaults["vae_ratio"])
-        vae_ratio_t = _parse_pos_int(source_cfg, "vae_ratio_t", defaults["vae_ratio_t"])
         out_channels = _parse_pos_int(source_cfg, "out_ch", defaults["out_channels"])
+        if "vae_ratio_t" in source_cfg:
+            vae_ratio_t = _parse_pos_int(source_cfg, "vae_ratio_t", defaults["vae_ratio_t"])
+        elif raw_arch != "sol" and out_proj_dim == out_channels * vae_ratio * vae_ratio:
+            vae_ratio_t = 1
+        else:
+            vae_ratio_t = int(defaults["vae_ratio_t"])
         expected_out_proj = out_channels * vae_ratio_t * vae_ratio * vae_ratio
         if out_proj_dim != expected_out_proj:
             raise ValueError(
                 f"QuantFuncH3VAE: proj_out dim {out_proj_dim} != expected {expected_out_proj}"
             )
+        if raw_arch == "sol" and vae_ratio_t == 1:
+            raise ValueError("QuantFuncH3VAE: Sol VAE does not support vae_ratio_t=1")
 
-        rope_theta = _parse_pos_float(vit_kw, "rope_theta", defaults["rope_theta"])
-        rope_dim_ratio = _parse_pos_float(vit_kw, "rope_dim_ratio", defaults["rope_dim_ratio"])
-        rot_dim = int(round(dim_head * rope_dim_ratio))
-        if rot_dim <= 0 or rot_dim > dim_head or rot_dim % 6 != 0:
-            raise ValueError(
-                f"QuantFuncH3VAE: invalid rotary config theta={rope_theta!r}, ratio={rope_dim_ratio!r}, dim_head={dim_head}"
-            )
-        eps = float(defaults["eps"])
-
-        # Dual-prefix post_quant_conv and quant_conv probing (shape + float dtype + optional bias).
+        # Dual-prefix post_quant_conv probing (4D allowed ONLY on image variants; video variants stay strictly 5D/2D).
+        is_image_proj = (raw_arch != "sol" and vae_ratio_t == 1)
+        pqc_shapes = (
+            ((latent_channels, latent_channels, 1, 1, 1),
+             (latent_channels, latent_channels, 1, 1),
+             (latent_channels, latent_channels))
+            if is_image_proj
+            else ((latent_channels, latent_channels, 1, 1, 1), (latent_channels, latent_channels))
+        )
         pqc_prefix = None
+        pqc_info = None
         for cand in (dec_prefix, ""):
             k_pqc = f"{cand}post_quant_conv.weight"
             if k_pqc in tensors:
-                _require_float_tensor(
-                    tensors,
-                    k_pqc,
-                    ((latent_channels, latent_channels, 1, 1, 1), (latent_channels, latent_channels)),
-                )
+                pqc_info = _require_float_tensor(tensors, k_pqc, pqc_shapes)
                 _require_float_tensor(tensors, f"{cand}post_quant_conv.bias", ((latent_channels,),), optional=True)
                 pqc_prefix = cand
                 break
-        if pqc_prefix is None and arch == "vit3d":
-            raise ValueError("QuantFuncH3VAE: 36L ViT3D checkpoint is missing post_quant_conv.weight")
+        if pqc_prefix is None and raw_arch != "sol":
+            raise ValueError("QuantFuncH3VAE: ViT VAE checkpoint is missing post_quant_conv.weight")
+
+        if raw_arch == "sol":
+            arch = "sol"
+        elif vae_ratio_t == 1:
+            pqc_ndim = len(pqc_info["shape"])
+            if pqc_ndim in (4, 2) or has_mask_token or dim == 1024 or num_layers == 24:
+                arch = "vit2d"
+            else:
+                arch = "ph3_vit"
+        else:
+            arch = "vit3d"
+
+        rope_theta = _parse_pos_float(vit_kw, "rope_theta", defaults["rope_theta"])
+        default_rope_ratio = 0.5 if arch == "vit2d" else float(defaults["rope_dim_ratio"])
+        rope_dim_ratio = _parse_pos_float(vit_kw, "rope_dim_ratio", default_rope_ratio)
+        rot_dim = int(round(dim_head * rope_dim_ratio))
+        rope_div = 4 if arch == "vit2d" else 6
+        if rot_dim <= 0 or rot_dim > dim_head or rot_dim % rope_div != 0:
+            raise ValueError(
+                f"QuantFuncH3VAE: invalid rotary config arch={arch!r} theta={rope_theta!r}, "
+                f"ratio={rope_dim_ratio!r}, dim_head={dim_head}"
+            )
+        eps = float(defaults["eps"])
 
         has_encoder = "encoder.conv_in.weight" in tensors
         qc_prefix = None
@@ -1026,14 +1074,34 @@ def detect_h3_vae_checkpoint(path, *, validate_scales=True):
             for k in tensors:
                 if k.startswith("encoder."):
                     _require_float_tensor(tensors, k)
+            conv_in_ndim = len(tensors["encoder.conv_in.weight"]["shape"])
+            if vae_ratio_t > 1:
+                if conv_in_ndim != 5:
+                    raise ValueError(
+                        f"QuantFuncH3VAE: Video VAE requires 5D encoder.conv_in.weight, got {conv_in_ndim}D"
+                    )
+                qc_shapes = (
+                    (2 * latent_channels, 2 * latent_channels, 1, 1, 1),
+                    (2 * latent_channels, 2 * latent_channels),
+                )
+            elif conv_in_ndim == 5:
+                qc_shapes = (
+                    (2 * latent_channels, 2 * latent_channels, 1, 1, 1),
+                    (2 * latent_channels, 2 * latent_channels),
+                )
+            elif conv_in_ndim == 4:
+                qc_shapes = (
+                    (2 * latent_channels, 2 * latent_channels, 1, 1),
+                    (2 * latent_channels, 2 * latent_channels),
+                )
+            else:
+                raise ValueError(
+                    f"QuantFuncH3VAE: unsupported encoder.conv_in.weight rank {conv_in_ndim}D"
+                )
             for cand in ("", dec_prefix):
                 k_qc = f"{cand}quant_conv.weight"
                 if k_qc in tensors:
-                    _require_float_tensor(
-                        tensors,
-                        k_qc,
-                        ((2 * latent_channels, 2 * latent_channels, 1, 1, 1), (2 * latent_channels, 2 * latent_channels)),
-                    )
+                    _require_float_tensor(tensors, k_qc, qc_shapes)
                     _require_float_tensor(tensors, f"{cand}quant_conv.bias", ((2 * latent_channels,),), optional=True)
                     qc_prefix = cand
                     break
@@ -1174,7 +1242,14 @@ def detect_h3_vae_checkpoint(path, *, validate_scales=True):
     else:
         quant = "dense"
 
-    encoder_cfg = _infer_encoder_config(tensors, source_cfg, defaults, latent_channels) if has_encoder else None
+    encoder_cfg = (
+        _infer_encoder_config(
+            tensors, source_cfg, defaults, latent_channels,
+            vae_ratio=vae_ratio, vae_ratio_t=vae_ratio_t,
+        )
+        if has_encoder
+        else None
+    )
 
     return H3VAECheckpointSpec(
         path=os.fspath(path),
@@ -2047,6 +2122,8 @@ def _load_conv3d_1x1_from_sd(conv, sd, prefix, name, target_dtype):
     w = sd[f"{prefix}{name}.weight"]
     if w.ndim == 2:
         w = w.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
+    elif w.ndim == 4:
+        w = w.unsqueeze(2)
     with torch.no_grad():
         conv.weight.data = w.to(dtype=target_dtype).contiguous()
     bk = f"{prefix}{name}.bias"
@@ -2131,7 +2208,9 @@ def _build_and_load_decoder_core(spec, target_dtype, sd):
 
     proj_w = sd[f"{dp}proj_out.weight"]
     proj_b = sd.get(f"{dp}proj_out.bias")
-    proj_out_fp32 = _check_proj_out_fp16_safety(proj_w, proj_b, target_dtype)
+    proj_out_fp32 = _check_proj_out_fp16_safety(proj_w, proj_b, target_dtype) or (
+        spec.arch in ("vit2d", "ph3_vit")
+    )
     proj_dt = torch.float32 if proj_out_fp32 else target_dtype
     out_proj_dim = int(spec.out_channels) * int(spec.vae_ratio_t) * int(spec.vae_ratio) * int(spec.vae_ratio)
     proj_out = nn.Linear(dim, out_proj_dim, bias=(proj_b is not None), dtype=proj_dt)
@@ -2207,6 +2286,24 @@ def _build_and_load_h3_encoder(spec, sd, target_dtype):
 
 
 def _h3_decode_output_shape(input_shape, *, latent_channels, out_channels, time_block, vae_ratio_t, vae_ratio):
+    if int(vae_ratio_t) == 1:
+        if len(input_shape) == 4:
+            b, c, h, w = (int(v) for v in input_shape)
+            if b <= 0 or c != latent_channels or h <= 0 or w <= 0:
+                raise ValueError(
+                    f"QuantFuncH3VAE: invalid 4D latent shape {tuple(input_shape)} "
+                    f"(expected [B>0, {latent_channels}, H>0, W>0])"
+                )
+            return (b, out_channels, h * vae_ratio, w * vae_ratio)
+        if len(input_shape) == 5:
+            b, c, t, h, w = (int(v) for v in input_shape)
+            if b <= 0 or c != latent_channels or t != 1 or h <= 0 or w <= 0:
+                raise ValueError(
+                    f"QuantFuncH3VAE: invalid 5D image latent shape {tuple(input_shape)} "
+                    f"(expected [B>0, {latent_channels}, 1, H>0, W>0])"
+                )
+            return (b, out_channels, t, h * vae_ratio, w * vae_ratio)
+        raise ValueError(f"QuantFuncH3VAE: expected 4D or 5D image latent shape, got {tuple(input_shape)}")
     if len(input_shape) != 5:
         raise ValueError(f"QuantFuncH3VAE: expected 5D latent shape, got {tuple(input_shape)}")
     b, c, t, h, w = (int(v) for v in input_shape)
@@ -2219,8 +2316,22 @@ def _h3_decode_output_shape(input_shape, *, latent_channels, out_channels, time_
     return (b, out_channels, frames, h * vae_ratio, w * vae_ratio)
 
 
-def _validate_h3_latent_z(z, latent_channels):
+def _validate_h3_latent_z(z, latent_channels, *, vae_ratio_t=4):
     _validate_finite_tensor(z, "latent z")
+    if int(vae_ratio_t) == 1:
+        if z.ndim == 4:
+            b, c, h, w = (int(v) for v in z.shape)
+            t = 1
+        elif z.ndim == 5:
+            b, c, t, h, w = (int(v) for v in z.shape)
+        else:
+            b = c = t = h = w = -1
+        if b <= 0 or c != latent_channels or t != 1 or h <= 0 or w <= 0:
+            raise ValueError(
+                f"QuantFuncH3VAE: invalid image latent shape {tuple(z.shape)} "
+                f"(expected [B>0, {latent_channels}, H>0, W>0] or [B>0, {latent_channels}, 1, H>0, W>0])"
+            )
+        return
     if (
         z.ndim != 5
         or int(z.shape[0]) <= 0
@@ -2268,8 +2379,17 @@ def _encode_moments_safe(encoder, quant_conv, x):
     return F.conv3d(h, qw, qb)
 
 
+def _require_5d_encoder_weights(spec):
+    enc_cfg = getattr(spec, "encoder_config", None) or {}
+    if int(enc_cfg.get("conv_in_ndim", 5)) == 4:
+        raise ValueError(
+            "QuantFuncH3VAE: 4D 2D-conv encoder checkpoint is decode-only in ComfyUI (encode requires 5D weights)"
+        )
+
+
 def _encode_video_or_tiled(module, x, *, device=None, tile_x=None, tile_y=None, overlap=None):
     """Shared encoder path for both Sol and 36L (4D/5D, T=1/video, aligned tiled encode, CPU bf16)."""
+    _require_5d_encoder_weights(getattr(module, "spec", None))
     if not module.has_encoder or module.encoder is None or module.quant_conv is None:
         raise RuntimeError(
             "QuantFuncH3VAE: loaded VAE checkpoint is decoder-only and does not include an encoder"
@@ -2279,6 +2399,8 @@ def _encode_video_or_tiled(module, x, *, device=None, tile_x=None, tile_y=None, 
         x = x.unsqueeze(2)
     if x.ndim != 5:
         raise ValueError(f"QuantFuncH3VAE: expected 4D/5D pixels tensor, got {x.ndim}D")
+    if int(getattr(module, "vae_ratio_t", 4)) == 1 and int(x.shape[2]) != 1:
+        raise ValueError(f"QuantFuncH3VAE: image VAE encode expects T == 1, got {int(x.shape[2])}")
     h_px, w_px = int(x.shape[-2]), int(x.shape[-1])
     if h_px <= 0 or w_px <= 0 or h_px % module.vae_ratio != 0 or w_px % module.vae_ratio != 0:
         raise ValueError(
@@ -2849,6 +2971,9 @@ class _QuantFunc36LDecoder(nn.Module):
 
     def __init__(self, spec, target_dtype, attention_mode, sd):
         super().__init__()
+        self.arch = spec.arch
+        self.is_vit2d = (spec.arch == "vit2d")
+        self.is_ph3_vit = (spec.arch == "ph3_vit")
         self.dim = int(spec.dim)
         self.ffn_dim = int(spec.ffn_dim)
         self.heads = int(spec.heads)
@@ -2862,7 +2987,8 @@ class _QuantFunc36LDecoder(nn.Module):
         self.eps = float(spec.eps)
         self.attention_mode = attention_mode
 
-        freq_dim = self.rot_dim // 6
+        rope_axes = 2 if self.is_vit2d else 3
+        freq_dim = self.rot_dim // (2 * rope_axes)
         inv_freq = 1.0 / (self.rope_theta ** (torch.arange(freq_dim, dtype=torch.float32) / float(freq_dim)))
         self.register_buffer("inv_freq", inv_freq, persistent=False)
         self.register_buffer("qk_norm_scale", torch.ones(self.dim_head, dtype=target_dtype), persistent=False)
@@ -2881,12 +3007,28 @@ class _QuantFunc36LDecoder(nn.Module):
             self.register_parameter("register_tokens", None)
 
     def _build_rope(self, t, h, w, num_suffix, device, dtype):
-        coords_list = []
-        for dim_sz in (t, h, w):
-            coords = (torch.arange(0.5, dim_sz, dtype=torch.float32, device=device) / float(dim_sz)) * 2.0 - 1.0
-            coords_list.append(coords)
-        img_ids = torch.stack(torch.meshgrid(*coords_list, indexing="ij"), dim=-1).reshape(1, -1, 3)
-        suffix_ids = torch.zeros((1, num_suffix, 3), device=device, dtype=torch.float32)
+        if self.is_vit2d:
+            rope_axes = 2
+            coords_list = [
+                (torch.arange(0.5, dim_sz, dtype=torch.float32, device=device) / float(dim_sz)) * 2.0 - 1.0
+                for dim_sz in (h, w)
+            ]
+        elif self.is_ph3_vit:
+            rope_axes = 3
+            c_t = torch.full((t,), 2.0 * (0.5 / 7.0) - 1.0, dtype=torch.float32, device=device)
+            coords_list = [
+                c_t,
+                (torch.arange(0.5, h, dtype=torch.float32, device=device) / float(h)) * 2.0 - 1.0,
+                (torch.arange(0.5, w, dtype=torch.float32, device=device) / float(w)) * 2.0 - 1.0,
+            ]
+        else:
+            rope_axes = 3
+            coords_list = [
+                (torch.arange(0.5, dim_sz, dtype=torch.float32, device=device) / float(dim_sz)) * 2.0 - 1.0
+                for dim_sz in (t, h, w)
+            ]
+        img_ids = torch.stack(torch.meshgrid(*coords_list, indexing="ij"), dim=-1).reshape(1, -1, rope_axes)
+        suffix_ids = torch.zeros((1, num_suffix, rope_axes), device=device, dtype=torch.float32)
         all_ids = torch.cat([img_ids, suffix_ids], dim=1)
         angles = (2.0 * math.pi) * all_ids[:, :, :, None] * self.inv_freq.to(device=device, dtype=torch.float32)[None, None, None, :]
         angles = angles.flatten(2, 3)
@@ -2996,19 +3138,28 @@ def _get_comfy_vae_classes():
                 # & unconditional EncoderFCN3D allocation) while preserving full MiniMaxH3VideoVAE contract.
                 nn.Module.__init__(self)
                 defaults = _minimax_h3_defaults()
-                self.arch = "vit3d"
+                self.arch = spec.arch
                 self.spec = spec
                 self.vae_ratio = int(spec.vae_ratio)
                 self.vae_ratio_t = int(spec.vae_ratio_t)
                 self.latent_channels = int(spec.latent_channels)
                 self.out_channels = int(spec.out_channels)
-                self.clip_length = int(defaults["clip_length"])
-                self.token_drop = int(defaults["token_drop"])
-                self.frame_pre_padding = (-self.clip_length) % self.vae_ratio_t
-                self.tokens_chunk_size = int(math.ceil(self.clip_length / self.vae_ratio_t))
-                self.token_overlap = (-self.token_drop) % self.tokens_chunk_size
-                self.frame_overlap = max(self.token_overlap * self.vae_ratio_t - self.frame_pre_padding, 0)
-                self.time_block = self.tokens_chunk_size
+                if self.vae_ratio_t == 1:
+                    self.clip_length = 1
+                    self.token_drop = 0
+                    self.frame_pre_padding = 0
+                    self.tokens_chunk_size = 1
+                    self.token_overlap = 0
+                    self.frame_overlap = 0
+                    self.time_block = 1
+                else:
+                    self.clip_length = int(defaults["clip_length"])
+                    self.token_drop = int(defaults["token_drop"])
+                    self.frame_pre_padding = (-self.clip_length) % self.vae_ratio_t
+                    self.tokens_chunk_size = int(math.ceil(self.clip_length / self.vae_ratio_t))
+                    self.token_overlap = (-self.token_drop) % self.tokens_chunk_size
+                    self.frame_overlap = max(self.token_overlap * self.vae_ratio_t - self.frame_pre_padding, 0)
+                    self.time_block = self.tokens_chunk_size
                 self.noncausal = False
                 self.still_frame = None
                 self.tiling = True
@@ -3032,7 +3183,10 @@ def _get_comfy_vae_classes():
                     self.post_quant_conv, sd, spec.post_quant_conv_prefix, "post_quant_conv", target_dtype
                 )
 
-                if self.has_encoder:
+                if self.has_encoder and int((spec.encoder_config or {}).get("conv_in_ndim", 5)) == 4:
+                    self.encoder = None
+                    self.quant_conv = None
+                elif self.has_encoder:
                     self.encoder, self.quant_conv = _build_and_load_h3_encoder(spec, sd, target_dtype)
                 else:
                     self.encoder = None
@@ -3051,10 +3205,21 @@ def _get_comfy_vae_classes():
                     persistent=False,
                 )
 
+            def decode_output_shape(self, input_shape):
+                return _h3_decode_output_shape(
+                    input_shape,
+                    latent_channels=self.latent_channels,
+                    out_channels=self.out_channels,
+                    time_block=self.time_block,
+                    vae_ratio_t=self.vae_ratio_t,
+                    vae_ratio=self.vae_ratio,
+                )
+
             def _apply(self, fn, recurse=True):
                 return _apply_with_fp32_guard(self, super()._apply, fn, recurse, self.decoder.proj_out)
 
             def _encode_moments(self, x):
+                _require_5d_encoder_weights(self.spec)
                 if not self.has_encoder or self.encoder is None or self.quant_conv is None:
                     raise RuntimeError(
                         "QuantFuncH3VAE: loaded VAE checkpoint is decoder-only and does not include an encoder"
@@ -3273,6 +3438,16 @@ def _get_comfy_vae_classes():
                 return dec
 
             def _decode_still_frame(self, z_denorm, *, tile_y_px=None, tile_x_px=None, overlap_y_px=None, overlap_x_px=None):
+                if self.vae_ratio_t == 1:
+                    raw = self.tiled_decode(
+                        z_denorm,
+                        tile_y_px=tile_y_px,
+                        tile_x_px=tile_x_px,
+                        overlap_y_px=overlap_y_px,
+                        overlap_x_px=overlap_x_px,
+                        first_token_only=True,
+                    )
+                    return self._finalize_pixels(raw)
                 # Upstream ComfyUI repeats lone still latent T==1 to tokens_chunk_size (5),
                 # decodes the full 5-latent temporal block, and keeps the 1st valid frame (slice(3, 4)).
                 z_rep = z_denorm.repeat(1, 1, self.tokens_chunk_size, 1, 1)
@@ -3287,26 +3462,39 @@ def _get_comfy_vae_classes():
                 return self._finalize_pixels(raw[:, :, self.frame_pre_padding : self.frame_pre_padding + 1, :, :])
 
             def _validate_latent_z(self, z):
-                _validate_h3_latent_z(z, self.latent_channels)
+                _validate_h3_latent_z(z, self.latent_channels, vae_ratio_t=self.vae_ratio_t)
 
             def decode(self, z, output_buffer=None):
                 self._validate_latent_z(z)
-                lm = self.latents_mean.view(1, -1, 1, 1, 1).to(device=z.device, dtype=torch.float32)
-                ls = self.latents_std.view(1, -1, 1, 1, 1).to(device=z.device, dtype=torch.float32)
-                z_denorm = (z.float() * ls + lm).to(dtype=z.dtype)
+                is_4d = z.ndim == 4
+                out_shape = self.decode_output_shape(z.shape)
+                if output_buffer is not None and (
+                    not isinstance(output_buffer, torch.Tensor) or tuple(output_buffer.shape) != out_shape
+                ):
+                    raise ValueError(
+                        f"QuantFuncH3VAE: output_buffer shape {getattr(output_buffer, 'shape', None)!r} "
+                        f"!= expected {out_shape!r}"
+                    )
+                z_5d = z.unsqueeze(2) if is_4d else z
+                lm = self.latents_mean.view(1, -1, 1, 1, 1).to(device=z_5d.device, dtype=torch.float32)
+                ls = self.latents_std.view(1, -1, 1, 1, 1).to(device=z_5d.device, dtype=torch.float32)
+                z_denorm = (z_5d.float() * ls + lm).to(dtype=z_5d.dtype)
                 if z_denorm.shape[2] == 1:
                     dec = self._decode_still_frame(z_denorm)
+                    res_t = dec.squeeze(2) if is_4d else dec
                     if output_buffer is None:
-                        return dec.to(device=_intermediate_device(), dtype=torch.float32)
-                    output_buffer.copy_(dec.to(device=output_buffer.device, dtype=output_buffer.dtype))
+                        return res_t.to(device=_intermediate_device(), dtype=torch.float32)
+                    output_buffer.copy_(res_t.to(device=output_buffer.device, dtype=output_buffer.dtype))
                     return output_buffer
                 return self.decode_temporal(z_denorm, output_buffer=output_buffer)
 
             def decode_tiled(self, z, tile_x=None, tile_y=None, overlap=None, tile_t=None, overlap_t=None):
                 self._validate_latent_z(z)
-                lm = self.latents_mean.view(1, -1, 1, 1, 1).to(device=z.device, dtype=torch.float32)
-                ls = self.latents_std.view(1, -1, 1, 1, 1).to(device=z.device, dtype=torch.float32)
-                z_denorm = (z.float() * ls + lm).to(dtype=z.dtype)
+                is_4d = z.ndim == 4
+                z_5d = z.unsqueeze(2) if is_4d else z
+                lm = self.latents_mean.view(1, -1, 1, 1, 1).to(device=z_5d.device, dtype=torch.float32)
+                ls = self.latents_std.view(1, -1, 1, 1, 1).to(device=z_5d.device, dtype=torch.float32)
+                z_denorm = (z_5d.float() * ls + lm).to(dtype=z_5d.dtype)
                 # ComfyUI VAEDecodeTiled passes tile_x, tile_y, overlap in latent-cell units.
                 tx_px = None if tile_x is None else max(self.vae_ratio, int(tile_x) * self.vae_ratio)
                 ty_px = None if tile_y is None else max(self.vae_ratio, int(tile_y) * self.vae_ratio)
@@ -3320,13 +3508,14 @@ def _get_comfy_vae_classes():
                     ov_x = min(ov_px, max(0, eff_tx - self.vae_ratio))
                     ov_y = min(ov_px, max(0, eff_ty - self.vae_ratio))
                 output_buffer = torch.empty(
-                    self.decode_output_shape(z_denorm.shape), dtype=torch.float32, device=_intermediate_device()
+                    self.decode_output_shape(z.shape), dtype=torch.float32, device=_intermediate_device()
                 )
                 if z_denorm.shape[2] == 1:
                     fin = self._decode_still_frame(
                         z_denorm, tile_y_px=eff_ty, tile_x_px=eff_tx, overlap_y_px=ov_y, overlap_x_px=ov_x
                     )
-                    output_buffer.copy_(fin.to(device=output_buffer.device, dtype=output_buffer.dtype))
+                    res_t = fin.squeeze(2) if is_4d else fin
+                    output_buffer.copy_(res_t.to(device=output_buffer.device, dtype=output_buffer.dtype))
                     return output_buffer
                 return self.decode_temporal(
                     z_denorm,
@@ -3492,7 +3681,7 @@ def _get_comfy_vae_classes():
                 self.pad_channel_value = None
                 self.extra_1d_channel = None
                 self.disable_offload = False
-                self.not_video = False
+                self.not_video = (vae_ratio_t == 1)
                 self.crop_input = True
                 self.handles_tiling = True
                 self.format_encoded = None
@@ -3536,13 +3725,16 @@ def _get_comfy_vae_classes():
                     f_eff = min(frames, chunk_frames + 2)
                     return (9.5 * f_eff * height * width + fixed) * mm.dtype_size(dt) * 1.03
 
-                self.memory_used_encode = lambda shape, dt: _estimate_encode_memory(
-                    shape[2], shape[3], shape[4], dt
-                )
+                def _shape_thw(shape):
+                    if len(shape) == 4:
+                        return 1, shape[2], shape[3]
+                    return shape[2], shape[3], shape[4]
+
+                self.memory_used_encode = lambda shape, dt: _estimate_encode_memory(*_shape_thw(shape), dt)
                 self.memory_used_decode = lambda shape, dt: _estimate_decode_memory(
-                    self.upscale_ratio[0](shape[2]),
-                    shape[3] * self.upscale_ratio[1],
-                    shape[4] * self.upscale_ratio[2],
+                    self.upscale_ratio[0](_shape_thw(shape)[0]),
+                    _shape_thw(shape)[1] * self.upscale_ratio[1],
+                    _shape_thw(shape)[2] * self.upscale_ratio[2],
                     dt,
                 )
 
@@ -3632,12 +3824,20 @@ class _QuantFuncNativeVaeModel(nn.Module):
         self.out_channels = int(spec.out_channels)
         self.vae_ratio = int(spec.vae_ratio)
         self.vae_ratio_t = int(spec.vae_ratio_t)
-        self.time_block = int(defaults["time_block"])
-        self.time_shift = int(defaults["time_shift"])
-        self.clip_length = int(defaults["clip_length"])
-        self.token_drop = int(defaults["token_drop"])
-        self.tokens_chunk_size = self.time_block
-        self.token_overlap = self.time_shift
+        if self.vae_ratio_t == 1:
+            self.time_block = 1
+            self.time_shift = 0
+            self.clip_length = 1
+            self.token_drop = 0
+            self.tokens_chunk_size = 1
+            self.token_overlap = 0
+        else:
+            self.time_block = int(defaults["time_block"])
+            self.time_shift = int(defaults["time_shift"])
+            self.clip_length = int(defaults["clip_length"])
+            self.token_drop = int(defaults["token_drop"])
+            self.tokens_chunk_size = self.time_block
+            self.token_overlap = self.time_shift
         self.tile_size = int(defaults["tile_size"])
         self.tile_overlap_min = int(defaults["tile_overlap_min"])
         self.noncausal = (spec.arch == "sol")
@@ -3648,8 +3848,9 @@ class _QuantFuncNativeVaeModel(nn.Module):
         self._encoder_lock = threading.Lock()
         self._qf_patchers = weakref.WeakSet()
 
-        self.register_buffer("latents_mean", torch.tensor(spec.latents_mean, dtype=torch.float32))
-        self.register_buffer("latents_std", torch.tensor(spec.latents_std, dtype=torch.float32))
+        mean_vals, std_vals = _validate_latent_stats(spec.latents_mean, spec.latents_std, self.latent_channels)
+        self.register_buffer("latents_mean", torch.tensor(mean_vals, dtype=torch.float32))
+        self.register_buffer("latents_std", torch.tensor(std_vals, dtype=torch.float32))
         self.register_buffer(
             "pixel_mean",
             torch.tensor(defaults["pixel_mean"], dtype=torch.float32).view(1, 3, 1, 1, 1),
@@ -3679,7 +3880,7 @@ class _QuantFuncNativeVaeModel(nn.Module):
             raise ValueError(
                 f"QuantFuncH3VAE: unsupported latent device {z.device!r}; expected 'cpu' or 'cuda'"
             )
-        _validate_h3_latent_z(z, self.latent_channels)
+        _validate_h3_latent_z(z, self.latent_channels, vae_ratio_t=self.vae_ratio_t)
 
     def _decode_native(
         self,
@@ -3699,6 +3900,7 @@ class _QuantFuncNativeVaeModel(nn.Module):
             )
         self._validate_latent_z(z)
         out_shape = self.decode_output_shape(z.shape)
+        is_4d = z.ndim == 4
         if output_buffer is None:
             output_buffer = torch.empty(out_shape, dtype=torch.float32, device=_intermediate_device())
         elif not isinstance(output_buffer, torch.Tensor) or tuple(output_buffer.shape) != out_shape:
@@ -3711,21 +3913,34 @@ class _QuantFuncNativeVaeModel(nn.Module):
                 f"QuantFuncH3VAE: unsupported output_buffer device {output_buffer.device!r}; expected 'cpu' or 'cuda'"
             )
 
-        in_qf_dt = _torch_to_qf_vae_dtype(z.dtype)
+        z_5d = z.unsqueeze(2) if is_4d else z
+        buf_5d = output_buffer.unsqueeze(2) if is_4d else output_buffer
+        out_5d_shape = tuple(buf_5d.shape)
+
+        in_qf_dt = _torch_to_qf_vae_dtype(z_5d.dtype)
         if in_qf_dt is None:
-            z_in = z.to(dtype=self.compute_dtype if self.compute_dtype in (torch.float16, torch.bfloat16) else torch.float32)
+            z_in = z_5d.to(dtype=self.compute_dtype if self.compute_dtype in (torch.float16, torch.bfloat16) else torch.float32)
+            if z_in.dtype != z_5d.dtype and not bool(torch.isfinite(z_in).all().item()):
+                raise ValueError("QuantFuncH3VAE: latent z overflows target compute dtype (non-finite after downcast)")
             in_qf_dt = _torch_to_qf_vae_dtype(z_in.dtype)
         else:
-            z_in = z
+            z_in = z_5d
         if z_in.device.type == "cuda" and int(z_in.device.index or 0) != self._qf.device_id:
             z_in = z_in.to(device=torch.device("cuda", self._qf.device_id))
         if not z_in.is_contiguous():
             z_in = z_in.contiguous()
 
         out_qf_dt = _torch_to_qf_vae_dtype(output_buffer.dtype)
+        z_ptr = int(z_in.data_ptr())
+        z_end = z_ptr + int(z_in.numel()) * int(z_in.element_size())
+        b_ptr = int(buf_5d.data_ptr())
+        b_end = b_ptr + int(buf_5d.numel()) * int(buf_5d.element_size())
+        mem_aliased = z_in.device == buf_5d.device and z_ptr < b_end and b_ptr < z_end
         direct_write = (
-            out_qf_dt is not None
+            not mem_aliased
+            and out_qf_dt is not None
             and output_buffer.is_contiguous()
+            and buf_5d.is_contiguous()
             and (
                 output_buffer.device.type == "cpu"
                 or (
@@ -3735,9 +3950,9 @@ class _QuantFuncNativeVaeModel(nn.Module):
             )
         )
         if direct_write:
-            write_buf = output_buffer
+            write_buf = buf_5d
         else:
-            write_buf = torch.empty(out_shape, dtype=torch.float32, device=torch.device("cpu"))
+            write_buf = torch.empty(out_5d_shape, dtype=torch.float32, device=torch.device("cpu"))
             out_qf_dt = qfe.QF_DTYPE_FP32
 
         flags = qfe._QF_VAE_FLAG_APPLY_LATENT_DENORM
@@ -3745,7 +3960,7 @@ class _QuantFuncNativeVaeModel(nn.Module):
             flags |= qfe._QF_VAE_FLAG_LATENT_IS_HOST
         if write_buf.device.type == "cpu":
             flags |= qfe._QF_VAE_FLAG_OUTPUT_IS_HOST
-        if int(z_in.shape[2]) == 1:
+        if int(z_in.shape[2]) == 1 and int(self.vae_ratio_t) != 1:
             flags |= qfe._QF_VAE_FLAG_STILL_FRAME_SINGLE
 
         params = qfe._QFVaeDecodeParams(
@@ -3771,7 +3986,8 @@ class _QuantFuncNativeVaeModel(nn.Module):
         # Keep z_in and write_buf alive across the synchronous C-API decode call.
         self._qf.decode(params)
         if not direct_write:
-            output_buffer.copy_(write_buf.to(device=output_buffer.device, dtype=output_buffer.dtype))
+            src_out = write_buf.squeeze(2) if is_4d else write_buf
+            output_buffer.copy_(src_out.to(device=output_buffer.device, dtype=output_buffer.dtype))
         return output_buffer
 
     def decode(self, z, output_buffer=None):
@@ -3779,7 +3995,11 @@ class _QuantFuncNativeVaeModel(nn.Module):
 
     def decode_tiled(self, z, tile_x=None, tile_y=None, overlap=None, tile_t=None, overlap_t=None, output_buffer=None):
         self._validate_latent_z(z)
-        _b, _c, t_lat, h, w = (int(v) for v in z.shape)
+        if z.ndim == 4:
+            _b, _c, h, w = (int(v) for v in z.shape)
+            t_lat = 1
+        else:
+            _b, _c, t_lat, h, w = (int(v) for v in z.shape)
         is_still = t_lat == 1
         if tile_x is not None or tile_y is not None:
             req_h = h if tile_y is None else max(1, int(tile_y))
@@ -3821,6 +4041,7 @@ class _QuantFuncNativeVaeModel(nn.Module):
         return dev, dt
 
     def _ensure_encoder(self, target_device=None):
+        _require_5d_encoder_weights(self.spec)
         if not self.has_encoder:
             raise RuntimeError(
                 "QuantFuncH3VAE: loaded VAE checkpoint is decoder-only and does not include an encoder"
@@ -3932,13 +4153,22 @@ def _try_load_native_vae_model(spec, target_device, target_dtype, *, dtype, atte
                 f"QuantFuncH3VAE: {_ENV_VAE_BACKEND}='native' requested, but loaded engine library lacks qf_vae_* C-API symbols"
             )
 
+    vae_arch_map = {
+        "sol": "minimax_h3_sol",
+        "vit2d": "minimax_h3_image",
+        "ph3_vit": "minimax_ph3_image",
+        "vit3d": "minimax_h3_native",
+    }
+    if spec.arch not in vae_arch_map:
+        raise ValueError(f"QuantFuncH3VAE: unsupported VAE arch {spec.arch!r}")
+    mean_vals, std_vals = _validate_latent_stats(spec.latents_mean, spec.latents_std, int(spec.latent_channels))
     create_cfg = {
-        "vae_arch": "minimax_h3_sol" if spec.arch == "sol" else "minimax_h3_native",
+        "vae_arch": vae_arch_map[spec.arch],
         "compute_dtype": "auto" if dtype == "auto" else dtype,
         "attention_mode": "auto",
         "temporal_mode": "sol_aligned",
-        "latents_mean": [float(x) for x in spec.latents_mean],
-        "latents_std": [float(x) for x in spec.latents_std],
+        "latents_mean": mean_vals,
+        "latents_std": std_vals,
     }
     try:
         handle = qfe.QFVaeEngineHandle.create(
@@ -3954,16 +4184,20 @@ def _try_load_native_vae_model(spec, target_device, target_dtype, *, dtype, atte
         return None
 
     try:
-        file_bytes = int(os.path.getsize(spec.path))
-    except OSError:
-        file_bytes = 0
-    return _QuantFuncNativeVaeModel(
-        spec,
-        target_dtype,
-        attention_mode,
-        handle,
-        cold_fallback_bytes=file_bytes,
-    )
+        try:
+            file_bytes = int(os.path.getsize(spec.path))
+        except OSError:
+            file_bytes = 0
+        return _QuantFuncNativeVaeModel(
+            spec,
+            target_dtype,
+            attention_mode,
+            handle,
+            cold_fallback_bytes=file_bytes,
+        )
+    except BaseException:
+        handle.destroy()
+        raise
 
 
 def load_h3_vae_model(path, *, device=None, dtype="auto", attention_mode="auto"):

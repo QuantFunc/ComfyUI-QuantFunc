@@ -141,6 +141,15 @@ def _write_synthetic_h3_vae(
     meta_num_layers_override=None,
     post_quant_conv_prefix="",
     quant_conv_prefix="",
+    post_quant_conv_ndim=5,
+    quant_conv_ndim=5,
+    conv_in_ndim=5,
+    include_mask_token=False,
+    rope_dim_ratio=None,
+    time_down_override=None,
+    space_down_override=None,
+    omit_source_ch_mult=False,
+    extra_tensors=None,
     include_encoder=True,
     include_latents_tensors=True,
     include_latents_metadata=True,
@@ -151,7 +160,7 @@ def _write_synthetic_h3_vae(
     proj_out_weight_scale=0.01,
     seed=1234,
 ):
-    """Build a small valid MiniMax-H3 VAE safetensors checkpoint covering S1-S6."""
+    """Build a small valid MiniMax-H3 VAE safetensors checkpoint covering S1-S6 + Image VAE variants."""
     gen = torch.Generator().manual_seed(seed)
     block_mid = "blocks." if arch == "sol" else "transformer_blocks."
     block_prefix = f"{decoder_prefix}{block_mid}"
@@ -162,12 +171,23 @@ def _write_synthetic_h3_vae(
     def _randn(shape, scale=0.05):
         return torch.randn(shape, generator=gen, dtype=torch.float32) * scale
 
+    def _conv_weight_for_ndim(w_5d, ndim):
+        if ndim == 5:
+            return w_5d
+        if ndim == 4:
+            return w_5d.squeeze(2)
+        if ndim == 2:
+            return w_5d.reshape(w_5d.shape[0], w_5d.shape[1])
+        raise ValueError(f"unsupported synthetic conv ndim={ndim}")
+
     if post_quant_conv_prefix is not None:
         w = torch.eye(latent_channels, dtype=torch.float32).view(latent_channels, latent_channels, 1, 1, 1) * 0.9 + _randn(
             (latent_channels, latent_channels, 1, 1, 1), 0.01
         )
         b = _randn((latent_channels,), 0.01)
-        tensors[f"{post_quant_conv_prefix}post_quant_conv.weight"] = w.to(dense_dtype)
+        tensors[f"{post_quant_conv_prefix}post_quant_conv.weight"] = _conv_weight_for_ndim(w, post_quant_conv_ndim).to(
+            dense_dtype
+        )
         if not omit_post_quant_conv_bias:
             tensors[f"{post_quant_conv_prefix}post_quant_conv.bias"] = b.to(dense_dtype)
         dense_ref["post_quant_conv.weight"] = w
@@ -175,11 +195,16 @@ def _write_synthetic_h3_vae(
 
     if include_encoder:
         env = _get_comfy_env()
+        enc_time_down = (
+            [1, 1, 1, 1, 1, 1]
+            if (time_down_override is None or time_down_override is False) and int(vae_ratio_t) == 1
+            else ([1, 2, 2, 1, 1, 1] if (time_down_override is None or time_down_override is False) else list(time_down_override))
+        )
         enc = env["minimax_vae"].EncoderFCN3D(
             ch=32,
             ch_mult=[1, 1, 1, 1, 1, 1],
             space_down=[2, 2, 2, 2, 1, 1],
-            time_down=[1, 2, 2, 1, 1, 1],
+            time_down=enc_time_down,
             num_res_blocks=1,
             in_channels=out_channels,
             z_channels=latent_channels,
@@ -195,9 +220,17 @@ def _write_synthetic_h3_vae(
                     p.copy_(_randn(tuple(p.shape), 0.02))
         for k, v in enc.state_dict().items():
             tensors[f"encoder.{k}"] = v.to(dense_dtype).contiguous()
+        if conv_in_ndim == 4:
+            tensors["encoder.conv_in.weight"] = _randn((32, out_channels, 3, 3), 0.02).to(dense_dtype)
+        elif conv_in_ndim == 3:
+            tensors["encoder.conv_in.weight"] = _randn((32, out_channels, 3), 0.02).to(dense_dtype)
+        elif conv_in_ndim == 6:
+            tensors["encoder.conv_in.weight"] = _randn((32, out_channels, 1, 3, 3, 3), 0.02).to(dense_dtype)
+        elif conv_in_ndim != 5:
+            raise ValueError(f"unsupported synthetic conv_in_ndim={conv_in_ndim}")
         qc_w = _randn((2 * latent_channels, 2 * latent_channels, 1, 1, 1), 0.05)
         qc_b = _randn((2 * latent_channels,), 0.01)
-        tensors[f"{quant_conv_prefix}quant_conv.weight"] = qc_w.to(dense_dtype)
+        tensors[f"{quant_conv_prefix}quant_conv.weight"] = _conv_weight_for_ndim(qc_w, quant_conv_ndim).to(dense_dtype)
         if not omit_quant_conv_bias:
             tensors[f"{quant_conv_prefix}quant_conv.bias"] = qc_b.to(dense_dtype)
 
@@ -275,30 +308,47 @@ def _write_synthetic_h3_vae(
         tensors["latents_mean"] = l_mean.to(dense_dtype)
         tensors["latents_std"] = l_std.to(dense_dtype)
 
+    if include_mask_token:
+        tensors[f"{decoder_prefix}mask_token"] = _randn((1, 1, dim), 0.02).to(dense_dtype)
+    if extra_tensors:
+        for k_ext, v_ext in extra_tensors.items():
+            tensors[k_ext] = v_ext
+
     metadata = {}
     if include_metadata:
+        vit_kwargs = {
+            "dim_head": dim_head,
+            "heads": heads,
+            "num_layers": num_layers if meta_num_layers_override is None else meta_num_layers_override,
+            "rope_theta": 100.0,
+        }
+        if rope_dim_ratio is not False:
+            vit_kwargs["rope_dim_ratio"] = (
+                (0.5 if arch == "vit2d" else 0.75) if rope_dim_ratio is None else float(rope_dim_ratio)
+            )
+        source_cfg = {
+            "num_res_blocks": 1 if include_encoder else 2,
+            "space_down": [2, 2, 2, 2, 1, 1] if space_down_override is None else list(space_down_override),
+            "in_channels": out_channels,
+            "out_ch": out_channels,
+            "z_channels": latent_channels,
+            "vae_ratio": vae_ratio,
+            "vae_ratio_t": vae_ratio_t,
+            "vit_decoder_kwargs": vit_kwargs,
+        }
+        if not omit_source_ch_mult:
+            source_cfg["ch"] = 32 if include_encoder else 128
+            source_cfg["ch_mult"] = [1, 1, 1, 1, 1, 1] if include_encoder else [1, 2, 2, 4, 4, 8]
+        if time_down_override is not False:
+            source_cfg["time_down"] = (
+                [1, 1, 1, 1, 1, 1]
+                if (time_down_override is None and int(vae_ratio_t) == 1)
+                else ([1, 2, 2, 1, 1, 1] if time_down_override is None else list(time_down_override))
+            )
         meta_payload = {
-            "vae_clip_length": 17,
-            "vae_token_drop": 3,
-            "source_config": {
-                "ch": 32 if include_encoder else 128,
-                "ch_mult": [1, 1, 1, 1, 1, 1] if include_encoder else [1, 2, 2, 4, 4, 8],
-                "num_res_blocks": 1 if include_encoder else 2,
-                "space_down": [2, 2, 2, 2, 1, 1],
-                "time_down": [1, 2, 2, 1, 1, 1],
-                "in_channels": out_channels,
-                "out_ch": out_channels,
-                "z_channels": latent_channels,
-                "vae_ratio": vae_ratio,
-                "vae_ratio_t": vae_ratio_t,
-                "vit_decoder_kwargs": {
-                    "dim_head": dim_head,
-                    "heads": heads,
-                    "num_layers": num_layers if meta_num_layers_override is None else meta_num_layers_override,
-                    "rope_dim_ratio": 0.75,
-                    "rope_theta": 100.0,
-                },
-            },
+            "vae_clip_length": 1 if int(vae_ratio_t) == 1 else 17,
+            "vae_token_drop": 0 if int(vae_ratio_t) == 1 else 3,
+            "source_config": source_cfg,
         }
         if include_latents_metadata:
             meta_payload["latents_mean"] = l_mean.tolist()
@@ -2032,6 +2082,613 @@ class TestMutations(unittest.TestCase):
             and ("qf_h3_vae.py", n.targets[0].id) not in nhv_test.ALLOWED
         ]
         self.assertIn("_UNLISTED_MAGIC_SCALE", unlisted)
+
+
+def _write_structural_vit_ckpt(path, *, num_layers, dim, post_quant_conv_ndim=5, include_mask_token=False):
+    """Build a minimal header-valid structural ViT checkpoint (no metadata) for 24L/36L dim detection."""
+    latent_ch = 24
+    ffn_dim = 64
+    pqc_shape = {
+        5: (latent_ch, latent_ch, 1, 1, 1),
+        4: (latent_ch, latent_ch, 1, 1),
+        2: (latent_ch, latent_ch),
+    }[post_quant_conv_ndim]
+    tensors = {
+        "post_quant_conv.weight": torch.zeros(pqc_shape, dtype=torch.bfloat16),
+        "decoder.x_embedder.weight": torch.zeros((dim, latent_ch), dtype=torch.bfloat16),
+        "decoder.norm_out.weight": torch.ones(dim, dtype=torch.bfloat16),
+        "decoder.proj_out.weight": torch.zeros((768, dim), dtype=torch.bfloat16),
+        "latents_mean": torch.zeros(latent_ch, dtype=torch.float32),
+        "latents_std": torch.ones(latent_ch, dtype=torch.float32),
+    }
+    if include_mask_token:
+        tensors["decoder.mask_token"] = torch.zeros((1, 1, dim), dtype=torch.bfloat16)
+    for idx in range(num_layers):
+        bp = f"decoder.transformer_blocks.{idx}."
+        tensors[f"{bp}norm1.weight"] = torch.ones(dim, dtype=torch.bfloat16)
+        tensors[f"{bp}norm2.weight"] = torch.ones(dim, dtype=torch.bfloat16)
+        tensors[f"{bp}scale1"] = torch.ones(dim, dtype=torch.bfloat16)
+        tensors[f"{bp}scale2"] = torch.ones(dim, dtype=torch.bfloat16)
+        tensors[f"{bp}attn.to_qkv.weight"] = torch.zeros((3 * dim, dim), dtype=torch.bfloat16)
+        tensors[f"{bp}attn.to_out.weight"] = torch.zeros((dim, dim), dtype=torch.bfloat16)
+        tensors[f"{bp}ff.w1.weight"] = torch.zeros((2 * ffn_dim, dim), dtype=torch.bfloat16)
+        tensors[f"{bp}ff.w2.weight"] = torch.zeros((dim, ffn_dim), dtype=torch.bfloat16)
+    _save_safetensors(path, tensors, metadata=None)
+    return path
+
+
+class TestImageVAEVariants(unittest.TestCase):
+    """W4-3 / U37: 24L H3-Image (vit2d) & 36L PH3-Image (ph3_vit) detection, math, and ComfyUI integration."""
+
+    def test_detect_vit2d_ph3_vit_metadata_defaults_and_pqc_ranks(self):
+        """U37a: vit2d/ph3_vit detection, rank parity for 4D quant_conv, foreign-key & mismatch rejection."""
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+
+            # 1. Structural 24L dim=1024 metadata-free -> vit2d (default rope_dim_ratio=0.5 -> rot_dim=32)
+            p_vit2d_24 = _write_structural_vit_ckpt(
+                td_p / "vit2d_24l.safetensors", num_layers=24, dim=1024, post_quant_conv_ndim=4, include_mask_token=True
+            )
+            s_vit2d_24 = hv.detect_h3_vae_checkpoint(p_vit2d_24)
+            self.assertEqual(s_vit2d_24.arch, "vit2d")
+            self.assertEqual(s_vit2d_24.vae_ratio_t, 1)
+            self.assertEqual(s_vit2d_24.rope_dim_ratio, 0.5)
+            self.assertEqual(round(s_vit2d_24.dim_head * s_vit2d_24.rope_dim_ratio), 32)
+            self.assertEqual(round(s_vit2d_24.dim_head * s_vit2d_24.rope_dim_ratio) % 4, 0)
+
+            # 2. Structural 36L dim=2048 metadata-free, 5D post_quant_conv, no mask_token -> ph3_vit (rope=0.75 -> rot_dim=48)
+            p_ph3_36 = _write_structural_vit_ckpt(
+                td_p / "ph3_36l.safetensors", num_layers=36, dim=2048, post_quant_conv_ndim=5, include_mask_token=False
+            )
+            s_ph3_36 = hv.detect_h3_vae_checkpoint(p_ph3_36)
+            self.assertEqual(s_ph3_36.arch, "ph3_vit")
+            self.assertEqual(s_ph3_36.vae_ratio_t, 1)
+            self.assertEqual(s_ph3_36.rope_dim_ratio, 0.75)
+            self.assertEqual(round(s_ph3_36.dim_head * s_ph3_36.rope_dim_ratio), 48)
+            self.assertEqual(round(s_ph3_36.dim_head * s_ph3_36.rope_dim_ratio) % 6, 0)
+
+            # 3. vit2d accepts 4D/5D/2D post_quant_conv + 6-level encoder defaulting time_down=(1,)*6
+            for pqc_ndim in (4, 5, 2):
+                p_var = td_p / f"vit2d_pqc_{pqc_ndim}d.safetensors"
+                _write_synthetic_h3_vae(
+                    p_var,
+                    arch="vit2d",
+                    vae_ratio_t=1,
+                    num_layers=2,
+                    post_quant_conv_ndim=pqc_ndim,
+                    include_mask_token=True,
+                    time_down_override=False,
+                    rope_dim_ratio=False,
+                )
+                sp = hv.detect_h3_vae_checkpoint(p_var)
+                self.assertEqual(sp.arch, "vit2d")
+                self.assertEqual(sp.vae_ratio_t, 1)
+                self.assertEqual(sp.rope_dim_ratio, 0.5)
+                self.assertEqual(sp.encoder_config["time_down"], (1, 1, 1, 1, 1, 1))
+
+            # 4. Positive 4D encoder.conv_in + 4D quant_conv rank parity on image variants
+            for arch_name, pqc_n, mask_tok in (("vit2d", 4, True), ("ph3_vit", 5, False)):
+                p_4d = td_p / f"{arch_name}_4d_enc.safetensors"
+                _write_synthetic_h3_vae(
+                    p_4d,
+                    arch=arch_name,
+                    vae_ratio_t=1,
+                    num_layers=2,
+                    post_quant_conv_ndim=pqc_n,
+                    conv_in_ndim=4,
+                    quant_conv_ndim=4,
+                    include_mask_token=mask_tok,
+                )
+                sp_4d = hv.detect_h3_vae_checkpoint(p_4d)
+                self.assertEqual(sp_4d.arch, arch_name)
+
+            # 4a. Weight-inferred ch_mult + omitted time_down defaults to (1,)*6 + QuantFuncH3VAE node 24L header load
+            p_inf = td_p / "vit2d_inferred_enc.safetensors"
+            _write_synthetic_h3_vae(
+                p_inf,
+                arch="vit2d",
+                vae_ratio_t=1,
+                num_layers=2,
+                post_quant_conv_ndim=4,
+                include_mask_token=True,
+                time_down_override=False,
+                omit_source_ch_mult=True,
+            )
+            sp_inf = hv.detect_h3_vae_checkpoint(p_inf)
+            self.assertEqual(sp_inf.encoder_config["ch_mult"], (1, 1, 1, 1, 1, 1))
+            self.assertEqual(sp_inf.encoder_config["time_down"], (1, 1, 1, 1, 1, 1))
+
+            env = _get_comfy_env()
+            self.assertIn("QuantFuncH3VAE", env["plugin"].NODE_CLASS_MAPPINGS)
+            fake_fp = mock.Mock(
+                get_folder_paths=lambda _f: [str(td_p)],
+                get_full_path=lambda _f, _n: str(p_inf),
+            )
+            with (
+                mock.patch.object(hv, "_folder_paths", fake_fp),
+                mock.patch.object(env["mm"], "vae_device", return_value=torch.device("cpu")),
+                mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "python"}),
+            ):
+                (node_vae,) = hv.QuantFuncH3VAE().load_vae(
+                    vae_name="vit2d_inferred_enc.safetensors", dtype="fp32"
+                )
+            self.assertTrue(node_vae.not_video)
+            self.assertEqual(node_vae.first_stage_model.arch, "vit2d")
+
+            # 5. Negative fail-closed contracts
+            # 5a. 5D encoder.conv_in + 4D quant_conv mismatch
+            p_5_4 = td_p / "mismatch_5_4.safetensors"
+            _write_synthetic_h3_vae(
+                p_5_4, arch="vit2d", vae_ratio_t=1, post_quant_conv_ndim=4, conv_in_ndim=5, quant_conv_ndim=4, include_mask_token=True
+            )
+            with self.assertRaisesRegex(ValueError, "quant_conv"):
+                hv.detect_h3_vae_checkpoint(p_5_4)
+
+            # 5b. 4D encoder.conv_in + 5D quant_conv mismatch
+            p_4_5 = td_p / "mismatch_4_5.safetensors"
+            _write_synthetic_h3_vae(
+                p_4_5, arch="ph3_vit", vae_ratio_t=1, post_quant_conv_ndim=5, conv_in_ndim=4, quant_conv_ndim=5, include_mask_token=False
+            )
+            with self.assertRaisesRegex(ValueError, "quant_conv"):
+                hv.detect_h3_vae_checkpoint(p_4_5)
+
+            # 5c. Video VAE rejects 4D post_quant_conv / quant_conv / encoder.conv_in
+            for kw in (
+                {"post_quant_conv_ndim": 4},
+                {"quant_conv_ndim": 4},
+                {"conv_in_ndim": 4, "quant_conv_ndim": 4},
+            ):
+                for vid_arch in ("sol", "vit3d"):
+                    p_vid = td_p / f"{vid_arch}_{'_'.join(kw)}.safetensors"
+                    _write_synthetic_h3_vae(p_vid, arch=vid_arch, vae_ratio_t=4, **kw)
+                    with self.assertRaises(ValueError):
+                        hv.detect_h3_vae_checkpoint(p_vid)
+
+            # 5d. Foreign models: decoder.up_blocks.*, bare up_blocks.*, bare down_blocks.*, Audio VAE, missing pqc, sol vae_ratio_t=1
+            for fk in ("decoder.up_blocks.0.weight", "up_blocks.0.weight", "down_blocks.0.weight", "pre_block.attn.zero_k_bias"):
+                p_fk = td_p / f"fk_{fk.replace('.', '_')}.safetensors"
+                _write_synthetic_h3_vae(
+                    p_fk,
+                    arch="vit2d",
+                    vae_ratio_t=1,
+                    post_quant_conv_ndim=4,
+                    include_mask_token=True,
+                    extra_tensors={fk: torch.zeros((4, 4), dtype=torch.float32)},
+                )
+                with self.assertRaises(ValueError):
+                    hv.detect_h3_vae_checkpoint(p_fk)
+
+            # 5d-2. Unsupported image encoder.conv_in ranks (3D/6D), length mismatch, and bad space_down product
+            for bad_rank in (3, 6):
+                p_rk = td_p / f"bad_enc_rank_{bad_rank}d.safetensors"
+                _write_synthetic_h3_vae(
+                    p_rk, arch="vit2d", vae_ratio_t=1, post_quant_conv_ndim=4, include_mask_token=True, conv_in_ndim=bad_rank
+                )
+                with self.assertRaisesRegex(ValueError, "unsupported encoder.conv_in.weight rank"):
+                    hv.detect_h3_vae_checkpoint(p_rk)
+
+            p_len_mismatch = td_p / "bad_seq_len.safetensors"
+            _write_synthetic_h3_vae(
+                p_len_mismatch,
+                arch="vit2d",
+                vae_ratio_t=1,
+                post_quant_conv_ndim=4,
+                include_mask_token=True,
+                space_down_override=[2, 2, 2],
+            )
+            with self.assertRaisesRegex(ValueError, "lengths must match"):
+                hv.detect_h3_vae_checkpoint(p_len_mismatch)
+
+            p_bad_sd = td_p / "bad_space_down.safetensors"
+            _write_synthetic_h3_vae(
+                p_bad_sd,
+                arch="vit2d",
+                vae_ratio_t=1,
+                post_quant_conv_ndim=4,
+                include_mask_token=True,
+                space_down_override=[2, 2, 2, 1, 1, 1],
+            )
+            with self.assertRaisesRegex(ValueError, "space_down product"):
+                hv.detect_h3_vae_checkpoint(p_bad_sd)
+
+            p_no_pqc = td_p / "no_pqc.safetensors"
+            _write_synthetic_h3_vae(
+                p_no_pqc, arch="vit2d", vae_ratio_t=1, post_quant_conv_prefix=None, include_mask_token=True
+            )
+            with self.assertRaises(ValueError):
+                hv.detect_h3_vae_checkpoint(p_no_pqc)
+
+            p_sol_img = td_p / "sol_img.safetensors"
+            _write_synthetic_h3_vae(p_sol_img, arch="sol", vae_ratio_t=1)
+            with self.assertRaisesRegex(ValueError, "vae_ratio_t"):
+                hv.detect_h3_vae_checkpoint(p_sol_img)
+
+            # 5e. Explicit mismatched time_down on image VAE fails closed
+            p_bad_td = td_p / "bad_td.safetensors"
+            _write_synthetic_h3_vae(
+                p_bad_td,
+                arch="vit2d",
+                vae_ratio_t=1,
+                post_quant_conv_ndim=4,
+                include_mask_token=True,
+                time_down_override=[1, 2, 2, 1, 1, 1],
+            )
+            with self.assertRaisesRegex(ValueError, "time_down"):
+                hv.detect_h3_vae_checkpoint(p_bad_td)
+
+            # 5f. Bad RoPE divisibility: vit2d % 4 != 0, ph3_vit % 6 != 0
+            p_bad_rope_2d = td_p / "bad_rope_2d.safetensors"
+            _write_synthetic_h3_vae(
+                p_bad_rope_2d,
+                arch="vit2d",
+                vae_ratio_t=1,
+                post_quant_conv_ndim=4,
+                include_mask_token=True,
+                dim_head=64,
+                rope_dim_ratio=0.53125,  # rot_dim=34 (% 4 == 2)
+            )
+            with self.assertRaisesRegex(ValueError, "invalid rotary config"):
+                hv.detect_h3_vae_checkpoint(p_bad_rope_2d)
+
+            p_bad_rope_ph3 = td_p / "bad_rope_ph3.safetensors"
+            _write_synthetic_h3_vae(
+                p_bad_rope_ph3,
+                arch="ph3_vit",
+                vae_ratio_t=1,
+                post_quant_conv_ndim=5,
+                include_mask_token=False,
+                dim_head=64,
+                rope_dim_ratio=0.5,  # rot_dim=32 (% 6 == 2)
+            )
+            with self.assertRaisesRegex(ValueError, "invalid rotary config"):
+                hv.detect_h3_vae_checkpoint(p_bad_rope_ph3)
+
+    def test_image_output_shape_and_latent_validation(self):
+        """U37b: _h3_decode_output_shape & _validate_h3_latent_z 4D/5D contracts and rejections."""
+        self.assertEqual(
+            hv._h3_decode_output_shape((2, 24, 3, 4), latent_channels=24, out_channels=3, time_block=1, vae_ratio_t=1, vae_ratio=16),
+            (2, 3, 48, 64),
+        )
+        self.assertEqual(
+            hv._h3_decode_output_shape((2, 24, 1, 3, 4), latent_channels=24, out_channels=3, time_block=1, vae_ratio_t=1, vae_ratio=16),
+            (2, 3, 1, 48, 64),
+        )
+        for bad_shape in ((2, 24, 2, 3, 4), (2, 24, 0, 3, 4), (2, 24, 4), (1, 24, 1, 1, 3, 4), (0, 24, 3, 4), (1, 16, 3, 4)):
+            with self.assertRaises(ValueError):
+                hv._h3_decode_output_shape(
+                    bad_shape, latent_channels=24, out_channels=3, time_block=1, vae_ratio_t=1, vae_ratio=16
+                )
+        with self.assertRaises(ValueError):
+            hv._h3_decode_output_shape(
+                (1, 24, 3, 4), latent_channels=24, out_channels=3, time_block=2, vae_ratio_t=4, vae_ratio=16
+            )
+
+        hv._validate_h3_latent_z(torch.zeros(1, 24, 2, 3), 24, vae_ratio_t=1)
+        hv._validate_h3_latent_z(torch.zeros(1, 24, 1, 2, 3), 24, vae_ratio_t=1)
+        for bad_z in (
+            torch.zeros(1, 24, 2, 2, 3),
+            torch.zeros(1, 24, 3),
+            torch.zeros(1, 24, 1, 1, 2, 3),
+            torch.zeros(1, 24, 0, 3),
+            torch.zeros(1, 16, 2, 3),
+            torch.tensor([[[[float("nan"), 0.0], [0.0, 0.0]]] * 24], dtype=torch.float32),
+        ):
+            with self.assertRaises(ValueError):
+                hv._validate_h3_latent_z(bad_z, 24, vae_ratio_t=1)
+        with self.assertRaises(ValueError):
+            hv._validate_h3_latent_z(torch.zeros(1, 24, 2, 2), 24, vae_ratio_t=4)
+
+    def test_vit2d_and_ph3_rope_and_proj_out_fp32_parity(self):
+        """U37c: 2D RoPE math, PH3 fixed c_t, proj_out FP32 lock under .half(), and metadata-less params."""
+        _get_comfy_env()
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            p_2d = td_p / "vit2d.safetensors"
+            p_ph3 = td_p / "ph3_vit.safetensors"
+            _, ref_2d = _write_synthetic_h3_vae(
+                p_2d,
+                arch="vit2d",
+                vae_ratio_t=1,
+                num_layers=2,
+                post_quant_conv_ndim=4,
+                include_mask_token=True,
+                include_metadata=False,
+                include_encoder=False,
+            )
+            _write_synthetic_h3_vae(
+                p_ph3,
+                arch="ph3_vit",
+                vae_ratio_t=1,
+                num_layers=2,
+                post_quant_conv_ndim=5,
+                include_mask_token=False,
+                include_metadata=False,
+                include_encoder=False,
+            )
+            with mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "python"}):
+                v_2d = hv.load_h3_comfy_vae(p_2d, device=torch.device("cpu"), dtype="bf16")
+                v_ph3 = hv.load_h3_comfy_vae(p_ph3, device=torch.device("cpu"), dtype="fp32")
+
+            self.assertTrue(v_2d.not_video)
+            self.assertTrue(v_ph3.not_video)
+            self.assertEqual(v_2d.temporal_compression_decode(), 1)
+            self.assertEqual(v_ph3.temporal_compression_decode(), 1)
+
+            m_2d = v_2d.first_stage_model
+            m_ph3 = v_ph3.first_stage_model
+            for m in (m_2d, m_ph3):
+                self.assertEqual(m.token_drop, 0)
+                self.assertEqual(m.clip_length, 1)
+                self.assertEqual(m.time_block, 1)
+                self.assertEqual(m.frame_pre_padding, 0)
+                self.assertEqual(m.tokens_chunk_size, 1)
+                self.assertEqual(m.decoder.proj_out.weight.dtype, torch.float32)
+
+            # Verify analytic 2D RoPE math & suffix identity (before calling .half() on buffers)
+            dec_2d = m_2d.decoder
+            self.assertTrue(dec_2d.is_vit2d)
+            self.assertEqual(dec_2d.rot_dim, 32)
+            tbl_2d = dec_2d._build_rope(1, 2, 3, 5, torch.device("cpu"), torch.float32)
+            self.assertEqual(tuple(tbl_2d.shape), (1, 11, 1, 16, 2, 2))
+            # Suffix tokens (positions 6..10) have coord (0, 0) -> angles=0 -> cos=1, sin=0
+            suf = tbl_2d[0, 6:, 0]
+            eye2 = torch.eye(2).view(1, 1, 2, 2).expand_as(suf)
+            torch.testing.assert_close(suf, eye2, atol=1e-6, rtol=1e-6)
+            # Token (y=1, x=2) for h=2, w=3 -> cy = 2*(1.5/2)-1 = 0.5, cx = 2*(2.5/3)-1 = 2/3
+            inv_2d = 1.0 / (dec_2d.rope_theta ** (torch.arange(8, dtype=torch.float32) / 8.0))
+            tok_idx = 1 * 3 + 2
+            ang_y = (2.0 * math.pi) * (2.0 * (1.5 / 2.0) - 1.0) * inv_2d
+            ang_x = (2.0 * math.pi) * (2.0 * (2.5 / 3.0) - 1.0) * inv_2d
+            expected_cos = torch.cat([torch.cos(ang_y), torch.cos(ang_x)])
+            expected_sin = torch.cat([torch.sin(ang_y), torch.sin(ang_x)])
+            torch.testing.assert_close(tbl_2d[0, tok_idx, 0, :, 0, 0], expected_cos, atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(tbl_2d[0, tok_idx, 0, :, 1, 0], expected_sin, atol=1e-5, rtol=1e-5)
+
+            # Verify PH3 analytic fixed c_t = 2*(0.5/7)-1 in 3D RoPE
+            dec_ph3 = m_ph3.decoder
+            self.assertTrue(dec_ph3.is_ph3_vit)
+            self.assertEqual(dec_ph3.rot_dim, 48)
+            tbl_ph3 = dec_ph3._build_rope(1, 2, 2, 5, torch.device("cpu"), torch.float32)
+            self.assertEqual(tuple(tbl_ph3.shape), (1, 9, 1, 24, 2, 2))
+            inv_ph3 = 1.0 / (dec_ph3.rope_theta ** (torch.arange(8, dtype=torch.float32) / 8.0))
+            c_t = 2.0 * (0.5 / 7.0) - 1.0
+            expected_ct_cos = torch.cos((2.0 * math.pi) * c_t * inv_ph3)
+            expected_ct_sin = torch.sin((2.0 * math.pi) * c_t * inv_ph3)
+            torch.testing.assert_close(tbl_ph3[0, 0, 0, :8, 0, 0], expected_ct_cos, atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(tbl_ph3[0, 0, 0, :8, 1, 0], expected_ct_sin, atol=1e-5, rtol=1e-5)
+
+            # Calling .half() must keep proj_out locked in FP32 while moving other params
+            m_2d.half()
+            self.assertEqual(m_2d.decoder.proj_out.weight.dtype, torch.float32)
+            self.assertEqual(m_2d.decoder.proj_out.bias.dtype, torch.float32)
+            self.assertEqual(m_2d.post_quant_conv.weight.dtype, torch.float16)
+            m_2d.to(torch.bfloat16)
+            torch.testing.assert_close(
+                m_2d.post_quant_conv.weight.float(), ref_2d["post_quant_conv.weight"], atol=1e-2, rtol=1e-2
+            )
+
+    def test_vit2d_ph3_decode_decode_tiled_encode_and_comfy_vaedecode(self):
+        """U37d: 4D/5D lossless equivalence, no repeat-5 in still frame, ComfyUI VAEDecode/Tiled & encode."""
+        env = _get_comfy_env()
+        nodes = env["nodes"]
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            for arch_name, pqc_ndim, mask_tok, dt_name in (
+                ("vit2d", 4, True, "fp32"),
+                ("ph3_vit", 5, False, "bf16"),
+            ):
+                ckpt = td_p / f"{arch_name}_{dt_name}.safetensors"
+                _write_synthetic_h3_vae(
+                    ckpt,
+                    arch=arch_name,
+                    vae_ratio_t=1,
+                    num_layers=2,
+                    post_quant_conv_ndim=pqc_ndim,
+                    include_mask_token=mask_tok,
+                    include_encoder=True,
+                )
+                with mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "python"}):
+                    vae = hv.load_h3_comfy_vae(ckpt, device=torch.device("cpu"), dtype=dt_name)
+                fsm = vae.first_stage_model
+
+                gen = torch.Generator().manual_seed(77)
+                z_4d = torch.randn((1, 24, 3, 4), generator=gen, dtype=torch.float32) * 0.5
+                z_5d = z_4d.unsqueeze(2)
+
+                seen_t = []
+                orig_tiled = fsm.tiled_decode
+
+                def _spy_tiled(z_arg, **kwargs):
+                    seen_t.append(int(z_arg.shape[2]))
+                    return orig_tiled(z_arg, **kwargs)
+
+                with mock.patch.object(fsm, "tiled_decode", side_effect=_spy_tiled):
+                    out_4d = fsm.decode(z_4d)
+                self.assertEqual(seen_t, [1], f"{arch_name} must pass T=1 without repeat-5 in _decode_still_frame")
+                self.assertEqual(tuple(out_4d.shape), (1, 3, 48, 64))
+
+                out_5d = fsm.decode(z_5d)
+                self.assertEqual(tuple(out_5d.shape), (1, 3, 1, 48, 64))
+                torch.testing.assert_close(out_4d, out_5d.squeeze(2), atol=0.0, rtol=0.0)
+
+                tiled_4d = fsm.decode_tiled(z_4d, tile_x=2, tile_y=2, overlap=1)
+                tiled_5d = fsm.decode_tiled(z_5d, tile_x=2, tile_y=2, overlap=1)
+                self.assertEqual(tuple(tiled_4d.shape), (1, 3, 48, 64))
+                torch.testing.assert_close(tiled_4d, tiled_5d.squeeze(2), atol=0.0, rtol=0.0)
+
+                # Wrong buffer rank rejected fail-closed
+                with self.assertRaises(ValueError):
+                    fsm.decode(z_4d, output_buffer=torch.empty((1, 3, 1, 48, 64), dtype=torch.float32))
+
+                # End-to-end ComfyUI VAEDecode / VAEDecodeTiled with both 4D and 5D latent dicts
+                vaedec = nodes.VAEDecode()
+                vaetiled = nodes.VAEDecodeTiled()
+                for z_in in (z_4d, z_5d):
+                    img_res = vaedec.decode(vae=vae, samples={"samples": z_in})[0]
+                    self.assertEqual(tuple(img_res.shape), (1, 48, 64, 3))
+                    self.assertTrue(bool(torch.isfinite(img_res).all()))
+                    img_tiled = vaetiled.decode(vae=vae, samples={"samples": z_in}, tile_size=64, overlap=16)[0]
+                    self.assertEqual(tuple(img_tiled.shape), (1, 48, 64, 3))
+                    self.assertTrue(bool(torch.isfinite(img_tiled).all()))
+
+                # End-to-end encode & encode_tiled on 4D [B, H, W, 3] image + reject T=2 encode
+                pixels = torch.rand((1, 64, 64, 3), generator=gen, dtype=torch.float32)
+                lat = vae.encode(pixels)
+                lat_tiled = vae.encode_tiled(pixels, tile_x=32, tile_y=32, overlap=16)
+                self.assertEqual(tuple(lat.shape), (1, 24, 1, 4, 4))
+                self.assertEqual(tuple(lat_tiled.shape), (1, 24, 1, 4, 4))
+                with self.assertRaisesRegex(ValueError, "T == 1"):
+                    fsm.encode(torch.zeros((1, 3, 2, 32, 32), dtype=torch.float32))
+
+            # Full 6-matrix (vit2d / ph3_vit) x (fp32 / fp16 / bf16) + 2D pqc + 4D encoder decode-only/encode fail-closed
+            p_pqc2 = td_p / "vit2d_pqc2d.safetensors"
+            _write_synthetic_h3_vae(
+                p_pqc2, arch="vit2d", vae_ratio_t=1, num_layers=2, post_quant_conv_ndim=2, include_mask_token=True, include_encoder=False
+            )
+            with mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "python"}):
+                m_pqc2, _, _, _ = hv.load_h3_vae_model(p_pqc2, device=torch.device("cpu"), dtype="fp32")
+            out_pqc2 = m_pqc2.decode(torch.zeros((1, 24, 2, 2), dtype=torch.float32))
+            self.assertEqual(tuple(out_pqc2.shape), (1, 3, 32, 32))
+
+            p_enc4 = td_p / "vit2d_enc4d.safetensors"
+            _write_synthetic_h3_vae(
+                p_enc4,
+                arch="vit2d",
+                vae_ratio_t=1,
+                num_layers=2,
+                post_quant_conv_ndim=4,
+                conv_in_ndim=4,
+                quant_conv_ndim=4,
+                include_mask_token=True,
+                include_encoder=True,
+            )
+            with mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "python"}):
+                m_enc4, _, _, _ = hv.load_h3_vae_model(p_enc4, device=torch.device("cpu"), dtype="fp32")
+            self.assertEqual(tuple(m_enc4.decode(torch.zeros((1, 24, 2, 2), dtype=torch.float32)).shape), (1, 3, 32, 32))
+            with self.assertRaisesRegex(ValueError, "4D"):
+                m_enc4.encode(torch.zeros((1, 3, 1, 32, 32), dtype=torch.float32))
+            with self.assertRaisesRegex(ValueError, "4D"):
+                m_enc4._encode_moments(torch.zeros((1, 3, 1, 32, 32), dtype=torch.float32))
+
+            for arch_name, pqc_ndim, mask_tok in (("vit2d", 4, True), ("ph3_vit", 5, False)):
+                ckpt_m = td_p / f"matrix_{arch_name}.safetensors"
+                _write_synthetic_h3_vae(
+                    ckpt_m, arch=arch_name, vae_ratio_t=1, num_layers=2, post_quant_conv_ndim=pqc_ndim, include_mask_token=mask_tok, include_encoder=False
+                )
+                for dt_str, dev_arg, t_dt in (
+                    ("fp32", torch.device("cpu"), torch.float32),
+                    ("bf16", torch.device("cpu"), torch.bfloat16),
+                    ("fp16", torch.device("cuda", 0), torch.float16),
+                ):
+                    with mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "python"}):
+                        m_mat, _, resolved_dt, _ = hv.load_h3_vae_model(ckpt_m, device=dev_arg, dtype=dt_str)
+                    self.assertEqual(resolved_dt, t_dt)
+                    self.assertEqual(m_mat.decoder.proj_out.weight.dtype, torch.float32)
+                    out_mat = m_mat.decode(torch.zeros((1, 24, 2, 2), dtype=t_dt))
+                    self.assertEqual(tuple(out_mat.shape), (1, 3, 32, 32))
+                    self.assertTrue(bool(torch.isfinite(out_mat).all()))
+
+
+class TestImageVAEMutations(unittest.TestCase):
+    """M20: Whole-module source mutations killing every new Wave 4 image VAE invariant."""
+
+    _exec_mutated = TestMutations._exec_mutated
+    _assert_mutation_red = TestMutations._assert_mutation_red
+
+    def test_m20_conv3d_4d_unsqueeze_and_detect_rank_parity(self):
+        """M20a/b: Removing 4D unsqueeze(2) or quant_conv rank-parity guard kills Image VAE tests."""
+        self._assert_mutation_red(
+            "    elif w.ndim == 4:\n        w = w.unsqueeze(2)",
+            "    elif w.ndim == 99:\n        w = w.unsqueeze(2)",
+            TestImageVAEVariants,
+            "test_vit2d_and_ph3_rope_and_proj_out_fp32_parity",
+            (AssertionError, RuntimeError, ValueError),
+        )
+        self._assert_mutation_red(
+            "            elif conv_in_ndim == 5:\n"
+            "                qc_shapes = (\n"
+            "                    (2 * latent_channels, 2 * latent_channels, 1, 1, 1),\n"
+            "                    (2 * latent_channels, 2 * latent_channels),\n"
+            "                )\n"
+            "            elif conv_in_ndim == 4:\n"
+            "                qc_shapes = (\n"
+            "                    (2 * latent_channels, 2 * latent_channels, 1, 1),\n"
+            "                    (2 * latent_channels, 2 * latent_channels),\n"
+            "                )",
+            "            elif conv_in_ndim in (4, 5):\n"
+            "                qc_shapes = (\n"
+            "                    (2 * latent_channels, 2 * latent_channels, 1, 1, 1),\n"
+            "                    (2 * latent_channels, 2 * latent_channels, 1, 1),\n"
+            "                    (2 * latent_channels, 2 * latent_channels),\n"
+            "                )",
+            TestImageVAEVariants,
+            "test_detect_vit2d_ph3_vit_metadata_defaults_and_pqc_ranks",
+        )
+
+    def test_m20_still_frame_no_repeat_ph3_fixed_t_token_drop_and_proj_out_fp32(self):
+        """M20c/d/e/f: Restoring repeat-5, changing PH3 c_t, token_drop=3, or dropping proj_out FP32 kills U37."""
+        # 1. Restoring video repeat-5 still-frame path (disabling image early branch + repeat-5)
+        self._assert_mutation_red(
+            "            def _decode_still_frame(self, z_denorm, *, tile_y_px=None, tile_x_px=None, overlap_y_px=None, overlap_x_px=None):\n"
+            "                if self.vae_ratio_t == 1:\n"
+            "                    raw = self.tiled_decode(\n"
+            "                        z_denorm,\n"
+            "                        tile_y_px=tile_y_px,\n"
+            "                        tile_x_px=tile_x_px,\n"
+            "                        overlap_y_px=overlap_y_px,\n"
+            "                        overlap_x_px=overlap_x_px,\n"
+            "                        first_token_only=True,\n"
+            "                    )\n"
+            "                    return self._finalize_pixels(raw)\n"
+            "                # Upstream ComfyUI repeats lone still latent T==1 to tokens_chunk_size (5),\n"
+            "                # decodes the full 5-latent temporal block, and keeps the 1st valid frame (slice(3, 4)).\n"
+            "                z_rep = z_denorm.repeat(1, 1, self.tokens_chunk_size, 1, 1)",
+            "            def _decode_still_frame(self, z_denorm, *, tile_y_px=None, tile_x_px=None, overlap_y_px=None, overlap_x_px=None):\n"
+            "                if False:\n"
+            "                    raw = None\n"
+            "                z_rep = z_denorm.repeat(1, 1, 5, 1, 1)",
+            TestImageVAEVariants,
+            "test_vit2d_ph3_decode_decode_tiled_encode_and_comfy_vaedecode",
+            (AssertionError, RuntimeError, ValueError),
+        )
+        self._assert_mutation_red(
+            "                if self.vae_ratio_t == 1:\n"
+            "                    self.clip_length = 1\n"
+            "                    self.token_drop = 0\n"
+            "                    self.frame_pre_padding = 0\n"
+            "                    self.tokens_chunk_size = 1",
+            "                if self.vae_ratio_t == 1:\n"
+            "                    self.clip_length = 1\n"
+            "                    self.token_drop = 0\n"
+            "                    self.frame_pre_padding = 0\n"
+            "                    self.tokens_chunk_size = 5",
+            TestImageVAEVariants,
+            "test_vit2d_and_ph3_rope_and_proj_out_fp32_parity",
+        )
+        self._assert_mutation_red(
+            "c_t = torch.full((t,), 2.0 * (0.5 / 7.0) - 1.0, dtype=torch.float32, device=device)",
+            "c_t = torch.full((t,), -1.0, dtype=torch.float32, device=device)",
+            TestImageVAEVariants,
+            "test_vit2d_and_ph3_rope_and_proj_out_fp32_parity",
+        )
+        self._assert_mutation_red(
+            "                if self.vae_ratio_t == 1:\n"
+            "                    self.clip_length = 1\n"
+            "                    self.token_drop = 0",
+            "                if self.vae_ratio_t == 1:\n"
+            "                    self.clip_length = 1\n"
+            '                    self.token_drop = int(defaults["token_drop"])',
+            TestImageVAEVariants,
+            "test_vit2d_and_ph3_rope_and_proj_out_fp32_parity",
+        )
+        self._assert_mutation_red(
+            "    proj_out_fp32 = _check_proj_out_fp16_safety(proj_w, proj_b, target_dtype) or (\n"
+            '        spec.arch in ("vit2d", "ph3_vit")\n'
+            "    )",
+            "    proj_out_fp32 = _check_proj_out_fp16_safety(proj_w, proj_b, target_dtype)",
+            TestImageVAEVariants,
+            "test_vit2d_and_ph3_rope_and_proj_out_fp32_parity",
+        )
 
 
 def tearDownModule():
