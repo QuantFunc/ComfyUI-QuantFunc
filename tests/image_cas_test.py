@@ -455,6 +455,275 @@ class TestImageCASGpuOffloadAndOOM(unittest.TestCase):
         self.assertEqual(cpu_oom_calls, ["cpu"])
         self.assertEqual(len(cpu_oom_empty), 0)
 
+    def test_adaptive_batch_and_single_sync(self):
+        env = _get_comfy_env()
+        mm = env["mm"]
+        fake_cuda = types.SimpleNamespace(type="cuda")
+
+        # 1. Adaptive planner math on 121-frame 720p FP16 at 12 GiB free -> 2 batches (112 + 9),
+        #    low-VRAM floor -> 1, CPU compute_dev -> CAS_CHUNK_FRAMES without querying free VRAM.
+        meta_720p = torch.empty((121, 720, 1280, 3), dtype=torch.float16, device="meta")
+        with mock.patch.object(mm, "get_free_memory", return_value=12 * (1 << 30)):
+            planned_720p = cas_mod._plan_cas_chunk_frames(meta_720p, fake_cuda)
+        self.assertEqual(planned_720p, 112)
+        self.assertEqual((121 + planned_720p - 1) // planned_720p, 2)
+        with mock.patch.object(mm, "get_free_memory", return_value=128 * (1 << 20)):
+            self.assertEqual(cas_mod._plan_cas_chunk_frames(meta_720p, fake_cuda), 1)
+        cpu_free_queries = []
+        with mock.patch.object(mm, "get_free_memory", side_effect=lambda d: (cpu_free_queries.append(d), 0)[1]):
+            self.assertEqual(cas_mod._plan_cas_chunk_frames(meta_720p, torch.device("cpu")), cas_mod.CAS_CHUNK_FRAMES)
+        self.assertEqual(cpu_free_queries, [], "CPU compute_dev must not query free VRAM")
+        # 1b. get_free_memory failure falls back cleanly to CAS_CHUNK_FRAMES without crashing CAS
+        with mock.patch.object(mm, "get_free_memory", side_effect=RuntimeError("nvml query failed")):
+            self.assertEqual(cas_mod._plan_cas_chunk_frames(meta_720p, fake_cuda), cas_mod.CAS_CHUNK_FRAMES)
+
+        # 2. End-to-end 121-frame adaptive CAS through REAL _cas_chunk with simulated CUDA compute device:
+        #    <= 2 batches, strictly 1 .item() sync across all chunks, max_abs == 0.0 vs chunk_frames=2.
+        img121 = torch.rand((121, 12, 16, 3), dtype=torch.float16)
+        ref121 = cas_mod.apply_image_cas(img121, strength=0.25, chunk_frames=2)
+        per_frame_b = 12 * 16 * (cas_mod._CAS_WORK_FP32_CHANNELS * 4 + 3 * img121.element_size() * 2)
+        free_for_80 = cas_mod._CAS_VRAM_HEADROOM_MIN_BYTES + int(80 * per_frame_b / cas_mod._CAS_VRAM_BUDGET_FRAC)
+
+        orig_to = torch.Tensor.to
+        orig_isfinite = torch.isfinite
+        orig_item = torch.Tensor.item
+        seen_batches = []
+        item_calls = []
+
+        def sim_to(self_t, *args, **kwargs):
+            dev_arg = kwargs.get("device") if "device" in kwargs else (args[0] if args else None)
+            if dev_arg is fake_cuda:
+                if "device" in kwargs:
+                    kwargs = dict(kwargs, device=torch.device("cpu"))
+                else:
+                    args = (torch.device("cpu"),) + args[1:]
+            return orig_to(self_t, *args, **kwargs)
+
+        def spy_isfinite(t, *args, **kwargs):
+            seen_batches.append(int(t.shape[0]))
+            return orig_isfinite(t, *args, **kwargs)
+
+        def spy_item(self_t):
+            item_calls.append(tuple(self_t.shape))
+            return orig_item(self_t)
+
+        with (
+            mock.patch.object(mm, "get_torch_device", return_value=fake_cuda),
+            mock.patch.object(mm, "get_free_memory", return_value=free_for_80),
+            mock.patch.object(torch.Tensor, "to", sim_to),
+            mock.patch.object(torch, "isfinite", side_effect=spy_isfinite),
+            mock.patch.object(torch.Tensor, "item", spy_item),
+        ):
+            out121 = cas_mod.apply_image_cas(img121, strength=0.25, chunk_frames=None)
+        self.assertEqual(seen_batches, [80, 41])
+        self.assertLessEqual(len(seen_batches), 2)
+        self.assertEqual(len(item_calls), 1)
+        self.assertEqual(float((out121 - ref121).abs().max().item()), 0.0)
+
+        # Also verify 12 GiB free batches all 121 frames into 1 batch with 1 .item() sync
+        seen_batches.clear()
+        item_calls.clear()
+        with (
+            mock.patch.object(mm, "get_torch_device", return_value=fake_cuda),
+            mock.patch.object(mm, "get_free_memory", return_value=12 * (1 << 30)),
+            mock.patch.object(torch.Tensor, "to", sim_to),
+            mock.patch.object(torch, "isfinite", side_effect=spy_isfinite),
+            mock.patch.object(torch.Tensor, "item", spy_item),
+        ):
+            out121_full = cas_mod.apply_image_cas(img121, strength=0.25, chunk_frames=None)
+        self.assertEqual(seen_batches, [121])
+        self.assertEqual(len(item_calls), 1)
+        self.assertEqual(float((out121_full - ref121).abs().max().item()), 0.0)
+
+        # 3. Last-frame NaN/Inf on deferred GPU path MUST fail-closed with ValueError (M16 oracle)
+        for nonfin in (float("nan"), float("inf")):
+            img_bad = img121.clone()
+            img_bad[-1, 3, 4, 1] = nonfin
+            with (
+                mock.patch.object(mm, "get_torch_device", return_value=fake_cuda),
+                mock.patch.object(mm, "get_free_memory", return_value=free_for_80),
+                mock.patch.object(torch.Tensor, "to", sim_to),
+            ):
+                with self.assertRaisesRegex(ValueError, "NaN or Inf"):
+                    cas_mod.apply_image_cas(img_bad, strength=0.25, chunk_frames=None)
+
+        # Direct standalone _cas_chunk call (deferred inactive) still raises immediately on GPU compute_dev
+        with mock.patch.object(torch.Tensor, "to", sim_to):
+            with self.assertRaisesRegex(ValueError, "NaN or Inf"):
+                cas_mod._cas_chunk(
+                    img121[:1].masked_fill(torch.ones((1, 12, 16, 3), dtype=torch.bool), float("nan")),
+                    0.25, fake_cuda, img121.device, img121.dtype, torch, torch.nn.functional,
+                )
+
+    def test_adaptive_oom_halving_to_one_then_cpu(self):
+        env = _get_comfy_env()
+        mm = env["mm"]
+        img8 = _make_edge_image(b=8, h=12, w=12)
+        ref8 = cas_mod.apply_image_cas(img8, strength=0.25, chunk_frames=2)
+        fake_cuda = types.SimpleNamespace(type="cuda")
+        orig_chunk = cas_mod._cas_chunk
+
+        class _FrameLocalSentinel:
+            pass
+
+        # 1. Adaptive OOM halves 8 -> 4 -> 2 and succeeds on CUDA without CPU fallback
+        attempts = []
+        empty_calls = []
+        tb_at_empty = []
+        alive_at_empty = []
+        holder = [None]
+
+        def oom_above_2(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod):
+            dev_tag = getattr(compute_dev, "type", "cpu")
+            attempts.append((int(chunk.shape[0]), dev_tag))
+            if compute_dev is fake_cuda and int(chunk.shape[0]) > 2:
+                buf = _FrameLocalSentinel()
+                holder[0] = weakref.ref(buf)
+                raise mm.OOM_EXCEPTION("CUDA OOM on large batch")
+            actual_dev = torch.device("cpu") if compute_dev is fake_cuda else compute_dev
+            return orig_chunk(chunk, s, actual_dev, orig_device, orig_dtype, torch_mod, F_mod)
+
+        def spy_empty():
+            empty_calls.append(1)
+            tb_at_empty.append(sys.exc_info()[2])
+            alive_at_empty.append(holder[0] is not None and holder[0]() is not None)
+
+        with (
+            mock.patch.object(mm, "get_torch_device", return_value=fake_cuda),
+            mock.patch.object(mm, "get_free_memory", return_value=12 * (1 << 30)),
+            mock.patch.object(mm, "soft_empty_cache", side_effect=spy_empty),
+            mock.patch.object(cas_mod, "_cas_chunk", side_effect=oom_above_2),
+        ):
+            out_halved = cas_mod.apply_image_cas(img8, strength=0.25, chunk_frames=None)
+        self.assertEqual(attempts, [(8, "cuda"), (4, "cuda"), (2, "cuda"), (2, "cuda"), (2, "cuda"), (2, "cuda")])
+        self.assertEqual(len(empty_calls), 2)
+        self.assertEqual(tb_at_empty, [None, None])
+        self.assertEqual(alive_at_empty, [False, False])
+        self.assertEqual(float((out_halved - ref8).abs().max().item()), 0.0)
+
+        # 2. Persistent CUDA OOM halves 8 -> 4 -> 2 -> 1 and ONLY falls back to CPU once cur_chunk == 1 OOMs
+        attempts.clear()
+        empty_calls.clear()
+        tb_at_empty.clear()
+        alive_at_empty.clear()
+        holder[0] = None
+
+        def oom_all_cuda(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod):
+            dev_tag = getattr(compute_dev, "type", "cpu")
+            attempts.append((int(chunk.shape[0]), dev_tag))
+            if compute_dev is fake_cuda:
+                buf = _FrameLocalSentinel()
+                holder[0] = weakref.ref(buf)
+                raise RuntimeError("CUDA out of memory")
+            return orig_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod)
+
+        with (
+            mock.patch.object(mm, "get_torch_device", return_value=fake_cuda),
+            mock.patch.object(mm, "get_free_memory", return_value=12 * (1 << 30)),
+            mock.patch.object(mm, "soft_empty_cache", side_effect=spy_empty),
+            mock.patch.object(cas_mod, "_cas_chunk", side_effect=oom_all_cuda),
+        ):
+            out_cpu_fb = cas_mod.apply_image_cas(img8, strength=0.25, chunk_frames=None)
+        self.assertEqual(
+            attempts,
+            [(8, "cuda"), (4, "cuda"), (2, "cuda"), (1, "cuda")] + [(1, "cpu")] * 8,
+        )
+        self.assertEqual(len(empty_calls), 4)
+        self.assertEqual(tb_at_empty, [None] * 4)
+        self.assertEqual(alive_at_empty, [False] * 4)
+        self.assertEqual(float((out_cpu_fb - ref8).abs().max().item()), 0.0)
+
+        # 3. adaptive=False with explicit chunk_frames=4 (> CAS_CHUNK_FRAMES) halves 4 -> 2, then falls back to CPU
+        img4 = img8[:4]
+        ref4 = ref8[:4]
+        attempts.clear()
+        empty_calls.clear()
+        tb_at_empty.clear()
+        alive_at_empty.clear()
+        holder[0] = None
+        with (
+            mock.patch.object(mm, "get_torch_device", return_value=fake_cuda),
+            mock.patch.object(mm, "soft_empty_cache", side_effect=spy_empty),
+            mock.patch.object(cas_mod, "_cas_chunk", side_effect=oom_all_cuda),
+        ):
+            out_explicit_halve = cas_mod.apply_image_cas(img4, strength=0.25, chunk_frames=4)
+        self.assertEqual(attempts, [(4, "cuda"), (2, "cuda"), (2, "cpu"), (2, "cpu")])
+        self.assertEqual(len(empty_calls), 2)
+        self.assertEqual(tb_at_empty, [None, None])
+        self.assertEqual(alive_at_empty, [False, False])
+        self.assertEqual(float((out_explicit_halve - ref4).abs().max().item()), 0.0)
+
+    def test_validate_none_strength0_cpu_vs_cuda(self):
+        env = _get_comfy_env()
+        mm = env["mm"]
+        img5 = torch.rand((5, 8, 8, 3), dtype=torch.float16)
+        orig_isfinite = torch.isfinite
+        orig_item = torch.Tensor.item
+
+        # 1. CPU input with chunk_frames=None & strength=0.0: 0 calls to get_free_memory even when Comfy compute device is CUDA
+        fake_cuda = types.SimpleNamespace(type="cuda")
+        seen_cpu = []
+        cpu_free_queries = []
+        cpu_items = []
+
+        def spy_isfinite(t, *args, **kwargs):
+            seen_cpu.append(int(t.shape[0]))
+            return orig_isfinite(t, *args, **kwargs)
+
+        def spy_item_cpu(self_t):
+            cpu_items.append(1)
+            return orig_item(self_t)
+
+        with (
+            mock.patch.object(mm, "get_torch_device", return_value=fake_cuda),
+            mock.patch.object(mm, "get_free_memory", side_effect=lambda d: (cpu_free_queries.append(d), 1 << 30)[1]),
+            mock.patch.object(torch, "isfinite", side_effect=spy_isfinite),
+            mock.patch.object(torch.Tensor, "item", spy_item_cpu),
+        ):
+            cas_mod.validate_cas_images(img5, chunk_frames=None)
+            out0 = cas_mod.apply_image_cas(img5, strength=0.0, chunk_frames=None)
+        self.assertEqual(cpu_free_queries, [], "CPU validate_cas_images must not query GPU free memory")
+        self.assertEqual(cpu_items, [], "CPU validate_cas_images must not take CUDA .item() deferred sync path")
+        self.assertIs(out0, img5)
+        self.assertEqual(seen_cpu, [2, 2, 1, 2, 2, 1])
+
+        # 2. CUDA input with chunk_frames=None & strength=0.0: adaptive chunking + strictly 1 .item() sync + NaN guard
+        per_frame_w2 = 8 * 8 * (2 * 4 + 3 * img5.element_size() * 2)
+        free_for_3 = cas_mod._CAS_VRAM_HEADROOM_MIN_BYTES + int(3 * per_frame_w2 / cas_mod._CAS_VRAM_BUDGET_FRAC)
+
+        seen_cuda = []
+        cuda_items = []
+        free_queries = []
+
+        def spy_isfinite_cuda(t, *args, **kwargs):
+            seen_cuda.append(int(t.shape[0]))
+            return orig_isfinite(t, *args, **kwargs)
+
+        def spy_item_cuda(self_t):
+            cuda_items.append(1)
+            return orig_item(self_t)
+
+        with (
+            mock.patch.object(torch.Tensor, "device", new_callable=mock.PropertyMock, return_value=fake_cuda),
+            mock.patch.object(mm, "get_free_memory", side_effect=lambda d: (free_queries.append(d), free_for_3)[1]),
+            mock.patch.object(torch, "isfinite", side_effect=spy_isfinite_cuda),
+            mock.patch.object(torch.Tensor, "item", spy_item_cuda),
+        ):
+            out0_cuda = cas_mod.apply_image_cas(img5, strength=0.0, chunk_frames=None)
+        self.assertIs(out0_cuda, img5)
+        self.assertEqual(free_queries, [fake_cuda])
+        self.assertEqual(seen_cuda, [3, 2])
+        self.assertEqual(len(cuda_items), 1)
+
+        img5_nan = img5.clone()
+        img5_nan[-1, 2, 3, 1] = float("nan")
+        with (
+            mock.patch.object(torch.Tensor, "device", new_callable=mock.PropertyMock, return_value=fake_cuda),
+            mock.patch.object(mm, "get_free_memory", return_value=free_for_3),
+        ):
+            with self.assertRaisesRegex(ValueError, "NaN or Inf"):
+                cas_mod.validate_cas_images(img5_nan, chunk_frames=None)
+
 
 class TestImageCASTransparentHook(unittest.TestCase):
     def test_no_comfy_node_exposed_plugin_auto_installs_hook_and_hygiene(self):
@@ -844,10 +1113,34 @@ class TestImageCASMutations(unittest.TestCase):
             ),
             (
                 "unchunked_isfinite",
-                '    with torch.no_grad():\n        for start in range(0, b, chunk_frames):\n            end = min(b, start + chunk_frames)\n            if not bool(torch.isfinite(images[start:end]).all()):\n                raise ValueError("qf_image_cas: images tensor contains NaN or Inf values")',
-                '    if not bool(torch.isfinite(images).all()):\n        raise ValueError("qf_image_cas: images tensor contains NaN or Inf values")',
+                '        else:\n            for start in range(0, b, eff_chunk):\n                end = min(b, start + eff_chunk)\n                if not bool(torch.isfinite(images[start:end]).all()):\n                    raise ValueError("qf_image_cas: images tensor contains NaN or Inf values")',
+                '        else:\n            if not bool(torch.isfinite(images).all()):\n                raise ValueError("qf_image_cas: images tensor contains NaN or Inf values")',
                 TestImageCASCore,
                 "test_chunked_finiteness_validation_bounds_batch_size",
+                AssertionError,
+            ),
+            (
+                "m16_drop_deferred_gpu_isfinite_raise",
+                '        gpu_all_finite = getattr(_CAS_DEFERRED_FINITE, "gpu_all_finite", None)\n        if gpu_all_finite is not None and not bool(gpu_all_finite.item()):\n            raise ValueError("qf_image_cas: images tensor contains NaN or Inf values")',
+                '        gpu_all_finite = getattr(_CAS_DEFERRED_FINITE, "gpu_all_finite", None)',
+                TestImageCASGpuOffloadAndOOM,
+                "test_adaptive_batch_and_single_sync",
+                AssertionError,
+            ),
+            (
+                "drop_adaptive_oom_halving",
+                '                    if (adaptive or cur_chunk > CAS_CHUNK_FRAMES) and cur_chunk > 1:',
+                '                    if False:',
+                TestImageCASGpuOffloadAndOOM,
+                "test_adaptive_oom_halving_to_one_then_cpu",
+                AssertionError,
+            ),
+            (
+                "validate_queries_gpu_on_cpu",
+                '    elif is_cuda:\n        eff_chunk = _plan_cas_chunk_frames(images, images.device, work_channels=2)',
+                '    elif True:\n        eff_chunk = _plan_cas_chunk_frames(images, _resolve_cas_compute_device(images), work_channels=2)',
+                TestImageCASGpuOffloadAndOOM,
+                "test_validate_none_strength0_cpu_vs_cuda",
                 AssertionError,
             ),
             (
@@ -900,8 +1193,8 @@ class TestImageCASMutations(unittest.TestCase):
             ),
             (
                 "soft_empty_inside_except",
-                "                oom_fallback = True\n            if oom_fallback:\n                _soft_empty_cache()\n                compute_dev = cpu_dev\n                chunk_out = _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch, F)",
-                "                _soft_empty_cache()\n                compute_dev = cpu_dev\n                chunk_out = _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch, F)",
+                "                        oom_fallback = True\n                if oom_halve:\n                    del chunk\n                    _soft_empty_cache()\n                    cur_chunk = max(1, cur_chunk // 2)\n                    continue\n                if oom_fallback:\n                    _soft_empty_cache()\n                    compute_dev = cpu_dev\n                    chunk_out = _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch, F)",
+                "                        _soft_empty_cache()\n                        compute_dev = cpu_dev\n                        chunk_out = _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch, F)",
                 TestImageCASGpuOffloadAndOOM,
                 "test_compute_device_resolution_gpu_offload_and_oom_cpu_fallback",
                 AssertionError,

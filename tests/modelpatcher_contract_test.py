@@ -1899,6 +1899,857 @@ class ModelPatcherContract(unittest.TestCase):
             else:
                 os.environ[qfe._ENV_HOST_RESERVED_VRAM_MB] = prev_env
 
+    def test_all_4_patchers_sigma_cache_cfg_and_non_tensor_schedule(self):
+        import gc
+        import weakref
+
+        qfh3 = importlib.import_module("qf_modelpatcher_contract.qf_h3_modelpatcher")
+        qfltx = importlib.import_module("qf_modelpatcher_contract.qf_ltx_modelpatcher")
+
+        class _StepRecLib:
+            def __init__(self):
+                self.begins = 0
+                self.steps = []
+
+            def qf_xfm_session_begin(self, _xfm, _bpx, sess_p):
+                self.begins += 1
+                sess_p._obj.value = 0x9000 + self.begins
+                return qfe.QF_OK
+
+            def qf_xfm_session_end(self, _sess):
+                return qfe.QF_OK
+
+            def qf_xfm_unload_vram(self, _xfm, _target_bytes, out_freed_ptr):
+                out_freed_ptr._obj.value = 0
+                return qfe.QF_OK
+
+            def qf_xfm_step(self, _sess, p_p):
+                p = p_p._obj
+                self.steps.append((int(p.step_index), float(p.sigma)))
+                return qfe.QF_OK
+
+            def qf_xfm_step_av(self, _sess, mp_p):
+                p = mp_p._obj.base
+                self.steps.append((int(p.step_index), float(p.sigma)))
+                return qfe.QF_OK
+
+            def qf_last_error(self):
+                return b""
+
+        class _ImgSub(qfm.QFImageSessionModel, torch.nn.Module):
+            _TAG = "IMGSUB"
+            _NO_COND_HINT = "missing"
+            _REFUSED_HINT = "refused"
+
+            def __init__(self, eng):
+                torch.nn.Module.__init__(self)
+                self.device = torch.device("cpu")
+                self.latent_format = types.SimpleNamespace(spacial_downscale_ratio=16, latent_channels=4)
+                self.model_sampling = types.SimpleNamespace(calculate_denoised=lambda s, o, x: o)
+                self._init_session_state(eng)
+                self._qf_needs_begin = True
+                self.set_video_enhance(False)
+
+        class _AvSub(qfm.QFAVSessionModel):
+            _TAG = "AVSUB"
+            _NO_COND_HINT = "missing"
+
+            def __init__(self, eng):
+                self.device = torch.device("cpu")
+                self.latent_format = types.SimpleNamespace(spacial_downscale_ratio=16, latent_channels=4)
+                self.model_sampling = types.SimpleNamespace(calculate_denoised=lambda s, o, x: o)
+                self._init_session_state(eng)
+                self._qf_needs_begin = True
+                self.set_video_enhance(False)
+
+            def _av_unpack_and_validate(self, x, c_crossattn, _to):
+                return x, x, c_crossattn, types.SimpleNamespace(nested=False, orig_x=x)
+
+            def _av_prepare_session(self, x_vid, _x_aud, vemb, to, _kw, opening):
+                if opening:
+                    self._stage_schedule(to, self._TAG)
+                    self._open_native_session(
+                        self._TAG, (1, int(vemb.shape[1]), int(vemb.shape[2])),
+                        qfe.QF_DTYPE_BF16, 64, 64, {}, skip_end_if_open=True,
+                    )
+                    self._qf_needs_begin = False
+
+            def _av_step_tensors(self, x_vid, x_aud, vemb, _meta, sigma, sig_all, _to, _kw, step_index,
+                                 sig_vals=None):
+                batch = int(x_vid.shape[0])
+                if sig_vals is None:
+                    sig_vals = self._extract_sigma_values(sigma, sig_all)
+                out_v = torch.empty_like(x_vid)
+                out_a = torch.empty_like(x_aud)
+                for i in range(batch):
+                    self._execute_av_group_step(
+                        vid_in=x_vid[i:i + 1].contiguous(), vid_dims=(1, 4, 4), vid_out=out_v[i:i + 1],
+                        aud_in=x_aud[i:i + 1].contiguous(), aud_dims=(1, 4, 4), aud_out=out_a[i:i + 1],
+                        vi=vemb[i:i + 1].contiguous(), sig_i=(sig_vals[i] if len(sig_vals) >= batch else sig_vals[0]),
+                        step_index=step_index, ctx_key=i + 1, audio_scale=1.0, ref_active=False, group_i=i,
+                    )
+                return out_v, out_a
+
+            def _av_repack_output(self, out_vid, _out_aud, _meta, _sigma):
+                return out_vid
+
+        def _make_patcher_case(kind):
+            lib = _StepRecLib()
+            eng = qfe.QFEngineHandle(lib, ctypes.c_void_p(XFM_PTR), capacity_bytes=4096)
+            if kind == "QFImageSessionModel":
+                m = _ImgSub(eng)
+                x = torch.ones((2, 4, 2, 2), dtype=torch.bfloat16)
+                ctx = torch.ones((2, 3, 4), dtype=torch.bfloat16)
+                kw = {}
+            elif kind == "QFAVSessionModel":
+                m = _AvSub(eng)
+                x = torch.ones((2, 4, 4), dtype=torch.bfloat16)
+                ctx = torch.ones((2, 3, 4), dtype=torch.bfloat16)
+                kw = {}
+            elif kind == "QFH3Model":
+                cfg = importlib.import_module("comfy.supported_models").MiniMaxH3(
+                    {"image_model": "minimax_h3", "disable_unet_model_creation": True}
+                )
+                qfm.ensure_model_config_attrs(cfg)
+                m = qfh3.QFH3Model(cfg, eng, device=torch.device("cpu"))
+                m.set_video_enhance(False)
+                vshape, ashape = (1, 24, 2, 4, 4), (1, 32, 2, 8)
+                m.latent_shapes = [list(vshape), list(ashape)]
+                xv = torch.ones((2,) + vshape[1:], dtype=torch.float32)
+                xa = torch.ones((2,) + ashape[1:], dtype=torch.float32)
+                x = torch.cat([xv.reshape(2, -1), xa.reshape(2, -1)], dim=1).unsqueeze(1)
+                ctx = torch.ones((2, 3, 16), dtype=torch.bfloat16)
+                m.extra_conds(cross_attn=ctx)
+                kw = {}
+            else:
+                assert kind == "QFLTXAVModel"
+                cfg = importlib.import_module("comfy.supported_models").LTXAV(
+                    {"image_model": "ltxav", "disable_unet_model_creation": True}
+                )
+                qfm.ensure_model_config_attrs(cfg)
+                m = qfltx.QFLTXAVModel(cfg, eng, device=torch.device("cpu"))
+                m.set_video_enhance(False)
+                vshape, ashape = (1, 128, 1, 2, 2), (1, 8, 2, 16)
+                m.latent_shapes = [list(vshape), list(ashape)]
+                xv = torch.ones((2,) + vshape[1:], dtype=torch.float32)
+                xa = torch.ones((2,) + ashape[1:], dtype=torch.float32)
+                x = torch.cat([xv.reshape(2, -1), xa.reshape(2, -1)], dim=1).unsqueeze(1)
+                ctx = torch.ones((2, 3, 3840), dtype=torch.bfloat16)
+                ec = m.extra_conds(cross_attn=ctx, frame_rate=24.0, unprocessed_ltxav_embeds=True)
+                kw = {"frame_rate": ec["frame_rate"].cond}
+            return m, lib, eng, x, ctx, kw
+
+        orig_detach = torch.Tensor.detach
+        orig_to = torch.Tensor.to
+        orig_getitem = torch.Tensor.__getitem__
+        orig_item = torch.Tensor.item
+        n_steps = 20
+
+        # 1. All 4 Patcher subclasses: 20-step CFG (batch=2) on Tensor schedule (1 transfer, 0 sched[k], 0 .item()),
+        #    Heun interpolated sigma parity, and Python list/tuple non-Tensor schedule support
+        for kind in ("QFImageSessionModel", "QFAVSessionModel", "QFH3Model", "QFLTXAVModel"):
+            with self.subTest(patcher=kind, mode="tensor_20_steps_cfg2"):
+                m, lib, _eng, x, ctx, kw = _make_patcher_case(kind)
+                sched_t = torch.linspace(1.0, 0.0, n_steps + 1, dtype=torch.float32)
+                sched_ptr = sched_t.data_ptr()
+                detach_calls = []
+                to_calls = []
+                sched_getitem_calls = []
+                item_calls = []
+
+                def spy_detach(self_t):
+                    if self_t is sched_t:
+                        detach_calls.append(1)
+                    return orig_detach(self_t)
+
+                def spy_to(self_t, *a, **k):
+                    if self_t is sched_t or (self_t.numel() == n_steps + 1 and self_t.data_ptr() == sched_ptr):
+                        to_calls.append((a, k))
+                    return orig_to(self_t, *a, **k)
+
+                def spy_getitem(self_t, idx):
+                    if self_t is sched_t:
+                        sched_getitem_calls.append(idx)
+                    return orig_getitem(self_t, idx)
+
+                def spy_item(self_t):
+                    item_calls.append(tuple(self_t.shape))
+                    return orig_item(self_t)
+
+                opts = {"sample_sigmas": sched_t, "cond_or_uncond": [0, 1], "uuids": ["p", "n"]}
+                with (
+                    mock.patch.object(torch.Tensor, "detach", spy_detach),
+                    mock.patch.object(torch.Tensor, "to", spy_to),
+                    mock.patch.object(torch.Tensor, "__getitem__", spy_getitem),
+                    mock.patch.object(torch.Tensor, "item", spy_item),
+                ):
+                    for step in range(n_steps):
+                        sv = 1.0 - step / n_steps
+                        sig = torch.tensor([sv, sv], dtype=torch.float32)
+                        m._apply_model(x, sig, c_crossattn=ctx, transformer_options=opts, **kw)
+                    # Heun interpolated off-grid sigma with distinct per-CFG-group values:
+                    # sched_t[1]=0.95, sched_t[2]=0.90 -> sig0=0.91 maps to step_index=2, preserves exact sig0/sig1
+                    heun_sig = torch.tensor([0.91, 0.87], dtype=torch.float32)
+                    m._apply_model(x, heun_sig, c_crossattn=ctx, transformer_options=opts, **kw)
+
+                self.assertEqual(len(detach_calls), 1, f"{kind} detached sample_sigmas != 1: {detach_calls}")
+                self.assertEqual(len(to_calls), 1, f"{kind} moved sample_sigmas != 1: {to_calls}")
+                self.assertEqual(sched_getitem_calls, [])
+                self.assertEqual(item_calls, [])
+                self.assertEqual(len(lib.steps), (n_steps + 1) * 2)
+                for step in range(n_steps):
+                    want_s = 1.0 - step / n_steps
+                    for g in (0, 1):
+                        s_idx, s_val = lib.steps[step * 2 + g]
+                        self.assertEqual(s_idx, step)
+                        self.assertAlmostEqual(s_val, want_s, places=5)
+                h0_idx, h0_val = lib.steps[-2]
+                h1_idx, h1_val = lib.steps[-1]
+                self.assertEqual((h0_idx, h1_idx), (2, 2))
+                self.assertAlmostEqual(h0_val, 0.91, places=5)
+                self.assertAlmostEqual(h1_val, 0.87, places=5)
+
+            for seq_kind, make_seq in (
+                ("list", lambda vals: list(vals)),
+                ("tuple", lambda vals: tuple(vals)),
+            ):
+                with self.subTest(patcher=kind, mode=f"non_tensor_{seq_kind}"):
+                    m, lib, _eng, x, ctx, kw = _make_patcher_case(kind)
+                    sched_seq = make_seq(1.0 - i / n_steps for i in range(n_steps + 1))
+                    opts = {"sample_sigmas": sched_seq, "cond_or_uncond": [0, 1], "uuids": ["p", "n"]}
+                    for step in range(n_steps):
+                        sv = 1.0 - step / n_steps
+                        m._apply_model(
+                            x, torch.tensor([sv, sv], dtype=torch.float32),
+                            c_crossattn=ctx, transformer_options=opts, **kw,
+                        )
+                    self.assertEqual([idx for idx, _ in lib.steps], [s for s in range(n_steps) for _ in (0, 1)])
+                    if seq_kind == "list":
+                        # Non-Tensor list mutated in-place is picked up immediately without stale cache
+                        sched_seq[1] = 0.77
+                        m._apply_model(
+                            x, torch.tensor([0.78, 0.78], dtype=torch.float32),
+                            c_crossattn=ctx, transformer_options=opts, **kw,
+                        )
+                        self.assertEqual(lib.steps[-2][0], 1)
+
+        # 2. In-place Tensor _version mutation invalidation + id()-reuse / identity guard + unload/end_session ref clear
+        def _verify_tensor_version_invalidation(model_obj):
+            sched_mut = torch.tensor([1.0, 0.8, 0.5, 0.0], dtype=torch.float32)
+            opts_mut = {"sample_sigmas": sched_mut}
+            sig_probe = torch.tensor([0.52, 0.52], dtype=torch.float32)
+            sig_vals = model_obj._extract_sigma_values(sig_probe, sig_probe.reshape(-1))
+            idx_before = model_obj._sigma_step_index(sig_probe, sig_probe.reshape(-1), opts_mut, sig_cur=sig_vals[0])
+            self.assertEqual(idx_before, 2)
+            sched_mut[1] = 0.51  # in-place edit increments _version
+            idx_after = model_obj._sigma_step_index(sig_probe, sig_probe.reshape(-1), opts_mut, sig_cur=sig_vals[0])
+            self.assertEqual(idx_after, 1)
+
+        m_ver, _lib_v, eng_v, x_v, ctx_v, _kw_v = _make_patcher_case("QFImageSessionModel")
+        _verify_tensor_version_invalidation(m_ver)
+
+        # Identity check (`sched is self._sched_src_ref`) protects against poisoned key / id() reuse
+        t_orig = torch.tensor([1.0, 0.75, 0.5, 0.0], dtype=torch.float32)
+        t_other = torch.tensor([1.0, 0.51, 0.5, 0.0], dtype=torch.float32)
+        self.assertEqual(m_ver._cached_cpu_schedule({"sample_sigmas": t_orig}), (1.0, 0.75, 0.5, 0.0))
+        m_ver._sched_cache_key = (id(t_other), int(getattr(t_other, "_version", -1)), int(t_other.numel()))
+        m_ver._sched_src_ref = object()  # simulate GC'd / different object sharing id/version/numel
+        self.assertAlmostEqual(m_ver._cached_cpu_schedule({"sample_sigmas": t_other})[1], 0.51, places=5)
+
+        # Session end / partially_unload / detach / _sampling_geometry clear _sched_src_ref (no pinned tensor leak)
+        for clear_action in ("process_latent_out", "partially_unload", "detach", "sampling_geometry"):
+            with self.subTest(clear_action=clear_action):
+                mc, _lc, _ec, xc, ctxc, kwc = _make_patcher_case("QFImageSessionModel")
+                pc = qfm.QFModelPatcher(mc, torch.device("cpu"), torch.device("cpu"))
+                sched_pin = torch.tensor([1.0, 0.5, 0.0], dtype=torch.float32)
+                wr = weakref.ref(sched_pin)
+                mc._apply_model(
+                    xc, torch.tensor([1.0, 1.0]), c_crossattn=ctxc,
+                    transformer_options={"sample_sigmas": sched_pin, "cond_or_uncond": [0, 1], "uuids": ["a", "b"]},
+                    **kwc,
+                )
+                self.assertIs(mc._sched_src_ref, sched_pin)
+                if clear_action == "process_latent_out":
+                    mc._close_session_on_latent_out("IMGSUB", "qf_xfm_step")
+                elif clear_action == "partially_unload":
+                    pc.partially_unload(pc.offload_device, 1024)
+                elif clear_action == "detach":
+                    pc.detach(True)
+                else:
+                    fake_ex = types.SimpleNamespace(class_obj=types.SimpleNamespace(model_patcher=pc, model_options={}))
+
+                    class _NoopEx:
+                        def __init__(self, c):
+                            self.class_obj = c
+
+                        def __call__(self, *a, **k):
+                            return None
+
+                    qfm.QFModelPatcher._sampling_geometry(_NoopEx(fake_ex.class_obj), latent_shapes=None)
+                self.assertIsNone(mc._sched_src_ref)
+                del sched_pin
+                gc.collect()
+                self.assertIsNone(wr(), f"{clear_action} leaked reference to sample_sigmas tensor")
+
+        # 3. M17 Mutation arm (U38): drop _version from _cached_cpu_schedule cache key -> in-place tensor edit reads stale schedule -> RED
+        mp_tree = ast.parse((Path(__file__).resolve().parents[1] / "qf_modelpatcher.py").read_text(encoding="utf-8"))
+        mixin_ast = next(n for n in mp_tree.body if isinstance(n, ast.ClassDef) and n.name == "QFSessionModelMixin")
+        ccs_ast = next(n for n in mixin_ast.body if isinstance(n, ast.FunctionDef) and n.name == "_cached_cpu_schedule")
+        mut_ccs = copy.deepcopy(ccs_ast)
+        replaced_ver = 0
+        for node in ast.walk(mut_ccs):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr"
+                    and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant)
+                    and node.args[1].value == "_version"):
+                node.args[1].value = "_missing_version_field"
+                replaced_ver += 1
+        self.assertEqual(replaced_ver, 1)
+        ns_ccs = dict(qfm.__dict__)
+        ast.fix_missing_locations(mut_ccs)
+        exec(compile(ast.Module(body=[mut_ccs], type_ignores=[]), "mut_m17_version", "exec"), ns_ccs)
+
+        class _MutVersionImg(_ImgSub):
+            _cached_cpu_schedule = ns_ccs["_cached_cpu_schedule"]
+
+        m_mut_ver = _MutVersionImg(eng_v)
+        with self.assertRaises(AssertionError):
+            _verify_tensor_version_invalidation(m_mut_ver)
+
+    def test_inference_mode_all_6_patchers_exceptions_and_m17b(self):
+        import gc
+        import weakref
+
+        qfh3 = importlib.import_module("qf_modelpatcher_contract.qf_h3_modelpatcher")
+        qfltx = importlib.import_module("qf_modelpatcher_contract.qf_ltx_modelpatcher")
+        qkrea = importlib.import_module("qf_modelpatcher_contract.qf_krea2_modelpatcher")
+        qqi21 = importlib.import_module("qf_modelpatcher_contract.qf_qwenimage21_modelpatcher")
+        qmoss = importlib.import_module("qf_modelpatcher_contract.qf_moss_modelpatcher")
+        qh3i = importlib.import_module("qf_modelpatcher_contract.qf_h3_image_modelpatcher")
+        sm = importlib.import_module("comfy.supported_models")
+
+        class _FullStepRecLib:
+            def __init__(self, fail_on_begin=False, step_exc=None, step_status=qfe.QF_OK):
+                self.begins = 0
+                self.steps = []
+                self.fail_on_begin = fail_on_begin
+                self.step_exc = step_exc
+                self.step_status = step_status
+
+            def qf_xfm_session_begin(self, _xfm, _bpx, sess_p):
+                if self.fail_on_begin:
+                    return qfe.QF_ERR_BACKEND
+                self.begins += 1
+                sess_p._obj.value = 0xA000 + self.begins
+                return qfe.QF_OK
+
+            def qf_xfm_session_end(self, _sess):
+                return qfe.QF_OK
+
+            def qf_xfm_unload_vram(self, _xfm, _target_bytes, out_freed_ptr):
+                out_freed_ptr._obj.value = 0
+                return qfe.QF_OK
+
+            def qf_xfm_step(self, _sess, p_p):
+                if self.step_exc is not None:
+                    raise self.step_exc
+                if self.step_status != qfe.QF_OK:
+                    return self.step_status
+                p = p_p._obj
+                self.steps.append((int(p.step_index), float(p.sigma)))
+                return qfe.QF_OK
+
+            def qf_xfm_step_av(self, _sess, mp_p):
+                if self.step_exc is not None:
+                    raise self.step_exc
+                if self.step_status != qfe.QF_OK:
+                    return self.step_status
+                p = mp_p._obj.base
+                self.steps.append((int(p.step_index), float(p.sigma)))
+                return qfe.QF_OK
+
+            def qf_last_error(self):
+                return b"simulated engine failure"
+
+        class _ImgSubInf(qfm.QFImageSessionModel, torch.nn.Module):
+            _TAG = "IMGINF"
+            _NO_COND_HINT = "missing"
+            _REFUSED_HINT = "refused"
+
+            def __init__(self, eng):
+                torch.nn.Module.__init__(self)
+                self.device = torch.device("cpu")
+                self.latent_format = types.SimpleNamespace(spacial_downscale_ratio=16, latent_channels=4)
+                self.model_sampling = types.SimpleNamespace(calculate_denoised=lambda s, o, x: o)
+                self._init_session_state(eng)
+                self._qf_needs_begin = True
+                self.set_video_enhance(False)
+
+        class _AvSubInf(qfm.QFAVSessionModel):
+            _TAG = "AVINF"
+            _NO_COND_HINT = "missing"
+
+            def __init__(self, eng):
+                self.device = torch.device("cpu")
+                self.latent_format = types.SimpleNamespace(spacial_downscale_ratio=16, latent_channels=4)
+                self.model_sampling = types.SimpleNamespace(calculate_denoised=lambda s, o, x: o)
+                self._init_session_state(eng)
+                self._qf_needs_begin = True
+                self.set_video_enhance(False)
+
+            def _av_unpack_and_validate(self, x, c_crossattn, _to):
+                return x, x, c_crossattn, types.SimpleNamespace(nested=False, orig_x=x)
+
+            def _av_prepare_session(self, x_vid, _x_aud, vemb, to, _kw, opening):
+                if opening:
+                    self._stage_schedule(to, self._TAG)
+                    self._open_native_session(
+                        self._TAG, (1, int(vemb.shape[1]), int(vemb.shape[2])),
+                        qfe.QF_DTYPE_BF16, 64, 64, {}, skip_end_if_open=True,
+                    )
+                    self._qf_needs_begin = False
+
+            def _av_step_tensors(self, x_vid, x_aud, vemb, _meta, sigma, sig_all, _to, _kw, step_index,
+                                 sig_vals=None):
+                batch = int(x_vid.shape[0])
+                if sig_vals is None:
+                    sig_vals = self._extract_sigma_values(sigma, sig_all)
+                out_v = torch.empty_like(x_vid)
+                out_a = torch.empty_like(x_aud)
+                for i in range(batch):
+                    self._execute_av_group_step(
+                        vid_in=x_vid[i:i + 1].contiguous(), vid_dims=(1, 4, 4), vid_out=out_v[i:i + 1],
+                        aud_in=x_aud[i:i + 1].contiguous(), aud_dims=(1, 4, 4), aud_out=out_a[i:i + 1],
+                        vi=vemb[i:i + 1].contiguous(), sig_i=(sig_vals[i] if len(sig_vals) >= batch else sig_vals[0]),
+                        step_index=step_index, ctx_key=i + 1, audio_scale=1.0, ref_active=False, group_i=i,
+                    )
+                return out_v, out_a
+
+            def _av_repack_output(self, out_vid, _out_aud, _meta, _sigma):
+                return out_vid
+
+        def _make_any_patcher(kind, *, fail_on_begin=False, step_exc=None, step_status=qfe.QF_OK):
+            lib = _FullStepRecLib(fail_on_begin=fail_on_begin, step_exc=step_exc, step_status=step_status)
+            eng = qfe.QFEngineHandle(lib, ctypes.c_void_p(XFM_PTR), capacity_bytes=4096)
+            kw = {}
+            if kind == "QFImageSessionModel":
+                m = _ImgSubInf(eng)
+                x = torch.ones((2, 4, 2, 2), dtype=torch.bfloat16)
+                ctx = torch.ones((2, 3, 4), dtype=torch.bfloat16)
+                batch = 2
+            elif kind == "QFAVSessionModel":
+                m = _AvSubInf(eng)
+                x = torch.ones((2, 4, 4), dtype=torch.bfloat16)
+                ctx = torch.ones((2, 3, 4), dtype=torch.bfloat16)
+                batch = 2
+            elif kind == "QFKrea2Model":
+                cfg = sm.Krea2({"image_model": "krea2", "disable_unet_model_creation": True})
+                qfm.ensure_model_config_attrs(cfg)
+                m = qkrea.QFKrea2Model(cfg, eng, device=torch.device("cpu"))
+                m.set_video_enhance(False)
+                ch = int(m.latent_format.latent_channels)
+                x = torch.ones((2, ch, 4, 4), dtype=torch.bfloat16)
+                ctx = torch.ones((2, 3, 16), dtype=torch.bfloat16)
+                m.extra_conds(cross_attn=ctx)
+                batch = 2
+            elif kind == "QFQwenImage21Model":
+                cfg = sm.QwenImage21({"image_model": "qwen_image21", "disable_unet_model_creation": True})
+                qfm.ensure_model_config_attrs(cfg)
+                m = qqi21.QFQwenImage21Model(cfg, eng, device=torch.device("cpu"))
+                m.set_video_enhance(False)
+                ch = int(m.latent_format.latent_channels)
+                x = torch.ones((2, ch, 4, 4), dtype=torch.bfloat16)
+                ctx = torch.ones((2, 3, 16), dtype=torch.bfloat16)
+                m.extra_conds(cross_attn=ctx)
+                batch = 2
+            elif kind == "QFMossImageModel":
+                cfg = qmoss._MOSS_SUPPORTED({
+                    "image_model": "moss_image", "disable_unet_model_creation": True,
+                    "in_channels": int(qmoss._MOSS_SUPPORTED.latent_format.latent_channels),
+                })
+                qfm.ensure_model_config_attrs(cfg)
+                m = qmoss.QFMossImageModel(cfg, eng, device=torch.device("cpu"))
+                m.set_video_enhance(False)
+                ch = int(m.latent_format.latent_channels)
+                x = torch.ones((2, ch, 4, 4), dtype=torch.bfloat16)
+                ctx = torch.ones((2, 3, 16), dtype=torch.bfloat16)
+                m.extra_conds(cross_attn=ctx)
+                batch = 2
+            elif kind == "QFH3ImageModel":
+                cfg = qh3i._H3_IMAGE_SUPPORTED({
+                    "image_model": "minimax_h3_image", "disable_unet_model_creation": True,
+                    "pdd_steps": 4, "pdd_sigmas": [1.0, 0.75, 0.5, 0.25, 0.0],
+                })
+                qfm.ensure_model_config_attrs(cfg)
+                m = qh3i.QFH3ImageModel(cfg, eng, device=torch.device("cpu"))
+                m.set_video_enhance(False)
+                ch = int(m.latent_format.latent_channels)
+                x = torch.ones((1, ch, 1, 2, 2), dtype=torch.bfloat16)
+                ctx = torch.ones((1, 3, 16), dtype=torch.bfloat16)
+                m.extra_conds(cross_attn=ctx)
+                batch = 1
+            elif kind == "QFH3Model":
+                cfg = sm.MiniMaxH3({"image_model": "minimax_h3", "disable_unet_model_creation": True})
+                qfm.ensure_model_config_attrs(cfg)
+                m = qfh3.QFH3Model(cfg, eng, device=torch.device("cpu"))
+                m.set_video_enhance(False)
+                vshape, ashape = (1, 24, 2, 4, 4), (1, 32, 2, 8)
+                m.latent_shapes = [list(vshape), list(ashape)]
+                xv = torch.ones((2,) + vshape[1:], dtype=torch.float32)
+                xa = torch.ones((2,) + ashape[1:], dtype=torch.float32)
+                x = torch.cat([xv.reshape(2, -1), xa.reshape(2, -1)], dim=1).unsqueeze(1)
+                ctx = torch.ones((2, 3, 16), dtype=torch.bfloat16)
+                m.extra_conds(cross_attn=ctx)
+                batch = 2
+            else:
+                assert kind == "QFLTXAVModel"
+                cfg = sm.LTXAV({"image_model": "ltxav", "disable_unet_model_creation": True})
+                qfm.ensure_model_config_attrs(cfg)
+                m = qfltx.QFLTXAVModel(cfg, eng, device=torch.device("cpu"))
+                m.set_video_enhance(False)
+                vshape, ashape = (1, 128, 1, 2, 2), (1, 8, 2, 16)
+                m.latent_shapes = [list(vshape), list(ashape)]
+                xv = torch.ones((2,) + vshape[1:], dtype=torch.float32)
+                xa = torch.ones((2,) + ashape[1:], dtype=torch.float32)
+                x = torch.cat([xv.reshape(2, -1), xa.reshape(2, -1)], dim=1).unsqueeze(1)
+                ctx = torch.ones((2, 3, 3840), dtype=torch.bfloat16)
+                ec = m.extra_conds(cross_attn=ctx, frame_rate=24.0, unprocessed_ltxav_embeds=True)
+                kw = {"frame_rate": ec["frame_rate"].cond}
+                batch = 2
+            return m, lib, eng, x, ctx, kw, batch
+
+        orig_detach = torch.Tensor.detach
+        orig_to = torch.Tensor.to
+        orig_getitem = torch.Tensor.__getitem__
+        orig_item = torch.Tensor.item
+        orig_device_prop = torch.Tensor.device
+        n_steps = 20
+
+        # 1. All 4 additional real image family Patcher subclasses (total 6 real subclasses + 2 base classes consistent)
+        for kind in ("QFKrea2Model", "QFQwenImage21Model", "QFMossImageModel", "QFH3ImageModel"):
+            with self.subTest(family=kind, mode="tensor_20_steps_heun"):
+                m, lib, _eng, x, ctx, kw, batch = _make_any_patcher(kind)
+                sched_t = torch.linspace(1.0, 0.0, n_steps + 1, dtype=torch.float32)
+                sched_ptr = sched_t.data_ptr()
+                to_calls = []
+                detach_calls = []
+                sched_getitem = []
+                item_calls = []
+
+                def spy_detach(self_t):
+                    if self_t is sched_t:
+                        detach_calls.append(1)
+                    return orig_detach(self_t)
+
+                def spy_to(self_t, *a, **k):
+                    if self_t is sched_t or (self_t.numel() == n_steps + 1 and self_t.data_ptr() == sched_ptr):
+                        to_calls.append((a, k))
+                    return orig_to(self_t, *a, **k)
+
+                def spy_getitem(self_t, idx):
+                    if self_t is sched_t:
+                        sched_getitem.append(idx)
+                    return orig_getitem(self_t, idx)
+
+                def spy_item(self_t):
+                    item_calls.append(tuple(self_t.shape))
+                    return orig_item(self_t)
+
+                opts = {"sample_sigmas": sched_t}
+                if batch > 1:
+                    opts["cond_or_uncond"] = [0, 1]
+                    opts["uuids"] = ["p", "n"]
+                else:
+                    opts["uuids"] = ["p"]
+                with (
+                    mock.patch.object(torch.Tensor, "detach", spy_detach),
+                    mock.patch.object(torch.Tensor, "to", spy_to),
+                    mock.patch.object(torch.Tensor, "__getitem__", spy_getitem),
+                    mock.patch.object(torch.Tensor, "item", spy_item),
+                ):
+                    for step in range(n_steps):
+                        sv = 1.0 - step / n_steps
+                        sig = torch.full((batch,), sv, dtype=torch.float32)
+                        m._apply_model(x, sig, c_crossattn=ctx, transformer_options=opts, **kw)
+                    heun_vals = [0.91, 0.87][:batch]
+                    m._apply_model(x, torch.tensor(heun_vals, dtype=torch.float32),
+                                   c_crossattn=ctx, transformer_options=opts, **kw)
+                max_detach = 2 if kind == "QFH3ImageModel" else 1
+                self.assertLessEqual(len(detach_calls), max_detach, f"{kind} detach={detach_calls}")
+                self.assertEqual(len(to_calls), 1, f"{kind} to={to_calls}")
+                self.assertEqual(sched_getitem, [])
+                self.assertEqual(item_calls, [])
+                self.assertEqual(len(lib.steps), (n_steps + 1) * batch)
+                for step in range(n_steps):
+                    want_s = 1.0 - step / n_steps
+                    for g in range(batch):
+                        idx_g, val_g = lib.steps[step * batch + g]
+                        self.assertEqual(idx_g, step)
+                        self.assertAlmostEqual(val_g, want_s, places=5)
+                self.assertEqual(lib.steps[-1][0], 2)
+                self.assertAlmostEqual(lib.steps[-batch][1], 0.91, places=5)
+                if batch > 1:
+                    self.assertAlmostEqual(lib.steps[-1][1], 0.87, places=5)
+
+        # 2. torch.inference_mode() regression across CPU + in-place edit + ascending error + mocked/real non-CPU
+        def _verify_inference_mode_regression(model_cls):
+            lib = _FullStepRecLib()
+            eng = qfe.QFEngineHandle(lib, ctypes.c_void_p(XFM_PTR), capacity_bytes=4096)
+            m = model_cls(eng)
+            with torch.inference_mode():
+                t_inf = torch.tensor([1.0, 0.95, 0.5, 0.0], dtype=torch.float32)
+                opts_inf = {"sample_sigmas": t_inf}
+                sig_probe = torch.tensor([0.68, 0.68], dtype=torch.float32)
+                first_last = m._stage_schedule(opts_inf, m._TAG)
+                self.assertEqual(first_last, (1.0, 0.0))
+                self.assertEqual(m._sigma_step_index(sig_probe, sig_probe.reshape(-1), opts_inf), 2)
+                t_inf[1] = 0.7  # in-place CPU inference edit must NOT trigger stale cache
+                self.assertAlmostEqual(m._cached_cpu_schedule(opts_inf)[1], 0.7, places=5)
+                self.assertEqual(m._sigma_step_index(sig_probe, sig_probe.reshape(-1), opts_inf), 1)
+                t_asc = torch.tensor([0.2, 0.5, 0.9], dtype=torch.float32)
+                with self.assertRaisesRegex(RuntimeError, "DECREASING"):
+                    m._stage_schedule({"sample_sigmas": t_asc}, m._TAG)
+
+        _verify_inference_mode_regression(_ImgSubInf)
+
+        # Full 20-step inference_mode() run across all 6 real families + 2 session base classes (CPU inference tensor)
+        for kind in (
+            "QFImageSessionModel", "QFAVSessionModel", "QFH3Model", "QFLTXAVModel",
+            "QFKrea2Model", "QFQwenImage21Model", "QFMossImageModel", "QFH3ImageModel",
+        ):
+            with self.subTest(patcher=kind, mode="inference_mode_cpu"):
+                m, lib, _eng, x, ctx, kw, batch = _make_any_patcher(kind)
+                with torch.inference_mode():
+                    sched_inf = torch.linspace(1.0, 0.0, n_steps + 1, dtype=torch.float32)
+                    opts = {"sample_sigmas": sched_inf}
+                    if batch > 1:
+                        opts["cond_or_uncond"] = [0, 1]
+                        opts["uuids"] = ["p", "n"]
+                    else:
+                        opts["uuids"] = ["p"]
+                    to_calls = []
+
+                    def spy_inf_to(self_t, *a, **k):
+                        if self_t is sched_inf:
+                            to_calls.append((a, k))
+                        return orig_to(self_t, *a, **k)
+
+                    with mock.patch.object(torch.Tensor, "to", spy_inf_to):
+                        for step in range(n_steps):
+                            sv = 1.0 - step / n_steps
+                            sig = torch.full((batch,), sv, dtype=torch.float32)
+                            m._apply_model(x, sig, c_crossattn=ctx, transformer_options=opts, **kw)
+                    self.assertEqual(to_calls, [])
+                    self.assertEqual([idx for idx, _ in lib.steps],
+                                     [s for s in range(n_steps) for _ in range(batch)])
+                    asc_inf = torch.tensor([0.2, 0.5, 0.9], dtype=torch.float32)
+                    opts_asc = dict(opts, sample_sigmas=asc_inf)
+                    m_asc, _l_asc, _e_asc, xa, ctxa, kwa, ba = _make_any_patcher(kind)
+                    with self.assertRaisesRegex(RuntimeError, "DECREASING"):
+                        m_asc._apply_model(
+                            xa, torch.full((ba,), 0.5, dtype=torch.float32),
+                            c_crossattn=ctxa, transformer_options=opts_asc, **kwa,
+                        )
+
+        # Mocked non-CPU (CUDA) inference_mode tensor: cached 1 transfer across 20 steps + weakref cleared on unload
+        m_nc, lib_nc, _e_nc, x_nc, ctx_nc, kw_nc, batch_nc = _make_any_patcher("QFImageSessionModel")
+        fake_cuda = torch.device("cuda", 0)
+        with torch.inference_mode():
+            sched_nc = torch.linspace(1.0, 0.0, n_steps + 1, dtype=torch.float32)
+        wr_nc = weakref.ref(sched_nc)
+        sched_nc_id = id(sched_nc)
+        sched_nc_numel = int(sched_nc.numel())
+        sched_nc_ptr = int(sched_nc.data_ptr())
+        nc_to_calls = []
+        nc_item_calls = []
+        nc_getitem_calls = []
+
+        def spy_nc_to(self_t, *a, **k):
+            if id(self_t) == sched_nc_id or (int(self_t.numel()) == sched_nc_numel and int(self_t.data_ptr()) == sched_nc_ptr):
+                nc_to_calls.append((a, k))
+            return orig_to(self_t, *a, **k)
+
+        def spy_nc_item(self_t):
+            nc_item_calls.append(tuple(self_t.shape))
+            return orig_item(self_t)
+
+        def spy_nc_getitem(self_t, idx):
+            if id(self_t) == sched_nc_id:
+                nc_getitem_calls.append(idx)
+            return orig_getitem(self_t, idx)
+
+        sel_dev = property(lambda s: fake_cuda if id(s) == sched_nc_id else orig_device_prop.__get__(s, torch.Tensor))
+        opts_nc = {"sample_sigmas": sched_nc, "cond_or_uncond": [0, 1], "uuids": ["p", "n"]}
+        with (
+            torch.inference_mode(),
+            mock.patch.object(torch.Tensor, "device", sel_dev),
+            mock.patch.object(torch.Tensor, "to", spy_nc_to),
+            mock.patch.object(torch.Tensor, "item", spy_nc_item),
+            mock.patch.object(torch.Tensor, "__getitem__", spy_nc_getitem),
+        ):
+            for step in range(n_steps):
+                sv = 1.0 - step / n_steps
+                m_nc._apply_model(
+                    x_nc, torch.full((batch_nc,), sv, dtype=torch.float32),
+                    c_crossattn=ctx_nc, transformer_options=opts_nc, **kw_nc,
+                )
+        self.assertEqual(len(nc_to_calls), 1)
+        self.assertEqual(nc_item_calls, [])
+        self.assertEqual(nc_getitem_calls, [])
+        self.assertIs(m_nc._sched_src_ref, sched_nc)
+        m_nc._close_session_on_latent_out(m_nc._TAG, "qf_xfm_step")
+        self.assertIsNone(m_nc._sched_src_ref)
+        opts_nc.clear()
+        del sched_nc, opts_nc, sel_dev
+        gc.collect()
+        self.assertIsNone(wr_nc())
+
+        if torch.cuda.is_available():
+            m_rc, lib_rc, _e_rc, x_rc, ctx_rc, kw_rc, batch_rc = _make_any_patcher("QFImageSessionModel")
+            with torch.inference_mode():
+                sched_cuda = torch.linspace(1.0, 0.0, n_steps + 1, device="cuda", dtype=torch.float32)
+                sig_cuda_asc = torch.tensor([0.2, 0.5, 0.9], device="cuda", dtype=torch.float32)
+            wr_rc = weakref.ref(sched_cuda)
+            sched_rc_id = id(sched_cuda)
+            sched_rc_numel = int(sched_cuda.numel())
+            sched_rc_ptr = int(sched_cuda.data_ptr())
+            rc_to_calls = []
+
+            def spy_rc_to(self_t, *a, **k):
+                if id(self_t) == sched_rc_id or (int(self_t.numel()) == sched_rc_numel and int(self_t.data_ptr()) == sched_rc_ptr):
+                    rc_to_calls.append((a, k))
+                return orig_to(self_t, *a, **k)
+
+            opts_rc = {"sample_sigmas": sched_cuda, "cond_or_uncond": [0, 1], "uuids": ["p", "n"]}
+            with (
+                torch.inference_mode(),
+                mock.patch.object(torch.Tensor, "to", spy_rc_to),
+                mock.patch.object(torch.Tensor, "item", spy_nc_item),
+            ):
+                for step in range(n_steps):
+                    sv = 1.0 - step / n_steps
+                    sig_step_cuda = torch.full((batch_rc,), sv, device="cuda", dtype=torch.float32)
+                    m_rc._apply_model(
+                        x_rc, sig_step_cuda, c_crossattn=ctx_rc, transformer_options=opts_rc, **kw_rc,
+                    )
+            self.assertEqual(len(rc_to_calls), 1)
+            self.assertEqual(nc_item_calls, [])
+            m_rc._close_session_on_latent_out(m_rc._TAG, "qf_xfm_step")
+            opts_rc.clear()
+            del sched_cuda, opts_rc
+            gc.collect()
+            self.assertIsNone(wr_rc())
+            with torch.inference_mode(), self.assertRaisesRegex(RuntimeError, "DECREASING"):
+                m_rc._stage_schedule({"sample_sigmas": sig_cuda_asc}, m_rc._TAG)
+
+        # 3. Exception-path weakref cleanup on QFMossImageModel._apply_model, QFH3ImageModel._apply_model,
+        #    QFImageSessionModel, and QFAVSessionModel (ascending sigmas, begin fail, step error/cancel/BaseException)
+        for kind in ("QFMossImageModel", "QFH3ImageModel", "QFImageSessionModel", "QFAVSessionModel"):
+            # 3a. Ascending sigma raises DECREASING RuntimeError -> _sched_src_ref cleared
+            m_a, _la, _ea, xa, ctxa, kwa, ba = _make_any_patcher(kind)
+            sched_asc = torch.tensor([0.2, 0.5, 0.9], dtype=torch.float32)
+            wr_asc = weakref.ref(sched_asc)
+            with self.subTest(exc_cleanup=kind, cause="ascending"):
+                with self.assertRaisesRegex(RuntimeError, "DECREASING"):
+                    m_a._apply_model(
+                        xa, torch.full((ba,), 0.5, dtype=torch.float32),
+                        c_crossattn=ctxa, transformer_options={"sample_sigmas": sched_asc}, **kwa,
+                    )
+                self.assertIsNone(m_a._sched_src_ref)
+                del sched_asc
+                gc.collect()
+                self.assertIsNone(wr_asc())
+
+            # 3b. Failure AFTER _stage_schedule populates _sched_src_ref (_begin backend error) -> cleared
+            m_b, _lb, _eb, xb, ctxb, kwb, bb = _make_any_patcher(kind, fail_on_begin=True)
+            sched_beg = torch.tensor([1.0, 0.5, 0.0], dtype=torch.float32)
+            wr_beg = weakref.ref(sched_beg)
+            with self.subTest(exc_cleanup=kind, cause="begin_fail"):
+                with self.assertRaises(RuntimeError):
+                    m_b._apply_model(
+                        xb, torch.full((bb,), 1.0, dtype=torch.float32),
+                        c_crossattn=ctxb, transformer_options={"sample_sigmas": sched_beg}, **kwb,
+                    )
+                self.assertIsNone(m_b._sched_src_ref)
+                del sched_beg
+                gc.collect()
+                self.assertIsNone(wr_beg())
+
+            # 3c. Step Python exception, QF_ERR_CANCELLED, non-OK QF_ERR_BACKEND, and KeyboardInterrupt BaseException
+            exc_cases = [
+                ("step_py_exc", {"step_exc": OSError("engine python boom")}, OSError),
+                ("step_backend_err", {"step_status": qfe.QF_ERR_BACKEND}, RuntimeError),
+                ("step_keyboard_interrupt", {"step_exc": KeyboardInterrupt("abort")}, KeyboardInterrupt),
+            ]
+            cancel_code = getattr(qfe, "QF_ERR_CANCELLED", None)
+            if cancel_code is not None:
+                exc_cases.append(("step_cancelled", {"step_status": cancel_code}, mm.InterruptProcessingException))
+            for cause, lib_kw, want_exc in exc_cases:
+                with self.subTest(exc_cleanup=kind, cause=cause):
+                    m_s, _ls, _es, xs, ctxs, kws, bs = _make_any_patcher(kind, **lib_kw)
+                    sched_s = torch.tensor([1.0, 0.5, 0.0], dtype=torch.float32)
+                    wr_s = weakref.ref(sched_s)
+                    with self.assertRaises(want_exc):
+                        m_s._apply_model(
+                            xs, torch.full((bs,), 1.0, dtype=torch.float32),
+                            c_crossattn=ctxs, transformer_options={"sample_sigmas": sched_s}, **kws,
+                        )
+                    self.assertIsNone(m_s._sched_src_ref)
+                    del sched_s
+                    gc.collect()
+                    self.assertIsNone(wr_s())
+
+        # 4. _sigma_step_index(sig_cur=None) fallback + _extract_sigma_values edge branches + batch broadcast
+        m_br, lib_br, _ebr, x_br, ctx_br, _kw_br, _ = _make_any_patcher("QFImageSessionModel")
+        sched_br = torch.tensor([1.0, 0.65, 0.3, 0.0], dtype=torch.float32)
+        opts_br = {"sample_sigmas": sched_br}
+        self.assertEqual(m_br._sigma_step_index(torch.tensor(0.66), None, opts_br), 1)
+        self.assertEqual(m_br._sigma_step_index(0.31, None, opts_br), 2)
+        self.assertEqual(m_br._sigma_step_index([0.64, 0.64], None, opts_br), 1)
+        self.assertEqual(m_br._sigma_step_index((0.29, 0.29), None, opts_br), 2)
+
+        self.assertEqual(qfm.QFSessionModelMixin._extract_sigma_values([0.75, 0.25], None), (0.75, 0.25))
+        self.assertEqual(qfm.QFSessionModelMixin._extract_sigma_values((0.75, 0.25), None), (0.75, 0.25))
+        self.assertEqual(qfm.QFSessionModelMixin._extract_sigma_values(0.5, None), (0.5,))
+        self.assertEqual(qfm.QFSessionModelMixin._extract_sigma_values(0.5, torch.empty((0,))), (0.5,))
+        self.assertEqual(qfm.QFSessionModelMixin._extract_sigma_values(0.5, []), (0.5,))
+        self.assertEqual(qfm.QFSessionModelMixin._extract_sigma_values(0.5, ()), (0.5,))
+
+        for bcast_kind in ("QFImageSessionModel", "QFAVSessionModel"):
+            with self.subTest(broadcast_kind=bcast_kind):
+                m_bc, lib_bc, _ebc, x_bc, ctx_bc, kw_bc, _ = _make_any_patcher(bcast_kind)
+                # len(sig_vals)=1 < batch=2 -> broadcasts sig_vals[0] to both CFG groups
+                m_bc._apply_model(
+                    x_bc, torch.tensor([0.65], dtype=torch.float32),
+                    c_crossattn=ctx_bc, transformer_options=opts_br, **kw_bc,
+                )
+                self.assertEqual(len(lib_bc.steps), 2)
+                self.assertEqual(lib_bc.steps[0][0], 1)
+                self.assertAlmostEqual(lib_bc.steps[0][1], 0.65, places=5)
+                self.assertAlmostEqual(lib_bc.steps[1][1], 0.65, places=5)
+
+        # 5. M17b AST Mutation arm: disable is_inference() guard in _cached_cpu_schedule -> inference_mode fails RED
+        mp_tree = ast.parse((Path(__file__).resolve().parents[1] / "qf_modelpatcher.py").read_text(encoding="utf-8"))
+        mixin_ast = next(n for n in mp_tree.body if isinstance(n, ast.ClassDef) and n.name == "QFSessionModelMixin")
+        ccs_ast = next(n for n in mixin_ast.body if isinstance(n, ast.FunctionDef) and n.name == "_cached_cpu_schedule")
+        mut_m17b = copy.deepcopy(ccs_ast)
+        replaced_inf = 0
+        for node in ast.walk(mut_m17b):
+            if isinstance(node, ast.Attribute) and node.attr == "is_inference":
+                node.attr = "_disabled_is_inference"
+                replaced_inf += 1
+            elif isinstance(node, ast.ExceptHandler) and isinstance(node.type, ast.Name) and node.type.id == "RuntimeError":
+                node.body = [ast.Raise(exc=None, cause=None)]
+        self.assertEqual(replaced_inf, 1)
+        ns_m17b = dict(qfm.__dict__)
+        ast.fix_missing_locations(mut_m17b)
+        exec(compile(ast.Module(body=[mut_m17b], type_ignores=[]), "mut_m17b_inference", "exec"), ns_m17b)
+
+        class _MutInfImg(_ImgSubInf):
+            _cached_cpu_schedule = ns_m17b["_cached_cpu_schedule"]
+
+        with self.assertRaisesRegex(RuntimeError, "version"):
+            _verify_inference_mode_regression(_MutInfImg)
+
 
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0]])

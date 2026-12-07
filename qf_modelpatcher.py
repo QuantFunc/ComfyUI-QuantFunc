@@ -312,10 +312,22 @@ class QFSessionModelMixin:
         self._qf_conds_done = False
         self._qf_conds_run_id = None
         self._qf_conds_noise_ref = None
+        self._sched_cache_key = None
+        self._sched_cache_vals = None
+        self._sched_src_ref = None
         self._reset_run_cond_state()
+
+    def _clear_schedule_cache(self):
+        d = vars(self)
+        for attr in ("_sched_cache_key", "_sched_cache_vals", "_sched_src_ref"):
+            if attr in d:
+                d[attr] = None
 
     def _reset_run_cond_state(self):
         self._max_ctx_seq = 0
+        clr = getattr(self, "_clear_schedule_cache", None)
+        if callable(clr):
+            clr()
 
     def _begin_extra_conds_guard(self, tag, *, on_close=None, noise=None):
         was_open, ok = self._qf.end_session_if_open()
@@ -368,6 +380,9 @@ class QFSessionModelMixin:
         for attr in self._SCRATCH_ATTRS:
             if attr in d:
                 setattr(self, attr, None)
+        clr = getattr(self, "_clear_schedule_cache", None)
+        if callable(clr):
+            clr()
 
     def _open_native_session(self, tag, max_context_dims, cond_dtype, width, height, opts,
                              *, allow_busy_retry=True, before_begin=None, after_begin=None,
@@ -475,6 +490,42 @@ class QFSessionModelMixin:
         """QualityLaw: True -> 1.0; False -> 0.80 default (QI21 overrides with edit/CFG/batch guard)."""
         return 1.0 if quality_enhance else _CAT_KEEP_DEFAULT
 
+    def _cached_cpu_schedule(self, transformer_options):
+        sched = transformer_options.get("sample_sigmas") if isinstance(transformer_options, dict) else None
+        if sched is None:
+            return None
+        if torch.is_tensor(sched):
+            is_inf = False
+            try:
+                is_inf = bool(sched.is_inference())
+            except Exception:  # noqa: BLE001
+                is_inf = False
+            if not is_inf:
+                try:
+                    ver = int(getattr(sched, "_version", -1))
+                except RuntimeError:
+                    is_inf = True
+            if is_inf:
+                dev = getattr(sched, "device", None)
+                if dev is not None and getattr(dev, "type", "cpu") == "cpu":
+                    return tuple(float(v) for v in sched.detach().reshape(-1).tolist())
+                # PyTorch inference tensors do not track _version; ComfyUI keeps sample_sigmas read-only
+                # within a sampling run and _clear_schedule_cache() clears this cache on exit/error/unload.
+                key = (id(sched), "inf", int(sched.numel()), int(sched.data_ptr()),
+                       tuple(int(d) for d in sched.shape), tuple(int(s) for s in sched.stride()),
+                       str(sched.dtype), str(dev))
+            else:
+                key = (id(sched), ver, int(sched.numel()))
+            if (getattr(self, "_sched_cache_key", None) == key
+                    and getattr(self, "_sched_src_ref", None) is sched):
+                return getattr(self, "_sched_cache_vals", None)
+            vals = tuple(float(v) for v in sched.detach().to("cpu", non_blocking=False).reshape(-1).tolist())
+            self._sched_cache_key = key
+            self._sched_src_ref = sched
+            self._sched_cache_vals = vals
+            return vals
+        return tuple(float(v) for v in sched)
+
     def _stage_schedule(self, transformer_options, tag):
         sigmas = transformer_options.get("sample_sigmas") if isinstance(transformer_options, dict) else None
         if sigmas is None or len(sigmas) < 2:
@@ -484,8 +535,13 @@ class QFSessionModelMixin:
                 "Use a stock KSampler / SamplerCustom on this model.")
         self._num_steps = len(sigmas) - 1
         try:
-            first, last = float(sigmas[0]), float(sigmas[-1])
-        except Exception:  # noqa: BLE001
+            cache_fn = getattr(self, "_cached_cpu_schedule", None)
+            if callable(cache_fn):
+                cpu_sched = cache_fn(transformer_options)
+                first, last = cpu_sched[0], cpu_sched[-1]
+            else:
+                first, last = float(sigmas[0]), float(sigmas[-1])
+        except (TypeError, ValueError, IndexError, KeyError):
             return None
         if first <= last:
             raise RuntimeError(
@@ -640,26 +696,27 @@ class QFSessionModelMixin:
 
     def _sigma_step_index(self, sigma, sig_all, transformer_options, sig_cur=None):
         step_index = self._step_i
-        sched = transformer_options.get("sample_sigmas") if isinstance(transformer_options, dict) else None
-        if sched is not None and len(sched) >= 2:
+        cpu_sched = self._cached_cpu_schedule(transformer_options)
+        if cpu_sched is not None and len(cpu_sched) >= 2:
             if sig_cur is not None:
                 cur = float(sig_cur)
             else:
-                cur = float(sig_all[0].item()) if sig_all is not None else float(sigma)
-            step_index = min(range(len(sched) - 1), key=lambda k: abs(float(sched[k]) - cur))
+                cur = self._extract_sigma_values(sigma, sig_all)[0]
+            step_index = min(range(len(cpu_sched) - 1), key=lambda k: abs(cpu_sched[k] - cur))
         return step_index
 
     @staticmethod
     def _extract_sigma_values(sigma, sig_all):
         """Read sigma scalar(s) once per step before launching batch groups (avoids mid-CFG GPU->CPU sync)."""
-        if sig_all is None:
+        seq = sigma if (sig_all is None and isinstance(sigma, (list, tuple))) else sig_all
+        if seq is None:
             return (float(sigma),)
-        n = int(sig_all.numel())
-        if n <= 0:
-            return (float(sigma),)
-        if n == 1:
-            return (float(sig_all[0].item()),)
-        return tuple(float(v) for v in sig_all.detach().tolist())
+        if torch.is_tensor(seq):
+            if seq.numel() <= 0:
+                return (float(sigma),)
+            return tuple(float(v) for v in seq.detach().to("cpu", non_blocking=False).reshape(-1).tolist())
+        vals = tuple(float(v) for v in seq)
+        return vals if vals else (float(sigma),)
 
     def _call_denoise_step(self, p, fail_prefix, fn_name="qf_xfm_step"):
         lib = self._qf.lib
@@ -667,6 +724,9 @@ class QFSessionModelMixin:
             st = getattr(lib, fn_name)(self._qf.current_session, ctypes.byref(p))
         except Exception:
             self._qf.end_session_if_open()
+            clr = getattr(self, "_clear_schedule_cache", None)
+            if callable(clr):
+                clr()
             raise
         if st != qfe.QF_OK:
             cancel_code = getattr(qfe, "QF_ERR_CANCELLED", None)
@@ -676,11 +736,17 @@ class QFSessionModelMixin:
                 finally:
                     if hasattr(self, "_qf_needs_begin"):
                         self._qf_needs_begin = True
+                    clr = getattr(self, "_clear_schedule_cache", None)
+                    if callable(clr):
+                        clr()
                 import comfy.model_management as _cmm  # noqa: PLC0415
                 _cmm.throw_exception_if_processing_interrupted()
                 raise _cmm.InterruptProcessingException()
             err = qfe.last_err(lib)
             self._qf.end_session_if_open()
+            clr = getattr(self, "_clear_schedule_cache", None)
+            if callable(clr):
+                clr()
             raise RuntimeError(f"{fail_prefix} failed: {err}")
 
     def _call_denoise_step_av(self, mp, fail_prefix):
@@ -689,6 +755,9 @@ class QFSessionModelMixin:
             st = lib.qf_xfm_step_av(self._qf.current_session, ctypes.byref(mp))
         except Exception:
             self._qf.end_session_if_open()
+            clr = getattr(self, "_clear_schedule_cache", None)
+            if callable(clr):
+                clr()
             raise
         if st != qfe.QF_OK:
             cancel_code = getattr(qfe, "QF_ERR_CANCELLED", None)
@@ -698,11 +767,17 @@ class QFSessionModelMixin:
                 finally:
                     if hasattr(self, "_qf_needs_begin"):
                         self._qf_needs_begin = True
+                    clr = getattr(self, "_clear_schedule_cache", None)
+                    if callable(clr):
+                        clr()
                 import comfy.model_management as _cmm  # noqa: PLC0415
                 _cmm.throw_exception_if_processing_interrupted()
                 raise _cmm.InterruptProcessingException()
             err = qfe.last_err(lib)
             self._qf.end_session_if_open()
+            clr = getattr(self, "_clear_schedule_cache", None)
+            if callable(clr):
+                clr()
             raise RuntimeError(f"{fail_prefix} failed: {err}")
 
     def build_step_params(self, xi, oi, ci, step_index, ctx_key, sig_i, dev):
@@ -809,7 +884,8 @@ class QFImageSessionModel(QFSessionModelMixin):
                 self._qf_needs_begin = False
             self._out = self._ensure_scratch("_out", xin.shape, xin.dtype, xin.device)
             cuuids = transformer_options.get("uuids") if isinstance(transformer_options, dict) else None
-            step_index = self._sigma_step_index(sigma, sig_all, transformer_options)
+            sig_vals = self._extract_sigma_values(sigma, sig_all)
+            step_index = self._sigma_step_index(sigma, sig_all, transformer_options, sig_vals[0])
             for i in range(batch):
                 _interrupt_poll_end_session_on_raise(self._qf)
                 xi = xin[i:i + 1].contiguous()
@@ -820,8 +896,7 @@ class QFImageSessionModel(QFSessionModelMixin):
                 ci = ctx[i:i + 1].contiguous()
                 cuid = cuuids[i] if (cuuids is not None and i < len(cuuids)) else None
                 ctx_key = self._ctx_key_assigner.key(cuid)
-                sig_i = (float(sig_all[i].item()) if (sig_all is not None and sig_all.numel() >= batch)
-                         else (float(sig_all[0].item()) if sig_all is not None else float(sigma)))
+                sig_i = sig_vals[i] if len(sig_vals) >= batch else sig_vals[0]
                 p = qfe.QFStepParams()
                 ctypes.memset(ctypes.byref(p), 0, ctypes.sizeof(p))
                 p.struct_size = ctypes.sizeof(p)
@@ -852,6 +927,9 @@ class QFImageSessionModel(QFSessionModelMixin):
         except BaseException:
             self._qf.end_session_if_open()
             self._qf_needs_begin = True
+            clr = getattr(self, "_clear_schedule_cache", None)
+            if callable(clr):
+                clr()
             raise
 
     def _denoise_group(self, p, i, xi, ci, kwargs, step_index, ctx_key):
@@ -975,7 +1053,8 @@ class QFAVSessionModel(QFSessionModelMixin):
     def _av_prepare_session(self, x_vid, x_audio, vemb, transformer_options, kwargs, opening):
         raise NotImplementedError
 
-    def _av_step_tensors(self, x_vid, x_audio, vemb, meta, sigma, sig_all, transformer_options, kwargs, step_index):
+    def _av_step_tensors(self, x_vid, x_audio, vemb, meta, sigma, sig_all, transformer_options, kwargs, step_index,
+                         sig_vals=None):
         raise NotImplementedError
 
     def _av_repack_output(self, out_vid, out_audio, meta, sigma):
@@ -1002,15 +1081,20 @@ class QFAVSessionModel(QFSessionModelMixin):
             opening = self._qf.current_session is None or getattr(self, "_qf_needs_begin", False)
             self._av_prepare_session(x_vid, x_audio, vemb, transformer_options, kwargs, opening)
             sig_all = sigma.reshape(-1) if torch.is_tensor(sigma) else None
-            step_index = self._sigma_step_index(sigma, sig_all, transformer_options)
+            sig_vals = self._extract_sigma_values(sigma, sig_all)
+            step_index = self._sigma_step_index(sigma, sig_all, transformer_options, sig_vals[0])
             out_vid, out_audio = self._av_step_tensors(
-                x_vid, x_audio, vemb, meta, sigma, sig_all, transformer_options, kwargs, step_index)
+                x_vid, x_audio, vemb, meta, sigma, sig_all, transformer_options, kwargs, step_index,
+                sig_vals=sig_vals)
             self._step_i += 1
             self._qf.sampler_step_count += 1
             return self._av_repack_output(out_vid, out_audio, meta, sigma)
         except BaseException:
             self._qf.end_session_if_open()
             self._qf_needs_begin = True
+            clr = getattr(self, "_clear_schedule_cache", None)
+            if callable(clr):
+                clr()
             raise
 
     def process_latent_out(self, latent):
@@ -1351,6 +1435,9 @@ class QFModelPatcher(comfy.model_patcher.ModelPatcher):
                     except Exception as exc:  # noqa: BLE001
                         _log.warning("[qf_native] session close after sampling returned error: %s", exc)
             finally:
+                clr = getattr(model, "_clear_schedule_cache", None)
+                if callable(clr):
+                    clr()
                 _QF_RUN_ID.reset(run_token)
                 _QF_SAMPLING_GEOMETRY.reset(token)
 
@@ -1523,6 +1610,9 @@ class QFModelPatcher(comfy.model_patcher.ModelPatcher):
                 freed_native = int(eng.unload_vram(want))
             except Exception as exc:  # noqa: BLE001 - busy session / OOM callback must not crash unload
                 _log.warning("[qf_native] partial VRAM unload skipped (busy or error): %s", exc)
+            clr = getattr(self.model, "_clear_schedule_cache", None)
+            if callable(clr):
+                clr()
         return freed_native + super().partially_unload(device_to, memory_to_free,
                                                        force_patch_weights=force_patch_weights)
 
@@ -1550,6 +1640,9 @@ class QFModelPatcher(comfy.model_patcher.ModelPatcher):
             rel = getattr(self.model, "_release_scratch_buffers", None)
             if callable(rel):
                 rel()
+            clr = getattr(self.model, "_clear_schedule_cache", None)
+            if callable(clr):
+                clr()
         if sys is None or sys.is_finalizing():
             return self.model
         return super().detach(unpatch_all=unpatch_all)

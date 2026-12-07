@@ -526,7 +526,8 @@ class QFLTXAVModel(qfmp.QFAVSessionModel, QFLTXModel):
             self._qf_av_geom = geom
             self._qf_needs_begin = False
 
-    def _av_step_tensors(self, xin, x_audio, vemb, meta, sigma, sig_all, transformer_options, kwargs, step_index):
+    def _av_step_tensors(self, xin, x_audio, vemb, meta, sigma, sig_all, transformer_options, kwargs, step_index,
+                         sig_vals=None):
         dev = xin.device
         batch = int(xin.shape[0])
         _, c, f_dim, h, w = (int(d) for d in xin.shape)
@@ -538,6 +539,8 @@ class QFLTXAVModel(qfmp.QFAVSessionModel, QFLTXModel):
         ref_active = bool(getattr(self, "_audio_reference_bound", False)
                           and getattr(self, "_qf_ref_active", False))
         targets_per_group = meta.targets_per_group
+        if sig_vals is None:
+            sig_vals = self._extract_sigma_values(sigma, sig_all)
         out5d = torch.empty_like(xin)
         out_audio = torch.empty_like(x_audio)
         for i in range(batch):
@@ -545,8 +548,7 @@ class QFLTXAVModel(qfmp.QFAVSessionModel, QFLTXModel):
             tokens = xi.reshape(1, c, n_tok).transpose(1, 2).contiguous()
             arows = x_audio[i:i + 1].float().permute(0, 2, 1, 3).reshape(1, la, ca * fa).contiguous()
             vi = vemb[i:i + 1].contiguous()
-            sig_i = (float(sig_all[i].item()) if (sig_all is not None and sig_all.numel() >= batch)
-                     else (float(sig_all[0].item()) if sig_all is not None else float(sigma)))
+            sig_i = sig_vals[i] if len(sig_vals) >= batch else sig_vals[0]
             group = i // targets_per_group
             cuid = cuuids[group] if (cuuids is not None and group < len(cuuids)) else None
             if targets_per_group > 1 and cuid is not None:

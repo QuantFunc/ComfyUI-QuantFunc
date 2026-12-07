@@ -296,6 +296,9 @@ class ProducerStreamTests(unittest.TestCase):
                 self.model_sampling = types.SimpleNamespace(calculate_denoised=lambda s, o, x: o)
 
             _ensure_scratch = qfm.QFSessionModelMixin._ensure_scratch
+            _clear_schedule_cache = qfm.QFSessionModelMixin._clear_schedule_cache
+            _cached_cpu_schedule = qfm.QFSessionModelMixin._cached_cpu_schedule
+            _extract_sigma_values = staticmethod(qfm.QFSessionModelMixin._extract_sigma_values)
             _sigma_step_index = qfm.QFSessionModelMixin._sigma_step_index
             _denoise_group = qfm.QFImageSessionModel._denoise_group
 

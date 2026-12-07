@@ -4,11 +4,15 @@ import functools
 import logging
 import math
 import os
+import threading
 
 CAS_STRENGTH_MIN = 0.0
 CAS_STRENGTH_MAX = 1.0
 CAS_STRENGTH_DEFAULT = 0.12
 CAS_CHUNK_FRAMES = 2
+_CAS_VRAM_HEADROOM_MIN_BYTES = 384 * 1024 * 1024
+_CAS_VRAM_BUDGET_FRAC = 0.50
+_CAS_WORK_FP32_CHANNELS = 12
 _CAS_PEAK = -0.125
 _CAS_EPS = 1e-6
 _CAS_LUMA_R = 0.2126
@@ -23,6 +27,7 @@ _log = logging.getLogger(__name__)
 _installed = False
 _ORIG_VAE_DECODE = None
 _ORIG_VAE_DECODE_TILED = None
+_CAS_DEFERRED_FINITE = threading.local()
 
 
 def validate_cas_strength(strength):
@@ -44,9 +49,11 @@ def validate_cas_strength(strength):
     return val
 
 
-def _validate_cas_image_meta(images, chunk_frames=CAS_CHUNK_FRAMES):
-    """Validate chunk_frames and ComfyUI IMAGE tensor rank/shape/dtype without scanning elements."""
-    if isinstance(chunk_frames, bool) or not isinstance(chunk_frames, int) or chunk_frames < 1:
+def _validate_cas_image_meta(images, chunk_frames=None):
+    """Validate chunk_frames (int >= 1 or None) and ComfyUI IMAGE tensor rank/shape/dtype."""
+    if chunk_frames is not None and (
+        isinstance(chunk_frames, bool) or not isinstance(chunk_frames, int) or chunk_frames < 1
+    ):
         raise ValueError(
             f"qf_image_cas: chunk_frames must be a positive int, got {chunk_frames!r}"
         )
@@ -76,16 +83,50 @@ def _validate_cas_image_meta(images, chunk_frames=CAS_CHUNK_FRAMES):
     return int(b)
 
 
-def validate_cas_images(images, chunk_frames=CAS_CHUNK_FRAMES):
+def _plan_cas_chunk_frames(images, compute_dev, work_channels=_CAS_WORK_FP32_CHANNELS):
+    """Plan adaptive frame batch size from ComfyUI free VRAM while preserving headroom."""
+    n = int(images.shape[0])
+    if getattr(compute_dev, "type", "cpu") == "cpu":
+        return CAS_CHUNK_FRAMES
+    try:
+        import comfy.model_management as mm  # noqa: PLC0415
+
+        free_bytes = int(mm.get_free_memory(compute_dev))
+    except Exception:  # noqa: BLE001
+        return CAS_CHUNK_FRAMES
+    h, w = int(images.shape[1]), int(images.shape[2])
+    per_frame_bytes = h * w * int(work_channels) * 4 + h * w * 3 * int(images.element_size()) * 2
+    usable = max(0, free_bytes - _CAS_VRAM_HEADROOM_MIN_BYTES) * _CAS_VRAM_BUDGET_FRAC
+    return max(1, min(n, int(usable // max(1, per_frame_bytes))))
+
+
+def validate_cas_images(images, chunk_frames=None):
     """Validate ComfyUI IMAGE tensor [B, H, W, 3] with chunked finiteness checks."""
     b = _validate_cas_image_meta(images, chunk_frames=chunk_frames)
     import torch  # noqa: PLC0415
 
+    is_cuda = getattr(images.device, "type", "cpu") != "cpu"
+    if chunk_frames is not None:
+        eff_chunk = chunk_frames
+    elif is_cuda:
+        eff_chunk = _plan_cas_chunk_frames(images, images.device, work_channels=2)
+    else:
+        eff_chunk = CAS_CHUNK_FRAMES
+
     with torch.no_grad():
-        for start in range(0, b, chunk_frames):
-            end = min(b, start + chunk_frames)
-            if not bool(torch.isfinite(images[start:end]).all()):
+        if is_cuda:
+            gpu_all_finite = None
+            for start in range(0, b, eff_chunk):
+                end = min(b, start + eff_chunk)
+                chunk_fin = torch.isfinite(images[start:end]).all()
+                gpu_all_finite = chunk_fin if gpu_all_finite is None else (gpu_all_finite & chunk_fin)
+            if gpu_all_finite is not None and not bool(gpu_all_finite.item()):
                 raise ValueError("qf_image_cas: images tensor contains NaN or Inf values")
+        else:
+            for start in range(0, b, eff_chunk):
+                end = min(b, start + eff_chunk)
+                if not bool(torch.isfinite(images[start:end]).all()):
+                    raise ValueError("qf_image_cas: images tensor contains NaN or Inf values")
 
 
 def _resolve_cas_compute_device(images):
@@ -136,7 +177,11 @@ def _soft_empty_cache():
 def _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod):
     """Run finiteness validation and Rec.709 luma-only 5-tap cross FidelityFX CAS with smoothstep coring."""
     x = chunk.to(device=compute_dev, dtype=torch_mod.float32, copy=True)
-    if not bool(torch_mod.isfinite(x).all()):
+    chunk_fin = torch_mod.isfinite(x).all()
+    if getattr(_CAS_DEFERRED_FINITE, "active", False) and getattr(compute_dev, "type", "cpu") != "cpu":
+        prev_fin = getattr(_CAS_DEFERRED_FINITE, "gpu_all_finite", None)
+        _CAS_DEFERRED_FINITE.gpu_all_finite = chunk_fin if prev_fin is None else (prev_fin & chunk_fin)
+    elif not bool(chunk_fin):
         raise ValueError("qf_image_cas: images tensor contains NaN or Inf values")
     x.clamp_(0.0, 1.0)
     y = (
@@ -181,7 +226,7 @@ def _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod)
     return res
 
 
-def apply_image_cas(images, strength=CAS_STRENGTH_DEFAULT, chunk_frames=CAS_CHUNK_FRAMES):
+def apply_image_cas(images, strength=CAS_STRENGTH_DEFAULT, chunk_frames=None):
     """Apply chunked 5-tap cross AMD FidelityFX CAS to ComfyUI [B, H, W, 3] images."""
     s = validate_cas_strength(strength)
     if s == 0.0:
@@ -196,24 +241,48 @@ def apply_image_cas(images, strength=CAS_STRENGTH_DEFAULT, chunk_frames=CAS_CHUN
     orig_dtype = images.dtype
     compute_dev = _resolve_cas_compute_device(images)
     cpu_dev = torch.device("cpu")
+    adaptive = chunk_frames is None
+    cur_chunk = _plan_cas_chunk_frames(images, compute_dev) if adaptive else chunk_frames
     out = torch.empty_like(images)
-    with torch.no_grad():
-        for start in range(0, n, chunk_frames):
-            end = min(n, start + chunk_frames)
-            chunk = images[start:end]
-            oom_fallback = False
-            try:
-                chunk_out = _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch, F)
-            except Exception as exc:  # noqa: BLE001
-                if getattr(compute_dev, "type", "cpu") == "cpu" or not _is_oom_error(exc):
-                    raise
-                oom_fallback = True
-            if oom_fallback:
-                _soft_empty_cache()
-                compute_dev = cpu_dev
-                chunk_out = _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch, F)
-            out[start:end] = chunk_out
-            del chunk_out
+    prev_active = getattr(_CAS_DEFERRED_FINITE, "active", False)
+    prev_fin = getattr(_CAS_DEFERRED_FINITE, "gpu_all_finite", None)
+    _CAS_DEFERRED_FINITE.active = True
+    _CAS_DEFERRED_FINITE.gpu_all_finite = None
+    try:
+        with torch.no_grad():
+            start = 0
+            while start < n:
+                end = min(n, start + cur_chunk)
+                chunk = images[start:end]
+                oom_halve = False
+                oom_fallback = False
+                try:
+                    chunk_out = _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch, F)
+                except Exception as exc:  # noqa: BLE001
+                    if getattr(compute_dev, "type", "cpu") == "cpu" or not _is_oom_error(exc):
+                        raise
+                    if (adaptive or cur_chunk > CAS_CHUNK_FRAMES) and cur_chunk > 1:
+                        oom_halve = True
+                    else:
+                        oom_fallback = True
+                if oom_halve:
+                    del chunk
+                    _soft_empty_cache()
+                    cur_chunk = max(1, cur_chunk // 2)
+                    continue
+                if oom_fallback:
+                    _soft_empty_cache()
+                    compute_dev = cpu_dev
+                    chunk_out = _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch, F)
+                out[start:end] = chunk_out
+                del chunk_out, chunk
+                start = end
+        gpu_all_finite = getattr(_CAS_DEFERRED_FINITE, "gpu_all_finite", None)
+        if gpu_all_finite is not None and not bool(gpu_all_finite.item()):
+            raise ValueError("qf_image_cas: images tensor contains NaN or Inf values")
+    finally:
+        _CAS_DEFERRED_FINITE.active = prev_active
+        _CAS_DEFERRED_FINITE.gpu_all_finite = prev_fin
     return out
 
 

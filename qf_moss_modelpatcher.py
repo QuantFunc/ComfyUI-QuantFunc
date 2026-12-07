@@ -469,6 +469,9 @@ class QFMossImageModel(qfmp.QFImageSessionModel, _MOSS_IMAGE_BASE):
         except BaseException:
             self._qf.end_session_if_open()
             self._qf_needs_begin = True
+            clr = getattr(self, "_clear_schedule_cache", None)
+            if callable(clr):
+                clr()
             raise
 
     def _denoise_group(self, p, i, xi, ci, kwargs, step_index, ctx_key):

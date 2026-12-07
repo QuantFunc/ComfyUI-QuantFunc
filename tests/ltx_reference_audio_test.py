@@ -66,6 +66,7 @@ def production_namespace(source=None, engine_source=None, shared_source=None, ca
             mixin.bases = [ast.Name(id="_MockBaseModel", ctx=ast.Load())]
             mixin.body = [n for n in mixin.body if (
                 getattr(n, "name", None) in {
+                    "_clear_schedule_cache", "_cached_cpu_schedule", "_extract_sigma_values",
                     "_reset_run_cond_state", "_begin_extra_conds_guard", "_reject_ignored_conds",
                     "_ensure_scratch", "_release_scratch_buffers", "_open_native_session",
                     "_close_session_on_latent_out", "_sigma_step_index", "_call_denoise_step_av",

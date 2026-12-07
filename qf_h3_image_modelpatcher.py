@@ -467,6 +467,9 @@ class QFH3ImageModel(qfmp.QFImageSessionModel, _H3_IMAGE_BASE):
         except BaseException:
             self._qf.end_session_if_open()
             self._qf_needs_begin = True
+            clr = getattr(self, "_clear_schedule_cache", None)
+            if callable(clr):
+                clr()
             raise
 
 

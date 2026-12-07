@@ -474,7 +474,8 @@ class QFH3Model(qfmp.QFAVSessionModel, comfy.model_base.MiniMaxH3):
                 f"session bound {getattr(self, '_bound_av_counts', None)} without audio_ref_step_gating - "
                 f"av_conds bind session-wide.")
 
-    def _av_step_tensors(self, x_video, x_audio, vemb, meta, sigma, sig_all, transformer_options, kwargs, step_index):
+    def _av_step_tensors(self, x_video, x_audio, vemb, meta, sigma, sig_all, transformer_options, kwargs, step_index,
+                         sig_vals=None):
         dev = x_video.device
         batch = int(x_video.shape[0])
         _, cv, tv, hv, wv = (int(d) for d in x_video.shape)
@@ -493,14 +494,15 @@ class QFH3Model(qfmp.QFAVSessionModel, comfy.model_base.MiniMaxH3):
             if getattr(self, "_session_audio_ref_gating", False)
             else False
         )
+        if sig_vals is None:
+            sig_vals = self._extract_sigma_values(sigma, sig_all)
         out_video = torch.empty_like(x_video)
         out_audio = torch.empty_like(x_audio)
         for i in range(batch):
             vid_tok = patchify_video(x_video[i:i + 1]).to(torch.float32).contiguous().reshape(1, ntok, pch)
             xi_audio = pack_audio(x_audio[i:i + 1].float()).unsqueeze(0).contiguous()
             vi = vemb[i:i + 1].contiguous()
-            sig_i = (float(sig_all[i].item()) if (sig_all is not None and sig_all.numel() >= batch)
-                     else (float(sig_all[0].item()) if sig_all is not None else float(sigma)))
+            sig_i = sig_vals[i] if len(sig_vals) >= batch else sig_vals[0]
             cuid = cuuids[i] if (cuuids is not None and i < len(cuuids)) else None
             ctx_key = self._ctx_key_assigner.key(cuid)
             self._execute_av_group_step(

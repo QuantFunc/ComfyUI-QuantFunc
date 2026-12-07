@@ -198,12 +198,13 @@ for _cattr in ("_SCRATCH_ATTRS", "_ENGINE_IGNORED_COND_KEYS", "_TAG", "_REFUSED_
         next(n.value for n in _class_node(MIXIN_SOURCE, "QFSessionModelMixin").body
              if isinstance(n, ast.Assign) and any(getattr(t, "id", None) == _cattr for t in n.targets))))
 for _mname in ("set_attn_backend", "set_video_enhance", "_effective_cat_ratio", "dial_opts", "residency_opts",
+               "_clear_schedule_cache", "_cached_cpu_schedule", "_extract_sigma_values",
                "_sigma_step_index", "_call_denoise_step_av", "_stage_schedule",
                "_reset_run_cond_state", "_begin_extra_conds_guard", "_reject_ignored_conds",
                "_ensure_scratch", "_release_scratch_buffers", "_open_native_session",
                "_close_session_on_latent_out"):
-    setattr(_HarnessBase, _mname, _standalone_method(
-        MIXIN_SOURCE, "QFSessionModelMixin", _mname, _mixin_namespace))
+    _fn = _standalone_method(MIXIN_SOURCE, "QFSessionModelMixin", _mname, _mixin_namespace)
+    setattr(_HarnessBase, _mname, staticmethod(_fn) if _mname == "_extract_sigma_values" else _fn)
 
 _mixin_namespace["_HarnessBase"] = _HarnessBase
 _HarnessAVBase = _subset_class(
