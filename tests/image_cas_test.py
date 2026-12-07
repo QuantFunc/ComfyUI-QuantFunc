@@ -186,7 +186,10 @@ def _laplacian_var(img_bhwc):
 class TestImageCASCore(unittest.TestCase):
     def test_shapes_dtypes_noncontiguous_zero_copy_and_range(self):
         self.assertEqual(cas_mod.CAS_CHUNK_FRAMES, 2)
-        self.assertEqual(cas_mod.CAS_STRENGTH_DEFAULT, 0.25)
+        self.assertEqual(cas_mod.CAS_STRENGTH_DEFAULT, 0.12)
+        self.assertAlmostEqual(cas_mod._CAS_LUMA_R + cas_mod._CAS_LUMA_G + cas_mod._CAS_LUMA_B, 1.0, places=6)
+        self.assertEqual(cas_mod._CAS_CORING_LO, 0.02)
+        self.assertEqual(cas_mod._CAS_CORING_HI, 0.08)
 
         for shape in ((1, 1, 1, 3), (1, 1, 7, 3), (1, 7, 1, 3), (1, 16, 24, 3), (17, 12, 16, 3), (32, 8, 8, 3)):
             for dt in (torch.float32, torch.float16, torch.bfloat16):
@@ -261,6 +264,46 @@ class TestImageCASCore(unittest.TestCase):
         out_chk = cas_mod.apply_image_cas(checker, strength=1.0)
         self.assertEqual(float((out_chk - checker).abs().max().item()), 0.0)
 
+        # Flat-region low-contrast micro-noise (contrast = 0.01 < _CAS_CORING_LO = 0.02) -> exact zero delta!
+        flat_skin = torch.full((2, 16, 16, 3), 0.50, dtype=torch.float32)
+        flat_skin[:, :, 8:, :] = 0.51
+        out_flat = cas_mod.apply_image_cas(flat_skin, strength=1.0)
+        self.assertEqual(float((out_flat - flat_skin).abs().max().item()), 0.0)
+
+        # Intermediate coring contrast (0.05 = midpoint between 0.02 and 0.08 -> smoothstep gate == 0.5)
+        mid_c = torch.full((1, 16, 16, 3), 0.50, dtype=torch.float32)
+        mid_c[:, :, 8:, :] = 0.55
+        out_mid_c = cas_mod.apply_image_cas(mid_c, strength=1.0)
+        amp_mid = (0.45 / 0.55) ** 0.5
+        w_mid = -0.125 * amp_mid
+        cas_y_l = (0.50 + w_mid * (0.50 + 0.50 + 0.50 + 0.55)) / (1.0 + 4.0 * w_mid)
+        exp_mid_l = 0.50 + 0.5 * (cas_y_l - 0.50)
+        self.assertAlmostEqual(float(out_mid_c[0, 8, 7, 0].item()), exp_mid_l, delta=1e-5)
+
+        # Chroma conservation AND exact Rec.709 luminance analytic match on colored edge!
+        colored = torch.empty((1, 16, 16, 3), dtype=torch.float32)
+        colored[:, :, :8, 0] = 0.65
+        colored[:, :, :8, 1] = 0.45
+        colored[:, :, :8, 2] = 0.35
+        colored[:, :, 8:, 0] = 0.25
+        colored[:, :, 8:, 1] = 0.18
+        colored[:, :, 8:, 2] = 0.14
+        out_col = cas_mod.apply_image_cas(colored, strength=0.5)
+        self.assertGreater(float((out_col - colored).abs().max().item()), 1e-3)
+        rg_in = colored[..., 0] - colored[..., 1]
+        rg_out = out_col[..., 0] - out_col[..., 1]
+        gb_in = colored[..., 1] - colored[..., 2]
+        gb_out = out_col[..., 1] - out_col[..., 2]
+        self.assertLess(float((rg_out - rg_in).abs().max().item()), 1e-5)
+        self.assertLess(float((gb_out - gb_in).abs().max().item()), 1e-5)
+        y_l = 0.2126 * 0.65 + 0.7152 * 0.45 + 0.0722 * 0.35
+        y_r = 0.2126 * 0.25 + 0.7152 * 0.18 + 0.0722 * 0.14
+        amp_col = (min(y_r, 1.0 - y_l) / y_l) ** 0.5
+        w_col = -0.125 * amp_col
+        cas_y_col_l = (y_l + w_col * (3.0 * y_l + y_r)) / (1.0 + 4.0 * w_col)
+        exp_col_l_r = 0.65 + 0.5 * (cas_y_col_l - y_l)
+        self.assertAlmostEqual(float(out_col[0, 8, 7, 0].item()), exp_col_l_r, delta=1e-5)
+
         # Mid-contrast edge (0.3 / 0.7) -> Laplacian variance strictly increases, exact analytic CAS match, & linear blend
         edge = _make_edge_image()
         out_025 = cas_mod.apply_image_cas(edge, strength=0.25)
@@ -281,9 +324,9 @@ class TestImageCASCore(unittest.TestCase):
 
         # Exact chunk parity: chunk_frames=2 (default) and chunk_frames=4 vs unchunked chunk_frames=100
         batch17 = torch.rand(17, 16, 20, 3, dtype=torch.float32)
-        ref_full = cas_mod.apply_image_cas(batch17, strength=0.25, chunk_frames=100)
-        got_c2 = cas_mod.apply_image_cas(batch17, strength=0.25, chunk_frames=cas_mod.CAS_CHUNK_FRAMES)
-        got_c4 = cas_mod.apply_image_cas(batch17, strength=0.25, chunk_frames=4)
+        ref_full = cas_mod.apply_image_cas(batch17, strength=cas_mod.CAS_STRENGTH_DEFAULT, chunk_frames=100)
+        got_c2 = cas_mod.apply_image_cas(batch17, strength=cas_mod.CAS_STRENGTH_DEFAULT, chunk_frames=cas_mod.CAS_CHUNK_FRAMES)
+        got_c4 = cas_mod.apply_image_cas(batch17, strength=cas_mod.CAS_STRENGTH_DEFAULT, chunk_frames=4)
         self.assertEqual(float((got_c2 - ref_full).abs().max().item()), 0.0)
         self.assertEqual(float((got_c4 - ref_full).abs().max().item()), 0.0)
 
@@ -577,6 +620,72 @@ class TestImageCASTransparentHook(unittest.TestCase):
                     self.assertIs(out_nd, edge)
                     self.assertIs(out_nt, edge)
 
+    def test_neural_upscaled_skip_preserves_nan_guard_and_env_override(self):
+        env = _get_comfy_env()
+        edge = _make_edge_image()
+        ref_default = cas_mod.apply_image_cas(edge, strength=cas_mod.CAS_STRENGTH_DEFAULT)
+        ref_050 = cas_mod.apply_image_cas(edge, strength=0.5)
+        h3_vae = _make_h3_vae_stub(env, edge)
+        other_vae = _make_other_vae_stub(edge, first_stage=object())
+
+        samples_plain = {"samples": torch.zeros(1, 24, 1, 2, 2)}
+        samples_neural = {"samples": torch.zeros(1, 24, 1, 2, 2), "qf_neural_upscaled": True}
+        samples_classic = {"samples": torch.zeros(1, 24, 1, 2, 2), "qf_neural_upscaled": False}
+
+        with _clean_vae_hooks(env, cas_mod) as nodes:
+            cas_mod.install()
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("QUANTFUNC_H3_CAS_STRENGTH", None)
+
+                # 1. Neural-upscaled samples skip sharpening (strength=0.0 zero-copy) but STILL call apply_image_cas(imgs, 0.0)
+                with mock.patch.object(cas_mod, "apply_image_cas", wraps=cas_mod.apply_image_cas) as spy:
+                    (out_n_pos,) = nodes.VAEDecode().decode(h3_vae, samples_neural)
+                    (out_n_kw,) = nodes.VAEDecode().decode(vae=h3_vae, samples=samples_neural)
+                    (out_n_tiled,) = nodes.VAEDecodeTiled().decode(h3_vae, samples_neural, tile_size=512)
+                self.assertIs(out_n_pos, edge)
+                self.assertIs(out_n_kw, edge)
+                self.assertIs(out_n_tiled, edge)
+                self.assertEqual(spy.call_count, 3)
+                for call in spy.call_args_list:
+                    self.assertEqual(call.kwargs.get("strength"), 0.0)
+
+                # 2. NaN/Inf image on neural-upscaled samples MUST STILL raise ValueError (M14 contract!)
+                nan_img = edge.clone()
+                nan_img[0, 2, 3, 1] = float("nan")
+                h3_nan = _make_h3_vae_stub(env, nan_img)
+                with self.assertRaises(ValueError):
+                    nodes.VAEDecode().decode(h3_nan, samples_neural)
+                inf_img = edge.clone()
+                inf_img[0, 2, 3, 2] = float("inf")
+                h3_inf = _make_h3_vae_stub(env, inf_img)
+                with self.assertRaises(ValueError):
+                    nodes.VAEDecodeTiled().decode(h3_inf, samples_neural, tile_size=512)
+
+                # 3. Classic / plain samples apply Luma-Coring CAS at CAS_STRENGTH_DEFAULT
+                for s_dict in (samples_plain, samples_classic):
+                    (out_c,) = nodes.VAEDecode().decode(h3_vae, s_dict)
+                    self.assertLess(float((out_c - ref_default).abs().max().item()), 1e-6)
+                    self.assertGreater(float((out_c - edge).abs().max().item()), 1e-3)
+
+            # 4. QUANTFUNC_H3_CAS_STRENGTH env override takes precedence over both default and qf_neural_upscaled
+            with mock.patch.dict(os.environ, {"QUANTFUNC_H3_CAS_STRENGTH": "0.5"}, clear=False):
+                (out_ov,) = nodes.VAEDecode().decode(h3_vae, samples_neural)
+                self.assertLess(float((out_ov - ref_050).abs().max().item()), 1e-6)
+                self.assertGreater(float((out_ov - edge).abs().max().item()), 1e-3)
+
+            with mock.patch.dict(os.environ, {"QUANTFUNC_H3_CAS_STRENGTH": "0.0"}, clear=False):
+                (out_zero,) = nodes.VAEDecode().decode(h3_vae, samples_plain)
+                self.assertIs(out_zero, edge)
+
+            # 5. Invalid QUANTFUNC_H3_CAS_STRENGTH raises ValueError on H3 VAE, never affects non-H3 VAE
+            for bad_env in ("not_a_float", "", "   ", "nan", "inf", "-inf", "-0.01", "1.01"):
+                with self.subTest(bad_env=bad_env):
+                    with mock.patch.dict(os.environ, {"QUANTFUNC_H3_CAS_STRENGTH": bad_env}, clear=False):
+                        with self.assertRaises(ValueError):
+                            nodes.VAEDecode().decode(h3_vae, samples_plain)
+                        (out_other,) = nodes.VAEDecode().decode(other_vae, samples_plain)
+                        self.assertIs(out_other, edge)
+
 
 class TestImageCASNegative(unittest.TestCase):
     def test_invalid_images_strength_and_chunks_rejected(self):
@@ -671,10 +780,42 @@ class TestImageCASMutations(unittest.TestCase):
             ),
             (
                 "drop_strength_blend",
-                "blended = cas0.mul_(s).add_(c, alpha=1.0 - s).clamp_(0.0, 1.0).permute(0, 2, 3, 1)",
-                "blended = cas0.clamp_(0.0, 1.0).permute(0, 2, 3, 1)",
+                "delta_y = cas_y.sub_(c).mul_(gate).mul_(s).permute(0, 2, 3, 1)",
+                "delta_y = cas_y.sub_(c).mul_(gate).permute(0, 2, 3, 1)",
                 TestImageCASCore,
                 "test_constant_invariance_anti_ringing_mid_contrast_and_chunk_parity",
+                AssertionError,
+            ),
+            (
+                "drop_coring_gate",
+                "gate = coring_t * coring_t * (3.0 - 2.0 * coring_t)",
+                "gate = torch_mod.ones_like(c)",
+                TestImageCASCore,
+                "test_constant_invariance_anti_ringing_mid_contrast_and_chunk_parity",
+                AssertionError,
+            ),
+            (
+                "drop_luma_weights_to_r_only",
+                "        x[..., 0] * _CAS_LUMA_R\n        + x[..., 1] * _CAS_LUMA_G\n        + x[..., 2] * _CAS_LUMA_B",
+                "        x[..., 0] * 1.0",
+                TestImageCASCore,
+                "test_constant_invariance_anti_ringing_mid_contrast_and_chunk_parity",
+                AssertionError,
+            ),
+            (
+                "m14_skip_apply_image_cas_on_neural_upscaled",
+                "                strength = _resolve_hook_cas_strength(samples)\n                sharpened = apply_image_cas(imgs, strength=strength)",
+                "                strength = _resolve_hook_cas_strength(samples)\n                if strength == 0.0:\n                    return res\n                sharpened = apply_image_cas(imgs, strength=strength)",
+                TestImageCASTransparentHook,
+                "test_neural_upscaled_skip_preserves_nan_guard_and_env_override",
+                AssertionError,
+            ),
+            (
+                "drop_env_strength_override",
+                "    raw = os.environ.get(_CAS_ENV_STRENGTH)",
+                "    raw = None",
+                TestImageCASTransparentHook,
+                "test_neural_upscaled_skip_preserves_nan_guard_and_env_override",
                 AssertionError,
             ),
             (
@@ -829,8 +970,8 @@ class TestImageCASMutations(unittest.TestCase):
                     out = src.replace(o, n, 1)
                     if lbl == "drop_output_clamp":
                         out = out.replace(
-                            "cas0.mul_(s).add_(c, alpha=1.0 - s).clamp_(0.0, 1.0)",
-                            "cas0.mul_(s).add_(c, alpha=1.0 - s)",
+                            "x.add_(delta_y).clamp_(0.0, 1.0)",
+                            "x.add_(delta_y)",
                             1,
                         )
                     elif lbl == "double_apply_on_repeat_install":

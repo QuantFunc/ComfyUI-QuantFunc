@@ -7,9 +7,12 @@
   - partially_load materializes lazy handle only and no retired ABI-2 quantfunc_resource_* symbol exists.
 
 Run with COMFY_ROOT and its Python environment (CPU only)."""
+import ast
+import copy
 import ctypes
 import importlib
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -866,6 +869,1035 @@ class ModelPatcherContract(unittest.TestCase):
         )
         lazy_dead._real = dead_real
         self.assertEqual(lazy_dead.end_session_if_open(), (False, True))
+
+    def test_u2_optional_host_oom_reclaim_cb_0024_compat_swallow_and_atexit_drain_order(self):
+        # 1. qf_set_host_oom_reclaim_cb MUST stay outside _CAPI_SIGNATURES (exact 25 frozen symbols for 0.0.24 compat)
+        sig_names = [name for name, _, _ in qfe._CAPI_SIGNATURES]
+        self.assertEqual(len(sig_names), 25)
+        self.assertNotIn("qf_set_host_oom_reclaim_cb", sig_names)
+
+        def _make_base_25_lib():
+            obj = types.SimpleNamespace()
+            for name, _, _ in qfe._CAPI_SIGNATURES:
+                setattr(obj, name, types.SimpleNamespace())
+            return obj
+
+        prev_ref, prev_fn, prev_atx = (
+            qfe._HOST_OOM_CB_REF,
+            qfe._HOST_OOM_CB_FN,
+            qfe._HOST_OOM_CB_ATEXIT_REGISTERED,
+        )
+        try:
+            qfe._HOST_OOM_CB_REF = None
+            qfe._HOST_OOM_CB_FN = None
+            qfe._HOST_OOM_CB_ATEXIT_REGISTERED = False
+
+            # 2. Old 0.0.24 25-symbol library binds cleanly without error or callback registration
+            atx_registered = []
+            with mock.patch.object(qfe.atexit, "register", side_effect=atx_registered.append):
+                lib25 = _make_base_25_lib()
+                self.assertIs(qfe._bind(lib25), lib25)
+                self.assertIsNone(qfe._HOST_OOM_CB_REF)
+                self.assertIsNone(qfe._HOST_OOM_CB_FN)
+                self.assertEqual(atx_registered, [])
+                self.assertFalse(qfe._HOST_OOM_CB_ATEXIT_REGISTERED)
+
+                # 2b. _register_host_oom_reclaim_cb handles non-QF_OK return and raising registrar safely
+                lib_bad_rc = _make_base_25_lib()
+                lib_bad_rc.qf_set_host_oom_reclaim_cb = lambda cb, ud: qfe.QF_ERR_INTERNAL
+                self.assertFalse(qfe._register_host_oom_reclaim_cb(lib_bad_rc))
+                self.assertIsNone(qfe._HOST_OOM_CB_FN)
+                self.assertEqual(atx_registered, [])
+
+                lib_raise = _make_base_25_lib()
+                lib_raise.qf_set_host_oom_reclaim_cb = lambda cb, ud: (_ for _ in ()).throw(RuntimeError("reg boom"))
+                self.assertFalse(qfe._register_host_oom_reclaim_cb(lib_raise))
+                self.assertIsNone(qfe._HOST_OOM_CB_FN)
+                self.assertEqual(atx_registered, [])
+
+                # 3. New 26-symbol library registers module-level CFUNCTYPE strong ref, argtypes/restype, and real atexit hook
+                qfe._HOST_OOM_CB_REF = None
+                calls = []
+
+                class _CbRegistrar:
+                    def __call__(self, cb, ud):
+                        calls.append((cb, ud, qfe._HOST_OOM_CB_REF is not None))
+                        return qfe.QF_OK
+
+                reg = _CbRegistrar()
+                lib26 = _make_base_25_lib()
+                lib26.qf_set_host_oom_reclaim_cb = reg
+                self.assertIs(qfe._bind(lib26), lib26)
+                self.assertEqual(reg.restype, ctypes.c_int)
+                self.assertEqual(reg.argtypes, [ctypes.c_void_p, ctypes.c_void_p])
+                self.assertIsNotNone(qfe._HOST_OOM_CB_REF)
+                self.assertIs(qfe._HOST_OOM_CB_FN, reg)
+                self.assertEqual(len(calls), 1)
+                self.assertIs(calls[0][0], qfe._HOST_OOM_CB_REF)
+                self.assertIsNone(calls[0][1])
+                self.assertEqual(atx_registered, [qfe._unregister_host_oom_reclaim_cb])
+                self.assertTrue(qfe._HOST_OOM_CB_ATEXIT_REGISTERED)
+
+                # Re-binding a second time must NOT double-register atexit
+                self.assertTrue(qfe._register_host_oom_reclaim_cb(lib26))
+                self.assertEqual(len(atx_registered), 1)
+
+            # 4. Callback invokes torch.cuda.empty_cache() when CUDA available, skips when unavailable/finalizing, swallows BaseException
+            emptied = []
+            with mock.patch.object(torch.cuda, "is_available", return_value=True), \
+                 mock.patch.object(torch.cuda, "empty_cache", side_effect=lambda: emptied.append(1)):
+                qfe._HOST_OOM_CB_REF(None)
+            self.assertEqual(emptied, [1])
+
+            emptied.clear()
+            with mock.patch.object(torch.cuda, "is_available", return_value=False), \
+                 mock.patch.object(torch.cuda, "empty_cache", side_effect=lambda: emptied.append(1)):
+                qfe._HOST_OOM_CB_REF(None)
+            self.assertEqual(emptied, [])
+
+            emptied.clear()
+            with mock.patch.object(sys, "is_finalizing", return_value=True), \
+                 mock.patch.object(torch.cuda, "is_available", return_value=True), \
+                 mock.patch.object(torch.cuda, "empty_cache", side_effect=lambda: emptied.append(1)):
+                qfe._HOST_OOM_CB_REF(None)
+            self.assertEqual(emptied, [])
+
+            for exc_obj in (RuntimeError("boom"), KeyboardInterrupt("ctrl-c")):
+                with mock.patch.object(torch.cuda, "is_available", return_value=True), \
+                     mock.patch.object(torch.cuda, "empty_cache", side_effect=exc_obj):
+                    # Must NOT raise across extern "C" boundary!
+                    qfe._HOST_OOM_CB_REF(None)
+
+            # 5. Unregister calls fn(None, None) BEFORE clearing _HOST_OOM_CB_REF (prevents libffi UAF during C++ drain)
+            def _verify_unregister_oracle(unreg_fn, ns):
+                log_calls = []
+
+                def _drain(cb, ud):
+                    log_calls.append((cb, ud, ns["_HOST_OOM_CB_REF"] is not None))
+                    return qfe.QF_OK
+
+                ns["_HOST_OOM_CB_REF"] = object()
+                ns["_HOST_OOM_CB_FN"] = _drain
+                unreg_fn()
+                self.assertEqual(log_calls, [(None, None, True)])
+                self.assertIsNone(ns["_HOST_OOM_CB_REF"])
+                self.assertIsNone(ns["_HOST_OOM_CB_FN"])
+
+            _verify_unregister_oracle(qfe._unregister_host_oom_reclaim_cb, qfe.__dict__)
+
+            # 6. U2 mutation arms: (a) skip fn(None, None) drain; (b) clear _HOST_OOM_CB_REF BEFORE fn(None, None)
+            eng_tree = ast.parse((Path(__file__).resolve().parents[1] / "qf_engine.py").read_text(encoding="utf-8"))
+            unreg_ast = next(
+                n for n in eng_tree.body
+                if isinstance(n, ast.FunctionDef) and n.name == "_unregister_host_oom_reclaim_cb"
+            )
+
+            # (a) Drop if fn is not None: ... drain block
+            mut_skip = copy.deepcopy(unreg_ast)
+            with_node = next(s for s in mut_skip.body if isinstance(s, ast.With))
+            orig_wlen = len(with_node.body)
+            with_node.body = [s for s in with_node.body if not isinstance(s, ast.If)]
+            self.assertEqual(len(with_node.body), orig_wlen - 1)
+            ns_skip = {"_HOST_OOM_CB_LOCK": qfe._HOST_OOM_CB_LOCK, "_HOST_OOM_CB_REF": None, "_HOST_OOM_CB_FN": None}
+            exec(compile(ast.Module(body=[mut_skip], type_ignores=[]), "mut_u2_skip", "exec"), ns_skip)
+            with self.assertRaises(AssertionError):
+                _verify_unregister_oracle(ns_skip["_unregister_host_oom_reclaim_cb"], ns_skip)
+
+            # (b) Move _HOST_OOM_CB_REF = None BEFORE if fn is not None: fn(None, None)
+            mut_invert = copy.deepcopy(unreg_ast)
+            with_inv = next(s for s in mut_invert.body if isinstance(s, ast.With))
+            if_idx = next(i for i, s in enumerate(with_inv.body) if isinstance(s, ast.If))
+            ref_clear = with_inv.body.pop()
+            with_inv.body.insert(if_idx, ref_clear)
+            ns_inv = {"_HOST_OOM_CB_LOCK": qfe._HOST_OOM_CB_LOCK, "_HOST_OOM_CB_REF": None, "_HOST_OOM_CB_FN": None}
+            exec(compile(ast.Module(body=[mut_invert], type_ignores=[]), "mut_u2_invert", "exec"), ns_inv)
+            with self.assertRaises(AssertionError):
+                _verify_unregister_oracle(ns_inv["_unregister_host_oom_reclaim_cb"], ns_inv)
+        finally:
+            qfe._HOST_OOM_CB_REF = prev_ref
+            qfe._HOST_OOM_CB_FN = prev_fn
+            qfe._HOST_OOM_CB_ATEXIT_REGISTERED = prev_atx
+
+    def test_u4_session_begin_proactive_soft_empty_cache_and_h3_cond_memory_required(self):
+        self.assertEqual(qfm._TORCH_CACHE_SOFT_EMPTY_MIN_BYTES, 256 << 20)
+        order = []
+
+        class _BeginLib:
+            def qf_xfm_session_begin(self, xfm, bpx_p, sess_p):
+                order.append("session_begin")
+                sess_p._obj.value = 0x7777
+                return qfe.QF_OK
+
+        class _FakeEng:
+            def __init__(self):
+                self.lib = _BeginLib()
+                self.xfm = ctypes.c_void_p(XFM_PTR)
+                self.current_session = None
+                self.device_id = 0
+
+            def end_session_if_open(self):
+                return (False, True)
+
+        class _SessModel(qfm.QFSessionModelMixin):
+            def __init__(self):
+                self.device = torch.device("cuda", 0)
+                self._qf = _FakeEng()
+                self._ctx_key_assigner = qfm._CtxKeyAssigner()
+                self._num_steps = 4
+                self._max_ctx_seq = 0
+                self._step_i = 0
+                self._sess_denoise = 0
+
+        m = _SessModel()
+
+        # (a) Excess cache == 256 MiB -> calls soft_empty_cache BEFORE qf_xfm_session_begin
+        with mock.patch.object(torch.cuda, "is_available", return_value=True), \
+             mock.patch.object(torch.cuda, "memory_reserved", return_value=512 << 20), \
+             mock.patch.object(torch.cuda, "memory_allocated", return_value=256 << 20), \
+             mock.patch.object(qfm, "_resolve_producer_stream_ptr", return_value=0), \
+             mock.patch.object(mm, "soft_empty_cache", side_effect=lambda: order.append("soft_empty")):
+            m._open_native_session("H3", (1, 16, 8), 0, 512, 512, {}, skip_end_if_open=True)
+        self.assertEqual(order, ["soft_empty", "session_begin"])
+
+        # (b) Excess cache == 256 MiB - 1 -> does NOT call soft_empty_cache
+        order.clear()
+        with mock.patch.object(torch.cuda, "is_available", return_value=True), \
+             mock.patch.object(torch.cuda, "memory_reserved", return_value=(512 << 20) - 1), \
+             mock.patch.object(torch.cuda, "memory_allocated", return_value=256 << 20), \
+             mock.patch.object(qfm, "_resolve_producer_stream_ptr", return_value=0), \
+             mock.patch.object(mm, "soft_empty_cache", side_effect=lambda: order.append("soft_empty")):
+            m._open_native_session("H3", (1, 16, 8), 0, 512, 512, {}, skip_end_if_open=True)
+        self.assertEqual(order, ["session_begin"])
+
+        # (c) CUDA unavailable -> does NOT call soft_empty_cache
+        order.clear()
+        with mock.patch.object(torch.cuda, "is_available", return_value=False), \
+             mock.patch.object(mm, "soft_empty_cache", side_effect=lambda: order.append("soft_empty")):
+            m._open_native_session("H3", (1, 16, 8), 0, 512, 512, {}, skip_end_if_open=True)
+        self.assertEqual(order, ["session_begin"])
+
+        # (c2) _maybe_soft_empty_torch_cache device normalization & exact device arg forwarding
+        for dev_in, want_args in (
+            (None, ()),
+            (True, ()),
+            (False, ()),
+            (-1, ()),
+            (torch.device("cpu"), ()),
+            (types.SimpleNamespace(type="mps"), ()),
+            (0, (0,)),
+            (1, (1,)),
+            (torch.device("cuda", 1), (torch.device("cuda", 1),)),
+        ):
+            with self.subTest(soft_empty_dev=dev_in):
+                seen_res, seen_alloc, emptied_c = [], [], []
+                with mock.patch.object(torch.cuda, "is_available", return_value=True), \
+                     mock.patch.object(torch.cuda, "memory_reserved", side_effect=lambda *a: (seen_res.append(a), 512 << 20)[1]), \
+                     mock.patch.object(torch.cuda, "memory_allocated", side_effect=lambda *a: (seen_alloc.append(a), 256 << 20)[1]), \
+                     mock.patch.object(mm, "soft_empty_cache", side_effect=lambda: emptied_c.append(1)):
+                    self.assertTrue(qfm._maybe_soft_empty_torch_cache(dev_in))
+                self.assertEqual(seen_res, [want_args])
+                self.assertEqual(seen_alloc, [want_args])
+                self.assertEqual(emptied_c, [1])
+
+        # (c3) Safe degradation when memory_reserved / soft_empty_cache raises or soft_empty_cache is missing
+        with mock.patch.object(torch.cuda, "is_available", return_value=True), \
+             mock.patch.object(torch.cuda, "memory_reserved", side_effect=RuntimeError("cuda stats fail")):
+            self.assertFalse(qfm._maybe_soft_empty_torch_cache(0))
+        with mock.patch.object(torch.cuda, "is_available", return_value=True), \
+             mock.patch.object(torch.cuda, "memory_reserved", return_value=512 << 20), \
+             mock.patch.object(torch.cuda, "memory_allocated", return_value=0), \
+             mock.patch.object(mm, "soft_empty_cache", None):
+            self.assertFalse(qfm._maybe_soft_empty_torch_cache(0))
+        with mock.patch.object(torch.cuda, "is_available", return_value=True), \
+             mock.patch.object(torch.cuda, "memory_reserved", return_value=512 << 20), \
+             mock.patch.object(torch.cuda, "memory_allocated", return_value=0), \
+             mock.patch.object(mm, "soft_empty_cache", side_effect=RuntimeError("empty fail")):
+            self.assertFalse(qfm._maybe_soft_empty_torch_cache(0))
+
+        # (c4) QFSessionModelMixin.extra_conds_shapes preserves super().extra_conds_shapes and skips non-tensor cross_attn
+        class _BaseWithRefs:
+            def extra_conds_shapes(self, **kwargs):
+                ref = kwargs.get("ref_latents")
+                return {"ref_latents": tuple(int(d) for d in ref.shape)} if torch.is_tensor(ref) else {}
+
+        class _MixedModel(qfm.QFSessionModelMixin, _BaseWithRefs):
+            pass
+
+        mixed = _MixedModel()
+        ref_t = torch.zeros(1, 16, 4, 4)
+        s_both = mixed.extra_conds_shapes(cross_attn=torch.zeros(1, 8, 32), ref_latents=ref_t)
+        self.assertEqual(s_both, {"ref_latents": (1, 16, 4, 4), "c_crossattn": (1, 8, 32)})
+        self.assertEqual(mixed.extra_conds_shapes(cross_attn="not_a_tensor", ref_latents=ref_t), {"ref_latents": (1, 16, 4, 4)})
+        self.assertEqual(mixed.extra_conds_shapes(cross_attn=None), {})
+
+        # (d) H3 extra_conds_shapes surfaces cross_attn, keyframes, and refs so memory_required accounts for H3 cond tokens
+        qfh3 = importlib.import_module("qf_modelpatcher_contract.qf_h3_modelpatcher")
+        import comfy.sampler_helpers as sh
+
+        h3 = qfh3.QFH3Model.__new__(qfh3.QFH3Model)
+        h3._qf = self.handle
+        h3.latent_shapes = [(1, 24, 57, 48, 84), (1, 32, 2, 208)]
+        packed_shape = [1, 1, 24 * 57 * 48 * 84 + 32 * 2 * 208]
+        cond_item = {
+            "cross_attn": torch.zeros(1, 512, 3584),
+            "minimax_keyframes": [{"latent": torch.zeros(1, 24, 1, 48, 84)}],
+            "minimax_refs": [
+                {"kind": "video_audio", "latent": torch.zeros(1, 24, 12, 48, 84), "audio_latent": torch.zeros(1, 32, 2, 64)},
+                {"kind": "image", "latent": torch.zeros(1, 24, 1, 48, 84)},
+            ],
+            "minimax_token_tags": torch.zeros(512, dtype=torch.long),
+        }
+        shapes = h3.extra_conds_shapes(**cond_item)
+        self.assertEqual(shapes["c_crossattn"], (1, 512, 3584))
+        self.assertEqual(shapes["minimax_keyframe_0"], (1, 24, 1, 48, 84))
+        self.assertEqual(shapes["minimax_ref_0_latent"], (1, 24, 12, 48, 84))
+        self.assertEqual(shapes["minimax_ref_0_audio"], (1, 32, 2, 64))
+        self.assertEqual(shapes["minimax_ref_1_latent"], (1, 24, 1, 48, 84))
+        self.assertEqual(shapes["minimax_token_tags"], (512,))
+
+        mem_empty = h3.memory_required(packed_shape, cond_shapes={})
+        mem_with_conds, min_with_conds = sh.estimate_memory(
+            types.SimpleNamespace(model=h3), packed_shape, {"positive": [cond_item]}
+        )
+        self.assertGreater(min_with_conds, mem_empty)
+        self.assertGreater(mem_with_conds, min_with_conds)
+
+        # (e) U4 mutation arms: (1) strict <= threshold breaks exact 256 MiB boundary; (2) dropping super().extra_conds_shapes loses ref_latents
+        mp_tree = ast.parse((Path(__file__).resolve().parents[1] / "qf_modelpatcher.py").read_text(encoding="utf-8"))
+        soft_ast = next(
+            n for n in mp_tree.body
+            if isinstance(n, ast.FunctionDef) and n.name == "_maybe_soft_empty_torch_cache"
+        )
+        mut_soft = copy.deepcopy(soft_ast)
+        mutated_cmp = 0
+        for node in ast.walk(mut_soft):
+            if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], ast.Lt):
+                node.ops[0] = ast.LtE()
+                mutated_cmp += 1
+        self.assertEqual(mutated_cmp, 1)
+        ns_soft = {
+            "torch": torch,
+            "comfy": sys.modules["comfy"],
+            "_normalize_cuda_device": qfm._normalize_cuda_device,
+            "_TORCH_CACHE_SOFT_EMPTY_MIN_BYTES": qfm._TORCH_CACHE_SOFT_EMPTY_MIN_BYTES,
+        }
+        ast.fix_missing_locations(mut_soft)
+        exec(compile(ast.Module(body=[mut_soft], type_ignores=[]), "mut_u4_thresh", "exec"), ns_soft)
+
+        def _u4_boundary_oracle(fn):
+            emptied_b = []
+            with mock.patch.object(torch.cuda, "is_available", return_value=True), \
+                 mock.patch.object(torch.cuda, "memory_reserved", return_value=512 << 20), \
+                 mock.patch.object(torch.cuda, "memory_allocated", return_value=256 << 20), \
+                 mock.patch.object(mm, "soft_empty_cache", side_effect=lambda: emptied_b.append(1)):
+                self.assertTrue(fn(0))
+            self.assertEqual(emptied_b, [1])
+
+        _u4_boundary_oracle(qfm._maybe_soft_empty_torch_cache)
+        with self.assertRaises(AssertionError):
+            _u4_boundary_oracle(ns_soft["_maybe_soft_empty_torch_cache"])
+
+        mixin_ast = next(n for n in mp_tree.body if isinstance(n, ast.ClassDef) and n.name == "QFSessionModelMixin")
+        ecs_ast = next(n for n in mixin_ast.body if isinstance(n, ast.FunctionDef) and n.name == "extra_conds_shapes")
+        mut_ecs = copy.deepcopy(ecs_ast)
+        # Drop `base_fn = getattr(super(), ...)` and replace `out = ...` with `out = {}`
+        mut_ecs.body = [
+            stmt for stmt in mut_ecs.body
+            if not (isinstance(stmt, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "base_fn" for t in stmt.targets))
+        ]
+        for stmt in mut_ecs.body:
+            if isinstance(stmt, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "out" for t in stmt.targets):
+                stmt.value = ast.Dict(keys=[], values=[])
+        ns_ecs = {"torch": torch}
+        ast.fix_missing_locations(mut_ecs)
+        exec(compile(ast.Module(body=[mut_ecs], type_ignores=[]), "mut_u4_super", "exec"), ns_ecs)
+
+        class _MutMixed(_BaseWithRefs):
+            extra_conds_shapes = ns_ecs["extra_conds_shapes"]
+
+        self.assertEqual(
+            mixed.extra_conds_shapes(cross_attn=torch.zeros(1, 8, 32), ref_latents=ref_t),
+            {"ref_latents": (1, 16, 4, 4), "c_crossattn": (1, 8, 32)},
+        )
+        with self.assertRaises(AssertionError):
+            self.assertEqual(
+                _MutMixed().extra_conds_shapes(cross_attn=torch.zeros(1, 8, 32), ref_latents=ref_t),
+                {"ref_latents": (1, 16, 4, 4), "c_crossattn": (1, 8, 32)},
+            )
+
+    def test_t9_hook1_outer_sample_try_finally_and_on_cleanup_states(self):
+        import comfy.patcher_extension as pe
+
+        # 1. OUTER_SAMPLE try/finally closes open session on BOTH normal return and BaseException cancel unwind
+        fake_executor = types.SimpleNamespace(
+            class_obj=types.SimpleNamespace(
+                model_patcher=self.patcher,
+                model_options={},
+            )
+        )
+
+        def _exec_normal(*_a, **_kw):
+            return "normal-out"
+
+        self.lib.session_open = True
+        self.handle.current_session = ctypes.c_void_p(0xA111)
+        self.model._qf_needs_begin = False
+        fake_executor.__call__ = _exec_normal
+
+        class _ExecCallable:
+            def __init__(self, fn):
+                self.class_obj = fake_executor.class_obj
+                self._fn = fn
+
+            def __call__(self, *args, **kwargs):
+                return self._fn(*args, **kwargs)
+
+        out = qfm.QFModelPatcher._sampling_geometry(_ExecCallable(_exec_normal), None)
+        self.assertEqual(out, "normal-out")
+        self.assertEqual(self.lib.calls, [("qf_xfm_session_end", 0xA111)])
+        self.assertIsNone(self.handle.current_session)
+        self.assertTrue(self.model._qf_needs_begin)
+        self.assertIsNone(qfm._QF_RUN_ID.get())
+        self.assertIsNone(qfm._QF_SAMPLING_GEOMETRY.get())
+
+        # Already-closed path is idempotent (0 extra session_end calls)
+        self.lib.calls.clear()
+        self.model._qf_needs_begin = False
+        out2 = qfm.QFModelPatcher._sampling_geometry(_ExecCallable(_exec_normal), None)
+        self.assertEqual(out2, "normal-out")
+        self.assertEqual(self.lib.calls, [])
+        self.assertFalse(self.model._qf_needs_begin)
+
+        # InterruptProcessingException (BaseException!) and RuntimeError both close open session & reset ContextVars
+        for exc_cls in (mm.InterruptProcessingException, RuntimeError):
+            self.lib.calls.clear()
+            self.lib.session_open = True
+            self.handle.current_session = ctypes.c_void_p(0xB222)
+            self.model._qf_needs_begin = False
+            with self.assertRaises(exc_cls):
+                qfm.QFModelPatcher._sampling_geometry(
+                    _ExecCallable(lambda *_a, **_kw: (_ for _ in ()).throw(exc_cls("abort"))),
+                    None,
+                )
+            self.assertEqual(self.lib.calls, [("qf_xfm_session_end", 0xB222)])
+            self.assertIsNone(self.handle.current_session)
+            self.assertTrue(self.model._qf_needs_begin)
+            self.assertIsNone(qfm._QF_RUN_ID.get())
+            self.assertIsNone(qfm._QF_SAMPLING_GEOMETRY.get())
+
+        # end_session_if_open raising inside finally must not break ContextVar reset
+        with mock.patch.object(self.handle, "end_session_if_open", side_effect=RuntimeError("end boom")):
+            self.assertEqual(
+                qfm.QFModelPatcher._sampling_geometry(_ExecCallable(_exec_normal), None),
+                "normal-out",
+            )
+        self.assertIsNone(qfm._QF_RUN_ID.get())
+        self.assertIsNone(qfm._QF_SAMPLING_GEOMETRY.get())
+
+        # 2. CallbacksMP.ON_CLEANUP registration on patcher + clone() + all VRAMState & guard branches
+        cbs = self.patcher.get_callbacks(pe.CallbacksMP.ON_CLEANUP, "quantfunc.on_cleanup")
+        self.assertEqual(len(cbs), 1)
+        cloned = self.patcher.clone()
+        self.assertEqual(len(cloned.get_callbacks(pe.CallbacksMP.ON_CLEANUP, "quantfunc.on_cleanup")), 1)
+
+        # Verify patcher.cleanup() closes session, releases torch scratch, and guards non-CUDA device
+        scratch_calls = []
+        self.model._release_scratch_buffers = lambda: scratch_calls.append(1)
+        self.lib.calls.clear()
+        self.lib.session_open = True
+        self.handle.current_session = ctypes.c_void_p(0xC333)
+        self.model._qf_needs_begin = False
+        self.patcher.cleanup()
+        self.assertEqual(scratch_calls, [1])
+        self.assertEqual(self.lib.calls, [("qf_xfm_session_end", 0xC333)])
+        self.assertTrue(self.model._qf_needs_begin)
+
+        # CUDA device ON_CLEANUP matrix across VRAMState + DISABLE_SMART_MEMORY
+        self.patcher.load_device = torch.device("cuda", 0)
+        try:
+            # (a) VRAMState.DISABLED -> 0 unload calls
+            self.lib.calls.clear()
+            with mock.patch.object(mm, "vram_state", mm.VRAMState.DISABLED), \
+                 mock.patch.object(mm, "DISABLE_SMART_MEMORY", False):
+                qfm.QFModelPatcher._on_cleanup(self.patcher)
+            self.assertEqual([c for c in self.lib.calls if c[0] == "qf_xfm_unload_vram"], [])
+
+            # (b) DISABLE_SMART_MEMORY=True (even under HIGH_VRAM) -> full QF_UINT64_MAX unload
+            self.lib.held = 2000
+            self.lib.calls.clear()
+            with mock.patch.object(mm, "vram_state", mm.VRAMState.HIGH_VRAM), \
+                 mock.patch.object(mm, "DISABLE_SMART_MEMORY", True):
+                qfm.QFModelPatcher._on_cleanup(self.patcher)
+            self.assertEqual(self.lib.calls, [("qf_xfm_unload_vram", XFM_PTR, qfe.QF_UINT64_MAX)])
+
+            # (c) VRAMState.NO_VRAM -> full QF_UINT64_MAX unload
+            self.lib.held = 2000
+            self.lib.calls.clear()
+            with mock.patch.object(mm, "vram_state", mm.VRAMState.NO_VRAM), \
+                 mock.patch.object(mm, "DISABLE_SMART_MEMORY", False):
+                qfm.QFModelPatcher._on_cleanup(self.patcher)
+            self.assertEqual(self.lib.calls, [("qf_xfm_unload_vram", XFM_PTR, qfe.QF_UINT64_MAX)])
+
+            # (d) VRAMState.HIGH_VRAM -> weights stay warm (0 unload calls)
+            self.lib.held = 2000
+            self.lib.calls.clear()
+            with mock.patch.object(mm, "vram_state", mm.VRAMState.HIGH_VRAM), \
+                 mock.patch.object(mm, "DISABLE_SMART_MEMORY", False):
+                qfm.QFModelPatcher._on_cleanup(self.patcher)
+            self.assertEqual(self.lib.calls, [])
+
+            # (e) VRAMState.NORMAL_VRAM / LOW_VRAM: free >= min_inf -> 0 unloads; free < min_inf -> exact shortfall
+            for st in (mm.VRAMState.NORMAL_VRAM, mm.VRAMState.LOW_VRAM):
+                self.lib.held = 2000
+                self.lib.calls.clear()
+                with mock.patch.object(mm, "vram_state", st), \
+                     mock.patch.object(mm, "DISABLE_SMART_MEMORY", False), \
+                     mock.patch.object(mm, "minimum_inference_memory", return_value=1200 * MIB), \
+                     mock.patch.object(mm, "get_free_memory", return_value=1500 * MIB):
+                    qfm.QFModelPatcher._on_cleanup(self.patcher)
+                self.assertEqual(self.lib.calls, [])
+
+                with mock.patch.object(mm, "vram_state", st), \
+                     mock.patch.object(mm, "DISABLE_SMART_MEMORY", False), \
+                     mock.patch.object(mm, "minimum_inference_memory", return_value=1200 * MIB), \
+                     mock.patch.object(mm, "get_free_memory", return_value=700 * MIB):
+                    qfm.QFModelPatcher._on_cleanup(self.patcher)
+                self.assertEqual(self.lib.calls, [("qf_xfm_unload_vram", XFM_PTR, 500 * MIB)])
+                self.lib.calls.clear()
+        finally:
+            self.patcher.load_device = torch.device("cpu")
+
+        # 3. Mutation arm: removing finally session close in _sampling_geometry leaks open session on normal exit
+        mp_tree = ast.parse((Path(__file__).resolve().parents[1] / "qf_modelpatcher.py").read_text(encoding="utf-8"))
+        patcher_cls_ast = next(n for n in mp_tree.body if isinstance(n, ast.ClassDef) and n.name == "QFModelPatcher")
+        sg_ast = next(n for n in patcher_cls_ast.body if isinstance(n, ast.FunctionDef) and n.name == "_sampling_geometry")
+        mut_sg = copy.deepcopy(sg_ast)
+        outer_try = next(s for s in mut_sg.body if isinstance(s, ast.Try))
+        outer_try.finalbody = outer_try.finalbody[0].finalbody  # drop session close, keep only ContextVar resets
+        ns_sg = dict(qfm.__dict__)
+        ast.fix_missing_locations(mut_sg)
+        exec(compile(ast.Module(body=[mut_sg], type_ignores=[]), "mut_sg", "exec"), ns_sg)
+        self.lib.calls.clear()
+        self.lib.session_open = True
+        self.handle.current_session = ctypes.c_void_p(0xD444)
+        self.assertEqual(ns_sg["_sampling_geometry"](_ExecCallable(_exec_normal), None), "normal-out")
+        self.assertEqual(self.lib.calls, [])  # leaked!
+        self.assertIsNotNone(self.handle.current_session)
+
+    def test_t9_hook2_partially_unload_idle_close_busy_retain_and_detach(self):
+        # 1. Idle open session: partially_unload closes session BEFORE unload_vram and sets _qf_needs_begin = True
+        self.lib.calls.clear()
+        self.lib.held = 1536
+        self.lib.session_open = True
+        self.handle.current_session = ctypes.c_void_p(0xE111)
+        self.model._qf_needs_begin = False
+        freed = self.patcher.partially_unload(self.patcher.offload_device, 500)
+        self.assertEqual(freed, 500)
+        self.assertEqual(
+            self.lib.calls,
+            [("qf_xfm_session_end", 0xE111), ("qf_xfm_unload_vram", XFM_PTR, 500)],
+        )
+        self.assertIsNone(self.handle.current_session)
+        self.assertTrue(self.model._qf_needs_begin)
+
+        # 2. Refused/busy session_end: current_session pointer MUST be preserved & unload returns 0 gracefully
+        self.lib.calls.clear()
+        self.lib.session_open = True
+        self.handle.current_session = ctypes.c_void_p(0xE222)
+        self.model._qf_needs_begin = False
+        orig_end = self.lib.qf_xfm_session_end
+        try:
+            self.lib.qf_xfm_session_end = lambda sess: (
+                self.lib.calls.append(("qf_xfm_session_end", sess.value)),
+                qfe.QF_ERR_BUSY,
+            )[1]
+            freed_busy = self.patcher.partially_unload(self.patcher.offload_device, 500)
+        finally:
+            self.lib.qf_xfm_session_end = orig_end
+        self.assertEqual(freed_busy, 0)
+        self.assertIsNotNone(self.handle.current_session)
+        self.assertEqual(self.handle.current_session.value, 0xE222)
+        self.assertFalse(self.model._qf_needs_begin)
+
+        # 3. math.inf maps to QF_UINT64_MAX; -math.inf maps cleanly to want=0 (0 unload_vram calls)
+        self.lib.session_open = False
+        self.handle.current_session = None
+        self.lib.held = 1234
+        self.lib.calls.clear()
+        self.assertEqual(self.patcher.partially_unload(self.patcher.offload_device, -math.inf), 0)
+        self.assertEqual(self.lib.calls, [])
+        self.assertEqual(self.patcher.partially_unload(self.patcher.offload_device, math.inf), 1234)
+        self.assertEqual(self.lib.calls, [("qf_xfm_unload_vram", XFM_PTR, qfe.QF_UINT64_MAX)])
+
+        # 4. detach(False) keeps VRAM & scratch; detach(True) closes open session, unloads all, releases scratch
+        scratch_calls = []
+        self.model._release_scratch_buffers = lambda: scratch_calls.append(1)
+        self.lib.held = 900
+        self.lib.calls.clear()
+        self.patcher.detach(unpatch_all=False)
+        self.assertEqual(self.lib.calls, [])
+        self.assertEqual(scratch_calls, [])
+
+        self.lib.session_open = True
+        self.handle.current_session = ctypes.c_void_p(0xE333)
+        self.model._qf_needs_begin = False
+        self.patcher.detach(unpatch_all=True)
+        self.assertEqual(scratch_calls, [1])
+        self.assertTrue(self.model._qf_needs_begin)
+        self.assertEqual(
+            self.lib.calls,
+            [("qf_xfm_session_end", 0xE333), ("qf_xfm_unload_vram", XFM_PTR, qfe.QF_UINT64_MAX)],
+        )
+
+        # 5. Mutation arm: omit end_session_if_open() in partially_unload -> idle open session triggers QF_ERR_BUSY (freed=0)
+        mp_tree = ast.parse((Path(__file__).resolve().parents[1] / "qf_modelpatcher.py").read_text(encoding="utf-8"))
+        patcher_cls_ast = next(n for n in mp_tree.body if isinstance(n, ast.ClassDef) and n.name == "QFModelPatcher")
+        pu_ast = next(n for n in patcher_cls_ast.body if isinstance(n, ast.FunctionDef) and n.name == "partially_unload")
+        mut_pu = copy.deepcopy(pu_ast)
+        for node in ast.walk(mut_pu):
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "end_fn" for t in node.targets):
+                node.value = ast.Constant(value=None)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "super" and not node.args:
+                node.args = [ast.Name(id="_QFModelPatcherBase", ctx=ast.Load()), ast.Name(id="self", ctx=ast.Load())]
+        ns_pu = dict(qfm.__dict__)
+        ns_pu["_QFModelPatcherBase"] = qfm.QFModelPatcher
+        ast.fix_missing_locations(mut_pu)
+        exec(compile(ast.Module(body=[mut_pu], type_ignores=[]), "mut_pu", "exec"), ns_pu)
+        self.lib.held = 500
+        self.lib.session_open = True
+        self.handle.current_session = ctypes.c_void_p(0xE444)
+        self.assertEqual(ns_pu["partially_unload"](self.patcher, self.patcher.offload_device, 500), 0)
+        self.handle.current_session = None
+
+    def test_t9_hook3_is_clone_and_engine_identity_across_build_cycles(self):
+        plugin = _load_plugin_module()
+        # 1. Distinct family_build models sharing canonical recipe_key (before ensure(), after ensure(), across so change)
+        h_shared = qfe.QFEngineHandle(self.lib, ctypes.c_void_p(XFM_PTR), capacity_bytes=4096)
+        so_state = [None]
+        deps = {
+            "get_engine": lambda w, create_cfg=None, device_id=0, api_key=None: (h_shared, (so_state[0], w, device_id)),
+            "bind_pipeline_model": lambda *a: None,
+            "read_auth": lambda k=None: ("", ""),
+            "recipe_key": plugin._canonical_recipe_key,
+        }
+        with mock.patch.object(qfm, "current_torch_device", return_value=(torch.device("cpu"), 0)):
+            p_run1 = qfm.family_build(
+                deps, "/w/model.safetensors", {"model_arch": "krea2"},
+                lambda cfg: types.SimpleNamespace(**cfg), {}, lambda mc, eng, dev: _ColdTorchModel(eng),
+                "run1",
+            )([])
+            so_state[0] = "/path/to/libquantfunc.so"
+            p_run2 = qfm.family_build(
+                deps, "/w/model.safetensors", {"model_arch": "krea2"},
+                lambda cfg: types.SimpleNamespace(**cfg), {}, lambda mc, eng, dev: _ColdTorchModel(eng),
+                "run2",
+            )([{"path": "lora.safetensors", "scale": 1.0}])
+            p_diff = qfm.family_build(
+                deps, "/w/other.safetensors", {"model_arch": "krea2"},
+                lambda cfg: types.SimpleNamespace(**cfg), {}, lambda mc, eng, dev: _ColdTorchModel(eng),
+                "diff",
+            )([])
+
+        # Both unmaterialized: still clones via canonical recipe_key (independent of loaded_so_path)
+        self.assertTrue(p_run1.is_clone(p_run2))
+        self.assertTrue(p_run2.is_clone(p_run1))
+        self.assertFalse(p_run1.is_clone(p_diff))
+
+        # Materialize Run #1 only -> still clones!
+        p_run1.model._qf.ensure()
+        self.assertTrue(p_run1.is_clone(p_run2))
+        self.assertTrue(p_run2.is_clone(p_run1))
+
+        # After destroy(): _engine_identity() is idempotently None & is_clone returns False
+        h_shared.destroy()
+        self.assertIsNone(p_run1._engine_identity())
+        self.assertIsNone(p_run1._engine_identity())
+        self.assertFalse(p_run1.is_clone(p_run2))
+
+        # 2. Manual QFLazyEngine without recipe_key
+        h_a = qfe.QFEngineHandle(self.lib, ctypes.c_void_p(0x501), capacity_bytes=1024)
+        h_b = qfe.QFEngineHandle(self.lib, ctypes.c_void_p(0x502), capacity_bytes=1024)
+        pa = qfm.QFModelPatcher(_ColdTorchModel(qfm.QFLazyEngine(lambda: (h_a, ("a",)))),
+                                torch.device("cpu"), torch.device("cpu"))
+        pa_same = qfm.QFModelPatcher(_ColdTorchModel(qfm.QFLazyEngine(lambda: (h_a, ("a",)))),
+                                     torch.device("cpu"), torch.device("cpu"))
+        pb = qfm.QFModelPatcher(_ColdTorchModel(qfm.QFLazyEngine(lambda: (h_b, ("b",)))),
+                                torch.device("cpu"), torch.device("cpu"))
+        # Unmaterialized without recipe_key -> None != None -> False (but clone() shares model -> True)
+        self.assertFalse(pa.is_clone(pa_same))
+        self.assertTrue(pa.is_clone(pa.clone()))
+        self.assertFalse(pa.is_clone(types.SimpleNamespace(model=object())))
+        # Materialized -> pointer equality determines clone identity
+        pa.model._qf.ensure()
+        pa_same.model._qf.ensure()
+        pb.model._qf.ensure()
+        self.assertTrue(pa.is_clone(pa_same))
+        self.assertFalse(pa.is_clone(pb))
+        h_a.destroy()
+        self.assertFalse(pa.is_clone(pa_same))
+
+        # 3. Mutation arm: removing _engine_identity fallback from QFModelPatcher.is_clone -> distinct run1/run2 return False
+        p_m1 = qfm.family_build(
+            deps, "/w/mut.safetensors", {"model_arch": "krea2"},
+            lambda cfg: types.SimpleNamespace(**cfg), {}, lambda mc, eng, dev: _ColdTorchModel(eng), "m1",
+        )([])
+        p_m2 = qfm.family_build(
+            deps, "/w/mut.safetensors", {"model_arch": "krea2"},
+            lambda cfg: types.SimpleNamespace(**cfg), {}, lambda mc, eng, dev: _ColdTorchModel(eng), "m2",
+        )([])
+        self.assertTrue(p_m1.is_clone(p_m2))
+        with mock.patch.object(qfm.QFModelPatcher, "is_clone", comfy.model_patcher.ModelPatcher.is_clone):
+            self.assertFalse(p_m1.is_clone(p_m2))
+
+        # 4. End-to-end __init__._register_families() auto-injects canonical recipe_key into all 6 family modules
+        seen_deps = []
+        orig_builders = dict(plugin._FAMILY_BUILDERS)
+        orig_matchers = list(plugin._FAMILY_MATCHERS)
+        try:
+            _orig_import_mod = importlib.import_module
+
+            def _fake_import_mod(name, pkg=None):
+                mod_name = name.lstrip(".")
+                real_mod = _orig_import_mod(f"{plugin.__name__}.{mod_name}")
+                return types.SimpleNamespace(
+                    FAMILY=real_mod.FAMILY,
+                    matches=real_mod.matches,
+                    register=lambda d, r=real_mod.register: (seen_deps.append(dict(d)), r(d))[1],
+                )
+
+            with mock.patch.object(importlib, "import_module", side_effect=_fake_import_mod):
+                plugin._FAMILY_BUILDERS.clear()
+                plugin._FAMILY_MATCHERS.clear()
+                plugin._register_families()
+            self.assertEqual(len(seen_deps), len(plugin._FAMILY_MODULES))
+            for d in seen_deps:
+                self.assertIs(d.get("recipe_key"), plugin._canonical_recipe_key)
+
+            bundle_dir_krea = str(Path(__file__).resolve().parents[1] / "configs" / "krea2-turbo-int4")
+            builder_krea = plugin._FAMILY_BUILDERS["krea2"]
+            p_end1 = builder_krea(transformer1_path="/w/e2e_krea2.safetensors", bundle_dir=bundle_dir_krea, pinned_memory=False)
+            p_end2 = builder_krea(transformer1_path="/w/e2e_krea2.safetensors", bundle_dir=bundle_dir_krea, pinned_memory=False)
+            self.assertTrue(p_end1.is_clone(p_end2))
+            self.assertIsNotNone(p_end1.model._qf._recipe_key)
+            self.assertEqual(p_end1.model._qf._recipe_key[0], "/w/e2e_krea2.safetensors")
+        finally:
+            plugin._FAMILY_BUILDERS.clear()
+            plugin._FAMILY_BUILDERS.update(orig_builders)
+            plugin._FAMILY_MATCHERS.clear()
+            plugin._FAMILY_MATCHERS.extend(orig_matchers)
+
+    def test_t9_hook4_cancel_callback_abi_atexit_env_sync_and_step_unwind(self):
+        qf_capi = importlib.import_module("qf_modelpatcher_contract.qf_capi")
+
+        # 1. qf_capi stays frozen (25/35, no QF_ERR_CANCELLED); qfe exposes QF_ERR_CANCELLED = 9
+        self.assertEqual(len(qf_capi._CAPI_SIGNATURES), 25)
+        self.assertEqual(len(qf_capi.__all__), 35)
+        self.assertFalse(hasattr(qf_capi, "QF_ERR_CANCELLED"))
+        self.assertEqual(qfe.QF_ERR_CANCELLED, 9)
+
+        prev_ref = qfe._CANCEL_CB_REF
+        prev_fn = qfe._CANCEL_CB_FN
+        prev_atx = qfe._CANCEL_CB_ATEXIT_REGISTERED
+        prev_env = os.environ.get(qfe._ENV_HOST_RESERVED_VRAM_MB)
+        prev_int = mm.processing_interrupted()
+        try:
+            qfe._CANCEL_CB_REF = None
+            qfe._CANCEL_CB_FN = None
+            qfe._CANCEL_CB_ATEXIT_REGISTERED = False
+
+            # 2. 25/37-symbol engines without qf_set_cancel_cb bind cleanly returning False
+            atx_calls = []
+            with mock.patch.object(qfe.atexit, "register", side_effect=atx_calls.append):
+                lib25 = types.SimpleNamespace(**{
+                    n: (lambda *_a, **_k: qfe.QF_OK) for n, _, _ in qfe._CAPI_SIGNATURES
+                })
+                lib25.qf_last_error = lambda: b""
+                self.assertIs(qfe._bind(lib25), lib25)
+                self.assertFalse(qfe._register_cancel_cb(lib25))
+                self.assertIsNone(qfe._CANCEL_CB_REF)
+                self.assertEqual(atx_calls, [])
+
+                # Failing / raising qf_set_cancel_cb returns False safely
+                lib_bad = types.SimpleNamespace(**vars(lib25))
+                lib_bad.qf_set_cancel_cb = lambda cb, ud: qfe.QF_ERR_INTERNAL
+                self.assertFalse(qfe._register_cancel_cb(lib_bad))
+                lib_exc = types.SimpleNamespace(**vars(lib25))
+                lib_exc.qf_set_cancel_cb = lambda cb, ud: (_ for _ in ()).throw(RuntimeError("boom"))
+                self.assertFalse(qfe._register_cancel_cb(lib_exc))
+
+                # 38-symbol engine binds qf_set_cancel_cb, stores CFUNCTYPE strong ref, and registers atexit once
+                reg_calls = []
+
+                class _CancelReg:
+                    def __call__(self, cb, ud):
+                        reg_calls.append((cb, ud, qfe._CANCEL_CB_REF is not None))
+                        return qfe.QF_OK
+
+                cancel_reg = _CancelReg()
+                lib38 = types.SimpleNamespace(**vars(lib25))
+                lib38.qf_set_cancel_cb = cancel_reg
+                self.assertIs(qfe._bind(lib38), lib38)
+                self.assertEqual(cancel_reg.restype, ctypes.c_int)
+                self.assertEqual(cancel_reg.argtypes, [ctypes.c_void_p, ctypes.c_void_p])
+                self.assertIsNotNone(qfe._CANCEL_CB_REF)
+                self.assertIs(qfe._CANCEL_CB_FN, cancel_reg)
+                self.assertEqual(len(reg_calls), 1)
+                self.assertEqual(atx_calls, [qfe._unregister_cancel_cb])
+                self.assertTrue(qfe._register_cancel_cb(lib38))
+                self.assertEqual(len(atx_calls), 1)
+
+            # 3. Trampoline polls mm.processing_interrupted() & swallows BaseException / finalizing
+            mm.interrupt_current_processing(False)
+            self.assertEqual(qfe._CANCEL_CB_REF(None), 0)
+            mm.interrupt_current_processing(True)
+            self.assertEqual(qfe._CANCEL_CB_REF(None), 1)
+            mm.interrupt_current_processing(False)
+
+            with mock.patch.object(sys, "is_finalizing", return_value=True), \
+                 mock.patch.object(mm, "processing_interrupted", return_value=True):
+                self.assertEqual(qfe._CANCEL_CB_REF(None), 0)
+            for err_obj in (RuntimeError("boom"), KeyboardInterrupt("abort")):
+                with mock.patch.object(mm, "processing_interrupted", side_effect=err_obj):
+                    self.assertEqual(qfe._CANCEL_CB_REF(None), 0)
+
+            # 4. _unregister_cancel_cb drain order + AST mutations (skip drain OR clear before drain -> RED)
+            def _verify_cancel_drain(unreg_fn, ns):
+                drain_log = []
+
+                def _drain(cb, ud):
+                    drain_log.append((cb, ud, ns["_CANCEL_CB_REF"] is not None))
+                    return qfe.QF_OK
+
+                ns["_CANCEL_CB_REF"] = object()
+                ns["_CANCEL_CB_FN"] = _drain
+                unreg_fn()
+                self.assertEqual(drain_log, [(None, None, True)])
+                self.assertIsNone(ns["_CANCEL_CB_REF"])
+                self.assertIsNone(ns["_CANCEL_CB_FN"])
+
+            _verify_cancel_drain(qfe._unregister_cancel_cb, qfe.__dict__)
+            eng_tree = ast.parse((Path(__file__).resolve().parents[1] / "qf_engine.py").read_text(encoding="utf-8"))
+            unreg_ast = next(
+                n for n in eng_tree.body if isinstance(n, ast.FunctionDef) and n.name == "_unregister_cancel_cb"
+            )
+            mut_skip = copy.deepcopy(unreg_ast)
+            w_skip = next(s for s in mut_skip.body if isinstance(s, ast.With))
+            w_skip.body = [s for s in w_skip.body if not isinstance(s, ast.If)]
+            ns_skip = {"_CANCEL_CB_LOCK": qfe._CANCEL_CB_LOCK, "_CANCEL_CB_REF": None, "_CANCEL_CB_FN": None}
+            exec(compile(ast.Module(body=[mut_skip], type_ignores=[]), "mut_cancel_skip", "exec"), ns_skip)
+            with self.assertRaises(AssertionError):
+                _verify_cancel_drain(ns_skip["_unregister_cancel_cb"], ns_skip)
+
+            mut_inv = copy.deepcopy(unreg_ast)
+            w_inv = next(s for s in mut_inv.body if isinstance(s, ast.With))
+            if_i = next(i for i, s in enumerate(w_inv.body) if isinstance(s, ast.If))
+            w_inv.body.insert(if_i, w_inv.body.pop())
+            ns_inv = {"_CANCEL_CB_LOCK": qfe._CANCEL_CB_LOCK, "_CANCEL_CB_REF": None, "_CANCEL_CB_FN": None}
+            exec(compile(ast.Module(body=[mut_inv], type_ignores=[]), "mut_cancel_inv", "exec"), ns_inv)
+            with self.assertRaises(AssertionError):
+                _verify_cancel_drain(ns_inv["_unregister_cancel_cb"], ns_inv)
+
+            # 3b. sys.modules["comfy"] fallback branch (when "comfy.model_management" is absent from sys.modules)
+            saved_cmm = sys.modules.pop("comfy.model_management", None)
+            try:
+                mm.interrupt_current_processing(True)
+                self.assertEqual(qfe._cancel_poll_trampoline(None), 1)
+                mm.interrupt_current_processing(False)
+                self.assertEqual(qfe._cancel_poll_trampoline(None), 0)
+                os.environ.pop(qfe._ENV_HOST_RESERVED_VRAM_MB, None)
+                with mock.patch.object(mm, "extra_reserved_memory", return_value=256 * MIB):
+                    self.assertTrue(qfe._sync_host_reserved_vram_env())
+                    self.assertEqual(os.environ[qfe._ENV_HOST_RESERVED_VRAM_MB], "256")
+            finally:
+                if saved_cmm is not None:
+                    sys.modules["comfy.model_management"] = saved_cmm
+
+            # 5. _sync_host_reserved_vram_env sync + user override + guards + 3 native call sites + mutations
+            os.environ.pop(qfe._ENV_HOST_RESERVED_VRAM_MB, None)
+            with mock.patch.object(mm, "extra_reserved_memory", return_value=858993459.2):
+                self.assertTrue(qfe._sync_host_reserved_vram_env())
+                self.assertEqual(os.environ[qfe._ENV_HOST_RESERVED_VRAM_MB], str(int(858993459.2) >> 20))
+            os.environ[qfe._ENV_HOST_RESERVED_VRAM_MB] = "0"
+            with mock.patch.object(mm, "extra_reserved_memory", return_value=600 * MIB):
+                self.assertFalse(qfe._sync_host_reserved_vram_env())
+                self.assertEqual(os.environ[qfe._ENV_HOST_RESERVED_VRAM_MB], "0")
+            os.environ.pop(qfe._ENV_HOST_RESERVED_VRAM_MB, None)
+            with mock.patch.object(mm, "extra_reserved_memory", side_effect=RuntimeError("oom query failed")):
+                self.assertFalse(qfe._sync_host_reserved_vram_env())
+                self.assertNotIn(qfe._ENV_HOST_RESERVED_VRAM_MB, os.environ)
+            for bad_val in (True, -1, float("nan"), float("inf"), "600"):
+                os.environ.pop(qfe._ENV_HOST_RESERVED_VRAM_MB, None)
+                with mock.patch.object(mm, "extra_reserved_memory", return_value=bad_val):
+                    self.assertFalse(qfe._sync_host_reserved_vram_env())
+                    self.assertNotIn(qfe._ENV_HOST_RESERVED_VRAM_MB, os.environ)
+
+            # 5b. Verify load_lib(), create_transformer(), and _open_native_session() all sync BEFORE native call (+ mutations)
+            with mock.patch.object(mm, "extra_reserved_memory", return_value=512 * MIB):
+                # Site 1: qfe.load_lib()
+                os.environ.pop(qfe._ENV_HOST_RESERVED_VRAM_MB, None)
+                prev_lib = qfe._LIB
+                try:
+                    qfe._LIB = object()
+                    self.assertIs(qfe.load_lib(), qfe._LIB)
+                    self.assertEqual(os.environ.get(qfe._ENV_HOST_RESERVED_VRAM_MB), "512")
+                finally:
+                    qfe._LIB = prev_lib
+
+                # Mutation site 1: drop _sync_host_reserved_vram_env in load_lib
+                load_ast = next(n for n in eng_tree.body if isinstance(n, ast.FunctionDef) and n.name == "load_lib")
+                mut_load = copy.deepcopy(load_ast)
+                mut_load.body = [
+                    s for s in mut_load.body
+                    if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Call)
+                            and isinstance(s.value.func, ast.Name) and s.value.func.id == "_sync_host_reserved_vram_env")
+                ]
+                ns_load = dict(qfe.__dict__)
+                ns_load["_LIB"] = object()
+                ast.fix_missing_locations(mut_load)
+                exec(compile(ast.Module(body=[mut_load], type_ignores=[]), "mut_load", "exec"), ns_load)
+                os.environ.pop(qfe._ENV_HOST_RESERVED_VRAM_MB, None)
+                ns_load["load_lib"]()
+                self.assertNotIn(qfe._ENV_HOST_RESERVED_VRAM_MB, os.environ)
+
+                # Site 2: qfe.create_transformer()
+                os.environ.pop(qfe._ENV_HOST_RESERVED_VRAM_MB, None)
+                seen_env_create = []
+
+                class _CreateLib:
+                    def qf_xfm_create(self, _p, handle_p):
+                        seen_env_create.append(os.environ.get(qfe._ENV_HOST_RESERVED_VRAM_MB))
+                        handle_p._obj.value = 0x7777
+                        return qfe.QF_OK
+
+                    def qf_last_error(self):
+                        return b""
+
+                p_create = qfe.QFXfmCreateParams(struct_size=ctypes.sizeof(qfe.QFXfmCreateParams))
+                qfe.create_transformer(_CreateLib(), create_params=p_create)
+                self.assertEqual(seen_env_create, ["512"])
+
+                # Mutation site 2: drop _sync_host_reserved_vram_env in create_transformer
+                ct_ast = next(n for n in eng_tree.body if isinstance(n, ast.FunctionDef) and n.name == "create_transformer")
+                mut_ct = copy.deepcopy(ct_ast)
+                mut_ct.body = [
+                    s for s in mut_ct.body
+                    if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Call)
+                            and isinstance(s.value.func, ast.Name) and s.value.func.id == "_sync_host_reserved_vram_env")
+                ]
+                ns_ct = dict(qfe.__dict__)
+                ast.fix_missing_locations(mut_ct)
+                exec(compile(ast.Module(body=[mut_ct], type_ignores=[]), "mut_ct", "exec"), ns_ct)
+                os.environ.pop(qfe._ENV_HOST_RESERVED_VRAM_MB, None)
+                seen_env_create.clear()
+                ns_ct["create_transformer"](_CreateLib(), create_params=p_create)
+                self.assertEqual(seen_env_create, [None])
+
+                # Site 3: qfm.QFSessionModelMixin._open_native_session()
+                os.environ.pop(qfe._ENV_HOST_RESERVED_VRAM_MB, None)
+                seen_env_begin = []
+
+                class _BeginSyncLib:
+                    def qf_xfm_session_begin(self, _xfm, _bpx, sess_p):
+                        seen_env_begin.append(os.environ.get(qfe._ENV_HOST_RESERVED_VRAM_MB))
+                        sess_p._obj.value = 0x8888
+                        return qfe.QF_OK
+
+                    def qf_xfm_session_end(self, _sess):
+                        return qfe.QF_OK
+
+                    def qf_last_error(self):
+                        return b""
+
+                m_sync = _ColdTorchModel(qfe.QFEngineHandle(_BeginSyncLib(), ctypes.c_void_p(XFM_PTR), capacity_bytes=1024))
+                m_sync._ctx_key_assigner = qfm._CtxKeyAssigner()
+                m_sync._num_steps = 1
+                m_sync._open_native_session("SYNC", (1, 1, 1), qfe.QF_DTYPE_FP16, 64, 64, {}, skip_end_if_open=True)
+                self.assertEqual(seen_env_begin, ["512"])
+
+                # Mutation site 3: drop _sync_host_reserved_vram_env in _open_native_session
+                mp_tree_sync = ast.parse((Path(__file__).resolve().parents[1] / "qf_modelpatcher.py").read_text(encoding="utf-8"))
+                mixin_sync = next(n for n in mp_tree_sync.body if isinstance(n, ast.ClassDef) and n.name == "QFSessionModelMixin")
+                ons_ast = next(n for n in mixin_sync.body if isinstance(n, ast.FunctionDef) and n.name == "_open_native_session")
+                mut_ons = copy.deepcopy(ons_ast)
+                for node in ast.walk(mut_ons):
+                    if (isinstance(node, ast.Assign)
+                            and any(isinstance(t, ast.Name) and t.id == "sync_fn" for t in node.targets)):
+                        node.value = ast.Constant(value=None)
+                ns_ons = dict(qfm.__dict__)
+                ast.fix_missing_locations(mut_ons)
+                exec(compile(ast.Module(body=[mut_ons], type_ignores=[]), "mut_ons", "exec"), ns_ons)
+                os.environ.pop(qfe._ENV_HOST_RESERVED_VRAM_MB, None)
+                seen_env_begin.clear()
+                ns_ons["_open_native_session"](m_sync, "SYNC", (1, 1, 1), qfe.QF_DTYPE_FP16, 64, 64, {}, skip_end_if_open=True)
+                self.assertEqual(seen_env_begin, [None])
+
+            # 6. _call_denoise_step & _call_denoise_step_av turn QF_ERR_CANCELLED -> InterruptProcessingException
+            #    and close open session + set _qf_needs_begin = True (tested both with flag True & False)
+            class _CancelLib:
+                def __init__(self):
+                    self.ended = []
+
+                def qf_xfm_step(self, sess, _p):
+                    return qfe.QF_ERR_CANCELLED
+
+                def qf_xfm_step_av(self, sess, _mp):
+                    return qfe.QF_ERR_CANCELLED
+
+                def qf_xfm_session_end(self, sess):
+                    self.ended.append(sess.value)
+                    return qfe.QF_OK
+
+                def qf_last_error(self):
+                    return b"cancelled"
+
+            for method_name, struct_arg in (
+                ("_call_denoise_step", qfe.QFStepParams()),
+                ("_call_denoise_step_av", qfe.QFStepAvParams()),
+            ):
+                for flag_init in (True, False):
+                    clib = _CancelLib()
+                    eng = qfe.QFEngineHandle(clib, ctypes.c_void_p(XFM_PTR), capacity_bytes=1024)
+                    m = _ColdTorchModel(eng)
+                    m._qf_needs_begin = False
+                    eng.current_session = ctypes.c_void_p(0xF111)
+                    mm.interrupt_current_processing(flag_init)
+                    with self.assertRaises(mm.InterruptProcessingException):
+                        getattr(m, method_name)(struct_arg, "TEST")
+                    self.assertEqual(clib.ended, [0xF111])
+                    self.assertIsNone(eng.current_session)
+                    self.assertTrue(m._qf_needs_begin)
+                    self.assertFalse(mm.processing_interrupted())
+
+            # Mutation arms: strip QF_ERR_CANCELLED branch in BOTH _call_denoise_step & _call_denoise_step_av -> RuntimeError
+            mp_tree = ast.parse((Path(__file__).resolve().parents[1] / "qf_modelpatcher.py").read_text(encoding="utf-8"))
+            mixin_ast = next(n for n in mp_tree.body if isinstance(n, ast.ClassDef) and n.name == "QFSessionModelMixin")
+            for step_meth, struct_arg in (
+                ("_call_denoise_step", qfe.QFStepParams()),
+                ("_call_denoise_step_av", qfe.QFStepAvParams()),
+            ):
+                step_ast = next(n for n in mixin_ast.body if isinstance(n, ast.FunctionDef) and n.name == step_meth)
+                mut_step = copy.deepcopy(step_ast)
+                for node in ast.walk(mut_step):
+                    if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "cancel_code" for t in node.targets):
+                        node.value = ast.Constant(value=None)
+                ns_step = dict(qfm.__dict__)
+                ast.fix_missing_locations(mut_step)
+                exec(compile(ast.Module(body=[mut_step], type_ignores=[]), f"mut_{step_meth}", "exec"), ns_step)
+                clib_mut = _CancelLib()
+                eng_mut = qfe.QFEngineHandle(clib_mut, ctypes.c_void_p(XFM_PTR), capacity_bytes=1024)
+                m_mut = _ColdTorchModel(eng_mut)
+                eng_mut.current_session = ctypes.c_void_p(0xF222)
+                with self.assertRaises(RuntimeError):
+                    ns_step[step_meth](m_mut, struct_arg, "MUT")
+        finally:
+            qfe._CANCEL_CB_REF = prev_ref
+            qfe._CANCEL_CB_FN = prev_fn
+            qfe._CANCEL_CB_ATEXIT_REGISTERED = prev_atx
+            mm.interrupt_current_processing(prev_int)
+            if prev_env is None:
+                os.environ.pop(qfe._ENV_HOST_RESERVED_VRAM_MB, None)
+            else:
+                os.environ[qfe._ENV_HOST_RESERVED_VRAM_MB] = prev_env
 
 
 if __name__ == "__main__":

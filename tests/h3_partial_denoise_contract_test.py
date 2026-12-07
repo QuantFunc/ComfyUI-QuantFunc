@@ -468,13 +468,18 @@ except ImportError:
                                 video_latent_t=lambda fc: 2 if fc <= 5 else ((fc - 5) // 17) * 5 + 2)
 _h3_namespace["_h3_nodes"] = lambda: _H3_NODES
 _h3_namespace["_H3_PATCH"] = (1, 2, 2)
-_h3_namespace["_h3_frames_from_latent_t"] = _module_function(H3_SOURCE, "_h3_frames_from_latent_t", _h3_namespace)
+_h3_namespace["_H3_PAYLOAD_COND_CACHE"] = {}
+for _h3_fn in ("_h3_frames_from_latent_t", "_validate_audio_cond_noise_aug",
+               "_payload_has_audio_refs", "_payload_sigs",
+               "_h3_payload_numel", "_make_h3_payload_cond"):
+    _h3_namespace[_h3_fn] = _module_function(H3_SOURCE, _h3_fn, _h3_namespace)
 
 H3ContractModel = _subset_class(
     H3_SOURCE, "QFH3Model", "H3ContractModel", "_HarnessAVBase",
     ("_TAG", "_NO_COND_HINT", "_ENGINE_IGNORED_COND_KEYS",
-     "set_audio_enhance", "extra_conds", "_derive_geometry", "_begin",
-     "_av_unpack_and_validate", "_av_prepare_session", "_av_step_tensors"),
+     "_reset_run_cond_state", "extra_conds_shapes",
+     "set_audio_enhance", "extra_conds", "_derive_geometry", "_engine_supports_track6_av",
+     "_begin", "_av_unpack_and_validate", "_av_prepare_session", "_av_step_tensors"),
     _h3_namespace,
 )
 
@@ -490,9 +495,11 @@ class _Sampling:
         return velocity
 
 
-def _new_model(audio_enhance=False, identity_audio=False):
+def _new_model(audio_enhance=False, identity_audio=False, track6_engine=False, model_cls=H3ContractModel):
     lib = _FakeLib(identity_audio=identity_audio)
-    model = H3ContractModel.__new__(H3ContractModel)
+    if track6_engine:
+        lib.qf_set_host_oom_reclaim_cb = lambda cb, ud: qfe.QF_OK
+    model = model_cls.__new__(model_cls)
     model._qf = _FakeEngine(lib)
     model.model_sampling = _Sampling()
     model._ctx_key_assigner = _ContextKeys()
@@ -507,13 +514,13 @@ def _new_model(audio_enhance=False, identity_audio=False):
     model._out = None
     model._out_video = None
     model._out_audio = None
-    model._max_ctx_seq = 0
     model._base_process_calls = 0
     model._qf_needs_begin = False
     model._qf_conds_done = False
     model._qf_conds_run_id = None
     model._qf_conds_noise_ref = None
     model._qf_av_geom = None
+    model._reset_run_cond_state()
     _h3_namespace["_log"].warnings.clear()
     _h3_namespace["_log"].infos.clear()
     _h3_namespace["_AUDIO_ENHANCE_DEPRECATION_WARNED"] = False
@@ -944,6 +951,367 @@ class H3TwoStageContract(unittest.TestCase):
         self.assertIsNone(model._out_video)
         self.assertIsNone(model._out_audio)
         self.assertIsNone(model._out)
+
+    def test_p13_f1_cfg_negative_first_canonical_av_conds_and_step_gating(self):
+        v_vid = torch.ones((1, 24, 2, 4, 6), dtype=torch.float32)
+        v_img = torch.ones((1, 24, 1, 2, 4), dtype=torch.float32)
+        a_ref1 = torch.ones((1, 32, 2, 5), dtype=torch.float32)
+        a_ref2 = torch.ones((1, 32, 2, 7), dtype=torch.float32)
+        ctx = torch.ones((1, 4, 4), dtype=torch.float32)
+        noise = torch.ones((1, 24, 2, 2, 2), dtype=torch.float32)
+
+        # Preserve [audio, video_audio, image] order and video_audio coupling across both branch orders!
+        pos_refs = [
+            {"kind": "audio", "audio_latent": a_ref1},
+            {"kind": "video_audio", "latent": v_vid, "audio_latent": a_ref2},
+            {"kind": "image", "latent": v_img},
+        ]
+        neg_refs = [
+            {"kind": "video", "latent": v_vid},
+            {"kind": "image", "latent": v_img},
+        ]
+
+        for extra_order in (("neg_first", "pos_second"), ("pos_first", "neg_second")):
+            for step_order in (("neg_first", "pos_second"), ("pos_first", "neg_second")):
+                with self.subTest(extra_order=extra_order, step_order=step_order):
+                    model, lib = _new_model(track6_engine=True)
+                    packed, _ = _stage_inputs(model, (1, 24, 2, 2, 2))
+                    if extra_order[0] == "neg_first":
+                        ec_neg = model.extra_conds(cross_attn=ctx, noise=noise, minimax_refs=neg_refs)
+                        ec_pos = model.extra_conds(cross_attn=ctx, noise=noise, minimax_refs=pos_refs)
+                    else:
+                        ec_pos = model.extra_conds(cross_attn=ctx, noise=noise, minimax_refs=pos_refs)
+                        ec_neg = model.extra_conds(cross_attn=ctx, noise=noise, minimax_refs=neg_refs)
+                    pl_pos = ec_pos["minimax_payload"].cond
+                    pl_neg = ec_neg["minimax_payload"].cond
+                    opts_pos = {"sample_sigmas": torch.tensor(FULL), "cond_or_uncond": [0], "uuids": ["pos"]}
+                    opts_neg = {"sample_sigmas": torch.tensor(FULL), "cond_or_uncond": [1], "uuids": ["neg"]}
+
+                    if step_order[0] == "neg_first":
+                        model._apply_model(packed, torch.tensor([1.0]), c_crossattn=ctx, transformer_options=opts_neg, minimax_payload=pl_neg)
+                        model._apply_model(packed, torch.tensor([1.0]), c_crossattn=ctx, transformer_options=opts_pos, minimax_payload=pl_pos)
+                        want_active = [0, 1]
+                    else:
+                        model._apply_model(packed, torch.tensor([1.0]), c_crossattn=ctx, transformer_options=opts_pos, minimax_payload=pl_pos)
+                        model._apply_model(packed, torch.tensor([1.0]), c_crossattn=ctx, transformer_options=opts_neg, minimax_payload=pl_neg)
+                        want_active = [1, 0]
+
+                    begins = _events(lib, "begin")
+                    self.assertEqual(len(begins), 1)
+                    b_opts = begins[0]["options"]
+                    self.assertIs(b_opts.get("audio_ref_step_gating"), True)
+                    self.assertEqual(
+                        [c["kind"] for c in b_opts["av_conds"]],
+                        ["audio", "video_audio", "image"],
+                    )
+                    self.assertEqual(b_opts["av_conds"][0]["audio_latent_dims"], list(a_ref1.shape))
+                    self.assertEqual(b_opts["av_conds"][1]["latent_dims"], list(v_vid.shape))
+                    self.assertEqual(b_opts["av_conds"][1]["audio_latent_dims"], list(a_ref2.shape))
+                    self.assertEqual(b_opts["av_conds"][2]["latent_dims"], list(v_img.shape))
+                    steps = _events(lib, "step")
+                    self.assertEqual([s["audio_reference_active"] for s in steps], want_active)
+
+        # Visual subsequence mismatches MUST be refused (missing ref, swapped visual order, wrong w_grid/shape)
+        bad_neg_variants = [
+            ("missing_visual", []),
+            ("swapped_order", [{"kind": "image", "latent": v_img}, {"kind": "video", "latent": v_vid}]),
+            ("wrong_w_grid", [{"kind": "video", "latent": v_vid}, {"kind": "image", "latent": torch.ones((1, 24, 1, 2, 6))}]),
+            ("wrong_kind", [{"kind": "image", "latent": torch.ones((1, 24, 1, 4, 6))}, {"kind": "image", "latent": v_img}]),
+        ]
+        for label, bad_neg in bad_neg_variants:
+            with self.subTest(visual_mismatch=label):
+                m_bad, _ = _new_model(track6_engine=True)
+                m_bad.extra_conds(cross_attn=ctx, noise=noise, minimax_refs=pos_refs)
+                with self.assertRaisesRegex(RuntimeError, "av_conds bind session-wide"):
+                    m_bad.extra_conds(cross_attn=ctx, noise=noise, minimax_refs=bad_neg)
+
+        # Mismatched audio across two audio-bearing branches MUST be refused
+        m_aud_bad, _ = _new_model(track6_engine=True)
+        m_aud_bad.extra_conds(cross_attn=ctx, noise=noise, minimax_refs=pos_refs)
+        with self.assertRaisesRegex(RuntimeError, "av_conds bind session-wide"):
+            m_aud_bad.extra_conds(cross_attn=ctx, noise=noise, minimax_refs=[
+                {"kind": "video_audio", "latent": v_vid, "audio_latent": a_ref2},
+                {"kind": "image", "latent": v_img},
+            ])
+
+        # Old 0.0.24 engine (no qf_set_host_oom_reclaim_cb):
+        #  - Identical pos/neg branches succeed with NO audio_ref_step_gating emitted & ref_active=0
+        m_old, lib_old = _new_model(track6_engine=False)
+        packed, _ = _stage_inputs(m_old, (1, 24, 2, 2, 2))
+        ec1 = m_old.extra_conds(cross_attn=ctx, noise=noise, minimax_refs=pos_refs)
+        ec2 = m_old.extra_conds(cross_attn=ctx, noise=noise, minimax_refs=pos_refs)
+        opts_old = {"sample_sigmas": torch.tensor(FULL), "cond_or_uncond": [0], "uuids": ["c"]}
+        m_old._apply_model(packed, torch.tensor([1.0]), c_crossattn=ctx, transformer_options=opts_old, minimax_payload=ec1["minimax_payload"].cond)
+        m_old._apply_model(packed, torch.tensor([1.0]), c_crossattn=ctx, transformer_options=opts_old, minimax_payload=ec2["minimax_payload"].cond)
+        self.assertNotIn("audio_ref_step_gating", _events(lib_old, "begin")[0]["options"])
+        self.assertEqual([s["audio_reference_active"] for s in _events(lib_old, "step")], [0, 0])
+
+        #  - Audio-split CFG on old 0.0.24 engine fails closed BEFORE qf_xfm_session_begin
+        m_old_split, lib_old_split = _new_model(track6_engine=False)
+        packed, _ = _stage_inputs(m_old_split, (1, 24, 2, 2, 2))
+        ec_n = m_old_split.extra_conds(cross_attn=ctx, noise=noise, minimax_refs=neg_refs)
+        m_old_split.extra_conds(cross_attn=ctx, noise=noise, minimax_refs=pos_refs)
+        with self.assertRaisesRegex(RuntimeError, "audio_ref_step_gating"):
+            m_old_split._apply_model(packed, torch.tensor([1.0]), c_crossattn=ctx, transformer_options=opts_old, minimax_payload=ec_n["minimax_payload"].cond)
+        self.assertEqual(lib_old_split.begin_calls, 0)
+
+        # Keyframe CFG alignment (resolved_frame_index 0 vs -1, plus non-zero 5 -> -1) & mismatch refusal
+        kf0 = torch.ones((1, 24, 1, 2, 2), dtype=torch.float32)
+        kf_last = torch.ones((1, 24, 1, 2, 2), dtype=torch.float32)
+        kfs_pos = [
+            {"resolved_frame_index": 0, "latent": kf0},
+            {"resolved_frame_index": -1, "latent": kf_last},
+        ]
+        kfs_neg_equiv = [
+            {"resolved_frame_index": 0, "latent": kf0},
+            {"resolved_frame_index": 5, "latent": kf_last},
+        ]
+        m_kf, lib_kf = _new_model(track6_engine=True)
+        packed_kf, _ = _stage_inputs(m_kf, (1, 24, 2, 2, 2))
+        ec_kf_n = m_kf.extra_conds(cross_attn=ctx, noise=noise, minimax_keyframes=kfs_neg_equiv, minimax_refs=neg_refs)
+        ec_kf_p = m_kf.extra_conds(cross_attn=ctx, noise=noise, minimax_keyframes=kfs_pos, minimax_refs=pos_refs)
+        m_kf._apply_model(packed_kf, torch.tensor([1.0]), c_crossattn=ctx,
+                          transformer_options={"sample_sigmas": torch.tensor(FULL), "cond_or_uncond": [1], "uuids": ["n"]},
+                          minimax_payload=ec_kf_n["minimax_payload"].cond)
+        m_kf._apply_model(packed_kf, torch.tensor([1.0]), c_crossattn=ctx,
+                          transformer_options={"sample_sigmas": torch.tensor(FULL), "cond_or_uncond": [0], "uuids": ["p"]},
+                          minimax_payload=ec_kf_p["minimax_payload"].cond)
+        kf_conds = [c for c in _events(lib_kf, "begin")[0]["options"]["av_conds"] if c["kind"] == "keyframe"]
+        self.assertEqual([c["frame_index"] for c in kf_conds], [0, -1])
+
+        for kf_lbl, bad_kfs in (
+            ("idx_0_vs_neg1", [{"resolved_frame_index": -1, "latent": kf0}, {"resolved_frame_index": -1, "latent": kf_last}]),
+            ("shape_mismatch", [{"resolved_frame_index": 0, "latent": torch.ones((1, 24, 1, 2, 4))}, {"resolved_frame_index": -1, "latent": kf_last}]),
+            ("missing_kf", [{"resolved_frame_index": 0, "latent": kf0}]),
+        ):
+            with self.subTest(kf_mismatch=kf_lbl):
+                m_kf_bad, _ = _new_model(track6_engine=True)
+                m_kf_bad.extra_conds(cross_attn=ctx, noise=noise, minimax_keyframes=kfs_pos)
+                with self.assertRaisesRegex(RuntimeError, "av_conds bind session-wide"):
+                    m_kf_bad.extra_conds(cross_attn=ctx, noise=noise, minimax_keyframes=bad_kfs)
+
+        # _av_prepare_session runtime mismatch refusal paths (visual mismatch, audio mismatch, old-engine missing audio)
+        m_rt, _ = _new_model(track6_engine=True)
+        packed_rt, _ = _stage_inputs(m_rt, (1, 24, 2, 2, 2))
+        ec_rt = m_rt.extra_conds(cross_attn=ctx, noise=noise, minimax_refs=pos_refs)
+        opts_rt = {"sample_sigmas": torch.tensor(FULL), "cond_or_uncond": [0], "uuids": ["p"]}
+        m_rt._apply_model(packed_rt, torch.tensor([1.0]), c_crossattn=ctx, transformer_options=opts_rt,
+                          minimax_payload=ec_rt["minimax_payload"].cond)
+        with self.assertRaisesRegex(RuntimeError, "mismatched visual av_conds"):
+            m_rt._apply_model(packed_rt, torch.tensor([1.0]), c_crossattn=ctx, transformer_options=opts_rt,
+                              minimax_payload={"refs": [{"kind": "image", "latent": v_img}]})
+        with self.assertRaisesRegex(RuntimeError, "mismatched audio av_conds"):
+            m_rt._apply_model(packed_rt, torch.tensor([1.0]), c_crossattn=ctx, transformer_options=opts_rt,
+                              minimax_payload={"refs": [
+                                  {"kind": "video_audio", "latent": v_vid, "audio_latent": a_ref2},
+                                  {"kind": "image", "latent": v_img},
+                              ]})
+        m_rt_old, _ = _new_model(track6_engine=False)
+        packed_ro, _ = _stage_inputs(m_rt_old, (1, 24, 2, 2, 2))
+        ec_ro = m_rt_old.extra_conds(cross_attn=ctx, noise=noise, minimax_refs=pos_refs)
+        m_rt_old._apply_model(packed_ro, torch.tensor([1.0]), c_crossattn=ctx, transformer_options=opts_rt,
+                              minimax_payload=ec_ro["minimax_payload"].cond)
+        with self.assertRaisesRegex(RuntimeError, "without audio_ref_step_gating"):
+            m_rt_old._apply_model(packed_ro, torch.tensor([1.0]), c_crossattn=ctx, transformer_options=opts_rt,
+                                  minimax_payload={"refs": neg_refs})
+
+        # F1 mutation arms: (a) dropping audio_ref_step_gating in _begin; (b) ignoring audio_reference_active in _av_step_tensors
+        def _run_f1_gating_oracle(model_cls):
+            mdl, lib_m = _new_model(track6_engine=True, model_cls=model_cls)
+            p_in, _ = _stage_inputs(mdl, (1, 24, 2, 2, 2))
+            en = mdl.extra_conds(cross_attn=ctx, noise=noise, minimax_refs=neg_refs)
+            ep = mdl.extra_conds(cross_attn=ctx, noise=noise, minimax_refs=pos_refs)
+            mdl._apply_model(p_in, torch.tensor([1.0]), c_crossattn=ctx,
+                             transformer_options={"sample_sigmas": torch.tensor(FULL), "cond_or_uncond": [1], "uuids": ["n"]},
+                             minimax_payload=en["minimax_payload"].cond)
+            mdl._apply_model(p_in, torch.tensor([1.0]), c_crossattn=ctx,
+                             transformer_options={"sample_sigmas": torch.tensor(FULL), "cond_or_uncond": [0], "uuids": ["p"]},
+                             minimax_payload=ep["minimax_payload"].cond)
+            self.assertIs(_events(lib_m, "begin")[0]["options"].get("audio_ref_step_gating"), True)
+            self.assertEqual([s["audio_reference_active"] for s in _events(lib_m, "step")], [0, 1])
+
+        _run_f1_gating_oracle(H3ContractModel)
+
+        h3_cls_ast = _class_node(H3_SOURCE, "QFH3Model")
+        # F1 Mutation A: remove `if supports_track6: opts["audio_ref_step_gating"] = True` in _begin
+        mut_begin = copy.deepcopy(next(n for n in h3_cls_ast.body if isinstance(n, ast.FunctionDef) and n.name == "_begin"))
+        orig_blen = len(mut_begin.body)
+        mut_begin.body = [
+            s for s in mut_begin.body
+            if not (isinstance(s, ast.If) and isinstance(s.test, ast.Name) and s.test.id == "supports_track6")
+        ]
+        self.assertEqual(len(mut_begin.body), orig_blen - 1)
+        ns_mb = dict(_h3_namespace)
+        exec(compile(ast.Module(body=[mut_begin], type_ignores=[]), "mut_f1_gating", "exec"), ns_mb)
+
+        class _MutF1Gating(H3ContractModel):
+            _begin = ns_mb["_begin"]
+
+        with self.assertRaises(AssertionError):
+            _run_f1_gating_oracle(_MutF1Gating)
+
+        # F1 Mutation B: hardcode `ref_active = False` in _av_step_tensors
+        mut_step = copy.deepcopy(next(n for n in h3_cls_ast.body if isinstance(n, ast.FunctionDef) and n.name == "_av_step_tensors"))
+        mutated_ra = 0
+        for s in mut_step.body:
+            if isinstance(s, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "ref_active" for t in s.targets):
+                s.value = ast.Constant(value=False)
+                mutated_ra += 1
+        self.assertEqual(mutated_ra, 1)
+        ns_ms = dict(_h3_namespace)
+        ast.fix_missing_locations(mut_step)
+        exec(compile(ast.Module(body=[mut_step], type_ignores=[]), "mut_f1_ref_active", "exec"), ns_ms)
+
+        class _MutF1RefActive(H3ContractModel):
+            _av_step_tensors = ns_ms["_av_step_tensors"]
+
+        with self.assertRaises(AssertionError):
+            _run_f1_gating_oracle(_MutF1RefActive)
+
+    def test_p14_f2d_audio_cond_noise_aug_validation_and_old_engine_guard(self):
+        ctx = torch.ones((1, 4, 4), dtype=torch.float32)
+        noise = torch.ones((1, 24, 2, 2, 2), dtype=torch.float32)
+        opts = {"sample_sigmas": torch.tensor(FULL), "cond_or_uncond": [0], "uuids": ["c"]}
+
+        # 1. Valid domain [0.0, 1.0] on new engine: != 1.0 forwarded; == 1.0 omitted (bit-identical old path)
+        for raw_val, want_opt in (
+            (0.0, 0.0),
+            (0, 0.0),
+            (0.5, 0.5),
+            (torch.tensor(0.25), 0.25),
+            (1.0, None),
+            (1, None),
+            (torch.tensor(1.0), None),
+        ):
+            with self.subTest(aug=raw_val):
+                m, lib = _new_model(track6_engine=True)
+                packed, _ = _stage_inputs(m, (1, 24, 2, 2, 2))
+                ec = m.extra_conds(cross_attn=ctx, noise=noise, minimax_audio_cond_noise_aug=raw_val)
+                m._apply_model(packed, torch.tensor([1.0]), c_crossattn=ctx, transformer_options=opts,
+                               minimax_payload=ec["minimax_payload"].cond)
+                b_opts = _events(lib, "begin")[0]["options"]
+                if want_opt is None:
+                    self.assertNotIn("audio_cond_noise_aug", b_opts)
+                else:
+                    self.assertAlmostEqual(b_opts["audio_cond_noise_aug"], want_opt, places=6)
+
+        # 2. Old 0.0.24 engine: aug==1.0 succeeds identically; aug!=1.0 fails closed before session_begin!
+        m_old_ok, lib_old_ok = _new_model(track6_engine=False)
+        packed, _ = _stage_inputs(m_old_ok, (1, 24, 2, 2, 2))
+        ec_1 = m_old_ok.extra_conds(cross_attn=ctx, noise=noise, minimax_audio_cond_noise_aug=1.0)
+        m_old_ok._apply_model(packed, torch.tensor([1.0]), c_crossattn=ctx, transformer_options=opts,
+                              minimax_payload=ec_1["minimax_payload"].cond)
+        self.assertNotIn("audio_cond_noise_aug", _events(lib_old_ok, "begin")[0]["options"])
+
+        for non_default_aug in (0.0, 0.5, 0.99):
+            with self.subTest(old_engine_aug=non_default_aug):
+                m_old_bad, lib_old_bad = _new_model(track6_engine=False)
+                packed, _ = _stage_inputs(m_old_bad, (1, 24, 2, 2, 2))
+                ec_nd = m_old_bad.extra_conds(cross_attn=ctx, noise=noise, minimax_audio_cond_noise_aug=non_default_aug)
+                with self.assertRaisesRegex(RuntimeError, "minimax_audio_cond_noise_aug"):
+                    m_old_bad._apply_model(packed, torch.tensor([1.0]), c_crossattn=ctx, transformer_options=opts,
+                                           minimax_payload=ec_nd["minimax_payload"].cond)
+                self.assertEqual(lib_old_bad.begin_calls, 0)
+
+        # 3. Invalid inputs strictly refused in extra_conds
+        for bad in (
+            True,
+            False,
+            torch.tensor(True),
+            torch.tensor([0.5]),
+            torch.tensor([[0.5]]),
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            torch.tensor(float("nan")),
+            -0.01,
+            1.01,
+            10**400,
+            "0.5",
+            object(),
+        ):
+            with self.subTest(bad_aug=bad):
+                m_inv, _ = _new_model(track6_engine=True)
+                with self.assertRaisesRegex(RuntimeError, "minimax_audio_cond_noise_aug"):
+                    m_inv.extra_conds(cross_attn=ctx, noise=noise, minimax_audio_cond_noise_aug=bad)
+
+        # 4. Conflicting values across CFG branches refused
+        m_conf, _ = _new_model(track6_engine=True)
+        m_conf.extra_conds(cross_attn=ctx, noise=noise, minimax_audio_cond_noise_aug=0.3)
+        with self.assertRaisesRegex(RuntimeError, "differs across cond branches"):
+            m_conf.extra_conds(cross_attn=ctx, noise=noise, minimax_audio_cond_noise_aug=0.7)
+
+        # 5. _h3_payload_numel & _make_h3_payload_cond cover keyframes, refs (latent + audio_latent), text_token_tags, and n<=1 -> [1]
+        class _SizeCond:
+            def __init__(self, cond):
+                self.cond = cond
+
+            def size(self):
+                return [1]
+
+        with mock.patch.object(_comfy_stub.conds, "CONDConstant", _SizeCond):
+            kf_lat = torch.ones((1, 24, 1, 2, 2))
+            ref_lat = torch.ones((1, 24, 1, 4, 6))
+            ref_aud = torch.ones((1, 32, 2, 5))
+            tags_t = torch.zeros(12, dtype=torch.long)
+            m_sz, _ = _new_model(track6_engine=True)
+            ec_sz = m_sz.extra_conds(
+                cross_attn=ctx,
+                noise=noise,
+                minimax_keyframes=[{"resolved_frame_index": 0, "latent": kf_lat}],
+                minimax_refs=[{"kind": "video_audio", "latent": ref_lat, "audio_latent": ref_aud}],
+                minimax_token_tags=tags_t,
+            )
+            want_numel = kf_lat.numel() + ref_lat.numel() + ref_aud.numel() + tags_t.numel()
+            self.assertEqual(ec_sz["minimax_payload"].size(), [want_numel])
+            self.assertEqual(_h3_namespace["_h3_payload_numel"](None), 0)
+            self.assertEqual(_h3_namespace["_make_h3_payload_cond"]({}).size(), [1])
+            self.assertEqual(_h3_namespace["_make_h3_payload_cond"]({"text_token_tags": torch.zeros(1)}).size(), [1])
+
+        # 6. F2d mutation arms: (a) dropping bool rejection in _validate_audio_cond_noise_aug; (b) dropping old-engine aug!=1.0 guard
+        val_ast = next(
+            n for n in ast.parse(H3_SOURCE).body
+            if isinstance(n, ast.FunctionDef) and n.name == "_validate_audio_cond_noise_aug"
+        )
+        mut_val = copy.deepcopy(val_ast)
+        orig_vlen = len(mut_val.body)
+        mut_val.body = [
+            s for s in mut_val.body
+            if not (isinstance(s, ast.If) and "bool" in ast.dump(s.test))
+        ]
+        self.assertLess(len(mut_val.body), orig_vlen)
+        ns_mv = {"torch": torch, "math": math}
+        exec(compile(ast.Module(body=[mut_val], type_ignores=[]), "mut_f2d_bool", "exec"), ns_mv)
+        with self.assertRaises(RuntimeError):
+            _h3_namespace["_validate_audio_cond_noise_aug"](True)
+        # Under mutation, True silently coerces to 1.0 instead of raising RuntimeError!
+        self.assertEqual(ns_mv["_validate_audio_cond_noise_aug"](True), 1.0)
+
+        h3_cls_ast = _class_node(H3_SOURCE, "QFH3Model")
+        mut_begin_aug = copy.deepcopy(next(n for n in h3_cls_ast.body if isinstance(n, ast.FunctionDef) and n.name == "_begin"))
+        orig_alen = len(mut_begin_aug.body)
+        mut_begin_aug.body = [
+            s for s in mut_begin_aug.body
+            if not (isinstance(s, ast.If) and "minimax_audio_cond_noise_aug" in ast.dump(s))
+        ]
+        self.assertEqual(len(mut_begin_aug.body), orig_alen - 1)
+        ns_ma = dict(_h3_namespace)
+        exec(compile(ast.Module(body=[mut_begin_aug], type_ignores=[]), "mut_f2d_old_engine", "exec"), ns_ma)
+
+        class _MutF2dOldEngine(H3ContractModel):
+            _begin = ns_ma["_begin"]
+
+        def _old_engine_aug_oracle(model_cls):
+            mdl, _ = _new_model(track6_engine=False, model_cls=model_cls)
+            p_o, _ = _stage_inputs(mdl, (1, 24, 2, 2, 2))
+            ec_o = mdl.extra_conds(cross_attn=ctx, noise=noise, minimax_audio_cond_noise_aug=0.5)
+            with self.assertRaisesRegex(RuntimeError, "minimax_audio_cond_noise_aug"):
+                mdl._apply_model(p_o, torch.tensor([1.0]), c_crossattn=ctx, transformer_options=opts,
+                                 minimax_payload=ec_o["minimax_payload"].cond)
+
+        _old_engine_aug_oracle(H3ContractModel)
+        with self.assertRaises(AssertionError):
+            _old_engine_aug_oracle(_MutF2dOldEngine)
 
 
 class H3LoaderContract(unittest.TestCase):

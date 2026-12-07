@@ -340,7 +340,7 @@ class SolOptionsTest(unittest.TestCase):
             ]
             for prof, opt, min_tokens, sink in variants:
                 payload = opt.native(total_steps=steps)
-                is_short_cropped = steps is not None and 0 < steps <= 5
+                is_short_cropped = steps is not None and 0 < steps <= 2
                 expected_last = 0 if (prof == "fast" or is_short_cropped) else 1
                 expected = {
                     "enabled": True,
@@ -355,6 +355,39 @@ class SolOptionsTest(unittest.TestCase):
                 if sink is not None:
                     expected["sink_conditioning"] = sink
                 self.assertEqual(payload, expected, f"profile={prof} steps={steps} sink={sink}")
+
+        # Explicit 3-5 step Stage-2 restoration checks: balanced/quality -> 1 ([D, S, D]), fast -> 0; <=2 -> 0
+        for s in (3, 4, 5):
+            self.assertEqual(qf_sol.from_loader(sparse_attn="balanced").native(total_steps=s)["last_steps_dense"], 1)
+            self.assertEqual(qf_sol.from_loader(sparse_attn="quality").native(total_steps=s)["last_steps_dense"], 1)
+            self.assertEqual(qf_sol.from_loader(sparse_attn="fast").native(total_steps=s)["last_steps_dense"], 0)
+        for s in (1, 2):
+            for prof in ("fast", "balanced", "quality"):
+                self.assertEqual(qf_sol.from_loader(sparse_attn=prof).native(total_steps=s)["last_steps_dense"], 0)
+
+    def test_mutation_m13_short_schedule_tail_cropping_caught(self):
+        """M13: reverting steps in (3, 4, 5) back to subtracting _MIN_SPARSE_STEPS_BEFORE_TAIL=4 must go RED."""
+        import types
+        from unittest import mock
+
+        src = (ROOT / "qf_sol.py").read_text(encoding="utf-8")
+        target = (
+            "            if steps in (3, 4, 5):\n"
+            "                avail = max(0, steps - first_steps_dense - 1)\n"
+            "            else:\n"
+            "                avail = max(0, steps - first_steps_dense - _MIN_SPARSE_STEPS_BEFORE_TAIL)"
+        )
+        self.assertIn(target, src)
+        mut_src = src.replace(
+            target,
+            "            avail = max(0, steps - first_steps_dense - _MIN_SPARSE_STEPS_BEFORE_TAIL)",
+            1,
+        )
+        mut_mod = types.ModuleType("qf_sol_mut_m13")
+        exec(compile(mut_src, str(ROOT / "qf_sol.py"), "exec"), mut_mod.__dict__)
+        with mock.patch.object(sys.modules[__name__], "qf_sol", mut_mod):
+            with self.assertRaises(AssertionError):
+                SolOptionsTest("test_total_steps_short_schedule_matrix_and_tail_cropping").debug()
 
     def test_total_steps_validation_runs_before_enabled_check(self):
         bad_values = (True, False, 3.0, 6.5, "6", [], object())

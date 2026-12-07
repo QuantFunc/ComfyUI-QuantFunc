@@ -35,7 +35,13 @@ PLUGIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN))
 import qf_sol
 from qf_sol import from_loader
-LOADERS = ("QuantFuncLTXLoader", "QuantFuncH3Loader", "QuantFuncKrea2Loader", "QuantFuncQwenImage21Loader")
+LOADERS = (
+    "QuantFuncLTXLoader", "QuantFuncH3Loader", "QuantFuncH3ImageLoader",
+    "QuantFuncMOSSImageLoader", "QuantFuncKrea2Loader", "QuantFuncQwenImage21Loader",
+)
+_LEGACY_SOL_LOADERS = {
+    "QuantFuncLTXLoader", "QuantFuncH3Loader", "QuantFuncKrea2Loader", "QuantFuncQwenImage21Loader",
+}
 
 
 def current_orders():
@@ -315,7 +321,7 @@ for (const [label, [cls, vals]] of Object.entries(anomalousCases)) {
     solVersion: info.properties.qf_sol_version,
   };
 }
-// L6: all 16 real shipped example_workflows/*.json migrated end-to-end
+// L6: all 20 real shipped example_workflows/*.json migrated end-to-end
 out.workflows = {};
 for (const [wfName, nodes] of Object.entries(%s)) {
   out.workflows[wfName] = nodes.map(({ id, type, properties, widgets_values }) => {
@@ -500,7 +506,10 @@ class LoaderLayout(unittest.TestCase):
 
     def test_l4_loader_nodes_are_stamped_when_created(self):
         self.assertEqual(self.out["stamped"], {**{cls: 5 for cls in LOADERS}, "KSampler": None})
-        self.assertEqual(self.out["stampedSol"], {**{cls: 3 for cls in LOADERS}, "KSampler": None})
+        self.assertEqual(
+            self.out["stampedSol"],
+            {**{cls: (3 if cls in _LEGACY_SOL_LOADERS else None) for cls in LOADERS}, "KSampler": None},
+        )
 
     def test_sol_markers_and_exact_numeric_migration(self):
         self.assertFalse(self.out["hasLegacyTau"])
@@ -546,9 +555,9 @@ class LoaderLayout(unittest.TestCase):
         self.assertAlmostEqual(unshifted["values"]["block_cache"], 0.8, places=6)
         self.assertIs(unshifted["values"]["pinned_memory"], True)
 
-    def test_l6_all_16_shipped_example_workflows_migrate_cleanly(self):
+    def test_l6_all_20_shipped_example_workflows_migrate_cleanly(self):
         workflows = self.out["workflows"]
-        self.assertEqual(len(workflows), 16)
+        self.assertEqual(len(workflows), 20)
         shifted_files = {
             "QuantFunc-LTX25-t2v.json",
             "QuantFunc-MiniMaxH3-fl2va.json",
@@ -597,9 +606,9 @@ class LoaderLayout(unittest.TestCase):
                     if wf_name in zero_bc_h3:
                         self.assertAlmostEqual(vals["block_cache"], 0.0, places=6)
 
-    def test_l7_all_16_shipped_example_workflows_use_expected_samplers(self):
+    def test_l7_all_20_shipped_example_workflows_use_expected_samplers(self):
         wf_files = sorted((PLUGIN / "example_workflows").glob("*.json"))
-        self.assertEqual(len(wf_files), 16)
+        self.assertEqual(len(wf_files), 20)
         lcm_wfs = {
             "QuantFunc-MiniMaxH3-fl2va-double-sampling.json",
             "QuantFunc-MiniMaxH3-fl2va-flex-6step.json",
@@ -607,8 +616,15 @@ class LoaderLayout(unittest.TestCase):
             "QuantFunc-MiniMaxH3-ref2va-flex-6step.json",
             "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json",
         }
+        euler_wfs = {
+            "QuantFunc-MiniMaxH3-Image-t2i.json",
+            "QuantFunc-MiniMaxH3-Image-edit.json",
+        }
         for wf_path in wf_files:
-            expected_sampler = "lcm" if wf_path.name in lcm_wfs else "res_multistep"
+            expected_sampler = (
+                "euler" if wf_path.name in euler_wfs
+                else ("lcm" if wf_path.name in lcm_wfs else "res_multistep")
+            )
             data = json.loads(wf_path.read_text(encoding="utf-8"))
             sampler_hits = 0
             for node in data.get("nodes", []):
@@ -631,7 +647,7 @@ class LoaderLayout(unittest.TestCase):
                     self.assertEqual(wv[0], expected_sampler, f"{wf_path.name} node {node.get('id')}")
                     if isinstance(wvn, dict) and "sampler_name" in wvn:
                         self.assertEqual(wvn["sampler_name"], expected_sampler, f"{wf_path.name} node {node.get('id')}")
-                elif ntype == "MarkdownNote":
+                elif ntype == "MarkdownNote" and wf_path.name not in euler_wfs:
                     note_text = json.dumps(wv) + json.dumps(wvn)
                     self.assertNotIn("euler", note_text.lower(), f"{wf_path.name} MarkdownNote still mentions euler")
             self.assertGreaterEqual(sampler_hits, 1, f"{wf_path.name} missing sampler node")

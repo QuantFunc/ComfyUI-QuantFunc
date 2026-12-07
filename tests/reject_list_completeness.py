@@ -85,11 +85,13 @@ _AUDITED_MODELS = (
     #  • cross_attn — emitted as c_crossattn (the one channel the engine takes).
     #  • latent_shapes — NOT dropped: comfy sets model.latent_shapes and _apply_model uses it to
     #    split the PACKED [B,1,N] AV latent into its video/audio halves (a dedicated mechanism).
+    #  • minimax_audio_cond_noise_aug — CONSUMED: validated in QFH3Model.extra_conds ([0.0, 1.0]) and
+    #    forwarded to the engine as options_json.audio_cond_noise_aug (fail-closed on older engines when != 1.0).
     #  • seed — the engine denoises the latent comfy's sampler already noised, so the seam needs no
     #    seed of its own; comfy's own use of it (noise/unclip) is upstream of this model.
     _Model("MiniMaxH3", "qf_h3_modelpatcher.py",
            {"minimax_keyframes", "minimax_refs", "minimax_token_tags", "minimax_payload",
-            "latent_shapes", "seed"},
+            "minimax_audio_cond_noise_aug", "latent_shapes", "seed"},
            ("concat_cond", "encode_adm")),
     # Krea-2 t2i (QFKrea2Model) — was UNAUDITED (the roster scan flagged it red on every run, blocking the
     # per-model report for every other row). Its reject-list = reference_latents/reference_latents_method
@@ -107,6 +109,16 @@ _AUDITED_MODELS = (
     #    the engine's own quality_enhance behaviour applied to the model output exactly as on plain t2i.
     _Model("QwenImage21", "qf_qwenimage21_modelpatcher.py",
            {"image_slots", "reference_latents", "denoise_mask"},
+           ("concat_cond", "encode_adm")),
+    _Model("MiniMaxH3Image", "qf_h3_image_modelpatcher.py",
+           {"minimax_refs", "minimax_token_tags", "minimax_payload", "latent_shapes", "seed"},
+           ("concat_cond", "encode_adm")),
+    # MOSS-Image (QFMossImageModel). attention_mask is emitted by CLIPLoader(type="moss_image") ->
+    # CLIPTextEncode on every normal run and ignored by upstream MOSSImage._forward itself (**kwargs),
+    # so it must NOT be rejected.
+    _Model("MOSSImage", "qf_moss_modelpatcher.py",
+           {"attention_mask", "context_attention_bias", "reference_latents",
+            "reference_latents_method", "concat_latent_image"},
            ("concat_cond", "encode_adm")),
 )
 
@@ -240,14 +252,23 @@ def _derived_roster_defects():
         # base list and find the comfy base inside it. Pinning comfy.model_base to the FIRST
         # position is what made this scan match NOTHING once the shared mixin was introduced —
         # i.e. the completeness check silently certified nothing (MEASURED, pre-existing).
+        alias_map = {}
+        for am in re.finditer(r"(\w+)\s*=\s*getattr\(\s*comfy\.model_base\s*,\s*[\"'](\w+)[\"']", src):
+            alias_map[am.group(1)] = am.group(2)
+        for am in re.finditer(r"(\w+)\s*=\s*(\w+)\s+or\s+\w+", src):
+            if am.group(2) in alias_map:
+                alias_map[am.group(1)] = alias_map[am.group(2)]
         file_matches = 0
         for m in re.finditer(r"class\s+(QF\w*Model)\s*\(([^)]*)\)", src):
             qf_cls, bases = m.group(1), m.group(2)
             file_matches += 1
             bm = re.search(r"comfy\.model_base\.(\w+)", bases)
-            if bm is None:
-                continue                 # QFLTXAVModel(QFLTXModel): inherits an already-audited seam
-            base = bm.group(1)
+            if bm is not None:
+                base = bm.group(1)
+            else:
+                base = next((alias_map[tok.strip()] for tok in bases.split(",") if tok.strip() in alias_map), None)
+                if base is None:
+                    continue                 # QFLTXAVModel(QFLTXModel): inherits an already-audited seam
             seen.add(base)
             if base not in audited:
                 defects.append(

@@ -1,0 +1,24 @@
+{
+  "family": "moss-image",
+  "display": "MOSS-Image (42-Layer Single-Stream DiT)",
+  "notes": "MOSS-Image 42-layer single-stream DiT (dim=3072, heads=24, head_dim=128, 128-ch 16x latent, Qwen3.5-9B conditioning); engine skips TE/VAE weights - ComfyUI owns conditioning and Flux2 VAE decode.",
+  "sampling_settings": {
+    "multiplier": 1.0,
+    "shift": 5.0
+  },
+  "memory_usage_factor": 14.6,
+  "file_hints": {
+    "transformer1": [
+      "*moss*image*convrot*",
+      "*moss*image*w4a8*",
+      "*moss*image*a8w4*",
+      "*moss*image*mixed*",
+      "*moss*image*quantfunc*",
+      "*moss*img*convrot*",
+      "*moss*img*w4a8*",
+      "*moss*img*a8w4*",
+      "*moss*img*mixed*",
+      "*moss*img*quantfunc*"
+    ]
+  }
+}

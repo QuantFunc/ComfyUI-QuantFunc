@@ -1,0 +1,482 @@
+{
+  "last_node_id": 10,
+  "last_link_id": 9,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [
+        -420,
+        0
+      ],
+      "size": [
+        500,
+        390
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {},
+      "widgets_values": [
+        "## QuantFunc MOSS-Image (Text-to-Image / 文生图)\n\n### Usage (English)\n- **QuantFunc MOSS-Image Loader** replaces stock `Load Diffusion Model`: the QuantFunc engine runs the 42-layer transformer (`models/diffusion_models/moss_image_sft_int8_convrot.safetensors` or `moss_image_sft_W4A8.safetensors`); `CLIPLoader` (type `moss_image`, `models/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors`), `VAELoader` (`models/vae/flux2-vae.safetensors`), `EmptyFlux2LatentImage`, sampler and CFG stay stock ComfyUI.\n- Default settings: `1024x1024`, `20` steps, `CFG 3.0`, `res_multistep` / `simple`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, best speed/quality balance). Switch to `int8` for sharper typography and fine structure, or `fp16` for full-fidelity attention.\n- **`quality_enhance`**: OFF is faster; ON (enabled by default here) preserves the highest rendering fidelity without reloading the model.\n- **`sparse_attn`**: keep `off` (default) at 1K resolution; at higher resolutions you can switch `sparse_attn` to `balanced` for speedup.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc MOSS-Image Loader** 替换原生扩散模型加载器，引擎运行 42 层主干（将 `moss_image_sft_int8_convrot.safetensors` 或 `moss_image_sft_W4A8.safetensors` 放入 `models/diffusion_models`）；`CLIPLoader`（类型 `moss_image`，`qwen3.5_9b_w4a8_gptq.safetensors` 放入 `models/text_encoders`）、`VAELoader`（`flux2-vae.safetensors` 放入 `models/vae`）、`EmptyFlux2LatentImage` 与采样器均保持 ComfyUI 原生节点。\n- 默认参数：`1024x1024`、`20` 步、`CFG 3.0`、`res_multistep` / `simple`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`，速度与画质均衡）；需要更锐利的文字与细节可切换为 **`int8`**，追求最高参考精度可切换为 **`fp16`**。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以获得最佳细节品质，关闭可提速，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**；生成更高分辨率图像时可按需切换至 **`balanced`** 加速。"
+      ],
+      "widgets_values_named": {
+        "text": "## QuantFunc MOSS-Image (Text-to-Image / 文生图)\n\n### Usage (English)\n- **QuantFunc MOSS-Image Loader** replaces stock `Load Diffusion Model`: the QuantFunc engine runs the 42-layer transformer (`models/diffusion_models/moss_image_sft_int8_convrot.safetensors` or `moss_image_sft_W4A8.safetensors`); `CLIPLoader` (type `moss_image`, `models/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors`), `VAELoader` (`models/vae/flux2-vae.safetensors`), `EmptyFlux2LatentImage`, sampler and CFG stay stock ComfyUI.\n- Default settings: `1024x1024`, `20` steps, `CFG 3.0`, `res_multistep` / `simple`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, best speed/quality balance). Switch to `int8` for sharper typography and fine structure, or `fp16` for full-fidelity attention.\n- **`quality_enhance`**: OFF is faster; ON (enabled by default here) preserves the highest rendering fidelity without reloading the model.\n- **`sparse_attn`**: keep `off` (default) at 1K resolution; at higher resolutions you can switch `sparse_attn` to `balanced` for speedup.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc MOSS-Image Loader** 替换原生扩散模型加载器，引擎运行 42 层主干（将 `moss_image_sft_int8_convrot.safetensors` 或 `moss_image_sft_W4A8.safetensors` 放入 `models/diffusion_models`）；`CLIPLoader`（类型 `moss_image`，`qwen3.5_9b_w4a8_gptq.safetensors` 放入 `models/text_encoders`）、`VAELoader`（`flux2-vae.safetensors` 放入 `models/vae`）、`EmptyFlux2LatentImage` 与采样器均保持 ComfyUI 原生节点。\n- 默认参数：`1024x1024`、`20` 步、`CFG 3.0`、`res_multistep` / `simple`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`，速度与画质均衡）；需要更锐利的文字与细节可切换为 **`int8`**，追求最高参考精度可切换为 **`fp16`**。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以获得最佳细节品质，关闭可提速，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**；生成更高分辨率图像时可按需切换至 **`balanced`** 加速。"
+      }
+    },
+    {
+      "id": 2,
+      "type": "QuantFuncMOSSImageLoader",
+      "pos": [
+        120,
+        0
+      ],
+      "size": [
+        400,
+        290
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            1
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "qf_layout": 5,
+        "qf_sol_version": 3,
+        "Node name for S&R": "QuantFuncMOSSImageLoader",
+        "models": [
+          {
+            "name": "moss_image_sft_int8_convrot.safetensors",
+            "url": "https://huggingface.co/Comfy-Org/MOSS-Image/resolve/main/diffusion_models/moss_image_sft_int8_convrot.safetensors",
+            "directory": "diffusion_models"
+          }
+        ]
+      },
+      "widgets_values": [
+        "moss_image_sft_int8_convrot.safetensors",
+        "moss-image",
+        "auto",
+        "off",
+        true,
+        false
+      ]
+    },
+    {
+      "id": 3,
+      "type": "CLIPLoader",
+      "pos": [
+        120,
+        340
+      ],
+      "size": [
+        400,
+        110
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [
+            2,
+            3
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPLoader",
+        "models": [
+          {
+            "name": "qwen3.5_9b_w4a8_gptq.safetensors",
+            "url": "https://huggingface.co/Comfy-Org/MOSS-Image/resolve/main/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors",
+            "directory": "text_encoders"
+          }
+        ]
+      },
+      "widgets_values": [
+        "qwen3.5_9b_w4a8_gptq.safetensors",
+        "moss_image",
+        "default"
+      ]
+    },
+    {
+      "id": 4,
+      "type": "VAELoader",
+      "pos": [
+        120,
+        500
+      ],
+      "size": [
+        400,
+        60
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            8
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAELoader",
+        "models": [
+          {
+            "name": "flux2-vae.safetensors",
+            "url": "https://huggingface.co/Comfy-Org/MOSS-Image/resolve/main/vae/flux2-vae.safetensors",
+            "directory": "vae"
+          }
+        ]
+      },
+      "widgets_values": [
+        "flux2-vae.safetensors"
+      ]
+    },
+    {
+      "id": 5,
+      "type": "CLIPTextEncode",
+      "pos": [
+        570,
+        0
+      ],
+      "size": [
+        400,
+        180
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 2
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            4
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPTextEncode"
+      },
+      "widgets_values": [
+        "A cozy sunlit botanical bookshop interior with carved oak shelves, hanging ferns, brass reading lamps, and a sleeping tabby cat on a velvet armchair, crisp editorial photography"
+      ]
+    },
+    {
+      "id": 6,
+      "type": "CLIPTextEncode",
+      "pos": [
+        570,
+        220
+      ],
+      "size": [
+        400,
+        120
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 3
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            5
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPTextEncode"
+      },
+      "widgets_values": [
+        ""
+      ]
+    },
+    {
+      "id": 7,
+      "type": "EmptyFlux2LatentImage",
+      "pos": [
+        570,
+        390
+      ],
+      "size": [
+        300,
+        110
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            6
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "EmptyFlux2LatentImage"
+      },
+      "widgets_values": [
+        1024,
+        1024,
+        1
+      ]
+    },
+    {
+      "id": 8,
+      "type": "KSampler",
+      "pos": [
+        1020,
+        0
+      ],
+      "size": [
+        320,
+        270
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 1
+        },
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "link": 4
+        },
+        {
+          "name": "negative",
+          "type": "CONDITIONING",
+          "link": 5
+        },
+        {
+          "name": "latent_image",
+          "type": "LATENT",
+          "link": 6
+        }
+      ],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            7
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "KSampler"
+      },
+      "widgets_values": [
+        0,
+        "randomize",
+        20,
+        3.0,
+        "res_multistep",
+        "simple",
+        1.0
+      ]
+    },
+    {
+      "id": 9,
+      "type": "VAEDecode",
+      "pos": [
+        1380,
+        0
+      ],
+      "size": [
+        220,
+        50
+      ],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 7
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 8
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            9
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAEDecode"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 10,
+      "type": "SaveImage",
+      "pos": [
+        1640,
+        0
+      ],
+      "size": [
+        500,
+        540
+      ],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 9
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveImage"
+      },
+      "widgets_values": [
+        "QuantFunc_MOSS_Image_t2i"
+      ]
+    }
+  ],
+  "links": [
+    [
+      1,
+      2,
+      0,
+      8,
+      0,
+      "MODEL"
+    ],
+    [
+      2,
+      3,
+      0,
+      5,
+      0,
+      "CLIP"
+    ],
+    [
+      3,
+      3,
+      0,
+      6,
+      0,
+      "CLIP"
+    ],
+    [
+      4,
+      5,
+      0,
+      8,
+      1,
+      "CONDITIONING"
+    ],
+    [
+      5,
+      6,
+      0,
+      8,
+      2,
+      "CONDITIONING"
+    ],
+    [
+      6,
+      7,
+      0,
+      8,
+      3,
+      "LATENT"
+    ],
+    [
+      7,
+      8,
+      0,
+      9,
+      0,
+      "LATENT"
+    ],
+    [
+      8,
+      4,
+      0,
+      9,
+      1,
+      "VAE"
+    ],
+    [
+      9,
+      9,
+      0,
+      10,
+      0,
+      "IMAGE"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.8,
+      "offset": [
+        0,
+        0
+      ]
+    }
+  },
+  "version": 0.4
+}

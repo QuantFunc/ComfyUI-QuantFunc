@@ -1,0 +1,18 @@
+{
+  "_class_name": "MossImageTransformer2DModel",
+  "image_model": "moss_image",
+  "dim": 3072,
+  "ffn_dim": 8192,
+  "num_heads": 24,
+  "num_layers": 42,
+  "text_dim": 4096,
+  "latent_channels": 128,
+  "rope_theta": 10000.0,
+  "rope_axes_dim": [
+    32,
+    32,
+    32,
+    32
+  ],
+  "norm_eps": 1e-06
+}

@@ -13,6 +13,7 @@ import glob
 import inspect
 import json
 import logging
+import math
 import mmap
 import operator
 import os
@@ -154,9 +155,11 @@ def library_identity(lib):
     return ("dso", int(handle)) if handle is not None else ("library", lib)
 
 
-# ── Optional Host OOM Reclaim Callback & 11-symbol Native VAE C-API ────────────
+# ── Optional Host OOM Reclaim / Cancel Callbacks & 11-symbol Native VAE C-API ──
 # Deliberately kept outside qf_capi.py (_CAPI_SIGNATURES=25, __all__=35) so
 # older 0.0.24 host libraries remain 100% compatible without ABI mismatch.
+
+QF_ERR_CANCELLED = 9
 
 _QF_DTYPE_UINT8 = 9
 _QF_VAE_LAYOUT_BCTHW = 0
@@ -235,6 +238,7 @@ _OPTIONAL_VAE_CAPI_SIGNATURES = (
     ("qf_vae_resident_vram_bytes", ctypes.c_int, [_V_OPT, ctypes.POINTER(ctypes.c_uint64)]),
 )
 
+
 _HOST_OOM_CB_TYPE = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
 _HOST_OOM_CB_LOCK = threading.Lock()
 _HOST_OOM_CB_REF = None
@@ -297,6 +301,100 @@ def _register_host_oom_reclaim_cb(lib):
         return True
 
 
+_CANCEL_CB_TYPE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
+_CANCEL_CB_LOCK = threading.Lock()
+_CANCEL_CB_REF = None
+_CANCEL_CB_FN = None
+_CANCEL_CB_ATEXIT_REGISTERED = False
+_ENV_HOST_RESERVED_VRAM_MB = "QF_HOST_RESERVED_VRAM_MB"
+
+
+def _cancel_poll_trampoline(_user_data):
+    """Cancel poll callback invoked by the C engine; never raises into C and returns 1 when interrupted."""
+    try:
+        _sys = sys
+        if _sys is None or _sys.is_finalizing():
+            return 0
+        cmm = _sys.modules.get("comfy.model_management")
+        if cmm is None:
+            comfy_pkg = _sys.modules.get("comfy")
+            cmm = getattr(comfy_pkg, "model_management", None) if comfy_pkg is not None else None
+        fn = getattr(cmm, "processing_interrupted", None)
+        return 1 if (callable(fn) and bool(fn())) else 0
+    except BaseException:  # noqa: BLE001
+        return 0
+
+
+def _unregister_cancel_cb():
+    """Unregister cancel callback so C++ drains in-flight polls before dropping the trampoline ref."""
+    global _CANCEL_CB_REF, _CANCEL_CB_FN
+    with _CANCEL_CB_LOCK:
+        fn = _CANCEL_CB_FN
+        _CANCEL_CB_FN = None
+        if fn is not None:
+            try:
+                fn(None, None)
+            except BaseException:  # noqa: BLE001
+                pass
+        _CANCEL_CB_REF = None
+
+
+def _register_cancel_cb(lib):
+    """Optionally probe and register qf_set_cancel_cb (compatible with 25/37-symbol engines)."""
+    global _CANCEL_CB_REF, _CANCEL_CB_FN, _CANCEL_CB_ATEXIT_REGISTERED
+    fn = getattr(lib, "qf_set_cancel_cb", None)
+    if fn is None or not callable(fn):
+        return False
+    try:
+        fn.restype = ctypes.c_int
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    except (AttributeError, TypeError):
+        pass
+    with _CANCEL_CB_LOCK:
+        if _CANCEL_CB_REF is None:
+            _CANCEL_CB_REF = _CANCEL_CB_TYPE(_cancel_poll_trampoline)
+        cb = _CANCEL_CB_REF
+        try:
+            st = fn(cb, None)
+        except Exception:  # noqa: BLE001
+            return False
+        if st is not None and st != QF_OK:
+            return False
+        _CANCEL_CB_FN = fn
+        if not _CANCEL_CB_ATEXIT_REGISTERED:
+            atexit.register(_unregister_cancel_cb)
+            _CANCEL_CB_ATEXIT_REGISTERED = True
+        return True
+
+
+def _sync_host_reserved_vram_env():
+    """Propagate ComfyUI extra_reserved_memory() to QF_HOST_RESERVED_VRAM_MB unless already user-set."""
+    if os.environ.get(_ENV_HOST_RESERVED_VRAM_MB, "").strip():
+        return False
+    _sys = sys
+    if _sys is None:
+        return False
+    cmm = _sys.modules.get("comfy.model_management")
+    if cmm is None:
+        comfy_pkg = _sys.modules.get("comfy")
+        cmm = getattr(comfy_pkg, "model_management", None) if comfy_pkg is not None else None
+    fn = getattr(cmm, "extra_reserved_memory", None)
+    if not callable(fn):
+        return False
+    try:
+        raw = fn()
+    except Exception:  # noqa: BLE001
+        return False
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return False
+    if isinstance(raw, float) and not math.isfinite(raw):
+        return False
+    if raw < 0:
+        return False
+    os.environ[_ENV_HOST_RESERVED_VRAM_MB] = str(int(raw) >> 20)
+    return True
+
+
 def _bind_optional_vae(lib):
     """Non-intrusively probe and bind all 11 optional qf_vae_* symbols; sets lib._qf_has_vae_api."""
     fns = []
@@ -346,6 +444,7 @@ def _bind(lib):
         fn.restype = restype
         fn.argtypes = argtypes
     _register_host_oom_reclaim_cb(lib)
+    _register_cancel_cb(lib)
     _bind_optional_vae(lib)
     return lib
 
@@ -1657,6 +1756,7 @@ def _assert_torch_cuda_family(provided, dirs, linker):
 def load_lib(device_id=None):
     """Load and bind the 25-symbol PC Engine host library once per process."""
     global _LIB, _LIB_PATH, _FINGERPRINT_PENDING, _ENGINE_DEVICE
+    _sync_host_reserved_vram_env()
     if _LIB is not None:
         return _LIB
     with _LIB_LOCK:
@@ -1867,6 +1967,7 @@ def create_transformer(lib, *, create_params=None, **create_kwargs):
     if not isinstance(p, QFXfmCreateParams):
         raise TypeError("creation requires QFXfmCreateParams")
     _refuse_session_knobs_in_create(p.config_json)
+    _sync_host_reserved_vram_env()
     handle = ctypes.c_void_p()
     st = lib.qf_xfm_create(ctypes.byref(p), ctypes.byref(handle))
     if st != QF_OK or not handle:

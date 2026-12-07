@@ -708,10 +708,12 @@ class TestH3LatentUpscaleNode(unittest.TestCase):
 
             samples, video, audio, px = self._make_samples(env, 96, 64)
             with mock.patch.object(plugin, "_folder_paths", fake_fp):
-                # Neural path via target_width/target_height
+                # Neural path via target_width/target_height sets qf_neural_upscaled=True
                 out1, w1, h1 = node.upscale(
                     samples, 1.5, "nearest-exact", target_width=160, target_height=96, upscale_model=fname, sharpness=3
                 )
+                self.assertIs(out1.get("qf_neural_upscaled"), True)
+                self.assertNotIn("qf_neural_upscaled", samples)
                 v1, a1 = out1["samples"].unbind()
                 self.assertEqual((w1, h1), (160, 96))
                 self.assertEqual((v1.shape[-1] * px, v1.shape[-2] * px), (160, 96))
@@ -719,8 +721,9 @@ class TestH3LatentUpscaleNode(unittest.TestCase):
                 ref_neural_1 = up_mod.upscale_video_latent(video, 96 // px, 160 // px, str(fpath), sharpness=3)
                 self.assertLess(float((v1 - ref_neural_1).abs().max().item()), 1e-6)
 
-                # Neural path via scale_by
+                # Neural path via scale_by sets qf_neural_upscaled=True
                 out2, w2, h2 = node.upscale(samples, 2.0, "nearest-exact", upscale_model=fname, sharpness=3)
+                self.assertIs(out2.get("qf_neural_upscaled"), True)
                 v2, a2 = out2["samples"].unbind()
                 self.assertEqual((w2, h2), (192, 128))
                 self.assertEqual((v2.shape[-1] * px, v2.shape[-2] * px), (192, 128))
@@ -738,6 +741,7 @@ class TestH3LatentUpscaleNode(unittest.TestCase):
                     out_id, wid, hid = node.upscale(
                         samples, 1.0, "nearest-exact", target_width=96, target_height=64, upscale_model=fname, sharpness=3
                     )
+                self.assertIs(out_id.get("qf_neural_upscaled"), True)
                 vid, aid = out_id["samples"].unbind()
                 self.assertEqual((wid, hid), (96, 64))
                 self.assertTrue(torch.equal(vid, video))
@@ -746,15 +750,33 @@ class TestH3LatentUpscaleNode(unittest.TestCase):
                 self.assertFalse(torch.equal(vid, video))
                 self.assertTrue(torch.equal(aid, audio))
 
-                # Classic "none" fallback is bit-exact with comfy.utils.common_upscale and differs measurably from neural path
+                # Classic "none" fallback is bit-exact with comfy.utils.common_upscale, omits/clears qf_neural_upscaled,
+                # and does not mutate caller's input dict
                 out_none, wn, hn = node.upscale(
                     samples, 1.5, "nearest-exact", target_width=160, target_height=96, upscale_model="none", sharpness=3
                 )
+                self.assertNotIn("qf_neural_upscaled", out_none)
+                tagged_samples = dict(samples, qf_neural_upscaled=True)
+                out_none_cleared, _, _ = node.upscale(
+                    tagged_samples, 1.5, "nearest-exact", target_width=160, target_height=96, upscale_model="none", sharpness=3
+                )
+                self.assertNotIn("qf_neural_upscaled", out_none_cleared)
+                self.assertIs(tagged_samples.get("qf_neural_upscaled"), True)
                 vn, an = out_none["samples"].unbind()
                 ref_none = env["utils"].common_upscale(video, 160 // px, 96 // px, "nearest-exact", "disabled")
                 self.assertTrue(torch.equal(vn, ref_none))
                 self.assertTrue(torch.equal(an, audio))
                 self.assertGreater(float((v1 - vn).abs().max().item()), 1e-3)
+
+                # 4-widget INPUT_TYPES signature lock (no 5th widget added)
+                it = plugin.NODE_CLASS_MAPPINGS["QuantFuncH3LatentUpscale"].INPUT_TYPES()
+                widget_keys = [
+                    k for sec in ("required", "optional")
+                    for k, spec in it.get(sec, {}).items()
+                    if not (isinstance(spec, tuple) and len(spec) >= 2 and isinstance(spec[1], dict) and spec[1].get("forceInput"))
+                    and k != "samples"
+                ]
+                self.assertEqual(widget_keys, ["scale_by", "upscale_method", "upscale_model", "sharpness"])
 
             # Direct upscale_video_latent 1.0x identity short-circuit & downscale rejection
             with mock.patch.object(up_mod, "_load_cached_upscaler", side_effect=AssertionError("must not load at 1.0x")):
@@ -1519,6 +1541,16 @@ class TestMutations(unittest.TestCase):
         locs = {}
         exec(compile(mut_upscale_src, str(INIT_PATH), "exec"), plugin.__dict__, locs)
         with mock.patch.object(cls, "upscale", locs["upscale"]):
+            with self.assertRaises(AssertionError):
+                TestH3LatentUpscaleNode("test_node_neural_fallback_direct_identity_and_downscale_guards").debug()
+
+        # (a2) M14 mutation: classic interpolation branch wrongly sets qf_neural_upscaled=True -> MUST fail RED
+        pop_line = 'out.pop("qf_neural_upscaled", None)'
+        self.assertIn(pop_line, upscale_src)
+        mut_m14_src = upscale_src.replace(pop_line, 'out["qf_neural_upscaled"] = True', 1)
+        locs_m14 = {}
+        exec(compile(mut_m14_src, str(INIT_PATH), "exec"), plugin.__dict__, locs_m14)
+        with mock.patch.object(cls, "upscale", locs_m14["upscale"]):
             with self.assertRaises(AssertionError):
                 TestH3LatentUpscaleNode("test_node_neural_fallback_direct_identity_and_downscale_guards").debug()
 

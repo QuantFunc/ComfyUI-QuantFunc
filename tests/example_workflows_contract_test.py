@@ -34,6 +34,8 @@ EXPECTED_WORKFLOWS = {
     "QuantFunc-Krea2-t2i.json",
     "QuantFunc-Krea2-t2i-double-sampling.json",
     "QuantFunc-LTX25-t2v.json",
+    "QuantFunc-MiniMaxH3-Image-edit.json",
+    "QuantFunc-MiniMaxH3-Image-t2i.json",
     "QuantFunc-MiniMaxH3-fl2va.json",
     "QuantFunc-MiniMaxH3-fl2va-double-sampling.json",
     "QuantFunc-MiniMaxH3-fl2va-flex-6step.json",
@@ -42,6 +44,8 @@ EXPECTED_WORKFLOWS = {
     "QuantFunc-MiniMaxH3-ref2va-double-sampling.json",
     "QuantFunc-MiniMaxH3-ref2va-flex-6step.json",
     "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json",
+    "QuantFunc-MOSS-Image-edit.json",
+    "QuantFunc-MOSS-Image-t2i.json",
     "QuantFunc-QwenImage21-edit.json",
     "QuantFunc-QwenImage21-edit-multi-reference.json",
     "QuantFunc-QwenImage21-edit-remove-background.json",
@@ -247,6 +251,8 @@ VIDEO_RESOLUTION_SPECS = {
 
 
 def _expected_sampler_name(name):
+    if name.startswith("QuantFunc-MiniMaxH3-Image-"):
+        return "euler"
     if name in H3_FLEX_6STEP_SPECS or name == "QuantFunc-MiniMaxH3-fl2va-double-sampling.json":
         return "lcm"
     return "res_multistep"
@@ -1623,7 +1629,7 @@ def _validate_all_samplers_res_multistep(name, doc):
                     f"{name}: KSamplerSelect node {nid} widgets_values_named['sampler_name']="
                     f"{wvn['sampler_name']!r} != {expected_sampler!r}"
                 )
-        elif ntype == "MarkdownNote":
+        elif ntype == "MarkdownNote" and not name.startswith("QuantFunc-MiniMaxH3-Image-"):
             note_text = json.dumps(wv) + json.dumps(wvn)
             if "euler" in note_text.lower():
                 raise ValueError(f"{name}: MarkdownNote node {nid} contains stale 'euler' reference")
@@ -1743,7 +1749,7 @@ def _validate_bilingual_usage_and_quality_notes(name, doc, loaders):
                 raise ValueError(
                     f"{name}: MarkdownNote id=1 mentions {cache_tok!r} even though its loader has no cache widget"
                 )
-    if name.startswith("QuantFunc-MiniMaxH3-"):
+    if name.startswith("QuantFunc-MiniMaxH3-") and not name.startswith("QuantFunc-MiniMaxH3-Image-"):
         for h3_tok in _H3_480P_NOTE_TOKENS:
             if h3_tok not in text:
                 raise ValueError(
@@ -1864,6 +1870,114 @@ def _validate_docs_bilingual_and_guidance(doc_name, text):
             raise ValueError(f"{doc_name}: quality_enhance paragraph carries banned/NOTE_PARTS terms {banned!r}")
 
 
+def _check_loader_clip_vae_models(name, doc, expected_models):
+    for node_type, want_dir, want_name in expected_models:
+        node = next((n for n in doc["nodes"] if n.get("type") == node_type and n.get("mode", 0) == 0), None)
+        if node is None:
+            raise ValueError(f"{name}: missing active {node_type}")
+        models = (node.get("properties") or {}).get("models")
+        if not isinstance(models, list) or not models:
+            raise ValueError(f"{name}: {node_type} missing properties.models download list")
+        entry = next((m for m in models if isinstance(m, dict) and m.get("name") == want_name), None)
+        if entry is None:
+            raise ValueError(f"{name}: {node_type} properties.models missing {want_name!r}")
+        if entry.get("directory") != want_dir:
+            raise ValueError(f"{name}: {node_type} properties.models directory={entry.get('directory')!r} != {want_dir!r}")
+        url = entry.get("url", "")
+        if not isinstance(url, str) or not url.startswith("https://huggingface.co/") or "/resolve/main/" not in url:
+            raise ValueError(f"{name}: {node_type} properties.models invalid HF resolve URL {url!r}")
+
+
+def _validate_h3_image(name, doc, loaders):
+    h3_loaders = [(n, vals) for n, vals in loaders if n.get("type") == "QuantFuncH3ImageLoader"]
+    if not h3_loaders:
+        raise ValueError(f"{name}: missing QuantFuncH3ImageLoader")
+    for _n, vals in h3_loaders:
+        if vals.get("sparse_attn") != "off":
+            raise ValueError(f"{name}: H3-Image loader sparse_attn={vals.get('sparse_attn')!r} != 'off'")
+        if vals.get("quality_enhance") is not True:
+            raise ValueError(f"{name}: H3-Image loader quality_enhance={vals.get('quality_enhance')!r} is not True")
+        if vals.get("pinned_memory") is not False:
+            raise ValueError(f"{name}: H3-Image loader pinned_memory={vals.get('pinned_memory')!r} is not False")
+
+    _check_loader_clip_vae_models(name, doc, (
+        ("QuantFuncH3ImageLoader", "diffusion_models", "minimax_h3_image_pruned_int8_convrot.safetensors"),
+        ("CLIPLoader", "text_encoders", "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"),
+        ("VAELoader", "vae", "minimax_h3_image_vae_fp16.safetensors"),
+    ))
+    clip_node = next(n for n in doc["nodes"] if n.get("type") == "CLIPLoader")
+    if clip_node.get("widgets_values", [None, None])[1] != "minimax":
+        raise ValueError(f"{name}: H3-Image CLIPLoader type != 'minimax'")
+    cond = next((n for n in doc["nodes"] if n.get("type") == "MiniMaxH3ImageConditioning" and n.get("mode", 0) == 0), None)
+    if cond is None:
+        raise ValueError(f"{name}: missing active MiniMaxH3ImageConditioning")
+    if "-edit" in name:
+        li = next((n for n in doc["nodes"] if n.get("type") == "LoadImage" and n.get("mode", 0) == 0), None)
+        if li is None:
+            raise ValueError(f"{name}: edit workflow missing LoadImage")
+        img_inp = next((i for i in (cond.get("inputs") or []) if i.get("name") == "images.image_1"), None)
+        if img_inp is None or img_inp.get("link") is None:
+            raise ValueError(f"{name}: MiniMaxH3ImageConditioning.images.image_1 must be wired in edit workflow")
+        if "<Picture 1>" not in str((cond.get("widgets_values") or [""])[0]):
+            raise ValueError(f"{name}: edit prompt must reference <Picture 1>")
+
+    samplers = [n for n in doc["nodes"] if n.get("type") == "KSampler" and n.get("mode", 0) == 0]
+    if not samplers:
+        raise ValueError(f"{name}: H3-Image workflow missing active KSampler")
+    for ks in samplers:
+        kwv = ks.get("widgets_values") or []
+        if len(kwv) < 7 or kwv[2] != 6 or float(kwv[3]) != 1.0 or kwv[4] != "euler" or kwv[5] != "simple":
+            raise ValueError(f"{name}: H3-Image KSampler mismatch: {kwv!r}")
+    if not any(n.get("type") == "SaveImage" and n.get("mode", 0) == 0 for n in doc["nodes"]):
+        raise ValueError(f"{name}: H3-Image workflow missing SaveImage")
+
+
+def _validate_moss_image(name, doc, loaders):
+    moss_loaders = [(n, vals) for n, vals in loaders if n.get("type") == "QuantFuncMOSSImageLoader"]
+    if not moss_loaders:
+        raise ValueError(f"{name}: missing QuantFuncMOSSImageLoader")
+    for _n, vals in moss_loaders:
+        if vals.get("sparse_attn") != "off":
+            raise ValueError(f"{name}: MOSS-Image loader sparse_attn={vals.get('sparse_attn')!r} != 'off'")
+        if vals.get("quality_enhance") is not True:
+            raise ValueError(f"{name}: MOSS-Image loader quality_enhance={vals.get('quality_enhance')!r} is not True")
+        if vals.get("pinned_memory") is not False:
+            raise ValueError(f"{name}: MOSS-Image loader pinned_memory={vals.get('pinned_memory')!r} is not False")
+
+    _check_loader_clip_vae_models(name, doc, (
+        ("QuantFuncMOSSImageLoader", "diffusion_models", "moss_image_sft_int8_convrot.safetensors"),
+        ("CLIPLoader", "text_encoders", "qwen3.5_9b_w4a8_gptq.safetensors"),
+        ("VAELoader", "vae", "flux2-vae.safetensors"),
+    ))
+    clip_node = next(n for n in doc["nodes"] if n.get("type") == "CLIPLoader")
+    if clip_node.get("widgets_values", [None, None])[1] != "moss_image":
+        raise ValueError(f"{name}: MOSS-Image CLIPLoader type != 'moss_image'")
+    empty = next((n for n in doc["nodes"] if n.get("type") == "EmptyFlux2LatentImage" and n.get("mode", 0) == 0), None)
+    if empty is None or empty.get("widgets_values") != [1024, 1024, 1]:
+        raise ValueError(f"{name}: MOSS-Image EmptyFlux2LatentImage invalid: {empty and empty.get('widgets_values')!r}")
+    if "-edit" in name:
+        li = next((n for n in doc["nodes"] if n.get("type") == "LoadImage" and n.get("mode", 0) == 0), None)
+        encs = [n for n in doc["nodes"] if n.get("type") == "TextEncodeMOSSImageEdit" and n.get("mode", 0) == 0]
+        if li is None or not encs:
+            raise ValueError(f"{name}: MOSS-Image edit workflow missing LoadImage or TextEncodeMOSSImageEdit")
+        for enc in encs:
+            ewv = enc.get("widgets_values") or []
+            if len(ewv) < 3 or ewv[1] not in ("ai-toolkit", "Moss-Image-Edit"):
+                raise ValueError(f"{name}: TextEncodeMOSSImageEdit invalid edit_format: {ewv!r}")
+            img_inp = next((i for i in (enc.get("inputs") or []) if i.get("name") == "images.image_1"), None)
+            if img_inp is None or img_inp.get("link") is None:
+                raise ValueError(f"{name}: TextEncodeMOSSImageEdit.images.image_1 must be wired")
+    samplers = [n for n in doc["nodes"] if n.get("type") == "KSampler" and n.get("mode", 0) == 0]
+    if not samplers:
+        raise ValueError(f"{name}: MOSS-Image workflow missing active KSampler")
+    for ks in samplers:
+        kwv = ks.get("widgets_values") or []
+        if len(kwv) < 7 or kwv[2] != 20 or float(kwv[3]) != 3.0 or kwv[4] != "res_multistep" or kwv[5] != "simple":
+            raise ValueError(f"{name}: MOSS-Image KSampler mismatch: {kwv!r}")
+    if not any(n.get("type") == "SaveImage" and n.get("mode", 0) == 0 for n in doc["nodes"]):
+        raise ValueError(f"{name}: MOSS-Image workflow missing SaveImage")
+
+
 def validate_workflow(name, raw_text, loader_schemas):
     """Validate one shipped example workflow JSON against all plugin contracts."""
     if not isinstance(raw_text, str):
@@ -1891,6 +2005,10 @@ def validate_workflow(name, raw_text, loader_schemas):
         _validate_qi21(name, doc, loaders)
     elif name.startswith("QuantFunc-LTX25-"):
         _validate_ltx25(name, doc, loaders)
+    elif name.startswith("QuantFunc-MiniMaxH3-Image-"):
+        _validate_h3_image(name, doc, loaders)
+    elif name.startswith("QuantFunc-MOSS-Image-"):
+        _validate_moss_image(name, doc, loaders)
     elif name.startswith("QuantFunc-MiniMaxH3-"):
         _validate_minimax_h3(name, raw_text, doc, loaders)
     return doc
@@ -1913,28 +2031,41 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         mutator(doc)
         return json.dumps(doc, indent=2, ensure_ascii=False)
 
-    def test_exact_16_example_workflows_exist_and_schemas_loaded(self):
+    def test_exact_20_example_workflows_exist_and_schemas_loaded(self):
         self.assertEqual(set(self.raw_workflows), EXPECTED_WORKFLOWS)
         self.assertEqual(
             set(self.schemas),
-            {"QuantFuncLTXLoader", "QuantFuncKrea2Loader", "QuantFuncQwenImage21Loader", "QuantFuncH3Loader"},
+            {
+                "QuantFuncLTXLoader",
+                "QuantFuncKrea2Loader",
+                "QuantFuncQwenImage21Loader",
+                "QuantFuncH3Loader",
+                "QuantFuncH3ImageLoader",
+                "QuantFuncMOSSImageLoader",
+            },
         )
 
-    def test_all_16_shipped_workflows_pass_contract(self):
+    def test_all_20_shipped_workflows_pass_contract(self):
         h3_prefixes = []
+        img_prefixes = []
         for wf_name, raw_text in sorted(self.raw_workflows.items()):
             with self.subTest(workflow=wf_name):
                 doc = validate_workflow(wf_name, raw_text, self.schemas)
                 self.assertIsInstance(doc, dict)
-                if wf_name.startswith("QuantFunc-MiniMaxH3-"):
+                if wf_name.startswith("QuantFunc-MiniMaxH3-") and not wf_name.startswith("QuantFunc-MiniMaxH3-Image-"):
                     save = next(n for n in doc["nodes"] if n.get("type") == "SaveVideo")
                     prefix = save["widgets_values"][0]
                     wvn = save.get("widgets_values_named")
                     if isinstance(wvn, dict) and "filename_prefix" in wvn:
                         self.assertEqual(wvn["filename_prefix"], prefix)
                     h3_prefixes.append(prefix)
+                elif wf_name.startswith(("QuantFunc-MiniMaxH3-Image-", "QuantFunc-MOSS-Image-")):
+                    save = next(n for n in doc["nodes"] if n.get("type") == "SaveImage")
+                    img_prefixes.append(save["widgets_values"][0])
         self.assertEqual(len(h3_prefixes), 8)
         self.assertEqual(len(set(h3_prefixes)), 8, f"Duplicate MiniMax-H3 SaveVideo prefixes: {h3_prefixes!r}")
+        self.assertEqual(len(img_prefixes), 4)
+        self.assertEqual(len(set(img_prefixes)), 4, f"Duplicate MOSS/H3-Image SaveImage prefixes: {img_prefixes!r}")
 
     # ── Negative / Mutation Arms ───────────────────────────────────────────────
 
@@ -4147,6 +4278,129 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "BasicScheduler"):
                 validate_workflow(wf_ref8, self._mutate_doc(wf_ref8, mut_ref8_flex), self.schemas)
+
+    def test_mutation_h3_image_and_moss_image_rejected(self):
+        # All 4 MiniMax-H3-Image & MOSS-Image workflows must fail-closed on contract drift
+        loader_cases = (
+            ("QuantFunc-MiniMaxH3-Image-t2i.json", "QuantFuncH3ImageLoader", "moss_image_sft_int8_convrot.safetensors"),
+            ("QuantFunc-MiniMaxH3-Image-edit.json", "QuantFuncH3ImageLoader", "moss_image_sft_int8_convrot.safetensors"),
+            ("QuantFunc-MOSS-Image-t2i.json", "QuantFuncMOSSImageLoader", "minimax_h3_image_pruned_int8_convrot.safetensors"),
+            ("QuantFunc-MOSS-Image-edit.json", "QuantFuncMOSSImageLoader", "minimax_h3_image_pruned_int8_convrot.safetensors"),
+        )
+        for wf, lcls, wrong_xfm in loader_cases:
+            for field, bad_val, pat in (
+                ("transformer", wrong_xfm, "file_hints"),
+                ("sparse_attn", "balanced", "sparse_attn"),
+                ("quality_enhance", False, "quality_enhance"),
+                ("pinned_memory", True, "pinned_memory"),
+            ):
+                with self.subTest(wf=wf, field=field):
+                    idx = self._widget_index(lcls, field)
+
+                    def mut_dial(doc, c=lcls, i=idx, v=bad_val):
+                        next(n for n in doc["nodes"] if n["type"] == c)["widgets_values"][i] = v
+
+                    with self.assertRaisesRegex(ValueError, pat):
+                        validate_workflow(wf, self._mutate_doc(wf, mut_dial), self.schemas)
+
+            for node_type, mut_kind, pat in (
+                (lcls, "drop_models", "properties.models"),
+                (lcls, "bad_dir", "directory="),
+                ("CLIPLoader", "drop_models", "properties.models"),
+                ("VAELoader", "drop_models", "properties.models"),
+                ("SaveImage", "bypass", "SaveImage"),
+            ):
+                with self.subTest(wf=wf, node_type=node_type, mut_kind=mut_kind):
+                    def mut_meta(doc, nt=node_type, mk=mut_kind):
+                        node = next(n for n in doc["nodes"] if n["type"] == nt)
+                        if mk == "drop_models":
+                            node["properties"].pop("models", None)
+                        elif mk == "bad_dir":
+                            node["properties"]["models"][0]["directory"] = "checkpoints"
+                        elif mk == "bypass":
+                            node["mode"] = 4
+
+                    with self.assertRaisesRegex(ValueError, pat):
+                        validate_workflow(wf, self._mutate_doc(wf, mut_meta), self.schemas)
+
+        def _unwire_image_1(doc, cond_type):
+            li = next(n for n in doc["nodes"] if n.get("type") == "LoadImage")
+            for cond in doc["nodes"]:
+                if cond.get("type") != cond_type:
+                    continue
+                for inp in cond.get("inputs") or []:
+                    if inp.get("name") == "images.image_1" and inp.get("link") is not None:
+                        lid = inp["link"]
+                        inp["link"] = None
+                        doc["links"] = [l for l in doc["links"] if l[0] != lid]
+                        for n in doc["nodes"]:
+                            for out in n.get("outputs") or []:
+                                if lid in (out.get("links") or []):
+                                    out["links"] = [x for x in out["links"] if x != lid]
+            new_nid = max(n["id"] for n in doc["nodes"]) + 1
+            new_lid = doc.get("last_link_id", 100) + 1
+            doc["last_node_id"] = new_nid
+            doc["last_link_id"] = new_lid
+            li["outputs"][0]["links"].append(new_lid)
+            doc["links"].append([new_lid, li["id"], 0, new_nid, 0, "IMAGE"])
+            doc["nodes"].append({
+                "id": new_nid,
+                "type": "PreviewImage",
+                "mode": 0,
+                "inputs": [{"name": "images", "type": "IMAGE", "link": new_lid}],
+                "outputs": [],
+                "properties": {"Node name for S&R": "PreviewImage"},
+                "widgets_values": [],
+            })
+
+        # H3-Image specifics: CLIPLoader type, conditioning node, edit <Picture 1> & image_1, KSampler preset
+        for h3_wf in ("QuantFunc-MiniMaxH3-Image-t2i.json", "QuantFunc-MiniMaxH3-Image-edit.json"):
+            for case, fn, pat in (
+                ("bad_clip_type", lambda d: next(n for n in d["nodes"] if n["type"] == "CLIPLoader")["widgets_values"].__setitem__(1, "flux"), "type != 'minimax'"),
+                ("bypass_cond", lambda d: next(n for n in d["nodes"] if n["type"] == "MiniMaxH3ImageConditioning").__setitem__("mode", 4), "MiniMaxH3ImageConditioning"),
+                ("bad_steps", lambda d: next(n for n in d["nodes"] if n["type"] == "KSampler")["widgets_values"].__setitem__(2, 8), "KSampler"),
+                ("bad_cfg", lambda d: next(n for n in d["nodes"] if n["type"] == "KSampler")["widgets_values"].__setitem__(3, 3.0), "KSampler"),
+                ("bad_sampler", lambda d: next(n for n in d["nodes"] if n["type"] == "KSampler")["widgets_values"].__setitem__(4, "dpmpp_2m"), "KSampler"),
+                ("bad_scheduler", lambda d: next(n for n in d["nodes"] if n["type"] == "KSampler")["widgets_values"].__setitem__(5, "karras"), "KSampler"),
+            ):
+                with self.subTest(wf=h3_wf, case=case):
+                    with self.assertRaisesRegex(ValueError, pat):
+                        validate_workflow(h3_wf, self._mutate_doc(h3_wf, fn), self.schemas)
+
+        h3_edit = "QuantFunc-MiniMaxH3-Image-edit.json"
+        for case, fn, pat in (
+            ("bypass_load_image", lambda d: next(n for n in d["nodes"] if n["type"] == "LoadImage").__setitem__("mode", 4), "LoadImage"),
+            ("unwire_image_1", lambda d: _unwire_image_1(d, "MiniMaxH3ImageConditioning"), "images.image_1"),
+            ("drop_picture_token", lambda d: next(n for n in d["nodes"] if n["type"] == "MiniMaxH3ImageConditioning")["widgets_values"].__setitem__(0, "Restyle under warm sunset lighting"), "<Picture 1>"),
+        ):
+            with self.subTest(wf=h3_edit, case=case):
+                with self.assertRaisesRegex(ValueError, pat):
+                    validate_workflow(h3_edit, self._mutate_doc(h3_edit, fn), self.schemas)
+
+        # MOSS-Image specifics: CLIPLoader type, EmptyFlux2LatentImage, edit_format & image_1, KSampler preset
+        for moss_wf in ("QuantFunc-MOSS-Image-t2i.json", "QuantFunc-MOSS-Image-edit.json"):
+            for case, fn, pat in (
+                ("bad_clip_type", lambda d: next(n for n in d["nodes"] if n["type"] == "CLIPLoader")["widgets_values"].__setitem__(1, "flux"), "type != 'moss_image'"),
+                ("bad_latent_size", lambda d: next(n for n in d["nodes"] if n["type"] == "EmptyFlux2LatentImage")["widgets_values"].__setitem__(0, 512), "EmptyFlux2LatentImage"),
+                ("bypass_empty_latent", lambda d: next(n for n in d["nodes"] if n["type"] == "EmptyFlux2LatentImage").__setitem__("mode", 4), "EmptyFlux2LatentImage"),
+                ("bad_steps", lambda d: next(n for n in d["nodes"] if n["type"] == "KSampler")["widgets_values"].__setitem__(2, 6), "KSampler"),
+                ("bad_cfg", lambda d: next(n for n in d["nodes"] if n["type"] == "KSampler")["widgets_values"].__setitem__(3, 1.0), "KSampler"),
+                ("bad_sampler", lambda d: next(n for n in d["nodes"] if n["type"] == "KSampler")["widgets_values"].__setitem__(4, "euler"), "KSampler"),
+                ("bad_scheduler", lambda d: next(n for n in d["nodes"] if n["type"] == "KSampler")["widgets_values"].__setitem__(5, "karras"), "KSampler"),
+            ):
+                with self.subTest(wf=moss_wf, case=case):
+                    with self.assertRaisesRegex(ValueError, pat):
+                        validate_workflow(moss_wf, self._mutate_doc(moss_wf, fn), self.schemas)
+
+        moss_edit = "QuantFunc-MOSS-Image-edit.json"
+        for case, fn, pat in (
+            ("bypass_load_image", lambda d: next(n for n in d["nodes"] if n["type"] == "LoadImage").__setitem__("mode", 4), "LoadImage"),
+            ("bad_edit_format", lambda d: next(n for n in d["nodes"] if n["type"] == "TextEncodeMOSSImageEdit")["widgets_values"].__setitem__(1, "invalid-edit-format"), "edit_format"),
+            ("unwire_image_1", lambda d: _unwire_image_1(d, "TextEncodeMOSSImageEdit"), "images.image_1"),
+        ):
+            with self.subTest(wf=moss_edit, case=case):
+                with self.assertRaisesRegex(ValueError, pat):
+                    validate_workflow(moss_edit, self._mutate_doc(moss_edit, fn), self.schemas)
 
 
 if __name__ == "__main__":

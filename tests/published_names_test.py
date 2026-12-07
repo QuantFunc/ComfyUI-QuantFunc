@@ -198,6 +198,30 @@ def main():
         ("qwen-image-2.1-int4", "*qwen-image-21*a8w4*", "qwen-image-21-a8w4.safetensors"),
         ("qwen-image-2.1-int4", "*qwen-image-21*mixed*", "qwen-image-21-mixed.safetensors"),
         ("qwen-image-2.1-int4", "*qwen-image-21*nvfp4*", "qwen-image-21-nvfp4.safetensors"),
+        # minimax-h3-image (12)
+        ("minimax-h3-image", "*minimax*h3*image*convrot*", "minimax_h3_image_pruned_int8_convrot.safetensors"),
+        ("minimax-h3-image", "*minimax*h3*image*w4a8*", "minimax_h3_image_pruned_w4a8.safetensors"),
+        ("minimax-h3-image", "*minimax*h3*image*a8w4*", "minimax_h3_image_pruned_a8w4.safetensors"),
+        ("minimax-h3-image", "*minimax*h3*image*mixed*", "minimax_h3_image_pruned_mixed.safetensors"),
+        ("minimax-h3-image", "*mmh3*image*convrot*", "mmh3_image_int8_convrot.safetensors"),
+        ("minimax-h3-image", "*mmh3*image*w4a8*", "mmh3_image_w4a8.safetensors"),
+        ("minimax-h3-image", "*mmh3*image*a8w4*", "mmh3_image_a8w4.safetensors"),
+        ("minimax-h3-image", "*mmh3*image*mixed*", "mmh3_image_mixed.safetensors"),
+        ("minimax-h3-image", "*h3img*convrot*", "h3img_int8_convrot.safetensors"),
+        ("minimax-h3-image", "*h3img*w4a8*", "h3img_w4a8.safetensors"),
+        ("minimax-h3-image", "*h3img*a8w4*", "h3img_a8w4.safetensors"),
+        ("minimax-h3-image", "*h3img*mixed*", "h3img_mixed.safetensors"),
+        # moss-image (10)
+        ("moss-image", "*moss*image*convrot*", "moss_image_sft_int8_convrot.safetensors"),
+        ("moss-image", "*moss*image*w4a8*", "moss_image_sft_W4A8.safetensors"),
+        ("moss-image", "*moss*image*a8w4*", "moss_image_sft_a8w4.safetensors"),
+        ("moss-image", "*moss*image*mixed*", "moss_image_sft_mixed.safetensors"),
+        ("moss-image", "*moss*image*quantfunc*", "moss_image_quantfunc_r128.safetensors"),
+        ("moss-image", "*moss*img*convrot*", "moss_img_int8_convrot.safetensors"),
+        ("moss-image", "*moss*img*w4a8*", "moss_img_w4a8.safetensors"),
+        ("moss-image", "*moss*img*a8w4*", "moss_img_a8w4.safetensors"),
+        ("moss-image", "*moss*img*mixed*", "moss_img_mixed.safetensors"),
+        ("moss-image", "*moss*img*quantfunc*", "moss_img_quantfunc_r128.safetensors"),
     ]
     all_preset_names = sorted(presets)
     actual_added = {
@@ -279,10 +303,13 @@ def main():
         "krea_dev_v2_int8_convrot.safetensors",
         "krea2_turbo_fp8_scaled.safetensors",
         "qwen_image_2.1_bf16.safetensors",
+        "qwen3.5_9b_w4a8_gptq.safetensors",
+        "flux2-vae.safetensors",
+        "minimax_h3_image_vae_fp16.safetensors",
     ]
     for fname in refused_by_all:
         accepted = [f"{p}:{a}" for p, a, pats in slots if name_matches_hints(fname, pats)]
-        check(f"unsupported/non-DiT checkpoint refused by all 4 families: {fname}",
+        check(f"unsupported/non-DiT checkpoint refused by all 6 families: {fname}",
               accepted == [], f"-> accepted by {accepted}")
 
     for h3_base in ("minimax_h3_fl2va_quantfunc_int4_r64_base.safetensors",

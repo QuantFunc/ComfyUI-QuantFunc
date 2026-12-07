@@ -3344,8 +3344,8 @@ def _get_comfy_vae_classes():
                 return _encode_video_or_tiled(self, x, tile_x=tile_x, tile_y=tile_y, overlap=overlap)
 
         @_console_safe_methods
-        class _QuantFuncNativeVaePatcher(mp.CoreModelPatcher):
-            """ComfyUI CoreModelPatcher bridge tracking native qf_vae_t VRAM without unpatch_model self-eviction."""
+        class _QuantFuncNativeVaePatcher(mp.ModelPatcher):
+            """ComfyUI ModelPatcher bridge tracking native qf_vae_t VRAM without ModelPatcherDynamic double-unload."""
 
             def __init__(self, *args, **kwargs):
                 super().__init__(*args, **kwargs)
@@ -3356,6 +3356,29 @@ def _get_comfy_vae_classes():
 
             def _engine(self):
                 return getattr(getattr(self, "model", None), "_qf", None)
+
+            def _vae_identity(self):
+                eng = self._engine()
+                if eng is None:
+                    return None
+                vae_ptr = getattr(eng, "vae", None)
+                if vae_ptr is None:
+                    return None
+                val = getattr(vae_ptr, "value", vae_ptr)
+                if val is None:
+                    return None
+                lib = getattr(eng, "lib", None)
+                lib_id = qfe.library_identity(lib) if qfe is not None and lib is not None else ("id", id(lib))
+                return ("vae", lib_id, int(val))
+
+            def is_clone(self, other):
+                if super().is_clone(other):
+                    return True
+                if not isinstance(other, _QuantFuncNativeVaePatcher):
+                    return False
+                self_id = self._vae_identity()
+                other_id = other._vae_identity()
+                return self_id is not None and self_id == other_id
 
             def _torch_model_size(self):
                 enc_id = id(getattr(self.model, "encoder", None))

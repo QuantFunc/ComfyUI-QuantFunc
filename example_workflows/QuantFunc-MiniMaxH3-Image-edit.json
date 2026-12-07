@@ -1,0 +1,528 @@
+{
+  "last_node_id": 10,
+  "last_link_id": 11,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [
+        -420,
+        0
+      ],
+      "size": [
+        500,
+        420
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {},
+      "widgets_values": [
+        "## QuantFunc MiniMax-H3-Image (Image Edit / 图像编辑)\n\n### Usage (English)\n- **QuantFunc MiniMax-H3-Image Loader** replaces stock `Load Diffusion Model`: load `models/diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors` (or `minimax_h3_image_pruned_w4a8.safetensors`), `CLIPLoader` (`minimax`, `models/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors`), and `VAELoader` (`models/vae/minimax_h3_image_vae_fp16.safetensors`).\n- Connect `LoadImage` to `MiniMaxH3ImageConditioning` `images.image_1` and wire `VAELoader` to `vae` to anchor the reference latent. Refer to the picture as `<Picture 1>` in the prompt; `width=0, height=0` auto-scales to `image_1` (or set up to `2048x2048` native tuning area).\n- Recommended PDD sampler preset: `6` steps, `CFG 1.0`, `euler` / `simple`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, best speed/quality balance). Switch to `int8` or `fp16` when testing maximum edit consistency.\n- **`quality_enhance`**: OFF is faster; ON (enabled by default here) preserves identity and crisp fine structure without reloading.\n- **`sparse_attn`**: keep `off` (default) for image editing fidelity; switch to `balanced` only for faster `2048x2048` edits.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc MiniMax-H3-Image Loader** 替换原生扩散模型加载器：将 `minimax_h3_image_pruned_int8_convrot.safetensors`（或 `minimax_h3_image_pruned_w4a8.safetensors`）放入 `models/diffusion_models`，`qwen3vl_32b_minimax_h3_int8_convrot.safetensors` 放入 `models/text_encoders`（类型 `minimax`），`minimax_h3_image_vae_fp16.safetensors` 放入 `models/vae`。\n- 将 `LoadImage` 连至 `MiniMaxH3ImageConditioning` 的 `images.image_1` 并接入 `vae` 以锚定参考潜空间；在提示词中用 `<Picture 1>` 指代原图。`width=0, height=0` 会自动跟随 `image_1` 缩放（显存充足时可设为原生 **`2048x2048`** 面积）。\n- 推荐 PDD 采样预设：`6` 步、`CFG 1.0`、`euler` / `simple`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`，速度与画质均衡）；需要更强主体细节还原可切换为 **`int8`** 或 **`fp16`**。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以保障主体一致性与锐度，关闭可提速，切换无需重载模型。\n- **`sparse_attn`**：编辑任务保持默认 **`off`**；生成 **`2048x2048`** 大图需提速时可切至 **`balanced`**。"
+      ],
+      "widgets_values_named": {
+        "text": "## QuantFunc MiniMax-H3-Image (Image Edit / 图像编辑)\n\n### Usage (English)\n- **QuantFunc MiniMax-H3-Image Loader** replaces stock `Load Diffusion Model`: load `models/diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors` (or `minimax_h3_image_pruned_w4a8.safetensors`), `CLIPLoader` (`minimax`, `models/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors`), and `VAELoader` (`models/vae/minimax_h3_image_vae_fp16.safetensors`).\n- Connect `LoadImage` to `MiniMaxH3ImageConditioning` `images.image_1` and wire `VAELoader` to `vae` to anchor the reference latent. Refer to the picture as `<Picture 1>` in the prompt; `width=0, height=0` auto-scales to `image_1` (or set up to `2048x2048` native tuning area).\n- Recommended PDD sampler preset: `6` steps, `CFG 1.0`, `euler` / `simple`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, best speed/quality balance). Switch to `int8` or `fp16` when testing maximum edit consistency.\n- **`quality_enhance`**: OFF is faster; ON (enabled by default here) preserves identity and crisp fine structure without reloading.\n- **`sparse_attn`**: keep `off` (default) for image editing fidelity; switch to `balanced` only for faster `2048x2048` edits.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc MiniMax-H3-Image Loader** 替换原生扩散模型加载器：将 `minimax_h3_image_pruned_int8_convrot.safetensors`（或 `minimax_h3_image_pruned_w4a8.safetensors`）放入 `models/diffusion_models`，`qwen3vl_32b_minimax_h3_int8_convrot.safetensors` 放入 `models/text_encoders`（类型 `minimax`），`minimax_h3_image_vae_fp16.safetensors` 放入 `models/vae`。\n- 将 `LoadImage` 连至 `MiniMaxH3ImageConditioning` 的 `images.image_1` 并接入 `vae` 以锚定参考潜空间；在提示词中用 `<Picture 1>` 指代原图。`width=0, height=0` 会自动跟随 `image_1` 缩放（显存充足时可设为原生 **`2048x2048`** 面积）。\n- 推荐 PDD 采样预设：`6` 步、`CFG 1.0`、`euler` / `simple`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`，速度与画质均衡）；需要更强主体细节还原可切换为 **`int8`** 或 **`fp16`**。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以保障主体一致性与锐度，关闭可提速，切换无需重载模型。\n- **`sparse_attn`**：编辑任务保持默认 **`off`**；生成 **`2048x2048`** 大图需提速时可切至 **`balanced`**。"
+      }
+    },
+    {
+      "id": 2,
+      "type": "QuantFuncH3ImageLoader",
+      "pos": [
+        120,
+        0
+      ],
+      "size": [
+        400,
+        290
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            1
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "qf_layout": 5,
+        "qf_sol_version": 3,
+        "Node name for S&R": "QuantFuncH3ImageLoader",
+        "models": [
+          {
+            "name": "minimax_h3_image_pruned_int8_convrot.safetensors",
+            "url": "https://huggingface.co/Comfy-Org/MiniMax-H3-Image/resolve/main/diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors",
+            "directory": "diffusion_models"
+          }
+        ]
+      },
+      "widgets_values": [
+        "minimax_h3_image_pruned_int8_convrot.safetensors",
+        "minimax-h3-image",
+        "auto",
+        "off",
+        true,
+        false
+      ]
+    },
+    {
+      "id": 3,
+      "type": "CLIPLoader",
+      "pos": [
+        120,
+        340
+      ],
+      "size": [
+        400,
+        110
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [
+            2,
+            3
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPLoader",
+        "models": [
+          {
+            "name": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+            "url": "https://huggingface.co/Comfy-Org/MiniMax-H3-Image/resolve/main/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+            "directory": "text_encoders"
+          }
+        ]
+      },
+      "widgets_values": [
+        "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "minimax",
+        "default"
+      ]
+    },
+    {
+      "id": 4,
+      "type": "VAELoader",
+      "pos": [
+        120,
+        500
+      ],
+      "size": [
+        400,
+        60
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            4,
+            10
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAELoader",
+        "models": [
+          {
+            "name": "minimax_h3_image_vae_fp16.safetensors",
+            "url": "https://huggingface.co/Comfy-Org/MiniMax-H3-Image/resolve/main/vae/minimax_h3_image_vae_fp16.safetensors",
+            "directory": "vae"
+          }
+        ]
+      },
+      "widgets_values": [
+        "minimax_h3_image_vae_fp16.safetensors"
+      ]
+    },
+    {
+      "id": 5,
+      "type": "LoadImage",
+      "pos": [
+        120,
+        620
+      ],
+      "size": [
+        300,
+        320
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            5
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": [],
+          "slot_index": 1
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage"
+      },
+      "widgets_values": [
+        "input_edit.png",
+        "image"
+      ]
+    },
+    {
+      "id": 6,
+      "type": "MiniMaxH3ImageConditioning",
+      "pos": [
+        570,
+        0
+      ],
+      "size": [
+        420,
+        290
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 2
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 4,
+          "shape": 7,
+          "localized_name": "vae"
+        },
+        {
+          "name": "images.image_1",
+          "type": "IMAGE",
+          "link": 5,
+          "shape": 7,
+          "localized_name": "image_1"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "links": [
+            6
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            8
+          ],
+          "slot_index": 1
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MiniMaxH3ImageConditioning"
+      },
+      "widgets_values": [
+        "Restyle <Picture 1> under warm sunset golden-hour lighting with subtle cinema bokeh, preserving the subject facial features and wardrobe",
+        0,
+        0
+      ]
+    },
+    {
+      "id": 7,
+      "type": "CLIPTextEncode",
+      "pos": [
+        570,
+        340
+      ],
+      "size": [
+        400,
+        110
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 3
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            7
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPTextEncode"
+      },
+      "widgets_values": [
+        ""
+      ]
+    },
+    {
+      "id": 8,
+      "type": "KSampler",
+      "pos": [
+        1040,
+        0
+      ],
+      "size": [
+        320,
+        270
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 1
+        },
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "link": 6
+        },
+        {
+          "name": "negative",
+          "type": "CONDITIONING",
+          "link": 7
+        },
+        {
+          "name": "latent_image",
+          "type": "LATENT",
+          "link": 8
+        }
+      ],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            9
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "KSampler"
+      },
+      "widgets_values": [
+        0,
+        "randomize",
+        6,
+        1.0,
+        "euler",
+        "simple",
+        1.0
+      ]
+    },
+    {
+      "id": 9,
+      "type": "VAEDecode",
+      "pos": [
+        1400,
+        0
+      ],
+      "size": [
+        220,
+        50
+      ],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 9
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 10
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            11
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAEDecode"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 10,
+      "type": "SaveImage",
+      "pos": [
+        1660,
+        0
+      ],
+      "size": [
+        500,
+        540
+      ],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 11
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveImage"
+      },
+      "widgets_values": [
+        "QuantFunc_MiniMaxH3_Image_edit"
+      ]
+    }
+  ],
+  "links": [
+    [
+      1,
+      2,
+      0,
+      8,
+      0,
+      "MODEL"
+    ],
+    [
+      2,
+      3,
+      0,
+      6,
+      0,
+      "CLIP"
+    ],
+    [
+      3,
+      3,
+      0,
+      7,
+      0,
+      "CLIP"
+    ],
+    [
+      4,
+      4,
+      0,
+      6,
+      1,
+      "VAE"
+    ],
+    [
+      5,
+      5,
+      0,
+      6,
+      2,
+      "IMAGE"
+    ],
+    [
+      6,
+      6,
+      0,
+      8,
+      1,
+      "CONDITIONING"
+    ],
+    [
+      7,
+      7,
+      0,
+      8,
+      2,
+      "CONDITIONING"
+    ],
+    [
+      8,
+      6,
+      1,
+      8,
+      3,
+      "LATENT"
+    ],
+    [
+      9,
+      8,
+      0,
+      9,
+      0,
+      "LATENT"
+    ],
+    [
+      10,
+      4,
+      0,
+      9,
+      1,
+      "VAE"
+    ],
+    [
+      11,
+      9,
+      0,
+      10,
+      0,
+      "IMAGE"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.8,
+      "offset": [
+        0,
+        0
+      ]
+    }
+  },
+  "version": 0.4
+}

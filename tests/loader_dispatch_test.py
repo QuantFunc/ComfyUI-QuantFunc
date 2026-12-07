@@ -90,6 +90,8 @@ def main():
     from qfn_test_pkg import qf_h3_modelpatcher as qh3
     from qfn_test_pkg import qf_krea2_modelpatcher as qk2
     from qfn_test_pkg import qf_qwenimage21_modelpatcher as qq21
+    from qfn_test_pkg import qf_h3_image_modelpatcher as qh3i
+    from qfn_test_pkg import qf_moss_modelpatcher as qmoss
 
     sys.path.insert(0, _HERE)
     import _banned_terms as _bt
@@ -108,6 +110,8 @@ def main():
     for f in ("other.safetensors", "not-a-model.txt",
               "fx-ltx-2.5-quantfunc-4bit.safetensors",
               "fx-minimax-h3-quantfunc-int4.safetensors",
+              "fx-minimax-h3-image-convrot.safetensors",
+              "fx-moss-image-convrot.safetensors",
               "fx-krea2-turbo-quantfunc-int4.safetensors",
               "fx-qwen-image-2.1-quantfunc-int4.safetensors"):
         open(os.path.join(dm, f), "wb").write(b"\0" * 16)
@@ -144,7 +148,8 @@ def main():
     folder_paths.add_model_folder_path("diffusion_models", dm2)
 
     cfgroot = os.path.join(tmp, "configs")
-    for preset in ("ltx2-2.5-22b", "minimax-h3-fl2va", "krea2-turbo-int4", "qwen-image-2.1-int4"):
+    for preset in ("ltx2-2.5-22b", "minimax-h3-fl2va", "minimax-h3-image", "moss-image",
+                   "krea2-turbo-int4", "qwen-image-2.1-int4"):
         shutil.copytree(os.path.join(_PLUGIN, "configs", preset), os.path.join(cfgroot, preset))
     for name, mf in (("fx-ltx", {"family": "ltx2"}), ("fx-h3", {"family": "minimax-h3"}),
                      ("fx-alien", {"family": "no-such-family"})):
@@ -239,17 +244,20 @@ def main():
 
     LtxL = qfn.NODE_CLASS_MAPPINGS["QuantFuncLTXLoader"]()
     H3L = qfn.NODE_CLASS_MAPPINGS["QuantFuncH3Loader"]()
+    H3ImgL = qfn.NODE_CLASS_MAPPINGS["QuantFuncH3ImageLoader"]()
+    MossL = qfn.NODE_CLASS_MAPPINGS["QuantFuncMOSSImageLoader"]()
     KreaL = qfn.NODE_CLASS_MAPPINGS["QuantFuncKrea2Loader"]()
     QiL = qfn.NODE_CLASS_MAPPINGS["QuantFuncQwenImage21Loader"]()
-    _FOUR = ("QuantFuncLTXLoader", "QuantFuncH3Loader", "QuantFuncKrea2Loader", "QuantFuncQwenImage21Loader")
+    _SIX = ("QuantFuncLTXLoader", "QuantFuncH3Loader", "QuantFuncH3ImageLoader",
+            "QuantFuncMOSSImageLoader", "QuantFuncKrea2Loader", "QuantFuncQwenImage21Loader")
 
-    # ── 1) UI surface: 4 loaders, hidden log_level & api_key, attention_backend, widget order ──
+    # ── 1) UI surface: 6 loaders, hidden log_level & api_key, attention_backend, widget order ──
     _nodes = sorted(qfn.NODE_CLASS_MAPPINGS)
-    check("8-node surface: 4 loaders + LoRA + H3 upscale, no Wan/CloudTE",
+    check("10-node surface: 6 loaders + LoRA + H3 upscale, no Wan/CloudTE",
           not any("Wan" in k or "CloudTE" in k for k in _nodes)
-          and set(_FOUR) | {"QuantFuncNativeLoRA", "QuantFuncH3LatentUpscale"} <= set(_nodes), f"-> {_nodes}")
-    _ll_bad = [n for n in _FOUR if qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES().get("hidden", {}).get("log_level") != ("STRING", {})]
-    check("log_level is hidden on all 4 loaders", not _ll_bad, f"-> {_ll_bad}")
+          and set(_SIX) | {"QuantFuncNativeLoRA", "QuantFuncH3LatentUpscale"} <= set(_nodes), f"-> {_nodes}")
+    _ll_bad = [n for n in _SIX if qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES().get("hidden", {}).get("log_level") != ("STRING", {})]
+    check("log_level is hidden on all 6 loaders", not _ll_bad, f"-> {_ll_bad}")
     check("ltx/h3 model_config lists only own-family presets",
           "fx-ltx" in LtxL.INPUT_TYPES()["optional"]["model_config"][0]
           and "krea2-turbo-int4" not in LtxL.INPUT_TYPES()["optional"]["model_config"][0]
@@ -258,10 +266,10 @@ def main():
     _saved_cfg = qfn._CONFIGS_DIR
     qfn._CONFIGS_DIR = os.path.join(_PLUGIN, "configs")
     try:
-        _real = {n: qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES() for n in _FOUR}
+        _real = {n: qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES() for n in _SIX}
     finally:
         qfn._CONFIGS_DIR = _saved_cfg
-    check("shipped configs hide single-preset model_config on all 4 loaders",
+    check("shipped configs hide single-preset model_config on all 6 loaders",
           all(len(v["optional"]["model_config"][0]) == 1 and v["optional"]["model_config"][1].get("hidden") is True
               for v in _real.values()))
 
@@ -272,26 +280,28 @@ def main():
     check("H3 node surface matches Layout 5 spec",
           list(H3L.INPUT_TYPES()["required"]) == ["transformer"]
           and list(H3L.INPUT_TYPES()["optional"]) == _sparse_common + ["step_cache", "block_cache", "quality_enhance", "audio_enhance", "pinned_memory"])
-    check("Krea2 & QI21 node surfaces match Layout 5 spec",
+    check("Krea2, QI21, H3Image & MOSSImage node surfaces match Layout 5 spec",
           all(list(cls.INPUT_TYPES()["required"]) == ["transformer"]
               and list(cls.INPUT_TYPES()["optional"]) == _sparse_common + ["quality_enhance", "pinned_memory"]
-              for cls in (KreaL, QiL)))
+              for cls in (KreaL, QiL, H3ImgL, MossL)))
     _legacy_hidden_keys = {
         "quality", "sol_tau", "sol_version", "sol_enabled", "sol_window_enabled",
         "sol_start_percent", "sol_end_percent", "sol_min_tokens", "sol_sink_conditioning",
     }
-    check("all 4 loaders expose sparse_attn only (no sol_start/end in optional) and place 8 legacy sol_* keys in hidden",
+    check("all 6 loaders expose sparse_attn only (no sol_start/end in optional) and place 8 legacy sol_* keys in hidden",
           all(_legacy_hidden_keys <= set(qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES().get("hidden", {}))
               and "sol_start_percent" not in qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES()["optional"]
               and "sol_end_percent" not in qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES()["optional"]
-              for n in _FOUR)
+              for n in _SIX)
           and LtxL.INPUT_TYPES()["optional"]["sparse_attn"][0] == ["off", "balanced", "quality", "fast"]
           and LtxL.INPUT_TYPES()["optional"]["sparse_attn"][1]["default"] == "balanced"
           and H3L.INPUT_TYPES()["optional"]["sparse_attn"][1]["default"] == "balanced"
+          and H3ImgL.INPUT_TYPES()["optional"]["sparse_attn"][1]["default"] == "off"
+          and MossL.INPUT_TYPES()["optional"]["sparse_attn"][1]["default"] == "off"
           and KreaL.INPUT_TYPES()["optional"]["sparse_attn"][1]["default"] == "off"
           and QiL.INPUT_TYPES()["optional"]["sparse_attn"][1]["default"] == "off")
 
-    _sw = {n: qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES() for n in _FOUR}
+    _sw = {n: qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES() for n in _SIX}
     _order = {n: [(k, v[0]) for k, v in list(it["required"].items()) + list(it.get("optional", {}).items())]
               for n, it in _sw.items()}
     _late = {n: o for n, o in _order.items()
@@ -344,11 +354,11 @@ def main():
               and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sparse_attn="balanced", sol_start_percent=0.8, sol_end_percent=0.2), str)
               and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sol_start_percent=0.8, sol_end_percent=0.2), str)
               and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sol_start_percent=1.5), str)
-              and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sol_end_percent=float("nan")), str) for n in _FOUR))
+              and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sol_end_percent=float("nan")), str) for n in _SIX))
 
     # User-visible text check (no banned terms in DESCRIPTION or tooltips)
     _texts = []
-    for _n in _FOUR + ("QuantFuncNativeLoRA",):
+    for _n in _SIX + ("QuantFuncNativeLoRA",):
         _c = qfn.NODE_CLASS_MAPPINGS[_n]
         _texts.append((f"{_n}.DESCRIPTION", getattr(_c, "DESCRIPTION", "")))
         for _sec in ("required", "optional"):
@@ -356,7 +366,7 @@ def main():
                 if len(_v) > 1 and isinstance(_v[1], dict) and _v[1].get("tooltip"):
                     _texts.append((f"{_n}.{_k}", _v[1]["tooltip"]))
     _hits = [(w, x) for w, t in _texts for x in _bt.desc_hits(t) + _bt.term_hits(t) + _bt.mode_id_hits(t)]
-    check("all 4 loaders + LoRA node user-visible text carries zero banned words",
+    check("all 6 loaders + LoRA node user-visible text carries zero banned words",
           not _hits and len(_texts) > 20, f"-> {len(_texts)} texts, hits={_hits[:4]}")
 
     # ── 2) qf_layout: 2 anomalous-tail workflow coercion in Python loaders ──
@@ -386,7 +396,7 @@ def main():
           and sum("migrated non-boolean" in m for m in _warn_msgs) >= 5,
           f"-> warns={len(_warn_msgs)} ltx={ltx_mig_cfg} h3={h3_mig_cfg}")
 
-    # ── 3) Zero-staging direct paths across ALL 4 families (no os.symlink/os.link, no stage_*) ──
+    # ── 3) Zero-staging direct paths across ALL 6 families (no os.symlink/os.link, no stage_*) ──
     check("retired staging & BF16/i8-convrot helpers are absent",
           not hasattr(qfmp, "stage_denoise_only_package") and not hasattr(qfmp, "stage_config_package")
           and not hasattr(qlm, "_ltx_source_create_options"))
@@ -396,6 +406,8 @@ def main():
         _pm_loads = {
             "ltx2": (LtxL, _allin_name, "ltx2-2.5-22b", "ltx25"),
             "minimax-h3": (H3L, "fx-minimax-h3-quantfunc-int4.safetensors", "minimax-h3-fl2va", "minimax_h3"),
+            "minimax-h3-image": (H3ImgL, "fx-minimax-h3-image-convrot.safetensors", "minimax-h3-image", "minimax_h3_image"),
+            "moss-image": (MossL, "fx-moss-image-convrot.safetensors", "moss-image", "moss_image"),
             "krea2": (KreaL, "fx-krea2-turbo-quantfunc-int4.safetensors", "krea2-turbo-int4", "krea2"),
             "qwenimage21": (QiL, "fx-qwen-image-2.1-quantfunc-int4.safetensors", "qwen-image-2.1-int4", "qwenimage21"),
         }
@@ -411,7 +423,7 @@ def main():
             _ = p_off.model._qf.lib
             c_off = json.loads(p_off.model._qf._ckey[-1])
             _fam_cfgs[fam] = (arch, p_def.model._qf._ckey[0], c_def, c_on, c_off)
-    check("all 4 families load link-free with model_arch + config_path + pinned_memory (never denoise_only/use_pinned_memory)",
+    check("all 6 families load link-free with model_arch + config_path + pinned_memory (never denoise_only/use_pinned_memory)",
           not _link_calls and all(
               c_def.get("model_arch") == arch and os.path.isfile(c_def.get("config_path", ""))
               and "denoise_only" not in c_def and "use_pinned_memory" not in c_def
@@ -610,6 +622,8 @@ def main():
     for _ldr, _xfm, _cfg in (
         (QiL, "fx-qwen-image-2.1-quantfunc-int4.safetensors", "qwen-image-2.1-int4"),
         (KreaL, "fx-krea2-turbo-quantfunc-int4.safetensors", "krea2-turbo-int4"),
+        (H3ImgL, "fx-minimax-h3-image-convrot.safetensors", "minimax-h3-image"),
+        (MossL, "fx-moss-image-convrot.safetensors", "moss-image"),
         (H3L, "fx-minimax-h3-quantfunc-int4.safetensors", "minimax-h3-fl2va"),
         (LtxL, _allin_name, "ltx2-2.5-22b"),
     ):
@@ -627,7 +641,7 @@ def main():
     import execution as _cexec
     import nodes as _cnodes
     _api_compat_ok = True
-    for _n in _FOUR:
+    for _n in _SIX:
         _inp = _cexec.get_input_data(
             {"transformer": "t.safetensors", "sparse_attn": "balanced",
              "sol_start_percent": 0.2, "sol_end_percent": 0.9, "sol_tau": 0.5},
@@ -635,11 +649,13 @@ def main():
         if (_inp.get("sparse_attn") != ["balanced"] or _inp.get("sol_start_percent") != [0.2]
                 or _inp.get("sol_end_percent") != [0.9] or _inp.get("sol_tau") != [0.5]):
             _api_compat_ok = False
-    with mock.patch.dict(_cnodes.NODE_CLASS_MAPPINGS, {n: qfn.NODE_CLASS_MAPPINGS[n] for n in _FOUR}):
+    with mock.patch.dict(_cnodes.NODE_CLASS_MAPPINGS, {n: qfn.NODE_CLASS_MAPPINGS[n] for n in _SIX}):
         _exec_val_ok = True
         for _n, _xfm_n in (
             ("QuantFuncLTXLoader", _allin_name),
             ("QuantFuncH3Loader", "fx-minimax-h3-quantfunc-int4.safetensors"),
+            ("QuantFuncH3ImageLoader", "fx-minimax-h3-image-convrot.safetensors"),
+            ("QuantFuncMOSSImageLoader", "fx-moss-image-convrot.safetensors"),
             ("QuantFuncKrea2Loader", "fx-krea2-turbo-quantfunc-int4.safetensors"),
             ("QuantFuncQwenImage21Loader", "fx-qwen-image-2.1-quantfunc-int4.safetensors"),
         ):
@@ -658,7 +674,7 @@ def main():
                 _bad_p = {"1": {"class_type": _n, "inputs": _bad_ins}}
                 if _asyncio.run(_cexec.validate_inputs("p", _bad_p, "1", {}))[0]:
                     _exec_val_ok = False
-    check("test_legacy_api_prompt_load_compat: all 4 loaders handle profiles (first=1,last=0 if fast else 1,window=None) + v1/v2/v4 API prompts & reject invalid sparse",
+    check("test_legacy_api_prompt_load_compat: all 6 loaders handle profiles (first=1,last=0 if fast else 1,window=None) + v1/v2/v4 API prompts & reject invalid sparse",
           "sparse" not in _h3_v2_off.model.dial_opts()
           and "sparse" not in _h3_v1_off.model.dial_opts()
           and "sparse" not in _h3_bare.model.dial_opts()
@@ -681,6 +697,8 @@ def main():
     for _ldr, _xfm, _cfg in (
         (QiL, "fx-qwen-image-2.1-quantfunc-int4.safetensors", "qwen-image-2.1-int4"),
         (KreaL, "fx-krea2-turbo-quantfunc-int4.safetensors", "krea2-turbo-int4"),
+        (H3ImgL, "fx-minimax-h3-image-convrot.safetensors", "minimax-h3-image"),
+        (MossL, "fx-moss-image-convrot.safetensors", "moss-image"),
         (H3L, "fx-minimax-h3-quantfunc-int4.safetensors", "minimax-h3-fl2va"),
         (LtxL, _allin_name, "ltx2-2.5-22b"),
     ):
@@ -704,7 +722,7 @@ def main():
     _h3_auto = H3L.load("fx-minimax-h3-quantfunc-int4.safetensors", "minimax-h3-fl2va",
                         attention_backend="auto")[0]
     _h3_auto_lora = LoraNode.apply(_h3_auto, "a.safetensors", 0.5)[0]
-    check("all 4 loaders resolve default/auto/None/''/i4xi8/int4_pv8 -> 'i4xi8' and pass int8/int4/fp16 through, preserved across LoRA",
+    check("all 6 loaders resolve default/auto/None/''/i4xi8/int4_pv8 -> 'i4xi8' and pass int8/int4/fp16 through, preserved across LoRA",
           _all_i4xi8_ok
           and _h3_i4xi8_lora.model.dial_opts().get("attention_backend") == "i4xi8"
           and _h3_i4xi8_lora.model.residency_opts().get("attention_backend") == "i4xi8"
@@ -824,8 +842,8 @@ def main():
     # ── 8) Shipped presets file_hints completeness + H3 latent upscale ──
     real_cfg = os.path.join(_PLUGIN, "configs")
     presets = [d for d in sorted(os.listdir(real_cfg)) if os.path.isfile(os.path.join(real_cfg, d, "qf_native.json"))]
-    check("exactly 4 shipped model presets with valid file_hints",
-          len(presets) == 4 and all(
+    check("exactly 6 shipped model presets with valid file_hints",
+          len(presets) == 6 and all(
               isinstance(json.load(open(os.path.join(real_cfg, d, "qf_native.json"), encoding="utf-8")).get("file_hints"), dict)
               for d in presets), f"-> {presets}")
     for d in presets:
@@ -863,7 +881,7 @@ def main():
     _load_sigs_ok = all(
         list(inspect.signature(qfn.NODE_CLASS_MAPPINGS[n].load).parameters)[:3] == ["self", "transformer", "model_config"]
         and inspect.signature(qfn.NODE_CLASS_MAPPINGS[n].load).parameters["pinned_memory"].default is (n == "QuantFuncLTXLoader")
-        for n in _FOUR
+        for n in _SIX
     )
     check("T13/T19 polymorphism MRO, loader base inheritance & fresh QFLTXModel _pending_frame_t_scale is None",
           issubclass(qh3.QFH3Model, qfmp.QFAVSessionModel)
@@ -872,7 +890,9 @@ def main():
           and not hasattr(qlm.QFLTXModel, "_qf_restore_frozen_audio")
           and issubclass(qk2.QFKrea2Model, qfmp.QFImageSessionModel)
           and issubclass(qq21.QFQwenImage21Model, qfmp.QFImageSessionModel)
-          and all(issubclass(qfn.NODE_CLASS_MAPPINGS[n], qfn._QuantFuncLoaderBase) for n in _FOUR)
+          and issubclass(qh3i.QFH3ImageModel, qfmp.QFImageSessionModel)
+          and issubclass(qmoss.QFMossImageModel, qfmp.QFImageSessionModel)
+          and all(issubclass(qfn.NODE_CLASS_MAPPINGS[n], qfn._QuantFuncLoaderBase) for n in _SIX)
           and _load_sigs_ok
           and _ltx_plain._pending_frame_t_scale is None and _ltx_plain._pending_audio_frame_t_scale is None)
 
@@ -898,7 +918,7 @@ def main():
     _h3_begins = _m_h3._qf.ensure()._begins
     _h3_begins.clear()
     _h3_x = _cnt.NestedTensor((torch.ones(1, 32, 2, 2, 2), torch.ones(1, 32, 2, 4)))
-    for _st in (3, 5, 8, 3):
+    for _st in (2, 3, 5, 8, 3):
         _c_h3 = _m_h3.extra_conds(cross_attn=torch.randn(1, 4, 16, dtype=torch.bfloat16))
         _sigs = torch.linspace(1.0, 0.0, _st + 1)
         _m_h3._apply_model(_h3_x, torch.tensor([0.9]), c_crossattn=_c_h3["c_crossattn"].cond,
@@ -906,13 +926,13 @@ def main():
         _m_h3._close_session_on_latent_out("H3", "qf_xfm_step_av")
     _h3_got = [(n, o["sparse"].get("plan_interval"), o["sparse"]["last_steps_dense"])
                for n, o in _h3_begins]
-    _h3_want = [(3, 1, 0), (5, 1, 0), (8, None, 1), (3, 1, 0)]
+    _h3_want = [(2, 1, 0), (3, 1, 1), (5, 1, 1), (8, None, 1), (3, 1, 1)]
 
     _ltx_bal = LtxL.load(_allin_name, "ltx2-2.5-22b", sparse_attn="balanced")[0].model
     _ltx_begins = _ltx_bal._qf.ensure()._begins
     _ltx_begins.clear()
     _ltx_x = _cnt.NestedTensor((torch.ones(1, 128, 1, 2, 2), torch.ones(1, 8, 2, 16)))
-    for _st in (3, 8):
+    for _st in (2, 3, 8):
         _c_ltx = _ltx_bal.extra_conds(
             cross_attn=torch.randn(1, 4, 3840), frame_rate=24.0, unprocessed_ltxav_embeds=True)
         _sigs = torch.linspace(1.0, 0.0, _st + 1)
@@ -927,7 +947,7 @@ def main():
     _krea_begins = _krea_bal._qf.ensure()._begins
     _krea_begins.clear()
     _krea_x = torch.ones(1, 16, 4, 4)
-    for _st in (3, 8):
+    for _st in (2, 3, 8):
         _c_krea = _krea_bal.extra_conds(cross_attn=torch.randn(1, 4, 3072))
         _sigs = torch.linspace(1.0, 0.0, _st + 1)
         _krea_bal._apply_model(_krea_x, torch.tensor([0.9]), c_crossattn=_c_krea["c_crossattn"].cond,
@@ -936,8 +956,8 @@ def main():
     _krea_got = [(n, o["sparse"].get("plan_interval"), o["sparse"]["last_steps_dense"])
                  for n, o in _krea_begins]
 
-    check("P06 live session begin JSON captures plan_interval & cropped tail across H3 3->5->8->3, LTXAV, Image",
-          _h3_got == _h3_want and _ltx_got == [(3, 1, 0), (8, None, 1)] and _krea_got == [(3, 1, 0), (8, None, 1)],
+    check("P06 live session begin JSON captures plan_interval & 2-step cropped / 3..5-step dense tail across H3 2->3->5->8->3, LTXAV, Image",
+          _h3_got == _h3_want and _ltx_got == [(2, 1, 0), (3, 1, 1), (8, None, 1)] and _krea_got == [(2, 1, 0), (3, 1, 1), (8, None, 1)],
           f"h3={_h3_got} ltx={_ltx_got} img={_krea_got}")
 
     shutil.rmtree(tmp, ignore_errors=True)

@@ -211,6 +211,233 @@ class UnifiedLoRATests(unittest.TestCase):
         self.assertIs(lazy.ensure(), real)
         self.assertEqual(real.loras_applied, [[self.entry], []])
 
+    def test_trunk_mismatch_and_malformed_header_guard(self):
+        import struct
+
+        init_src = (Q / "__init__.py").read_text(encoding="utf-8")
+        tree = ast.parse(init_src)
+        max_assign = next(
+            n for n in tree.body
+            if isinstance(n, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "_MAX_LORA_HEADER_BYTES" for t in n.targets)
+        )
+        const_env = {}
+        install([max_assign], const_env)
+        self.assertEqual(const_env["_MAX_LORA_HEADER_BYTES"], 128 * 1024 * 1024)
+
+        cls = next(n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == "QuantFuncNativeLoRA")
+        warnings_seen = []
+
+        class _LogCapture:
+            def warning(self, msg, *args):
+                warnings_seen.append(msg % args if args else msg)
+
+        env = {
+            "__file__": str(Q / "__init__.py"),
+            "os": os,
+            "json": json,
+            "struct": struct,
+            "_MAX_LORA_HEADER_BYTES": const_env["_MAX_LORA_HEADER_BYTES"],
+            "_log": _LogCapture(),
+            "qfmp": NS(rebuild_of=lambda p: p.model._rebuild, lora_stack_of=lambda p: list(p.model._stack), warn_lora_not_loaded=lambda: None),
+            "_resolve_lora": lambda n: str(self.path),
+            "_lora_choices": lambda: ["adapter"],
+        }
+        install([cls], env)
+        Node = env["QuantFuncNativeLoRA"]
+
+        def _write_st(fname, header_obj):
+            p = Path(self.tmp.name) / fname
+            raw = json.dumps(header_obj).encode("utf-8")
+            p.write_bytes(struct.pack("<Q", len(raw)) + raw + b"\x00\x00")
+            return p
+
+        def _fake_model(family, xfm_name):
+            return NS(model=NS(_qf_loader_sig=(family, xfm_name, "preset", False)))
+
+        valid_tensor = {"dtype": "BF16", "shape": [1, 1], "data_offsets": [0, 2]}
+
+        # 1. Trunk mismatch: flex_ref2av on FL2VA base -> clear warning
+        p_ref = _write_st("flex_ref2av_adapter-qf-bf16.safetensors", {
+            "__metadata__": {"base_model": "MiniMaxAI/MiniMax-H3", "source_file": "flex_ref2av_adapter.safetensors"},
+            "blocks.0.attn.qkv_proj.lora_A.weight": valid_tensor,
+        })
+        warnings_seen.clear()
+        got = Node._preflight_lora_compatibility(str(p_ref), _fake_model("minimax-h3", "minimax_h3_fl2va_pruned_int8_convrot.safetensors"))
+        self.assertEqual(len(got), 1)
+        self.assertIn("trunk mismatch", got[0].lower())
+        self.assertEqual(len(warnings_seen), 1)
+
+        # 2. Matching trunk: flex_ref2av on Ref2VA un-distilled base -> 0 warnings
+        warnings_seen.clear()
+        got_ok = Node._preflight_lora_compatibility(str(p_ref), _fake_model("minimax-h3", "minimax_h3_ref2va_quantfunc_int4_r64_base.safetensors"))
+        self.assertEqual(got_ok, [])
+        self.assertEqual(warnings_seen, [])
+
+        # 3. Reverse trunk mismatch: flex_fl2av on Ref2VA base -> warning
+        p_fl = _write_st("flex_fl2av_adapter-qf-bf16.safetensors", {
+            "__metadata__": {"base_model": "MiniMaxAI/MiniMax-H3", "source_file": "flex_fl2av_adapter.safetensors"},
+            "blocks.0.attn.qkv_proj.lora_A.weight": valid_tensor,
+        })
+        warnings_seen.clear()
+        got_rev = Node._preflight_lora_compatibility(str(p_fl), _fake_model("minimax-h3", "minimax_h3_ref2va_pruned_int8_convrot.safetensors"))
+        self.assertEqual(len(got_rev), 1)
+        self.assertIn("trunk mismatch", got_rev[0].lower())
+
+        # 4. Flex LoRA on distilled 8steps r128 base -> warning
+        warnings_seen.clear()
+        got_dist = Node._preflight_lora_compatibility(str(p_fl), _fake_model("minimax-h3", "minimax_h3_fl2va_quantfunc_int4_r128_8steps.safetensors"))
+        self.assertEqual(len(got_dist), 1)
+        self.assertIn("distilled", got_dist[0].lower())
+
+        # 5. Cross-family mismatch: H3 LoRA on Krea-2 model & LTX LoRA on H3 model -> warning
+        warnings_seen.clear()
+        got_fam1 = Node._preflight_lora_compatibility(str(p_ref), _fake_model("krea2", "krea2_turbo_quantfunc_int4.safetensors"))
+        self.assertEqual(len(got_fam1), 1)
+        self.assertIn("family mismatch", got_fam1[0].lower())
+
+        p_ltx = _write_st("ltx_style.safetensors", {
+            "__metadata__": {"ss_base_model_version": "ltx2"},
+            "blocks.0.attn.to_q.lora_A.weight": valid_tensor,
+        })
+        warnings_seen.clear()
+        got_fam2 = Node._preflight_lora_compatibility(str(p_ltx), _fake_model("minimax-h3", "minimax_h3_fl2va_pruned_int8_convrot.safetensors"))
+        self.assertEqual(len(got_fam2), 1)
+        self.assertIn("family mismatch", got_fam2[0].lower())
+
+        # 5b. qwenimage21 & krea2 family detection (matching -> 0 warnings; mismatch -> warning)
+        p_qwen = _write_st("qwen_style.safetensors", {
+            "__metadata__": {"base_model": "Qwen/Qwen-Image-2.1"},
+            "blocks.0.attn.to_q.lora_A.weight": valid_tensor,
+        })
+        warnings_seen.clear()
+        self.assertEqual(Node._preflight_lora_compatibility(str(p_qwen), _fake_model("qwenimage21", "qwen_image_21_int4.safetensors")), [])
+        self.assertEqual(warnings_seen, [])
+        got_qwen_mis = Node._preflight_lora_compatibility(str(p_qwen), _fake_model("krea2", "krea2_turbo_quantfunc_int4.safetensors"))
+        self.assertEqual(len(got_qwen_mis), 1)
+        self.assertIn("family mismatch", got_qwen_mis[0].lower())
+
+        p_krea = _write_st("krea_style.safetensors", {
+            "__metadata__": {"target_format": "krea-2"},
+            "blocks.0.attn.to_q.lora_A.weight": valid_tensor,
+        })
+        warnings_seen.clear()
+        self.assertEqual(Node._preflight_lora_compatibility(str(p_krea), _fake_model("krea2", "krea2_turbo_quantfunc_int4.safetensors")), [])
+        self.assertEqual(warnings_seen, [])
+        got_krea_mis = Node._preflight_lora_compatibility(str(p_krea), _fake_model("qwenimage21", "qwen_image_21_int4.safetensors"))
+        self.assertEqual(len(got_krea_mis), 1)
+        self.assertIn("family mismatch", got_krea_mis[0].lower())
+
+        # 5c. _read_lora_header_safe: raw_meta is None, valid symlink, dangling symlink, unreadable chmod 000
+        p_nometa = _write_st("no_meta.safetensors", {"blocks.0.attn.qkv_proj.lora_A.weight": valid_tensor})
+        k_nm, m_nm = Node._read_lora_header_safe(str(p_nometa))
+        self.assertEqual(k_nm, ["blocks.0.attn.qkv_proj.lora_A.weight"])
+        self.assertEqual(m_nm, {})
+        warnings_seen.clear()
+        self.assertEqual(Node._preflight_lora_compatibility(str(p_nometa), _fake_model("minimax-h3", "minimax_h3_fl2va.safetensors")), [])
+
+        if hasattr(os, "symlink"):
+            p_link_ok = Path(self.tmp.name) / "valid_link.safetensors"
+            os.symlink(str(p_ref), str(p_link_ok))
+            k_lk, m_lk = Node._read_lora_header_safe(str(p_link_ok))
+            self.assertEqual(k_lk, ["blocks.0.attn.qkv_proj.lora_A.weight"])
+            self.assertEqual(m_lk["base_model"], "MiniMaxAI/MiniMax-H3")
+
+            p_link_dead = Path(self.tmp.name) / "dangling_link.safetensors"
+            os.symlink(str(Path(self.tmp.name) / "does_not_exist.safetensors"), str(p_link_dead))
+            warnings_seen.clear()
+            w_dead = Node._preflight_lora_compatibility(str(p_link_dead), _fake_model("minimax-h3", "minimax_h3_fl2va.safetensors"))
+            self.assertEqual(len(w_dead), 1)
+            self.assertIn("header preflight skipped", w_dead[0])
+            with self.assertRaises(RuntimeError):
+                Node._refuse_foreign_lora_format(str(p_link_dead))
+
+        if os.name == "posix" and getattr(os, "geteuid", lambda: 1)() != 0:
+            p_unreadable = _write_st("unreadable.safetensors", {"blocks.0.attn.qkv_proj.lora_A.weight": valid_tensor})
+            os.chmod(p_unreadable, 0o000)
+            try:
+                warnings_seen.clear()
+                w_perm = Node._preflight_lora_compatibility(str(p_unreadable), _fake_model("minimax-h3", "minimax_h3_fl2va.safetensors"))
+                self.assertEqual(len(w_perm), 1)
+                self.assertIn("header preflight skipped", w_perm[0])
+                with self.assertRaises(RuntimeError):
+                    Node._refuse_foreign_lora_format(str(p_unreadable))
+            finally:
+                os.chmod(p_unreadable, 0o644)
+
+        # 6. Malformed / oversized (>128 MiB) / fstat out-of-bounds / truncated / non-dict JSON / bad __metadata__
+        #    -> _preflight_lora_compatibility safely warns without crashing; _refuse_foreign_lora_format raises RuntimeError
+        malformed_cases = [
+            ("oversized_gt_128m.safetensors", struct.pack("<Q", 128 * 1024 * 1024 + 1) + b"{}"),
+            ("zero_len_hdr.safetensors", struct.pack("<Q", 0) + b"{}"),
+            ("fstat_oob.safetensors", struct.pack("<Q", 4096) + b'{"a":1}'),
+            ("tiny_trunc.safetensors", b"\x01\x02\x03"),
+            ("bad_json.safetensors", struct.pack("<Q", 4) + b"{bad"),
+            ("json_list.safetensors", struct.pack("<Q", 7) + b"[1,2,3]"),
+            ("meta_not_dict.safetensors", struct.pack("<Q", len(b'{"__metadata__":[1,2]}')) + b'{"__metadata__":[1,2]}'),
+            ("meta_non_str_val.safetensors", struct.pack("<Q", len(b'{"__metadata__":{"k":123}}')) + b'{"__metadata__":{"k":123}}'),
+        ]
+        for fname, raw_bytes in malformed_cases:
+            with self.subTest(malformed=fname):
+                mp = Path(self.tmp.name) / fname
+                mp.write_bytes(raw_bytes)
+                warnings_seen.clear()
+                w = Node._preflight_lora_compatibility(str(mp), _fake_model("minimax-h3", "minimax_h3_fl2va_pruned_int8_convrot.safetensors"))
+                self.assertEqual(len(w), 1)
+                self.assertIn("header preflight skipped", w[0])
+                self.assertEqual(len(warnings_seen), 1)
+                with self.assertRaises(RuntimeError):
+                    Node._refuse_foreign_lora_format(str(mp))
+
+        # 7. Real QuantFuncNativeLoRA().apply() path triggers _preflight_lora_compatibility warning + F4c mutation arm
+        def _run_apply_oracle(node_cls):
+            rebuilt_stacks = []
+
+            class _FakePatcher:
+                def __init__(self):
+                    self.model = NS(
+                        _qf_loader_sig=("minimax-h3", "minimax_h3_fl2va_pruned_int8_convrot.safetensors", "preset", False),
+                        _stack=[],
+                        _rebuild=lambda stk: (rebuilt_stacks.append(copy.deepcopy(stk)), _FakePatcher())[1],
+                    )
+                    self.adopted = None
+
+                def adopt_comfy_state_from(self, old):
+                    self.adopted = old
+                    return self
+
+            warnings_seen.clear()
+            out_tuple = node_cls().apply(_FakePatcher(), "flex_ref2av_adapter-qf-bf16.safetensors", 0.75)
+            self.assertEqual(len(out_tuple), 1)
+            self.assertEqual(len(rebuilt_stacks), 1)
+            self.assertEqual(rebuilt_stacks[0], [{"path": str(p_ref), "scale": 0.75}])
+            self.assertTrue(
+                any("trunk mismatch" in msg.lower() for msg in warnings_seen),
+                f"QuantFuncNativeLoRA.apply() failed to emit preflight trunk mismatch warning: {warnings_seen!r}",
+            )
+
+        env["_resolve_lora"] = lambda _n: str(p_ref)
+        _run_apply_oracle(Node)
+
+        # Mutation F4c: drop self._preflight_lora_compatibility(path, model) from apply() -> oracle MUST fail!
+        mut_cls = copy.deepcopy(cls)
+        apply_fn = next(n for n in mut_cls.body if isinstance(n, ast.FunctionDef) and n.name == "apply")
+        orig_len = len(apply_fn.body)
+        apply_fn.body = [
+            stmt for stmt in apply_fn.body
+            if not (
+                isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Call)
+                and isinstance(stmt.value.func, ast.Attribute)
+                and stmt.value.func.attr == "_preflight_lora_compatibility"
+            )
+        ]
+        self.assertEqual(len(apply_fn.body), orig_len - 1, "mutation must remove exactly the preflight call")
+        mut_env = dict(env)
+        install([mut_cls], mut_env)
+        with self.assertRaises(AssertionError):
+            _run_apply_oracle(mut_env["QuantFuncNativeLoRA"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

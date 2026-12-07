@@ -43,7 +43,10 @@ class Options:
         last_steps_dense = 0 if self.profile == "fast" else 1
         steps = total_steps if (total_steps is not None and total_steps > 0) else None
         if steps is not None and last_steps_dense > 0:
-            avail = max(0, steps - first_steps_dense - _MIN_SPARSE_STEPS_BEFORE_TAIL)
+            if steps in (3, 4, 5):
+                avail = max(0, steps - first_steps_dense - 1)
+            else:
+                avail = max(0, steps - first_steps_dense - _MIN_SPARSE_STEPS_BEFORE_TAIL)
             last_steps_dense = min(last_steps_dense, avail)
         out = {
             "enabled": True,

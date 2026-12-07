@@ -13,6 +13,7 @@ import inspect
 import itertools
 import json
 import math
+import struct
 import sys
 import time
 from typing import NamedTuple
@@ -51,6 +52,58 @@ _BUSY_BEGIN_RETRY_S = 2.0
 
 # Bounded wait (seconds) before retrying session_end when swapping LoRAs after an interrupted run.
 _LORA_DRAIN_RETRY_S = 2.0
+
+# Minimum excess PyTorch CUDA caching-allocator reserve before proactive soft_empty_cache() at session begin.
+_TORCH_CACHE_SOFT_EMPTY_MIN_BYTES = 256 << 20
+
+# Upper bound on safetensors JSON header read at trust boundary.
+_ST_HEADER_MAX_BYTES = 64 * 1024 * 1024
+
+# Tensor rank of 4-D [B, C, H, W] reference latents passed to qf_xfm_step_refs.
+_STEP_REF_LATENT_NDIM = 4
+
+
+def read_safetensors_header(path, tag, max_bytes=None):
+    """Read and validate a safetensors JSON header dict; returns {} for absent or 0-length stub files."""
+    limit = _ST_HEADER_MAX_BYTES if max_bytes is None else int(max_bytes)
+    prefix_size = struct.calcsize("<Q")
+    try:
+        with open(path, "rb") as fh:
+            len_buf = fh.read(prefix_size)
+            if len(len_buf) != prefix_size:
+                return {}
+            hdr_len = struct.unpack("<Q", len_buf)[0]
+            if hdr_len == 0:
+                return {}
+            if hdr_len > limit:
+                raise RuntimeError(
+                    f"qf_native {tag}: safetensors header exceeds limit ({hdr_len} bytes): {path}")
+            raw = fh.read(hdr_len)
+            if len(raw) != hdr_len:
+                raise RuntimeError(f"qf_native {tag}: truncated safetensors header: {path}")
+    except OSError:
+        return {}
+    try:
+        hdr = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise RuntimeError(f"qf_native {tag}: invalid safetensors header JSON in {path}: {exc}") from exc
+    if not isinstance(hdr, dict):
+        raise RuntimeError(f"qf_native {tag}: safetensors header must be a JSON object: {path}")
+    return hdr
+
+
+def validate_shape_dims(shape, expected_ndim, label, path=""):
+    """Validate a safetensors tensor shape list has expected rank and strict non-bool int dims."""
+    where = f" in {path}" if path else ""
+    if not isinstance(shape, list) or len(shape) != expected_ndim:
+        raise RuntimeError(f"qf_native {label}: shape must have {expected_ndim} dims (got {shape!r}){where}")
+    dims = []
+    for d in shape:
+        if isinstance(d, bool) or not isinstance(d, int) or d < 0:
+            raise RuntimeError(
+                f"qf_native {label}: shape entry {d!r} must be a non-negative strict int{where}")
+        dims.append(d)
+    return dims
 
 _ABSENT = object()
 _log = qfe.logger(__name__)
@@ -113,23 +166,47 @@ def _qf_dtype(torch_dtype):
             torch.bfloat16: qfe.QF_DTYPE_BF16}[torch_dtype]
 
 
+def _normalize_cuda_device(dev_or_none):
+    if dev_or_none is None or isinstance(dev_or_none, bool):
+        return None
+    if isinstance(dev_or_none, int):
+        return dev_or_none if dev_or_none >= 0 else None
+    return dev_or_none if getattr(dev_or_none, "type", None) == "cuda" else None
+
+
 def _resolve_producer_stream_ptr(dev_or_none=None):
     """Return active CUDA stream handle (0x1 legacy sentinel for default stream), or 0 without CUDA."""
     _torch = globals().get("torch")
     if _torch is None or not _torch.cuda.is_available():
         return 0
-    _dev = dev_or_none
-    if _dev is not None:
-        if isinstance(_dev, bool):
-            _dev = None
-        elif isinstance(_dev, int):
-            if _dev < 0:
-                _dev = None
-        elif getattr(_dev, "type", None) != "cuda":
-            _dev = None
+    _dev = _normalize_cuda_device(dev_or_none)
     _cs = _torch.cuda.current_stream(_dev) if _dev is not None else _torch.cuda.current_stream()
     raw = int(getattr(_cs, "cuda_stream", 0) or 0)
     return raw if raw != 0 else 1
+
+
+def _maybe_soft_empty_torch_cache(dev_or_none=None):
+    """Release excess PyTorch CUDA caching-allocator headroom before opening a native session."""
+    _torch = globals().get("torch")
+    if _torch is None or not _torch.cuda.is_available():
+        return False
+    _dev = _normalize_cuda_device(dev_or_none)
+    try:
+        reserved = int(_torch.cuda.memory_reserved(_dev) if _dev is not None else _torch.cuda.memory_reserved())
+        allocated = int(_torch.cuda.memory_allocated(_dev) if _dev is not None else _torch.cuda.memory_allocated())
+    except Exception:  # noqa: BLE001
+        return False
+    if (reserved - allocated) < _TORCH_CACHE_SOFT_EMPTY_MIN_BYTES:
+        return False
+    _mm = getattr(globals().get("comfy"), "model_management", None)
+    _fn = getattr(_mm, "soft_empty_cache", None)
+    if not callable(_fn):
+        return False
+    try:
+        _fn()
+    except Exception:  # noqa: BLE001
+        return False
+    return True
 
 
 def _interrupt_poll_end_session_on_raise(qf):
@@ -318,8 +395,14 @@ class QFSessionModelMixin:
         if _dev is None or getattr(_dev, "type", None) != "cuda":
             _did = getattr(getattr(self, "_qf", None), "device_id", None)
             _dev = _did if isinstance(_did, int) and not isinstance(_did, bool) and _did >= 0 else None
+        _soft_empty_fn = globals().get("_maybe_soft_empty_torch_cache")
+        if _soft_empty_fn is not None:
+            _soft_empty_fn(_dev)
         _ps_fn = globals().get("_resolve_producer_stream_ptr")
         bpx.producer_stream = _ps_fn(_dev) if _ps_fn is not None else 0
+        sync_fn = getattr(qfe, "_sync_host_reserved_vram_env", None)
+        if callable(sync_fn):
+            sync_fn()
         st = lib.qf_xfm_session_begin(self._qf.xfm, ctypes.byref(bpx), ctypes.byref(session))
         if allow_busy_retry and st != qfe.QF_OK and (
                 st == qfe.QF_ERR_BUSY or "busy" in (qfe.last_err(lib) or "").lower()):
@@ -500,6 +583,14 @@ class QFSessionModelMixin:
                 "invoke through ComfyUI's OUTER_SAMPLE hook or supply request geometry")
         return dims
 
+    def extra_conds_shapes(self, **kwargs):
+        base_fn = getattr(super(), "extra_conds_shapes", None)
+        out = dict(base_fn(**kwargs)) if callable(base_fn) else {}
+        cross_attn = kwargs.get("cross_attn")
+        if torch.is_tensor(cross_attn):
+            out["c_crossattn"] = tuple(int(d) for d in cross_attn.shape)
+        return out
+
     def memory_required(self, input_shape, cond_shapes=None, **_kw):
         """Inference VRAM reserve: comfy-side copies + incremental engine working set (never triggers create)."""
         comfy_side = self._qf_comfy_side_bytes(input_shape, cond_shapes)
@@ -547,22 +638,48 @@ class QFSessionModelMixin:
                    hold), flush=True)
         return total
 
-    def _sigma_step_index(self, sigma, sig_all, transformer_options):
+    def _sigma_step_index(self, sigma, sig_all, transformer_options, sig_cur=None):
         step_index = self._step_i
         sched = transformer_options.get("sample_sigmas") if isinstance(transformer_options, dict) else None
         if sched is not None and len(sched) >= 2:
-            cur = float(sig_all[0].item()) if sig_all is not None else float(sigma)
+            if sig_cur is not None:
+                cur = float(sig_cur)
+            else:
+                cur = float(sig_all[0].item()) if sig_all is not None else float(sigma)
             step_index = min(range(len(sched) - 1), key=lambda k: abs(float(sched[k]) - cur))
         return step_index
 
+    @staticmethod
+    def _extract_sigma_values(sigma, sig_all):
+        """Read sigma scalar(s) once per step before launching batch groups (avoids mid-CFG GPU->CPU sync)."""
+        if sig_all is None:
+            return (float(sigma),)
+        n = int(sig_all.numel())
+        if n <= 0:
+            return (float(sigma),)
+        if n == 1:
+            return (float(sig_all[0].item()),)
+        return tuple(float(v) for v in sig_all.detach().tolist())
+
     def _call_denoise_step(self, p, fail_prefix, fn_name="qf_xfm_step"):
+        lib = self._qf.lib
         try:
-            st = getattr(self._qf.lib, fn_name)(self._qf.current_session, ctypes.byref(p))
+            st = getattr(lib, fn_name)(self._qf.current_session, ctypes.byref(p))
         except Exception:
             self._qf.end_session_if_open()
             raise
         if st != qfe.QF_OK:
-            err = qfe.last_err(self._qf.lib)
+            cancel_code = getattr(qfe, "QF_ERR_CANCELLED", None)
+            if cancel_code is not None and st == cancel_code:
+                try:
+                    self._qf.end_session_if_open()
+                finally:
+                    if hasattr(self, "_qf_needs_begin"):
+                        self._qf_needs_begin = True
+                import comfy.model_management as _cmm  # noqa: PLC0415
+                _cmm.throw_exception_if_processing_interrupted()
+                raise _cmm.InterruptProcessingException()
+            err = qfe.last_err(lib)
             self._qf.end_session_if_open()
             raise RuntimeError(f"{fail_prefix} failed: {err}")
 
@@ -574,9 +691,44 @@ class QFSessionModelMixin:
             self._qf.end_session_if_open()
             raise
         if st != qfe.QF_OK:
+            cancel_code = getattr(qfe, "QF_ERR_CANCELLED", None)
+            if cancel_code is not None and st == cancel_code:
+                try:
+                    self._qf.end_session_if_open()
+                finally:
+                    if hasattr(self, "_qf_needs_begin"):
+                        self._qf_needs_begin = True
+                import comfy.model_management as _cmm  # noqa: PLC0415
+                _cmm.throw_exception_if_processing_interrupted()
+                raise _cmm.InterruptProcessingException()
             err = qfe.last_err(lib)
             self._qf.end_session_if_open()
             raise RuntimeError(f"{fail_prefix} failed: {err}")
+
+    def build_step_params(self, xi, oi, ci, step_index, ctx_key, sig_i, dev):
+        """Construct populated QFStepParams for one B=1 group forward without CUDA stream sync."""
+        p = qfe.QFStepParams()
+        ctypes.memset(ctypes.byref(p), 0, ctypes.sizeof(p))
+        p.struct_size = ctypes.sizeof(p)
+        p.latent_in = xi.data_ptr()
+        p.velocity_out = oi.data_ptr()
+        p.velocity_out_capacity = oi.numel() * oi.element_size()
+        p.dims[:xi.dim()] = list(xi.shape)
+        p.dtype = _qf_dtype(xi.dtype)
+        p.sigma = sig_i
+        p.step_index = step_index
+        p.total_steps = self._num_steps
+        p.context = ci.data_ptr()
+        p.context_dims = (ctypes.c_int32 * len(ci.shape))(*ci.shape)
+        p.context_dtype = _qf_dtype(ci.dtype)
+        p.cfg_context_key = ctx_key
+        _dev = dev if getattr(dev, "type", None) == "cuda" else getattr(self, "device", None)
+        if _dev is None or getattr(_dev, "type", None) != "cuda":
+            _did = getattr(getattr(self, "_qf", None), "device_id", None)
+            _dev = _did if isinstance(_did, int) and not isinstance(_did, bool) and _did >= 0 else None
+        _ps_fn = globals().get("_resolve_producer_stream_ptr")
+        p.producer_stream = _ps_fn(_dev) if _ps_fn is not None else 0
+        return p
 
 
 @qfe.console_safe_methods
@@ -705,6 +857,52 @@ class QFImageSessionModel(QFSessionModelMixin):
     def _denoise_group(self, p, i, xi, ci, kwargs, step_index, ctx_key):
         self._call_denoise_step(p, f"{self._TAG} qf_xfm_step[step={step_index},group={i},key={ctx_key}]")
 
+    def _require_step_refs_support(self, kwargs, *, key="reference_latents", detail=""):
+        if kwargs.get(key) is not None:
+            dev = getattr(self, "device", None)
+            dev_id = dev.index if getattr(dev, "type", None) == "cuda" and dev.index is not None else None
+            if not hasattr(qfe.load_lib(device_id=dev_id), "qf_xfm_step_refs"):
+                extra = f" ({detail})" if detail else ""
+                raise RuntimeError(
+                    f"qf_native {self._TAG}: {key} are wired{extra}, but the loaded QuantFunc engine "
+                    f"has no qf_xfm_step_refs - update the QuantFunc engine.")
+
+    def _denoise_group_with_refs(self, p, i, xi, ci, kwargs, step_index, ctx_key, *, fill_slots=True):
+        refs = kwargs.get("ref_latents", None) or []
+        if not refs:
+            return QFImageSessionModel._denoise_group(self, p, i, xi, ci, kwargs, step_index, ctx_key)
+        n = len(refs)
+        if n > qfe.QF_MAX_STEP_REFS:
+            self._qf.end_session_if_open()
+            raise RuntimeError(
+                f"qf_native {self._TAG}: at most {qfe.QF_MAX_STEP_REFS} reference latents supported (got {n})")
+        ref_i = [(r[i:i + 1] if int(r.shape[0]) > 1 else r).to(device=xi.device, dtype=xi.dtype).contiguous()
+                 for r in refs]
+        if any(t.dim() != _STEP_REF_LATENT_NDIM for t in ref_i):
+            self._qf.end_session_if_open()
+            raise RuntimeError(
+                f"qf_native {self._TAG}: reference latents must be 4-D [1, C, h, w]; got "
+                f"{[tuple(t.shape) for t in ref_i]}")
+        rp = qfe.QFStepRefsParams()
+        ctypes.memset(ctypes.byref(rp), 0, ctypes.sizeof(rp))
+        rp.struct_size = ctypes.sizeof(rp)
+        rp.base = p
+        ptrs = (ctypes.c_void_p * n)(*[t.data_ptr() for t in ref_i])
+        flat = [int(v) for t in ref_i for v in t.shape]
+        dims = (ctypes.c_int32 * len(flat))(*flat)
+        if fill_slots:
+            slots = (list(kwargs.get("image_slots", None) or []) + [int(ci.shape[1])] * n)[:n]
+            sl = (ctypes.c_int32 * n)(*[int(v) for v in slots])
+        else:
+            sl = (ctypes.c_int32 * n)()
+        rp.num_refs = n
+        rp.ref_latents = ctypes.cast(ptrs, ctypes.POINTER(ctypes.c_void_p))
+        rp.ref_dims = ctypes.cast(dims, ctypes.POINTER(ctypes.c_int32))
+        rp.image_slots = ctypes.cast(sl, ctypes.POINTER(ctypes.c_int32))
+        self._call_denoise_step(
+            rp, f"{self._TAG} qf_xfm_step_refs[step={step_index},group={i},key={ctx_key},refs={n}]",
+            fn_name="qf_xfm_step_refs")
+
     def process_latent_out(self, latent):
         self._close_session_on_latent_out(self._TAG.upper(), "qf_xfm_step")
         return super().process_latent_out(latent)
@@ -824,12 +1022,14 @@ class QFLazyEngine:
     """Deferred QFEngineHandle proxy: materializes on first real use and applies API key + LoRAs in place."""
 
     def __init__(self, factory, api_key=None, read_auth=None, peek_cached=None, estimate_cold=None,
-                 vram_budget_bytes=0):
+                 vram_budget_bytes=0, recipe_key=None):
         self._factory = factory
         self._peek_cached = peek_cached
         self._estimate_cold = estimate_cold
         self._real = None
         self._ckey = None
+        self._recipe_key = recipe_key
+        self._destroyed = False
         self._lora = []
         self._api_key = api_key
         self._read_auth = read_auth
@@ -843,6 +1043,7 @@ class QFLazyEngine:
         if not isinstance(real, qfe.QFEngineHandle) or real.xfm is None:
             raise RuntimeError("QuantFunc factory did not materialize a live transformer handle")
         self._real, self._ckey = real, ckey
+        self._destroyed = False
         if real.capacity_bytes > 0:
             self.capacity_bytes = real.capacity_bytes
         hwb = getattr(real, "host_weight_bytes", None)
@@ -854,9 +1055,29 @@ class QFLazyEngine:
 
     def _drop_dead_real(self):
         if self._real is not None and self._real.xfm is None:
+            self._destroyed = True
             self._real = None
             self.capacity_bytes = None
             self.host_weight_bytes = None
+
+    def _engine_identity(self):
+        """Canonical identity for ModelPatcher.is_clone(): None when destroyed or anonymous & unmaterialized."""
+        if self._real is not None:
+            if getattr(self._real, "xfm", None) is None:
+                self._drop_dead_real()
+                return None
+            if self._recipe_key is not None:
+                return ("recipe", self._recipe_key)
+            xfm_ptr = self._real.xfm
+            val = getattr(xfm_ptr, "value", xfm_ptr)
+            if val is None:
+                return None
+            return ("xfm", qfe.library_identity(self._real.lib), int(val))
+        if self._destroyed:
+            return None
+        if self._recipe_key is not None:
+            return ("recipe", self._recipe_key)
+        return None
 
     def ensure(self):
         self._drop_dead_real()
@@ -1028,6 +1249,7 @@ def family_build(deps, weights_path, create_extra, supported_model, unet_config,
     read_auth = deps["read_auth"]
     peek_engine = deps.get("peek_engine")
     estimate_engine = deps.get("estimate_engine")
+    recipe_key_fn = deps.get("recipe_key")
     loader_sig = LOADER_SIG.get()
     api_key = LOADER_API_KEY.get()
 
@@ -1044,9 +1266,16 @@ def family_build(deps, weights_path, create_extra, supported_model, unet_config,
         model_config = supported_model(dict(unet_config))
         ensure_model_config_attrs(model_config)
         budget_mb = int((create_cfg or {}).get("vram_budget_mb") or 0)
+        rk = (recipe_key_fn(weights_path, create_cfg=create_cfg, device_id=device_id)
+              if callable(recipe_key_fn)
+              else (weights_path, int(device_id),
+                    globals()["json"].dumps(create_cfg or {}, sort_keys=True)
+                    if "json" in globals()
+                    else repr(sorted((create_cfg or {}).items()))))
         engine = QFLazyEngine(factory, api_key=api_key, read_auth=read_auth,
                               peek_cached=peek_fn, estimate_cold=est_fn,
-                              vram_budget_bytes=max(0, budget_mb) << 20)
+                              vram_budget_bytes=max(0, budget_mb) << 20,
+                              recipe_key=rk)
         model = make_model(model_config, engine, device)
         model._qf_loader_sig = loader_sig
         register_model(model)
@@ -1093,6 +1322,8 @@ class QFModelPatcher(comfy.model_patcher.ModelPatcher):
         self.size = 0
         self.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE,
                                   "quantfunc.request_geometry", QFModelPatcher._sampling_geometry)
+        self.add_callback_with_key(comfy.patcher_extension.CallbacksMP.ON_CLEANUP,
+                                   "quantfunc.on_cleanup", QFModelPatcher._on_cleanup)
 
     @staticmethod
     def _sampling_geometry(executor, *args, **kwargs):
@@ -1109,22 +1340,98 @@ class QFModelPatcher(comfy.model_patcher.ModelPatcher):
             if restore is not None and "denoise_mask_function" not in executor.class_obj.model_options:
                 return restore(output, *args, **kwargs)
             return output
-        except BaseException:
-            eng = getattr(model, "_qf", None)
-            if eng is not None and callable(getattr(eng, "end_session_if_open", None)):
-                try:
-                    was_open, _ = eng.end_session_if_open()
-                    if was_open and hasattr(model, "_qf_needs_begin"):
-                        model._qf_needs_begin = True
-                except Exception as exc:  # noqa: BLE001
-                    _log.warning("[qf_native] session close after sampling abort returned error: %s", exc)
-            raise
         finally:
-            _QF_RUN_ID.reset(run_token)
-            _QF_SAMPLING_GEOMETRY.reset(token)
+            try:
+                eng = getattr(model, "_qf", None)
+                if eng is not None and callable(getattr(eng, "end_session_if_open", None)):
+                    try:
+                        was_open, _ = eng.end_session_if_open()
+                        if was_open and hasattr(model, "_qf_needs_begin"):
+                            model._qf_needs_begin = True
+                    except Exception as exc:  # noqa: BLE001
+                        _log.warning("[qf_native] session close after sampling returned error: %s", exc)
+            finally:
+                _QF_RUN_ID.reset(run_token)
+                _QF_SAMPLING_GEOMETRY.reset(token)
+
+    @staticmethod
+    def _on_cleanup(patcher):
+        if sys is None or sys.is_finalizing():
+            return
+        model = getattr(patcher, "model", None)
+        eng_fn = getattr(patcher, "_engine", None)
+        eng = eng_fn() if callable(eng_fn) else getattr(model, "_qf", None)
+        if eng is not None and callable(getattr(eng, "end_session_if_open", None)):
+            try:
+                was_open, closed = eng.end_session_if_open()
+                if was_open and closed and hasattr(model, "_qf_needs_begin"):
+                    model._qf_needs_begin = True
+            except Exception as exc:  # noqa: BLE001
+                _log.warning("[qf_native] session close during on_cleanup returned error: %s", exc)
+        rel = getattr(model, "_release_scratch_buffers", None)
+        if callable(rel):
+            try:
+                rel()
+            except Exception as exc:  # noqa: BLE001
+                _log.warning("[qf_native] scratch release during on_cleanup returned error: %s", exc)
+
+        load_dev = getattr(patcher, "load_device", None)
+        if load_dev is None or getattr(load_dev, "type", None) != "cuda":
+            return
+        cmm = comfy.model_management
+        vram_state = getattr(cmm, "vram_state", None)
+        vram_state_cls = getattr(cmm, "VRAMState", None)
+        if vram_state_cls is not None and vram_state == vram_state_cls.DISABLED:
+            return
+        if eng is None or not callable(getattr(eng, "unload_vram", None)):
+            return
+
+        disable_smart = bool(getattr(cmm, "DISABLE_SMART_MEMORY", False))
+        no_vram = vram_state_cls is not None and vram_state == vram_state_cls.NO_VRAM
+        high_vram = vram_state_cls is not None and vram_state == vram_state_cls.HIGH_VRAM
+        try:
+            if disable_smart or no_vram:
+                eng.unload_vram(qfe.QF_UINT64_MAX)
+                return
+            if high_vram:
+                return
+            min_inf_fn = getattr(cmm, "minimum_inference_memory", None)
+            free_fn = getattr(cmm, "get_free_memory", None)
+            if not callable(min_inf_fn) or not callable(free_fn):
+                return
+            min_inf = int(min_inf_fn())
+            free_now = int(free_fn(load_dev))
+            if free_now < min_inf:
+                eng.unload_vram(min_inf - free_now)
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("[qf_native] native VRAM trim during on_cleanup skipped (busy or error): %s", exc)
 
     def _engine(self):
         return getattr(getattr(self, "model", None), "_qf", None)
+
+    def _engine_identity(self):
+        eng = self._engine()
+        if eng is None:
+            return None
+        id_fn = getattr(eng, "_engine_identity", None)
+        if callable(id_fn):
+            return id_fn()
+        if getattr(eng, "xfm", None) is None:
+            return None
+        xfm_ptr = eng.xfm
+        val = getattr(xfm_ptr, "value", xfm_ptr)
+        if val is None:
+            return None
+        return ("xfm", qfe.library_identity(eng.lib), int(val))
+
+    def is_clone(self, other):
+        if super().is_clone(other):
+            return True
+        if not isinstance(other, QFModelPatcher):
+            return False
+        self_id = self._engine_identity()
+        other_id = other._engine_identity()
+        return self_id is not None and self_id == other_id
 
     def _torch_model_size(self):
         return super().model_size()
@@ -1198,9 +1505,20 @@ class QFModelPatcher(comfy.model_patcher.ModelPatcher):
 
     def partially_unload(self, device_to, memory_to_free=0, force_patch_weights=False):
         freed_native = 0
-        want = max(0, min(int(memory_to_free), qfe.QF_UINT64_MAX))
+        if isinstance(memory_to_free, float) and math.isinf(memory_to_free):
+            want = qfe.QF_UINT64_MAX if memory_to_free > 0 else 0
+        else:
+            want = max(0, min(int(memory_to_free), qfe.QF_UINT64_MAX))
         eng = self._engine()
         if want > 0 and eng is not None and callable(getattr(eng, "unload_vram", None)):
+            end_fn = getattr(eng, "end_session_if_open", None)
+            if callable(end_fn):
+                try:
+                    was_open, closed = end_fn()
+                    if was_open and closed and hasattr(self.model, "_qf_needs_begin"):
+                        self.model._qf_needs_begin = True
+                except Exception as exc:  # noqa: BLE001
+                    _log.warning("[qf_native] session close before partial unload returned error: %s", exc)
             try:
                 freed_native = int(eng.unload_vram(want))
             except Exception as exc:  # noqa: BLE001 - busy session / OOM callback must not crash unload
@@ -1219,8 +1537,8 @@ class QFModelPatcher(comfy.model_patcher.ModelPatcher):
             eng = self._engine()
             if eng is not None and callable(getattr(eng, "end_session_if_open", None)):
                 try:
-                    was_open, _ = eng.end_session_if_open()
-                    if was_open and hasattr(self.model, "_qf_needs_begin"):
+                    was_open, closed = eng.end_session_if_open()
+                    if was_open and closed and hasattr(self.model, "_qf_needs_begin"):
                         self.model._qf_needs_begin = True
                 except Exception as exc:  # noqa: BLE001
                     _log.warning("[qf_native] session close during detach returned error: %s", exc)

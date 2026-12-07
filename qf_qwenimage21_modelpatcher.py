@@ -5,7 +5,6 @@ Plugin-layer QualityLaw guard:
   - quality_enhance=False -> ratio 0.85 ONLY when !has_refs && batch == 1 && single_cond_group;
     edit (reference images), CFG > 1, and batch > 1 ALWAYS emit 1.0.
 """
-import ctypes
 import os
 
 import comfy.model_base
@@ -70,12 +69,8 @@ class QFQwenImage21Model(qfmp.QFImageSessionModel, comfy.model_base.QwenImage21)
             raise
 
     def _check_conds(self, kwargs):
-        dev = getattr(self, "device", None)
-        dev_id = dev.index if getattr(dev, "type", None) == "cuda" and dev.index is not None else None
-        if kwargs.get("reference_latents") is not None and not hasattr(qfe.load_lib(device_id=dev_id), "qf_xfm_step_refs"):
-            raise RuntimeError(
-                "qf_native qwenimage21: reference images are wired (TextEncodeQwenImage21 images + vae), but "
-                "the loaded QuantFunc engine has no qf_xfm_step_refs - update the QuantFunc engine.")
+        self._require_step_refs_support(
+            kwargs, detail="TextEncodeQwenImage21 images + vae")
 
     def _prepare_begin_context(self, xin, ctx, transformer_options, kwargs):
         batch = int(xin.shape[0])
@@ -104,37 +99,7 @@ class QFQwenImage21Model(qfmp.QFImageSessionModel, comfy.model_base.QwenImage21)
         return super()._apply_model(x, t, c_concat, c_crossattn, control, transformer_options, **kwargs)
 
     def _denoise_group(self, p, i, xi, ci, kwargs, step_index, ctx_key):
-        refs = kwargs.get("ref_latents", None) or []
-        if not refs:
-            return super()._denoise_group(p, i, xi, ci, kwargs, step_index, ctx_key)
-        n = len(refs)
-        if n > qfe.QF_MAX_STEP_REFS:
-            self._qf.end_session_if_open()
-            raise RuntimeError(
-                f"qf_native qwenimage21: at most {qfe.QF_MAX_STEP_REFS} reference latents supported (got {n})")
-        slots = (list(kwargs.get("image_slots", None) or []) + [int(ci.shape[1])] * n)[:n]
-        ref_i = [(r[i:i + 1] if int(r.shape[0]) > 1 else r).to(device=xi.device, dtype=xi.dtype).contiguous()
-                 for r in refs]
-        if any(t.dim() != 4 for t in ref_i):
-            self._qf.end_session_if_open()
-            raise RuntimeError(
-                f"qf_native qwenimage21: reference latents must be 4-D [1, C, h, w]; got "
-                f"{[tuple(t.shape) for t in ref_i]}")
-        rp = qfe.QFStepRefsParams()
-        ctypes.memset(ctypes.byref(rp), 0, ctypes.sizeof(rp))
-        rp.struct_size = ctypes.sizeof(rp)
-        rp.base = p
-        ptrs = (ctypes.c_void_p * n)(*[t.data_ptr() for t in ref_i])
-        flat = [int(v) for t in ref_i for v in t.shape]
-        dims = (ctypes.c_int32 * len(flat))(*flat)
-        sl = (ctypes.c_int32 * n)(*[int(v) for v in slots])
-        rp.num_refs = n
-        rp.ref_latents = ctypes.cast(ptrs, ctypes.POINTER(ctypes.c_void_p))
-        rp.ref_dims = ctypes.cast(dims, ctypes.POINTER(ctypes.c_int32))
-        rp.image_slots = ctypes.cast(sl, ctypes.POINTER(ctypes.c_int32))
-        self._call_denoise_step(
-            rp, f"qwenimage21 qf_xfm_step_refs[step={step_index},group={i},key={ctx_key},refs={n}]",
-            fn_name="qf_xfm_step_refs")
+        return self._denoise_group_with_refs(p, i, xi, ci, kwargs, step_index, ctx_key, fill_slots=True)
 
 
 def register(deps):

@@ -1202,7 +1202,7 @@ class TestNativeVaePatcherLifecycle(unittest.TestCase):
                 self_mp.unpatch_model(device_to=self_mp.offload_device)
                 self_mp.model.model_loaded_weight_memory = self_mp.model_size()
 
-            with mock.patch.object(mp_mod.CoreModelPatcher, "partially_load", _fake_super_partially_load):
+            with mock.patch.object(mp_mod.ModelPatcher, "partially_load", _fake_super_partially_load):
                 delta = patcher.partially_load(patcher.load_device, extra_memory=torch_sz)
 
             self.assertEqual(lib37.unload_requests, [])
@@ -1260,6 +1260,70 @@ class TestNativeVaePatcherLifecycle(unittest.TestCase):
                 vae.first_stage_model._qf = orig_qf
         finally:
             vae.first_stage_model._qf.destroy()
+
+    def test_native_vae_patcher_bypasses_dynamic_under_aimdo_and_is_clone(self):
+        # 1. Verify _QuantFuncNativeVaePatcher inherits from mp.ModelPatcher (NOT mp.CoreModelPatcher / Dynamic),
+        #    while Python fallback VAE keeps CoreModelPatcher even when aimdo_enabled=True swaps CoreModelPatcher.
+        import comfy.model_patcher as mp_mod
+
+        class _FakeModelPatcherDynamic(mp_mod.ModelPatcher):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.dynamic_vbars = {"sentinel": True}
+
+            def is_dynamic(self):
+                return True
+
+            def partially_load(self, *args, **kwargs):
+                raise AssertionError("ModelPatcherDynamic.partially_load must NEVER be called for native VAE")
+
+        lib37 = _MockEngineLibrary(self.qfe, include_oom_cb=True, include_vae=True, resident_bytes=256 * 1024 * 1024)
+        self.qfe._bind(lib37)
+        ckpt = self.tmp_dir / "aimdo_test.safetensors"
+        h3_vae_test._write_synthetic_h3_vae(ckpt, arch="sol", num_layers=2, include_encoder=False)
+
+        with mock.patch.object(mp_mod, "CoreModelPatcher", _FakeModelPatcherDynamic):
+            # Force re-evaluating patcher_cls binding by building via cached classes (patcher_cls closed over mp)
+            with (
+                mock.patch.object(self.qfe, "has_ready_so", return_value=True),
+                mock.patch.object(self.qfe, "load_lib", return_value=lib37),
+                mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "auto"}),
+            ):
+                vae_a = self.qfh3.load_h3_comfy_vae(ckpt, device=torch.device("cuda", 0), dtype="fp16")
+                vae_b = self.qfh3.load_h3_comfy_vae(ckpt, device=torch.device("cuda", 0), dtype="fp16")
+
+        try:
+            pa, pb = vae_a.patcher, vae_b.patcher
+            self.assertNotIn(_FakeModelPatcherDynamic, type(pa).__mro__)
+            self.assertIs(type(pa).__mro__[1], mp_mod.ModelPatcher)
+            self.assertFalse(pa.is_dynamic())
+            self.assertFalse(hasattr(pa, "dynamic_vbars"))
+
+            # Native is_clone(): same wrapper via clone() -> True; distinct wrappers sharing same handle -> True;
+            # distinct handles -> False; destroyed -> False; non-patcher -> False.
+            self.assertTrue(pa.is_clone(pa.clone()))
+            self.assertFalse(pa.is_clone(pb))
+            vae_b.first_stage_model._qf = vae_a.first_stage_model._qf
+            self.assertTrue(pa.is_clone(pb))
+            self.assertTrue(pb.is_clone(pa))
+            self.assertFalse(pa.is_clone(object()))
+
+            # Fallback Python VAE keeps mp.CoreModelPatcher under aimdo_enabled=True
+            with mock.patch.object(mp_mod, "CoreModelPatcher", _FakeModelPatcherDynamic), \
+                 mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "python"}):
+                vae_py = self.qfh3.load_h3_comfy_vae(ckpt, device=torch.device("cuda", 0), dtype="fp16")
+            self.assertIsInstance(vae_py.patcher, _FakeModelPatcherDynamic)
+            self.assertTrue(vae_py.patcher.is_dynamic())
+
+            # PyTorch fallback on distinct _QuantFuncNativeVaeModel wrappers (_qf = None) returns False; same model -> True
+            vae_a.first_stage_model._qf.destroy()
+            self.assertIsNone(pa._vae_identity())
+            self.assertFalse(pa.is_clone(pb))
+            self.assertTrue(pa.is_clone(pa.clone()))
+        finally:
+            vae_a.first_stage_model._qf.destroy()
+            if vae_b.first_stage_model._qf is not vae_a.first_stage_model._qf:
+                vae_b.first_stage_model._qf.destroy()
 
 
 class TestNativeVaeMutations(unittest.TestCase):
@@ -1376,13 +1440,36 @@ class TestNativeVaeMutations(unittest.TestCase):
                 "test_meta_device_rejected_fail_closed",
             )
 
+    def test_m_native_vae_patcher_base_or_missing_is_clone_fails_contract(self):
+        lib37 = _MockEngineLibrary(self.qfe, include_oom_cb=True, include_vae=True)
+        self.qfe._bind(lib37)
+        ckpt = self.tmp_dir / "mut_clone.safetensors"
+        h3_vae_test._write_synthetic_h3_vae(ckpt, arch="sol", num_layers=2, include_encoder=False)
+        with (
+            mock.patch.object(self.qfe, "has_ready_so", return_value=True),
+            mock.patch.object(self.qfe, "load_lib", return_value=lib37),
+        ):
+            vae = self.qfh3.load_h3_comfy_vae(ckpt, device=torch.device("cuda", 0), dtype="fp16")
+        native_patcher_cls = type(vae.patcher)
+        vae.first_stage_model._qf.destroy()
+
+        import comfy.model_patcher as mp_mod
+        with mock.patch.object(native_patcher_cls, "is_clone", mp_mod.ModelPatcher.is_clone):
+            self._assert_test_fails(
+                TestNativeVaePatcherLifecycle,
+                "test_native_vae_patcher_bypasses_dynamic_under_aimdo_and_is_clone",
+            )
+
 
 class TestBannedTermsInNativeVaeDiff(unittest.TestCase):
     def test_changed_files_contain_zero_banned_terms(self):
         targets = (
             PLUGIN_ROOT / "qf_engine.py",
+            PLUGIN_ROOT / "qf_modelpatcher.py",
+            PLUGIN_ROOT / "qf_file_hints.py",
             PLUGIN_ROOT / "qf_h3_vae.py",
             PLUGIN_ROOT / "tests" / "no_hardcoded_values_test.py",
+            PLUGIN_ROOT / "tests" / "checkpoint_header_preflight_test.py",
             Path(__file__).resolve(),
         )
         forbidden_arch = "SM" + "100"

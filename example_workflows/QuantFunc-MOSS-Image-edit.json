@@ -1,0 +1,588 @@
+{
+  "last_node_id": 11,
+  "last_link_id": 13,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [
+        -420,
+        0
+      ],
+      "size": [
+        500,
+        420
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {},
+      "widgets_values": [
+        "## QuantFunc MOSS-Image (Reference Image Edit / 参考图编辑)\n\n### Usage (English)\n- **QuantFunc MOSS-Image Loader** replaces stock `Load Diffusion Model`: load `models/diffusion_models/moss_image_sft_int8_convrot.safetensors` (or `moss_image_sft_W4A8.safetensors`), `CLIPLoader` (`moss_image`, `models/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors`), and `VAELoader` (`models/vae/flux2-vae.safetensors`).\n- `LoadImage` feeds `TextEncodeMOSSImageEdit` (`images.image_1`); keep `edit_format` matched to your edit adapter (`ai-toolkit` or `Moss-Image-Edit`). Reference images are passed to both positive and negative conditioning.\n- Default settings: `1024x1024` via `EmptyFlux2LatentImage`, `20` steps, `CFG 3.0`, `res_multistep` / `simple`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, best speed/quality balance). Switch to `int8` or `fp16` when testing subtle detail or strong reference fidelity.\n- **`quality_enhance`**: OFF is faster; ON (enabled by default here) maintains full rendering quality across edit passes without reloading.\n- **`sparse_attn`**: keep `off` (default) at 1K resolution to preserve subject identity and edge sharpness; use `balanced` only for higher-resolution outputs.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc MOSS-Image Loader** 替换原生扩散模型加载器：将 `moss_image_sft_int8_convrot.safetensors`（或 `moss_image_sft_W4A8.safetensors`）放入 `models/diffusion_models`，`qwen3.5_9b_w4a8_gptq.safetensors` 放入 `models/text_encoders`（类型 `moss_image`），`flux2-vae.safetensors` 放入 `models/vae`。\n- `LoadImage` 连接至正/负条件 `TextEncodeMOSSImageEdit` 的 `images.image_1`；`edit_format` 保持与编辑训练格式一致（`ai-toolkit` 或 `Moss-Image-Edit`）。\n- 默认参数：`EmptyFlux2LatentImage` 设 `1024x1024`、`20` 步、`CFG 3.0`、`res_multistep` / `simple`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`，速度与画质均衡）；需要更高细节与一致性时可切换 **`int8`** 或 **`fp16`**。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以保证参考编辑细节质量，关闭可提速，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`** 以保护参考主体一致性；仅在更高分辨率下可尝试 **`balanced`**。"
+      ],
+      "widgets_values_named": {
+        "text": "## QuantFunc MOSS-Image (Reference Image Edit / 参考图编辑)\n\n### Usage (English)\n- **QuantFunc MOSS-Image Loader** replaces stock `Load Diffusion Model`: load `models/diffusion_models/moss_image_sft_int8_convrot.safetensors` (or `moss_image_sft_W4A8.safetensors`), `CLIPLoader` (`moss_image`, `models/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors`), and `VAELoader` (`models/vae/flux2-vae.safetensors`).\n- `LoadImage` feeds `TextEncodeMOSSImageEdit` (`images.image_1`); keep `edit_format` matched to your edit adapter (`ai-toolkit` or `Moss-Image-Edit`). Reference images are passed to both positive and negative conditioning.\n- Default settings: `1024x1024` via `EmptyFlux2LatentImage`, `20` steps, `CFG 3.0`, `res_multistep` / `simple`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, best speed/quality balance). Switch to `int8` or `fp16` when testing subtle detail or strong reference fidelity.\n- **`quality_enhance`**: OFF is faster; ON (enabled by default here) maintains full rendering quality across edit passes without reloading.\n- **`sparse_attn`**: keep `off` (default) at 1K resolution to preserve subject identity and edge sharpness; use `balanced` only for higher-resolution outputs.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc MOSS-Image Loader** 替换原生扩散模型加载器：将 `moss_image_sft_int8_convrot.safetensors`（或 `moss_image_sft_W4A8.safetensors`）放入 `models/diffusion_models`，`qwen3.5_9b_w4a8_gptq.safetensors` 放入 `models/text_encoders`（类型 `moss_image`），`flux2-vae.safetensors` 放入 `models/vae`。\n- `LoadImage` 连接至正/负条件 `TextEncodeMOSSImageEdit` 的 `images.image_1`；`edit_format` 保持与编辑训练格式一致（`ai-toolkit` 或 `Moss-Image-Edit`）。\n- 默认参数：`EmptyFlux2LatentImage` 设 `1024x1024`、`20` 步、`CFG 3.0`、`res_multistep` / `simple`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`，速度与画质均衡）；需要更高细节与一致性时可切换 **`int8`** 或 **`fp16`**。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以保证参考编辑细节质量，关闭可提速，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`** 以保护参考主体一致性；仅在更高分辨率下可尝试 **`balanced`**。"
+      }
+    },
+    {
+      "id": 2,
+      "type": "QuantFuncMOSSImageLoader",
+      "pos": [
+        120,
+        0
+      ],
+      "size": [
+        400,
+        290
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            1
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "qf_layout": 5,
+        "qf_sol_version": 3,
+        "Node name for S&R": "QuantFuncMOSSImageLoader",
+        "models": [
+          {
+            "name": "moss_image_sft_int8_convrot.safetensors",
+            "url": "https://huggingface.co/Comfy-Org/MOSS-Image/resolve/main/diffusion_models/moss_image_sft_int8_convrot.safetensors",
+            "directory": "diffusion_models"
+          }
+        ]
+      },
+      "widgets_values": [
+        "moss_image_sft_int8_convrot.safetensors",
+        "moss-image",
+        "auto",
+        "off",
+        true,
+        false
+      ]
+    },
+    {
+      "id": 3,
+      "type": "CLIPLoader",
+      "pos": [
+        120,
+        340
+      ],
+      "size": [
+        400,
+        110
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [
+            2,
+            3
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPLoader",
+        "models": [
+          {
+            "name": "qwen3.5_9b_w4a8_gptq.safetensors",
+            "url": "https://huggingface.co/Comfy-Org/MOSS-Image/resolve/main/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors",
+            "directory": "text_encoders"
+          }
+        ]
+      },
+      "widgets_values": [
+        "qwen3.5_9b_w4a8_gptq.safetensors",
+        "moss_image",
+        "default"
+      ]
+    },
+    {
+      "id": 4,
+      "type": "VAELoader",
+      "pos": [
+        120,
+        500
+      ],
+      "size": [
+        400,
+        60
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            4,
+            5,
+            12
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAELoader",
+        "models": [
+          {
+            "name": "flux2-vae.safetensors",
+            "url": "https://huggingface.co/Comfy-Org/MOSS-Image/resolve/main/vae/flux2-vae.safetensors",
+            "directory": "vae"
+          }
+        ]
+      },
+      "widgets_values": [
+        "flux2-vae.safetensors"
+      ]
+    },
+    {
+      "id": 5,
+      "type": "LoadImage",
+      "pos": [
+        120,
+        620
+      ],
+      "size": [
+        300,
+        320
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            6,
+            7
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": [],
+          "slot_index": 1
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage"
+      },
+      "widgets_values": [
+        "input_edit.png",
+        "image"
+      ]
+    },
+    {
+      "id": 6,
+      "type": "TextEncodeMOSSImageEdit",
+      "pos": [
+        570,
+        0
+      ],
+      "size": [
+        420,
+        240
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 2
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 4,
+          "shape": 7,
+          "localized_name": "vae"
+        },
+        {
+          "name": "images.image_1",
+          "type": "IMAGE",
+          "link": 6,
+          "shape": 7,
+          "localized_name": "image_1"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            8
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "TextEncodeMOSSImageEdit"
+      },
+      "widgets_values": [
+        "Change the jacket in Picture 1 to rich emerald wool and place the scene in a misty alpine courtyard, preserving face and posture",
+        "ai-toolkit",
+        1.0
+      ]
+    },
+    {
+      "id": 7,
+      "type": "TextEncodeMOSSImageEdit",
+      "pos": [
+        570,
+        280
+      ],
+      "size": [
+        420,
+        200
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 3
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 5,
+          "shape": 7,
+          "localized_name": "vae"
+        },
+        {
+          "name": "images.image_1",
+          "type": "IMAGE",
+          "link": 7,
+          "shape": 7,
+          "localized_name": "image_1"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            9
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "TextEncodeMOSSImageEdit"
+      },
+      "widgets_values": [
+        "",
+        "ai-toolkit",
+        1.0
+      ]
+    },
+    {
+      "id": 8,
+      "type": "EmptyFlux2LatentImage",
+      "pos": [
+        570,
+        520
+      ],
+      "size": [
+        300,
+        110
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            10
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "EmptyFlux2LatentImage"
+      },
+      "widgets_values": [
+        1024,
+        1024,
+        1
+      ]
+    },
+    {
+      "id": 9,
+      "type": "KSampler",
+      "pos": [
+        1040,
+        0
+      ],
+      "size": [
+        320,
+        270
+      ],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 1
+        },
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "link": 8
+        },
+        {
+          "name": "negative",
+          "type": "CONDITIONING",
+          "link": 9
+        },
+        {
+          "name": "latent_image",
+          "type": "LATENT",
+          "link": 10
+        }
+      ],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            11
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "KSampler"
+      },
+      "widgets_values": [
+        0,
+        "randomize",
+        20,
+        3.0,
+        "res_multistep",
+        "simple",
+        1.0
+      ]
+    },
+    {
+      "id": 10,
+      "type": "VAEDecode",
+      "pos": [
+        1400,
+        0
+      ],
+      "size": [
+        220,
+        50
+      ],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 11
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 12
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            13
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAEDecode"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 11,
+      "type": "SaveImage",
+      "pos": [
+        1660,
+        0
+      ],
+      "size": [
+        500,
+        540
+      ],
+      "flags": {},
+      "order": 10,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 13
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveImage"
+      },
+      "widgets_values": [
+        "QuantFunc_MOSS_Image_edit"
+      ]
+    }
+  ],
+  "links": [
+    [
+      1,
+      2,
+      0,
+      9,
+      0,
+      "MODEL"
+    ],
+    [
+      2,
+      3,
+      0,
+      6,
+      0,
+      "CLIP"
+    ],
+    [
+      3,
+      3,
+      0,
+      7,
+      0,
+      "CLIP"
+    ],
+    [
+      4,
+      4,
+      0,
+      6,
+      1,
+      "VAE"
+    ],
+    [
+      5,
+      4,
+      0,
+      7,
+      1,
+      "VAE"
+    ],
+    [
+      6,
+      5,
+      0,
+      6,
+      2,
+      "IMAGE"
+    ],
+    [
+      7,
+      5,
+      0,
+      7,
+      2,
+      "IMAGE"
+    ],
+    [
+      8,
+      6,
+      0,
+      9,
+      1,
+      "CONDITIONING"
+    ],
+    [
+      9,
+      7,
+      0,
+      9,
+      2,
+      "CONDITIONING"
+    ],
+    [
+      10,
+      8,
+      0,
+      9,
+      3,
+      "LATENT"
+    ],
+    [
+      11,
+      9,
+      0,
+      10,
+      0,
+      "LATENT"
+    ],
+    [
+      12,
+      4,
+      0,
+      10,
+      1,
+      "VAE"
+    ],
+    [
+      13,
+      10,
+      0,
+      11,
+      0,
+      "IMAGE"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.8,
+      "offset": [
+        0,
+        0
+      ]
+    }
+  },
+  "version": 0.4
+}

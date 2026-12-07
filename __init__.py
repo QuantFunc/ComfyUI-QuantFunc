@@ -4,7 +4,6 @@ import inspect
 import json
 import os
 import stat
-import struct
 import sys
 import threading
 import weakref
@@ -49,7 +48,7 @@ _NO_LORA_HINT = "(no LoRA in models/loras)"
 _CONFIGS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "configs")
 _NO_CFG_HINT = "(no official model config shipped)"
 _NO_XFM_HINT = "(no .safetensors in models/diffusion_models)"
-_MAX_LORA_HEADER_BYTES = 512 * 1024 * 1024
+_MAX_LORA_HEADER_BYTES = 128 * 1024 * 1024
 
 
 def _model_config_choices(family=None):
@@ -474,6 +473,10 @@ def _install_host_ram_release():
     cmm.extra_ram_release = extra_ram_release
 
 
+def _canonical_recipe_key(weights_path, create_cfg=None, device_id=0):
+    return (weights_path, int(device_id), json.dumps(create_cfg or {}, sort_keys=True))
+
+
 def _engine_recipe(weights_path, create_cfg=None, device_id=0):
     lib = qfe.load_lib(device_id=device_id)
     ckey = (qfe.loaded_so_path(), weights_path, int(device_id),
@@ -848,7 +851,7 @@ def _get_engine(weights_path, create_cfg=None, device_id=0, api_key=None):
 
 if _IMPORT_OK:
     _FAMILY_MODULES = ("qf_ltx_modelpatcher", "qf_h3_modelpatcher", "qf_krea2_modelpatcher",
-                       "qf_qwenimage21_modelpatcher")
+                       "qf_qwenimage21_modelpatcher", "qf_h3_image_modelpatcher", "qf_moss_modelpatcher")
     _FAMILY_BUILDERS = {}
     _FAMILY_MATCHERS = []
 
@@ -860,6 +863,7 @@ if _IMPORT_OK:
             "read_auth": _read_auth,
             "peek_engine": _peek_engine,
             "estimate_engine": _estimate_engine,
+            "recipe_key": _canonical_recipe_key,
         }
         for mod_name in _FAMILY_MODULES:
             try:
@@ -894,12 +898,16 @@ if _IMPORT_OK:
                 f"qf_native: model_config '{model_config}' routes to family '{family}', which "
                 f"has no registered native seam (available: {sorted(_FAMILY_BUILDERS)}).")
         xfm1 = _resolve_transformer(transformer1)
-        from .qf_file_hints import name_matches_hints
+        from .qf_file_hints import name_matches_hints, verify_checkpoint_header_for_family
         pats = (manifest.get("file_hints") or {}).get("transformer1") or []
         if pats and not name_matches_hints(transformer1, pats):
-            raise RuntimeError(
-                f"qf_native: transformer1={transformer1!r} does not look like a '{model_config}' "
-                f"transformer1 weight (expected a name matching {pats}).")
+            verify_checkpoint_header_for_family(
+                xfm1,
+                family,
+                model_config=model_config,
+                transformer_name=transformer1,
+                expected_patterns=pats,
+            )
         token = qfmp.LOADER_SIG.set(sig)
         try:
             res = builder(transformer1_path=xfm1, bundle_dir=bundle_dir, pinned_memory=bool(pinned_memory))
@@ -1054,7 +1062,7 @@ if _IMPORT_OK:
         return mm
 
     class _QuantFuncLoaderBase:
-        """Shared base for the four QuantFunc model loader nodes (never registered)."""
+        """Shared base for the QuantFunc model loader nodes (never registered)."""
 
         QF_FAMILY = ""
         _DEFAULT_PINNED_MEMORY = False
@@ -1238,6 +1246,71 @@ if _IMPORT_OK:
             _arm_session_caches(mm, step_cache, block_cache)
             return (p,)
 
+    class QuantFuncH3ImageLoader(_QuantFuncLoaderBase):
+        """MiniMax-H3-Image (text-to-image + reference edit) loader."""
+
+        QF_FAMILY = "minimax-h3-image"
+
+        @classmethod
+        def INPUT_TYPES(cls):
+            return {"required": {
+                "transformer": (_transformer_choices(),
+                                {"tooltip": "The QuantFunc MiniMax-H3-Image model file in models/diffusion_models."}),
+            }, "optional": {
+                "model_config": _model_config_input("minimax-h3-image"),
+                "attention_backend": _attn_backend_input(),
+                "sparse_attn": _SPARSE_ATTN_OFF_INPUT,
+                "quality_enhance": _QUALITY_ENHANCE_INPUT,
+                "pinned_memory": _PINNED_MEMORY_INPUT,
+            }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
+
+        DESCRIPTION = (
+            "Loads a QuantFunc MiniMax-H3-Image model (text-to-image and picture-guided image editing) for "
+            "ComfyUI's standard samplers - use it in place of the usual diffusion-model loader. Wire "
+            "MiniMaxH3ImageConditioning with euler / simple. " + _COMMON_LIMITS)
+
+        def load(self, transformer, model_config=None, attention_backend="auto",
+                 sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
+                 quality_enhance=None, pinned_memory=False, quality=None, sol_tau=None, sol_version=None,
+                 sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
+            p, _ = self._load_common(
+                transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
+                sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
+                sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning)
+            return (p,)
+
+    class QuantFuncMOSSImageLoader(_QuantFuncLoaderBase):
+        """MOSS-Image (text-to-image + edit + control) loader."""
+
+        QF_FAMILY = "moss-image"
+
+        @classmethod
+        def INPUT_TYPES(cls):
+            return {"required": {
+                "transformer": (_transformer_choices(),
+                                {"tooltip": "The QuantFunc MOSS-Image model file in models/diffusion_models."}),
+            }, "optional": {
+                "model_config": _model_config_input("moss-image"),
+                "attention_backend": _attn_backend_input(),
+                "sparse_attn": _SPARSE_ATTN_OFF_INPUT,
+                "quality_enhance": _QUALITY_ENHANCE_INPUT,
+                "pinned_memory": _PINNED_MEMORY_INPUT,
+            }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
+
+        DESCRIPTION = (
+            "Loads a QuantFunc MOSS-Image model (text-to-image, reference image editing, and control adapter) for "
+            "ComfyUI's standard samplers - use it in place of the usual diffusion-model loader. " + _COMMON_LIMITS)
+
+        def load(self, transformer, model_config=None, attention_backend="auto",
+                 sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
+                 quality_enhance=None, pinned_memory=False, quality=None, sol_tau=None, sol_version=None,
+                 sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
+            p, _ = self._load_common(
+                transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
+                sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
+                sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning)
+            return (p,)
+
     class QuantFuncNativeLoRA:
         """Unified in-place LoRA stacker via qf_xfm_set_loras (no rebuild)."""
 
@@ -1257,13 +1330,132 @@ if _IMPORT_OK:
             "connect after a QuantFunc loader and chain several to stack them).")
 
         @staticmethod
-        def _refuse_foreign_lora_format(path):
+        def _read_lora_header_safe(path):
+            """Read and validate safetensors header with 128 MiB cap, fstat bounds, and dict[str, str] metadata."""
+            import json as _json  # noqa: PLC0415
+            import os as _os  # noqa: PLC0415
+            import struct as _struct  # noqa: PLC0415
+            max_bytes = globals().get("_MAX_LORA_HEADER_BYTES", 128 * 1024 * 1024)
+            with open(path, "rb") as f:
+                st = _os.fstat(f.fileno())
+                if st.st_size < 8:
+                    raise ValueError(f"file too small for safetensors header ({st.st_size} bytes)")
+                raw_len = f.read(8)
+                if len(raw_len) != 8:
+                    raise ValueError("truncated safetensors header length prefix")
+                n = _struct.unpack("<Q", raw_len)[0]
+                if n == 0 or n > max_bytes:
+                    raise ValueError(f"implausible safetensors header size ({n} bytes)")
+                if n > st.st_size - 8:
+                    raise ValueError(f"safetensors header length ({n}) exceeds file size ({st.st_size})")
+                hdr = f.read(n)
+                if len(hdr) != n:
+                    raise ValueError(f"truncated safetensors header (read {len(hdr)} of {n} bytes)")
+            parsed = _json.loads(hdr.decode("utf-8"))
+            if not isinstance(parsed, dict):
+                raise ValueError(f"safetensors header must be a JSON object, got {type(parsed).__name__}")
+            raw_meta = parsed.get("__metadata__")
+            if raw_meta is None:
+                meta = {}
+            elif isinstance(raw_meta, dict) and all(
+                isinstance(k, str) and isinstance(v, str) for k, v in raw_meta.items()
+            ):
+                meta = raw_meta
+            else:
+                raise ValueError("safetensors __metadata__ must be a dict[str, str]")
+            keys = [k for k in parsed if k != "__metadata__"]
+            return keys, meta
+
+        @classmethod
+        def _preflight_lora_compatibility(cls, path, model):
+            """Non-crashing header preflight warning on malformed headers or family/trunk mismatches."""
+            import os as _os  # noqa: PLC0415
+            lg = globals().get("_log")
+            bname = _os.path.basename(str(path))
+            warnings_out = []
+
+            def _warn(msg, *args):
+                formatted = msg % args if args else msg
+                warnings_out.append(formatted)
+                if lg is not None:
+                    lg.warning(formatted)
+
             try:
-                with open(path, "rb") as f:
-                    n = struct.unpack("<Q", f.read(8))[0]
-                    if n > _MAX_LORA_HEADER_BYTES:
-                        raise ValueError("implausible safetensors header size")
-                    keys = [k for k in json.loads(f.read(n)) if k != "__metadata__"]
+                _keys, meta = cls._read_lora_header_safe(path)
+            except Exception as exc:  # noqa: BLE001
+                _warn("[qf_native] QuantFuncNativeLoRA: header preflight skipped for '%s': %s", bname, exc)
+                return warnings_out
+
+            sig = getattr(getattr(model, "model", None), "_qf_loader_sig", None)
+            if not (isinstance(sig, tuple) and len(sig) >= 2):
+                return warnings_out
+            model_family = str(sig[0] or "").lower()
+            xfm_name = str(sig[1] or "").lower()
+
+            family_fields = " ".join(
+                meta.get(k, "")
+                for k in ("ss_base_model_version", "base_model", "target_format", "modelspec.architecture")
+            ).lower()
+            lora_families = set()
+            if any(tok in family_fields for tok in ("minimax-h3", "minimax_h3", "minimaxh3")):
+                lora_families.add("minimax-h3")
+            if any(tok in family_fields for tok in ("ltx2", "ltx-2", "ltx_2", "ltxv")):
+                lora_families.add("ltx2")
+            if any(tok in family_fields for tok in ("qwen-image", "qwen_image", "qwenimage")):
+                lora_families.add("qwenimage21")
+            if any(tok in family_fields for tok in ("krea2", "krea-2", "krea_2")):
+                lora_families.add("krea2")
+            if model_family and lora_families and model_family not in lora_families:
+                _warn(
+                    "[qf_native] QuantFuncNativeLoRA: model family mismatch - LoRA '%s' metadata targets %s, "
+                    "but base model family is '%s'.",
+                    bname, "/".join(sorted(lora_families)), model_family,
+                )
+
+            if model_family == "minimax-h3" or any(tok in xfm_name for tok in ("fl2va", "ref2va", "fl2av", "ref2av")):
+                trunk_fields = " ".join(
+                    (
+                        meta.get("source_file", ""),
+                        meta.get("ss_h3_training_mode", ""),
+                        meta.get("ss_sd_model_name", ""),
+                        meta.get("base_model", ""),
+                        meta.get("qf_lora_trunk", ""),
+                        meta.get("trunk", ""),
+                        bname,
+                    )
+                ).lower()
+                lora_ref2va = any(tok in trunk_fields for tok in ("ref2va", "ref2av", "transformer_ref"))
+                lora_fl2va = any(tok in trunk_fields for tok in ("fl2va", "fl2av", "fl2v_"))
+                lora_is_flex = any(
+                    tok in trunk_fields for tok in ("flex_ref2av", "flex_fl2av", "flex_ref2va", "flex_fl2va")
+                )
+                base_ref2va = ("ref2va" in xfm_name or "ref2av" in xfm_name)
+                base_fl2va = ("fl2va" in xfm_name or "fl2av" in xfm_name)
+                base_distilled = any(tok in xfm_name for tok in ("4step", "8step", "turbo", "r128"))
+                if lora_ref2va and not lora_fl2va and base_fl2va and not base_ref2va:
+                    _warn(
+                        "[qf_native] QuantFuncNativeLoRA: trunk mismatch - LoRA '%s' targets Ref2VA trunk, "
+                        "but base transformer '%s' is FL2VA; output quality may degrade.",
+                        bname, xfm_name,
+                    )
+                elif lora_fl2va and not lora_ref2va and base_ref2va and not base_fl2va:
+                    _warn(
+                        "[qf_native] QuantFuncNativeLoRA: trunk mismatch - LoRA '%s' targets FL2VA trunk, "
+                        "but base transformer '%s' is Ref2VA; output quality may degrade.",
+                        bname, xfm_name,
+                    )
+                if lora_is_flex and base_distilled:
+                    _warn(
+                        "[qf_native] QuantFuncNativeLoRA: trunk mismatch - Flex LoRA '%s' targets an un-distilled "
+                        "base checkpoint, but base transformer '%s' appears distilled.",
+                        bname, xfm_name,
+                    )
+            return warnings_out
+
+        @classmethod
+        def _refuse_foreign_lora_format(cls, path):
+            try:
+                keys, _meta = cls._read_lora_header_safe(path)
             except Exception as e:  # noqa: BLE001
                 raise RuntimeError(f"QuantFuncNativeLoRA: cannot read '{path}' as safetensors ({e!r})")
             conv = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts", "qf_lora_convert.py")
@@ -1297,6 +1489,7 @@ if _IMPORT_OK:
             except RuntimeError:
                 qfmp.warn_lora_not_loaded()
                 raise
+            self._preflight_lora_compatibility(path, model)
             stack = qfmp.lora_stack_of(model)
             stack.append({"path": path, "scale": float(strength)})
             rebuilt = rebuild(stack)
@@ -1460,11 +1653,13 @@ if _IMPORT_OK:
                 )
             sharp = qfh3up.validate_sharpness(sharpness)
             model_path = qfh3up.resolve_latent_upscale_model_path(upscale_model, _folder_paths)
+            out = samples.copy()
             if model_path is None:
                 video = comfy.utils.common_upscale(video, out_w // px, out_h // px, upscale_method, "disabled")
+                out.pop("qf_neural_upscaled", None)
             else:
                 video = qfh3up.upscale_video_latent(video, out_h // px, out_w // px, model_path, sharpness=sharp)
-            out = samples.copy()
+                out["qf_neural_upscaled"] = True
             out["samples"] = comfy.nested_tensor.NestedTensor((video, audio))
             return (out, out_w, out_h)
 
@@ -1475,6 +1670,8 @@ if _IMPORT_OK:
     NODE_CLASS_MAPPINGS.update({
         "QuantFuncLTXLoader": QuantFuncLTXLoader,
         "QuantFuncH3Loader": QuantFuncH3Loader,
+        "QuantFuncH3ImageLoader": QuantFuncH3ImageLoader,
+        "QuantFuncMOSSImageLoader": QuantFuncMOSSImageLoader,
         "QuantFuncKrea2Loader": QuantFuncKrea2Loader,
         "QuantFuncQwenImage21Loader": QuantFuncQwenImage21Loader,
         "QuantFuncNativeLoRA": QuantFuncNativeLoRA,
@@ -1486,6 +1683,8 @@ if _IMPORT_OK:
     NODE_DISPLAY_NAME_MAPPINGS.update({
         "QuantFuncLTXLoader": "QuantFunc LTX-2 Loader",
         "QuantFuncH3Loader": "QuantFunc MiniMax-H3 Loader",
+        "QuantFuncH3ImageLoader": "QuantFunc MiniMax-H3-Image Loader",
+        "QuantFuncMOSSImageLoader": "QuantFunc MOSS-Image Loader",
         "QuantFuncKrea2Loader": "QuantFunc Krea-2 Loader",
         "QuantFuncQwenImage21Loader": "QuantFunc Qwen-Image-2.1 Loader",
         "QuantFuncNativeLoRA": qfmp.NATIVE_LORA_NODE,

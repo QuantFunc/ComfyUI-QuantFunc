@@ -3,13 +3,20 @@
 import functools
 import logging
 import math
+import os
 
 CAS_STRENGTH_MIN = 0.0
 CAS_STRENGTH_MAX = 1.0
-CAS_STRENGTH_DEFAULT = 0.25
+CAS_STRENGTH_DEFAULT = 0.12
 CAS_CHUNK_FRAMES = 2
 _CAS_PEAK = -0.125
 _CAS_EPS = 1e-6
+_CAS_LUMA_R = 0.2126
+_CAS_LUMA_G = 0.7152
+_CAS_LUMA_B = 0.0722
+_CAS_CORING_LO = 0.02
+_CAS_CORING_HI = 0.08
+_CAS_ENV_STRENGTH = "QUANTFUNC_H3_CAS_STRENGTH"
 
 _log = logging.getLogger(__name__)
 
@@ -127,13 +134,18 @@ def _soft_empty_cache():
 
 
 def _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod):
-    """Run finiteness validation and 5-tap cross FidelityFX CAS on one small frame chunk."""
+    """Run finiteness validation and Rec.709 luma-only 5-tap cross FidelityFX CAS with smoothstep coring."""
     x = chunk.to(device=compute_dev, dtype=torch_mod.float32, copy=True)
     if not bool(torch_mod.isfinite(x).all()):
         raise ValueError("qf_image_cas: images tensor contains NaN or Inf values")
     x.clamp_(0.0, 1.0)
-    p = F_mod.pad(x.permute(0, 3, 1, 2), (1, 1, 1, 1), mode="replicate")
-    del x
+    y = (
+        x[..., 0] * _CAS_LUMA_R
+        + x[..., 1] * _CAS_LUMA_G
+        + x[..., 2] * _CAS_LUMA_B
+    ).unsqueeze(1)
+    p = F_mod.pad(y, (1, 1, 1, 1), mode="replicate")
+    del y
     c = p[:, :, 1:-1, 1:-1]
     u = p[:, :, :-2, 1:-1]
     d = p[:, :, 2:, 1:-1]
@@ -147,19 +159,25 @@ def _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod)
     torch_mod.maximum(mx, l, out=mx)
     torch_mod.maximum(mx, r, out=mx)
     torch_mod.maximum(mx, c, out=mx)
+    contrast = mx - mn
+    coring_t = contrast.sub_(_CAS_CORING_LO).div_(_CAS_CORING_HI - _CAS_CORING_LO).clamp_(0.0, 1.0)
+    gate = coring_t * coring_t * (3.0 - 2.0 * coring_t)
+    del contrast, coring_t
     torch_mod.minimum(mn, 1.0 - mx, out=mn)
     mx.clamp_min_(_CAS_EPS)
     mn.div_(mx)
     del mx
     w = mn.clamp_(0.0, 1.0).sqrt_().mul_(_CAS_PEAK)
     del mn
-    cas0 = (u + d).add_(l).add_(r).mul_(w).add_(c)
-    cas0.div_(w.mul_(4.0).add_(1.0))
+    cas_y = (u + d).add_(l).add_(r).mul_(w).add_(c)
+    cas_y.div_(w.mul_(4.0).add_(1.0))
     del w
-    blended = cas0.mul_(s).add_(c, alpha=1.0 - s).clamp_(0.0, 1.0).permute(0, 2, 3, 1)
-    del p, c, u, d, l, r
-    res = blended.to(device=orig_device, dtype=orig_dtype)
-    del blended, cas0
+    delta_y = cas_y.sub_(c).mul_(gate).mul_(s).permute(0, 2, 3, 1)
+    del p, c, u, d, l, r, gate, cas_y
+    x.add_(delta_y).clamp_(0.0, 1.0)
+    del delta_y
+    res = x.to(device=orig_device, dtype=orig_dtype)
+    del x
     return res
 
 
@@ -213,6 +231,23 @@ def _is_minimax_h3_video_vae(vae):
     return isinstance(first_stage, MiniMaxH3VideoVAE)
 
 
+def _resolve_hook_cas_strength(samples):
+    """Resolve post-decode CAS strength from QUANTFUNC_H3_CAS_STRENGTH env override or neural-upscale flag."""
+    raw = os.environ.get(_CAS_ENV_STRENGTH)
+    if raw is not None:
+        try:
+            s = float(raw)
+        except ValueError as exc:
+            raise ValueError(
+                f"qf_image_cas: {_CAS_ENV_STRENGTH} must be a finite real number in "
+                f"[{CAS_STRENGTH_MIN}, {CAS_STRENGTH_MAX}], got {raw!r}"
+            ) from exc
+        return validate_cas_strength(s)
+    if isinstance(samples, dict) and bool(samples.get("qf_neural_upscaled")):
+        return 0.0
+    return CAS_STRENGTH_DEFAULT
+
+
 def _wrap_vae_decode(orig):
     @functools.wraps(orig)
     def wrapped(self, *args, **kwargs):
@@ -220,6 +255,7 @@ def _wrap_vae_decode(orig):
         vae = kwargs.get("vae") if "vae" in kwargs else (args[0] if args else None)
         if not _is_minimax_h3_video_vae(vae):
             return res
+        samples = kwargs.get("samples") if "samples" in kwargs else (args[1] if len(args) > 1 else None)
         if isinstance(res, tuple) and len(res) >= 1:
             import torch  # noqa: PLC0415
 
@@ -233,7 +269,8 @@ def _wrap_vae_decode(orig):
                 and imgs.shape[2] > 0
                 and imgs.shape[3] == 3
             ):
-                sharpened = apply_image_cas(imgs, strength=CAS_STRENGTH_DEFAULT)
+                strength = _resolve_hook_cas_strength(samples)
+                sharpened = apply_image_cas(imgs, strength=strength)
                 return (sharpened,) + res[1:]
         return res
 
