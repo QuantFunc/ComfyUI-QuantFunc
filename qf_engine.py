@@ -6,6 +6,7 @@ consumer kernel plugin libquantfunc_kernels.so (or libquantfunc_kernels-12.so fo
 """
 import atexit
 import builtins
+from collections import OrderedDict
 import contextlib
 import ctypes
 import functools
@@ -29,6 +30,7 @@ import traceback
 import types
 import urllib.parse
 import urllib.request
+import weakref
 
 if __package__:
     from .qf_capi import (
@@ -2304,17 +2306,98 @@ class QFVaeUnsupportedError(RuntimeError):
     """Raised when the loaded PC Engine refuses a VAE checkpoint/config (QF_ERR_UNSUPPORTED)."""
 
 
+def _validate_uint64_bytes(bytes_requested):
+    """Strictly validate uint64 byte count (rejects bool, non-int, negative, and > QF_UINT64_MAX)."""
+    if isinstance(bytes_requested, bool):
+        raise ValueError("unload_vram bytes_requested must not be a bool")
+    try:
+        req = operator.index(bytes_requested)
+    except TypeError as exc:
+        raise ValueError(
+            f"unload_vram bytes_requested must be an integer fitting uint64, got {bytes_requested!r}"
+        ) from exc
+    if not 0 <= req <= QF_UINT64_MAX:
+        raise ValueError("unload_vram bytes_requested must fit uint64")
+    return req
+
+
+class BoundedEstimateCache:
+    """Thread-safe FIFO-bounded cache for successful cold VRAM estimates with weakref lib validation."""
+
+    def __init__(self, max_entries=64):
+        self._max_entries = max(1, int(max_entries))
+        self._lock = threading.Lock()
+        self._entries = OrderedDict()
+
+    def get(self, key, lib=None):
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            value, lib_ref = entry
+            if lib is not None and lib_ref is not None and lib_ref() is not lib:
+                self._entries.pop(key, None)
+                return None
+            return value
+
+    def put(self, key, value, lib=None):
+        lib_ref = None
+        if lib is not None:
+            try:
+                lib_ref = weakref.ref(lib)
+            except TypeError:
+                lib_ref = None
+        with self._lock:
+            if key in self._entries:
+                self._entries[key] = (value, lib_ref)
+                return
+            dead_keys = [k for k, (_v, r) in self._entries.items() if r is not None and r() is None]
+            for k in dead_keys:
+                self._entries.pop(k, None)
+            while len(self._entries) >= self._max_entries:
+                self._entries.popitem(last=False)
+            self._entries[key] = (value, lib_ref)
+
+    def clear(self):
+        with self._lock:
+            self._entries.clear()
+
+    def __len__(self):
+        with self._lock:
+            return len(self._entries)
+
+
+_LIVE_VAE_HANDLES = weakref.WeakSet()
+_LIVE_VAE_HANDLES_LOCK = threading.RLock()
+_VAE_SHUTDOWN_HOOKS = []
+
+
+def register_vae_shutdown_hook(fn):
+    """Register an idempotent pre-finalization hook invoked before orphan VAE handle teardown."""
+    if not callable(fn):
+        return
+    with _LIVE_VAE_HANDLES_LOCK:
+        if fn not in _VAE_SHUTDOWN_HOOKS:
+            _VAE_SHUTDOWN_HOOKS.append(fn)
+
+
 def make_vae_create_params(*, weights_path, device_id=0, config_json=None):
     """Build _QFVaeCreateParams without mutating caller dicts or injecting non-allowlisted keys."""
-    device_id = operator.index(device_id)
+    if isinstance(device_id, bool):
+        raise ValueError("device_id must not be a bool")
+    try:
+        device_id = operator.index(device_id)
+    except TypeError as exc:
+        raise ValueError(f"device_id must fit nonnegative int32, got {device_id!r}") from exc
     if not 0 <= device_id < (1 << 31):
         raise ValueError("device_id must fit nonnegative int32")
     _refuse_second_arch(device_id)
+    weights_path = os.fspath(weights_path)
     p = _QFVaeCreateParams(struct_size=ctypes.sizeof(_QFVaeCreateParams), device_id=device_id)
     p._keep = [_enc(weights_path)]
     p.weights_path = p._keep[0]
     if config_json is not None:
-        cj = json.dumps(config_json) if isinstance(config_json, dict) else config_json
+        cj = json.dumps(config_json, allow_nan=False) if isinstance(config_json, dict) else config_json
         p._keep.append(_enc(cj))
         p.config_json = p._keep[-1]
     return p
@@ -2344,17 +2427,18 @@ class QFVaeEngineHandle:
     """Owns the loaded library and live qf_vae_t handle for native Video VAE execution."""
 
     @classmethod
-    def create(cls, lib, *, weights_path, device_id=0, config_json=None, capacity_bytes=0):
+    def create(cls, lib, *, weights_path, device_id=0, config_json=None, capacity_bytes=0, cold_estimate=None):
         if not has_native_vae_api(lib):
             raise QFVaeUnsupportedError(
                 "QuantFunc engine library does not provide native VAE C-API symbols"
             )
         p = make_vae_create_params(weights_path=weights_path, device_id=device_id, config_json=config_json)
-        cold = None
-        try:
-            cold = estimate_vae_vram(lib, p)
-        except Exception:  # noqa: BLE001
-            cold = None
+        cold = cold_estimate if (cold_estimate is not None and getattr(cold_estimate, "bytes", None) is not None) else None
+        if cold is None:
+            try:
+                cold = estimate_vae_vram(lib, p)
+            except Exception:  # noqa: BLE001
+                cold = None
         handle = ctypes.c_void_p()
         st = lib.qf_vae_create(ctypes.byref(p), ctypes.byref(handle))
         if st == QF_ERR_UNSUPPORTED:
@@ -2385,6 +2469,8 @@ class QFVaeEngineHandle:
         self._destroy_lock = threading.RLock()
         self._destroying = False
         self._sys = sys
+        with _LIVE_VAE_HANDLES_LOCK:
+            _LIVE_VAE_HANDLES.add(self)
 
     def cold_vram_need_bytes(self):
         return self.cold_estimate if self.cold_estimate is not None else ColdNeed(None, None)
@@ -2399,11 +2485,9 @@ class QFVaeEngineHandle:
         return int(out.value)
 
     def unload_vram(self, bytes_requested=QF_UINT64_MAX):
+        req = _validate_uint64_bytes(bytes_requested)
         if self.vae is None:
             return 0
-        req = operator.index(bytes_requested)
-        if not 0 <= req <= QF_UINT64_MAX:
-            raise ValueError("unload_vram bytes_requested must fit uint64")
         freed = ctypes.c_uint64(0)
         st = self.lib.qf_vae_unload_vram(self.vae, req, ctypes.byref(freed))
         if st != QF_OK:
@@ -2456,7 +2540,7 @@ class QFVaeEngineHandle:
                 except Exception:  # noqa: BLE001
                     pass
 
-    def destroy(self):
+    def _destroy_impl(self):
         lock = getattr(self, "_destroy_lock", None)
         if lock is not None:
             lock.acquire()
@@ -2471,6 +2555,14 @@ class QFVaeEngineHandle:
         finally:
             if lock is not None:
                 lock.release()
+        with _LIVE_VAE_HANDLES_LOCK:
+            _LIVE_VAE_HANDLES.discard(self)
+
+    def destroy(self):
+        self._destroy_impl()
+
+    def _destroy_for_shutdown(self):
+        self._destroy_impl()
 
     def __del__(self):
         if _is_interpreter_finalizing(self, globals()):
@@ -2496,3 +2588,25 @@ class QFVaeEngineHandle:
         finally:
             if acquired and lock is not None:
                 lock.release()
+
+
+def _shutdown_all_vae_handles():
+    """Drain registered VAE caches and destroy remaining orphan QFVaeEngineHandle instances at exit."""
+    with _LIVE_VAE_HANDLES_LOCK:
+        hooks = list(_VAE_SHUTDOWN_HOOKS)
+    for hook in hooks:
+        try:
+            hook()
+        except Exception:  # noqa: BLE001
+            pass
+    with _LIVE_VAE_HANDLES_LOCK:
+        live = list(_LIVE_VAE_HANDLES)
+        _LIVE_VAE_HANDLES.clear()
+    for handle in live:
+        try:
+            handle._destroy_for_shutdown()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+atexit.register(_shutdown_all_vae_handles)

@@ -620,11 +620,18 @@ class TestNativeRoutingAndFallback(unittest.TestCase):
         self.assertTrue(getattr(vae_vit.first_stage_model, "_qf_is_native_vae", False))
         self.assertEqual(vae_sol.patcher.__class__.__name__, "_QuantFuncNativeVaePatcher")
         self.assertEqual(vae_vit.patcher.__class__.__name__, "_QuantFuncNativeVaePatcher")
+        self.assertEqual(lib37.created_configs, [])
+        self.assertFalse(vae_sol.first_stage_model._qf.materialized)
+        self.assertFalse(vae_vit.first_stage_model._qf.materialized)
+        self.assertEqual(vae_sol.first_stage_model._qf.resident_vram_bytes(), 0)
+        self.assertEqual(vae_sol.patcher.loaded_size(), 0)
         self.assertEqual(vae_sol.model_size(), vae_sol.patcher.model_size())
         self.assertGreater(vae_sol.model_size(), 0)
         self.assertTrue(vae_sol.first_stage_model.has_encoder)
         self.assertFalse(vae_vit.first_stage_model.has_encoder)
 
+        vae_sol.first_stage_model._qf.ensure()
+        vae_vit.first_stage_model._qf.ensure()
         cfg0 = lib37.created_configs[0]["config"]
         cfg1 = lib37.created_configs[1]["config"]
         self.assertEqual(cfg0["vae_arch"], "minimax_h3_sol")
@@ -632,6 +639,12 @@ class TestNativeRoutingAndFallback(unittest.TestCase):
         self.assertEqual(cfg0["compute_dtype"], "fp16")
         self.assertEqual(cfg1["compute_dtype"], "bf16")
         self.assertEqual(cfg0["temporal_mode"], "sol_aligned")
+        self.assertIs(cfg0["pinned_memory"], False)
+        self.assertEqual(cfg0["offload_mode"], "auto")
+        self.assertEqual(cfg0["vram_budget_mb"], 0)
+        self.assertIs(cfg1["pinned_memory"], False)
+        self.assertEqual(cfg1["offload_mode"], "auto")
+        self.assertEqual(cfg1["vram_budget_mb"], 0)
         self.assertNotIn("cache_dir", cfg0)
         self.assertNotIn("cache_dir", cfg1)
 
@@ -782,12 +795,24 @@ class TestNativeRoutingAndFallback(unittest.TestCase):
                         sol_ckpt, device=torch.device("cuda", 0), dtype="fp16", attention_mode="sdpa"
                     )
                 with self.assertRaises(RuntimeError):
-                    self.qfh3.load_h3_vae_model(ckpt_gs64, device=torch.device("cuda", 0), dtype="fp16")
+                    self.qfh3.load_h3_vae_model(ckpt_gs64, device=torch.device("cuda", 0), dtype="fp16", lazy=False)
+                m_gs64_lazy, _, _, _ = self.qfh3.load_h3_vae_model(
+                    ckpt_gs64, device=torch.device("cuda", 0), dtype="fp16"
+                )
+                with self.assertRaises(RuntimeError):
+                    m_gs64_lazy.decode(torch.zeros((1, 24, 1, 2, 2)))
+                m_gs64_lazy._qf.destroy()
 
             with mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "auto"}):
+                m_gs64_py_eager, _, _, _ = self.qfh3.load_h3_vae_model(
+                    ckpt_gs64, device=torch.device("cuda", 0), dtype="fp16", lazy=False
+                )
                 m_gs64_py, _, _, _ = self.qfh3.load_h3_vae_model(
                     ckpt_gs64, device=torch.device("cuda", 0), dtype="fp16"
                 )
+                self.assertTrue(getattr(m_gs64_py, "_qf_is_native_vae", False))
+                m_gs64_py.decode(torch.zeros((1, 24, 1, 2, 2)))
+        self.assertFalse(getattr(m_gs64_py_eager, "_qf_is_native_vae", False))
         self.assertFalse(getattr(m_gs64_py, "_qf_is_native_vae", False))
 
         ckpt_gs64_v2 = self._write_ckpt(
@@ -799,11 +824,23 @@ class TestNativeRoutingAndFallback(unittest.TestCase):
         ):
             with mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "native"}):
                 with self.assertRaises(RuntimeError):
-                    self.qfh3.load_h3_vae_model(ckpt_gs64_v2, device=torch.device("cuda", 0), dtype="fp16")
+                    self.qfh3.load_h3_vae_model(ckpt_gs64_v2, device=torch.device("cuda", 0), dtype="fp16", lazy=False)
+                m_gs64_v2_lazy, _, _, _ = self.qfh3.load_h3_vae_model(
+                    ckpt_gs64_v2, device=torch.device("cuda", 0), dtype="fp16"
+                )
+                with self.assertRaises(RuntimeError):
+                    m_gs64_v2_lazy.decode(torch.zeros((1, 24, 1, 2, 2)))
+                m_gs64_v2_lazy._qf.destroy()
             with mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "auto"}):
+                m_gs64_v2_eager, _, _, _ = self.qfh3.load_h3_vae_model(
+                    ckpt_gs64_v2, device=torch.device("cuda", 0), dtype="fp16", lazy=False
+                )
                 m_gs64_v2_py, _, _, _ = self.qfh3.load_h3_vae_model(
                     ckpt_gs64_v2, device=torch.device("cuda", 0), dtype="fp16"
                 )
+                self.assertTrue(getattr(m_gs64_v2_py, "_qf_is_native_vae", False))
+                m_gs64_v2_py.decode(torch.zeros((1, 24, 1, 2, 2)))
+        self.assertFalse(getattr(m_gs64_v2_eager, "_qf_is_native_vae", False))
         self.assertFalse(getattr(m_gs64_v2_py, "_qf_is_native_vae", False))
 
     def test_auto_routes_image_variants_and_unsupported_fallback_and_create_leak_guard(self):
@@ -824,9 +861,20 @@ class TestNativeRoutingAndFallback(unittest.TestCase):
             mock.patch.object(self.qfe, "load_lib", return_value=lib37),
             mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "auto"}),
         ):
+            m_2d_eager, _, _, _ = self.qfh3.load_h3_vae_model(
+                ckpt_vit2d, device=torch.device("cuda", 0), dtype="fp16", lazy=False
+            )
+            self.assertTrue(getattr(m_2d_eager, "_qf_is_native_vae", False))
+            self.assertTrue(m_2d_eager._qf.materialized)
+            self.assertEqual(len(lib37.created_configs), 1)
+            m_2d_eager._qf.destroy()
+            lib37.created_configs.clear()
             m_2d, _, _, _ = self.qfh3.load_h3_vae_model(ckpt_vit2d, device=torch.device("cuda", 0), dtype="fp16")
             m_ph3, _, _, _ = self.qfh3.load_h3_vae_model(ckpt_ph3, device=torch.device("cuda", 0), dtype="bf16")
         try:
+            self.assertEqual(lib37.created_configs, [])
+            m_2d._qf.ensure()
+            m_ph3._qf.ensure()
             self.assertTrue(getattr(m_2d, "_qf_is_native_vae", False))
             self.assertTrue(getattr(m_ph3, "_qf_is_native_vae", False))
             self.assertEqual([c["config"]["vae_arch"] for c in lib37.created_configs], ["minimax_h3_image", "minimax_ph3_image"])
@@ -849,14 +897,26 @@ class TestNativeRoutingAndFallback(unittest.TestCase):
             mock.patch.object(self.qfe, "load_lib", return_value=lib37_unsup),
         ):
             with mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "auto"}):
+                m_fb_eager, _, _, _ = self.qfh3.load_h3_vae_model(
+                    ckpt_vit2d, device=torch.device("cuda", 0), dtype="bf16", lazy=False
+                )
                 m_fb, _, _, _ = self.qfh3.load_h3_vae_model(ckpt_vit2d, device=torch.device("cuda", 0), dtype="bf16")
+                self.assertTrue(getattr(m_fb, "_qf_is_native_vae", False))
+                m_fb.decode(torch.zeros((1, 24, 1, 2, 2)))
+            self.assertFalse(getattr(m_fb_eager, "_qf_is_native_vae", False))
             self.assertFalse(getattr(m_fb, "_qf_is_native_vae", False))
             self.assertEqual(m_fb.vae_ratio_t, 1)
             with mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "native"}):
                 with self.assertRaises(RuntimeError):
-                    self.qfh3.load_h3_vae_model(ckpt_vit2d, device=torch.device("cuda", 0), dtype="bf16")
+                    self.qfh3.load_h3_vae_model(ckpt_vit2d, device=torch.device("cuda", 0), dtype="bf16", lazy=False)
+                m_nat_lazy, _, _, _ = self.qfh3.load_h3_vae_model(
+                    ckpt_vit2d, device=torch.device("cuda", 0), dtype="bf16"
+                )
+                with self.assertRaises(RuntimeError):
+                    m_nat_lazy.decode(torch.zeros((1, 24, 1, 2, 2)))
+                m_nat_lazy._qf.destroy()
 
-        # Post-create exception inside _try_load_native_vae_model must immediately destroy qf_vae_t handle (0 leaks)
+        # Post-create exception inside _try_load_native_vae_model must immediately destroy handle (0 leaks)
         lib37_leak = _MockEngineLibrary(self.qfe, include_oom_cb=True, include_vae=True)
         self.qfe._bind(lib37_leak)
         with (
@@ -866,9 +926,33 @@ class TestNativeRoutingAndFallback(unittest.TestCase):
             mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "native"}),
         ):
             with self.assertRaisesRegex(RuntimeError, "post-create error"):
-                self.qfh3.load_h3_vae_model(ckpt_vit2d, device=torch.device("cuda", 0), dtype="fp16")
+                self.qfh3.load_h3_vae_model(ckpt_vit2d, device=torch.device("cuda", 0), dtype="fp16", lazy=False)
         self.assertEqual(len(lib37_leak.destroyed_handles), 1)
         self.assertEqual(lib37_leak.handles, {})
+
+        # C02 lazy=True post-init exception destroys proxy cleanly with zero C++ handle creation
+        lib37_leak_lazy = _MockEngineLibrary(self.qfe, include_oom_cb=True, include_vae=True)
+        self.qfe._bind(lib37_leak_lazy)
+        created_proxies = []
+        orig_lazy_init = self.qfh3.QFLazyVaeEngine.__init__
+
+        def _spy_lazy_init(self_lazy, *args, **kwargs):
+            orig_lazy_init(self_lazy, *args, **kwargs)
+            created_proxies.append(self_lazy)
+
+        with (
+            mock.patch.object(self.qfe, "has_ready_so", return_value=True),
+            mock.patch.object(self.qfe, "load_lib", return_value=lib37_leak_lazy),
+            mock.patch.object(self.qfh3.QFLazyVaeEngine, "__init__", _spy_lazy_init),
+            mock.patch.object(self.qfh3, "_QuantFuncNativeVaeModel", side_effect=RuntimeError("post-lazy error")),
+            mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "native"}),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "post-lazy error"):
+                self.qfh3.load_h3_vae_model(ckpt_vit2d, device=torch.device("cuda", 0), dtype="fp16")
+        self.assertEqual(lib37_leak_lazy.created_configs, [])
+        self.assertEqual(lib37_leak_lazy.handles, {})
+        self.assertEqual(len(created_proxies), 1)
+        self.assertTrue(created_proxies[0]._destroyed)
 
         # Reject unknown spec.arch & non-finite/overflowing latents stats BEFORE creating engine handle
         spec_bad = self.qfh3.detect_h3_vae_checkpoint(ckpt_vit2d)
@@ -949,13 +1033,24 @@ class TestNativeRoutingAndFallback(unittest.TestCase):
                 mock.patch.object(self.qfe, "load_lib", return_value=lib37),
                 mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "auto"}),
             ):
-                for fname, (_p, expected_arch) in ckpts.items():
+                for idx, (fname, (_p, expected_arch)) in enumerate(ckpts.items()):
                     self.assertIs(self.qfh3.QuantFuncH3VAE.VALIDATE_INPUTS(fname), True)
                     (vae_obj,) = node.load_vae(fname)
                     loaded_vaes.append(vae_obj)
                     self.assertTrue(getattr(vae_obj.first_stage_model, "_qf_is_native_vae", False))
-                    self.assertEqual(lib37.created_configs[-1]["config"]["vae_arch"], expected_arch)
-                    self.assertEqual(lib37.created_configs[-1]["config"]["compute_dtype"], "auto")
+                    self.assertEqual(len(lib37.created_configs), idx)
+                    self.assertFalse(vae_obj.first_stage_model._qf.materialized)
+                    self.assertEqual(vae_obj.first_stage_model._qf.resident_vram_bytes(), 0)
+                    self.assertEqual(vae_obj.patcher.loaded_size(), 0)
+                    self.assertGreater(vae_obj.model_size(), 0)
+                    vae_obj.first_stage_model._qf.ensure()
+                    self.assertEqual(len(lib37.created_configs), idx + 1)
+                    cfg = lib37.created_configs[-1]["config"]
+                    self.assertEqual(cfg["vae_arch"], expected_arch)
+                    self.assertEqual(cfg["compute_dtype"], "auto")
+                    self.assertIs(cfg["pinned_memory"], False)
+                    self.assertEqual(cfg["offload_mode"], "auto")
+                    self.assertEqual(cfg["vram_budget_mb"], 0)
                     self.assertEqual(vae_obj.vae_dtype, torch.float16)
                     self.assertEqual(vae_obj.first_stage_model.compute_dtype, torch.float16)
         finally:
@@ -1459,7 +1554,7 @@ class TestNativeVaePatcherLifecycle(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def _make_patcher(self, *, resident_bytes=512 * 1024 * 1024, unload_rc=0):
+    def _make_patcher(self, *, resident_bytes=512 * 1024 * 1024, unload_rc=0, lazy=False):
         lib37 = _MockEngineLibrary(
             self.qfe,
             include_oom_cb=True,
@@ -1475,7 +1570,7 @@ class TestNativeVaePatcherLifecycle(unittest.TestCase):
             mock.patch.object(self.qfe, "load_lib", return_value=lib37),
             mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "auto"}),
         ):
-            vae = self.qfh3.load_h3_comfy_vae(ckpt, device=torch.device("cuda", 0), dtype="fp16")
+            vae = self.qfh3.load_h3_comfy_vae(ckpt, device=torch.device("cuda", 0), dtype="fp16", lazy=lazy)
         return lib37, vae, vae.patcher
 
     def test_model_size_positive_even_when_cold_and_unpatch_does_not_evict(self):
@@ -1499,13 +1594,23 @@ class TestNativeVaePatcherLifecycle(unittest.TestCase):
             vae.first_stage_model._qf_cold_fallback_bytes = 900 * 1024 * 1024
             try:
                 self.assertEqual(patcher.model_size(), patcher._torch_model_size() + 512 * 1024 * 1024)
-                saved_cap, saved_cold = handle.capacity_bytes, handle.cold_estimate
+                real = handle._real
+                saved_cap, saved_real_cap, saved_cold = (
+                    handle.capacity_bytes,
+                    real.capacity_bytes,
+                    real.cold_estimate,
+                )
                 handle.capacity_bytes = 0
-                handle.cold_estimate = self.qfe.ColdNeed(None, None)
+                real.capacity_bytes = 0
+                real.cold_estimate = self.qfe.ColdNeed(None, None)
                 try:
                     self.assertEqual(patcher.model_size(), patcher._torch_model_size() + 900 * 1024 * 1024)
                 finally:
-                    handle.capacity_bytes, handle.cold_estimate = saved_cap, saved_cold
+                    handle.capacity_bytes, real.capacity_bytes, real.cold_estimate = (
+                        saved_cap,
+                        saved_real_cap,
+                        saved_cold,
+                    )
             finally:
                 vae.first_stage_model._qf_cold_fallback_bytes = orig_fallback
 
@@ -1597,6 +1702,9 @@ class TestNativeVaePatcherLifecycle(unittest.TestCase):
         ckpt = self.tmp_dir / "aimdo_test.safetensors"
         h3_vae_test._write_synthetic_h3_vae(ckpt, arch="sol", num_layers=2, include_encoder=False)
 
+        ckpt2 = self.tmp_dir / "aimdo_test_other.safetensors"
+        h3_vae_test._write_synthetic_h3_vae(ckpt2, arch="sol", num_layers=2, include_encoder=False)
+
         with mock.patch.object(mp_mod, "CoreModelPatcher", _FakeModelPatcherDynamic):
             # Force re-evaluating patcher_cls binding by building via cached classes (patcher_cls closed over mp)
             with (
@@ -1606,21 +1714,24 @@ class TestNativeVaePatcherLifecycle(unittest.TestCase):
             ):
                 vae_a = self.qfh3.load_h3_comfy_vae(ckpt, device=torch.device("cuda", 0), dtype="fp16")
                 vae_b = self.qfh3.load_h3_comfy_vae(ckpt, device=torch.device("cuda", 0), dtype="fp16")
+                vae_other = self.qfh3.load_h3_comfy_vae(ckpt2, device=torch.device("cuda", 0), dtype="fp16")
 
         try:
-            pa, pb = vae_a.patcher, vae_b.patcher
+            pa, pb, p_other = vae_a.patcher, vae_b.patcher, vae_other.patcher
             self.assertNotIn(_FakeModelPatcherDynamic, type(pa).__mro__)
             self.assertIs(type(pa).__mro__[1], mp_mod.ModelPatcher)
             self.assertFalse(pa.is_dynamic())
             self.assertFalse(hasattr(pa, "dynamic_vbars"))
 
-            # Native is_clone(): same wrapper via clone() -> True; distinct wrappers sharing same handle -> True;
-            # distinct handles -> False; destroyed -> False; non-patcher -> False.
+            # Native is_clone(): same wrapper via clone() -> True; same recipe wrappers -> True;
+            # distinct ckpt/recipe -> False; destroyed -> False (while surviving consumer keeps live); non-patcher -> False.
             self.assertTrue(pa.is_clone(pa.clone()))
-            self.assertFalse(pa.is_clone(pb))
-            vae_b.first_stage_model._qf = vae_a.first_stage_model._qf
             self.assertTrue(pa.is_clone(pb))
             self.assertTrue(pb.is_clone(pa))
+            self.assertFalse(pa.is_clone(p_other))
+            vae_a.first_stage_model._qf.ensure()
+            vae_b.first_stage_model._qf.ensure()
+            self.assertIs(vae_a.first_stage_model._qf._real, vae_b.first_stage_model._qf._real)
             self.assertFalse(pa.is_clone(object()))
 
             # Fallback Python VAE keeps mp.CoreModelPatcher under aimdo_enabled=True
@@ -1630,15 +1741,15 @@ class TestNativeVaePatcherLifecycle(unittest.TestCase):
             self.assertIsInstance(vae_py.patcher, _FakeModelPatcherDynamic)
             self.assertTrue(vae_py.patcher.is_dynamic())
 
-            # PyTorch fallback on distinct _QuantFuncNativeVaeModel wrappers (_qf = None) returns False; same model -> True
+            # Destroying vae_a unsubscribes pa -> None identity -> False vs pb; pa.clone() still True
             vae_a.first_stage_model._qf.destroy()
             self.assertIsNone(pa._vae_identity())
             self.assertFalse(pa.is_clone(pb))
             self.assertTrue(pa.is_clone(pa.clone()))
         finally:
             vae_a.first_stage_model._qf.destroy()
-            if vae_b.first_stage_model._qf is not vae_a.first_stage_model._qf:
-                vae_b.first_stage_model._qf.destroy()
+            vae_b.first_stage_model._qf.destroy()
+            vae_other.first_stage_model._qf.destroy()
 
 
 class TestNativeVaeMutations(unittest.TestCase):
@@ -1842,6 +1953,7 @@ class TestBannedTermsInNativeVaeDiff(unittest.TestCase):
             PLUGIN_ROOT / "qf_h3_vae.py",
             PLUGIN_ROOT / "tests" / "no_hardcoded_values_test.py",
             PLUGIN_ROOT / "tests" / "checkpoint_header_preflight_test.py",
+            PLUGIN_ROOT / "tests" / "h3_vae_agile_loading_test.py",
             Path(__file__).resolve(),
         )
         forbidden_arch = "SM" + "100"
