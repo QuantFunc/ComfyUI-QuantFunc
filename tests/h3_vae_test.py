@@ -1879,7 +1879,7 @@ class TestComfyCompliance(unittest.TestCase):
         csd = env["csd"]
 
         self.assertIn("QuantFuncH3VAE", plugin.NODE_CLASS_MAPPINGS)
-        self.assertEqual(plugin.NODE_DISPLAY_NAME_MAPPINGS["QuantFuncH3VAE"], "QuantFunc MiniMax-H3 VAE")
+        self.assertEqual(plugin.NODE_DISPLAY_NAME_MAPPINGS["QuantFuncH3VAE"], "QuantFunc Fast VAE")
         cls = plugin.NODE_CLASS_MAPPINGS["QuantFuncH3VAE"]
         self.assertFalse("QuantFuncH3VAE".endswith("Loader"))
         self.assertEqual(cls.RETURN_TYPES, ("VAE",))

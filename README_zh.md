@@ -38,7 +38,7 @@
 
 - **旗舰 `QuantFunc INT4` + 最低 6 GB 显存可跑：** 内置异步分块流式调度（`pinned_memory` 与 `UserLoRABank` 块流式卸载；`11/11` 全模型含 20 GB H3 INT8 + `1.87 GiB` LoRA 在 `5.5 GiB` 可用显存下实测零 OOM），**6 GB 以上显存即可运行**；33B MiniMax-H3 仅占 **`13.8–14.6 GiB`** 全量驻留、端到端快 **`1.44×–14.5×`**；**在 RTX 50 系（Blackwell / SM120）显卡上 `INT4` 性能与原生 `NVFP4` 持平甚至更快**（GEMM `1,008` vs ComfyUI `NVFP4` `1,003 TFLOPS`，MiniMax-H3 端到端 `3.13 s` vs `4.06 s`），横扫 **36/36 GEMM** 与 **48/48 注意力**（`i8`/`i4xi8`/`i4` 较 ComfyUI `INT8` 快至 **`1.75×`**、Blackwell 达 **`1,065 TFLOPS`**）。
 - **直接跑官方量化权重（`INT8 ConvRot` / `A8W4` / `NVFP4`）同样端到端更快：** 无需转换权重，覆盖全部 **6 大模型系列**（含 100% 离线 **MOSS-Image** 与 **MiniMax-H3-Image** `INT8 ConvRot` / `A8W4`），直接拖入 ComfyUI 官方量化权重即可获得全模型加速 —— `INT8 ConvRot` 与 `A8W4` 端到端快 **`1.09×–1.78×`**，SM120 `NVFP4` 快 **`1.32×–4.26×`**，同时最高节省 **`11.0 GiB`** 峰值显存。
-- **零侵入接入与即时免重载：** 6 大系列原生加载器（含 LTX-2.5 96 层量化 Connectors、`QuantFuncVideoResolution` 以及对齐官方 `VAELoader` 简洁样式的 **`QuantFuncH3VAE`** 视频/图像 VAE）直接对接原生文本编码器与采样器；切换 `quality_enhance`、注意力、缓存或 LoRA 均原地复用模型不重载。
+- **零侵入接入与即时免重载：** 6 大系列原生加载器（含 LTX-2.5 96 层量化 Connectors、`QuantFuncVideoResolution` 以及对齐官方 `VAELoader` 简洁样式的 **QuantFunc Fast VAE** / `QuantFuncH3VAE` 视频/图像 VAE）直接对接原生文本编码器与采样器；切换 `quality_enhance`、注意力、缓存或 LoRA 均原地复用模型不重载。
 - **离线优先与零遥测：** 官方 `INT8 ConvRot` / `A8W4` / `SM120 NVFP4` **全程 100% 离线、无需 API Key**；`QuantFunc INT4` 仅首次加载缓存一次 metadata，后续全程离线、零后台心跳。
 
 ---
@@ -388,7 +388,7 @@
 
 **双采神经超分模型：** 下载 [`minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors`](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler/resolve/main/minimax_h3_latent_upscaler_2d_conv_v1/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors)（Apache-2.0，[模型仓库](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler)）至 `ComfyUI/models/latent_upscale_models/`（`sharpness = 3`，零 VAE 解码/重编码，解码后自动清晰度增强），或将 `upscale_model` 设为 `none` 回退 `nearest-exact`。[查看全部示例工作流 →](example_workflows/)
 
-**原生 MiniMax-H3 视频与图像 VAE：** 全部 10 个 MiniMax 工作流均已接入 `QuantFuncH3VAE`（对齐官方 `VAELoader` 简洁单下拉框样式，自动启用 24L Sol、36L、Image 24L ViT2D 与 36L PH3-ViT 原生 C++ 4 架构加速）；音频 VAE 保持原生 `VAELoader`。
+**原生 MiniMax-H3 视频与图像 VAE：** 全部 10 个 MiniMax 工作流均已接入 **QuantFunc Fast VAE**（`QuantFuncH3VAE`，对齐官方 `VAELoader` 简洁单下拉框样式，自动启用 24L Sol、36L、Image 24L ViT2D 与 36L PH3-ViT 原生 C++ 4 架构加速）；音频 VAE 保持原生 `VAELoader`。
 
 > **调优提示：** `quality_enhance` 默认开启（**建议文戏关闭提速、武戏开启保细节**）；追求极限画质可将 `attention_backend` 调为 `int8`/`fp16`、`sparse_attn` 调为 `quality`/`off`，并关闭 `block_cache`/`step_cache`（`0`）。
 
@@ -432,14 +432,16 @@
 
 ## 近期更新与致谢
 
-### Engine 0.0.25 · Plugin 0.0.14
+### Engine 0.0.25 · Plugin 0.0.15
+
+- **Plugin `0.0.15` 小修正（`QuantFunc Fast VAE`）：** 将 `QuantFuncH3VAE` 节点显示名更名为 **`QuantFunc Fast VAE`**（保留内部类名 `QuantFuncH3VAE`，100% 兼容既有工作流），并将 8 个 MiniMax-H3 视频工作流标题同步为 `QuantFunc Fast VAE (video)`。更新插件后请重启 ComfyUI 以加载新节点；`MiniMax-H3-Image` / `MOSS-Image` 工作流另需较新版官方 ComfyUI（提供 `MiniMaxH3ImageConditioning`、`TextEncodeMOSSImageEdit` 与 `CLIPLoader` `moss_image` 类型，如 `v0.47.0`+）。
 
 - **新增模型系列（`100% 离线、无需 API Key`）：** 原生 4 消费级架构支持 **MOSS-Image**（`INT8 ConvRot` / `A8W4`）与 **MiniMax-H3-Image**（`INT8 ConvRot` / `A8W4`），配套提供 `t2i` 与 `edit` 示例工作流。
-- **原生 C++ 4 架构 MiniMax-H3 视频与图像 VAE（`QuantFuncH3VAE`）：** 对齐官方 `VAELoader` 的简洁单下拉框样式并接入全部 10 个 MiniMax 工作流（音频 VAE 保持原生 `VAELoader`）；4 消费级 SM 实测（对比同架构未分块 Python 基线与 `PyTorch` 分块基线）：**24L Sol INT8**（对比未分块 Python 解码提速 `1.31×–6.24×`、`52.47–54.83 dB` PSNR；对比 `PyTorch` 分块基线 `3.18×–7.14×`、`53.5–56.7 dB`）、**36L Native**（对比未分块 Python 提速 `1.07×–1.33×`、`52.72–55.75 dB` PSNR、默认 `16×16` 分块峰值显存降低 `1.95×–2.15×`；对比 `PyTorch` 分块基线 `3.19×–6.93×`、`51.1–54.5 dB`、显存降低 `2.7–3.4×`）以及 **Image 24L `ViT2D`**（`54.77–71.5 dB` PSNR，峰值显存较 Python 降低 `14.4%–19.0%`：SM120 `−14.39%`、SM89 `−15.28%`、SM86 `−17.29%`、SM75 `−18.96%`）；另支持 **36L `PH3-ViT`**；支持精确 `unload -> 0 -> reload`（`max_abs = 0.0`）。
+- **原生 C++ 4 架构 MiniMax-H3 视频与图像 VAE（`QuantFunc Fast VAE` / `QuantFuncH3VAE`）：** 对齐官方 `VAELoader` 的简洁单下拉框样式并接入全部 10 个 MiniMax 工作流（音频 VAE 保持原生 `VAELoader`）；4 消费级 SM 实测（对比同架构未分块 Python 基线与 `PyTorch` 分块基线）：**24L Sol INT8**（对比未分块 Python 解码提速 `1.31×–6.24×`、`52.47–54.83 dB` PSNR；对比 `PyTorch` 分块基线 `3.18×–7.14×`、`53.5–56.7 dB`）、**36L Native**（对比未分块 Python 提速 `1.07×–1.33×`、`52.72–55.75 dB` PSNR、默认 `16×16` 分块峰值显存降低 `1.95×–2.15×`；对比 `PyTorch` 分块基线 `3.19×–6.93×`、`51.1–54.5 dB`、显存降低 `2.7–3.4×`）以及 **Image 24L `ViT2D`**（`54.77–71.5 dB` PSNR，峰值显存较 Python 降低 `14.4%–19.0%`：SM120 `−14.39%`、SM89 `−15.28%`、SM86 `−17.29%`、SM75 `−18.96%`）；另支持 **36L `PH3-ViT`**；支持精确 `unload -> 0 -> reload`（`max_abs = 0.0`）。
 - **全模型 6 GB+ 低显存与二次运行零 OOM：** `11/11` 全模型（含 20 GB H3 INT8 + `1.87 GiB` LoRA）在 `5.5 GiB` 可用显存下实测零 OOM（`UserLoRABank` 块流式卸载节省 **`4,207 MiB`**，`max_abs = 0.0`）；新增二次运行全量显存回收、协同取消（`0.269 s` 取消延迟）、`M=220k` 64 位分块与规范化 checkpoint header 预检。
 - **无损引擎性能优化（`ABI 12u`）：** Tensor Core FP16/BF16 FlashAttention-2、无锁 `cublasLtMatmul`（`FAST_ACCUM=0`）、原生 BSHD 注意力尾声融合、通用融合门控 MLP（`Glu` & `Situ`）、融合 UserLoRA、`ActivationArena`、自适应 CAS 批处理与零同步调度表查找；Windows RTX 5060 Ti 8 GiB 实测较 `0.0.24` 端到端提速：`h3_fl2va_a8w4_mixed` **−45.3%（`1.83×`）**、`ltx25_int8_convrot` **−17.1%（`1.21×`）**、`h3_fl2va_flex_6step` 640p 124 帧 **−11.7%（`1.13×`）**、`qi21_int8_convrot` **−10.9%（`1.12×`）**。
 - **LTX-2.5 与 MiniMax-H3 音频质量修复：** 在 `4-bit / auto` 模式下保护全部 4 个稠密 `32×64` LTX-2.5 音频与音视频交叉注意力槽位（仅占 `0.89%` FLOPs）以 `INT8` 执行，将 4 秒人声音频潜变量 `rel_l2` 误差在 SM89 上降低 **`−65.6%`**、SM120 上降低 **`−30.1%`**、SM75 上降低 **`−28.7%`**，121 帧单步延迟持平（`-1.13%..+0.47%`）；已在全部 4 代消费级 SM 与物理机 Windows RTX 5060 Ti 8 GiB（`sparse=off` 与 `sparse=fast`）验证通过。
-- **向后兼容：** Engine `0.0.25` 保留全部 25 个传统 C-API 导出符号（共 38 个，ABI `12u`），持续兼容 Plugin `0.0.08`–`0.0.14` 与 SDK `0.0.08`+。
+- **向后兼容：** Engine `0.0.25` 保留全部 25 个传统 C-API 导出符号（共 38 个，ABI `12u`），持续兼容 Plugin `0.0.08`–`0.0.15` 与 SDK `0.0.08`+。
 
 <details><summary>历史版本与第三方致谢（详见 CHANGELOG.md）</summary>
   <ul>

@@ -266,7 +266,7 @@
           ]
         }
       ],
-      "title": "Load VAE (video)",
+      "title": "QuantFunc Fast VAE (video)",
       "properties": {
         "Node name for S&R": "QuantFuncH3VAE"
       },

@@ -1,4 +1,4 @@
-"""QuantFunc MiniMax-H3 VAE loader and accelerated decoder for ComfyUI.
+"""QuantFunc Fast VAE (`QuantFuncH3VAE`) loader and accelerated decoder for ComfyUI.
 
 Supports automatic detection and decoding of:
   - 24-layer Sol INT8 ConvRot and dense FP16/BF16/FP32 MiniMax-H3 video/image VAEs

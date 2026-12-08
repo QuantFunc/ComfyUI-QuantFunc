@@ -1690,7 +1690,7 @@ if _IMPORT_OK:
         "QuantFuncNativeLoRA": qfmp.NATIVE_LORA_NODE,
         "QuantFuncH3LatentUpscale": "QuantFunc MiniMax-H3 Latent Upscale",
         "QuantFuncH3FlexScheduler": "QuantFunc MiniMax-H3 Flex Scheduler",
-        "QuantFuncH3VAE": "QuantFunc MiniMax-H3 VAE",
+        "QuantFuncH3VAE": "QuantFunc Fast VAE",
         "QuantFuncVideoResolution": "QuantFunc Video Resolution",
     })
 

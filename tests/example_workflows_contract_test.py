@@ -1138,6 +1138,10 @@ def _validate_minimax_h3(name, raw_text, doc, loaders):
     if len(qf_vaes) != 1:
         raise ValueError(f"{name}: expected 1 QuantFuncH3VAE video node, got {len(qf_vaes)}")
     _validate_quantfunc_h3_vae_node(name, qf_vaes[0], H3_VIDEO_VAE_FILE, require_compact_270=True)
+    if qf_vaes[0].get("title") != "QuantFunc Fast VAE (video)":
+        raise ValueError(
+            f"{name}: QuantFuncH3VAE video node title={qf_vaes[0].get('title')!r} != 'QuantFunc Fast VAE (video)'"
+        )
     if len(stock_vaes) != 1:
         raise ValueError(f"{name}: expected 1 stock VAELoader audio node, got {len(stock_vaes)}")
     audio_vae = stock_vaes[0]
@@ -1959,8 +1963,15 @@ def _validate_h3_image(name, doc, loaders):
     _validate_quantfunc_h3_vae_node(name, qf_vaes[0], "minimax_h3_image_vae_fp16.safetensors")
     note = next(n for n in doc["nodes"] if n.get("id") == 1 and n.get("type") == "MarkdownNote")
     note_text = note["widgets_values"][0]
+    nwvn = note.get("widgets_values_named")
+    if isinstance(nwvn, dict) and nwvn.get("text") != note_text:
+        raise ValueError(f"{name}: H3-Image MarkdownNote id=1 widgets_values_named['text'] out of sync")
     if "QuantFuncH3VAE" not in note_text or "VAELoader" in note_text:
         raise ValueError(f"{name}: H3-Image MarkdownNote id=1 must reference QuantFuncH3VAE (not VAELoader)")
+    if "QuantFunc Fast VAE" not in note_text or "QuantFunc MiniMax-H3 VAE" in note_text:
+        raise ValueError(
+            f"{name}: H3-Image MarkdownNote id=1 must reference 'QuantFunc Fast VAE' (not 'QuantFunc MiniMax-H3 VAE')"
+        )
     clip_node = next(n for n in doc["nodes"] if n.get("type") == "CLIPLoader")
     if clip_node.get("widgets_values", [None, None])[1] != "minimax":
         raise ValueError(f"{name}: H3-Image CLIPLoader type != 'minimax'")
@@ -4527,6 +4538,14 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "expected 1 QuantFuncH3VAE"):
                         validate_workflow(wf, self._mutate_doc(wf, upgrade_audio_vae), self.schemas)
 
+                def stale_video_vae_title(doc):
+                    vae = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3VAE")
+                    vae["title"] = "Load VAE (video)"
+
+                with self.subTest(wf=wf, case="stale_video_vae_title"):
+                    with self.assertRaisesRegex(ValueError, "QuantFunc Fast VAE \\(video\\)"):
+                        validate_workflow(wf, self._mutate_doc(wf, stale_video_vae_title), self.schemas)
+
                 def stale_the_vaes_note(doc):
                     note = next(n for n in doc["nodes"] if n["id"] == 1)
                     txt = note["widgets_values"][0].replace("the audio VAE", "the VAEs")
@@ -4536,6 +4555,36 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 with self.subTest(wf=wf, case="stale_the_vaes_note"):
                     with self.assertRaisesRegex(ValueError, "stale stock-VAE phrasing"):
                         validate_workflow(wf, self._mutate_doc(wf, stale_the_vaes_note), self.schemas)
+            else:
+                def stale_image_vae_display_name(doc):
+                    note = next(n for n in doc["nodes"] if n["id"] == 1)
+                    txt = note["widgets_values"][0].replace("QuantFunc Fast VAE", "QuantFunc MiniMax-H3 VAE")
+                    note["widgets_values"][0] = txt
+                    note["widgets_values_named"]["text"] = txt
+
+                with self.subTest(wf=wf, case="stale_image_vae_display_name"):
+                    with self.assertRaisesRegex(ValueError, "QuantFunc Fast VAE"):
+                        validate_workflow(wf, self._mutate_doc(wf, stale_image_vae_display_name), self.schemas)
+
+                def coexisting_stale_image_vae_name(doc):
+                    note = next(n for n in doc["nodes"] if n["id"] == 1)
+                    txt = note["widgets_values"][0] + "\nQuantFunc MiniMax-H3 VAE"
+                    note["widgets_values"][0] = txt
+                    note["widgets_values_named"]["text"] = txt
+
+                with self.subTest(wf=wf, case="coexisting_stale_image_vae_name"):
+                    with self.assertRaisesRegex(ValueError, "QuantFunc MiniMax-H3 VAE"):
+                        validate_workflow(wf, self._mutate_doc(wf, coexisting_stale_image_vae_name), self.schemas)
+
+                def drift_image_note_named(doc):
+                    note = next(n for n in doc["nodes"] if n["id"] == 1)
+                    note["widgets_values_named"]["text"] = note["widgets_values"][0].replace(
+                        "QuantFunc Fast VAE", "QuantFunc MiniMax-H3 VAE"
+                    )
+
+                with self.subTest(wf=wf, case="drift_image_note_named"):
+                    with self.assertRaisesRegex(ValueError, "out of sync"):
+                        validate_workflow(wf, self._mutate_doc(wf, drift_image_note_named), self.schemas)
 
 
 if __name__ == "__main__":
