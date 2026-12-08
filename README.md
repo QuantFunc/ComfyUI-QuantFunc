@@ -424,7 +424,9 @@ Full policy: [`docs/NETWORK.md`](docs/NETWORK.md) · Changelog: [`CHANGELOG.md`]
 
 ## Recent Updates
 
-### Engine 0.0.25 · Plugin 0.0.15
+### Engine 0.0.25 · Plugin 0.0.16
+
+- **Instant On-Demand VAE Loading (`0.0.16`):** `QuantFunc Fast VAE` now loads on demand (`0 B` VRAM before decoding starts, `~11–16 ms` warm node reuse), reads only required weights during reference-image encoding, releases VRAM cleanly across repeated runs (`0 B` on unload, identical reload output), and defaults `pinned_memory` to `False` — reusing Engine `0.0.25` with zero re-download.
 
 - **Cleaner VAE Node Naming (`0.0.15`):** Renamed `QuantFuncH3VAE` display name to **`QuantFunc Fast VAE`** (internal node ID unchanged for 100% workflow compatibility) and updated the 8 MiniMax-H3 video workflow titles to `QuantFunc Fast VAE (video)`. Restart ComfyUI after updating; `MiniMax-H3-Image` / `MOSS-Image` workflows also require a recent ComfyUI release (e.g., `v0.47.0`+).
 - **New models (`100% offline, no API key`):** Native support for **MOSS-Image** and **MiniMax-H3-Image** (`INT8 ConvRot` / `A8W4`) with bundled `t2i` & `edit` example workflows.
@@ -432,7 +434,7 @@ Full policy: [`docs/NETWORK.md`](docs/NETWORK.md) · Changelog: [`CHANGELOG.md`]
 - **6 GB+ Low-VRAM & Stability:** `11/11` full models (including 20 GB MiniMax-H3 + `1.87 GiB` LoRA) run zero-OOM at **`5.5 GiB`** free VRAM (saving up to **`4,207 MiB`** with zero quality loss), clean VRAM reclaim across repeated runs, and **`~0.27 s`** mid-run cancellation.
 - **Lossless End-to-End Speedups:** Windows RTX 5060 Ti 8 GB vs `0.0.24`: MiniMax-H3 `A8W4` **`1.83×` (`−45.3%`)**, LTX-2.5 `INT8` **`1.21×` (`−17.1%`)**, MiniMax-H3 Flex 6-step 640p 124f **`1.13×` (`−11.7%`)**, Qwen-Image-2.1 `INT8` **`1.12×` (`−10.9%`)**.
 - **Cleaner Audio Quality:** Reduced LTX-2.5 4-second speech error under default `auto` / 4-bit mode by **`65.6%`** (SM89), **`30.1%`** (SM120), and **`28.7%`** (SM75) with unchanged step speed.
-- **Backward compatibility:** Compatible with Plugin `0.0.08`–`0.0.15` & SDK `0.0.08`+.
+- **Backward compatibility:** Compatible with Plugin `0.0.08`–`0.0.16` & SDK `0.0.08`+.
 
 <details><summary>Earlier releases &amp; third-party attribution (see CHANGELOG.md)</summary>
   <ul>

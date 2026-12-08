@@ -5,6 +5,22 @@ All notable changes to `ComfyUI-QuantFunc` are documented in this file.
 
 ---
 
+## [0.0.16] - 2026-12-08 (Engine 0.0.25)
+
+### English
+- **Instant On-Demand VAE Loading (`QuantFunc Fast VAE`):** Loading a MiniMax-H3 video or image VAE node no longer allocates GPU memory up front — `0 B` VRAM used until decoding actually starts, keeping more headroom for text encoding and sampling. Repeated runs reuse the loaded VAE seamlessly (`~11–16 ms` node return on warm hit).
+- **Lower CPU Memory & Cleaner VRAM Release:** Reference-image encoding now reads only the needed weights instead of loading the entire checkpoint into CPU RAM; unloading releases VRAM cleanly to `0 B` across repeated runs with identical output upon reload.
+- **Safer Default (`pinned_memory` Off):** `pinned_memory` defaults to `False` across VAE loading to avoid unnecessary host-memory pinning.
+- **Compatibility:** Reuses Engine `0.0.25` (no engine re-download needed if already installed); keeps the clean single-dropdown `QuantFunc Fast VAE` node (`QuantFuncH3VAE`); compatible with Plugin `0.0.08`–`0.0.16` and SDK `0.0.08`+.
+
+### 简体中文
+- **VAE 极速按需加载（`QuantFunc Fast VAE`）：** 加载节点不再提前占用显存（解码前 **`0 B`** 显存占用），为文本编码与采样留出更充裕显存空间；同配置重复运行自动热复用（实测二次过节点仅约 **`11–16 ms`**）。
+- **更省内存 & 更干净的显存回收：** 参考图编码按需读取所需权重，不再整包读入 CPU 内存；多轮连续生成卸载后显存彻底归零、重载结果完全一致。
+- **更稳妥的默认设置：** VAE 加载默认关闭 `pinned_memory`（`False`），避免不必要的锁页内存占用。
+- **兼容性：** 直接复用 Engine `0.0.25`（已安装无需重复下载）；保持极简单下拉框 `QuantFunc Fast VAE` 节点样式与旧工作流 100% 兼容；持续兼容 Plugin `0.0.08`–`0.0.16` 与 SDK `0.0.08`+。
+
+---
+
 ## [0.0.15] - 2026-12-08 (Engine 0.0.25)
 
 ### English
