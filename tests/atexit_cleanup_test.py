@@ -875,16 +875,18 @@ class AtexitCleanupTests(unittest.TestCase):
         section = readme.split("## Recent Updates", 1)[1].split("\n## ", 1)[0]
         headings = re.findall(r"^### Engine .+$", section, flags=re.M)
         self.assertLessEqual(len(headings), 3, f"Recent Updates headings={headings}")
-        self.assertTrue(headings and headings[0].startswith("### Engine 0.0.24 · Plugin 0.0.13"), headings)
+        self.assertTrue(headings and headings[0].startswith("### Engine 0.0.25 · Plugin 0.0.14"), headings)
         user_guide = (_PLUGIN_DIR / "docs" / "USER_GUIDE.md").read_text(encoding="utf-8")
-        self.assertIn("(0.0.24, Linux & Windows)", user_guide)
+        self.assertIn("(0.0.25, Linux & Windows)", user_guide)
         forbidden_gpu_pat = re.compile(
             r"\b(?:" + "|".join(p + n for p, n in (("A", "100"), ("H", "100"), ("H", "200"),
                                                    ("B", "100"), ("B", "200"), ("GB", "300"))) + r")\b"
         )
-        for rel in ("README.md", "docs/USER_GUIDE.md", "tests/atexit_cleanup_test.py"):
+        forbidden_sm_pat = re.compile(r"\bSM(?:80|90|100|103)\b", re.IGNORECASE)
+        for rel in ("README.md", "README_zh.md", "CHANGELOG.md", "docs/USER_GUIDE.md", "tests/atexit_cleanup_test.py"):
             txt = (_PLUGIN_DIR / rel).read_text(encoding="utf-8")
             self.assertEqual(forbidden_gpu_pat.findall(txt), [], f"{rel} contains forbidden GPU name")
+            self.assertEqual(forbidden_sm_pat.findall(txt), [], f"{rel} contains forbidden SM arch")
 
 
 if __name__ == "__main__":

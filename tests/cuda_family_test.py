@@ -123,6 +123,34 @@ def arm_conda(tmp):
     bad += _check("(B) conda layout: a sibling env's cuSOLVER is never taken",
                   other not in preloads_c and not preloads_c and not provided_c,
                   f"preloads={preloads_c} provided={sorted(provided_c)}")
+    # torch 2.9+/2.12+cu130 dlinfo returns .../torch/lib/../../nvidia/cu13/lib/... unnormalised paths:
+    # anchors must canonicalize via realpath AND include libcublasLt.so.{major}
+    nv_cu13 = os.path.join(tmp, "envs", "cu13", "site-packages", "nvidia", "cu13", "lib")
+    lt13 = _touch(nv_cu13, "libcublasLt.so.13")
+    solver12 = _touch(nv_cu13, "libcusolver.so.12")
+    torch_lib13 = os.path.join(tmp, "envs", "cu13", "site-packages", "torch", "lib")
+    os.makedirs(torch_lib13, exist_ok=True)
+    via_rpath_lt13 = os.path.join(torch_lib13, "..", "..", "nvidia", "cu13", "lib", "libcublasLt.so.13")
+    dirs_lt, prov_lt, pre_lt = qfe._torch_cuda_plan(
+        {"libcublasLt.so.13", "libcusolver.so.12"}, {"libcublasLt.so.13": via_rpath_lt13}.get, 13)
+    bad += _check("(B) cu13 unnormalised libcublasLt anchor normalizes realpath dirs and plans cuSOLVER",
+                  dirs_lt == {os.path.realpath(nv_cu13)} and prov_lt == {"libcublasLt.so.13", "libcusolver.so.12"}
+                  and pre_lt == [os.path.realpath(solver12)] and os.path.exists(lt13),
+                  f"dirs={dirs_lt} prov={sorted(prov_lt)} pre={pre_lt}")
+    # Cross-directory symlink alias: kills mutations replacing os.path.realpath with normpath/abspath.
+    sym_parent = os.path.join(tmp, "envs", "cu13_sym")
+    os.makedirs(sym_parent, exist_ok=True)
+    sym_cu13_lib = os.path.join(sym_parent, "lib_alias")
+    os.symlink(nv_cu13, sym_cu13_lib)
+    via_sym_lt13 = os.path.join(sym_cu13_lib, "libcublasLt.so.13")
+    dirs_sym, prov_sym, pre_sym = qfe._torch_cuda_plan(
+        {"libcublasLt.so.13", "libcusolver.so.12"}, {"libcublasLt.so.13": via_sym_lt13}.get, 13)
+    real_nv_cu13 = os.path.realpath(nv_cu13)
+    bad += _check("(B) cu13 symlinked libcublasLt anchor resolves via realpath (not normpath/abspath)",
+                  dirs_sym == {real_nv_cu13} and sym_cu13_lib not in dirs_sym
+                  and prov_sym == {"libcublasLt.so.13", "libcusolver.so.12"}
+                  and pre_sym == [os.path.realpath(solver12)],
+                  f"dirs={dirs_sym} sym={sym_cu13_lib} real={real_nv_cu13} pre={pre_sym}")
     return bad
 
 

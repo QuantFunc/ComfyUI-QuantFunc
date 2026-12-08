@@ -34,11 +34,11 @@
 
 ## Highlights
 
-Native C++/CUDA ComfyUI plugin for **QuantFunc** — **the fastest diffusion model inference engine** for **MiniMax-H3**, **LTX-2.5**, **Krea-2**, and **Qwen-Image-2.1** across **Turing (SM75), Ampere (SM86), Ada (SM89), and Blackwell (SM120)** with **zero Python model dependencies**.
+Native C++/CUDA ComfyUI plugin for **QuantFunc** — **the fastest diffusion model inference engine** for **MiniMax-H3**, **LTX-2.5**, **Krea-2**, **Qwen-Image-2.1**, **MOSS-Image**, and **MiniMax-H3-Image** across **Turing (SM75), Ampere (SM86), Ada (SM89), and Blackwell (SM120)** with **zero Python model dependencies**.
 
-- **Flagship `QuantFunc INT4` + 6 GB+ VRAM support:** Runs smoothly on **6 GB+ GPUs** via async block streaming (`pinned_memory`), fits 33B MiniMax-H3 **100% GPU-resident in `13.8–14.6 GiB`**, runs **`1.44×–14.5×` faster** than Stock ComfyUI, and **matches native `NVFP4` performance on RTX 50-series / Blackwell** (`1,008` vs `1,003 TFLOPS` Stock `NVFP4` GEMM; faster E2E on MiniMax-H3 `3.13 s` vs `4.06 s`), sweeping **36/36 GEMM** & **48/48 attention** wins (`i8`/`i4xi8`/`i4` up to **`1.75×`** vs ComfyUI `INT8`, **`1,065 TFLOPS`**).
-- **Faster end-to-end even on official ComfyUI checkpoints (`INT8 ConvRot` / `A8W4` / `NVFP4`):** Drop in official quantized weights with **zero conversion** — QuantFunc beats Stock ComfyUI across **all 4 models** (**`1.09×–1.78×`** on `INT8 ConvRot` & `A8W4`, **`1.32×–4.26×`** on SM120 `NVFP4`) while saving up to **`11.0 GiB`** peak VRAM.
-- **Drop-in ComfyUI nodes:** Native loaders for all 4 families (incl. LTX-2.5 quantized connectors & `QuantFuncVideoResolution`) plug directly into ComfyUI's own text encoders, VAEs, and samplers.
+- **Flagship `QuantFunc INT4` + 6 GB+ VRAM support:** Runs smoothly on **6 GB+ GPUs** via async block streaming (`pinned_memory` & `UserLoRABank` offload; `11/11` full models including 20 GB H3 INT8 + `1.87 GiB` LoRA verified zero-OOM at `5.5 GiB` free VRAM), fits 33B MiniMax-H3 **100% GPU-resident in `13.8–14.6 GiB`**, runs **`1.44×–14.5×` faster** than Stock ComfyUI, and **matches native `NVFP4` performance on RTX 50-series / Blackwell** (`1,008` vs `1,003 TFLOPS` Stock `NVFP4` GEMM; faster E2E on MiniMax-H3 `3.13 s` vs `4.06 s`), sweeping **36/36 GEMM** & **48/48 attention** wins (`i8`/`i4xi8`/`i4` up to **`1.75×`** vs ComfyUI `INT8`, **`1,065 TFLOPS`**).
+- **Faster end-to-end even on official ComfyUI checkpoints (`INT8 ConvRot` / `A8W4` / `NVFP4`):** Drop in official quantized weights with **zero conversion** — QuantFunc covers **all 6 model families** (including 100% offline **MOSS-Image** and **MiniMax-H3-Image** `INT8 ConvRot` / `A8W4`), beating Stock ComfyUI (**`1.09×–1.78×`** on `INT8 ConvRot` & `A8W4`, **`1.32×–4.26×`** on SM120 `NVFP4`) while saving up to **`11.0 GiB`** peak VRAM.
+- **Drop-in ComfyUI nodes:** Native loaders for all 6 families (incl. LTX-2.5 quantized connectors, `QuantFuncVideoResolution`, and clean official-style **`QuantFuncH3VAE`** for MiniMax-H3 video & image VAEs) plug directly into ComfyUI's own text encoders and samplers.
 - **Offline-first & zero telemetry:** Official `INT8 ConvRot`, `A8W4 ConvRot`, and `SM120 NVFP4` checkpoints run **100% offline with no API key**; `QuantFunc INT4` downloads and caches model metadata once on first load and runs offline thereafter (zero heartbeats).
 
 **Instant model reuse:** Changing `quality_enhance`, attention, caches, or LoRAs reuses loaded weights in place — only switching the model file or toggling `pinned_memory` reloads.
@@ -315,7 +315,7 @@ Format detection is **100% automatic** from `.safetensors` metadata — drop any
       <td align="center">✅</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
-      <td align="left">MiniMax-H3, LTX-2.5 (+ Connectors), Krea-2, Qwen-Image-2.1</td>
+      <td align="left">MiniMax-H3, LTX-2.5 (+ Connectors), Krea-2, Qwen-Image-2.1, MOSS-Image, MiniMax-H3-Image</td>
     </tr>
     <tr>
       <td align="left"><b>Official <code>A8W4 ConvRot</code></b> <i>(Mix & Asym)</i></td>
@@ -323,7 +323,7 @@ Format detection is **100% automatic** from `.safetensors` metadata — drop any
       <td align="center">✅</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
-      <td align="left">MiniMax-H3, LTX-2.5, Krea-2, Qwen-Image-2.1</td>
+      <td align="left">MiniMax-H3, LTX-2.5, Krea-2, Qwen-Image-2.1, MOSS-Image, MiniMax-H3-Image</td>
     </tr>
     <tr>
       <td align="left"><b>Official <code>NVFP4</code></b></td>
@@ -374,6 +374,8 @@ Format detection is **100% automatic** from `.safetensors` metadata — drop any
 
 **Double-Sampling Neural Upscaler:** Download [`minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors`](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler/resolve/main/minimax_h3_latent_upscaler_2d_conv_v1/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors) (Apache-2.0, [repo](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler)) into `ComfyUI/models/latent_upscale_models/` (`sharpness = 3`, pure latent space, zero VAE decode/encode; post-decode clarity restoration runs automatically), or set `upscale_model` to `none` for `nearest-exact`. [All example workflows →](example_workflows/)
 
+**Native MiniMax-H3 Video & Image VAE:** All 10 MiniMax workflows wire `QuantFuncH3VAE` (clean single-dropdown node aligned with official `VAELoader`, with automatic native C++ 4-SM acceleration for 24L Sol, 36L, Image 24L ViT2D, and 36L PH3-ViT); the audio VAE remains on stock `VAELoader`.
+
 <details>
 <summary><strong>MiniMax-H3 &amp; Video Quality Tips (EN / 中文)</strong></summary>
 
@@ -416,18 +418,24 @@ Format detection is **100% automatic** from `.safetensors` metadata — drop any
   </tbody>
 </table>
 
-Full policy: [`docs/NETWORK.md`](docs/NETWORK.md) · Terms: [`LICENSE`](LICENSE) · Security: [`SECURITY.md`](SECURITY.md)
+Full policy: [`docs/NETWORK.md`](docs/NETWORK.md) · Changelog: [`CHANGELOG.md`](CHANGELOG.md) · Terms: [`LICENSE`](LICENSE) · Security: [`SECURITY.md`](SECURITY.md)
 
 ---
 
 ## Recent Updates
 
-### Engine 0.0.24 · Plugin 0.0.13
+### Engine 0.0.25 · Plugin 0.0.14
 
-- Native 4-SM support for official ComfyUI `INT8 ConvRot`, `A8W4` (Mixed & Asymmetric), and SM120 `NVFP4` across all 4 model families (**`1.09×–4.26×`** E2E, up to **`−11.0 GiB`** VRAM, **17/17 GEMM**, **48/48 attention**), **100% offline with zero API key**; verified **6 GB+ low-VRAM streaming** (`2.19–3.61 GiB` across Qwen-Image-2.1 / Krea-2 / LTX-2.5 22B AV); backward compatible with Plugin `0.0.08`–`0.0.12` & SDK `0.0.08`.
+- **New models (`100% offline, zero API key`):** Native 4-SM support for **MOSS-Image** (`INT8 ConvRot` / `A8W4`) and **MiniMax-H3-Image** (`INT8 ConvRot` / `A8W4`) with example workflows (`t2i` & `edit`).
+- **Native C++ 4-SM MiniMax-H3 Video & Image VAE (`QuantFuncH3VAE`):** Clean single-dropdown node aligned with official `VAELoader` style, wired into all 10 MiniMax workflows (while audio VAE stays on stock `VAELoader`); verified 4-SM parity (`acceptance_merged_4sm` vs untiled same-arch Python baseline, and `PyTorch` tiled baseline): **24L Sol INT8** (`1.31×–6.24×` faster decode, `52.47–54.83 dB` PSNR vs untiled Python; `3.18×–7.14×`, `53.5–56.7 dB` vs `PyTorch` tiled baseline), **36L Native** (`1.07×–1.33×` faster, `52.72–55.75 dB` PSNR, `1.95×–2.15×` lower peak VRAM via default `16×16` tiling vs untiled Python; `3.19×–6.93×`, `51.1–54.5 dB`, `2.7–3.4×` lower VRAM vs `PyTorch` tiled baseline), and **Image 24L `ViT2D`** (`54.77–71.5 dB` PSNR, `−14.4%` to `−19.0%` peak VRAM vs Python across SM120 `−14.39%`, SM89 `−15.28%`, SM86 `−17.29%`, SM75 `−18.96%`); also supports **36L `PH3-ViT`**; exact `unload -> 0 -> reload` (`max_abs = 0.0`).
+- **Universal 6 GB+ VRAM & Zero-OOM Second Run:** `11/11` full models including 20 GB H3 INT8 + `1.87 GiB` LoRA verified zero-OOM at `5.5 GiB` free VRAM (`UserLoRABank` block-streaming offload saves **`4,207 MiB`**, `max_abs = 0.0`); second-run full VRAM reclaim + cooperative cancellation (`0.269 s` cancel latency) + `M=220k` 64-bit chunking + canonical checkpoint header preflight.
+- **Lossless Engine Performance Upgrades (`ABI 12u`):** Tensor Core FP16/BF16 FlashAttention-2, lock-free `cublasLtMatmul` (`FAST_ACCUM=0`), native BSHD attention epilogue, generic fused gated MLP (`Glu` & `Situ`), fused UserLoRA, `ActivationArena`, adaptive CAS batching & zero-sync schedule lookup; Windows RTX 5060 Ti 8 GiB E2E speedups vs `0.0.24`: `h3_fl2va_a8w4_mixed` **−45.3% (`1.83×`)**, `ltx25_int8_convrot` **−17.1% (`1.21×`)**, `h3_fl2va_flex_6step` 640p 124f **−11.7% (`1.13×`)**, `qi21_int8_convrot` **−10.9% (`1.12×`)**.
+- **LTX-2.5 & MiniMax-H3 Audio Quality Fixes:** Protected all 4 dense `32×64` LTX-2.5 audio & AV-cross attention slots (`0.89%` FLOPs) in `INT8` under `4-bit / auto` mode (reducing 4s speech audio latent `rel_l2` error by **`−65.6%`** on SM89, **`−30.1%`** on SM120, **`−28.7%`** on SM75 with `-1.13%..+0.47%` 121f step latency parity; verified clean on all 4 consumer SMs + physical Windows RTX 5060 Ti 8 GiB across `sparse=off` and `sparse=fast`).
+- **Backward compatibility:** Engine `0.0.25` keeps all 25 legacy C-API exports (38 total, ABI `12u`) and stays compatible with Plugin `0.0.08`–`0.0.14` & SDK `0.0.08`+.
 
-<details><summary>Earlier releases &amp; third-party attribution</summary>
+<details><summary>Earlier releases &amp; third-party attribution (see CHANGELOG.md)</summary>
   <ul>
+    <li><strong>Engine 0.0.24 · Plugin 0.0.13:</strong> Native 4-SM support for official ComfyUI <code>INT8 ConvRot</code>, <code>A8W4</code> (Mixed &amp; Asymmetric), and SM120 <code>NVFP4</code> across 4 model families (<strong>1.09×–4.26×</strong> E2E, up to <strong>−11.0 GiB</strong> VRAM, <strong>17/17 GEMM</strong>, <strong>48/48 attention</strong>), <strong>100% offline with zero API key</strong>; verified <strong>6 GB+ low-VRAM streaming</strong> (<code>2.19–3.61 GiB</code> across Qwen-Image-2.1 / Krea-2 / LTX-2.5 22B AV); backward compatible with Plugin <code>0.0.08</code>–<code>0.0.12</code> &amp; SDK <code>0.0.08</code>.</li>
     <li><strong>Engine 0.0.23 · Plugin 0.0.12:</strong> Integrated native <code>QuantFuncH3LatentUpscale</code> (<code>LBH 2D v1</code> pure-latent upscaler + <code>two_stage_sharp</code>), transparent post-decode clarity restoration, and FP32 TimeEmbedder island.</li>
     <li><strong>Plugin 0.0.11:</strong> Added <code>QuantFuncVideoResolution</code> &amp; <code>QuantFuncH3FlexScheduler</code> across all video workflows.</li>
     <li><strong>Plugin 0.0.10:</strong> Unified <code>sparse_attn</code> presets (<code>off</code> / <code>quality</code> / <code>balanced</code> / <code>fast</code>) across SM75–SM120.</li>

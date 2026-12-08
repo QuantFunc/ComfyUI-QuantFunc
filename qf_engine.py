@@ -1598,16 +1598,17 @@ def _select_kernel_plugin(so_path):
 
 def _so_cuda_major(bin_path):
     """CUDA major dynamically linked by an ELF kernel plugin or Windows PE DLL, or None."""
-    for lib in _elf_needed(bin_path):
-        m = re.match(r"libcudart\.so\.(\d+)", lib)
-        if m:
-            return int(m.group(1))
-    imports = _pe_imports(bin_path)
-    for pat in (r"cudart64_(\d+)\.dll", r"cublas(?:lt)?64_(\d+)\.dll"):
-        majors = {int(m.group(1)) for m in (re.fullmatch(pat, n) for n in imports) if m}
-        if majors:
-            return majors.pop() if len(majors) == 1 else None
-    return None
+    def pick(names, pats):
+        for pat in pats:
+            majors = {int(m.group(1)) for m in (re.match(pat, n) for n in names) if m}
+            if majors:
+                return majors.pop() if len(majors) == 1 else None
+        return None
+
+    needed = _elf_needed(bin_path)
+    if needed:
+        return pick(needed, (r"libcudart\.so\.(\d+)", r"libcublas(?:Lt)?\.so\.(\d+)"))
+    return pick(_pe_imports(bin_path), (r"cudart64_(\d+)\.dll\Z", r"cublas(?:lt)?64_(\d+)\.dll\Z"))
 
 
 def assert_toolchain_compatible(so_path):
@@ -1723,7 +1724,15 @@ def _engine_cuda_needs(so_path):
 def _torch_cuda_plan(needs, linker, major):
     if major is None:
         return set(), set(), []
-    anchors = {os.path.dirname(p) for p in (linker(f"libcudart.so.{major}"), linker(f"libcublas.so.{major}")) if p}
+    anchors = {
+        os.path.dirname(os.path.realpath(p))
+        for p in (
+            linker(f"libcudart.so.{major}"),
+            linker(f"libcublas.so.{major}"),
+            linker(f"libcublasLt.so.{major}"),
+        )
+        if p
+    }
     dirs = set(anchors)
     parents = [os.path.dirname(os.path.dirname(a)) for a in anchors if os.path.basename(a) == "lib"]
     for parent in {p for p in parents if parents.count(p) > 1}:

@@ -4262,10 +4262,10 @@ def load_h3_comfy_vae(path, *, device=None, dtype="auto", attention_mode="auto")
 # -- ComfyUI node (local, zero API-key, zero log_level) -----------------------
 
 class QuantFuncH3VAE:
-    """Loads MiniMax-H3 24-layer Sol and 36-layer video/image VAEs from ComfyUI/models/vae/."""
+    """Loads MiniMax-H3 video (24L Sol, 36L) and image (24L ViT2D, 36L PH3-ViT) VAEs from ComfyUI/models/vae/."""
 
     RETURN_TYPES = ("VAE",)
-    RETURN_NAMES = ("vae",)
+    RETURN_NAMES = ("VAE",)
     OUTPUT_TOOLTIPS = (
         "Loaded MiniMax-H3 VAE compatible with VAEDecode, VAEDecodeTiled, VAEEncode, "
         "and MiniMax-H3 conditioning nodes.",
@@ -4273,8 +4273,8 @@ class QuantFuncH3VAE:
     FUNCTION = "load_vae"
     CATEGORY = "model/loaders"
     DESCRIPTION = (
-        "Loads MiniMax-H3 video and image VAEs (24-layer fast Sol and 36-layer variants) "
-        "from models/vae/ with automatic format detection and memory-adaptive decoding."
+        "Loads MiniMax-H3 video (24-layer Sol, 36-layer) and image (24-layer ViT2D, 36-layer PH3-ViT) VAEs "
+        "from models/vae/ with automatic format detection, native acceleration, and memory-adaptive decoding."
     )
 
     @classmethod
@@ -4286,30 +4286,8 @@ class QuantFuncH3VAE:
                     {
                         "tooltip": (
                             "MiniMax-H3 VAE checkpoint in ComfyUI/models/vae/ "
-                            "(supports 24-layer Sol and 36-layer variants)."
+                            "(supports 24-layer Sol, 36-layer video, and 24L/36L image VAEs)."
                         )
-                    },
-                ),
-            },
-            "optional": {
-                "dtype": (
-                    list(_VALID_DTYPES),
-                    {
-                        "default": "auto",
-                        "tooltip": (
-                            "Compute dtype: auto selects float16 on CUDA "
-                            "(matching ComfyUI MiniMax-H3 VAE default) or float32 on CPU."
-                        ),
-                    },
-                ),
-                "attention_mode": (
-                    list(_VALID_ATTENTION_MODES),
-                    {
-                        "default": "auto",
-                        "tooltip": (
-                            "Attention execution mode: auto uses the fastest supported path "
-                            "for the loaded checkpoint; sdpa uses PyTorch scaled dot-product attention."
-                        ),
                     },
                 ),
             },

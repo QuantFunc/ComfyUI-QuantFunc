@@ -715,6 +715,7 @@ class TestTrustBoundary(unittest.TestCase):
 
             fake_fp = _FakeFolderPaths([vae_root])
             with mock.patch.object(hv, "_folder_paths", fake_fp):
+                self.assertIs(hv.QuantFuncH3VAE.VALIDATE_INPUTS("ok.safetensors"), True)
                 self.assertIs(hv.QuantFuncH3VAE.VALIDATE_INPUTS("ok.safetensors", "auto", "auto"), True)
                 bad_names = (
                     "", "   ", " ok.safetensors", "ok.safetensors ",
@@ -741,7 +742,9 @@ class TestTrustBoundary(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     node.load_vae("ok.safetensors", attention_mode="bogus")
 
-                # Positive QuantFuncH3VAE.load_vae() path returns a working comfy.sd.VAE
+                # Positive QuantFuncH3VAE.load_vae() works both with 1-arg UI defaults and explicit Python kwargs
+                (loaded_default,) = node.load_vae("ok.safetensors")
+                self.assertIsInstance(loaded_default, _get_comfy_env()["csd"].VAE)
                 (loaded_vae,) = node.load_vae("ok.safetensors", dtype="fp32", attention_mode="auto")
                 self.assertIsInstance(loaded_vae, _get_comfy_env()["csd"].VAE)
                 dec_ok = loaded_vae.decode(torch.zeros(1, 24, 1, 2, 2, dtype=torch.float32))
@@ -1879,7 +1882,14 @@ class TestComfyCompliance(unittest.TestCase):
         self.assertEqual(plugin.NODE_DISPLAY_NAME_MAPPINGS["QuantFuncH3VAE"], "QuantFunc MiniMax-H3 VAE")
         cls = plugin.NODE_CLASS_MAPPINGS["QuantFuncH3VAE"]
         self.assertFalse("QuantFuncH3VAE".endswith("Loader"))
+        self.assertEqual(cls.RETURN_TYPES, ("VAE",))
+        self.assertEqual(cls.RETURN_NAMES, ("VAE",))
+        self.assertEqual(cls.CATEGORY, "model/loaders")
         it = cls.INPUT_TYPES()
+        self.assertEqual(list(it.keys()), ["required"])
+        self.assertEqual(list(it["required"].keys()), ["vae_name"])
+        self.assertNotIn("optional", it)
+        self.assertNotIn("hidden", it)
         all_keys = set(it.get("required", {})) | set(it.get("optional", {})) | set(it.get("hidden", {}))
         self.assertNotIn("api_key", all_keys)
         self.assertNotIn("log_level", all_keys)
@@ -2062,6 +2072,24 @@ class TestMutations(unittest.TestCase):
             if name.startswith("QuantFunc") and name.endswith("Loader"):
                 qf_api_key.add_api_key_input(cls, "api_key")
         self.assertIn("api_key", _DummyVAELoader.INPUT_TYPES().get("hidden", {}))
+
+        # 4. Official VAELoader-style UI schema contract: adding optional clutter or lowercase 'vae' turns U13 RED
+        cls = _get_comfy_env()["plugin"].NODE_CLASS_MAPPINGS["QuantFuncH3VAE"]
+        with mock.patch.object(
+            cls,
+            "INPUT_TYPES",
+            classmethod(
+                lambda c: {
+                    "required": {"vae_name": (["a.safetensors"],)},
+                    "optional": {"dtype": (["auto"], {"default": "auto"})},
+                }
+            ),
+        ):
+            with self.assertRaises(AssertionError):
+                TestComfyCompliance("test_node_registration_attributes_cas_and_hygiene").debug()
+        with mock.patch.object(cls, "RETURN_NAMES", ("vae",)):
+            with self.assertRaises(AssertionError):
+                TestComfyCompliance("test_node_registration_attributes_cas_and_hygiene").debug()
 
         # 2. Runtime hex-decoded banned canary (zero literal banned words in source) trips shipped_terms_test.scan
         canary_word = bytes.fromhex("726d736e6f726d").decode("ascii")

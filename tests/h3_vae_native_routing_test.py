@@ -897,6 +897,71 @@ class TestNativeRoutingAndFallback(unittest.TestCase):
         self.assertEqual(len(lib37_leak.created_configs), 1)
         self.assertEqual(lib37_leak.handles, {})
 
+    def test_single_dropdown_quantfunc_h3_vae_auto_routes_all_four_archs_natively(self):
+        """Official-style single-widget QuantFuncH3VAE routes 24L Sol, 36L, 24L ViT2D, and 36L PH3-ViT via auto."""
+        cls = self.env["plugin"].NODE_CLASS_MAPPINGS["QuantFuncH3VAE"]
+        it = cls.INPUT_TYPES()
+        self.assertEqual(list(it.keys()), ["required"])
+        self.assertEqual(list(it["required"].keys()), ["vae_name"])
+        self.assertEqual(cls.RETURN_TYPES, ("VAE",))
+        self.assertEqual(cls.RETURN_NAMES, ("VAE",))
+
+        lib37 = _MockEngineLibrary(self.qfe, include_oom_cb=True, include_vae=True)
+        self.qfe._bind(lib37)
+
+        ckpts = {
+            "sol_node.safetensors": (self._write_ckpt("sol_node.safetensors", arch="sol", num_layers=2), "minimax_h3_sol"),
+            "vit3d_node.safetensors": (self._write_ckpt("vit3d_node.safetensors", arch="vit3d", num_layers=2), "minimax_h3_native"),
+            "vit2d_node.safetensors": (
+                self._write_ckpt(
+                    "vit2d_node.safetensors",
+                    arch="vit2d",
+                    vae_ratio_t=1,
+                    num_layers=2,
+                    post_quant_conv_ndim=4,
+                    include_mask_token=True,
+                ),
+                "minimax_h3_image",
+            ),
+            "ph3_node.safetensors": (
+                self._write_ckpt(
+                    "ph3_node.safetensors",
+                    arch="ph3_vit",
+                    vae_ratio_t=1,
+                    num_layers=2,
+                    post_quant_conv_ndim=5,
+                    include_mask_token=False,
+                ),
+                "minimax_ph3_image",
+            ),
+        }
+        fake_fp = mock.Mock(
+            get_folder_paths=lambda _f: [str(self.tmp_dir)],
+            get_full_path=lambda _f, name: str(ckpts[name][0]),
+        )
+        node = self.qfh3.QuantFuncH3VAE()
+        loaded_vaes = []
+        try:
+            with (
+                mock.patch.object(self.qfh3, "_folder_paths", fake_fp),
+                mock.patch.object(self.env["mm"], "vae_device", return_value=torch.device("cuda", 0)),
+                mock.patch.object(self.qfe, "has_ready_so", return_value=True),
+                mock.patch.object(self.qfe, "load_lib", return_value=lib37),
+                mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "auto"}),
+            ):
+                for fname, (_p, expected_arch) in ckpts.items():
+                    self.assertIs(self.qfh3.QuantFuncH3VAE.VALIDATE_INPUTS(fname), True)
+                    (vae_obj,) = node.load_vae(fname)
+                    loaded_vaes.append(vae_obj)
+                    self.assertTrue(getattr(vae_obj.first_stage_model, "_qf_is_native_vae", False))
+                    self.assertEqual(lib37.created_configs[-1]["config"]["vae_arch"], expected_arch)
+                    self.assertEqual(lib37.created_configs[-1]["config"]["compute_dtype"], "auto")
+                    self.assertEqual(vae_obj.vae_dtype, torch.float16)
+                    self.assertEqual(vae_obj.first_stage_model.compute_dtype, torch.float16)
+        finally:
+            for v in loaded_vaes:
+                v.first_stage_model._qf.destroy()
+
 
 class TestDecodeOutputBufferAndComfyIntegration(unittest.TestCase):
     def setUp(self):

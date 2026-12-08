@@ -1711,14 +1711,14 @@ def main():
                   win_rename_ok and skip_cleaned_ok and update_cleaned_ok and rb1_ok and rb2_ok and rb3_ok and rb4_ok,
                   (win_rename_ok, skip_cleaned_ok, update_cleaned_ok, rb1_ok, rb2_ok, rb3_ok, rb4_ok))
 
-    # 24) C09: Plugin 0.0.13 version.json & Engine 0.0.24 release matrix (0.0.08..0.0.13 pick 0.0.24; 0.0.07 rejects)
+    # 24) C09: Plugin 0.0.14 version.json & Engine 0.0.25 release matrix (0.0.08..0.0.14 pick 0.0.25; 0.0.07 rejects)
     shipped_ver = {}
     for plat_dir in ("linux", "windows"):
         vpath = os.path.join(_PLUGIN, "bin", plat_dir, "version.json")
         with open(vpath, encoding="utf-8") as vf:
             shipped_ver[plat_dir] = json.load(vf)
-    check("C09 shipped bin/{linux,windows}/version.json equal {'comfy': '0.0.13'}",
-          shipped_ver == {"linux": {"comfy": "0.0.13"}, "windows": {"comfy": "0.0.13"}}, shipped_ver)
+    check("C09 shipped bin/{linux,windows}/version.json equal {'comfy': '0.0.14'}",
+          shipped_ver == {"linux": {"comfy": "0.0.14"}, "windows": {"comfy": "0.0.14"}}, shipped_ver)
 
     stanza17 = {"comfy": "0.0.07", "comfy-12": "0.0.07", "sdk": "0.0.07", "sdk-12": "0.0.07",
                 "lib": "0.0.17", "lib-12": "0.0.17", "kernel_so": True}
@@ -1732,16 +1732,21 @@ def main():
                 "lib": "0.0.23", "lib-12": "0.0.23", "kernel_so": True}
     stanza24 = {"comfy": "0.0.08", "comfy-12": "0.0.08", "sdk": "0.0.08", "sdk-12": "0.0.08",
                 "lib": "0.0.24", "lib-12": "0.0.24", "kernel_so": True}
-    matrix_versions = {"0.0.17": stanza17, "0.0.18": stanza18, "0.0.19": stanza19, "0.0.22": stanza22, "0.0.23": stanza23, "0.0.24": stanza24}
-    matrix_no17 = {"0.0.18": stanza18, "0.0.19": stanza19, "0.0.22": stanza22, "0.0.23": stanza23, "0.0.24": stanza24}
+    stanza25 = {"comfy": "0.0.08", "comfy-12": "0.0.08", "sdk": "0.0.08", "sdk-12": "0.0.08",
+                "lib": "0.0.25", "lib-12": "0.0.25", "kernel_so": True}
+    matrix_versions = {"0.0.17": stanza17, "0.0.18": stanza18, "0.0.19": stanza19,
+                       "0.0.22": stanza22, "0.0.23": stanza23, "0.0.24": stanza24, "0.0.25": stanza25}
+    matrix_no17 = {"0.0.18": stanza18, "0.0.19": stanza19,
+                   "0.0.22": stanza22, "0.0.23": stanza23, "0.0.24": stanza24, "0.0.25": stanza25}
     pick_ok = True
     pick_details = {}
-    for pver, want_with_17, want_no_17 in (("0.0.13", "0.0.24", "0.0.24"),
-                                           ("0.0.12", "0.0.24", "0.0.24"),
-                                           ("0.0.11", "0.0.24", "0.0.24"),
-                                           ("0.0.10", "0.0.24", "0.0.24"),
-                                           ("0.0.09", "0.0.24", "0.0.24"),
-                                           ("0.0.08", "0.0.24", "0.0.24"),
+    for pver, want_with_17, want_no_17 in (("0.0.14", "0.0.25", "0.0.25"),
+                                           ("0.0.13", "0.0.25", "0.0.25"),
+                                           ("0.0.12", "0.0.25", "0.0.25"),
+                                           ("0.0.11", "0.0.25", "0.0.25"),
+                                           ("0.0.10", "0.0.25", "0.0.25"),
+                                           ("0.0.09", "0.0.25", "0.0.25"),
+                                           ("0.0.08", "0.0.25", "0.0.25"),
                                            ("0.0.07", "0.0.17", None)):
         for major in (13, 12):
             got17 = qfe._engine_pick_version(matrix_versions, pver, major)
@@ -1749,7 +1754,7 @@ def main():
             pick_details[(pver, major)] = (got17, got_no17)
             if got17 != want_with_17 or got_no17 != want_no_17:
                 pick_ok = False
-    check("C09 _engine_pick_version matrix: 0.0.08..0.0.13 pick 0.0.24, 0.0.07 rejects 0.0.24..0.0.18 (cu12/cu13)",
+    check("C09 _engine_pick_version matrix: 0.0.08..0.0.14 pick 0.0.25, 0.0.07 rejects 0.0.25..0.0.18 (cu12/cu13)",
           pick_ok, pick_details)
 
     # Linux & Windows end-to-end 0.0.19 install/upgrade/refusal across 0.0.09 / 0.0.08 / 0.0.07

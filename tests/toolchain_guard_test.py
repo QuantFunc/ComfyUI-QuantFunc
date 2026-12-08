@@ -119,8 +119,10 @@ def _pe_arms():
     majors = {
         "cudart 12": (pe("parse", "a.dll", ["KERNEL32.dll", "cudart64_12.dll", "cublas64_12.dll"]), 12),
         "static cudart, cuBLAS 13": (pe("parse", "b.dll", ["cublas64_13.dll", "cublasLt64_13.dll", "cudnn64_9.dll"]), 13),
+        "static cudart, cublasLt-only 13": (pe("parse", "b2.dll", ["cublasLt64_13.dll"]), 13),
         "cudart decides over cuBLAS": (pe("parse", "c.dll", ["cudart64_12.dll", "cublas64_13.dll"]), 12),
         "two cudart majors": (pe("parse", "d.dll", ["cudart64_12.dll", "cudart64_13.dll"]), None),
+        "two cublas/cublasLt majors": (pe("parse", "d2.dll", ["cublas64_12.dll", "cublasLt64_13.dll"]), None),
         "no CUDA import": (pe("parse", "e.dll", ["KERNEL32.dll", "MSVCP140.dll"]), None),
         "delay-loaded cudart 13 (2nd delay entry)": (
             pe("parse", "f.dll", ["KERNEL32.dll"], delay=["nvcuda.dll", "cudart64_13.dll"]), 13),
@@ -374,6 +376,19 @@ def _elf_arms():
     elf("leak13", "libquantfunc_kernels.so", ["libcudart.so.13"])
     h_leak12 = elf("leak12", "libquantfunc-12.so", ["libcudart.so.12"])
     elf("leak12", "libquantfunc_kernels-12.so", ["libcudart.so.12"])
+
+    elf_majors = {
+        "ELF static cudart, cuBLAS/cuBLASLt 13": (elf("parse", "a.so", ["libcublas.so.13", "libcublasLt.so.13"]), 13),
+        "ELF static cudart, cublasLt-only 13": (elf("parse", "b.so", ["libcublasLt.so.13"]), 13),
+        "ELF two cudart majors": (elf("parse", "c.so", ["libcudart.so.12", "libcudart.so.13"]), None),
+        "ELF two cublas/cublasLt majors": (elf("parse", "d.so", ["libcublas.so.12", "libcublasLt.so.13"]), None),
+        "ELF cudart decides over cuBLAS/cuBLASLt": (elf("parse", "e.so", ["libcudart.so.13", "libcublasLt.so.12"]), 13),
+    }
+    for label, (p, want) in elf_majors.items():
+        got = qfe._so_cuda_major(p)
+        ok = got == want
+        print(f"  [{'OK ' if ok else 'FAIL'}] {label}: CUDA major {got} (expected {want})")
+        bad += not ok
 
     os.environ.pop(qfe._ENV_ALLOW_UNVERIFIED_TOOLCHAIN, None)
     o_env = os.environ.pop(qfe._ENV_KERNEL_PLUGIN_DIR, None)

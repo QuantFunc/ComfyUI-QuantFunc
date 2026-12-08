@@ -263,6 +263,7 @@ H3_AUDIO_VAE_FILE = "minimax_h3_audio_vae_fp32.safetensors"
 _PATH_WIDGET_NODES = {
     "CLIPLoader": 0,
     "VAELoader": 0,
+    "QuantFuncH3VAE": 0,
     "QuantFuncNativeLoRA": 0,
     "QuantFuncH3LatentUpscale": 2,
     "LatentUpscaleModelLoader": 0,
@@ -1082,6 +1083,42 @@ def _validate_ltx25(name, doc, loaders):
     _validate_video_resolution_wiring(name, doc)
 
 
+def _validate_quantfunc_h3_vae_node(name, node, expected_file, *, require_compact_270=False):
+    nid = node.get("id")
+    if node.get("mode", 0) != 0:
+        raise ValueError(f"{name}: QuantFuncH3VAE node {nid} must be active (mode=0)")
+    if node.get("type") != "QuantFuncH3VAE":
+        raise ValueError(f"{name}: node {nid} must have type 'QuantFuncH3VAE', got {node.get('type')!r}")
+    props = node.get("properties") or {}
+    if props.get("Node name for S&R") != "QuantFuncH3VAE":
+        raise ValueError(
+            f"{name}: QuantFuncH3VAE node {nid} S&R={props.get('Node name for S&R')!r} != 'QuantFuncH3VAE'"
+        )
+    size = node.get("size")
+    if not isinstance(size, list) or len(size) != 2 or not all(_is_finite_number(x) for x in size):
+        raise ValueError(f"{name}: QuantFuncH3VAE node {nid} invalid size {size!r}")
+    if require_compact_270 and size != [270, 58]:
+        raise ValueError(f"{name}: QuantFuncH3VAE node {nid} size={size!r} != [270, 58]")
+    if not (58 <= size[1] <= 60):
+        raise ValueError(f"{name}: QuantFuncH3VAE node {nid} height={size[1]!r} must be 58..60")
+    wv = node.get("widgets_values")
+    if wv != [expected_file]:
+        raise ValueError(
+            f"{name}: QuantFuncH3VAE node {nid} must have single vae_name widget [{expected_file!r}], got {wv!r}"
+        )
+    wvn = node.get("widgets_values_named")
+    if wvn != {"vae_name": expected_file}:
+        raise ValueError(
+            f"{name}: QuantFuncH3VAE node {nid} widgets_values_named={wvn!r} != {{'vae_name': {expected_file!r}}}"
+        )
+    inp_names = [inp.get("name") for inp in (node.get("inputs") or [])]
+    if inp_names not in ([], ["vae_name"]):
+        raise ValueError(f"{name}: QuantFuncH3VAE node {nid} unexpected inputs {inp_names!r}")
+    outs = node.get("outputs") or []
+    if not outs or outs[0].get("type") != "VAE" or not (outs[0].get("links") or []):
+        raise ValueError(f"{name}: QuantFuncH3VAE node {nid} missing wired VAE output")
+
+
 def _validate_minimax_h3(name, raw_text, doc, loaders):
     h3_loaders = [(n, vals) for n, vals in loaders if n.get("type") == "QuantFuncH3Loader"]
     if not h3_loaders:
@@ -1096,18 +1133,23 @@ def _validate_minimax_h3(name, raw_text, doc, loaders):
             raise ValueError(f"{name}: MiniMax-H3 loader invalid sparse payload (got {payload!r})")
     if "sol_vae" in raw_text.lower():
         raise ValueError(f"{name}: forbidden 'sol_vae' reference in MiniMax-H3 workflow")
-    vaes = [n for n in doc["nodes"] if n.get("type") == "VAELoader"]
-    vae_files = [
-        (n.get("widgets_values") or [None])[0] for n in vaes
-    ]
-    if H3_VIDEO_VAE_FILE not in vae_files:
-        raise ValueError(f"{name}: missing VAELoader for {H3_VIDEO_VAE_FILE!r} (got {vae_files!r})")
-    if H3_AUDIO_VAE_FILE not in vae_files:
-        raise ValueError(f"{name}: missing VAELoader for {H3_AUDIO_VAE_FILE!r} (got {vae_files!r})")
-    for n in vaes:
-        wvn = n.get("widgets_values_named")
-        if isinstance(wvn, dict) and wvn.get("vae_name") != (n.get("widgets_values") or [None])[0]:
-            raise ValueError(f"{name}: VAELoader node {n['id']} widgets_values_named mismatch")
+    qf_vaes = [n for n in doc["nodes"] if n.get("type") == "QuantFuncH3VAE"]
+    stock_vaes = [n for n in doc["nodes"] if n.get("type") == "VAELoader"]
+    if len(qf_vaes) != 1:
+        raise ValueError(f"{name}: expected 1 QuantFuncH3VAE video node, got {len(qf_vaes)}")
+    _validate_quantfunc_h3_vae_node(name, qf_vaes[0], H3_VIDEO_VAE_FILE, require_compact_270=True)
+    if len(stock_vaes) != 1:
+        raise ValueError(f"{name}: expected 1 stock VAELoader audio node, got {len(stock_vaes)}")
+    audio_vae = stock_vaes[0]
+    if (audio_vae.get("properties") or {}).get("Node name for S&R") != "VAELoader":
+        raise ValueError(f"{name}: audio VAELoader node {audio_vae['id']} S&R mismatch")
+    if audio_vae.get("widgets_values") != [H3_AUDIO_VAE_FILE]:
+        raise ValueError(
+            f"{name}: audio VAELoader widgets_values={audio_vae.get('widgets_values')!r} != [{H3_AUDIO_VAE_FILE!r}]"
+        )
+    wvn = audio_vae.get("widgets_values_named")
+    if wvn != {"vae_name": H3_AUDIO_VAE_FILE}:
+        raise ValueError(f"{name}: VAELoader node {audio_vae['id']} widgets_values_named mismatch: {wvn!r}")
 
     note = next((n for n in doc["nodes"] if n.get("id") == 1 and n.get("type") == "MarkdownNote"), None)
     if note is None:
@@ -1121,6 +1163,10 @@ def _validate_minimax_h3(name, raw_text, doc, loaders):
         raise ValueError(f"{name}: MarkdownNote id=1 widgets_values_named['text'] out of sync")
     if H3_VIDEO_VAE_FILE not in text:
         raise ValueError(f"{name}: MarkdownNote id=1 must mention {H3_VIDEO_VAE_FILE!r}")
+    if "QuantFuncH3VAE" not in text:
+        raise ValueError(f"{name}: MarkdownNote id=1 must document 'QuantFuncH3VAE'")
+    if "the VAEs" in text or "视频/音频 VAE" in text:
+        raise ValueError(f"{name}: MarkdownNote id=1 contains stale stock-VAE phrasing for video VAE")
     expected_attn = _expected_attention_backend(name)
     if f"attention {expected_attn}." not in text:
         raise ValueError(f"{name}: MarkdownNote id=1 must state 'attention {expected_attn}.'")
@@ -1903,8 +1949,18 @@ def _validate_h3_image(name, doc, loaders):
     _check_loader_clip_vae_models(name, doc, (
         ("QuantFuncH3ImageLoader", "diffusion_models", "minimax_h3_image_pruned_int8_convrot.safetensors"),
         ("CLIPLoader", "text_encoders", "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"),
-        ("VAELoader", "vae", "minimax_h3_image_vae_fp16.safetensors"),
+        ("QuantFuncH3VAE", "vae", "minimax_h3_image_vae_fp16.safetensors"),
     ))
+    if any(n.get("type") == "VAELoader" for n in doc["nodes"]):
+        raise ValueError(f"{name}: H3-Image workflow must use QuantFuncH3VAE instead of stock VAELoader")
+    qf_vaes = [n for n in doc["nodes"] if n.get("type") == "QuantFuncH3VAE"]
+    if len(qf_vaes) != 1:
+        raise ValueError(f"{name}: expected 1 QuantFuncH3VAE node, got {len(qf_vaes)}")
+    _validate_quantfunc_h3_vae_node(name, qf_vaes[0], "minimax_h3_image_vae_fp16.safetensors")
+    note = next(n for n in doc["nodes"] if n.get("id") == 1 and n.get("type") == "MarkdownNote")
+    note_text = note["widgets_values"][0]
+    if "QuantFuncH3VAE" not in note_text or "VAELoader" in note_text:
+        raise ValueError(f"{name}: H3-Image MarkdownNote id=1 must reference QuantFuncH3VAE (not VAELoader)")
     clip_node = next(n for n in doc["nodes"] if n.get("type") == "CLIPLoader")
     if clip_node.get("widgets_values", [None, None])[1] != "minimax":
         raise ValueError(f"{name}: H3-Image CLIPLoader type != 'minimax'")
@@ -2428,7 +2484,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         h3_wf = "QuantFunc-MiniMaxH3-ref2va.json"
 
         def restore_sol_vae(doc):
-            vae = next(n for n in doc["nodes"] if n["type"] == "VAELoader" and "video" in n["widgets_values"][0])
+            vae = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3VAE")
             vae["widgets_values"][0] = "minimax_h3_sol_vae_int8_convrot.safetensors"
             vae["widgets_values_named"]["vae_name"] = "minimax_h3_sol_vae_int8_convrot.safetensors"
 
@@ -4303,11 +4359,12 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, pat):
                         validate_workflow(wf, self._mutate_doc(wf, mut_dial), self.schemas)
 
+            vae_cls = "QuantFuncH3VAE" if wf.startswith("QuantFunc-MiniMaxH3-Image-") else "VAELoader"
             for node_type, mut_kind, pat in (
                 (lcls, "drop_models", "properties.models"),
                 (lcls, "bad_dir", "directory="),
                 ("CLIPLoader", "drop_models", "properties.models"),
-                ("VAELoader", "drop_models", "properties.models"),
+                (vae_cls, "drop_models", "properties.models"),
                 ("SaveImage", "bypass", "SaveImage"),
             ):
                 with self.subTest(wf=wf, node_type=node_type, mut_kind=mut_kind):
@@ -4401,6 +4458,84 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             with self.subTest(wf=moss_edit, case=case):
                 with self.assertRaisesRegex(ValueError, pat):
                     validate_workflow(moss_edit, self._mutate_doc(moss_edit, fn), self.schemas)
+
+    def test_mutation_minimax_quantfunc_h3_vae_all_10_workflows(self):
+        video_wfs = sorted(w for w in EXPECTED_WORKFLOWS if w.startswith("QuantFunc-MiniMaxH3-") and "Image-" not in w)
+        image_wfs = sorted(w for w in EXPECTED_WORKFLOWS if w.startswith("QuantFunc-MiniMaxH3-Image-"))
+        self.assertEqual((len(video_wfs), len(image_wfs)), (8, 2))
+
+        for wf in video_wfs + image_wfs:
+            is_video = wf in video_wfs
+
+            def revert_type(doc):
+                vae = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3VAE")
+                vae["type"] = "VAELoader"
+
+            with self.subTest(wf=wf, case="revert_type_to_VAELoader"):
+                with self.assertRaisesRegex(ValueError, "QuantFuncH3VAE"):
+                    validate_workflow(wf, self._mutate_doc(wf, revert_type), self.schemas)
+
+            def bad_sr(doc):
+                vae = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3VAE")
+                vae["properties"]["Node name for S&R"] = "VAELoader"
+
+            with self.subTest(wf=wf, case="stale_sr"):
+                with self.assertRaisesRegex(ValueError, "S&R"):
+                    validate_workflow(wf, self._mutate_doc(wf, bad_sr), self.schemas)
+
+            def extra_widget(doc):
+                vae = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3VAE")
+                vae["widgets_values"].extend(["auto", "auto"])
+
+            with self.subTest(wf=wf, case="extra_optional_widgets"):
+                with self.assertRaisesRegex(ValueError, "single vae_name widget"):
+                    validate_workflow(wf, self._mutate_doc(wf, extra_widget), self.schemas)
+
+            def drift_wvn(doc):
+                vae = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3VAE")
+                vae["widgets_values_named"] = {"vae_name": vae["widgets_values"][0], "dtype": "auto"}
+
+            with self.subTest(wf=wf, case="drift_widgets_values_named"):
+                with self.assertRaisesRegex(ValueError, "widgets_values_named"):
+                    validate_workflow(wf, self._mutate_doc(wf, drift_wvn), self.schemas)
+
+            def bloat_size(doc):
+                vae = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3VAE")
+                vae["size"] = [vae["size"][0], 110]
+
+            with self.subTest(wf=wf, case="bloated_height"):
+                with self.assertRaisesRegex(ValueError, "58|size"):
+                    validate_workflow(wf, self._mutate_doc(wf, bloat_size), self.schemas)
+
+            def drop_note_mention(doc):
+                note = next(n for n in doc["nodes"] if n["id"] == 1)
+                txt = note["widgets_values"][0].replace("QuantFuncH3VAE", "VAELoader")
+                note["widgets_values"][0] = txt
+                note["widgets_values_named"]["text"] = txt
+
+            with self.subTest(wf=wf, case="stale_note_VAELoader"):
+                with self.assertRaisesRegex(ValueError, "QuantFuncH3VAE"):
+                    validate_workflow(wf, self._mutate_doc(wf, drop_note_mention), self.schemas)
+
+            if is_video:
+                def upgrade_audio_vae(doc):
+                    aud = next(n for n in doc["nodes"] if n["id"] == 5 and n["type"] == "VAELoader")
+                    aud["type"] = "QuantFuncH3VAE"
+                    aud["properties"]["Node name for S&R"] = "QuantFuncH3VAE"
+
+                with self.subTest(wf=wf, case="audio_vae_must_stay_stock"):
+                    with self.assertRaisesRegex(ValueError, "expected 1 QuantFuncH3VAE"):
+                        validate_workflow(wf, self._mutate_doc(wf, upgrade_audio_vae), self.schemas)
+
+                def stale_the_vaes_note(doc):
+                    note = next(n for n in doc["nodes"] if n["id"] == 1)
+                    txt = note["widgets_values"][0].replace("the audio VAE", "the VAEs")
+                    note["widgets_values"][0] = txt
+                    note["widgets_values_named"]["text"] = txt
+
+                with self.subTest(wf=wf, case="stale_the_vaes_note"):
+                    with self.assertRaisesRegex(ValueError, "stale stock-VAE phrasing"):
+                        validate_workflow(wf, self._mutate_doc(wf, stale_the_vaes_note), self.schemas)
 
 
 if __name__ == "__main__":
