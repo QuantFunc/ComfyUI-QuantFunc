@@ -151,7 +151,7 @@ r, log = _quiet(m.memory_required, SHAPE, cond_shapes=COND)
 check(r == side and "nothing measured yet" in log, "arm2: engine 0 → comfy-side only, logged as covered-or-unmeasured")
 
 # ---- arm 4: lazy proxy — a CACHED handle is used; an uncreated engine is NEVER created here ---------------------
-# (self-CR P-2: comfy calls memory_required BEFORE its own eviction pass, so a create here would run ahead of the
+# (comfy calls memory_required BEFORE its own eviction pass, so a create here would run ahead of the
 #  room being made. The proxy discovers cache hits through the canonical
 #  prepare_resource/Prepared cache path.)
 real = _engine(need_mb=9000)
@@ -222,7 +222,7 @@ check(freed6 >= 1024 * MB and unloaded == [1024 * MB],
       "arm6c: partially_unload delegates directly to qf_xfm_unload_vram")
 
 # ---- arm 7: ONE source of truth — no family overrides the ledger interface; H3 (packed AV) gets exactly base ---------
-# (self-CR P-1 on 1d51182 found QFH3Model.memory_required stacking a 2026-08-24 heuristic ON TOP of the base's real
+# (guard against a family class stacking a separate heuristic ON TOP of the base's real
 #  engine need → double-count. A family that needs different accounting must change the base, not shadow it.)
 _LEDGER_METHODS = ("memory_required", "model_size", "loaded_size")
 _families = {}

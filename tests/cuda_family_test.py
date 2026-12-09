@@ -2,7 +2,7 @@
 """Death-rule for the engine's CUDA-library resolution against torch (qf_engine._torch_cuda_plan,
 _assert_torch_cuda_family, _engine_cuda_needs, _linker_path, load_lib).
 
-Measured failure (ship-deps-e cu12clash/REPORT.md): in a torch-cu128 ComfyUI the cu12 engine did not dlopen —
+Regression check: in a torch-cu128 ComfyUI environment the cu12 engine failed to load —
 "libcusolver.so.11: undefined symbol: cublasSetEnvironmentMode, version libcublas.so.12". torch maps its
 cudart / cublas / cublasLt / cudnn at import but its cuSOLVER only after a linalg call, so the engine's
 libcusolver.so.11 resolved through the build host's RPATH (or ld.so.cache) to a CUDA 12.9 copy that needs a newer

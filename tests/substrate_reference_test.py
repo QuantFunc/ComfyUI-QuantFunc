@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """DEATH RULE: every name a plugin module takes from the shared substrate must exist there.
 
-WHY (measured, 2026-09-24): the release line's design merge deleted the lazy-detach machinery from
+WHY: a merge previously deleted the lazy-detach machinery from
 qf_modelpatcher.py, but qf_qwenimage21_modelpatcher.py (a file only one side of the merge had) kept calling
 qfmp._qf_cancel_pending_detach at the top of _begin. Every Qwen-Image-2.1 generation would raise
 AttributeError, and no CPU test runs _begin. A reference into a module is a promise the module keeps; this

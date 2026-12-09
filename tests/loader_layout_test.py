@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""A workflow saved with an earlier loader layout loads with every value in the right widget (user 2026-09-28:
-「要输入的都在上方 开关的统一在下方 所有控件都这样」: value inputs first, switches last, on every QuantFunc loader).
+"""A workflow saved with an earlier loader layout loads with every value in the right widget
+(value inputs first, switches last, on every QuantFunc loader).
 
 ComfyUI restores a saved node's widget values by POSITION, so web/quantfunc_loader_layout.js remaps an earlier saved
 order on load. This drives the real script under Node with a stub `app`; each loader's CURRENT order is read from

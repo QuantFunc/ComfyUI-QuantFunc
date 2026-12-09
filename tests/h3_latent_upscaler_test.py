@@ -6,7 +6,7 @@ Covers Design Rev 2.1 §4 U01-U09, U11 (degraded import), and M01-M04.
 100% CPU-only using tiny synthetic safetensors fixtures (zero GPU, zero SKIP).
 
 Run:
-  CUDA_VISIBLE_DEVICES="" COMFY_ROOT=/media/jonathan/Data/ComfyUI python3 tests/h3_latent_upscaler_test.py -v
+  CUDA_VISIBLE_DEVICES="" COMFY_ROOT=/path/to/ComfyUI python3 tests/h3_latent_upscaler_test.py -v
 """
 
 import asyncio

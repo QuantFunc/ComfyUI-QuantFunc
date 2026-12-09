@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The API key field of the four QuantFunc loaders (user 2026-09-27: a valid key typed there wins and is saved to
+"""The API key field of the QuantFunc loaders (a valid key typed there wins and is saved to
 user config.json; a field with nothing typed defaults empty ("") and shows only user config.json's personal key
 shortened, never config.default.json's starter key; clearing a saved personal key sends clear: true).
 
@@ -55,7 +55,7 @@ queued prompt carries a reference
        clearing the field updates user config.json (POST {"key": "", "clear": true} when clearing a saved key), and
        every live row without its own typed key syncs while a removed node's row is dropped and a sibling with its own
        typed key keeps it; the browser keeps no copy
-    C5 (user 2026-09-27: 部分明文) the row shows a typed key shortened, qf_ + its first and last 4 characters, never
+    C5 (masked preview) the row shows a typed key shortened, qf_ + its first and last 4 characters, never
        more (short text shows only the prefix); on the canvas, a click opens ComfyUI's value dialog EMPTY and masked,
        and the script never puts the whole key on the widget; a cancelled dialog changes nothing
     C6 the Vue node view's inline input (the frontend writes each keystroke to the widget and calls its callback) is

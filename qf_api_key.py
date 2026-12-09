@@ -1,4 +1,4 @@
-"""The API key a QuantFunc loader takes from its own field (user 2026-09-27: a valid key typed there wins; config.json is
+"""The API key a QuantFunc loader takes from its own field (a valid key typed there wins; config.json is
 then not read).
 
 ComfyUI saves every widget value into the workflow (saved and exported files, copy/paste, the browser's autosave, the
@@ -11,7 +11,7 @@ two comfy.org keys (execution.SENSITIVE_EXTRA_DATA_KEYS). So the key is never a 
     back (or POSTs {"key": "", "clear": true} to clear a previously saved personal key);
   * this module keeps the key in this ComfyUI process, behind that reference, and turns the reference back into the key
     for the loader (field_key). A reference means nothing to another process, or after a restart.
-User config.json is where a personal key persists (user 2026-09-27): a well-formed key the field POSTs is saved there,
+User config.json is where a personal key persists: a well-formed key the field POSTs is saved there,
 and a field with nothing typed shows only the user's own config.json key, shortened (GET, empty by default when no
 personal key is saved - never config.default.json's starter key). The whole key never goes back to the browser.
 Every QuantFunc loader gets the hidden `api_key` input from add_api_key_input, in the same post-registration loop that
@@ -26,8 +26,8 @@ import os
 import re
 import tempfile
 
-# The QuantFunc service mints every key as "qf_" + 64 lowercase hex digits (32 random bytes: quantfunc-server
-# models/api_key.go, generateKey, its only mint path). A field of any other shape is a typo: refused, never sent.
+# QuantFunc API keys follow the format "qf_" + 64 lowercase hex digits (32 random bytes).
+# Any other shape is treated as a typo and refused locally, never sent.
 KEY_FORMAT = re.compile(r"qf_[0-9a-f]{64}")
 REF_PREFIX = "qfk:"
 _REF_HEX = 32          # 128 bits of an HMAC-SHA256: unguessable
@@ -38,7 +38,7 @@ _KEYS = {}                 # reference -> the text the field POSTed
 # user's file: ComfyUI-Manager's update stashes a modified tracked file and never restores it, which would drop a saved
 # key at every update.
 DEFAULTS_NAME = "config.default.json"
-# ponytail: one entry per distinct text POSTed while this process runs, never evicted. Only someone who can queue
+# Keeps one entry per distinct text POSTed while this process runs, never evicted. Only someone who can queue
 # prompts on this ComfyUI can grow it; cap it if that ever matters.
 
 
@@ -76,7 +76,7 @@ def field_key(value):
 
 
 def shortened(key):
-    """All of a key the browser may see (user 2026-09-27: 部分明文): qf_ and the first and last 4 characters after it."""
+    """All of a key the browser may see (masked preview): qf_ and the first and last 4 characters after it."""
     head = "qf_" if key.startswith("qf_") else ""
     body = key[len(head):]
     return "" if not key else f"{head}{body[:4]}\u2026{body[-4:]}" if len(body) > 8 else f"{head}\u2026"

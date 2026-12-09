@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Death-rule test for the 2026-08-24 session-retention mechanism (busy-wedge leg-2).
+"""Contract test for the session-retention mechanism (busy-wedge guard).
 
-WHY (delta-CR R7 finding #6): every prior mock of end_session_if_open hardcoded the OLD
+WHY: every prior mock of end_session_if_open hardcoded the OLD
 "clear regardless" semantics, so REVERTING the retention fix turned nothing red. This file
 drives the REAL QFEngineHandle.end_session_if_open body (qf_engine.py
 imports standalone — no comfy, no GPU) with a stub lib, asserting BOTH directions:
@@ -11,8 +11,8 @@ imports standalone — no comfy, no GPU) with a stub lib, asserting BOTH directi
   T2  ok end       -> pointer CLEARED  + (True, True)
   T3  raising end  -> pointer RETAINED (best-effort branch)
   T5  static: every family file arms `_qf_needs_begin` in extra_conds AND consumes it in the
-      lazy-begin gate (the silent-session-REUSE hole fix; textual death-rule — deleting
-      either half of the f5b75e2 edit goes red)
+      lazy-begin gate (the silent-session-REUSE hole fix; textual guard — deleting
+      either half of the lazy-begin edit goes red)
 
 Run: python3 tests/qf_session_retention_test.py   (run_plugin_tests.py picks it up)
      QF_RETENTION_TEST_SRC=<mutant qf_engine.py> to prove able-to-fail.

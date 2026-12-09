@@ -2,7 +2,7 @@
 """Death-rule test: the plugin reads its files the same way whatever the OS preferred encoding is (#738).
 
 WHY THIS EXISTS: Python decodes a text file with the OS preferred encoding unless the caller names one. On Windows that
-is the ANSI code page (cp936 on Chinese Windows). The Windows E2E on 远程-windows-4090 failed every native loader:
+is the ANSI code page (cp936 on Chinese Windows). On Chinese Windows, native loaders failed when
 `json.load(open(mf))` read a shipped qf_native.json (UTF-8, with an em dash) as GBK and raised "'gbk' codec can't
 decode byte 0x94". The keyfile (_read_auth) read files the same way, and SWALLOWED the error: no API key, with
 nothing said.

@@ -635,7 +635,7 @@ def _parse_quant_descriptor(obj: Any, source: str) -> QuantDescriptor:
     if fmt_low == "nvfp4":
         raise UnsupportedFormatError(f"NVFP4 quantization is not supported ({source})")
     if fmt_low in {"asym_w4a8_int8", "asym_w4a8"}:
-        raise UnsupportedFormatError(f"AsymW4A8 quantization is not supported ({source})")
+        raise UnsupportedFormatError(f"A8W4 quantization is not supported ({source})")
     if hashlib.sha256(fmt_low.encode("utf-8")).hexdigest() == _CONVROT_MIXED_FMT_HASH or (
         hashlib.sha256(fmt.encode("utf-8")).hexdigest() == _CONVROT_MIXED_FMT_HASH
     ):
@@ -736,7 +736,7 @@ def _check_global_forbidden(
             "sealed/encrypted QuantFunc checkpoint (quantfunc_metadata_kv=1) is not supported"
         )
 
-    # Validate all .comfy_quant descriptors (catches NVFP4, AsymW4A8, ConvRot INT4, unsupported formats)
+    # Validate all .comfy_quant descriptors (catches NVFP4, A8W4, ConvRot INT4, unsupported formats)
     for cq_key, (_raw_b, cq_obj) in cq_payloads.items():
         _parse_quant_descriptor(cq_obj, cq_key)
     _ = qmeta_layers  # Already validated during _parse_metadata_quant_layers
@@ -758,7 +758,7 @@ def _check_global_forbidden(
         )
     if any(k.endswith(_PACKED_INT4_SUFFIXES) for k in raw_keys):
         raise UnsupportedFormatError(
-            "packed INT4 quantized checkpoint (.qweight/.wscales) is not supported"
+            "packed 4-bit quantized checkpoint is not supported"
         )
     if any(k.endswith(_BNB_SUFFIXES) or ".quant_state.bitsandbytes" in k for k in raw_keys):
         raise UnsupportedFormatError(
@@ -767,7 +767,7 @@ def _check_global_forbidden(
     if any(k.endswith(".weight_scale_2") for k in raw_keys):
         raise UnsupportedFormatError("NVFP4 quantized checkpoint (.weight_scale_2) is not supported")
     if any(k.endswith(".weight_s_rel") for k in raw_keys):
-        raise UnsupportedFormatError("AsymW4A8 quantized checkpoint (.weight_s_rel) is not supported")
+        raise UnsupportedFormatError("A8W4 quantized checkpoint is not supported")
 
     # Check legacy / non-QuantFunc architectures
     if any(any(sub in k for sub in _LEGACY_KEY_SUBSTRS) for k in stripped_keys) or any(
@@ -930,7 +930,7 @@ def detect_family_and_style(
             detected = "ltx2-connectors"
 
     if detected is None:
-        # 7. h3-video-vae (DWD or Sol/Native)
+        # 7. h3-video-vae (refiner-prefixed or standard)
         for p in ("", "decoder.", "dwd_pixel_refiner."):
             if (p + "feature_expand.weight") in stripped_keys and (
                 (p + "first_frame_proj_out.weight") in stripped_keys
@@ -973,7 +973,7 @@ def detect_family_and_style(
                     )
                 if any(k.startswith(_NON_CPP_CONNECTOR_PREFIXES) for k in stripped_keys):
                     raise UnsupportedFormatError(
-                        "non-C++ connector naming '*_embeddings_connector.transformer_blocks.' is not supported"
+                        "non-native connector naming '*_embeddings_connector.transformer_blocks.' is not supported"
                     )
             has_slot = any(
                 k.endswith(".weight") and match_quantizable_slot(explicit_family, k[:-len(".weight")]) is not None
@@ -1062,7 +1062,7 @@ def resolve_wrapper_plan(
             legal_keep, allowed_explicit, ctx = (
                 DWD_LEGAL_OUTER_WRAPPERS,
                 frozenset({"model.diffusion_model."}),
-                "h3-video-vae DWD",
+                "h3-video-vae (refiner-prefixed)",
             )
         else:
             legal_keep, allowed_explicit, ctx = (
@@ -2734,7 +2734,7 @@ def self_check_output_header(out_path: str, expected_family: str) -> None:
                 if stripped.startswith("dwd_pixel_refiner."):
                     if pfx not in DWD_LEGAL_OUTER_WRAPPERS:
                         raise DataIntegrityError(
-                            f"self-check failed: illegal outer wrapper {pfx!r} on h3-video-vae DWD key {k!r}"
+                            f"self-check failed: illegal outer wrapper {pfx!r} on h3-video-vae (refiner-prefixed) key {k!r}"
                         )
                 elif pfx:
                     raise DataIntegrityError(
@@ -2746,7 +2746,7 @@ def self_check_output_header(out_path: str, expected_family: str) -> None:
                 _pfx, stripped_cq = _strip_outer_wrapper(cq_key)
                 if stripped_cq.startswith(_NON_CPP_CONNECTOR_PREFIXES):
                     raise DataIntegrityError(
-                        f"self-check failed: non-C++ connector slot quantized: {cq_key!r}"
+                        f"self-check failed: non-native connector slot quantized: {cq_key!r}"
                     )
             if has_short_alias:
                 for k in tensors:

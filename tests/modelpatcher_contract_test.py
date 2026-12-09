@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Direct QFModelPatcher VRAM coexistence contract (PC Engine Rev 4.2 §3.2.B) on ComfyUI's real ModelPatcher:
+"""Direct QFModelPatcher VRAM coexistence contract on ComfyUI's real ModelPatcher:
   - is_dynamic() is False;
   - loaded_size() reports qf_xfm_resident_vram_bytes;
   - partially_unload(n) delegates to qf_xfm_unload_vram(n) and returns freed bytes;

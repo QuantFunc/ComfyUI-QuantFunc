@@ -1,4 +1,4 @@
-"""Tests for Wave 1E native Video VAE C-API routing, OOM reclaim callback, and ComfyUI lifecycle."""
+"""Tests for native Video VAE C-API routing, OOM reclaim callback, and ComfyUI lifecycle."""
 
 from __future__ import annotations
 
@@ -982,7 +982,7 @@ class TestNativeRoutingAndFallback(unittest.TestCase):
         self.assertEqual(lib37_leak.handles, {})
 
     def test_single_dropdown_quantfunc_h3_vae_auto_routes_all_four_archs_natively(self):
-        """Official-style single-widget QuantFuncH3VAE routes 24L Sol, 36L, 24L ViT2D, and 36L PH3-ViT via auto."""
+        """Official-style single-widget QuantFuncH3VAE routes all four video and image VAE arch variants via auto."""
         cls = self.env["plugin"].NODE_CLASS_MAPPINGS["QuantFuncH3VAE"]
         it = cls.INPUT_TYPES()
         self.assertEqual(list(it.keys()), ["required"])

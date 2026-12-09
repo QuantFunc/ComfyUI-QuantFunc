@@ -27,9 +27,17 @@ _PLUGIN = Path(__file__).resolve().parents[1]
 
 
 def _resolve_comfy_root():
-    for cand in (os.environ.get("COMFY_ROOT", ""), "/media/jonathan/Data/ComfyUI", "/root/qf-comfy-nat/ComfyUI"):
-        if cand and (Path(cand) / "comfy" / "model_management.py").is_file():
-            return cand
+    env_root = os.environ.get("COMFY_ROOT", "").strip()
+    if env_root and (Path(env_root) / "comfy" / "model_management.py").is_file():
+        return env_root
+    p = Path(__file__).resolve()
+    for _ in range(6):
+        parent = p.parent
+        if parent == p:
+            break
+        p = parent
+        if (p / "comfy" / "model_management.py").is_file():
+            return str(p)
     return None
 
 

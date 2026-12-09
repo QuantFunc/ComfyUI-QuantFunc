@@ -209,7 +209,8 @@ def mk_elf(sections):
 
 
 _STUBBED = ("_engine_http_open", "_torch_cuda_major", "_driver_cuda_major", "_gpu_sm", "_engine_bin_dir",
-            "_elf_needed", "_elf_pair_id", "start_engine_install", "install_engine", "_ENGINE_DEVICE")
+            "_elf_needed", "_elf_pair_id", "start_engine_install", "install_engine", "_ENGINE_DEVICE",
+            "_auto_update_enabled")
 
 
 class Env:
@@ -225,6 +226,7 @@ class Env:
         self._saved = {n: getattr(qfe, n) for n in _STUBBED}
         self._machine = qfe.platform.machine
         self._override = os.environ.pop(qfe._ENV_SO_OVERRIDE, None)
+        self._auto_update = os.environ.pop(qfe._ENV_AUTO_UPDATE, None)
         qfe._engine_http_open = release.open
         qfe._torch_cuda_major = lambda: torch_major
         qfe._driver_cuda_major = lambda: driver_major
@@ -246,6 +248,9 @@ class Env:
         os.environ.pop(qfe._ENV_SO_OVERRIDE, None)
         if self._override is not None:
             os.environ[qfe._ENV_SO_OVERRIDE] = self._override
+        os.environ.pop(qfe._ENV_AUTO_UPDATE, None)
+        if self._auto_update is not None:
+            os.environ[qfe._ENV_AUTO_UPDATE] = self._auto_update
         shutil.rmtree(self.parent, ignore_errors=True)
 
     def path(self, *parts):
@@ -1804,6 +1809,415 @@ def main():
         check("C09 Windows install_engine: 0.0.09 & 0.0.08 install 0.0.19, 0.0.07 refuses (cu12/cu13)",
               all(e2e_win[(p, m)] == "0.0.19" for p in ("0.0.09", "0.0.08") for m in (13, 12))
               and all(e2e_win[("0.0.07", m)] == "EngineNotInstallable" for m in (13, 12)), e2e_win)
+
+    # 25) R12 A01..A13: QF_AUTO_UPDATE=0 offline state machine, precedence, tamper consistency & mutants
+    import ast as _ast
+
+    # A01: unset / enabled values default to auto-update enabled and install normally
+    a01_flags = []
+    with Env(Release(), sm=89) as env:
+        for val in (None, "", "1", "true", "yes", "on", "2", " TRUE "):
+            if val is None:
+                os.environ.pop(qfe._ENV_AUTO_UPDATE, None)
+            else:
+                os.environ[qfe._ENV_AUTO_UPDATE] = val
+            a01_flags.append(qfe._auto_update_enabled())
+        os.environ[qfe._ENV_AUTO_UPDATE] = "1"
+        _join_install(qfe.start_engine_install(0))
+        a01_state = qfe.engine_install_status()
+        check("A01 QF_AUTO_UPDATE unset/1/true/yes/on/empty enables auto-update and installs",
+              all(a01_flags) and a01_state[0] == "installed" and env.marker() is not None,
+              (a01_flags, a01_state))
+
+    # A02: 0/false/no/off (case & whitespace insensitive) with no installed engine -> 0 HTTP, no lock, offline_missing
+    a02_ok = True
+    a02_bad = []
+    for raw_off in ("0", "false", "no", "off", " 0 ", "FALSE", "Off", "\tNo\n"):
+        rel = Release()
+        with Env(rel, sm=89) as env:
+            os.environ[qfe._ENV_AUTO_UPDATE] = raw_off
+            captured = []
+            saved_say = qfe.say
+            qfe.say = lambda msg, **kw: captured.append(str(msg))
+            try:
+                ret = qfe.install_engine(0)
+            finally:
+                qfe.say = saved_say
+            st = qfe.engine_install_status()
+            lock_exists = os.path.exists(env.path(qfe._ENGINE_INSTALL_LOCKFILE))
+            row_ok = (
+                not qfe._auto_update_enabled()
+                and ret is None
+                and rel.fetched == []
+                and not lock_exists
+                and st[0] == "offline_missing"
+                and any("auto-update skipped" in line for line in captured)
+            )
+            if not row_ok:
+                a02_ok = False
+                a02_bad.append((raw_off, ret, rel.fetched, lock_exists, st, captured))
+    check("A02 QF_AUTO_UPDATE disabled variants (missing engine): 0 HTTP, no lock, offline_missing, skipped log",
+          a02_ok, a02_bad[:2])
+
+    # A03: pre-installed intact pair + QF_AUTO_UPDATE=0 -> 0 HTTP, offline + using installed engine, resolve_so_path works
+    rel = Release("0.0.14")
+    with Env(rel, sm=89) as env:
+        qfe.install_engine(0)
+        rel.fetched.clear()
+        os.environ[qfe._ENV_AUTO_UPDATE] = "0"
+        _join_install(qfe.start_engine_install(0))
+        st = qfe.engine_install_status()
+        ready = qfe.has_ready_so(0)
+        so_path = qfe.resolve_so_path()
+        expected_so = os.path.realpath(env.path("0.0.14-sm89-cu13", HOSTS[13]))
+        check("A03 pre-installed intact pair + QF_AUTO_UPDATE=0: 0 HTTP, offline status, resolves host",
+              rel.fetched == [] and st[0] == "offline" and "using installed engine 0.0.14" in st[1]
+              and ready and so_path == expected_so,
+              (rel.fetched, st, ready, so_path))
+
+    # A04: precedence: QF_NATIVE_SO_PATH (valid file) & .dev_lib_lock beat QF_AUTO_UPDATE=0
+    rel = Release("0.0.14")
+    with Env(rel, sm=89) as env:
+        os.environ[qfe._ENV_AUTO_UPDATE] = "0"
+        flat_host = env.path(HOSTS[13])
+        with open(flat_host, "wb") as fh:
+            fh.write(b"LOCAL-HOST")
+        with open(env.path(qfe._ENGINE_LOCAL_BUILD_LOCK), "w", encoding="utf-8"):
+            pass
+        qfe.install_engine(0)
+        st_lock = qfe.engine_install_status()
+        res_lock = qfe.resolve_so_path()
+
+        ovr_host = os.path.join(env.parent, "override_libquantfunc.so")
+        with open(ovr_host, "wb") as fh:
+            fh.write(b"OVR-HOST")
+        os.environ[qfe._ENV_SO_OVERRIDE] = ovr_host
+        qfe.install_engine(0)
+        st_ovr = qfe.engine_install_status()
+        res_ovr = qfe.resolve_so_path()
+        check("A04 precedence: QF_NATIVE_SO_PATH and local lock beat QF_AUTO_UPDATE=0",
+              rel.fetched == []
+              and st_lock[0] == "local" and res_lock == os.path.realpath(flat_host)
+              and st_ovr[0] == "local" and res_ovr == os.path.realpath(ovr_host),
+              (rel.fetched, st_lock, res_lock, st_ovr, res_ovr))
+
+    # A05: negative control: nonexistent QF_NATIVE_SO_PATH + QF_AUTO_UPDATE=0 fails closed even with installed pair
+    rel = Release("0.0.14")
+    with Env(rel, sm=89) as env:
+        qfe.install_engine(0)
+        rel.fetched.clear()
+        os.environ[qfe._ENV_AUTO_UPDATE] = "0"
+        os.environ[qfe._ENV_SO_OVERRIDE] = os.path.join(env.parent, "nonexistent_lib.so")
+        a05_msg = ""
+        try:
+            qfe.resolve_so_path()
+        except RuntimeError as exc:
+            a05_msg = str(exc)
+        check("A05 nonexistent QF_NATIVE_SO_PATH + QF_AUTO_UPDATE=0 fails closed without fallback",
+              "is not a file" in a05_msg and rel.fetched == [], (a05_msg, rel.fetched))
+
+    # A06: install_engine() + tampered pair / symlinked bin_dir / symlinked pair_dir under QF_AUTO_UPDATE=0
+    a06_results = []
+    # (a) tampered pair
+    rel_t = Release("0.0.14")
+    with Env(rel_t, sm=89) as env:
+        qfe.install_engine(0)
+        rel_t.fetched.clear()
+        with open(env.path("0.0.14-sm89-cu13", HOSTS[13]), "wb") as fh:
+            fh.write(b"TAMPERED-BYTES")
+        os.environ[qfe._ENV_AUTO_UPDATE] = "0"
+        qfe.install_engine(0)
+        st = qfe.engine_install_status()
+        raised = False
+        try:
+            qfe.resolve_so_path()
+        except RuntimeError:
+            raised = True
+        a06_results.append(("tamper", rel_t.fetched == [] and st[0] == "offline_corrupt"
+                            and "using installed engine" not in st[1] and raised))
+    # (b) symlinked bin_dir
+    rel_sb = Release("0.0.14")
+    with Env(rel_sb, sm=89) as env:
+        qfe.install_engine(0)
+        rel_sb.fetched.clear()
+        real_bin = os.path.join(env.parent, "real_bin_a06")
+        shutil.move(env.dir, real_bin)
+        os.symlink(real_bin, env.dir)
+        os.environ[qfe._ENV_AUTO_UPDATE] = "0"
+        qfe.install_engine(0)
+        st = qfe.engine_install_status()
+        raised = False
+        try:
+            qfe.resolve_so_path()
+        except RuntimeError:
+            raised = True
+        a06_results.append(("sym_bin", rel_sb.fetched == [] and st[0] == "offline_corrupt"
+                            and "using installed engine" not in st[1] and raised))
+    # (c) symlinked pair_dir
+    rel_sp = Release("0.0.14")
+    with Env(rel_sp, sm=89) as env:
+        qfe.install_engine(0)
+        rel_sp.fetched.clear()
+        pair_path = env.path("0.0.14-sm89-cu13")
+        real_pair = os.path.join(env.parent, "real_pair_a06")
+        shutil.move(pair_path, real_pair)
+        os.symlink(real_pair, pair_path)
+        os.environ[qfe._ENV_AUTO_UPDATE] = "0"
+        qfe.install_engine(0)
+        st = qfe.engine_install_status()
+        raised = False
+        try:
+            qfe.resolve_so_path()
+        except RuntimeError:
+            raised = True
+        a06_results.append(("sym_pair", rel_sp.fetched == [] and st[0] == "offline_corrupt"
+                            and "using installed engine" not in st[1] and raised))
+    check("A06 QF_AUTO_UPDATE=0 corrupt/symlink bin_dir/pair_dir -> 0 HTTP, offline_corrupt, resolve fails closed",
+          all(ok for _, ok in a06_results), a06_results)
+
+    # A07: runtime tamper + QF_AUTO_UPDATE=0 consecutive resolve_so_path() state consistency
+    def _run_a07_scenario(resolve_fn=None):
+        rel_a7 = Release("0.0.14")
+        with Env(rel_a7, sm=89) as env:
+            qfe.install_engine(0)
+            rel_a7.fetched.clear()
+            os.environ[qfe._ENV_AUTO_UPDATE] = "0"
+            qfe.install_engine(0)
+            st0 = qfe.engine_install_status()
+            host_p = env.path("0.0.14-sm89-cu13", HOSTS[13])
+            with open(host_p, "rb") as fh:
+                orig_b = bytearray(fh.read())
+            orig_b[0] ^= 0xFF
+            with open(host_p, "wb") as fh:
+                fh.write(bytes(orig_b))
+            starts = []
+            qfe.start_engine_install = lambda *a, **k: starts.append((a, k))
+            fn = resolve_fn or qfe.resolve_so_path
+            msg1 = msg2 = ""
+            try:
+                fn()
+            except RuntimeError as exc:
+                msg1 = str(exc)
+            marker_after_1 = env.marker()
+            st1 = qfe.engine_install_status()
+            try:
+                fn()
+            except RuntimeError as exc:
+                msg2 = str(exc)
+            return {
+                "st0": st0,
+                "st1": st1,
+                "msg1": msg1,
+                "msg2": msg2,
+                "marker_after_1": marker_after_1,
+                "starts": len(starts),
+                "fetched": list(rel_a7.fetched),
+            }
+
+    def _a07_passes(res):
+        return (
+            res["st0"][0] == "offline"
+            and res["marker_after_1"] is None
+            and res["st1"][0] == "offline_corrupt"
+            and "QF_AUTO_UPDATE" in res["msg1"]
+            and "It is being re-downloaded" not in res["msg1"]
+            and res["starts"] == 0
+            and res["fetched"] == []
+            and "offline_corrupt" in res["msg2"]
+            and "using installed engine" not in res["msg2"]
+        )
+
+    a07_res = _run_a07_scenario()
+    check("A07 runtime tamper + QF_AUTO_UPDATE=0: deletes marker, sets offline_corrupt, 2nd call stays consistent",
+          _a07_passes(a07_res), a07_res)
+
+    # A08: _engine_load_failed + QF_AUTO_UPDATE=0 keeps marker, no .reinstalled, status=failed, 0 start calls
+    def _run_a08_scenario(load_failed_fn=None):
+        rel_a8 = Release("0.0.14")
+        with Env(rel_a8, sm=89) as env:
+            qfe.install_engine(0)
+            rel_a8.fetched.clear()
+            so_p = env.path("0.0.14-sm89-cu13", HOSTS[13])
+            os.environ[qfe._ENV_AUTO_UPDATE] = "0"
+            starts = []
+            qfe.start_engine_install = lambda *a, **k: starts.append((a, k))
+            fn = load_failed_fn or qfe._engine_load_failed
+            msg = fn(so_p, OSError("injected dlopen failure"))
+            return {
+                "msg": msg,
+                "marker": env.marker(),
+                "reinstalled": os.path.exists(env.path("0.0.14-sm89-cu13", qfe._ENGINE_REINSTALLED)),
+                "status": qfe.engine_install_status(),
+                "starts": len(starts),
+                "fetched": list(rel_a8.fetched),
+            }
+
+    def _a08_passes(res):
+        return (
+            "QF_AUTO_UPDATE" in res["msg"]
+            and "It is being re-downloaded" not in res["msg"]
+            and res["marker"] is not None
+            and not res["reinstalled"]
+            and res["status"][0] == "failed"
+            and res["starts"] == 0
+            and res["fetched"] == []
+        )
+
+    a08_res = _run_a08_scenario()
+    check("A08 _engine_load_failed + QF_AUTO_UPDATE=0: preserves marker, no .reinstalled, status=failed, 0 starts",
+          _a08_passes(a08_res), a08_res)
+
+    # A09: missing engine + QF_AUTO_UPDATE=0 error mentions QF_AUTO_UPDATE=0 & QF_NATIVE_SO_PATH, not local lock
+    rel_a9 = Release("0.0.14")
+    with Env(rel_a9, sm=89) as env:
+        os.environ[qfe._ENV_AUTO_UPDATE] = "0"
+        qfe.install_engine(0)
+        a09_msg = ""
+        try:
+            qfe.resolve_so_path()
+        except RuntimeError as exc:
+            a09_msg = str(exc)
+        check("A09 missing engine error mentions QF_AUTO_UPDATE=0 and QF_NATIVE_SO_PATH, omits local lock",
+              "QF_AUTO_UPDATE=0" in a09_msg
+              and "QF_NATIVE_SO_PATH" in a09_msg
+              and qfe._ENGINE_LOCAL_BUILD_LOCK not in a09_msg, a09_msg)
+
+    # A10: Env sandbox isolation when host pre-sets QF_AUTO_UPDATE=0
+    saved_host_au = os.environ.get(qfe._ENV_AUTO_UPDATE)
+    os.environ[qfe._ENV_AUTO_UPDATE] = "0"
+    try:
+        with Env(Release("0.0.14"), sm=89) as env:
+            inside_enabled = qfe._auto_update_enabled()
+            qfe.install_engine(0)
+            inside_installed = env.marker() is not None
+        restored_val = os.environ.get(qfe._ENV_AUTO_UPDATE)
+    finally:
+        if saved_host_au is None:
+            os.environ.pop(qfe._ENV_AUTO_UPDATE, None)
+        else:
+            os.environ[qfe._ENV_AUTO_UPDATE] = saved_host_au
+    check("A10 Env sandbox isolates host QF_AUTO_UPDATE=0 during tests and restores it on exit",
+          inside_enabled and inside_installed and restored_val == "0",
+          (inside_enabled, inside_installed, restored_val))
+
+    # A11 (M-A1): mutant forcing _auto_update_enabled -> True breaks A02, A07, and A08
+    rel_m1 = Release("0.0.14")
+    with Env(rel_m1, sm=89) as env:
+        os.environ[qfe._ENV_AUTO_UPDATE] = "0"
+        qfe._auto_update_enabled = lambda: True
+        qfe.install_engine(0)
+        m1_a02_fails = (rel_m1.fetched != [] and qfe.engine_install_status()[0] != "offline_missing")
+    # Run A07 & A08 under the same _auto_update_enabled=True mutant
+    rel_m1b = Release("0.0.14")
+    with Env(rel_m1b, sm=89) as env:
+        qfe.install_engine(0)
+        with open(env.path("0.0.14-sm89-cu13", HOSTS[13]), "wb") as fh:
+            fh.write(b"BAD")
+        os.environ[qfe._ENV_AUTO_UPDATE] = "0"
+        qfe._auto_update_enabled = lambda: True
+        m1_starts = []
+        qfe.start_engine_install = lambda *a, **k: m1_starts.append(1)
+        m1_msg7 = ""
+        try:
+            qfe.resolve_so_path()
+        except RuntimeError as exc:
+            m1_msg7 = str(exc)
+        m1_a07_fails = (len(m1_starts) > 0 and "It is being re-downloaded" in m1_msg7)
+    rel_m1c = Release("0.0.14")
+    with Env(rel_m1c, sm=89) as env:
+        qfe.install_engine(0)
+        os.environ[qfe._ENV_AUTO_UPDATE] = "0"
+        qfe._auto_update_enabled = lambda: True
+        m1_starts8 = []
+        qfe.start_engine_install = lambda *a, **k: m1_starts8.append(1)
+        qfe._engine_load_failed(env.path("0.0.14-sm89-cu13", HOSTS[13]), OSError("fail"))
+        m1_a08_fails = (env.marker() is None and len(m1_starts8) > 0
+                        and os.path.exists(env.path("0.0.14-sm89-cu13", qfe._ENGINE_REINSTALLED)))
+    check("A11 (M-A1) mutant _auto_update_enabled=True turns A02/A07/A08 RED",
+          m1_a02_fails and m1_a07_fails and m1_a08_fails,
+          (m1_a02_fails, m1_a07_fails, m1_a08_fails))
+
+    # Helper to build real-source mutated function from qf_engine.py executed against qfe.__dict__
+    with open(os.path.join(_PLUGIN, "qf_engine.py"), encoding="utf-8") as _sf:
+        _qfe_src = _sf.read()
+
+    def _compile_qfe_func_mutant(func_name, transform):
+        tree = _ast.parse(_qfe_src)
+        fn_node = next(n for n in tree.body if isinstance(n, _ast.FunctionDef) and n.name == func_name)
+        seg = _ast.get_source_segment(_qfe_src, fn_node)
+        mut_seg = transform(seg)
+        assert mut_seg != seg, f"mutant transform did not modify {func_name}"
+        ns = qfe.__dict__
+        local_ns = {}
+        exec(compile(mut_seg, f"<mutant:{func_name}>", "exec"), ns, local_ns)
+        return local_ns[func_name]
+
+    # A12 (M-A2): mutants on resolve_so_path tamper branch (drop guard / drop offline_corrupt status reset)
+    mut_r_noguard = _compile_qfe_func_mutant(
+        "resolve_so_path",
+        lambda s: s.replace("if _auto_update_enabled():", "if True:"),
+    )
+
+    def _drop_offline_corrupt_call(seg):
+        t = _ast.parse(seg)
+        fn = t.body[0]
+
+        class _DropStatus(_ast.NodeTransformer):
+            def __init__(self):
+                self.dropped = False
+
+            def visit_Expr(self, node):
+                if (isinstance(node.value, _ast.Call)
+                        and isinstance(node.value.func, _ast.Name)
+                        and node.value.func.id == "_engine_status"
+                        and node.value.args
+                        and isinstance(node.value.args[0], _ast.Constant)
+                        and node.value.args[0].value == "offline_corrupt"):
+                    self.dropped = True
+                    return _ast.Pass()
+                return node
+
+        tr = _DropStatus()
+        tr.visit(fn)
+        assert tr.dropped, "did not find _engine_status('offline_corrupt', ...) in resolve_so_path"
+        _ast.fix_missing_locations(t)
+        return _ast.unparse(t)
+
+    mut_r_nostatus = _compile_qfe_func_mutant("resolve_so_path", _drop_offline_corrupt_call)
+    m2a_res = _run_a07_scenario(mut_r_noguard)
+    m2b_res = _run_a07_scenario(mut_r_nostatus)
+    check("A12 (M-A2) resolve_so_path mutants (drop guard / drop offline_corrupt reset) turn A07 RED",
+          (not _a07_passes(m2a_res)) and m2a_res["starts"] > 0
+          and (not _a07_passes(m2b_res)) and ("using installed engine" in m2b_res["msg2"]),
+          (m2a_res["starts"], m2b_res["msg2"][:120]))
+
+    # A13 (M-A3): independent mutant removing `if not _auto_update_enabled():` in _engine_load_failed
+    def _drop_load_failed_guard(seg):
+        t = _ast.parse(seg)
+        fn = t.body[0]
+        new_body = []
+        dropped = False
+        for stmt in fn.body:
+            if (isinstance(stmt, _ast.If)
+                    and isinstance(stmt.test, _ast.UnaryOp)
+                    and isinstance(stmt.test.op, _ast.Not)
+                    and isinstance(stmt.test.operand, _ast.Call)
+                    and isinstance(stmt.test.operand.func, _ast.Name)
+                    and stmt.test.operand.func.id == "_auto_update_enabled"):
+                dropped = True
+                continue
+            new_body.append(stmt)
+        assert dropped, "did not find `if not _auto_update_enabled():` in _engine_load_failed"
+        fn.body = new_body
+        _ast.fix_missing_locations(t)
+        return _ast.unparse(t)
+
+    mut_lf = _compile_qfe_func_mutant("_engine_load_failed", _drop_load_failed_guard)
+    m3_res = _run_a08_scenario(mut_lf)
+    check("A13 (M-A3) _engine_load_failed mutant (drop offline guard) turns A08 RED",
+          (not _a08_passes(m3_res)) and m3_res["marker"] is None
+          and m3_res["reinstalled"] and m3_res["starts"] > 0,
+          m3_res)
 
     print("ENGINE_INSTALL:", "PASS" if bad == 0 else f"FAIL ({bad} wrong)")
     return 1 if bad else 0

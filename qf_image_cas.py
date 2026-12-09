@@ -1,4 +1,4 @@
-"""Transparent post-decode AMD FidelityFX Contrast-Adaptive Sharpening (CAS) for MiniMax-H3 video."""
+"""Transparent post-decode contrast-adaptive sharpening for MiniMax-H3 video."""
 
 import functools
 import logging
@@ -175,7 +175,7 @@ def _soft_empty_cache():
 
 
 def _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod):
-    """Run finiteness validation and Rec.709 luma-only 5-tap cross FidelityFX CAS with smoothstep coring."""
+    """Run finiteness validation and adaptive contrast sharpening on a frame chunk."""
     x = chunk.to(device=compute_dev, dtype=torch_mod.float32, copy=True)
     chunk_fin = torch_mod.isfinite(x).all()
     if getattr(_CAS_DEFERRED_FINITE, "active", False) and getattr(compute_dev, "type", "cpu") != "cpu":
@@ -227,7 +227,7 @@ def _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod)
 
 
 def apply_image_cas(images, strength=CAS_STRENGTH_DEFAULT, chunk_frames=None):
-    """Apply chunked 5-tap cross AMD FidelityFX CAS to ComfyUI [B, H, W, 3] images."""
+    """Apply chunked post-decode contrast-adaptive sharpening to ComfyUI [B, H, W, 3] images."""
     s = validate_cas_strength(strength)
     if s == 0.0:
         validate_cas_images(images, chunk_frames=chunk_frames)

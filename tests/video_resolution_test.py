@@ -6,7 +6,7 @@ exact target dimensions.
 Covers Design §4 U01-U17 and M01-M07 + M09 (M08 lives in example_workflows_contract_test.py).
 
 Run:
-  COMFY_ROOT=/media/jonathan/Data/ComfyUI CUDA_VISIBLE_DEVICES="" python3 tests/video_resolution_test.py
+  COMFY_ROOT=/path/to/ComfyUI CUDA_VISIBLE_DEVICES="" python3 tests/video_resolution_test.py
 """
 import asyncio
 import importlib.util

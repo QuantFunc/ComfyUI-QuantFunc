@@ -5,7 +5,7 @@ and mutation tests for qf_image_cas.py.
 100% CPU-only (mocked CUDA device for offload/OOM arms), zero SKIP.
 
 Run:
-  CUDA_VISIBLE_DEVICES="" COMFY_ROOT=/media/jonathan/Data/ComfyUI python3 tests/image_cas_test.py -v
+  CUDA_VISIBLE_DEVICES="" COMFY_ROOT=/path/to/ComfyUI python3 tests/image_cas_test.py -v
 """
 
 from contextlib import contextmanager
@@ -930,7 +930,7 @@ class TestImageCASTransparentHook(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     nodes.VAEDecodeTiled().decode(h3_inf, samples_neural, tile_size=512)
 
-                # 3. Classic / plain samples apply Luma-Coring CAS at CAS_STRENGTH_DEFAULT
+                # 3. Classic / plain samples apply post-decode sharpening at CAS_STRENGTH_DEFAULT
                 for s_dict in (samples_plain, samples_classic):
                     (out_c,) = nodes.VAEDecode().decode(h3_vae, s_dict)
                     self.assertLess(float((out_c - ref_default).abs().max().item()), 1e-6)

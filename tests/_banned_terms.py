@@ -1,4 +1,4 @@
-"""Terms the shipped plugin must never carry, shared by its death rules (user 2026-09-19 rule, reaffirmed 2026-09-25: the plugin
+"""Terms the shipped plugin must never carry, shared by its hygiene tests (the plugin
 layer shows no implementation detail — nobody reading the plugin's files may learn how the engine gets faster). Every term is
 stored as the SHA-256 of its lowercase form, so this file and the tests that use it never spell one out.
 

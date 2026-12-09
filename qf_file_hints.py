@@ -30,7 +30,7 @@ _SUPPORTED_QUANT_FORMATS = frozenset({
 _CONVROT_MIXED_FMT_HASH = "05fd57d66f96f870e282f42a00df88f472c07531ff92984aedcc9b8fcc0e5e75"
 _SUPPORTED_CONVROT_LINEAR_DTYPES = frozenset({"int8", "int4"})
 _QUANT_INT_DTYPES = frozenset({"I8", "U8"})
-_SVDQ_SCALE_SUFFIXES = (".wscales", ".wcscales", ".wtscale")
+_INT4_SCALE_SUFFIXES = (".wscales", ".wcscales", ".wtscale")
 _GPTQ_AWQ_FORBIDDEN_SUFFIXES = (".qzeros", ".g_idx")
 _FP8_DTYPES = frozenset({"F8_E4M3", "F8_E5M2"})
 _DENSE_FLOAT_DTYPES = frozenset({"BF16", "F16", "F32", "F64"})
@@ -65,7 +65,7 @@ def name_matches_hints(path, patterns):
 
 
 def _strip_ckpt_prefix(key):
-    """Strip leading wrapper prefix once, longest-first (mirrors C++ ckpt_prefix.h)."""
+    """Strip leading wrapper prefix once, longest-first."""
     for pfx in _STRIP_CKPT_PREFIXES:
         if key.startswith(pfx):
             return key[len(pfx):]
@@ -275,9 +275,9 @@ def _check_canonical_weight_format(fh, hdr, data_start, file_size, tensors):
             if not isinstance(info, dict) or info.get("dtype") not in _QUANT_INT_DTYPES
         })
         if bad_qw:
-            raise ValueError(f"unsupported qweight dtype(s) {bad_qw} (expected QuantFunc SVDQ I8/U8)")
-        if not any(k.endswith(_SVDQ_SCALE_SUFFIXES) for k in tensors):
-            raise ValueError("qweight checkpoint lacks QuantFunc SVDQ scale tensors (.wscales/.wcscales/.wtscale)")
+            raise ValueError(f"unsupported qweight dtype(s) {bad_qw} (expected QuantFunc INT4 I8/U8)")
+        if not any(k.endswith(_INT4_SCALE_SUFFIXES) for k in tensors):
+            raise ValueError("qweight checkpoint lacks required QuantFunc INT4 scale tensors")
         has_valid_qweight = True
 
     has_valid_comfy_quant = False
@@ -344,7 +344,7 @@ def _check_canonical_weight_format(fh, hdr, data_start, file_size, tensors):
         raise ValueError(
             f"unquantized/dense checkpoint weights (dtypes {weight_dtypes}) are not supported"
         )
-    raise ValueError("checkpoint lacks canonical QuantFunc / ConvRot / SVDQ quantization metadata or tensors")
+    raise ValueError("checkpoint lacks canonical QuantFunc / ConvRot / INT4 quantization metadata or tensors")
 
 
 def verify_checkpoint_header_for_family(

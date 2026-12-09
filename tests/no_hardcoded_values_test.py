@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""No written-down model or graph facts in the plugin (user 2026-09-28 「不能有任何写死逻辑」).
+"""No written-down model or graph facts in the plugin.
 
 A value that describes the model (a latent scale, a channel count, a frame grid, a frame rate, a sampling shift) comes
 from where ComfyUI keeps it: the graph's tensors, the model's comfy config (latent_format, model_sampling), ComfyUI's own
@@ -74,7 +74,7 @@ ALLOWED = {
     ("qf_file_hints.py", "_MAX_COMFY_QUANT_PAYLOAD_BYTES"): "upper bound on per-tensor .comfy_quant JSON payload read (input validation)",
     ("qf_log_level.py", "LOG_LEVELS"): "the engine's log scale for qf_set_log_level (C API), not a model fact",
     ("qf_modelpatcher.py", "_KNO_CTX_KEY"): "sentinel context key (no conditioning), not a model value",
-    ("qf_modelpatcher.py", "_CAT_KEEP_DEFAULT"): "QualityLaw PC Engine default session ratio (quality_enhance=False)",
+    ("qf_modelpatcher.py", "_CAT_KEEP_DEFAULT"): "default session quality ratio (quality_enhance=False)",
     ("qf_modelpatcher.py", "_OUTER_SAMPLE_LATENT_SHAPES_ARG"): "ComfyUI OUTER_SAMPLE positional argument index",
     ("qf_modelpatcher.py", "_BUSY_BEGIN_RETRY_S"): "short retry sleep when a previous session is draining",
     ("qf_modelpatcher.py", "_LORA_DRAIN_RETRY_S"): "short retry sleep when draining an open session before LoRA swap",
@@ -87,7 +87,7 @@ ALLOWED = {
     ("qf_modelpatcher.py", "_QF_COMFY_SIDE_ITEMSIZE"): "estimate of ComfyUI's own sampler buffers (vram_ledger_test pins it)",
     ("qf_modelpatcher.py", "_ST_HEADER_MAX_BYTES"): "upper bound on safetensors JSON header read (input validation at trust boundary)",
     ("qf_modelpatcher.py", "_STEP_REF_LATENT_NDIM"): "canonical 4-D reference latent rank [B, C, H, W] for QFImageSessionModel step_refs",
-    ("qf_qwenimage21_modelpatcher.py", "_CAT_KEEP_QI21"): "QualityLaw PC Engine QI-2.1 t2i single-cond ratio (edit/CFG>1/B>1 stay 1.0)",
+    ("qf_qwenimage21_modelpatcher.py", "_CAT_KEEP_QI21"): "QI-2.1 t2i single-cond default quality ratio (edit/CFG>1/B>1 stay 1.0)",
     **{("qf_ltx_modelpatcher.py", n): "refusal only: the LTX-2 audio lane's input layout as comfy's LTXAVModel writes "
        "it; the engine checks the packed width but not the split, data shapes come from the latent"
        for n in ("_LTXAV_AUDIO_CH", "_LTXAV_AUDIO_MEL")},
@@ -95,8 +95,8 @@ ALLOWED = {
     ("qf_ltx_modelpatcher.py", "_AUDIO_LATENT_NDIM"): "4-D audio latent tensor rank [B,C,L,F]",
     ("qf_ltx_modelpatcher.py", "_REF_AUDIO_MAX_NUMEL"): "upper bound on reference audio token buffer (input validation)",
     ("qf_ltx_modelpatcher.py", "_ST_HEADER_MAX_BYTES"): "upper bound on safetensors JSON header read (input validation)",
-    ("qf_sol.py", "min_tokens"): "UI/protocol default for Sol sparse-attention options (not a model fact)",
-    ("qf_sol.py", "_SHORT_SCHEDULE_MAX_STEPS"): "short-schedule step threshold for Sol plan_interval=1 policy",
+    ("qf_sol.py", "min_tokens"): "UI/protocol default for sparse-attention options (not a model fact)",
+    ("qf_sol.py", "_SHORT_SCHEDULE_MAX_STEPS"): "short-schedule step threshold for sparse-attention plan_interval=1 policy",
     ("qf_sol.py", "_MIN_SPARSE_STEPS_BEFORE_TAIL"): "minimum dense-head + sparse-body steps before adding a dense tail step",
     ("qf_video_resolution.py", "ASPECT_RATIO_SPECS"): "UI aspect-ratio dropdown labels and canonical ratio pairs (not a model fact)",
     ("qf_video_resolution.py", "RESOLUTION_TIER_PIXELS"): "UI constant-area resolution tier pixel targets (320p/480p/720p/768p/1080p, not a model fact)",
@@ -119,9 +119,9 @@ ALLOWED = {
     ("qf_image_cas.py", "CAS_CHUNK_FRAMES"): "frame chunk size for bounded-memory CAS post-processing (host/VRAM policy)",
     ("qf_image_cas.py", "_CAS_VRAM_HEADROOM_MIN_BYTES"): "minimum VRAM headroom reserve before adaptive CAS batch sizing (host VRAM policy)",
     ("qf_image_cas.py", "_CAS_VRAM_BUDGET_FRAC"): "usable free-VRAM safety fraction for adaptive CAS batch planning (host VRAM policy)",
-    ("qf_image_cas.py", "_CAS_WORK_FP32_CHANNELS"): "peak simultaneous FP32 scratch channel equivalents per pixel in 5-tap CAS (algorithmic memory bound)",
-    ("qf_image_cas.py", "_CAS_PEAK"): "AMD FidelityFX CAS sharpening peak kernel coefficient (-1/8, algorithm constant)",
-    ("qf_image_cas.py", "_CAS_EPS"): "numerical stability floor in AMD FidelityFX CAS denominator (algorithm constant)",
+    ("qf_image_cas.py", "_CAS_WORK_FP32_CHANNELS"): "peak simultaneous FP32 scratch channel equivalents per pixel in post-decode sharpening (algorithmic memory bound)",
+    ("qf_image_cas.py", "_CAS_PEAK"): "post-decode sharpening peak kernel coefficient (algorithm constant)",
+    ("qf_image_cas.py", "_CAS_EPS"): "numerical stability floor in post-decode sharpening denominator (algorithm constant)",
     ("qf_h3_vae.py", "_MAX_SAFETENSORS_HEADER_BYTES"): "upper bound on safetensors JSON header read (input validation at trust boundary)",
     ("qf_h3_vae.py", "_MAX_COMFY_QUANT_BYTES"): "upper bound on .comfy_quant JSON tensor payload read (input validation at trust boundary)",
     ("qf_h3_vae.py", "_MAX_VRAM_BUDGET_MB"): "upper bound on VAE vram_budget_mb option matching C++ uint64 byte conversion limit (input validation)",
@@ -135,11 +135,11 @@ ALLOWED = {
     ("qf_h3_vae.py", "_VRAM_HEADROOM_MAX_BYTES"): "maximum VRAM headroom reserve before adaptive chunk sizing (host VRAM policy)",
     ("qf_h3_vae.py", "_VRAM_BUDGET_FRAC"): "usable free-VRAM safety fraction for adaptive batch planning (host VRAM policy)",
     ("qf_h3_vae.py", "_SPATIAL_OVERLAP_LATENT_DEFAULT"): "default spatial overlap in latent cells for OOM tiling fallback (tiling policy)",
-    ("qf_image_cas.py", "_CAS_LUMA_R"): "ITU-R BT.709 red luminance coefficient for luma-only CAS (color-space standard)",
-    ("qf_image_cas.py", "_CAS_LUMA_G"): "ITU-R BT.709 green luminance coefficient for luma-only CAS (color-space standard)",
-    ("qf_image_cas.py", "_CAS_LUMA_B"): "ITU-R BT.709 blue luminance coefficient for luma-only CAS (color-space standard)",
-    ("qf_image_cas.py", "_CAS_CORING_LO"): "lower local-contrast coring threshold for smoothstep skin-noise suppression in CAS",
-    ("qf_image_cas.py", "_CAS_CORING_HI"): "upper local-contrast coring threshold for smoothstep full-edge sharpening in CAS",
+    ("qf_image_cas.py", "_CAS_LUMA_R"): "ITU-R BT.709 red luminance coefficient for post-decode sharpening (color-space standard)",
+    ("qf_image_cas.py", "_CAS_LUMA_G"): "ITU-R BT.709 green luminance coefficient for post-decode sharpening (color-space standard)",
+    ("qf_image_cas.py", "_CAS_LUMA_B"): "ITU-R BT.709 blue luminance coefficient for post-decode sharpening (color-space standard)",
+    ("qf_image_cas.py", "_CAS_CORING_LO"): "lower local-contrast threshold for noise suppression in post-decode sharpening",
+    ("qf_image_cas.py", "_CAS_CORING_HI"): "upper local-contrast threshold for full-edge sharpening in post-decode sharpening",
     ("qf_h3_image_modelpatcher.py", "_PDD_CONFIG_MAX_BYTES"): "upper bound on checkpoint metadata JSON config read (input validation at trust boundary)",
     ("qf_h3_image_modelpatcher.py", "_PDD_MAX_STEPS"): "upper bound on validated PDD head bank steps (input validation at trust boundary)",
     ("qf_h3_image_modelpatcher.py", "_MIN_SIGMAS_LEN"): "minimum schedule length (start and end sigma) in C-API sample_sigmas validation",

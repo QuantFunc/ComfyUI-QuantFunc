@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Death-rule for the seq-219 / #B3 cfg_context_key contract (src/gemm/lighting/CLAUDE.md #B3).
+"""Contract test for the cfg_context_key assignment invariants.
 
-The engine keys its per-step caches off the ABI cfg_context_key, including a STATEFUL one (fbcache_). The key must
-be (a) DISTINCT per distinct conditioning (else a cache emits one branch's text for another — the seq-219 defect,
-a 0/1 role index colliding two DIFFERENT-content conds a stock ConditioningCombine puts in one bucket);
-(b) DISTINCT per branch even for IDENTICAL content (else the STATEFUL fbcache_ slot is shared → #B3, why a
+The engine keys its per-step caches off the ABI cfg_context_key, including a stateful per-branch step cache. The key must
+be (a) DISTINCT per distinct conditioning (else a cache emits one branch's text for another — a
+0/1 role index colliding two DIFFERENT-content conds a stock ConditioningCombine puts in one bucket);
+(b) DISTINCT per branch even for IDENTICAL content (else a stateful cache slot is shared, which is why a
 CONTENT HASH is forbidden); and (c) STABLE for a conditioning across steps INCLUDING under a within-generation
 COMPOSITION CHANGE (ConditioningSetTimestepRange drops a cond mid-run → a POSITION-derived key renumbers the
 survivors → a later step HITs an earlier step's DIFFERENT-branch cached state = stale wrong reuse, since the
@@ -12,15 +12,15 @@ caches don't re-verify content on a hit).
 
 The production key is `_CtxKeyAssigner`: it maps comfy's per-conditioning UUID (`transformer_options["uuids"]
 [i]`, a fresh uuid4 per entry, stable across steps, position-independent) to a small NON-ZERO int; and when
-comfy exposes NO uuid it returns 0 = the engine's kNoCtxKey sentinel, which DISABLES all three caches and
-recomputes bit-exact (WanTransformerLighting.cpp `have_ctx_key`) — the sanctioned safe degradation, never a
+comfy exposes NO uuid it returns 0 = the engine's kNoCtxKey sentinel, which DISABLES all step caches and
+recomputes bit-exact — the sanctioned safe degradation, never a
 poisonable position-derived reuse.
 
 Self-contained + mutation-sensitive on the PRODUCTION `_CtxKeyAssigner` (AST-extracted — pure Python, no
 comfy import, runs under a box torch ABI break). Inline mutants make each arm discriminate:
   • `_PosOnlyMutant` (the REJECTED positional scheme) SHIFTS a survivor's key on a drop → proving both why
     the uuid is needed (arm 3) and why the fallback must be 0, not positional (arm 5);
-  • `_ConstMutant` (one key for all) FAILS seq-219 (arm 1).
+  • `_ConstMutant` (one key for all) FAILS distinct-conditioning separation (arm 1).
 The stock ConditioningCombine reachability arm runs with comfy and SKIPs (not fails) otherwise.
 
 Run: python3 cfg_context_key_collision_test.py   (exit 0 = pass/skip; exit 1 = the contract is broken)
@@ -125,17 +125,18 @@ def _drive_pos(mutant, steps):
 
 
 def _find_comfy_root():
-    cands = [os.environ.get("COMFY_ROOT", ""),
-             os.path.dirname(os.path.dirname(os.path.dirname(_HERE))),
-             "/root/qf-comfy-nat/ComfyUI", "/media/jonathan/Data/ComfyUI"]
-    for c in cands:
-        if c and os.path.isfile(os.path.join(c, "nodes.py")):
-            return c
-    p = os.getcwd()
-    for _ in range(6):
-        if os.path.isfile(os.path.join(p, "nodes.py")):
-            return p
-        p = os.path.dirname(p)
+    env_root = os.environ.get("COMFY_ROOT", "").strip()
+    if env_root and os.path.isfile(os.path.join(env_root, "nodes.py")):
+        return env_root
+    for start in (_HERE, os.getcwd()):
+        p = os.path.abspath(start)
+        for _ in range(6):
+            if os.path.isfile(os.path.join(p, "nodes.py")):
+                return p
+            parent = os.path.dirname(p)
+            if parent == p:
+                break
+            p = parent
     return None
 
 
@@ -220,16 +221,9 @@ def main():
 
     # ★ F1 PREMISE GUARD (behavioral, NOT a source-scan): the M5 non-affine OUT-OF-SCOPE judgment relies on the
     #   per-uuid key derivation being an UNBOUNDED ORDINAL — distinct uuids -> distinct, strictly-ordinal keys — so
-    #   the engine's CtxCacheKey-keyed step cache never COLLIDES two distinct conds. Premise home (pinned):
-    #   PLUGIN assigner qf_modelpatcher.py:133 · ENGINE cache src/gemm/lighting/lighting_step_cache.h:86-107 ·
-    #   consumers WanTransformerLighting.h:227/450/469. If a future fixed-width/modulo key broke it, M5's scope
-    #   would SILENTLY EXPIRE — so drive the PRODUCTION assigner with K=512 distinct uuids + assert distinct+ordinal.
-    #   (The ENGINE-side cache-collision half is guarded, ctest-registered, by QuantFunc
-    #   tests/cpp/test_step_cache_key.cpp — but at K=64 there (see its line 126, `for (i = 1; i <= 64; ...)`), NOT
-    #   512: that is 8x the engine's own count-8 bound, yet a modulo/fixed-width period in [64, 512) ESCAPES the
-    #   ENGINE ctest and is caught only by THIS plugin K=512 guard. Bumping that engine K 64->512 is the OPEN
-    #   ledgered residual `engine-step-cache-ctest-k64-below-modulo-periods`, deferred to the next test-enabled
-    #   main-repo build. Do NOT read this as closed.)
+    #   the engine's step cache never COLLIDES two distinct conds. If a future fixed-width/modulo key broke it,
+    #   M5's scope would SILENTLY EXPIRE — so drive the PRODUCTION assigner with K=512 distinct uuids and assert
+    #   distinct + ordinal keys.
     _K = 512
     _pa = Assigner()
     _pk = [_pa.key(_uuidmod.uuid4()) for _ in range(_K)]
@@ -244,23 +238,23 @@ def main():
 
     uA, uB, uN = _uuidmod.uuid4(), _uuidmod.uuid4(), _uuidmod.uuid4()
 
-    # (1) seq-219 FIX: distinct conditionings in one bucket get DISTINCT non-zero keys.
+    # (1) DISTINCT CONDITIONINGS: distinct conditionings in one bucket get DISTINCT non-zero keys.
     prod = _drive(Assigner(), [[uA, uB, uN]])
     if len(set(prod[0].values())) == 3 and all(v != 0 for v in prod[0].values()):
-        print(f"  [OK ] seq-219: distinct conditionings -> DISTINCT non-zero keys ({prod[0]})")
+        print(f"  [OK ] distinct-conds: distinct conditionings -> DISTINCT non-zero keys ({prod[0]})")
     else:
-        print(f"  [FAIL] seq-219: a collision/zero ({prod[0]}) -> fix broken"); bad += 1
+        print(f"  [FAIL] distinct-conds: a collision/zero ({prod[0]}) -> fix broken"); bad += 1
     m = [_ConstMutant().key(u) for u in (uA, uB, uN)]
     if len(set(m)) == 1:
         print("  [OK ] mutation: a constant/role-index key COLLIDES them (the defect the uuid fixes)")
     else:
         print("  [FAIL] the constant mutant did not collide"); bad += 1
 
-    # (2) #B3: content-INDEPENDENT — distinct entries (even identical CONTENT) get distinct keys.
+    # (2) CONTENT-INDEPENDENT: distinct entries (even identical CONTENT) get distinct keys.
     if prod[0][uA] != prod[0][uB]:
-        print("  [OK ] #B3: distinct-uuid entries get distinct keys regardless of content -> no shared fbcache_ slot")
+        print("  [OK ] content-independent: distinct-uuid entries get distinct keys regardless of content -> no shared cache slot")
     else:
-        print("  [FAIL] #B3: two distinct entries collided"); bad += 1
+        print("  [FAIL] content-independent: two distinct entries collided"); bad += 1
 
     # (3) COMPOSITION-CHANGE STABILITY (uuid path): a cond is DROPPED mid-generation; survivors keep keys.
     prod2 = _drive(Assigner(), [[uA, uB, uN], [uB, uN]])
@@ -392,7 +386,7 @@ def main():
         #    DualCFGGuider — this reachability is DEMONSTRATED against comfy's own source by arm (10), not merely
         #    asserted here; the battery below then proves the DERIVATION is correct at that reached cou>=2) ->
         #    the M6 COLLAPSE+FORWARD+REVERSED battery below (a single M6 forward probe
-        #    false-greened a reversed mutant -- self-CR Reviewer B -- so cou>=2 needs the SAME 3-arm battery as
+        #    false-greened a reversed mutant, so cou>=2 needs the SAME 3-arm battery as
         #    cond/uncond); the denoise step_index (in-scope at the derivation site, so a `key((cuid,step))` is
         #    reachable) -> M7 below. So the FULL enumeration of key-forming inputs the arms close is
         #    uuid / position / role / length / cou>=2 / step_index.)
@@ -434,7 +428,7 @@ def main():
         # A-uncond) SAME-ROLE COLLAPSE on the UNCOND side (the cou==1 mirror of arm A). Arm A only ever drives
         #     cou=[0,0], so a key that COLLAPSES two DISTINCT uncond entries — a role-index `cou[i]` (constant 1)
         #     or a constant-for-uncond `... else <const>` — is invisible to A/B1/B2/B3/B4. A ConditioningCombine on
-        #     the NEGATIVE prompt (mirror of seq-219's positive-side example) yields cou=[0,1,1]; the two DISTINCT
+        #     the NEGATIVE prompt (mirror of the positive-side combine example) yields cou=[0,1,1]; the two DISTINCT
         #     unconds MUST get DISTINCT keys. Real per-uuid: distinct; an uncond-collapse key: SAME -> CAUGHT.
         sAu = _CallSiteStub()
         _run_callsite(sAu, [uP, uX, uY], [0, 1, 1], 0)          # uP cond pos 0 (primes)
@@ -457,8 +451,8 @@ def main():
         #     DualCFGGuider (nodes_custom_sampler.py) produce cond_or_uncond values BEYOND {0,1} (samplers.py:300
         #     cond_or_uncond.append(o[1]) in lockstep with uuids.append(p.uuid)). Every (i,len,cou in {0,1}) arm
         #     above is INERT for a key that BRANCHES on cou>=2. The cou>=2 role-conditional family has the SAME
-        #     >=2 affine DOFs as cond/uncond, so it needs the FULL battery -- self-CR Reviewer B mechanically
-        #     FALSE-GREENED a single forward probe with a `cuid if cou[i]<2 else len-1-i` REVERSED mutant (the
+        #     >=2 affine DOFs as cond/uncond, so it needs the FULL battery — a single forward probe would
+        #     FALSE-GREEN a `cuid if cou[i]<2 else len-1-i` REVERSED mutant (the
         #     exact one-probe-per-class trap this file's cond/uncond A+B1+B2 math already closes):
         #       M6-COLLAPSE -- two DISTINCT cou=2 conds MUST get DISTINCT keys (a cou-role / `else <const>` key
         #                      COLLAPSES them; only per-uuid keeps them apart).
@@ -487,7 +481,7 @@ def main():
         m6r_1 = _run_callsite(sM6r, [uW, uX, uZ], [2, 0, 0], 0)   # uW cou=2 at pos 0 (len 3) -- len-1-i shifts 1->2
         okM6_reversed = (m6r_0 == m6r_1)
         okM6 = okM6_collapse and okM6_fwd and okM6_reversed
-        # M7) STEP-INDEX INDEPENDENCE (Finding #2): step_index (DenoiseStepParams.step_index, sigma-derived) is
+        # M7) STEP-INDEX INDEPENDENCE: step_index (DenoiseStepParams.step_index, sigma-derived) is
         #     IN SCOPE at the derivation site (the step params carry it) but is NOT a
         #     cfg_context_key input: the key is per-uuid + step-STABLE (the engine composes (ctx_key, step) itself;
         #     a step-VARYING ctx_key would defeat that step cache). A `key((cuid, step_index))` retrofit is REACHABLE
@@ -577,7 +571,7 @@ def main():
     if reach is None:
         print("  [SKIP] ConditioningCombine reachability (comfy/torch not importable here — run in a ComfyUI env)")
     elif reach == 2:
-        print("  [OK ] reachability: stock ConditioningCombine yields 2 entries in ONE bucket (seq-219 scenario is real)")
+        print("  [OK ] reachability: stock ConditioningCombine yields 2 entries in ONE bucket (multi-cond collision scenario is real)")
     else:
         print(f"  [FAIL] ConditioningCombine yielded {reach} entries, expected 2 (comfy API changed?)"); bad += 1
 

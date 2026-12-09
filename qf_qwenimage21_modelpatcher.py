@@ -1,6 +1,6 @@
 """qf_qwenimage21_modelpatcher -- Qwen-Image-2.1 (t2i + edit) family seam for QuantFunc PC Engine.
 
-Plugin-layer QualityLaw guard:
+Full-quality guard:
   - quality_enhance=True  -> ratio 1.0
   - quality_enhance=False -> ratio 0.85 ONLY when !has_refs && batch == 1 && single_cond_group;
     edit (reference images), CFG > 1, and batch > 1 ALWAYS emit 1.0.
@@ -81,7 +81,7 @@ class QFQwenImage21Model(qfmp.QFImageSessionModel, comfy.model_base.QwenImage21)
         # Note: ComfyUI's stock KSampler(cfg=1.0) calls extra_conds for both positive and negative
         # before skipping negative in sampling_function, so _run_cond_groups is 2 even for single-pass
         # CFG=1.0 T2I. Batched CFG>1 is caught here via batch/cond_or_uncond/uuids, and unbatched split
-        # CFG>1 is caught fail-closed by the engine's per-step multi-ctx_key guard before CAT warmup ends.
+        # CFG>1 is caught fail-closed by the engine's per-step multi-ctx_key guard before warmup ends.
         self._run_single_cond_group = (
             batch == 1
             and (cou is None or len(cou) <= 1)

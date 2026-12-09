@@ -3,7 +3,7 @@
 
 Run:
   CUDA_VISIBLE_DEVICES="" python3 tests/h3_flex_scheduler_test.py -v
-  COMFY_ROOT=/media/jonathan/Data/ComfyUI CUDA_VISIBLE_DEVICES="" python3 tests/h3_flex_scheduler_test.py -v
+  COMFY_ROOT=/path/to/ComfyUI CUDA_VISIBLE_DEVICES="" python3 tests/h3_flex_scheduler_test.py -v
 """
 
 import ast
@@ -325,18 +325,24 @@ class TestSchedules(unittest.TestCase):
                 self.assertGreater(seg[0].item(), seg[-1].item())
                 self.assertTrue(bool(torch.all(seg[:-1] > seg[1:])))
 
-        pika_src = Path("/media/jonathan/Data/code/Pika-H3-Flex/src")
-        if (pika_src / "pika_h3/core/schedules.py").is_file():
-            sys.path.insert(0, str(pika_src))
+        raw_ref = os.environ.get("H3_FLEX_REF_SRC", "").strip()
+        ref_src = Path(raw_ref) if raw_ref else None
+        if ref_src is not None and ref_src.is_dir():
+            sys.path.insert(0, str(ref_src))
             try:
-                from pika_h3.core.schedules import H3SigmaSchedule
+                import importlib as _imp
 
-                pika_ladder = H3SigmaSchedule(
-                    {"denoising_step_list": [1000, 750, 500, 250, 100, 40, 0]}
-                ).video_ladder
-                self.assertTrue(torch.equal(sig6, pika_ladder))
+                sched_ref_mod = _imp.import_module("schedules")
+                ref_cls = getattr(sched_ref_mod, "H3SigmaSchedule", None)
+                if ref_cls is not None:
+                    ref_ladder = ref_cls(
+                        {"denoising_step_list": [1000, 750, 500, 250, 100, 40, 0]}
+                    ).video_ladder
+                    self.assertTrue(torch.equal(sig6, ref_ladder))
+            except ImportError:
+                pass
             finally:
-                if sys.path and sys.path[0] == str(pika_src):
+                if sys.path and sys.path[0] == str(ref_src):
                     sys.path.pop(0)
 
         comfy_env = _maybe_get_comfy_env()

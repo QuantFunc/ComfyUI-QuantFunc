@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """EXECUTING behavioral test for QFLTXModel's engine-conditioning safety layer (the A' CR NO-GO fix).
 
-WHY THIS EXISTS (the self-CR regression/correctness NEEDS-EVIDENCE): reject_list_completeness.py proves the
+WHY THIS EXISTS: reject_list_completeness.py proves the
 reject-LIST is COMPLETE (a static textual scan of comfy's consumed keys vs the tuple), but nothing EXECUTED
 the ported methods — extra_conds / _derive_geometry (+ the scale_latent_inpaint inheritance) and the Interrupt session-clearing
 guard. "4/4 pass" read as if the safety layer was exercised when it was not. This file closes that: it drives
@@ -461,7 +461,7 @@ def _t_shared_interrupt_helper(src):
 
 
 def _t_scale_latent_inpaint(src):
-    """2026-08-22 wan-align pivot: the LTX seam INHERITS comfy's own LTXV.scale_latent_inpaint (model_base.py:
+    """The LTX seam INHERITS comfy's own LTXV.scale_latent_inpaint (model_base.py:
     `return latent_image` — the masked latent is blended OUTSIDE the model by KSamplerX0Inpaint; exact because
     the engine step is stateless in x) — the Inplace i2v route rides it, so the plugin must NOT override it
     (the old loud-fail override would break i2v). Positive control: the H3 seam still overrides it."""
@@ -472,7 +472,7 @@ def _t_scale_latent_inpaint(src):
             return False
     for cls in ("QFLTXModel", "QFLTXAVModel"):
         if overrides(src, cls):
-            print(f"  [FAIL] {cls} overrides scale_latent_inpaint (must be inherited since the 2026-08-22 pivot)"); return 1
+            print(f"  [FAIL] {cls} overrides scale_latent_inpaint (must be inherited)"); return 1
     if not overrides(open(_OTHER_FAMILY_SRCS["qf_h3_modelpatcher.py"], encoding="utf-8", errors="replace").read(), "QFH3Model"):
         print("  [FAIL] positive control: QFH3Model no longer overrides scale_latent_inpaint"); return 1
     print("  scale_latent_inpaint: OK (inherited by LTX/LTXAV, overridden by H3)"); return 0

@@ -958,7 +958,7 @@ class TestFamilies(unittest.TestCase):
                 [],
                 True,
             ),
-            # 8a. h3-video-vae Sol
+            # 8a. h3-video-vae standard
             (
                 "h3-video-vae",
                 "h3_vae_sol",
@@ -972,7 +972,7 @@ class TestFamilies(unittest.TestCase):
                 [],
                 False,
             ),
-            # 8b. h3-video-vae DWD
+            # 8b. h3-video-vae refiner-prefixed
             (
                 "h3-video-vae",
                 "h3_vae_dwd",
@@ -1034,7 +1034,7 @@ class TestArchContracts(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_krea2_diffusers_dwd_connectors_h3vae_and_family_override(self) -> None:
-        """T51: C3/C4/C5 + Round 2 arch & wrapper contracts across krea2/DWD/connectors/h3-vae/--family."""
+        """T51: C3/C4/C5 + Round 2 arch & wrapper contracts across krea2/refiner-prefixed/connectors/h3-vae/--family."""
         gen = torch.Generator().manual_seed(510)
 
         def w(r: int = 256, c: int = 512) -> tuple[str, tuple[int, ...], bytes]:
@@ -1055,7 +1055,7 @@ class TestArchContracts(unittest.TestCase):
         self.assertEqual(out_k["transformer_blocks.0.mlp.gate_proj.weight"].dtype, "BF16")
         self.assertNotIn("transformer_blocks.0.mlp.gate_proj.comfy_quant", out_k)
 
-        # 2. DWD h3-video-vae: legal 4 prefixes accepted, transformer. rejected(2), bare DWD model.diffusion_model. rejected(2)
+        # 2. Refiner-prefixed h3-video-vae: legal 4 prefixes accepted, transformer. rejected(2), bare model.diffusion_model. rejected(2)
         for pfx in ("", "dwd_pixel_refiner.", "model.diffusion_model.dwd_pixel_refiner.", "diffusion_model.dwd_pixel_refiner."):
             src_d = self.tmp / f"dwd_{len(pfx)}.safetensors"
             dst_d = self.tmp / f"dwd_{len(pfx)}_out.safetensors"
@@ -1070,7 +1070,7 @@ class TestArchContracts(unittest.TestCase):
                 "--device", "cpu", "--wrapper", "transformer."
             ])
             self.assertEqual(rc_bad, 2)
-        # Bare DWD with --wrapper model.diffusion_model. -> exit 2
+        # Bare refiner-prefixed with --wrapper model.diffusion_model. -> exit 2
         src_bare_dwd = self.tmp / "dwd_0.safetensors"
         rc_bare, _, _ = run_cli([
             "--in", str(src_bare_dwd), "--out", str(self.tmp / "bad_bare.safetensors"),
@@ -1102,7 +1102,7 @@ class TestArchContracts(unittest.TestCase):
         self.assertEqual(rc_auto, 0, err_s)
         self.assertEqual(json.loads(out_s)["output_wrapper"], "")
 
-        # Non-C++ standalone connector -> exit 3
+        # Non-native standalone connector -> exit 3
         src_noncpp = self.tmp / "conn_noncpp.safetensors"
         write_safetensors(src_noncpp, {
             "video_embeddings_connector.transformer_blocks.0.attn1.to_q.weight": w(),
@@ -1113,7 +1113,7 @@ class TestArchContracts(unittest.TestCase):
         self.assertEqual(rc_nc2, 3)
 
         # Main ltx2 DiT + canonical connector supports --wrapper model.diffusion_model.,
-        # and non-C++ *_embeddings_connector.transformer_blocks.* stays unquantized
+        # and non-native *_embeddings_connector.transformer_blocks.* stays unquantized
         src_ltx = self.tmp / "ltx_main_mix.safetensors"
         dst_ltx = self.tmp / "ltx_main_mix_out.safetensors"
         write_safetensors(src_ltx, {
@@ -1195,7 +1195,7 @@ class TestWrapper(unittest.TestCase):
 
     def test_wrapper_auto_strip_keep_and_h3_block_norm(self) -> None:
         """T14: diffusion_model./model. -> '', keep legal wrappers, strip, and H3 transformer_blocks -> blocks."""
-        # Non-C++ diffusion_model. -> stripped to "" under auto
+        # Non-native diffusion_model. -> stripped to "" under auto
         src_dm = self.tmp / "dm.safetensors"
         dst_dm = self.tmp / "dm_out.safetensors"
         write_safetensors(src_dm, make_krea2_dense_tensors(wrapper="diffusion_model."))
@@ -2710,7 +2710,7 @@ class TestCRCoverage(unittest.TestCase):
             self.assertEqual(run_cli(["--in", str(p), "--inspect"])[0], 4)
 
     def test_comfy_quant_and_qmeta_all_rejected_formats(self) -> None:
-        """T59: .comfy_quant & _quantization_metadata reject nvfp4, asym_w4a8, pure convrot mixed int4, mixed hash, unknown format."""
+        """T59: .comfy_quant & _quantization_metadata reject nvfp4, A8W4, pure convrot mixed int4, mixed hash, unknown format."""
         krea = make_krea2_dense_tensors(seed=59)
 
         rejected_rc3 = [
@@ -2764,7 +2764,7 @@ class TestCRCoverage(unittest.TestCase):
         def w(r: int = 256, c: int = 512) -> tuple[str, tuple[int, ...], bytes]:
             return pack_tensor(torch.randn((r, c), generator=gen) * 0.1, "BF16")
 
-        # 1. h3-video-vae DWD wrapper matrix (auto/strip/keep/explicit)
+        # 1. h3-video-vae refiner-prefixed wrapper matrix (auto/strip/keep/explicit)
         for bad_pfx in ("transformer.", "model."):
             p_dwd = write_safetensors(self.tmp / f"dwd_{bad_pfx}st", {
                 f"{bad_pfx}dwd_pixel_refiner.feature_expand.weight": w(),
@@ -2778,7 +2778,7 @@ class TestCRCoverage(unittest.TestCase):
             self.assertEqual(run_cli(["--in", str(p_dwd), "--inspect", "--wrapper", "model.diffusion_model."])[0], 0)
             self.assertEqual(run_cli(["--in", str(p_dwd), "--inspect", "--wrapper", "transformer."])[0], 2)
 
-        # 2. h3-video-vae Sol wrapper matrix
+        # 2. h3-video-vae standard wrapper matrix
         p_sol_bad = write_safetensors(self.tmp / "sol_mdm.safetensors", {
             "model.diffusion_model.decoder.x_embedder.weight": w(),
             "model.diffusion_model.decoder.blocks.0.attn.to_qkv.weight": w(),
@@ -2830,14 +2830,14 @@ class TestCRCoverage(unittest.TestCase):
             with self.assertRaises(qcc.DataIntegrityError, msg=bad_slot):
                 qcc.self_check_output_header(str(p_sc), "h3-video-vae")
 
-        # Valid DWD with diffusion_model.dwd_pixel_refiner. passes self_check
+        # Valid refiner-prefixed with diffusion_model.dwd_pixel_refiner. passes self_check
         p_sc_ok = write_safetensors(
             self.tmp / "sc_vae_dwd_ok.safetensors",
             make_canonical_int8_slot(w_f, "diffusion_model.dwd_pixel_refiner.blocks.0.attn.to_qkv"),
         )
         qcc.self_check_output_header(str(p_sc_ok), "h3-video-vae")
 
-        # self_check rejects wrapped short-alias connector and non-C++ quantized connector
+        # self_check rejects wrapped short-alias connector and non-native quantized connector
         for bad_conn_slot in (
             "model.diffusion_model.video_connector.transformer_1d_blocks.0.attn1.to_q",
             "video_embeddings_connector.transformer_blocks.0.attn1.to_q",

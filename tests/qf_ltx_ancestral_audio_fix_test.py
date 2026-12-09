@@ -9,7 +9,7 @@ tests-written-but-never-run trap run_plugin_tests.py exists to close). Covers:
       must normalise via Signature.bind and NOT double-bind eta ("multiple values for argument 'eta'");
   (3) non-QF-AV -> byte-unchanged;
   (4) the NO-ETA+ns branch -> SUBSTITUTES sample_euler (zeroing lcm/ddpm/er_sde's own noise integrator
-      degenerates — see the cluster dossier's measured A/B — so we run the proven euler trajectory);
+      degenerates — as measured in A/B validation — so we run the proven euler trajectory);
   (5) churn-only (heun/dpm_2/heunpp2: s_churn, NO eta, NO noise_sampler) -> s_churn=0 KEEPS its own
       2nd-order body, NOT euler-subbed (the iter3 over-substitution regression guard);
   (6) the _FORCE_EULER override -> a has_eta sampler MEASURED broken (dpm_2_ancestral) routes to euler-sub,

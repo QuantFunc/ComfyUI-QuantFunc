@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Windows end-to-end check of the engine installer (tests-07 dispatch 2026-09-24). NOT part of the suite (the suite
+"""Windows end-to-end check of the engine installer. NOT part of the suite (the suite
 runs *_test.py): it needs a Windows GPU box, the DLL builder's staged files and a ComfyUI with the QI-2.1 models.
 
-Nothing is uploaded anywhere (user ruling: no Windows files on ModelScope until the user says so). The staged release is
+Nothing is uploaded anywhere during this check. The staged release is
 served over LOCAL HTTPS on 127.0.0.1 with a throwaway CA made for this run (its private key never touches the disk when
 the `cryptography` package is there; with the openssl CLI it is deleted right after signing):
   stage   <out>/stage/version.json (the live version.json + a win32 "<version>" entry with "kernel_so": true),
@@ -16,7 +16,7 @@ the `cryptography` package is there; with the openssl CLI it is deleted right af
           prompt (the frontend's own graphToPrompt output), the engine DLL the ComfyUI process loaded, the image.
 
 Run with that ComfyUI's python, from anywhere; the plugin is the folder this file sits in (a FRESH copy: `git archive`
-of the plugin commit into ComfyUI\\custom_nodes\\ComfyUI-QuantFunc, no .dev_lib_lock, QF_NATIVE_SO_PATH unset):
+of the plugin commit into ComfyUI\\custom_nodes\\ComfyUI-QuantFunc, no local build lock, QF_NATIVE_SO_PATH unset):
   python tests\\windows_install_e2e.py --staged <dir with windows\\sets.json and windows\\<set>\\...> --comfy <ComfyUI>
          [--fixer-verify <the builder's verify.json>] [--xfm <QI-2.1 model file name>] [--out <dir>]
 Pre-flight without a GPU (any OS): --dry-run stubs torch / the GPU / the Windows platform and runs the stage, the TLS

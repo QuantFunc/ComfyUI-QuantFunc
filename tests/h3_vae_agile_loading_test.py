@@ -416,7 +416,7 @@ class TestComfyColdEstimate(_AgileBaseTestCase):
         self.assertEqual(len(lib.estimate_calls), 4)
 
         # 4. env QF_BACKEND & config changes
-        with mock.patch.dict(os.environ, {"QF_BACKEND": "cutlass_alt"}):
+        with mock.patch.dict(os.environ, {"QF_BACKEND": "alt_backend"}):
             _query()
             self.assertEqual(len(lib.estimate_calls), 5)
         for kw in (
@@ -763,7 +763,7 @@ class TestComfyLazyDecodeAndFallback(_AgileBaseTestCase):
         m_nat._qf.destroy()
 
         # 2. gs=64 comfy_quant & v2 fail in native and fall back lazily in auto;
-        #    36L decode_tiled preserves None tile args & writes output_buffer in-place
+        #    standard video VAE decode_tiled preserves None tile args & writes output_buffer in-place
         ckpt_36_gs64 = self._write_ckpt(
             "c11_36l_gs64.safetensors", arch="vit3d", num_layers=2, quant="int8_convrot", group_size=64, include_encoder=False
         )

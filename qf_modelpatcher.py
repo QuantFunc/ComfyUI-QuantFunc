@@ -41,7 +41,7 @@ LOADER_API_KEY = ContextVar("quantfunc_loader_api_key", default=None)
 # Symbolic kNoCtxKey: 0 disables engine step caches safely when ComfyUI provides no uuid.
 _KNO_CTX_KEY = 0
 
-# Plugin-layer QualityLaw default ratio for non-QI21 families (ltx25, minimax_h3, krea2) when quality_enhance=False.
+# Default session quality ratio for non-QI21 families (ltx25, minimax_h3, krea2) when quality_enhance=False.
 _CAT_KEEP_DEFAULT = 0.80
 
 # ComfyUI CFGGuider.outer_sample positional index for latent_shapes.
@@ -487,7 +487,7 @@ class QFSessionModelMixin:
     _SESSION_DIALS = ("_step_cache", "_block_cache", "_attn_backend", "_sol_tau", "_sol_options", "_video_enhance")
 
     def _effective_cat_ratio(self, quality_enhance):
-        """QualityLaw: True -> 1.0; False -> 0.80 default (QI21 overrides with edit/CFG/batch guard)."""
+        """Return quality ratio: 1.0 when quality_enhance=True, else default (QI21 overrides with edit/CFG/batch guard)."""
         return 1.0 if quality_enhance else _CAT_KEEP_DEFAULT
 
     def _cached_cpu_schedule(self, transformer_options):

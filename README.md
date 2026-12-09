@@ -12,6 +12,9 @@
 
 <p align="center">
   🌐 <a href="https://www.quantfunc.com/">Website</a> &nbsp;|&nbsp;
+  📘 <a href="https://www.quantfunc.com/docs/comfyui">Docs</a> &nbsp;|&nbsp;
+  🐍 <a href="https://www.quantfunc.com/docs/python-sdk">Python SDK</a> &nbsp;|&nbsp;
+  📊 <a href="https://www.quantfunc.com/methodology">Methodology</a> &nbsp;|&nbsp;
   🤗 <a href="https://huggingface.co/QuantFunc">Hugging Face</a> &nbsp;|&nbsp;
   🤖 <a href="https://www.modelscope.cn/profile/QuantFunc">ModelScope</a> &nbsp;|&nbsp;
   💬 <a href="#wechat">WeChat (微信)</a> &nbsp;|&nbsp;
@@ -162,20 +165,20 @@ Same `640×640`, 73-frame, 4-step DiT warm steady-state latency & `cudaMemGetInf
 ### 3. 4-Platform Quantized GEMM (`17 / 17` Wins vs Stock ComfyUI)
 
 > **Takeaway — Native Kernels Win Every GPU & Precision:**
-> **QuantFunc INT4 (`r128`)** sweeps **36/36 shapes (`1.30×–1.43×`, up to `1,008 TFLOPS`)**; official `INT8`, `A8W4`, and native SM120 `NVFP4` (`1.36×` / **`1,421 TFLOPS`**) also beat `comfy-kitchen 0.2.40` across all 4 GPUs.
+> **QuantFunc INT4** sweeps **36/36 shapes (`1.30×–1.43×`, up to `1,008 TFLOPS`)**; official `INT8`, `A8W4`, and native SM120 `NVFP4` (`1.36×` / **`1,421 TFLOPS`**) also beat `comfy-kitchen 0.2.40` across all 4 GPUs.
 
 <p align="center">
   <img src="assets/fig_4sm_gemm_vs_comfyui.png" width="100%" alt="4-Platform Quantized GEMM Benchmark vs Stock ComfyUI">
 </p>
 
-9 production DiT linear shapes, 64 MiB L2 flush, median CUDA-event latency (`QuantFunc INT4 r128` vs ComfyUI `INT8 ConvRot`):
+9 production DiT linear shapes, 64 MiB L2 flush, median CUDA-event latency (`QuantFunc INT4` vs ComfyUI `INT8 ConvRot`):
 
 <table width="100%">
   <thead>
     <tr>
       <th align="left" width="185">GPU Platform</th>
       <th align="right" width="185">ComfyUI <code>INT8</code></th>
-      <th align="right" width="170"><b>QF <code>INT4 (r128)</code></b></th>
+      <th align="right" width="170"><b>QF <code>INT4</code></b></th>
       <th align="right" width="145">QF <code>INT8</code></th>
       <th align="right" width="170">QF <code>A8W4</code> <i>(Mix / Asym)</i></th>
       <th align="right" width="145">QF <code>NVFP4</code></th>
@@ -415,12 +418,12 @@ Format detection is **100% automatic** from `.safetensors` metadata — drop any
     <tr>
       <td align="left"><b>Engine auto-install / startup check</b></td>
       <td align="left">Background check <i>(falls back offline)</i></td>
-      <td align="left">Auditable Python check against static <code>version.json</code> (no API key/telemetry). Silently uses installed local engine when offline; disable via <code>bin/<os>/.dev_lib_lock</code> or <code>QF_NATIVE_SO_PATH</code>.</td>
+      <td align="left">Auditable Python check against static <code>version.json</code> (no API key/telemetry). Silently uses installed local engine when offline; disable via <code>QF_AUTO_UPDATE=0</code> or <code>QF_NATIVE_SO_PATH</code>.</td>
     </tr>
   </tbody>
 </table>
 
-Full policy: [`docs/NETWORK.md`](docs/NETWORK.md) · Changelog: [`CHANGELOG.md`](CHANGELOG.md) · Terms: [`LICENSE`](LICENSE) · Security: [`SECURITY.md`](SECURITY.md)
+Full policy: [`docs/NETWORK.md`](docs/NETWORK.md) · Changelog: [`CHANGELOG.md`](CHANGELOG.md) · Terms: [`LICENSE`](LICENSE) / [Terms](https://www.quantfunc.com/terms) · [Privacy](https://www.quantfunc.com/privacy) · Security: [`SECURITY.md`](SECURITY.md)
 
 ---
 
@@ -442,7 +445,7 @@ Full policy: [`docs/NETWORK.md`](docs/NETWORK.md) · Changelog: [`CHANGELOG.md`]
 <details><summary>Earlier releases &amp; third-party attribution (see CHANGELOG.md)</summary>
   <ul>
     <li><strong>Engine 0.0.24 · Plugin 0.0.13:</strong> Native 4-SM support for official ComfyUI <code>INT8 ConvRot</code>, <code>A8W4</code> (Mixed &amp; Asymmetric), and SM120 <code>NVFP4</code> across 4 model families (<strong>1.09×–4.26×</strong> E2E, up to <strong>−11.0 GiB</strong> VRAM, <strong>17/17 GEMM</strong>, <strong>48/48 attention</strong>), <strong>100% offline with zero API key</strong>; verified <strong>6 GB+ low-VRAM streaming</strong> (<code>2.19–3.61 GiB</code> across Qwen-Image-2.1 / Krea-2 / LTX-2.5 22B AV); backward compatible with Plugin <code>0.0.08</code>–<code>0.0.12</code> &amp; SDK <code>0.0.08</code>.</li>
-    <li><strong>Engine 0.0.23 · Plugin 0.0.12:</strong> Integrated native <code>QuantFuncH3LatentUpscale</code> (<code>LBH 2D v1</code> pure-latent upscaler + <code>two_stage_sharp</code>), transparent post-decode clarity restoration, and FP32 TimeEmbedder island.</li>
+    <li><strong>Engine 0.0.23 · Plugin 0.0.12:</strong> Integrated native <code>QuantFuncH3LatentUpscale</code> (<code>LBH 2D v1</code> pure-latent upscaler + <code>two_stage_sharp</code>), transparent post-decode clarity restoration, and improved timestep conditioning precision.</li>
     <li><strong>Plugin 0.0.11:</strong> Added <code>QuantFuncVideoResolution</code> &amp; <code>QuantFuncH3FlexScheduler</code> across all video workflows.</li>
     <li><strong>Plugin 0.0.10:</strong> Unified <code>sparse_attn</code> presets (<code>off</code> / <code>quality</code> / <code>balanced</code> / <code>fast</code>) across SM75–SM120.</li>
     <li><strong>Third-Party Attribution:</strong> <code>qf_h3_latent_upscaler.py</code> adapted from <a href="https://github.com/LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler">LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler</a> (MIT License, Copyright (c) 2026 LBH-123-AI); weights Apache-2.0.</li>
@@ -451,7 +454,7 @@ Full policy: [`docs/NETWORK.md`](docs/NETWORK.md) · Changelog: [`CHANGELOG.md`]
 
 ## Community
 
-[Discord](https://discord.gg/jCp9TpFWcn) · [Website](https://www.quantfunc.com/) · [License](https://www.modelscope.cn/models/QuantFunc/Plugin)
+[Discord](https://discord.gg/jCp9TpFWcn) · [Website](https://www.quantfunc.com/) · [Docs](https://www.quantfunc.com/docs/comfyui) · [Python SDK](https://www.quantfunc.com/docs/python-sdk) · [Methodology](https://www.quantfunc.com/methodology) · [Terms](https://www.quantfunc.com/terms) · [Privacy](https://www.quantfunc.com/privacy) · [License](https://www.modelscope.cn/models/QuantFunc/Plugin)
 
 <div align="center" id="wechat">
   <img src="assets/WeChat.jpg" width="220" alt="WeChat Group">

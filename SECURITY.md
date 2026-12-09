@@ -15,9 +15,7 @@ to expect in return.
 Please report security issues **privately** — do **not** open a public GitHub issue for a
 suspected vulnerability.
 
-- **Email:** `security@quantfunc.com`
-  *(⚠ PENDING MAINTAINER CONFIRMATION — confirm this is the real, monitored security
-  address before this policy is published/shipped.)*
+- **Email:** `quantfunc@myndeer.net`
 
 When reporting, please include:
 
@@ -45,11 +43,11 @@ with no sensitive details.
 **In scope** (we want to hear about these):
 
 - The plugin Python/JS wrapper in this repository (node layer, format adapters, the
-  **auto-updater** in `auto_update.py`, model loaders, web assets).
-- The engine's **network / authentication / key-map** path and the **auto-update download +
-  verify-before-replace** flow (authenticity, integrity, signature handling).
-- The model-obfuscation / key-map DRM handling.
-- Memory-safety or injection issues at the worker ↔ engine IPC boundary (`worker.py`) and at
+  **engine installer and update check** in `qf_engine.py`, model loaders, web assets).
+- The engine's **network / authentication / first-load metadata** path and the **engine
+  download + SHA-256 verify-before-replace** flow (authenticity, integrity, signature handling).
+- Credential handling and model integrity verification.
+- Memory-safety or injection issues at the plugin ↔ engine boundary and at
   any path/file handling (e.g. zip-slip, path traversal).
 - Any behavior that contradicts the network/privacy guarantees in `docs/NETWORK.md`.
 
@@ -77,6 +75,4 @@ proceeding and we will work with you.
 
 ---
 
-*This policy and the security contact will be finalized under the commercializing legal entity
-prior to publication. (⚠ PENDING MAINTAINER CONFIRMATION of the legal entity name + the
-`security@` address.)*
+*Published by **MYNDEER LLC** — see [Terms of Service](https://www.quantfunc.com/terms), [Privacy Policy](https://www.quantfunc.com/privacy), and [`docs/NETWORK.md`](docs/NETWORK.md).*

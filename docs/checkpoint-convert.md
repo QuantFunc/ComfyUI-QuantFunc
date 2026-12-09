@@ -22,13 +22,13 @@ A standalone single-file diagnostic and streaming converter for all 8 QuantFunc 
 | `--family` | 模型家族 / Model Family | 处理要点 / Notes |
 |---|---|---|
 | `krea2` | Krea-2 DiT（BFL/Comfy & Diffusers） | 仅量化 `blocks.*.attn.{wq,wk,wv,gate,wo}` & `mlp.{gate,up,down}`（或 Diffusers 对等槽位）；反量化并保留 `txtfusion.*`、`mlp.*_proj` 等稠密层 / Quantizes attention & MLP slots only; keeps `txtfusion.*` and `mlp.*_proj` dense |
-| `ltx2` | LTX-2.5 DiT（含内嵌 Connectors / w/ embedded Connectors） | 仅量化 `transformer_blocks.*` 与合法 C++ 路径连接器；自动保持非 C++ `*_embeddings_connector.transformer_blocks.*` 为稠密 / Quantizes `transformer_blocks.*` and C++ connector paths; skips non-C++ connector blocks |
+| `ltx2` | LTX-2.5 DiT（含内嵌 Connectors / w/ embedded Connectors） | 仅量化 `transformer_blocks.*` 与原生路径连接器；自动保持非原生 `*_embeddings_connector.transformer_blocks.*` 为稠密 / Quantizes `transformer_blocks.*` and native connector paths; skips non-native connector blocks |
 | `ltx2-connectors` | LTX-2.5 独立 Connectors / Standalone Connectors | 支持短别名 `video_connector.*` / `audio_connector.*`（自动剥离外层前缀）与完整 `*_embeddings_connector.transformer_1d_blocks.*` |
 | `minimax-h3` | MiniMax-H3 音视频 DiT / Audio-Video DiT | 自动将旧 `transformer_blocks.*` 规范为 `blocks.*`；默认保留 `token_refiner.*` 为稠密（可用 `--quantize-refiner` 开启） |
 | `minimax-h3-image` | MiniMax-H3-Image DiT | 同 `minimax-h3`，默认保留 `token_refiner.*` 为稠密 / Same rules as `minimax-h3`; keeps `token_refiner.*` dense by default |
 | `qwenimage21` | Qwen-Image-2.1 DiT | 量化 `transformer_blocks.*.{attn.{to_q,to_k,to_v,to_out.0},img_mlp.{gate_up,out}}` |
 | `moss-image` | MOSS-Image DiT | 兼容融合（`qkv`）与非融合（`q,k,v`）投影 / Supports fused (`qkv`) and unfused (`q,k,v`) projections |
-| `h3-video-vae` | MiniMax-H3 Video VAE（Sol / Native / DWD） | Sol/Native 自动剥离外层包装；DWD 保留合法前缀（`""` / `model.diffusion_model.` / `diffusion_model.`） |
+| `h3-video-vae` | MiniMax-H3 Video VAE（轻量 / 标准 / Refiner 前缀） | 轻量/标准自动剥离外层包装；Refiner 前缀保留合法前缀（`""` / `model.diffusion_model.` / `diffusion_model.`） |
 
 > **自动拒载（退出码 `3`，绝不产出半成品）/ Fail-Closed Rejections (exit `3`, zero output):**
 > 加密或混合 `INT4` / `A8W4`、`NVFP4`、`GPTQ` / `AWQ`、`bitsandbytes`、`GGUF`、PyTorch `.pt`/`.pth` pickle/ZIP、分片 `.index.json`、LoRA / LyCORIS、Audio VAE、传统卷积 VAE 以及非 QuantFunc 架构（Flux / SDXL / Wan / SD3）。

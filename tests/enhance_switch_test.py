@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Death rules for the enhance SWITCHES and dual-layer QualityLaw guard (PC Engine Rev 4.2):
+"""Contract rules for the enhance SWITCHES and full-quality guard:
 
   1. Production code carries NO retired option key or helper (tests/_banned_terms.py KEYS/NAMES) and all
      four family loaders wire quality_enhance via _apply_common_loader_dials -> set_video_enhance;
@@ -7,7 +7,7 @@
      describe quality_enhance cleanly;
   2. QFSessionModelMixin.dial_opts() ALWAYS sends the canonical session ratio dial (False -> 0.80, True -> 1.0)
      and NEVER sends retired video_enhance / quality / banned keys; an unconfigured model refuses;
-  2b. Dual-layer QualityLaw guard on QFQwenImage21Model:
+  2b. Full-quality guard on QFQwenImage21Model:
      - quality_enhance=False + t2i (no refs, batch==1, single cond group) -> 0.85
      - quality_enhance=True  + t2i -> 1.0
      - quality_enhance=False + edit (reference_latents / ref_latents non-empty) -> 1.0
@@ -191,7 +191,7 @@ except RuntimeError:
     refused = True
 check(refused, "arm2: a model its loader never configured refuses to begin (never a silent default)")
 
-# ---- arm 2b: QI-2.1 plugin-layer QualityLaw guard ----
+# ---- arm 2b: QI-2.1 plugin-layer full-quality guard ----
 def _qi21_ratio(quality_enhance, *, has_refs=False, batch=1, cond_or_uncond=(0,),
                 uuids=("a",), cond_groups=1, via_extra_conds=False):
     qm = qfq.QFQwenImage21Model.__new__(qfq.QFQwenImage21Model)

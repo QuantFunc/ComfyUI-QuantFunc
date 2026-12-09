@@ -19,7 +19,7 @@
   L9  a node that already declares hidden inputs (the quality loaders' retired quality_enhance) keeps them, and
       the node's own spec dicts are never modified.
   L10 qf_engine.info (the plugin's own per-run detail lines) prints only at info: silent before any loader ran and
-      at warning (tests-07 ruling: the production default is warning for the plugin's output too);
+      at warning (the production default is warning for the plugin's output too);
   L11 those lines (loaded / SESSION OPEN / CLOSED / VRAM ledger / engine lib) reach the console only through it (AST).
 MUTATION: print the fingerprint at load (drop _FINGERPRINT_PENDING) -> L12 goes RED; make info() print at every level -> L10 goes RED; turn one converted line back into print -> L11 goes RED;
 make _run skip set_level -> L2/L3 go RED; forward log_level to the loader -> L2 goes RED; move the
@@ -197,7 +197,7 @@ def main():
     eng.set_log_level(3)
     check("L7 once loaded, a new level applies at once", applied == [2, 3])
 
-    # L10: the plugin's own detail lines follow the same level (tests-07 ruling on R3, 「生产环境默认只打warning日志」):
+    # L10: the plugin's own detail lines follow the same level (production default is warning):
     #      qf_engine.info is silent before any loader ran and at warning, and prints (formatted) at info.
     import contextlib
     import io
@@ -250,7 +250,7 @@ def main():
     check(f"L12 the library fingerprint waits for the first info-level loader, then prints once (seen {seen})",
           seen == [0, 0, 1, 0])
 
-    # L13: the late fingerprint names only the file this process LOADED (self-CR round 6, A). A library replaced at the
+    # L13: the late fingerprint names only the file this process LOADED. A library replaced at the
     #      same path after the load (a new file moved in, or the old one rewritten) gets no md5; an untouched one does.
     import hashlib
     lines = {}
@@ -279,7 +279,7 @@ def main():
           f"md5={good}" in lines["untouched"]
           and all("md5=" not in lines[c] and "fingerprint unavailable" in lines[c] for c in ("moved in", "rewritten")))
 
-    # L14: the identity is taken BEFORE the load, and an unknown one certifies nothing (self-CR round 8, A, rules 4+5).
+    # L14: the identity is taken BEFORE the load, and an unknown one certifies nothing.
     #      "swapped during load": the process mapped the old file and a new one landed at the path before the load
     #      returned, so the new file's md5 must never be printed. "identity unavailable": the file could not be identified
     #      at the load (a failed stat); an unverified file is never certified.

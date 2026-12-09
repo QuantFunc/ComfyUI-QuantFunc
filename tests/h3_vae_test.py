@@ -5,7 +5,7 @@ Covers Design section 4 U01-U13 and ComfyUI mutation arms M1-M3, M5-M7.
 100% CPU-only (with mocked CUDA paths for fused/int_mm/OOM arms), zero SKIP.
 
 Run:
-  COMFY_ROOT=/media/jonathan/Data/ComfyUI python3 tests/h3_vae_test.py -v
+  COMFY_ROOT=/path/to/ComfyUI python3 tests/h3_vae_test.py -v
 """
 
 import ast
@@ -402,7 +402,7 @@ class _FakeFolderPaths:
 
 class TestCheckpointDetect(unittest.TestCase):
     def test_sol_metadata_trap(self):
-        """U01: Sol blocks.0..3 with metadata falsely claiming num_layers=36 detects 4-layer Sol."""
+        """U01: Lightweight blocks.0..3 with metadata falsely claiming num_layers=36 detects 4-layer lightweight VAE."""
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "sol_trap.safetensors"
             _write_synthetic_h3_vae(
@@ -423,7 +423,7 @@ class TestCheckpointDetect(unittest.TestCase):
             td_p = Path(td)
             z = torch.randn(1, 24, 2, 2, 2, generator=torch.Generator().manual_seed(77))
 
-            # S4: 36L INT8 ConvRot + decoder.post_quant_conv / decoder.quant_conv dual prefix
+            # S4: standard INT8 ConvRot + decoder.post_quant_conv / decoder.quant_conv dual prefix
             p_s4 = td_p / "vit3d_int8.safetensors"
             _write_synthetic_h3_vae(
                 p_s4,
@@ -438,7 +438,7 @@ class TestCheckpointDetect(unittest.TestCase):
             self.assertEqual(spec_s4.post_quant_conv_prefix, "decoder.")
             self.assertEqual(spec_s4.quant_conv_prefix, "decoder.")
 
-            # S5: 36L FP16 dense + missing metadata (derive dim/ffn/heads/dim_head from tensor shapes)
+            # S5: standard FP16 dense + missing metadata (derive dim/ffn/heads/dim_head from tensor shapes)
             p_s5 = td_p / "vit3d_fp16_nometa.safetensors"
             _write_synthetic_h3_vae(
                 p_s5, arch="vit3d", num_layers=2, quant="dense", dense_dtype=torch.float16, include_metadata=False
@@ -447,7 +447,7 @@ class TestCheckpointDetect(unittest.TestCase):
             self.assertEqual((spec_s5.arch, spec_s5.quant, spec_s5.dim, spec_s5.ffn_dim, spec_s5.heads, spec_s5.dim_head),
                              ("vit3d", "dense", 256, 512, 4, 64))
 
-            # S3: Sol dense FP32/BF16 + S6: Sol v2 convrot=False & bare INT8 -> forward parity
+            # S3: lightweight dense FP32/BF16 + S6: lightweight v2 convrot=False & bare INT8 -> forward parity
             p_s3 = td_p / "sol_dense.safetensors"
             p_s6_v2 = td_p / "sol_v2_nocrot.safetensors"
             p_s6_bare = td_p / "sol_bare_int8.safetensors"
@@ -481,7 +481,7 @@ class TestCheckpointDetect(unittest.TestCase):
             self.assertLess(float((out_bare - out_v2).abs().max().item()), 1e-6)
 
     def test_structural_variants_and_zero_wasted_36l_init(self):
-        """A1/V2/B2/B3/A3: register_count=0, latents fallback, scalar/1D scale, omitted 36L bias, zero wasted init."""
+        """A1/V2/B2/B3/A3: register_count=0, latents fallback, scalar/1D scale, omitted standard bias, zero wasted init."""
         env = _get_comfy_env()
         self.assertFalse(hasattr(hv, "has_comfy_kitchen"))
         with tempfile.TemporaryDirectory() as td:
@@ -490,7 +490,7 @@ class TestCheckpointDetect(unittest.TestCase):
             z_t2 = torch.randn(1, 24, 2, 2, 2, generator=torch.Generator().manual_seed(82))
             x_t1 = torch.randn(1, 3, 1, 32, 32, generator=torch.Generator().manual_seed(83)).clamp(-1.0, 1.0)
 
-            # 1. register_count == 0 on both Sol and 36L
+            # 1. register_count == 0 on both lightweight and standard video VAEs
             for arch in ("sol", "vit3d"):
                 p_reg0 = td_p / f"{arch}_reg0.safetensors"
                 _write_synthetic_h3_vae(
@@ -544,7 +544,7 @@ class TestCheckpointDetect(unittest.TestCase):
                     out_sc = m_sc.decode(z_t1)
                     self.assertTrue(bool(torch.isfinite(out_sc).all()))
 
-            # 4. Omitted optional 36L post_quant_conv.bias & quant_conv.bias -> bias is None, zero NaN leak!
+            # 4. Omitted optional standard post_quant_conv.bias & quant_conv.bias -> bias is None, zero NaN leak!
             p_nobias = td_p / "vit3d_nobias.safetensors"
             _write_synthetic_h3_vae(
                 p_nobias, arch="vit3d", num_layers=2, quant="int8_convrot",
@@ -564,7 +564,7 @@ class TestCheckpointDetect(unittest.TestCase):
             self.assertTrue(bool(torch.isfinite(out_nb_dec2).all()))
             self.assertTrue(bool(torch.isfinite(out_nb_enc).all()))
 
-            # 5. _QuantFunc36LVideoVAE.__init__ never constructs unused upstream ViT3DDecoder or unused EncoderFCN3D
+            # 5. Standard video VAE __init__ never constructs unused upstream decoder or unused EncoderFCN3D
             p_36l_noenc = td_p / "vit3d_noenc_spy.safetensors"
             _write_synthetic_h3_vae(p_36l_noenc, arch="vit3d", num_layers=2, quant="dense", include_encoder=False)
             with (
@@ -1003,7 +1003,7 @@ class TestQuantOps(unittest.TestCase):
         self.assertLess(float((k_ck - k_fb).abs().max().item()), 1e-5)
 
     def test_attention_mode_dispatch_sol_and_36l(self):
-        """A3: attention_mode='sdpa' vs ck.int8_attention (Sol sq>=64 local-only & global SDPA lock; 36L)."""
+        """A3: attention_mode='sdpa' vs ck.int8_attention (lightweight sq>=64 local-only & global SDPA lock; standard)."""
         _get_comfy_env()
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
@@ -1031,7 +1031,7 @@ class TestQuantOps(unittest.TestCase):
                 mock.patch.object(hv, "_is_cuda_tensor", return_value=True),
                 mock.patch.object(hv, "_cuda_supports_int8_fast", return_value=True),
             ):
-                # 1. Sol INT8 auto on T=2, H=8, W=8 (local Sq=128 >= 64, global Sq=5):
+                # 1. Lightweight INT8 auto on T=2, H=8, W=8 (local Sq=128 >= 64, global Sq=5):
                 #    ck.int8_attention called ONLY for local sq>=64, NEVER for global sq==5!
                 m_sol_auto, *_ = hv.load_h3_vae_model(p_sol_i8, device="cpu", dtype="fp32", attention_mode="auto")
                 z_big = torch.randn(1, 24, 2, 8, 8, generator=torch.Generator().manual_seed(91))
@@ -1041,19 +1041,19 @@ class TestQuantOps(unittest.TestCase):
                 self.assertTrue(all(sq >= 64 for sq, _sk in attn_calls), f"unexpected small/global sq: {attn_calls}")
                 self.assertNotIn(5, [sq for sq, _sk in attn_calls])
 
-                # 2. Sol INT8 auto on small T=1, H=2, W=2 (repeated to T=5 -> local Sq=20 < 64): 0 int8_attention calls!
+                # 2. Lightweight INT8 auto on small T=1, H=2, W=2 (repeated to T=5 -> local Sq=20 < 64): 0 int8_attention calls!
                 z_small = torch.randn(1, 24, 1, 2, 2, generator=torch.Generator().manual_seed(92))
                 attn_calls.clear()
                 _ = m_sol_auto.decode(z_small)
                 self.assertEqual(attn_calls, [])
 
-                # 3. Sol INT8 attention_mode="sdpa" on T=2, H=8, W=8: 0 int8_attention calls!
+                # 3. Lightweight INT8 attention_mode="sdpa" on T=2, H=8, W=8: 0 int8_attention calls!
                 m_sol_sdpa, *_ = hv.load_h3_vae_model(p_sol_i8, device="cpu", dtype="fp32", attention_mode="sdpa")
                 attn_calls.clear()
                 _ = m_sol_sdpa.decode(z_big)
                 self.assertEqual(attn_calls, [])
 
-                # 4. 36L INT8 auto calls ck.int8_attention once per block; sdpa & dense make 0 calls!
+                # 4. Standard INT8 auto calls ck.int8_attention once per block; sdpa & dense make 0 calls!
                 m_36_auto, *_ = hv.load_h3_vae_model(p_36l_i8, device="cpu", dtype="fp32", attention_mode="auto")
                 attn_calls.clear()
                 _ = m_36_auto.decode(z_small)
@@ -1103,7 +1103,7 @@ class TestMixedDtype(unittest.TestCase):
             self.assertEqual(model_cuda.pixel_mean.dtype, torch.float32)
             self.assertEqual(model_cuda.pixel_std.dtype, torch.float32)
 
-            # proj_out > 60000 in FP16 stays FP32 even after .half() on BOTH Sol and 36L
+            # proj_out > 60000 in FP16 stays FP32 even after .half() on BOTH lightweight and standard video VAEs
             p_ovf = Path(td) / "sol_proj_overflow.safetensors"
             p_ovf_36 = Path(td) / "vit3d_proj_overflow.safetensors"
             _write_synthetic_h3_vae(
@@ -1138,7 +1138,7 @@ class TestMixedDtype(unittest.TestCase):
                 hv.load_h3_vae_model(p, device="cpu", dtype="fp16")
 
 
-# -- U06: Sol 3D shifted-window geometry & periodic 3D RoPE -------------------
+# -- U06: Lightweight 3D shifted-window geometry & periodic 3D RoPE -----------
 
 class TestSolMath(unittest.TestCase):
     def test_window_geometry_and_periodic_rope(self):
@@ -1259,7 +1259,7 @@ class TestDecodeForward(unittest.TestCase):
             o_36_t2 = m_36l.decode(torch.zeros(1, 24, 2, 2, 2, dtype=torch.float32))
             self.assertEqual(tuple(o_36_t2.shape), (1, 3, 5, 32, 32))
 
-            # Non-finite input rejection on both Sol and 36L
+            # Non-finite input rejection on both lightweight and standard video VAEs
             for bad_val in (float("nan"), float("inf"), float("-inf")):
                 z_bad = torch.zeros(1, 24, 1, 2, 2, dtype=torch.float32)
                 z_bad[0, 0, 0, 0, 0] = bad_val
@@ -1290,7 +1290,7 @@ class TestDecodeForward(unittest.TestCase):
             z_t1 = torch.randn(1, 24, 1, 4, 4, generator=torch.Generator().manual_seed(213))
             z_t5 = z_t1.repeat(1, 1, 5, 1, 1)
 
-            # 1. Sol: decode(z_t1) == decode(z_t5)[:, :, :1], and decode_tiled(z_t1) == decode_tiled(z_t5)[:, :, :1]
+            # 1. Lightweight: decode(z_t1) == decode(z_t5)[:, :, :1], and decode_tiled(z_t1) == decode_tiled(z_t5)[:, :, :1]
             sol_t1 = m_sol.decode(z_t1)
             sol_t5_f0 = m_sol.decode(z_t5)[:, :, :1]
             self.assertEqual(tuple(sol_t1.shape), (1, 3, 1, 64, 64))
@@ -1307,7 +1307,7 @@ class TestDecodeForward(unittest.TestCase):
             sol_unrep = m_sol._finalize_pixels(m_sol._decode_sol_raw_chunk(z_den_s, 0))
             self.assertGreater(float((sol_t1 - sol_unrep).abs().max().item()), 1e-4)
 
-            # 2. 36L: decode(z_t1) & decode_tiled(z_t1) match full 5-block tiled_decode[:, :, 3:4]
+            # 2. Standard: decode(z_t1) & decode_tiled(z_t1) match full 5-block tiled_decode[:, :, 3:4]
             lm_36 = m_36l.latents_mean.view(1, -1, 1, 1, 1)
             ls_36 = m_36l.latents_std.view(1, -1, 1, 1, 1)
             z_den_36 = z_t1 * ls_36 + lm_36
@@ -1325,11 +1325,11 @@ class TestDecodeForward(unittest.TestCase):
             got_36_tiled = m_36l.decode_tiled(z_t1, tile_x=2, tile_y=2, overlap=0)
             self.assertLess(float((got_36_tiled - ref_36_tiled).abs().max().item()), 1e-5)
 
-            # Confirm 36L repeat(5) differs from un-repeated T=1 tiled_decode[:, :, -1:]
+            # Confirm standard repeat(5) differs from un-repeated T=1 tiled_decode[:, :, -1:]
             unrep_36 = m_36l._finalize_pixels(m_36l.tiled_decode(z_den_36)[:, :, -1:])
             self.assertGreater(float((got_36 - unrep_36).abs().max().item()), 1e-4)
 
-            # Invalid latent shape rejected on 36L decode_tiled as well
+            # Invalid latent shape rejected on standard decode_tiled as well
             with self.assertRaises(ValueError):
                 m_36l.decode_tiled(torch.zeros(1, 24, 4, 4))
 
@@ -1338,7 +1338,7 @@ class TestDecodeForward(unittest.TestCase):
 
 class TestEncode(unittest.TestCase):
     def test_encoder_t1_video_and_decoder_only_reject(self):
-        """U08: Sol/36L encode parity with upstream EncoderFCN3D for T=1 & T=17; decoder-only fails closed."""
+        """U08: Lightweight/standard encode parity with upstream EncoderFCN3D for T=1 & T=17; decoder-only fails closed."""
         env = _get_comfy_env()
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
@@ -1450,7 +1450,7 @@ class TestEncode(unittest.TestCase):
 
             self.assertLess(float((m_sol.encode(x_t5) - m_36l.encode(x_t5)).abs().max().item()), 1e-5)
 
-            # 7. CPU dtype="bf16" supports BOTH encode/encode_tiled AND decode on Sol and 36L (G1 fix)
+            # 7. CPU dtype="bf16" supports BOTH encode/encode_tiled AND decode on lightweight and standard (G1 fix)
             for tag, p in (("sol", p_sol), ("36l", p_36l)):
                 with self.subTest(cpu_bf16_arch=tag):
                     m_bf, _d, dt_bf, _sp = hv.load_h3_vae_model(p, device="cpu", dtype="bf16")
@@ -1476,7 +1476,7 @@ class TestEncode(unittest.TestCase):
                     self.assertTrue(bool(torch.isfinite(dec_bf1).all()) and bool(torch.isfinite(dec_bf2).all()))
 
 
-# -- U09: Sol monotonic OOM state machine, except-outside cleanup, FFN chunk --
+# -- U09: Lightweight monotonic OOM state machine, except-outside cleanup, FFN chunk --
 
 class TestOOMStateMachine(unittest.TestCase):
     def test_sol_monotonic_backoff_and_except_release(self):
@@ -1617,7 +1617,7 @@ class TestOOMStateMachine(unittest.TestCase):
         self.assertGreaterEqual(tb_tight, 1)
         self.assertLess(tb_tight, 8)
 
-        # 4. Multi-step Sol spatial OOM halving on (H=5, W=3) + T==1 still-image OOM keeps T=5 intact!
+        # 4. Multi-step lightweight spatial OOM halving on (H=5, W=3) + T==1 still-image OOM keeps T=5 intact!
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "sol_spatial_oom.safetensors"
             _write_synthetic_h3_vae(p, arch="sol", num_layers=2, quant="dense", include_encoder=False)
@@ -1676,11 +1676,11 @@ class TestOOMStateMachine(unittest.TestCase):
             )
 
 
-# -- U10: 36L 2D+T adaptive batch tile decode & OOM halving ------------------
+# -- U10: Standard 2D+T adaptive batch tile decode & OOM halving --------------
 
 class Test36LBatch(unittest.TestCase):
     def test_2d_and_t_batch_parity_and_oom(self):
-        """U10: 36L 2D+T cross-temporal-chunk batch parity vs batch=1 and OOM t_batch->tile_batch backoff."""
+        """U10: Standard 2D+T cross-temporal-chunk batch parity vs batch=1 and OOM t_batch->tile_batch backoff."""
         _get_comfy_env()
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "vit3d_batch.safetensors"
@@ -1790,7 +1790,7 @@ class Test36LBatch(unittest.TestCase):
 
 class TestVAEDecodeTiled(unittest.TestCase):
     def test_latent_units_zero_overlap_sol_and_36l(self):
-        """U11: Real ComfyUI VAEDecodeTiled with overlap=0 & overlap=16 on both 24L Sol and 36L."""
+        """U11: Real ComfyUI VAEDecodeTiled with overlap=0 & overlap=16 on both lightweight and standard video VAEs."""
         env = _get_comfy_env()
         nodes = env["nodes"]
         with tempfile.TemporaryDirectory() as td:
@@ -2011,7 +2011,7 @@ class TestMutations(unittest.TestCase):
             "test_latent_units_zero_overlap_sol_and_36l",
             (AssertionError, RuntimeError, ValueError),
         )
-        # Breaking T==1 repeat(5) on Sol or 36L turns still-image repeat-5 parity RED
+        # Breaking T==1 repeat(5) on lightweight or standard video VAE turns still-image repeat-5 parity RED
         self._assert_mutation_red(
             "        if is_still:\n            z_denorm = z_denorm.repeat(1, 1, self.time_block, 1, 1)",
             "        if is_still:\n            pass",
@@ -2123,7 +2123,7 @@ class TestMutations(unittest.TestCase):
 
 
 def _write_structural_vit_ckpt(path, *, num_layers, dim, post_quant_conv_ndim=5, include_mask_token=False):
-    """Build a minimal header-valid structural ViT checkpoint (no metadata) for 24L/36L dim detection."""
+    """Build a minimal header-valid structural image VAE checkpoint (no metadata) for dim detection."""
     latent_ch = 24
     ffn_dim = 64
     pqc_shape = {
@@ -2156,14 +2156,14 @@ def _write_structural_vit_ckpt(path, *, num_layers, dim, post_quant_conv_ndim=5,
 
 
 class TestImageVAEVariants(unittest.TestCase):
-    """W4-3 / U37: 24L H3-Image (vit2d) & 36L PH3-Image (ph3_vit) detection, math, and ComfyUI integration."""
+    """U37: H3-Image (standard & extended image VAE) detection, math, and ComfyUI integration."""
 
     def test_detect_vit2d_ph3_vit_metadata_defaults_and_pqc_ranks(self):
-        """U37a: vit2d/ph3_vit detection, rank parity for 4D quant_conv, foreign-key & mismatch rejection."""
+        """U37a: image VAE arch detection, rank parity for 4D quant_conv, foreign-key & mismatch rejection."""
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
 
-            # 1. Structural 24L dim=1024 metadata-free -> vit2d (default rope_dim_ratio=0.5 -> rot_dim=32)
+            # 1. Structural dim=1024 metadata-free -> compact image arch (default rope_dim_ratio=0.5 -> rot_dim=32)
             p_vit2d_24 = _write_structural_vit_ckpt(
                 td_p / "vit2d_24l.safetensors", num_layers=24, dim=1024, post_quant_conv_ndim=4, include_mask_token=True
             )
@@ -2174,7 +2174,7 @@ class TestImageVAEVariants(unittest.TestCase):
             self.assertEqual(round(s_vit2d_24.dim_head * s_vit2d_24.rope_dim_ratio), 32)
             self.assertEqual(round(s_vit2d_24.dim_head * s_vit2d_24.rope_dim_ratio) % 4, 0)
 
-            # 2. Structural 36L dim=2048 metadata-free, 5D post_quant_conv, no mask_token -> ph3_vit (rope=0.75 -> rot_dim=48)
+            # 2. Structural dim=2048 metadata-free, 5D post_quant_conv, no mask_token -> extended image arch (rope=0.75 -> rot_dim=48)
             p_ph3_36 = _write_structural_vit_ckpt(
                 td_p / "ph3_36l.safetensors", num_layers=36, dim=2048, post_quant_conv_ndim=5, include_mask_token=False
             )
@@ -2185,7 +2185,7 @@ class TestImageVAEVariants(unittest.TestCase):
             self.assertEqual(round(s_ph3_36.dim_head * s_ph3_36.rope_dim_ratio), 48)
             self.assertEqual(round(s_ph3_36.dim_head * s_ph3_36.rope_dim_ratio) % 6, 0)
 
-            # 3. vit2d accepts 4D/5D/2D post_quant_conv + 6-level encoder defaulting time_down=(1,)*6
+            # 3. Compact image arch accepts 4D/5D/2D post_quant_conv + 6-level encoder defaulting time_down=(1,)*6
             for pqc_ndim in (4, 5, 2):
                 p_var = td_p / f"vit2d_pqc_{pqc_ndim}d.safetensors"
                 _write_synthetic_h3_vae(
@@ -2220,7 +2220,7 @@ class TestImageVAEVariants(unittest.TestCase):
                 sp_4d = hv.detect_h3_vae_checkpoint(p_4d)
                 self.assertEqual(sp_4d.arch, arch_name)
 
-            # 4a. Weight-inferred ch_mult + omitted time_down defaults to (1,)*6 + QuantFuncH3VAE node 24L header load
+            # 4a. Weight-inferred ch_mult + omitted time_down defaults to (1,)*6 + QuantFuncH3VAE node image header load
             p_inf = td_p / "vit2d_inferred_enc.safetensors"
             _write_synthetic_h3_vae(
                 p_inf,
@@ -2282,7 +2282,7 @@ class TestImageVAEVariants(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         hv.detect_h3_vae_checkpoint(p_vid)
 
-            # 5d. Foreign models: decoder.up_blocks.*, bare up_blocks.*, bare down_blocks.*, Audio VAE, missing pqc, sol vae_ratio_t=1
+            # 5d. Foreign models: decoder.up_blocks.*, bare up_blocks.*, bare down_blocks.*, Audio VAE, missing pqc, lightweight vae_ratio_t=1
             for fk in ("decoder.up_blocks.0.weight", "up_blocks.0.weight", "down_blocks.0.weight", "pre_block.attn.zero_k_bias"):
                 p_fk = td_p / f"fk_{fk.replace('.', '_')}.safetensors"
                 _write_synthetic_h3_vae(
@@ -2354,7 +2354,7 @@ class TestImageVAEVariants(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "time_down"):
                 hv.detect_h3_vae_checkpoint(p_bad_td)
 
-            # 5f. Bad RoPE divisibility: vit2d % 4 != 0, ph3_vit % 6 != 0
+            # 5f. Bad RoPE divisibility: compact image arch % 4 != 0, extended image arch % 6 != 0
             p_bad_rope_2d = td_p / "bad_rope_2d.safetensors"
             _write_synthetic_h3_vae(
                 p_bad_rope_2d,
@@ -2417,7 +2417,7 @@ class TestImageVAEVariants(unittest.TestCase):
             hv._validate_h3_latent_z(torch.zeros(1, 24, 2, 2), 24, vae_ratio_t=4)
 
     def test_vit2d_and_ph3_rope_and_proj_out_fp32_parity(self):
-        """U37c: 2D RoPE math, PH3 fixed c_t, proj_out FP32 lock under .half(), and metadata-less params."""
+        """U37c: 2D RoPE math, extended image fixed c_t, proj_out FP32 lock under .half(), and metadata-less params."""
         _get_comfy_env()
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
@@ -2482,7 +2482,7 @@ class TestImageVAEVariants(unittest.TestCase):
             torch.testing.assert_close(tbl_2d[0, tok_idx, 0, :, 0, 0], expected_cos, atol=1e-5, rtol=1e-5)
             torch.testing.assert_close(tbl_2d[0, tok_idx, 0, :, 1, 0], expected_sin, atol=1e-5, rtol=1e-5)
 
-            # Verify PH3 analytic fixed c_t = 2*(0.5/7)-1 in 3D RoPE
+            # Verify extended image arch analytic fixed c_t = 2*(0.5/7)-1 in 3D RoPE
             dec_ph3 = m_ph3.decoder
             self.assertTrue(dec_ph3.is_ph3_vit)
             self.assertEqual(dec_ph3.rot_dim, 48)
@@ -2578,7 +2578,7 @@ class TestImageVAEVariants(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "T == 1"):
                     fsm.encode(torch.zeros((1, 3, 2, 32, 32), dtype=torch.float32))
 
-            # Full 6-matrix (vit2d / ph3_vit) x (fp32 / fp16 / bf16) + 2D pqc + 4D encoder decode-only/encode fail-closed
+            # Full 6-matrix (compact / extended image VAE) x (fp32 / fp16 / bf16) + 2D pqc + 4D encoder decode-only/encode fail-closed
             p_pqc2 = td_p / "vit2d_pqc2d.safetensors"
             _write_synthetic_h3_vae(
                 p_pqc2, arch="vit2d", vae_ratio_t=1, num_layers=2, post_quant_conv_ndim=2, include_mask_token=True, include_encoder=False
@@ -2628,7 +2628,7 @@ class TestImageVAEVariants(unittest.TestCase):
 
 
 class TestImageVAEMutations(unittest.TestCase):
-    """M20: Whole-module source mutations killing every new Wave 4 image VAE invariant."""
+    """M20: Whole-module source mutations killing every image VAE invariant."""
 
     _exec_mutated = TestMutations._exec_mutated
     _assert_mutation_red = TestMutations._assert_mutation_red
@@ -2664,7 +2664,7 @@ class TestImageVAEMutations(unittest.TestCase):
         )
 
     def test_m20_still_frame_no_repeat_ph3_fixed_t_token_drop_and_proj_out_fp32(self):
-        """M20c/d/e/f: Restoring repeat-5, changing PH3 c_t, token_drop=3, or dropping proj_out FP32 kills U37."""
+        """M20c/d/e/f: Restoring repeat-5, changing extended c_t, token_drop=3, or dropping proj_out FP32 kills U37."""
         # 1. Restoring video repeat-5 still-frame path (disabling image early branch + repeat-5)
         self._assert_mutation_red(
             "            def _decode_still_frame(self, z_denorm, *, tile_y_px=None, tile_x_px=None, overlap_y_px=None, overlap_x_px=None):\n"

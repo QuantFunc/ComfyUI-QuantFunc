@@ -251,7 +251,7 @@
    }
   },
   "Wan2.2-A14B-QuantFunc-4bit": {
-   "loader": "retiring: the user narrowed this release to LTX-2.5, H3, Krea2 and QI-2.1 (via tests-07, 2026-09-24); the Wan nodes are being removed on the release line. While a tree still carries a file's assigned preset it is checked exactly like native; once that preset is removed the file must be refused by every preset",
+   "loader": "retiring: this release focuses on LTX-2.5, H3, Krea2, QI-2.1, MOSS-Image, and H3-Image; the Wan nodes are retired on the release line. While a tree still carries a file's assigned preset it is checked exactly like native; once that preset is removed the file must be refused by every preset",
    "files": {
     "wan2.2-a14b-i2v-4steps-high-quantfunc-int4-r128.safetensors": {
      "preset": "wan2.2-a14b-i2v",

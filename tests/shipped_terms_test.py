@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Death rule (user rule 2026-09-19, reaffirmed 2026-09-25 「日志没关系 不能通过插件代码看到就好」): no shipped file of the plugin —
+"""Hygiene rule: no shipped file of the plugin —
 code, comments, docstrings, tests, README, example workflows, configs — carries a term that would tell a reader how the engine
 gets faster. The terms live in tests/_banned_terms.py as SHA-256 only, so neither that file nor this one names them.
 Scanned: every tracked file (git ls-files; a plain directory walk where there is no git) except the vendored tokenizer
@@ -20,7 +20,7 @@ sys.path.insert(0, _HERE)
 from _banned_terms import h, selftest, term_hits  # noqa: E402
 
 _VENDORED = ("bin/tokenizers/",)
-# User 2026-09-29 explicitly restored one formerly-hidden backend as a dropdown label. The exception is that exact option
+# One backend option is explicitly permitted as a dropdown label. The exception is that exact option
 # VALUE only - a whole string constant "<word>", lowercase, nothing else in it - in the two files that offer and test it:
 # a comment, a docstring, a tooltip or message, an identifier or any other file stays under the rule. The word is stored
 # as a digest, like every banned term.

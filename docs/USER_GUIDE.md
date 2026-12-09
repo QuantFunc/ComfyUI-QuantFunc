@@ -25,7 +25,6 @@ ComfyUI/
         ├── __init__.py                the loaders (MiniMax-H3, LTX-2, Krea-2, Qwen-Image-2.1), QuantFunc Native LoRA, QuantFunc MiniMax-H3 Latent Upscale and QuantFunc Video Resolution
         ├── qf_h3_latent_upscaler.py   built-in 2D neural latent upscaler for MiniMax-H3 double-sampling workflows (MIT-attributed architecture; loads safetensors from models/latent_upscale_models/)
         ├── qf_h3_flex_scheduler.py    MiniMax-H3 Flex sigma scheduler (6-10 steps; standard and two_stage_sharp presets)
-        ├── qf_image_cas.py            automatic post-decode AMD FidelityFX Contrast-Adaptive Sharpening (CAS) for MiniMax-H3 video outputs
         ├── qf_video_resolution.py     unified 320p / 480p / 720p / 768p / 1080p video resolution selector + upscale_ratio + upscale_method (MiniMax-H3 and LTX-2.5)
         ├── qf_engine.py               the engine bridge and the engine installer
         ├── qf_*_modelpatcher.py       one per model family
@@ -44,9 +43,9 @@ ComfyUI/
 
 2. Start ComfyUI. The plugin installs the engine on the first start (see 2.5).
 
-3. To run an engine you built or downloaded yourself instead:
-   - **Linux:** put it at `bin/linux/libquantfunc.so` and create an empty `bin/linux/.dev_lib_lock` (see 2.5).
-   - **Windows:** put it at `bin/windows/quantfunc.dll` and create an empty `bin/windows/.dev_lib_lock` (see 2.5).
+3. To run an engine you built or downloaded yourself (or disable startup update checks):
+   - **Linux:** point `QF_NATIVE_SO_PATH` to your `libquantfunc.so` (or set `QF_AUTO_UPDATE=0` to keep an already-installed engine offline; see 2.5).
+   - **Windows:** point `QF_NATIVE_SO_PATH` to your `quantfunc.dll` (or set `QF_AUTO_UPDATE=0` to keep an already-installed engine offline; see 2.5).
 
 ### 2.3 System Requirements
 
@@ -68,8 +67,6 @@ ComfyUI/
 ```bash
 # CUDA 12 runtime libraries
 sudo apt install cuda-libraries-12-9
-# or individual packages:
-sudo apt install libcublas-12-9 libcurand-12-9 libcusolver-12-9 libcusparse-12-9 libnvjitlink-12-9
 
 # cuDNN 9
 sudo apt install libcudnn9-cuda-12
@@ -78,8 +75,6 @@ sudo apt install libcudnn9-cuda-12
 
 # CUDA 13 runtime libraries
 sudo apt install cuda-libraries-13-0
-# or individual packages:
-sudo apt install libcublas-13-0 libcurand-13-0 libcusolver-13-0 libcusparse-13-0 libnvjitlink-13-0
 
 # cuDNN 9
 sudo apt install libcudnn9-cuda-13
@@ -100,7 +95,7 @@ background, it:
    only) and picks the newest engine compatible with this plugin;
 2. picks the engine for your setup, for torch's CUDA version (12 or 13) and your GPU's architecture (the GPU ComfyUI runs
    on), from the release's `sets.json`. An engine holds exactly one consumer architecture (`sm_75`/`sm_86`/`sm_89`/`sm_120`); an architecture the release does not
-   publish is refused with its SM number, never given another's. On both Linux and Windows that is a zero-CUDA host library (`libquantfunc.so` / `quantfunc.dll`, or `-12` for CUDA 12) plus the single-architecture CUDA kernel plugin (`libquantfunc_kernels.{so,dll}`, or `-12` for CUDA 12);
+   publish is refused with its SM number, never given another's. On both Linux and Windows that is the platform host library (`libquantfunc.so` / `quantfunc.dll`, or `-12` for CUDA 12) plus the matching per-architecture CUDA kernel package (`libquantfunc_kernels.{so,dll}`, or `-12` for CUDA 12);
 3. downloads it, checks each file's SHA-256 against the release's `verify.json` (on Linux also that host and kernel come
    from one build), and installs it into `bin/<linux|windows>/<version>-<architecture>-cu<major>/` — all or nothing.
    A new version goes into a new folder. A version republished under the same number is downloaded again into
@@ -116,11 +111,10 @@ another architecture is refused. To use both, run one ComfyUI per GPU architectu
 `verify.json` proves the files are the ones published in that same ModelScope repository. It is an integrity check, not a
 signature: it does not protect against the repository itself being changed.
 
-**Your own engine build:** put it at `bin/linux/libquantfunc.so` (Windows: `bin/windows/quantfunc.dll`) and create an
-empty `.dev_lib_lock` in the same folder. The plugin then loads exactly that file, and the installer does not download or
-change anything (one console line says so). Delete the marker to go back to the installed engine. Without the marker a
-file there is not used: it is usually a copy left by an earlier plugin version. (Developers can also point
-`QF_NATIVE_SO_PATH` at a library; the installer then keeps out too.)
+**Offline mode and local engine builds:** set `QF_AUTO_UPDATE=0` to disable startup update checks completely and keep
+using the already-installed local engine offline (zero network requests). To load your own engine build directly, point
+`QF_NATIVE_SO_PATH` at the absolute path of `libquantfunc.so` (Windows: `quantfunc.dll`); the installer then skips all
+downloads and checks.
 
 ### 2.6 Verify Installation
 
@@ -132,7 +126,7 @@ out; a start whose engine is already current prints nothing:
 [qf_native] QuantFunc engine not installed: <why this machine cannot take one>
 [qf_native] QuantFunc engine update failed (<reason>); the installed engine <version> stays in use
 [qf_native] QuantFunc engine update failed (<reason>); no engine is installed
-[qf_native] QuantFunc engine install skipped: bin/linux/.dev_lib_lock keeps the local build bin/linux/libquantfunc.so
+[qf_native] QuantFunc engine auto-update skipped: QF_AUTO_UPDATE disabled automatic engine updates (using installed engine <version>)
 ```
 
 A loader run during the first download stops with "still downloading": queue the prompt again after the `installed` line.
@@ -150,7 +144,7 @@ A loader run during the first download stops with "still downloading": queue the
 
 - **Official / Standard Quantized Models (`INT8 ConvRot`, `A8W4 ConvRot`, `SM120 NVFP4`, dense `BF16/FP16`):** Run **100% offline** with **zero network requests** and **no API key required**.
 - **QuantFunc INT4 Series Models:** Only perform a **one-time HTTPS metadata download on the first load** of a model and cache it locally; all subsequent loads and inference runs execute **100% offline** with zero background heartbeats and zero telemetry.
-- **Engine Auto-Update Opt-Out (Air-Gapped Machines):** Place an empty `.dev_lib_lock` file beside your engine binary in `bin/linux/` or `bin/windows/` (see [2.5](#25-engine-install-linux-and-windows)) to disable startup update checks completely.
+- **Engine Auto-Update Opt-Out (Air-Gapped Machines):** Set `QF_AUTO_UPDATE=0` or `QF_NATIVE_SO_PATH` (see [2.5](#25-engine-install-linux-and-windows)) to disable startup update checks completely.
 - Full details: [`docs/NETWORK.md`](NETWORK.md) · [`LICENSE`](../LICENSE) · [`SECURITY.md`](../SECURITY.md).
 
 ## 3. Usage
@@ -254,4 +248,4 @@ step's working set does not fit on the card.
 | Engine library not found | Check the console's `[qf_native]` install line (2.6); the engine installs on the next start |
 | Console shows only warnings | That is the default: the engine prints only warnings and errors |
 | cuDNN BAD_PARAM | Delete cuDNN algo cache and retry |
-| The engine cannot be downloaded (offline) | Put an engine build at `bin/linux/libquantfunc.so` (Windows: `bin/windows/quantfunc.dll`) with an empty `.dev_lib_lock` beside it (2.5) |
+| The engine cannot be downloaded (offline) | Pre-install the engine once or point `QF_NATIVE_SO_PATH` at your local engine binary, and set `QF_AUTO_UPDATE=0` (2.5) |

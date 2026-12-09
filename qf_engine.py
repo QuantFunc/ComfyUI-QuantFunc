@@ -1,7 +1,7 @@
 """qf_native.qf_engine -- ctypes bridge to QuantFunc PC Engine (25-symbol qf_* C-API).
 
 Structs and function signatures mirror include/qf_capi.h verbatim.
-Host libquantfunc.so has zero CUDA DT_NEEDED imports; CUDA lives in the per-SM
+Host libquantfunc.so has zero direct CUDA runtime imports; CUDA lives in the per-SM
 consumer kernel plugin libquantfunc_kernels.so (or libquantfunc_kernels-12.so for CUDA 12).
 """
 import atexit
@@ -141,6 +141,7 @@ _ENV_SO_OVERRIDE = "QF_NATIVE_SO_PATH"
 _ENV_KEYFILE_OVERRIDE = "QF_NATIVE_KEYFILE"
 _ENV_KERNEL_PLUGIN_DIR = "QF_KERNEL_PLUGIN_DIR"
 _ENV_ALLOW_UNVERIFIED_TOOLCHAIN = "QF_NATIVE_ALLOW_UNVERIFIED_TOOLCHAIN"
+_ENV_AUTO_UPDATE = "QF_AUTO_UPDATE"
 
 # System V ELF constants for pure-stdlib DT_NEEDED parsing.
 _SHT_DYNAMIC = 6
@@ -704,7 +705,7 @@ def _engine_status(state, detail=""):
 
 
 def engine_install_status():
-    """(state, detail): idle | checking | downloading | installed | offline | unavailable | failed | local."""
+    """(state, detail): idle | checking | downloading | installed | offline | offline_corrupt | offline_missing | unavailable | failed | local."""
     with _ENGINE_STATUS_LOCK:
         return _ENGINE_STATUS["state"], _ENGINE_STATUS["detail"]
 
@@ -864,6 +865,10 @@ def _engine_pick_version(versions, plugin_version, major):
                 best is None or _version_key(lib) > _version_key(best_lib)):
             best, best_lib = key, lib
     return best
+
+
+def _auto_update_enabled():
+    return os.environ.get(_ENV_AUTO_UPDATE, "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 def _engine_local_choice():
@@ -1057,6 +1062,35 @@ def install_engine(device_idx=None):
     if why:
         _engine_status("local", why)
         say(f"[qf_native] QuantFunc engine install skipped: {why}", flush=True)
+        return None
+    if not _auto_update_enabled():
+        bin_dir = _engine_bin_dir()
+        if os.path.islink(bin_dir):
+            detail = f"refusing symlinked engine bin directory while {_ENV_AUTO_UPDATE} disabled updates"
+            _engine_status("offline_corrupt", detail)
+            say(f"[qf_native] QuantFunc engine auto-update skipped: {detail}", flush=True)
+            return None
+        kept = _installed_pair(device_id=device_idx)[1]
+        if kept is None:
+            detail = f"{_ENV_AUTO_UPDATE} disabled automatic engine install/update (no engine installed)"
+            _engine_status("offline_missing", detail)
+            say(f"[qf_native] QuantFunc engine auto-update skipped: {detail}", flush=True)
+            return None
+        pair = os.path.join(bin_dir, _pair_dir(kept))
+        if os.path.islink(pair) or not _pair_intact(kept):
+            detail = (
+                f"installed engine {kept['version']} failed integrity/symlink check "
+                f"while {_ENV_AUTO_UPDATE} disabled updates"
+            )
+            _engine_status("offline_corrupt", detail)
+            say(f"[qf_native] QuantFunc engine auto-update skipped: {detail}", flush=True)
+            return None
+        detail = (
+            f"{_ENV_AUTO_UPDATE} disabled automatic engine updates "
+            f"(using installed engine {kept['version']})"
+        )
+        _engine_status("offline", detail)
+        say(f"[qf_native] QuantFunc engine auto-update skipped: {detail}", flush=True)
         return None
     plat = _engine_platform()
     if plat is None:
@@ -1282,6 +1316,10 @@ def _engine_load_failed(so_path, err):
     mpath, m = _marker_of(so_path)
     if not m:
         return f"the engine library failed to load: {detail}"
+    if not _auto_update_enabled():
+        _engine_status("failed", f"engine {m['version']} failed to load while {_ENV_AUTO_UPDATE} disabled updates")
+        return (f"the engine library {m['version']} failed to load: {detail}. "
+                f"Automatic re-download is disabled by {_ENV_AUTO_UPDATE}.")
     flag = os.path.join(os.path.dirname(mpath), _pair_dir(m), _ENGINE_REINSTALLED)
     if os.path.exists(flag):
         return (f"the engine library {m['version']} failed to load again after one re-download: {detail}. "
@@ -1407,11 +1445,20 @@ def resolve_so_path():
             os.remove(mpath)
         except OSError:
             pass
-        start_engine_install()
+        if _auto_update_enabled():
+            start_engine_install()
+            raise RuntimeError(
+                f"qf_native: the installed QuantFunc engine {m['version']} does not match the SHA-256 "
+                f"recorded when it was installed (a file changed on disk), so it is NOT loaded. It is being "
+                f"re-downloaded: queue the prompt again when the console says the engine is installed.")
+        _engine_status(
+            "offline_corrupt",
+            f"installed engine {m['version']} integrity check failed while {_ENV_AUTO_UPDATE}=0",
+        )
         raise RuntimeError(
             f"qf_native: the installed QuantFunc engine {m['version']} does not match the SHA-256 "
-            f"recorded when it was installed (a file changed on disk), so it is NOT loaded. It is being "
-            f"re-downloaded: queue the prompt again when the console says the engine is installed.")
+            f"recorded when it was installed (a file changed on disk), so it is NOT loaded. "
+            f"Automatic re-download is disabled by {_ENV_AUTO_UPDATE}.")
     state, detail = engine_install_status()
     if state in ("checking", "downloading"):
         raise RuntimeError(
@@ -1419,8 +1466,8 @@ def resolve_so_path():
             f"again when the console says the engine is installed.")
     raise RuntimeError(
         f"qf_native: no QuantFunc engine is installed for this GPU ({state}: {detail or 'no install attempted'}). "
-        f"The plugin installs it automatically at ComfyUI start; the console says why it did not. A local build: put "
-        f"{_LIB_BASENAME} in bin/{_BIN_SUBDIR}/ and create bin/{_BIN_SUBDIR}/{_ENGINE_LOCAL_BUILD_LOCK}.")
+        f"The plugin installs it automatically at ComfyUI start unless disabled via {_ENV_AUTO_UPDATE}=0; "
+        f"check the console log for details, or set {_ENV_SO_OVERRIDE}=<abs path> to use a local engine library.")
 
 
 # ── Pure-stdlib ELF / PE readers & zero-CUDA-host toolchain guard ────────────
@@ -1551,12 +1598,12 @@ _RTLD_DI_LINKMAP = 2
 
 
 def _host_forbidden_cuda(so_path):
-    """Return any forbidden CUDA runtime/cuBLAS DT_NEEDED entries on the Linux host libquantfunc.so."""
+    """Return any forbidden CUDA runtime imports on the Linux host library."""
     return [n for n in _elf_needed(so_path) if _HOST_FORBIDDEN_CUDA_RE.fullmatch(n)]
 
 
 def _host_forbidden_cuda_pe(dll_path):
-    """Return any forbidden CUDA runtime/cuBLAS PE imports on the Windows host quantfunc.dll."""
+    """Return any forbidden CUDA runtime imports on the Windows host library."""
     return [n for n in _pe_imports(dll_path) if _HOST_FORBIDDEN_CUDA_PE_RE.fullmatch(n)]
 
 
@@ -1614,10 +1661,10 @@ def _so_cuda_major(bin_path):
 
 
 def assert_toolchain_compatible(so_path):
-    """Fail-closed CUDA toolchain guard (O1 zero-CUDA host + per-SM kernel plugin match).
+    """Fail-closed CUDA toolchain guard (host library isolation + per-SM kernel plugin match).
 
-    On both Linux (ELF) and Windows (PE):
-      1. Host library (libquantfunc.so / quantfunc.dll) MUST have zero CUDA runtime/cuBLAS imports.
+    On both Linux and Windows:
+      1. Host library (libquantfunc.so / quantfunc.dll) MUST have zero direct CUDA runtime imports.
       2. The selected per-SM kernel plugin (libquantfunc_kernels(?:-12)?.{so,dll}) MUST
          exist beside the host and link the same CUDA major as torch.
     """

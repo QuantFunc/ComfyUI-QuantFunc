@@ -1,8 +1,8 @@
 """QuantFunc Fast VAE (`QuantFuncH3VAE`) loader and accelerated decoder for ComfyUI.
 
 Supports automatic detection and decoding of:
-  - 24-layer Sol INT8 ConvRot and dense FP16/BF16/FP32 MiniMax-H3 video/image VAEs
-  - 36-layer ViT3D INT8 ConvRot, INT8 tensorwise, and dense FP16/BF16/FP32 VAEs
+  - lightweight INT8 ConvRot and dense FP16/BF16/FP32 MiniMax-H3 video/image VAEs
+  - standard INT8 ConvRot, INT8 tensorwise, and dense FP16/BF16/FP32 VAEs
 
 All checkpoint metadata, quantization formats, and path boundaries are validated
 fail-closed before tensor payload loading.
@@ -1084,7 +1084,7 @@ def detect_h3_vae_checkpoint(path, *, validate_scales=True):
                 f"QuantFuncH3VAE: proj_out dim {out_proj_dim} != expected {expected_out_proj}"
             )
         if raw_arch == "sol" and vae_ratio_t == 1:
-            raise ValueError("QuantFuncH3VAE: Sol VAE does not support vae_ratio_t=1")
+            raise ValueError("QuantFuncH3VAE: lightweight video VAE does not support vae_ratio_t=1")
 
         # Dual-prefix post_quant_conv probing (4D allowed ONLY on image variants; video variants stay strictly 5D/2D).
         is_image_proj = (raw_arch != "sol" and vae_ratio_t == 1)
@@ -1516,7 +1516,7 @@ def fused_int8_linear(
             out_2d = out_2d + bias.to(device=x_2d.device, dtype=torch.float32).reshape(1, -1)
         out = out_2d.to(target_out_dtype).reshape(*orig_shape[:-1], n)
     else:
-        # Path B: general CPU / non-multiple-of-8 fallback with online dequantization.
+        # Path B: general CPU / non-multiple-of-8 fallback with fallback dequantization.
         work_dt = torch.float32 if not _is_cuda_tensor(x_2d) else target_out_dtype
         ws = weight_scale.to(device=x_2d.device, dtype=torch.float32)
         if ws.ndim == 1 and ws.numel() == n:
@@ -1690,7 +1690,7 @@ def build_shifted_window_3d_plan(
     time_shift=2,
     globals_per_block=5,
 ):
-    """Build exact 24L Sol 3D shifted-window local & global attention buckets (cached LRU)."""
+    """Build exact lightweight video VAE 3D shifted-window local & global attention buckets (cached)."""
     t, h, w = int(t), int(h), int(w)
     window_time, window_spatial = int(window_time), int(window_spatial)
     time_shift, globals_per_block = int(time_shift), int(globals_per_block)
@@ -1930,10 +1930,10 @@ def plan_adaptive_tile_batch(
     *,
     max_tile_batch=_MAX_TILE_BATCH,
 ):
-    """Plan L2-friendly adaptive tile batch size for 36L 2D+T batch tile decode."""
+    """Plan L2-friendly adaptive tile batch size for standard video VAE 2D+T batch tile decode."""
     cap = max(1, int(max_tile_batch))
     # Cap multi-frame clips (seq_len_tile >= 1000, e.g. T_clip >= 5 at 16x16) to <= 8 tiles
-    # so 36L stays L2-warm and peak VRAM stays bounded on 480p/768p video.
+    # so standard video VAE stays L2-warm and peak VRAM stays bounded on 480p/768p video.
     eff_cap = min(cap, 8) if int(seq_len_tile) >= 1000 else cap
     if free_vram is None:
         return min(eff_cap, 16)
@@ -2116,7 +2116,7 @@ def _call_linear_slot(
 
 
 class _H3DecoderBlock(nn.Module):
-    """Unified ViT3D / Sol block with Int8ConvRotLinear or dense nn.Linear slots."""
+    """Unified H3 decoder block with Int8ConvRotLinear or dense nn.Linear slots."""
 
     def __init__(self, dim, ffn_dim, heads, dim_head, eps, block_qdescs, has_biases, dtype):
         super().__init__()
@@ -2213,7 +2213,7 @@ def _check_proj_out_fp16_safety(proj_w, proj_b, target_dtype):
 
 
 def _build_and_load_decoder_core(spec, target_dtype, sd):
-    """Shared decoder module builder & weight loader for both 24L Sol and 36L ViT3D."""
+    """Shared decoder module builder & weight loader for both lightweight and standard video VAEs."""
     dim = int(spec.dim)
     ffn_dim = int(spec.ffn_dim)
     heads = int(spec.heads)
@@ -2629,7 +2629,7 @@ def _require_5d_encoder_weights(spec):
 
 
 def _encode_video_or_tiled(module, x, *, device=None, tile_x=None, tile_y=None, overlap=None):
-    """Shared encoder path for both Sol and 36L (4D/5D, T=1/video, aligned tiled encode, CPU bf16)."""
+    """Shared encoder path for lightweight and standard video VAEs (4D/5D, T=1/video, aligned tiled encode, CPU bf16)."""
     _require_5d_encoder_weights(getattr(module, "spec", None))
     if not module.has_encoder or module.encoder is None or module.quant_conv is None:
         raise RuntimeError(
@@ -2709,11 +2709,11 @@ def _encode_video_or_tiled(module, x, *, device=None, tile_x=None, tile_y=None, 
     return (mean - lm) / ls
 
 
-# -- 24L Sol fused video/image VAE --------------------------------------------
+# -- Lightweight fused video/image VAE ----------------------------------------
 
 @_console_safe_methods
 class _QuantFuncSolVideoVAE(nn.Module):
-    """24L Sol MiniMax-H3 video/image VAE with shifted-window fusion and monotonic OOM backoff."""
+    """Lightweight MiniMax-H3 video/image VAE with shifted-window fusion and monotonic OOM backoff."""
 
     comfy_has_chunked_io = True
     _qf_is_minimax_h3_video_vae = True
@@ -2819,7 +2819,7 @@ class _QuantFuncSolVideoVAE(nn.Module):
         return p.add_(self.pixel_mean.to(device=raw.device, dtype=torch.float32)).clamp_(0.0, 1.0)
 
     def _decode_sol_raw_chunk(self, z_denorm_sub, t_global_offset, *, first_frame_only=False):
-        """Run full 24L Sol shifted-window decoder on a chunk -> raw ImageNet [B,3,F_sub,H*16,W*16]."""
+        """Run full lightweight shifted-window decoder on a chunk -> raw ImageNet [B,3,F_sub,H*16,W*16]."""
         b, _c, t_sub, h, w = z_denorm_sub.shape
         device = z_denorm_sub.device
         dtype = z_denorm_sub.dtype
@@ -3216,10 +3216,10 @@ class _QuantFuncSolVideoVAE(nn.Module):
         return _encode_video_or_tiled(self, x_in, device=dev, tile_x=tile_x, tile_y=tile_y, overlap=overlap)
 
 
-# -- 36L ViT3D decoder helper & lazy ComfyUI subclasses -----------------------
+# -- Standard video decoder helper & lazy ComfyUI subclasses ------------------
 
 class _QuantFunc36LDecoder(nn.Module):
-    """36L ViT3D decoder using Int8ConvRotLinear/dense slots, attention_mode, and FP32 norm_out."""
+    """Standard video VAE decoder using Int8ConvRotLinear/dense slots, attention_mode, and FP32 norm_out."""
 
     def __init__(self, spec, target_dtype, attention_mode, sd):
         super().__init__()
@@ -3386,7 +3386,7 @@ def _get_comfy_vae_classes():
             _qf_is_minimax_h3_video_vae = True
 
             def __init__(self, spec, target_dtype, attention_mode, sd, *, defer_encoder=False):
-                # Initialize nn.Module directly (bypassing MiniMaxH3VideoVAE.__init__'s unused ViT3DDecoder
+                # Initialize nn.Module directly (bypassing MiniMaxH3VideoVAE.__init__'s unused upstream decoder
                 # & unconditional EncoderFCN3D allocation) while preserving full MiniMaxH3VideoVAE contract.
                 nn.Module.__init__(self)
                 defaults = _minimax_h3_defaults()
@@ -4013,7 +4013,7 @@ def _get_comfy_vae_classes():
 
         @_console_safe_methods
         class _QuantFuncH3ComfyVAE(csd.VAE):
-            """ComfyUI comfy.sd.VAE wrapper around _QuantFuncSolVideoVAE / _QuantFunc36LVideoVAE / native VAE."""
+            """ComfyUI comfy.sd.VAE wrapper around lightweight, standard, or native H3 VAE modules."""
 
             def __init__(self, first_stage_model, *, device, vae_dtype):
                 self.first_stage_model = first_stage_model.eval()
@@ -5190,7 +5190,7 @@ def load_h3_comfy_vae(
 # -- ComfyUI node (local, zero API-key, zero log_level) -----------------------
 
 class QuantFuncH3VAE:
-    """Loads MiniMax-H3 video (24L Sol, 36L) and image (24L ViT2D, 36L PH3-ViT) VAEs from ComfyUI/models/vae/."""
+    """Loads MiniMax-H3 video and image VAEs from ComfyUI/models/vae/."""
 
     RETURN_TYPES = ("VAE",)
     RETURN_NAMES = ("VAE",)
@@ -5201,8 +5201,8 @@ class QuantFuncH3VAE:
     FUNCTION = "load_vae"
     CATEGORY = "model/loaders"
     DESCRIPTION = (
-        "Loads MiniMax-H3 video (24-layer Sol, 36-layer) and image (24-layer ViT2D, 36-layer PH3-ViT) VAEs "
-        "from models/vae/ with automatic format detection, native acceleration, and memory-adaptive decoding."
+        "Loads MiniMax-H3 video and image VAEs from models/vae/ with automatic format detection, "
+        "native acceleration, and memory-adaptive decoding."
     )
 
     @classmethod
@@ -5214,7 +5214,7 @@ class QuantFuncH3VAE:
                     {
                         "tooltip": (
                             "MiniMax-H3 VAE checkpoint in ComfyUI/models/vae/ "
-                            "(supports 24-layer Sol, 36-layer video, and 24L/36L image VAEs)."
+                            "(supports video and image VAEs)."
                         )
                     },
                 ),

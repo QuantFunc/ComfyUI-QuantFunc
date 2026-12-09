@@ -11,16 +11,11 @@ All Python and JavaScript SOURCE in this repository — the ComfyUI node layer,
 format adapters, auto-updater, model loaders, web assets, scripts, and tutorials —
 is open: it may be read, audited, and modified.
 
-The authoritative terms for the open plugin source are those published for the
-QuantFunc plugin at:
+The authoritative terms for the open plugin source are those published by
+MYNDEER LLC at:
 
+    https://www.quantfunc.com/terms
     https://www.modelscope.cn/models/QuantFunc/Plugin
-
-[PENDING MAINTAINER CONFIRMATION: insert the canonical SPDX open-source license
- identifier and full license text for the plugin source here (e.g. MIT / Apache-2.0
- / GPL-3.0). The README currently references the published terms above without an
- SPDX identifier; this file should be updated once the maintainer confirms the exact
- open-source license and the copyright-holding legal entity.]
 
 The open source is provided deliberately: everything in this plugin that touches
 your machine, your files, and the network is auditable Python. See docs/NETWORK.md
@@ -49,14 +44,11 @@ See docs/NETWORK.md for the full network and offline policy.
 You may not reverse-engineer, decompile, disassemble, or redistribute the engine
 binaries except to the extent expressly permitted by the EULA or by applicable law.
 
-    QuantFunc EULA: [PENDING MAINTAINER CONFIRMATION — insert the canonical EULA
-    URL. Until then, the published terms at the ModelScope link above govern.]
+    QuantFunc Terms & EULA: https://www.quantfunc.com/terms
+    QuantFunc Privacy Policy: https://www.quantfunc.com/privacy
 
 ------------------------------------------------------------------------------
 Copyright
 ------------------------------------------------------------------------------
-Copyright (c) the QuantFunc project. All rights in the proprietary engine binaries
+Copyright (c) 2026 MYNDEER LLC. All rights in the proprietary engine binaries
 are reserved.
-
-[PENDING MAINTAINER CONFIRMATION: set the copyright-holding legal entity
- (e.g. "MYNDEER LLC") on the line above.]

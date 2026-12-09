@@ -12,6 +12,9 @@
 
 <p align="center">
   🌐 <a href="https://www.quantfunc.com/">官网</a> &nbsp;|&nbsp;
+  📘 <a href="https://www.quantfunc.com/docs/comfyui">文档</a> &nbsp;|&nbsp;
+  🐍 <a href="https://www.quantfunc.com/docs/python-sdk">Python SDK</a> &nbsp;|&nbsp;
+  📊 <a href="https://www.quantfunc.com/methodology">评测方法</a> &nbsp;|&nbsp;
   🤗 <a href="https://huggingface.co/QuantFunc">Hugging Face</a> &nbsp;|&nbsp;
   🤖 <a href="https://www.modelscope.cn/profile/QuantFunc">ModelScope</a> &nbsp;|&nbsp;
   💬 <a href="#wechat">微信群</a> &nbsp;|&nbsp;
@@ -160,20 +163,20 @@
 ### 3. 四平台量化 GEMM（`17 / 17` 胜出 Stock ComfyUI）
 
 > **核心结论 —— 全平台全格式核函数领先：**
-> **QuantFunc INT4 (`r128`)** 拿下 **36/36 单形状全胜（`1.30×–1.43×`，最高 `1,008 TFLOPS`）**；官方 `INT8`、`A8W4` 与 SM120 原生 `NVFP4`（`1.36×` / **`1,421 TFLOPS`**）同样全面领先 `comfy-kitchen 0.2.40`。
+> **QuantFunc INT4** 拿下 **36/36 单形状全胜（`1.30×–1.43×`，最高 `1,008 TFLOPS`）**；官方 `INT8`、`A8W4` 与 SM120 原生 `NVFP4`（`1.36×` / **`1,421 TFLOPS`**）同样全面领先 `comfy-kitchen 0.2.40`。
 
 <p align="center">
   <img src="assets/fig_4sm_gemm_vs_comfyui.png" width="100%" alt="4-Platform Quantized GEMM Benchmark vs Stock ComfyUI">
 </p>
 
-9 个生产级 DiT 线性层形状、64 MiB L2 冲刷、CUDA Event 中位延迟（`QuantFunc INT4 r128` 对比 ComfyUI `INT8 ConvRot`）：
+9 个生产级 DiT 线性层形状、64 MiB L2 冲刷、CUDA Event 中位延迟（`QuantFunc INT4` 对比 ComfyUI `INT8 ConvRot`）：
 
 <table width="100%">
   <thead>
     <tr>
       <th align="left" width="185">GPU 平台</th>
       <th align="right" width="185">ComfyUI <code>INT8</code></th>
-      <th align="right" width="170"><b>QF <code>INT4 (r128)</code></b></th>
+      <th align="right" width="170"><b>QF <code>INT4</code></b></th>
       <th align="right" width="145">QF <code>INT8</code></th>
       <th align="right" width="170">QF <code>A8W4</code> <i>(混合 / 非对称)</i></th>
       <th align="right" width="145">QF <code>NVFP4</code></th>
@@ -423,12 +426,12 @@
     <tr>
       <td align="left"><b>引擎自动安装 / 启动更新检查</b></td>
       <td align="left">启动后台检查 <i>(断网自动回退)</i></td>
-      <td align="left">开源 Python 仅拉取静态 <code>version.json</code>（无密钥/无遥测）；断网时自动使用本地已装引擎；放置 <code>bin/<os>/.dev_lib_lock</code> 或设 <code>QF_NATIVE_SO_PATH</code> 可彻底关闭。</td>
+      <td align="left">开源 Python 仅拉取静态 <code>version.json</code>（无密钥/无遥测）；断网时自动使用本地已装引擎；设置 <code>QF_AUTO_UPDATE=0</code> 或 <code>QF_NATIVE_SO_PATH</code> 可彻底关闭。</td>
     </tr>
   </tbody>
 </table>
 
-完整网络规范：[`docs/NETWORK.md`](docs/NETWORK.md) · 更新日志：[`CHANGELOG.md`](CHANGELOG.md) · 使用条款：[`LICENSE`](LICENSE) · 安全说明：[`SECURITY.md`](SECURITY.md)
+完整网络规范：[`docs/NETWORK.md`](docs/NETWORK.md) · 更新日志：[`CHANGELOG.md`](CHANGELOG.md) · 使用条款：[`LICENSE`](LICENSE) / [官网条款](https://www.quantfunc.com/terms) · [隐私政策](https://www.quantfunc.com/privacy) · 安全说明：[`SECURITY.md`](SECURITY.md)
 
 ---
 
@@ -450,7 +453,7 @@
 <details><summary>历史版本与第三方致谢（详见 CHANGELOG.md）</summary>
   <ul>
     <li><strong>Engine 0.0.24 · Plugin 0.0.13：</strong> 四代 GPU 原生支持 ComfyUI 官方 <code>INT8 ConvRot</code>、<code>A8W4</code>（混合与非对称）与 SM120 <code>NVFP4</code>，覆盖全部 4 大模型系列（端到端 <strong>1.09×–4.26×</strong>、最高省 <strong>11.0 GiB</strong> 显存、<strong>17/17 GEMM</strong>、<strong>48/48 注意力</strong>），<strong>全程 100% 离线、无需 API Key</strong>；通过 <strong>6 GB+ 低显存流式实测</strong>（<code>2.19–3.61 GiB</code> 覆盖 Qwen-Image-2.1 / Krea-2 / LTX-2.5 22B AV）；向后兼容 Plugin <code>0.0.08</code>–<code>0.0.12</code> 与 SDK <code>0.0.08</code>。</li>
-    <li><strong>Engine 0.0.23 · Plugin 0.0.12：</strong> 内置 <code>QuantFuncH3LatentUpscale</code> 纯潜空间神经超分（<code>LBH 2D v1</code> + <code>two_stage_sharp</code>）、解码后自动清晰度增强与 FP32 TimeEmbedder 精度岛。</li>
+    <li><strong>Engine 0.0.23 · Plugin 0.0.12：</strong> 内置 <code>QuantFuncH3LatentUpscale</code> 纯潜空间神经超分（<code>LBH 2D v1</code> + <code>two_stage_sharp</code>）、解码后自动清晰度增强与更高精度的时间步条件计算。</li>
     <li><strong>Plugin 0.0.11：</strong> 全部视频工作流接入 <code>QuantFuncVideoResolution</code> 与 <code>QuantFuncH3FlexScheduler</code>。</li>
     <li><strong>Plugin 0.0.10：</strong> 全平台统一 <code>sparse_attn</code> 档位（<code>off</code> / <code>quality</code> / <code>balanced</code> / <code>fast</code>）。</li>
     <li><strong>第三方致谢：</strong> <code>qf_h3_latent_upscaler.py</code> 结构改编自 <a href="https://github.com/LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler">LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler</a>（MIT），权重遵循 Apache-2.0。</li>
@@ -459,7 +462,7 @@
 
 ## 社区与交流
 
-[Discord](https://discord.gg/jCp9TpFWcn) · [官网](https://www.quantfunc.com/) · [许可与发布](https://www.modelscope.cn/models/QuantFunc/Plugin)
+[Discord](https://discord.gg/jCp9TpFWcn) · [官网](https://www.quantfunc.com/) · [文档](https://www.quantfunc.com/docs/comfyui) · [Python SDK](https://www.quantfunc.com/docs/python-sdk) · [评测方法](https://www.quantfunc.com/methodology) · [条款](https://www.quantfunc.com/terms) · [隐私](https://www.quantfunc.com/privacy) · [许可与发布](https://www.modelscope.cn/models/QuantFunc/Plugin)
 
 <div align="center" id="wechat">
   <img src="assets/WeChat.jpg" width="220" alt="微信群">

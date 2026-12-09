@@ -63,7 +63,7 @@ def _cq_stub(offsets=None, dtype="U8"):
 
 
 def _family_tensor_keys(family, *, prefix=""):
-    """Minimal stripped tensor key sets matching C++ model_factory.cpp for each of the 6 supported families."""
+    """Minimal stripped tensor key sets matching the native engine's family signatures for each of the 6 supported families."""
     raw = {
         "minimax-h3": [
             "token_refiner.blocks.0.attn.weight",
@@ -176,13 +176,13 @@ class CheckpointHeaderPreflightTests(unittest.TestCase):
                 _runtime_mixed_convrot_fmt(),
             ),
             (
-                "community_h3_svdq_renamed.safetensors",
+                "community_h3_int4_renamed.safetensors",
                 "qweight",
                 "model.",
                 "int8_tensorwise",
             ),
             (
-                "community_h3_svdq_n64_renamed.safetensors",
+                "community_h3_int4_n64_renamed.safetensors",
                 "qweight_n64",
                 "",
                 "nvfp4",
@@ -220,7 +220,7 @@ class CheckpointHeaderPreflightTests(unittest.TestCase):
                         p, fam, model_config=cfg, transformer_name="arbitrary_community_name.safetensors",
                         expected_patterns=("*official*",),
                     )
-        # Also test asym_w4a8 & nvfp4 via qmeta / .comfy_quant and linear_dtype='int4'
+        # Also test A8W4 & nvfp4 via qmeta / .comfy_quant and linear_dtype='int4'
         for qk, fmt, ld in (
             ("qmeta", "asym_w4a8", None),
             ("comfy_quant_payload", "nvfp4", None),
@@ -329,12 +329,12 @@ class CheckpointHeaderPreflightTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "qweight dtype"):
             qf_file_hints.verify_checkpoint_header_for_family(p_qw_i32, "minimax-h3")
 
-        # 1c. .qweight I8 without QuantFunc SVDQ scales (.wscales/.wcscales/.wtscale)
+        # 1c. .qweight I8 without QuantFunc INT4 scale tensors
         p_qw_noscale = _write_st(self.tmp / "h3_qw_noscale.safetensors", {
             **h3_hdr,
             f"{base_target}.qweight": _w("I8"),
         })
-        with self.assertRaisesRegex(RuntimeError, "SVDQ scale"):
+        with self.assertRaisesRegex(RuntimeError, "QuantFunc INT4 scale"):
             qf_file_hints.verify_checkpoint_header_for_family(p_qw_noscale, "minimax-h3")
 
         # 2. .comfy_quant boundary & zero/empty/negative/truncated/mixed-FP8 attacks MUST fail closed

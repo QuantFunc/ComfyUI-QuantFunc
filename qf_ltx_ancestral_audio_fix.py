@@ -33,7 +33,7 @@ only where MEASURED clean. Routing (checked in order):
      substitute euler here — that would silently downgrade heun/dpm_2 to 1st-order euler.
 
 Per-sampler dB validation (euler-reference A/B on the real QF LTX-2.5 AV int4 model): see the fix commit
-message + cluster dossier. Non-QF-AV models are BYTE-UNCHANGED (the wrapper early-returns to the original).
+message and regression tests. Non-QF-AV models are BYTE-UNCHANGED (the wrapper early-returns to the original).
 
 We wrap only comfy.samplers.KSampler.SAMPLERS (the UI-exposed names), NOT the internal `*_RF` delegates —
 euler_ancestral etc. delegate to their `_RF` sibling POSITIONALLY (sampling.py:218/342/718); wrapping BOTH
@@ -41,8 +41,8 @@ double-bound eta ("got multiple values for argument 'eta'"). The parent's forced
 UNwrapped `_RF` on its own. Args are normalised via inspect.Signature.bind so forcing eta/s_churn never
 collides with a positionally-passed value.
 
-TRADEOFF (user-ACCEPTED): the VIDEO becomes deterministic (loses ancestral stochasticity) — the price for
-clean audio + full generality + safety (decoupling the lanes is unsafe: video<->audio cross-attention).
+TRADEOFF (accepted): the VIDEO becomes deterministic (loses ancestral stochasticity) - the price for
+clean audio + full generality + safety (decoupling the lanes is unsafe due to video-audio coupling).
 """
 import inspect
 import logging
@@ -57,7 +57,7 @@ _ORIG_EULER = None   # the UNWRAPPED sample_euler, captured at install() before 
 
 # EMPIRICAL: samplers whose body-preserving neutralization (eta=0 / s_churn=0) was MEASURED to produce
 # silent/degenerate audio through the engine's stateless forward → force euler-substitution instead. Add a
-# name here ONLY on a measured break; keep the measured evidence in the commit/dossier. The _gpu/_cfg_pp
+# name here ONLY on a measured break; keep the measured evidence in the commit notes. The _gpu/_cfg_pp
 # variants of a listed base inherit its eta=0 trajectory (the wrapper removes the extra noise), so they are
 # listed alongside the base.
 _FORCE_EULER = {
@@ -69,7 +69,7 @@ _FORCE_EULER = {
     # (ii) cfg++ samplers whose OWN body view/reshapes the latent to a SINGLE-lane shape that is invalid
     #      for the 2x (video+audio) AV latent → they RuntimeError ("shape [1,128,16,9,16] invalid for
     #      input of size 589824") regardless of this fix; euler-sub runs plain euler instead, bypassing
-    #      the broken cfg++ body → clean audio. (Measured on 远程-linux; the comfy source LINE NUMBERS
+    #      the broken cfg++ body -> clean audio. (Measured on Linux; the comfy source LINE NUMBERS
     #      for these samplers vary by ComfyUI version, so we key on the sampler NAME, not a line.)
     "sample_euler_ancestral_cfg_pp",       # cfg++ view/reshape crash on the AV latent (measured)
     "sample_dpmpp_2s_ancestral_cfg_pp",    # cfg++ view/reshape crash on the AV latent (measured)

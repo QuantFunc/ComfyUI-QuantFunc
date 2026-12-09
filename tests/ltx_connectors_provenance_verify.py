@@ -32,12 +32,31 @@ import sys
 _VID = "model.diffusion_model.video_embeddings_connector."
 _AUD = "model.diffusion_model.audio_embeddings_connector."
 
-_DEF_COMPLETION = ("/media/jonathan/Data/ComfyUI/models/diffusion_models/"
-                   "ltx-2.5-connectors-comfy-int8-convrot.safetensors")
-_DEF_MIRROR = ("/media/jonathan/Data/ComfyUI/models/diffusers/"
-               "ltx-2.5-22b-dev-transformer-comfy-int8-convrot.safetensors")
-_DEF_ALLIN = ("/media/jonathan/Data/ComfyUI/models/diffusion_models/"
-              "ltx-2.5-22b-distilled-quantfunc-int4-r128-allin-int8.safetensors")
+_REL_COMPLETION = os.path.join(
+    "models", "diffusion_models", "ltx-2.5-connectors-comfy-int8-convrot.safetensors"
+)
+_REL_MIRROR = os.path.join(
+    "models", "diffusers", "ltx-2.5-22b-dev-transformer-comfy-int8-convrot.safetensors"
+)
+_REL_ALLIN = os.path.join(
+    "models", "diffusion_models", "ltx-2.5-22b-distilled-quantfunc-int4-r128-allin-int8.safetensors"
+)
+
+
+def _default_comfy_root(script_path=None):
+    env_root = os.environ.get("COMFY_ROOT", "").strip()
+    if env_root and os.path.isdir(env_root):
+        return env_root
+    p = os.path.abspath(script_path if script_path is not None else __file__)
+    for _ in range(6):
+        parent = os.path.dirname(p)
+        if parent == p:
+            break
+        p = parent
+        if (os.path.isfile(os.path.join(p, "comfy", "model_management.py"))
+                or os.path.isfile(os.path.join(p, "nodes.py"))):
+            return p
+    return ""
 
 
 def _read_header(path):
@@ -68,15 +87,20 @@ def _connector_keys(hdr):
                   if k != "__metadata__" and ("embeddings_connector" in k))
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--completion", default=_DEF_COMPLETION)
-    ap.add_argument("--mirror", default=_DEF_MIRROR)
-    ap.add_argument("--allin", default=_DEF_ALLIN)
-    args = ap.parse_args()
+def main(argv=None):
+    root = _default_comfy_root()
+    def_completion = os.path.join(root, _REL_COMPLETION) if root else ""
+    def_mirror = os.path.join(root, _REL_MIRROR) if root else ""
+    def_allin = os.path.join(root, _REL_ALLIN) if root else ""
 
-    missing = [p for p in (args.completion, args.mirror, args.allin)
-               if not os.path.exists(p)]
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--completion", default=def_completion)
+    ap.add_argument("--mirror", default=def_mirror)
+    ap.add_argument("--allin", default=def_allin)
+    args = ap.parse_args(argv)
+
+    missing = [p or "<unset>" for p in (args.completion, args.mirror, args.allin)
+               if not p or not os.path.exists(p)]
     if missing:
         print("SKIP: missing input file(s) — provenance not verifiable on this box:")
         for p in missing:

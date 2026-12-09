@@ -1,4 +1,4 @@
-// Loader layout (user 2026-09-28 「要输入的都在上方 开关的统一在下方」): on every QuantFunc loader the value inputs come first
+// Loader layout: on every QuantFunc loader the value inputs come first
 // and the switches last, and the MiniMax-H3 loader no longer has its partial-denoise switch (double sampling always
 // works). ComfyUI restores a saved node's widget values by POSITION, so a workflow saved with the previous order would put
 // each value into the wrong widget. This remaps such a workflow once, on load, and stamps every loader node with the

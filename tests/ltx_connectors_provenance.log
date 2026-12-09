@@ -1,5 +1,5 @@
 # LTX-2.5 connectors completion-file provenance — recorded run
-# host: jonathan-System-Product-Name  utc: 2026-08-30T19:22:26Z  commit: 43045b4
+# host: verification-host  utc: 2026-08-30T19:22:26Z  commit: 43045b4
 # reproduce: python3 tests/ltx_connectors_provenance_verify.py
 # inputs (per-box weights, NOT committed):
 #   2020918024 models/diffusion_models/ltx-2.5-connectors-comfy-int8-convrot.safetensors

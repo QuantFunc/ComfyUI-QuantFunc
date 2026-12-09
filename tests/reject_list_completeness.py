@@ -59,12 +59,12 @@ _AUDITED_MODELS = (
     #    runs comfy's LTXV.extra_conds on this model) and the session begin takes the engine fps from it
     #    (QFLTXModel._call_fps) — the engine's video + video<->audio RoPE time grid.
     #    (It was once read as metadata after the loader's fps widget went away; the session then ran every 24-fps
-    #    graph at a hardcoded 25 and the audio died, 2026-09-28.) It is ALWAYS emitted, so it must NOT be rejected.
+    #    graph at a hardcoded 25 and the audio broke.) It is ALWAYS emitted, so it must NOT be rejected.
     #  • attention_mask — the TE PADDING mask. The engine runs the connector internally on the full
     #    c_crossattn sequence; it is infra present on normal runs, NOT user-wired conditioning, so
     #    rejecting it would break normal generation. Listing it here makes the acceptance EXPLICIT +
     #    auditable, not silent.
-    #  • denoise_mask — ACCEPTED BY INHERITANCE (wan-align 2026-08-22 "只关注latent"): the Inplace
+    #  • denoise_mask — ACCEPTED BY INHERITANCE (latent-only boundary): the Inplace
     #    i2v latent route rides it. It reaches the SAMPLER (KSamplerX0Inpaint), not extra_conds, and
     #    QFLTXModel deliberately INHERITS BaseModel.scale_latent_inpaint (no loud-fail override) so
     #    comfy blends x against the clean latent per step OUTSIDE the model — exact for this seam
@@ -353,12 +353,15 @@ def _resolve_comfy_root(comfy_root, _use_fallback=True):
         return comfy_root
     if not _use_fallback:
         return None
-    for c in (os.environ.get("COMFY_ROOT", ""), "/root/qf-comfy-nat/ComfyUI", "/media/jonathan/Data/ComfyUI"):
-        if c and os.path.isfile(_comfy_model_base(c)):
-            return c
+    env_root = os.environ.get("COMFY_ROOT", "").strip()
+    if env_root and os.path.isfile(_comfy_model_base(env_root)):
+        return env_root
     p = _HERE
     for _ in range(6):
-        p = os.path.dirname(p)
+        parent = os.path.dirname(p)
+        if parent == p:
+            break
+        p = parent
         if os.path.isfile(_comfy_model_base(p)):
             return p
     return None

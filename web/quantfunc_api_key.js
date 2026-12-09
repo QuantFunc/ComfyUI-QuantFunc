@@ -1,8 +1,8 @@
-// The API key row of the QuantFunc loaders (user 2026-09-27): optional and empty by default until the user enters a
+// The API key row of the QuantFunc loaders: optional and empty by default until the user enters a
 // personal key; a key typed here wins and is saved to user config.json, while leaving it empty uses any key in
 // QUANTFUNC_API_KEY / user config.json / shipped config.default.json (and is never needed for official offline
 // checkpoints). Clearing a previously saved row POSTs {key: "", clear: true} to clear user config.json. It is
-// ComfyUI's native text widget (user 2026-09-28: label on the left, value on the right, like every other row), placed
+// ComfyUI's native text widget (label on the left, value on the right, like every other row), placed
 // with the value inputs above the switches, on exactly the QuantFunc nodes that declare the hidden `api_key` input
 // (qf_api_key.add_api_key_input).
 //
