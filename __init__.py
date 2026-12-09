@@ -934,18 +934,11 @@ if _IMPORT_OK:
                                          "faces or small objects can differ. ON: the highest quality, a little slower. Takes "
                                          "effect on the next run."})
 
-    def _pinned_memory_input(default_on):
-        return ("BOOLEAN", {"default": default_on, "tooltip": (
-            "ON (default for LTX-2.5, which moves the most model data on graphics cards with little VRAM): faster on such "
-            "cards. " if default_on else
-            "OFF (default): the model is kept in ordinary system memory. ON: faster on graphics cards with little VRAM. ") +
-            "When enough RAM is free, the model is kept in locked system memory, which the rest of the PC cannot use while "
-            "the model is loaded; on a PC with little RAM this can make the system unstable. " +
-            ("OFF: the model is kept in ordinary system memory. " if default_on else "") +
-            "Changing it reloads the model."})
-
-    _PINNED_MEMORY_INPUT = _pinned_memory_input(False)
-    _PINNED_MEMORY_INPUT_LTX = _pinned_memory_input(True)
+    _PINNED_MEMORY_INPUT = ("BOOLEAN", {"default": False, "tooltip": (
+        "OFF (default): the model is kept in ordinary system memory. ON: faster on graphics cards with little VRAM. "
+        "When enough RAM is free, the model is kept in locked system memory, which the rest of the PC cannot use while "
+        "the model is loaded; on a PC with little RAM this can make the system unstable. "
+        "Changing it reloads the model.")})
     _QUALITY_LEGACY_HIDDEN = {
         "quality": ("STRING", {}),
         "sol_tau": ("FLOAT", {}),
@@ -1109,7 +1102,6 @@ if _IMPORT_OK:
         """LTX-2.5 joint audio+video loader."""
 
         QF_FAMILY = "ltx2"
-        _DEFAULT_PINNED_MEMORY = True
 
         @classmethod
         def INPUT_TYPES(cls):
@@ -1123,7 +1115,7 @@ if _IMPORT_OK:
                 "step_cache": _STEP_CACHE_INPUT,
                 "block_cache": _BLOCK_CACHE_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
-                "pinned_memory": _PINNED_MEMORY_INPUT_LTX,
+                "pinned_memory": _PINNED_MEMORY_INPUT,
             }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
 
         DESCRIPTION = (
@@ -1133,7 +1125,7 @@ if _IMPORT_OK:
 
         def load(self, transformer, model_config=None,
                  attention_backend="auto", sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
-                 step_cache=0.0, block_cache=0.0, quality_enhance=None, pinned_memory=True,
+                 step_cache=0.0, block_cache=0.0, quality_enhance=None, pinned_memory=False,
                  quality=None, sol_tau=None, sol_version=None, sol_enabled=None,
                  sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
             p, mm = self._load_common(

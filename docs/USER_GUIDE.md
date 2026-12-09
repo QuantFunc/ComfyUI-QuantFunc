@@ -52,7 +52,7 @@ ComfyUI/
 | Requirement | Minimum |
 |-------------|---------|
 | **GPU** | NVIDIA, on an x86_64 host. Linux and Windows: consumer compute capability 7.5 / 8.6 / 8.9 / 12.0 (RTX 20/30/40/50, T4, A10/A40, L4/L40, RTX PRO 6000 Blackwell). Not published: server SM 8.0/9.0/10.0/10.3, embedded 8.7/11.0/12.1, and Grace (aarch64) systems |
-| **VRAM** | 6 GB+ (low-VRAM GPUs stream blocks automatically with `pinned_memory` ON) |
+| **VRAM** | 6 GB+ (low-VRAM GPUs stream blocks automatically; `pinned_memory` ON speeds up streaming when system RAM is plentiful) |
 | **Driver** | NVIDIA ≥ 575 (CUDA 12 engine) or ≥ 580 (CUDA 13 engine) |
 | **CUDA Runtime** | PyTorch built for CUDA 12.6 or newer (CUDA 12 engine) or CUDA 13.0 or newer (CUDA 13 engine); the engine matches PyTorch's CUDA major |
 | **cuDNN** | 9.x |
@@ -192,12 +192,10 @@ Qwen-Image-2.1 native-loader workflows are in [`example_workflows/`](../example_
 The loaders' `quality_enhance` switch (MiniMax-H3, LTX-2, Krea-2 and Qwen-Image-2.1; default OFF): OFF is faster; the
 subject and scene stay the same, but details such as poses, faces or small objects can differ. ON gives the highest
 quality. Changing it never reloads the model.
-The loaders' `pinned_memory` switch: ON is faster on graphics cards with little VRAM. It is ON by default on the LTX-2.5
-loader (LTX-2.5 moves the most model data on such cards) and OFF by default on the MiniMax-H3, Krea-2 and Qwen-Image-2.1
-loaders. When enough RAM is free, the model is kept in locked system memory, which the rest of the PC cannot use while
+The loaders' `pinned_memory` switch (default OFF across all 6 loaders): ON is faster on graphics cards with little VRAM.
+When enough RAM is free, the model is kept in locked system memory, which the rest of the PC cannot use while
 the model is loaded; on a PC with little RAM this can make the system unstable. Changing it reloads the model. It applies
-to the whole ComfyUI session: once any loader has turned it on (the LTX-2.5 loader does by default), it stays on for every
-model until ComfyUI restarts.
+to the whole ComfyUI session: once any loader turns it on, it stays on for every model until ComfyUI restarts.
 The MiniMax-H3 and LTX-2.5 loaders accept two-stage (double-sampling) workflows as they are. The MiniMax-H3
 `audio_enhance` switch is deprecated and ignored by the PC Engine (retained only so older saved workflows continue to load cleanly).
 Several loaders that name the same transformer file share one copy of the model in memory. `quality_enhance`,

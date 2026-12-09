@@ -390,7 +390,7 @@ def main():
     finally:
         qfn._log.removeHandler(_wh)
     check("qf_layout: 2 anomalous non-boolean tails coerce safely to defaults and log migration warning",
-          ltx_mig.model._video_enhance is False and ltx_mig_cfg.get("pinned_memory") is True
+          ltx_mig.model._video_enhance is False and "pinned_memory" not in ltx_mig_cfg
           and h3_mig.model._video_enhance is False and h3_mig.model._audio_enhance is False
           and "pinned_memory" not in h3_mig_cfg
           and sum("migrated non-boolean" in m for m in _warn_msgs) >= 5,
@@ -428,7 +428,7 @@ def main():
               c_def.get("model_arch") == arch and os.path.isfile(c_def.get("config_path", ""))
               and "denoise_only" not in c_def and "use_pinned_memory" not in c_def
               and c_on.get("pinned_memory") is True and "pinned_memory" not in c_off
-              and (c_def.get("pinned_memory") is True if fam == "ltx2" else "pinned_memory" not in c_def)
+              and "pinned_memory" not in c_def
               and os.path.basename(wp) == _pm_loads[fam][1]
               for fam, (arch, wp, c_def, c_on, c_off) in _fam_cfgs.items()),
           f"-> links={_link_calls}")
@@ -880,7 +880,8 @@ def main():
     _ltx_plain.extra_conds(frame_rate=24)
     _load_sigs_ok = all(
         list(inspect.signature(qfn.NODE_CLASS_MAPPINGS[n].load).parameters)[:3] == ["self", "transformer", "model_config"]
-        and inspect.signature(qfn.NODE_CLASS_MAPPINGS[n].load).parameters["pinned_memory"].default is (n == "QuantFuncLTXLoader")
+        and inspect.signature(qfn.NODE_CLASS_MAPPINGS[n].load).parameters["pinned_memory"].default is False
+        and qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES()["optional"]["pinned_memory"][1]["default"] is False
         for n in _SIX
     )
     check("T13/T19 polymorphism MRO, loader base inheritance & fresh QFLTXModel _pending_frame_t_scale is None",

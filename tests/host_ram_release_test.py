@@ -167,7 +167,7 @@ class HostRamRelease(unittest.TestCase):
 
     # ── #748: a settings-only change. ComfyUI drops the old patcher at the prompt's first model load; the new loader may
     # run only after another node staged its model. The pipeline that loader makes again is kept while that prompt runs.
-    LTX_SIG = ("ltx2", "ltx.safetensors", None, True)   # an API prompt that omits model_config and pinned_memory (LTX: ON)
+    LTX_SIG = ("ltx2", "ltx.safetensors", None, False)   # an API prompt that omits model_config and pinned_memory (default OFF)
 
     @staticmethod
     def prompt(loader_inputs, *, connected=True):
@@ -204,7 +204,7 @@ class HostRamRelease(unittest.TestCase):
         self.assertFalse(avail.called)   # nothing releasable: no availability read, no release line
 
     def test_other_create_inputs_release_it(self):
-        for inputs in ({"pinned_memory": False}, {"transformer": "ltx-r32.safetensors"},
+        for inputs in ({"pinned_memory": True}, {"transformer": "ltx-r32.safetensors"},
                        {"pinned_memory": ["5", 0]}):   # another pipeline, or an input known only once its node runs
             with self.subTest(inputs=inputs):
                 self.dead_ltx()
@@ -343,7 +343,7 @@ class HostRamRelease(unittest.TestCase):
                 self.msgs.append(record.getMessage())
 
         for cls_name, family, default_pm in (
-            ("QuantFuncLTXLoader", "ltx2", True),
+            ("QuantFuncLTXLoader", "ltx2", False),
             ("QuantFuncH3Loader", "minimax-h3", False),
         ):
             for dirty in ("exact_kv_and_rows", 2, None):

@@ -117,7 +117,7 @@
         "auto",
         "off",
         false,
-        true
+        false
       ]
     },
     {
@@ -603,7 +603,7 @@
         "auto",
         "off",
         true,
-        true
+        false
       ]
     },
     {

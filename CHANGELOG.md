@@ -5,6 +5,22 @@ All notable changes to `ComfyUI-QuantFunc` are documented in this file.
 
 ---
 
+## [0.0.18] - 2026-12-09 (Engine 0.0.25)
+
+### English
+- **Unified `pinned_memory=False` Default Across All Loaders & Workflows:** Standardized `pinned_memory` to `False` by default across all 6 model loaders (including `QuantFuncLTXLoader`, Python `INPUT_TYPES` / `load()`, and frontend layout migration `web/quantfunc_loader_layout.js`) as well as all 20 shipped example workflows, preventing unnecessary host-memory locking while keeping manual toggle support for low-VRAM streaming.
+- **MiniMax-H3 Fast VAE Default & Optional Lightweight Note:** Verified `QuantFunc Fast VAE` (`QuantFuncH3VAE`) stays active across all 10 MiniMax workflows with `minimax_h3_video_vae_int8_convrot.safetensors` preserved as the default video VAE across all 8 video workflows, and documented optional lightweight `minimax-h3-fast-vae-int8.safetensors` (`QuantFunc/Minimax-H3-Quantfunc-4bit`) in all 8 MiniMax-H3 video workflow notes.
+- **Offline Startup Control & Documentation Normalization:** Includes `QF_AUTO_UPDATE=0` offline startup opt-out and public documentation updates across the repository.
+- **Compatibility:** Reuses Engine `0.0.25` (no engine re-download needed if already installed); compatible with Plugin `0.0.08`–`0.0.18` and SDK `0.0.08`+.
+
+### 简体中文
+- **全系加载器与示例工作流统一默认关闭 `pinned_memory`（`False`）：** 将全部 6 个模型加载器（含 `QuantFuncLTXLoader`、Python 端 `INPUT_TYPES` / `load()` 与前端布局迁移 `web/quantfunc_loader_layout.js`）以及全部 20 份示例工作流统一默认设为 `pinned_memory=False`，避免不必要的系统锁页内存占用；低显存流式场景仍可手动开启。
+- **MiniMax-H3 Fast VAE 默认配置与可选轻量权重说明：** 保持全部 10 份 MiniMax 工作流启用 `QuantFunc Fast VAE`（`QuantFuncH3VAE`），8 份视频工作流默认权重严格保留官方 `minimax_h3_video_vae_int8_convrot.safetensors`，并在全部 8 份 MiniMax-H3 视频工作流说明中补充标注支持可选轻量加速权重 `minimax-h3-fast-vae-int8.safetensors`（可从 `QuantFunc/Minimax-H3-Quantfunc-4bit` 下载）。
+- **离线启动控制与文档规范化：** 包含 `QF_AUTO_UPDATE=0` 离线启动控制与公开仓库文档规范化更新。
+- **兼容性：** 直接复用 Engine `0.0.25`（已安装无需重复下载）；持续兼容 Plugin `0.0.08`–`0.0.18` 与 SDK `0.0.08`+。
+
+---
+
 ## [0.0.17] - 2026-12-09 (Engine 0.0.25)
 
 ### English

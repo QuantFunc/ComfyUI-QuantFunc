@@ -429,8 +429,9 @@ Full policy: [`docs/NETWORK.md`](docs/NETWORK.md) · Changelog: [`CHANGELOG.md`]
 
 ## Recent Updates
 
-### Engine 0.0.25 · Plugin 0.0.17
+### Engine 0.0.25 · Plugin 0.0.18
 
+- **Unified `pinned_memory=False` Default & Workflow Docs (`0.0.18`):** Standardized `pinned_memory` to `False` across all 6 model loaders (including `QuantFuncLTXLoader`) and all 20 shipped example workflows, kept `QuantFunc Fast VAE` (`QuantFuncH3VAE`) active across all 10 MiniMax workflows with `minimax_h3_video_vae_int8_convrot.safetensors` as the default video VAE and a note for optional lightweight `minimax-h3-fast-vae-int8.safetensors`, plus `QF_AUTO_UPDATE=0` offline startup control and public documentation updates — reusing Engine `0.0.25` with zero re-download.
 - **Standalone `INT8 ConvRot` Checkpoint Converter (`0.0.17`):** Added [`scripts/qf_checkpoint_convert.py`](scripts/qf_checkpoint_convert.py) ([guide](docs/checkpoint-convert.md)) with zero-`torch` 1 ms `--inspect`, streaming conversion from BF16/FP16/FP32/FP8 across all 8 QuantFunc families, bit-exact normalization for community `INT8 ConvRot` dialects, `--verify` numerical checks, and atomic publish — reusing Engine `0.0.25` with zero re-download.
 - **Instant On-Demand VAE Loading (`0.0.16`):** `QuantFunc Fast VAE` now loads on demand (`0 B` VRAM before decoding starts, `~11–16 ms` warm node reuse), reads only required weights during reference-image encoding, releases VRAM cleanly across repeated runs (`0 B` on unload, identical reload output), and defaults `pinned_memory` to `False` — reusing Engine `0.0.25` with zero re-download.
 
@@ -440,7 +441,7 @@ Full policy: [`docs/NETWORK.md`](docs/NETWORK.md) · Changelog: [`CHANGELOG.md`]
 - **6 GB+ Low-VRAM & Stability:** `11/11` full models (including 20 GB MiniMax-H3 + `1.87 GiB` LoRA) run zero-OOM at **`5.5 GiB`** free VRAM (saving up to **`4,207 MiB`** with zero quality loss), clean VRAM reclaim across repeated runs, and **`~0.27 s`** mid-run cancellation.
 - **Lossless End-to-End Speedups:** Windows RTX 5060 Ti 8 GB vs `0.0.24`: MiniMax-H3 `A8W4` **`1.83×` (`−45.3%`)**, LTX-2.5 `INT8` **`1.21×` (`−17.1%`)**, MiniMax-H3 Flex 6-step 640p 124f **`1.13×` (`−11.7%`)**, Qwen-Image-2.1 `INT8` **`1.12×` (`−10.9%`)**.
 - **Cleaner Audio Quality:** Reduced LTX-2.5 4-second speech error under default `auto` / 4-bit mode by **`65.6%`** (SM89), **`30.1%`** (SM120), and **`28.7%`** (SM75) with unchanged step speed.
-- **Backward compatibility:** Compatible with Plugin `0.0.08`–`0.0.17` & SDK `0.0.08`+.
+- **Backward compatibility:** Compatible with Plugin `0.0.08`–`0.0.18` & SDK `0.0.08`+.
 
 <details><summary>Earlier releases &amp; third-party attribution (see CHANGELOG.md)</summary>
   <ul>

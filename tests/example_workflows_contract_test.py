@@ -78,7 +78,7 @@ H3_STANDARD_8STEP_SPECS = {
         "step_cache": 0.0,
         "block_cache": 0.03,
         "audio_enhance": False,
-        "pinned_memory": True,
+        "pinned_memory": False,
         "expected_note_attn": "attention int8.",
         "expected_note_mode": "sparse_attn fast",
         "expected_note_qe": "quality_enhance on",
@@ -90,7 +90,7 @@ H3_STANDARD_8STEP_SPECS = {
         "step_cache": 0.0,
         "block_cache": 0.0,
         "audio_enhance": False,
-        "pinned_memory": True,
+        "pinned_memory": False,
         "expected_note_attn": "attention int8.",
         "expected_note_mode": "sparse_attn fast",
         "expected_note_qe": "quality_enhance on",
@@ -102,7 +102,7 @@ H3_STANDARD_8STEP_SPECS = {
         "step_cache": 0.0,
         "block_cache": 0.03,
         "audio_enhance": False,
-        "pinned_memory": True,
+        "pinned_memory": False,
         "expected_note_attn": "attention int8.",
         "expected_note_mode": "sparse_attn fast",
         "expected_note_qe": "quality_enhance on",
@@ -114,7 +114,7 @@ H3_STANDARD_8STEP_SPECS = {
         "step_cache": 0.0,
         "block_cache": 0.0,
         "audio_enhance": False,
-        "pinned_memory": True,
+        "pinned_memory": False,
         "expected_note_attn": "attention int8.",
         "expected_note_mode": "sparse_attn fast",
         "expected_note_qe": "quality_enhance on",
@@ -259,6 +259,8 @@ def _expected_sampler_name(name):
 
 QI21_LORA_FILE = "qwen_image_21_lightning_v2_rl_4steps_lora_rank64.safetensors"
 H3_VIDEO_VAE_FILE = "minimax_h3_video_vae_int8_convrot.safetensors"
+H3_FAST_VIDEO_VAE_FILE = "minimax-h3-fast-vae-int8.safetensors"
+H3_FAST_VAE_REPO = "QuantFunc/Minimax-H3-Quantfunc-4bit"
 H3_AUDIO_VAE_FILE = "minimax_h3_audio_vae_fp32.safetensors"
 _PATH_WIDGET_NODES = {
     "CLIPLoader": 0,
@@ -342,6 +344,7 @@ def _normalize_widget_spec(raw_spec):
         "kind": str(kind_or_choices),
         "min": opts.get("min"),
         "max": opts.get("max"),
+        "default": opts.get("default"),
     }
 
 
@@ -625,6 +628,10 @@ def _validate_loader_node(name, node, loader_schemas):
         )
     if "block_cache" in by_name and by_name["block_cache"] > 0.5:
         raise ValueError(f"{name}: node {nid} ({ntype}).block_cache={by_name['block_cache']!r} > 0.5")
+    if by_name.get("pinned_memory") is not False:
+        raise ValueError(
+            f"{name}: node {nid} ({ntype}).pinned_memory={by_name.get('pinned_memory')!r} is not False"
+        )
 
     sol_kwargs = {k: by_name[k] for k in by_name if k == "sparse_attn" or k.startswith("sol_")}
     opt = qf_sol.from_loader(**sol_kwargs)
@@ -667,8 +674,8 @@ def _validate_qi21(name, doc, loaders):
             raise ValueError(f"{name}: QI-2.1 loader sparse_attn={vals.get('sparse_attn')!r} != 'off'")
         if vals.get("quality_enhance") is not True:
             raise ValueError(f"{name}: QI-2.1 loader quality_enhance={vals.get('quality_enhance')!r} is not True")
-        if vals.get("pinned_memory") is not True:
-            raise ValueError(f"{name}: QI-2.1 loader pinned_memory={vals.get('pinned_memory')!r} is not True")
+        if vals.get("pinned_memory") is not False:
+            raise ValueError(f"{name}: QI-2.1 loader pinned_memory={vals.get('pinned_memory')!r} is not False")
 
     samplers = [n for n in doc["nodes"] if n.get("type") == "KSampler" and n.get("mode", 0) == 0]
     if not samplers:
@@ -1053,7 +1060,7 @@ def _validate_ltx25(name, doc, loaders):
         "quality_enhance": False,
         "step_cache": 0.0,
         "block_cache": 0.03,
-        "pinned_memory": True,
+        "pinned_memory": False,
     }
     for n, vals in ltx_loaders:
         for field, expected in expected_dials.items():
@@ -1080,6 +1087,12 @@ def _validate_ltx25(name, doc, loaders):
     for stale in ("default `auto`", "default `balanced`", "默认 `auto`", "默认 **`balanced`**"):
         if stale in note_text:
             raise ValueError(f"{name}: LTX-2.5 MarkdownNote id=1 contains stale default {stale!r}")
+    for tok in ("`pinned_memory` is OFF by default.", "`pinned_memory` 默认关闭。"):
+        if tok not in note_text:
+            raise ValueError(f"{name}: LTX-2.5 MarkdownNote id=1 missing pinned_memory default OFF token {tok!r}")
+    for stale in ("`pinned_memory` is ON by default.", "`pinned_memory` 默认开启。"):
+        if stale in note_text:
+            raise ValueError(f"{name}: LTX-2.5 MarkdownNote id=1 contains stale pinned_memory default ON {stale!r}")
     _validate_video_resolution_wiring(name, doc)
 
 
@@ -1167,6 +1180,10 @@ def _validate_minimax_h3(name, raw_text, doc, loaders):
         raise ValueError(f"{name}: MarkdownNote id=1 widgets_values_named['text'] out of sync")
     if H3_VIDEO_VAE_FILE not in text:
         raise ValueError(f"{name}: MarkdownNote id=1 must mention {H3_VIDEO_VAE_FILE!r}")
+    if H3_FAST_VIDEO_VAE_FILE not in text:
+        raise ValueError(f"{name}: MarkdownNote id=1 must mention optional {H3_FAST_VIDEO_VAE_FILE!r}")
+    if H3_FAST_VAE_REPO not in text:
+        raise ValueError(f"{name}: MarkdownNote id=1 must mention {H3_FAST_VAE_REPO!r}")
     if "QuantFuncH3VAE" not in text:
         raise ValueError(f"{name}: MarkdownNote id=1 must document 'QuantFuncH3VAE'")
     if "the VAEs" in text or "视频/音频 VAE" in text:
@@ -1286,7 +1303,7 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
         "block_cache": 0.0,
         "quality_enhance": spec["quality_enhance"],
         "audio_enhance": False,
-        "pinned_memory": True,
+        "pinned_memory": False,
     }
     for field, expected in expected_dials.items():
         actual = lvals.get(field)
@@ -2115,10 +2132,24 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
     def test_all_20_shipped_workflows_pass_contract(self):
         h3_prefixes = []
         img_prefixes = []
+        loader_count = 0
+        minimax_h3_vae_files = []
         for wf_name, raw_text in sorted(self.raw_workflows.items()):
             with self.subTest(workflow=wf_name):
                 doc = validate_workflow(wf_name, raw_text, self.schemas)
                 self.assertIsInstance(doc, dict)
+                wf_loaders = [
+                    n for n in doc["nodes"]
+                    if (n.get("type") or "").startswith("QuantFunc") and (n.get("type") or "").endswith("Loader")
+                ]
+                self.assertTrue(wf_loaders, f"{wf_name} missing QuantFunc loader")
+                for lnode in wf_loaders:
+                    loader_count += 1
+                    self.assertIs(lnode["widgets_values"][-1], False, f"{wf_name} node {lnode['id']}")
+                if wf_name.startswith("QuantFunc-MiniMaxH3-"):
+                    vaes = [n for n in doc["nodes"] if n.get("type") == "QuantFuncH3VAE" and n.get("mode", 0) == 0]
+                    self.assertEqual(len(vaes), 1, wf_name)
+                    minimax_h3_vae_files.append((wf_name, vaes[0]["widgets_values"][0]))
                 if wf_name.startswith("QuantFunc-MiniMaxH3-") and not wf_name.startswith("QuantFunc-MiniMaxH3-Image-"):
                     save = next(n for n in doc["nodes"] if n.get("type") == "SaveVideo")
                     prefix = save["widgets_values"][0]
@@ -2129,10 +2160,39 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 elif wf_name.startswith(("QuantFunc-MiniMaxH3-Image-", "QuantFunc-MOSS-Image-")):
                     save = next(n for n in doc["nodes"] if n.get("type") == "SaveImage")
                     img_prefixes.append(save["widgets_values"][0])
+        self.assertGreaterEqual(loader_count, 21)
+        self.assertEqual(len(minimax_h3_vae_files), 10)
+        video_vaes = [(w, v) for w, v in minimax_h3_vae_files if "Image-" not in w]
+        self.assertEqual(len(video_vaes), 8)
+        self.assertTrue(all(v == H3_VIDEO_VAE_FILE for _, v in video_vaes), video_vaes)
         self.assertEqual(len(h3_prefixes), 8)
         self.assertEqual(len(set(h3_prefixes)), 8, f"Duplicate MiniMax-H3 SaveVideo prefixes: {h3_prefixes!r}")
         self.assertEqual(len(img_prefixes), 4)
         self.assertEqual(len(set(img_prefixes)), 4, f"Duplicate MOSS/H3-Image SaveImage prefixes: {img_prefixes!r}")
+
+    def test_loader_plugin_defaults_all_pinned_memory_false(self):
+        src = (PLUGIN / "__init__.py").read_text(encoding="utf-8")
+        self.assertNotIn("_PINNED_MEMORY_INPUT_LTX", src)
+        tree = ast.parse(src)
+        classes = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)}
+        for cls_name, schema in self.schemas.items():
+            pm_spec = dict(schema["widgets"])["pinned_memory"]
+            self.assertIs(pm_spec["default"], False, cls_name)
+            cls_node = classes[cls_name]
+            for item in cls_node.body:
+                if isinstance(item, ast.Assign):
+                    for tgt in item.targets:
+                        if isinstance(tgt, ast.Name) and tgt.id == "_DEFAULT_PINNED_MEMORY":
+                            self.assertIs(ast.literal_eval(item.value), False, cls_name)
+            load_fn = next(m for m in cls_node.body if isinstance(m, ast.FunctionDef) and m.name == "load")
+            pos_args = load_fn.args.args
+            defaults = load_fn.args.defaults
+            arg_defaults = dict(zip(
+                [a.arg for a in pos_args[len(pos_args) - len(defaults):]],
+                defaults,
+            ))
+            self.assertIn("pinned_memory", arg_defaults, cls_name)
+            self.assertIs(ast.literal_eval(arg_defaults["pinned_memory"]), False, cls_name)
 
     # ── Negative / Mutation Arms ───────────────────────────────────────────────
 
@@ -2199,7 +2259,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             ("sparse_attn", "balanced", "sparse_attn"),
             ("sparse_attn", "turbo", "sparse_attn"),
             ("quality_enhance", False, "quality_enhance"),
-            ("pinned_memory", False, "pinned_memory"),
+            ("pinned_memory", True, "pinned_memory"),
         ]
         for field, bad_val, err_pat in cases:
             with self.subTest(field=field, bad_val=bad_val):
@@ -2513,7 +2573,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 ("block_cache", bad_bc),
                 ("quality_enhance", False),
                 ("audio_enhance", True),
-                ("pinned_memory", False),
+                ("pinned_memory", True),
             ):
                 idx = self._widget_index("QuantFuncH3Loader", field)
                 with self.subTest(wf=swf, field=field, bad_val=bad_val):
@@ -2687,7 +2747,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             ("quality_enhance", True),
             ("step_cache", 0.05),
             ("block_cache", 0.0),
-            ("pinned_memory", False),
+            ("pinned_memory", True),
         ):
             idx_ltx = self._widget_index("QuantFuncLTXLoader", field)
             with self.subTest(wf="QuantFunc-LTX25-t2v.json", field=field, bad_val=bad_val):
@@ -2936,7 +2996,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 ("step_cache", 0.05),
                 ("quality_enhance", False),
                 ("audio_enhance", True),
-                ("pinned_memory", False),
+                ("pinned_memory", True),
             ]
             for field, bad_val in dial_cases:
                 idx = self._widget_index("QuantFuncH3Loader", field)
@@ -4585,6 +4645,68 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 with self.subTest(wf=wf, case="drift_image_note_named"):
                     with self.assertRaisesRegex(ValueError, "out of sync"):
                         validate_workflow(wf, self._mutate_doc(wf, drift_image_note_named), self.schemas)
+
+    def test_mutation_pinned_memory_true_and_minimax_fast_vae_note_rejected(self):
+        # 1) Krea-2 (single + both #2 and #9 loaders in double-sampling) pinned_memory=True rejected
+        krea_idx = self._widget_index("QuantFuncKrea2Loader", "pinned_memory")
+        for wf, node_idx in (
+            ("QuantFunc-Krea2-t2i.json", 0),
+            ("QuantFunc-Krea2-t2i-double-sampling.json", 0),
+            ("QuantFunc-Krea2-t2i-double-sampling.json", 1),
+        ):
+            with self.subTest(wf=wf, loader_occ=node_idx):
+                def mut_krea_pm(doc, occ=node_idx):
+                    kloaders = [n for n in doc["nodes"] if n["type"] == "QuantFuncKrea2Loader"]
+                    kloaders[occ]["widgets_values"][krea_idx] = True
+
+                with self.assertRaisesRegex(ValueError, "pinned_memory"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_krea_pm), self.schemas)
+
+        # 2) LTX-2.5 MarkdownNote reverting pinned_memory to default ON rejected
+        for old_s, new_s in (
+            ("`pinned_memory` is OFF by default.", "`pinned_memory` is ON by default."),
+            ("`pinned_memory` 默认关闭。", "`pinned_memory` 默认开启。"),
+        ):
+            with self.subTest(wf="QuantFunc-LTX25-t2v.json", reverted=new_s):
+                def mut_ltx_pm_note(doc, o=old_s, n=new_s):
+                    note = next(nd for nd in doc["nodes"] if nd["id"] == 1)
+                    txt = note["widgets_values"][0].replace(o, n)
+                    note["widgets_values"][0] = txt
+                    note["widgets_values_named"]["text"] = txt
+
+                with self.assertRaisesRegex(ValueError, "pinned_memory"):
+                    validate_workflow("QuantFunc-LTX25-t2v.json", self._mutate_doc("QuantFunc-LTX25-t2v.json", mut_ltx_pm_note), self.schemas)
+
+        # 3) All 8 MiniMax-H3 video workflows: default vae_name locked to convrot, and note requires fast-vae-int8 + repo + sync
+        video_wfs = sorted(w for w in EXPECTED_WORKFLOWS if w.startswith("QuantFunc-MiniMaxH3-") and "Image-" not in w)
+        for wf in video_wfs:
+            def swap_to_fast_vae(doc):
+                vae = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3VAE")
+                vae["widgets_values"][0] = H3_FAST_VIDEO_VAE_FILE
+                vae["widgets_values_named"]["vae_name"] = H3_FAST_VIDEO_VAE_FILE
+
+            with self.subTest(wf=wf, case="swap_default_to_fast_vae"):
+                with self.assertRaisesRegex(ValueError, H3_VIDEO_VAE_FILE):
+                    validate_workflow(wf, self._mutate_doc(wf, swap_to_fast_vae), self.schemas)
+
+            for tok in (H3_FAST_VIDEO_VAE_FILE, H3_FAST_VAE_REPO):
+                with self.subTest(wf=wf, case="strip_note_token", tok=tok):
+                    def strip_tok(doc, t=tok):
+                        note = next(nd for nd in doc["nodes"] if nd["id"] == 1)
+                        txt = note["widgets_values"][0].replace(t, "REMOVED")
+                        note["widgets_values"][0] = txt
+                        note["widgets_values_named"]["text"] = txt
+
+                    with self.assertRaisesRegex(ValueError, "MarkdownNote"):
+                        validate_workflow(wf, self._mutate_doc(wf, strip_tok), self.schemas)
+
+            def desync_note(doc):
+                note = next(nd for nd in doc["nodes"] if nd["id"] == 1)
+                note["widgets_values_named"]["text"] = note["widgets_values"][0] + "\nextra"
+
+            with self.subTest(wf=wf, case="note_wvn_desync"):
+                with self.assertRaisesRegex(ValueError, "out of sync"):
+                    validate_workflow(wf, self._mutate_doc(wf, desync_note), self.schemas)
 
 
 if __name__ == "__main__":

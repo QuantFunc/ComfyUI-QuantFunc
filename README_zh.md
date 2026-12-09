@@ -437,8 +437,9 @@
 
 ## 近期更新与致谢
 
-### Engine 0.0.25 · Plugin 0.0.17
+### Engine 0.0.25 · Plugin 0.0.18
 
+- **全系默认关闭 `pinned_memory` 与工作流文档更新（`0.0.18`）：** 全部 6 个模型加载器（含 `QuantFuncLTXLoader`）及全部 20 份示例工作流统一默认关闭 `pinned_memory`（`False`）；全部 10 份 MiniMax 工作流持续启用 `QuantFunc Fast VAE`（`QuantFuncH3VAE`），视频默认权重保留 `minimax_h3_video_vae_int8_convrot.safetensors` 并补注可选轻量 `minimax-h3-fast-vae-int8.safetensors`，同时包含 `QF_AUTO_UPDATE=0` 离线控制与文档规范化；直接复用 Engine `0.0.25` 无需重下。
 - **独立 `INT8 ConvRot` 权重诊断与转换工具（`0.0.17`）：** 新增 [`scripts/qf_checkpoint_convert.py`](scripts/qf_checkpoint_convert.py)（[使用指南](docs/checkpoint-convert.md)），支持零 `torch` 1 ms `--inspect` 头部诊断、全部 8 大模型家族 BF16/FP16/FP32/FP8 浮点及量化权重转换、社区非标 `INT8` 方言无损重打包或补旋转规范化、`--verify` 双路径校验与原子写盘；直接复用 Engine `0.0.25` 无需重下。
 - **VAE 极速按需加载（`0.0.16`）：** `QuantFunc Fast VAE` 支持按需加载（解码前 **`0 B`** 显存、二次热复用约 **`11–16 ms`**），参考图编码按需读权重更省 CPU 内存，多轮生成卸载后显存完整归零且重载完全一致，并默认关闭 `pinned_memory`（`False`）；直接复用 Engine `0.0.25` 无需重下。
 
@@ -448,7 +449,7 @@
 - **6 GB+ 低显存稳跑与稳定性提升：** `11/11` 全系模型（含 20 GB MiniMax-H3 + `1.87 GiB` LoRA）在 **`5.5 GiB`** 可用显存下实测零 OOM（LoRA 场景最高省 **`4,207 MiB`** 且画质零损）；连续多次生成完整回收显存，中途取消响应约 **`0.27 s`**。
 - **端到端无损提速：** Windows RTX 5060 Ti 8 GB 对比 `0.0.24` 实测：MiniMax-H3 `A8W4` **`1.83×`（耗时 `−45.3%`）**、LTX-2.5 `INT8` **`1.21×`（`−17.1%`）**、MiniMax-H3 Flex 6 步 640p 124 帧 **`1.13×`（`−11.7%`）**、Qwen-Image-2.1 `INT8` **`1.12×`（`−10.9%`）**。
 - **音频质量显著提升：** 默认 `auto` / 4-bit 模式下 LTX-2.5 4 秒人声误差分别降低 **`65.6%`**（SM89）、**`30.1%`**（SM120）、**`28.7%`**（SM75），生成速度基本持平。
-- **向后兼容：** 持续兼容 Plugin `0.0.08`–`0.0.17` 与 SDK `0.0.08`+。
+- **向后兼容：** 持续兼容 Plugin `0.0.08`–`0.0.18` 与 SDK `0.0.08`+。
 
 <details><summary>历史版本与第三方致谢（详见 CHANGELOG.md）</summary>
   <ul>

@@ -294,8 +294,7 @@ function realWidgets(cls) {
   const isVideo = cls === "QuantFuncLTXLoader" || cls === "QuantFuncH3Loader";
   const ws = ORDERS[cls].map(name => ({
     name,
-    value: name === "pinned_memory" ? (cls === "QuantFuncLTXLoader")
-      : name === "sparse_attn" ? (isVideo ? "balanced" : "off")
+    value: name === "sparse_attn" ? (isVideo ? "balanced" : "off")
       : (%s.includes(name) ? false : name === "block_cache" ? 0.03 : "DEFAULT_" + name),
   }));
   ws.push({ name: "api_key", value: "qf_0123\\u2026cdef", serialize: false });
@@ -319,6 +318,17 @@ for (const [label, [cls, vals]] of Object.entries(anomalousCases)) {
     values: values(cls, ws, info.widgets_values),
     stamp: node.properties.qf_layout,
     solVersion: info.properties.qf_sol_version,
+  };
+}
+{
+  const ws = realWidgets("QuantFuncLTXLoader").map(w => w.name === "pinned_memory" ? { name: "pinned_memory" } : w);
+  const node = { comfyClass: "QuantFuncLTXLoader", widgets: ws, properties: {} };
+  types.QuantFuncLTXLoader.prototype.configure.call(node, {
+    widgets_values: anomalousCases.ltx_shifted[1],
+    properties: { qf_layout: 2 },
+  });
+  out.anomalous.ltx_shifted_no_widget_default = {
+    values: values("QuantFuncLTXLoader", ws, types.QuantFuncLTXLoader.got.at(-1).widgets_values),
   };
 }
 // L6: all 20 real shipped example_workflows/*.json migrated end-to-end
@@ -536,8 +546,11 @@ class LoaderLayout(unittest.TestCase):
         self.assertEqual(ltx["solVersion"], 3)
         self.assertEqual(ltx["values"]["sparse_attn"], "balanced")
         self.assertIs(ltx["values"]["quality_enhance"], False)
-        self.assertIs(ltx["values"]["pinned_memory"], True)
+        self.assertIs(ltx["values"]["pinned_memory"], False)
         self.assertAlmostEqual(ltx["values"]["block_cache"], 0.03, places=6)
+
+        ltx_no_def = self.out["anomalous"]["ltx_shifted_no_widget_default"]
+        self.assertIs(ltx_no_def["values"]["pinned_memory"], False)
 
         h3 = self.out["anomalous"]["h3_shifted"]
         self.assertEqual(h3["stamp"], 5)
@@ -593,6 +606,7 @@ class LoaderLayout(unittest.TestCase):
                     for sw in ("quality_enhance", "audio_enhance", "pinned_memory"):
                         if sw in vals:
                             self.assertIsInstance(vals[sw], bool, f"{wf_name}.{sw}={vals[sw]!r}")
+                    self.assertIs(vals["pinned_memory"], False, f"{wf_name}.pinned_memory={vals['pinned_memory']!r}")
                     self.assertNotIn("sol_start_percent", vals)
                     self.assertNotIn("sol_end_percent", vals)
                     self.assertIn(vals["sparse_attn"], ("off", "balanced", "quality", "fast"))

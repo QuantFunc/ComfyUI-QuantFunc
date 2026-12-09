@@ -90,7 +90,7 @@ function coerceTrailingSwitches(comfyClass, serialized, byName, savedLayout) {
     if (raw === widgetByName[name]?.value) continue;
     const fallback = typeof widgetByName[name]?.value === "boolean"
       ? widgetByName[name].value
-      : (name === "pinned_memory" && comfyClass === "QuantFuncLTXLoader");
+      : false;
     console.warn(`[QuantFunc] migrated non-boolean ${comfyClass}.${name}=${JSON.stringify(raw)} -> ${fallback}`);
     byName[name] = fallback;
     coerced = true;
