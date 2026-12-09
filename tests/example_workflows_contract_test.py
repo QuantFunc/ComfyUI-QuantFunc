@@ -70,13 +70,19 @@ H3_NEURAL_UPSCALER_MODEL_ENTRY = {
 H3_NEURAL_UPSCALER_SHARPNESS = 3
 FORBIDDEN_CAS_NODE_TYPE = "QuantFuncImageCAS"
 
-H3_STANDARD_8STEP_SPECS = {
+H3_LIGHTX2V_4STEP_SPECS = {
     "QuantFunc-MiniMaxH3-fl2va.json": {
+        "transformer": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "lora": "minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors",
+        "lora_url": "https://huggingface.co/lightx2v/Minimax-h3-Turbo/resolve/main/minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors",
+        "double_sampling": False,
+        "split_step": None,
+        "steps": 4,
         "attention_backend": "int8",
         "sparse_attn": "fast",
         "quality_enhance": True,
         "step_cache": 0.0,
-        "block_cache": 0.03,
+        "block_cache": 0.0,
         "audio_enhance": False,
         "pinned_memory": False,
         "expected_note_attn": "attention int8.",
@@ -84,6 +90,12 @@ H3_STANDARD_8STEP_SPECS = {
         "expected_note_qe": "quality_enhance on",
     },
     "QuantFunc-MiniMaxH3-fl2va-double-sampling.json": {
+        "transformer": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "lora": "minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors",
+        "lora_url": "https://huggingface.co/lightx2v/Minimax-h3-Turbo/resolve/main/minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors",
+        "double_sampling": True,
+        "split_step": 2,
+        "steps": 4,
         "attention_backend": "int8",
         "sparse_attn": "fast",
         "quality_enhance": True,
@@ -96,11 +108,17 @@ H3_STANDARD_8STEP_SPECS = {
         "expected_note_qe": "quality_enhance on",
     },
     "QuantFunc-MiniMaxH3-ref2va.json": {
+        "transformer": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        "lora": "minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors",
+        "lora_url": "https://huggingface.co/lightx2v/Minimax-h3-Turbo/resolve/main/minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors",
+        "double_sampling": False,
+        "split_step": None,
+        "steps": 4,
         "attention_backend": "int8",
         "sparse_attn": "fast",
         "quality_enhance": True,
         "step_cache": 0.0,
-        "block_cache": 0.03,
+        "block_cache": 0.0,
         "audio_enhance": False,
         "pinned_memory": False,
         "expected_note_attn": "attention int8.",
@@ -108,6 +126,12 @@ H3_STANDARD_8STEP_SPECS = {
         "expected_note_qe": "quality_enhance on",
     },
     "QuantFunc-MiniMaxH3-ref2va-double-sampling.json": {
+        "transformer": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        "lora": "minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors",
+        "lora_url": "https://huggingface.co/lightx2v/Minimax-h3-Turbo/resolve/main/minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors",
+        "double_sampling": True,
+        "split_step": 2,
+        "steps": 4,
         "attention_backend": "int8",
         "sparse_attn": "fast",
         "quality_enhance": True,
@@ -123,7 +147,7 @@ H3_STANDARD_8STEP_SPECS = {
 
 H3_FLEX_6STEP_SPECS = {
     "QuantFunc-MiniMaxH3-fl2va-flex-6step.json": {
-        "transformer": "minimax_h3_fl2va_quantfunc_int4_r64_base.safetensors",
+        "transformer": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
         "lora": "flex_fl2av_adapter-qf-bf16.safetensors",
         "double_sampling": False,
         "split_step": None,
@@ -140,7 +164,7 @@ H3_FLEX_6STEP_SPECS = {
         "expected_note_qe": "quality_enhance on",
     },
     "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json": {
-        "transformer": "minimax_h3_fl2va_quantfunc_int4_r64_base.safetensors",
+        "transformer": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
         "lora": "flex_fl2av_adapter-qf-bf16.safetensors",
         "double_sampling": True,
         "split_step": 3,
@@ -157,7 +181,7 @@ H3_FLEX_6STEP_SPECS = {
         "expected_note_qe": "quality_enhance on",
     },
     "QuantFunc-MiniMaxH3-ref2va-flex-6step.json": {
-        "transformer": "minimax_h3_ref2va_quantfunc_int4_r64_base.safetensors",
+        "transformer": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
         "lora": "flex_ref2av_adapter-qf-bf16.safetensors",
         "double_sampling": False,
         "split_step": None,
@@ -174,7 +198,7 @@ H3_FLEX_6STEP_SPECS = {
         "expected_note_qe": "quality_enhance on",
     },
     "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json": {
-        "transformer": "minimax_h3_ref2va_quantfunc_int4_r64_base.safetensors",
+        "transformer": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
         "lora": "flex_ref2av_adapter-qf-bf16.safetensors",
         "double_sampling": True,
         "split_step": 3,
@@ -253,7 +277,7 @@ VIDEO_RESOLUTION_SPECS = {
 def _expected_sampler_name(name):
     if name.startswith("QuantFunc-MiniMaxH3-Image-"):
         return "euler"
-    if name in H3_FLEX_6STEP_SPECS or name == "QuantFunc-MiniMaxH3-fl2va-double-sampling.json":
+    if name in H3_FLEX_6STEP_SPECS:
         return "lcm"
     return "res_multistep"
 
@@ -547,8 +571,8 @@ def _expected_attention_backend(name):
         return "int8"
     if name in H3_FLEX_6STEP_SPECS:
         return H3_FLEX_6STEP_SPECS[name]["attention_backend"]
-    if name in H3_STANDARD_8STEP_SPECS:
-        return H3_STANDARD_8STEP_SPECS[name]["attention_backend"]
+    if name in H3_LIGHTX2V_4STEP_SPECS:
+        return H3_LIGHTX2V_4STEP_SPECS[name]["attention_backend"]
     return "auto"
 
 
@@ -1132,6 +1156,102 @@ def _validate_quantfunc_h3_vae_node(name, node, expected_file, *, require_compac
         raise ValueError(f"{name}: QuantFuncH3VAE node {nid} missing wired VAE output")
 
 
+def _check_node_no_overlap(name, doc, target_node):
+    tx, ty = target_node.get("pos") or [0, 0]
+    tw, th = target_node.get("size") or [0, 0]
+    tbox = (tx, ty - 30, tx + tw, ty + th)
+    for other in doc["nodes"]:
+        if other.get("id") == target_node["id"]:
+            continue
+        ox, oy = other.get("pos") or [0, 0]
+        ow, oh = other.get("size") or [0, 0]
+        if ow <= 0 and oh <= 0:
+            continue
+        obox = (ox, oy - 30, ox + ow, oy + oh)
+        if not (obox[2] <= tbox[0] or tbox[2] <= obox[0] or obox[3] <= tbox[1] or tbox[3] <= obox[1]):
+            raise ValueError(
+                f"{name}: {target_node.get('type')} id={target_node['id']} overlaps node {other.get('id')} ({other.get('type')})"
+            )
+
+
+def _validate_h3_lora_and_model_chain(
+    name,
+    doc,
+    loader_node,
+    expected_lora,
+    *,
+    expected_lora_url=None,
+    expected_guiders=1,
+    sched_node=None,
+):
+    loras = [n for n in doc["nodes"] if n.get("type") == "QuantFuncNativeLoRA"]
+    if len(loras) != 1:
+        raise ValueError(f"{name}: expected unique QuantFuncNativeLoRA, got {len(loras)}")
+    lora = loras[0]
+    if lora.get("mode", 0) != 0:
+        raise ValueError(f"{name}: QuantFuncNativeLoRA id={lora['id']} must be active (mode=0)")
+    lwv = lora.get("widgets_values")
+    if not isinstance(lwv, list) or len(lwv) != 2:
+        raise ValueError(f"{name}: malformed QuantFuncNativeLoRA widgets_values {lwv!r}")
+    if lwv[0] != expected_lora:
+        raise ValueError(f"{name}: QuantFuncNativeLoRA lora_name={lwv[0]!r} != {expected_lora!r}")
+    if not _is_finite_number(lwv[1]) or lwv[1] != 1.0:
+        raise ValueError(f"{name}: QuantFuncNativeLoRA strength={lwv[1]!r} != 1.0")
+    lwvn = lora.get("widgets_values_named")
+    if (
+        not isinstance(lwvn, dict)
+        or set(lwvn) != {"lora_name", "strength"}
+        or lwvn["lora_name"] != lwv[0]
+        or not _is_finite_number(lwvn["strength"])
+        or lwvn["strength"] != lwv[1]
+    ):
+        raise ValueError(f"{name}: QuantFuncNativeLoRA widgets_values_named={lwvn!r} out of sync with {lwv!r}")
+
+    props = lora.get("properties")
+    if not isinstance(props, dict) or props.get("Node name for S&R") != "QuantFuncNativeLoRA":
+        raise ValueError(f"{name}: QuantFuncNativeLoRA id={lora['id']} S&R property mismatch")
+    if expected_lora_url is not None:
+        models = props.get("models")
+        expected_entry = [{"name": expected_lora, "url": expected_lora_url, "directory": "loras"}]
+        if not isinstance(models, list) or models != expected_entry:
+            raise ValueError(f"{name}: QuantFuncNativeLoRA properties.models={models!r} != {expected_entry!r}")
+
+    model_edges = [(l[1], l[3]) for l in doc["links"] if l[5] == "MODEL"]
+    loader_id, lora_id = loader_node["id"], lora["id"]
+    loader_out = [dst for src, dst in model_edges if src == loader_id]
+    if loader_out != [lora_id]:
+        raise ValueError(
+            f"{name}: QuantFuncH3Loader MODEL output must wire exclusively to QuantFuncNativeLoRA "
+            f"id={lora_id} (no bypass), got {loader_out!r}"
+        )
+    lora_in = [src for src, dst in model_edges if dst == lora_id]
+    if lora_in != [loader_id]:
+        raise ValueError(
+            f"{name}: QuantFuncNativeLoRA MODEL input must wire exclusively from QuantFuncH3Loader "
+            f"id={loader_id}, got {lora_in!r}"
+        )
+
+    all_guiders = [n for n in doc["nodes"] if n.get("type") == "BasicGuider"]
+    active_guiders = [n for n in all_guiders if n.get("mode", 0) == 0]
+    if len(all_guiders) != expected_guiders or len(active_guiders) != expected_guiders:
+        raise ValueError(
+            f"{name}: expected {expected_guiders} active BasicGuider nodes, got {len(active_guiders)}/{len(all_guiders)}"
+        )
+
+    consumers = active_guiders + ([sched_node] if sched_node is not None else [])
+    for consumer in consumers:
+        cid = consumer["id"]
+        in_srcs = [src for src, dst in model_edges if dst == cid]
+        if in_srcs != [lora_id]:
+            raise ValueError(
+                f"{name}: {consumer['type']} id={cid} MODEL input must wire exclusively from QuantFuncNativeLoRA "
+                f"id={lora_id} (no bypass), got {in_srcs!r}"
+            )
+
+    _check_node_no_overlap(name, doc, lora)
+    return lora
+
+
 def _validate_minimax_h3(name, raw_text, doc, loaders):
     h3_loaders = [(n, vals) for n, vals in loaders if n.get("type") == "QuantFuncH3Loader"]
     if not h3_loaders:
@@ -1172,7 +1292,7 @@ def _validate_minimax_h3(name, raw_text, doc, loaders):
     if note is None:
         raise ValueError(f"{name}: missing MarkdownNote id=1")
     nwv = note.get("widgets_values")
-    if not isinstance(nwv, list) or not nwv or not isinstance(nwv[0], str):
+    if not isinstance(nwv, list) or not nwv or isinstance(nwv[0], str) is False:
         raise ValueError(f"{name}: MarkdownNote id=1 missing widgets_values[0] text")
     text = nwv[0]
     nwvn = note.get("widgets_values_named")
@@ -1193,29 +1313,6 @@ def _validate_minimax_h3(name, raw_text, doc, loaders):
         raise ValueError(f"{name}: MarkdownNote id=1 must state 'attention {expected_attn}.'")
     if re.search(r"\battention\s+(?:sage|auto)\b", text, re.I):
         raise ValueError(f"{name}: MarkdownNote id=1 contains stale attention backend")
-    if name in H3_STANDARD_8STEP_SPECS:
-        sspec = H3_STANDARD_8STEP_SPECS[name]
-        for _ln, lvals in h3_loaders:
-            for field in ("attention_backend", "sparse_attn", "quality_enhance",
-                          "step_cache", "block_cache", "audio_enhance", "pinned_memory"):
-                expected = sspec[field]
-                actual = lvals.get(field)
-                if isinstance(expected, bool):
-                    if actual is not expected:
-                        raise ValueError(f"{name}: QuantFuncH3Loader.{field}={actual!r} is not {expected!r}")
-                elif isinstance(expected, float):
-                    if not _is_finite_number(actual) or actual != expected:
-                        raise ValueError(f"{name}: QuantFuncH3Loader.{field}={actual!r} != {expected!r}")
-                elif actual != expected:
-                    raise ValueError(f"{name}: QuantFuncH3Loader.{field}={actual!r} != {expected!r}")
-        for tok in (sspec["expected_note_mode"], sspec["expected_note_qe"]):
-            if tok not in text:
-                raise ValueError(f"{name}: MarkdownNote id=1 missing {tok!r}")
-        for wrong_sp in ("off", "balanced", "quality", "fast"):
-            if wrong_sp != sspec["sparse_attn"] and f"sparse_attn {wrong_sp}" in text:
-                raise ValueError(f"{name}: MarkdownNote id=1 contains wrong mode 'sparse_attn {wrong_sp}'")
-        if "quality_enhance off" in text:
-            raise ValueError(f"{name}: MarkdownNote id=1 contains wrong quality_enhance mode 'quality_enhance off'")
     if re.search(r"Saved seed:.*\(fixed\)", text, re.I):
         raise ValueError(f"{name}: MarkdownNote id=1 contains stale '(fixed)' seed description")
     if "Saved seed:" in text and "(randomize)" not in text:
@@ -1233,48 +1330,154 @@ def _validate_minimax_h3(name, raw_text, doc, loaders):
                 raise ValueError(
                     f"{name}: PrimitiveInt node {node.get('id')} widgets_values_named['fixed'] must stay 'fixed'"
                 )
-    if name == "QuantFunc-MiniMaxH3-fl2va-double-sampling.json":
-        stale_scheds = [n for n in doc["nodes"] if n.get("type") in ("BasicScheduler", "ManualSigmas")]
-        if stale_scheds:
+
+    if name in H3_LIGHTX2V_4STEP_SPECS:
+        sspec = H3_LIGHTX2V_4STEP_SPECS[name]
+        if len(h3_loaders) != 1:
+            raise ValueError(f"{name}: expected unique QuantFuncH3Loader, got {len(h3_loaders)}")
+        loader_node, lvals = h3_loaders[0]
+        if loader_node.get("mode", 0) != 0:
+            raise ValueError(f"{name}: QuantFuncH3Loader id={loader_node['id']} must be active (mode=0)")
+        if lvals.get("transformer") != sspec["transformer"]:
             raise ValueError(
-                f"{name}: FL2VA 8-step double-sampling must use {H3_FLEX_SCHEDULER_TYPE}, not "
-                f"{sorted({n.get('type') for n in stale_scheds})!r}"
+                f"{name}: QuantFuncH3Loader.transformer={lvals.get('transformer')!r} != {sspec['transformer']!r}"
             )
-        scheds = [n for n in doc["nodes"] if n.get("type") == H3_FLEX_SCHEDULER_TYPE]
-        if len(scheds) != 1 or scheds[0].get("mode", 0) != 0:
-            raise ValueError(f"{name}: expected unique active {H3_FLEX_SCHEDULER_TYPE}")
-        sc = scheds[0]
-        sc_inputs = sc.get("inputs") or []
-        if len(sc_inputs) != 1 or sc_inputs[0].get("name") != "model" or sc_inputs[0].get("type") != "MODEL":
-            raise ValueError(f"{name}: {H3_FLEX_SCHEDULER_TYPE} must have single MODEL input 'model'")
-        if sc.get("widgets_values") != ["8", "two_stage_sharp"]:
-            raise ValueError(
-                f"{name}: {H3_FLEX_SCHEDULER_TYPE} widgets_values={sc.get('widgets_values')!r} != ['8', 'two_stage_sharp']"
-            )
-        if sc.get("widgets_values_named") != {"steps": "8", "schedule": "two_stage_sharp"}:
-            raise ValueError(f"{name}: {H3_FLEX_SCHEDULER_TYPE} widgets_values_named out of sync")
-        for req_tok in (H3_FLEX_SCHEDULER_TYPE, "two_stage_sharp", "lcm"):
-            if req_tok not in text:
-                raise ValueError(f"{name}: MarkdownNote id=1 missing {req_tok!r}")
-        for stale_tok in ("BasicScheduler", "res_multistep"):
-            if stale_tok in text:
-                raise ValueError(f"{name}: MarkdownNote id=1 contains stale {stale_tok!r}")
-    elif name == "QuantFunc-MiniMaxH3-ref2va-double-sampling.json":
+        for field in ("attention_backend", "sparse_attn", "quality_enhance",
+                      "step_cache", "block_cache", "audio_enhance", "pinned_memory"):
+            expected = sspec[field]
+            actual = lvals.get(field)
+            if isinstance(expected, bool):
+                if actual is not expected:
+                    raise ValueError(f"{name}: QuantFuncH3Loader.{field}={actual!r} is not {expected!r}")
+            elif isinstance(expected, float):
+                if not _is_finite_number(actual) or actual != expected:
+                    raise ValueError(f"{name}: QuantFuncH3Loader.{field}={actual!r} != {expected!r}")
+            elif actual != expected:
+                raise ValueError(f"{name}: QuantFuncH3Loader.{field}={actual!r} != {expected!r}")
+
         forbidden_scheds = [n for n in doc["nodes"] if n.get("type") in (H3_FLEX_SCHEDULER_TYPE, "ManualSigmas")]
         if forbidden_scheds:
             raise ValueError(
-                f"{name}: Ref2VA 8-step double-sampling must keep BasicScheduler, not "
+                f"{name}: LightX2V 4-step workflow must use BasicScheduler, not "
                 f"{sorted({n.get('type') for n in forbidden_scheds})!r}"
             )
         bscheds = [n for n in doc["nodes"] if n.get("type") == "BasicScheduler"]
-        if len(bscheds) != 1 or bscheds[0].get("mode", 0) != 0:
-            raise ValueError(f"{name}: expected unique active BasicScheduler")
+        if len(bscheds) != 1:
+            raise ValueError(f"{name}: expected unique BasicScheduler, got {len(bscheds)}")
         bs = bscheds[0]
+        if bs.get("mode", 0) != 0:
+            raise ValueError(f"{name}: BasicScheduler id={bs['id']} must be active (mode=0)")
+        bs_inputs = bs.get("inputs") or []
+        if not bs_inputs or bs_inputs[0].get("name") != "model" or bs_inputs[0].get("type") != "MODEL":
+            raise ValueError(f"{name}: BasicScheduler id={bs['id']} missing MODEL input 'model'")
         bwv = bs.get("widgets_values")
-        if bwv != ["simple", 8, 1]:
-            raise ValueError(f"{name}: BasicScheduler widgets_values={bwv!r} != ['simple', 8, 1]")
-        if bs.get("widgets_values_named") != {"scheduler": "simple", "steps": 8, "denoise": 1}:
-            raise ValueError(f"{name}: BasicScheduler widgets_values_named out of sync")
+        if bwv != ["simple", sspec["steps"], 1]:
+            raise ValueError(f"{name}: BasicScheduler widgets_values={bwv!r} != ['simple', {sspec['steps']}, 1]")
+        bwvn = bs.get("widgets_values_named")
+        if bwvn != {"scheduler": "simple", "steps": sspec["steps"], "denoise": 1}:
+            raise ValueError(f"{name}: BasicScheduler widgets_values_named={bwvn!r} out of sync")
+
+        _validate_h3_lora_and_model_chain(
+            name,
+            doc,
+            loader_node,
+            sspec["lora"],
+            expected_lora_url=sspec["lora_url"],
+            expected_guiders=2 if sspec["double_sampling"] else 1,
+            sched_node=bs,
+        )
+
+        splits = [n for n in doc["nodes"] if n.get("type") == "SplitSigmas"]
+        upscales = [n for n in doc["nodes"] if n.get("type") == "QuantFuncH3LatentUpscale"]
+        sigmas_edges = {(l[1], l[2], l[3]) for l in doc["links"] if l[5] == "SIGMAS"}
+        if not sspec["double_sampling"]:
+            if splits or upscales:
+                raise ValueError(
+                    f"{name}: single-sampling workflow must not contain SplitSigmas or "
+                    f"QuantFuncH3LatentUpscale (got {[n.get('type') for n in splits + upscales]!r})"
+                )
+            scas = [n for n in doc["nodes"] if n.get("type") == "SamplerCustomAdvanced"]
+            if len(scas) != 1 or sigmas_edges != {(bs["id"], 0, scas[0]["id"])}:
+                raise ValueError(
+                    f"{name}: single-sampling BasicScheduler SIGMAS wiring mismatch (got {sorted(sigmas_edges)!r})"
+                )
+        else:
+            if len(splits) != 1 or splits[0].get("mode", 0) != 0:
+                raise ValueError(f"{name}: expected unique active SplitSigmas")
+            split = splits[0]
+            expected_split = sspec["split_step"]
+            spwv = split.get("widgets_values")
+            if not isinstance(spwv, list) or len(spwv) != 1 or not _is_strict_int(spwv[0]) or spwv[0] != expected_split:
+                raise ValueError(f"{name}: SplitSigmas step={spwv!r} must be strict int [{expected_split}] (2+2)")
+            spwvn = split.get("widgets_values_named")
+            if not isinstance(spwvn, dict) or set(spwvn) != {"step"} or not _is_strict_int(spwvn["step"]) or spwvn["step"] != expected_split:
+                raise ValueError(f"{name}: SplitSigmas widgets_values_named={spwvn!r} must be {{'step': {expected_split}}}")
+            expected_sig_edges = {
+                (bs["id"], 0, split["id"]),
+                (split["id"], 0, 13),
+                (split["id"], 1, 16),
+            }
+            if sigmas_edges != expected_sig_edges:
+                raise ValueError(
+                    f"{name}: double-sampling BasicScheduler -> SplitSigmas -> Stage 1/2 SIGMAS wiring mismatch "
+                    f"(got {sorted(sigmas_edges)!r}, expected {sorted(expected_sig_edges)!r})"
+                )
+
+        required_4step_note = [
+            sspec["transformer"],
+            sspec["lora"],
+            "Comfy-Org/MiniMax-H3",
+            "lightx2v/Minimax-h3-Turbo",
+            "v1.0",
+            "v0.1",
+            "BasicScheduler",
+            "res_multistep",
+            "simple",
+            "4 total steps",
+            "4 步",
+            "block_cache = 0.0",
+            "pinned_memory",
+            sspec["expected_note_mode"],
+            sspec["expected_note_qe"],
+            "saved as `int8`",
+            "saved as `fast`",
+            "本工作流预置 **`int8`**",
+            "本工作流预置 **`fast`**",
+        ]
+        if sspec["double_sampling"]:
+            required_4step_note.extend(["2+2", "2 steps at", "remaining 2 steps", "跑 2 步", "剩余 2 步"])
+        for tok in required_4step_note:
+            if tok not in text:
+                raise ValueError(f"{name}: MarkdownNote id=1 missing {tok!r}")
+        for wrong_sp in ("off", "balanced", "quality", "fast"):
+            if wrong_sp != sspec["sparse_attn"] and f"sparse_attn {wrong_sp}" in text:
+                raise ValueError(f"{name}: MarkdownNote id=1 contains wrong mode 'sparse_attn {wrong_sp}'")
+        stale_4step_note = [
+            H3_FLEX_SCHEDULER_TYPE,
+            "two_stage_sharp",
+            "lcm",
+            "8 total steps",
+            "8-step",
+            "8 步",
+            "3+5",
+            "5 steps",
+            "3 steps",
+            "0.03",
+            "quantfunc_int4_r128",
+            "quantfunc_int4_r64_base",
+            "r64_base",
+            "MysticXXX",
+            "quality_enhance off",
+            "default `auto`",
+            "kept `off` by default",
+            "默认 `auto`",
+            "默认关闭（**`off`**）",
+        ]
+        if not sspec["double_sampling"]:
+            stale_4step_note.extend(["2+2", "remaining 2 steps", "剩余 2 步"])
+        for stale_tok in stale_4step_note:
+            if stale_tok in text:
+                raise ValueError(f"{name}: MarkdownNote id=1 contains stale {stale_tok!r}")
 
     if name in H3_FLEX_6STEP_SPECS:
         _validate_minimax_h3_flex_6step(name, doc, h3_loaders, text)
@@ -1319,52 +1522,6 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
         elif actual != expected:
             raise ValueError(f"{name}: QuantFuncH3Loader.{field}={actual!r} != {expected!r}")
 
-    loras = [n for n in doc["nodes"] if n.get("type") == "QuantFuncNativeLoRA"]
-    if len(loras) != 1:
-        raise ValueError(f"{name}: expected unique QuantFuncNativeLoRA, got {len(loras)}")
-    lora = loras[0]
-    if lora.get("mode", 0) != 0:
-        raise ValueError(f"{name}: QuantFuncNativeLoRA id={lora['id']} must be active (mode=0)")
-    lwv = lora.get("widgets_values")
-    if not isinstance(lwv, list) or len(lwv) != 2:
-        raise ValueError(f"{name}: malformed QuantFuncNativeLoRA widgets_values {lwv!r}")
-    if lwv[0] != spec["lora"]:
-        raise ValueError(f"{name}: QuantFuncNativeLoRA lora_name={lwv[0]!r} != {spec['lora']!r}")
-    if not _is_finite_number(lwv[1]) or lwv[1] != 1.0:
-        raise ValueError(f"{name}: QuantFuncNativeLoRA strength={lwv[1]!r} != 1.0")
-    lwvn = lora.get("widgets_values_named")
-    if (
-        not isinstance(lwvn, dict)
-        or set(lwvn) != {"lora_name", "strength"}
-        or lwvn["lora_name"] != lwv[0]
-        or not _is_finite_number(lwvn["strength"])
-        or lwvn["strength"] != lwv[1]
-    ):
-        raise ValueError(f"{name}: QuantFuncNativeLoRA widgets_values_named={lwvn!r} out of sync with {lwv!r}")
-
-    model_edges = [(l[1], l[3]) for l in doc["links"] if l[5] == "MODEL"]
-    loader_id, lora_id = loader_node["id"], lora["id"]
-    loader_out = [dst for src, dst in model_edges if src == loader_id]
-    if loader_out != [lora_id]:
-        raise ValueError(
-            f"{name}: QuantFuncH3Loader MODEL output must wire exclusively to QuantFuncNativeLoRA "
-            f"id={lora_id} (no bypass), got {loader_out!r}"
-        )
-    lora_in = [src for src, dst in model_edges if dst == lora_id]
-    if lora_in != [loader_id]:
-        raise ValueError(
-            f"{name}: QuantFuncNativeLoRA MODEL input must wire exclusively from QuantFuncH3Loader "
-            f"id={loader_id}, got {lora_in!r}"
-        )
-
-    all_guiders = [n for n in doc["nodes"] if n.get("type") == "BasicGuider"]
-    active_guiders = [n for n in all_guiders if n.get("mode", 0) == 0]
-    expected_guiders = 2 if spec["double_sampling"] else 1
-    if len(all_guiders) != expected_guiders or len(active_guiders) != expected_guiders:
-        raise ValueError(
-            f"{name}: expected {expected_guiders} active BasicGuider nodes, got {len(active_guiders)}/{len(all_guiders)}"
-        )
-
     stale_scheds = [n for n in doc["nodes"] if n.get("type") in ("BasicScheduler", "ManualSigmas")]
     if stale_scheds:
         raise ValueError(
@@ -1384,14 +1541,15 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
             f"{name}: {H3_FLEX_SCHEDULER_TYPE} id={sig_node['id']} must have single MODEL input 'model', got {sig_inputs!r}"
         )
 
-    for consumer in active_guiders + [sig_node]:
-        cid = consumer["id"]
-        in_srcs = [src for src, dst in model_edges if dst == cid]
-        if in_srcs != [lora_id]:
-            raise ValueError(
-                f"{name}: {consumer['type']} id={cid} MODEL input must wire exclusively from QuantFuncNativeLoRA "
-                f"id={lora_id} (no bypass), got {in_srcs!r}"
-            )
+    _validate_h3_lora_and_model_chain(
+        name,
+        doc,
+        loader_node,
+        spec["lora"],
+        expected_lora_url=None,
+        expected_guiders=2 if spec["double_sampling"] else 1,
+        sched_node=sig_node,
+    )
 
     swv = sig_node.get("widgets_values")
     swvn = sig_node.get("widgets_values_named")
@@ -1615,6 +1773,8 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
     required_note = [
         spec["transformer"],
         spec["lora"],
+        "Comfy-Org/MiniMax-H3",
+        "QuantFunc INT4",
         "6 total steps",
         "lcm",
         H3_FLEX_SCHEDULER_TYPE,
@@ -1629,6 +1789,10 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
             raise ValueError(f"{name}: MarkdownNote id=1 missing {token!r}")
     stale_note = [
         "8 total steps",
+        "8-step",
+        "8 步",
+        "quantfunc_int4_r64_base",
+        "r64_base",
         "2+4",
         "Stage 1 runs 2 steps",
         "remaining 4 steps",
@@ -1864,22 +2028,36 @@ def _validate_docs_bilingual_and_guidance(doc_name, text):
         raise ValueError(
             f"{doc_name}: block_cache/step_cache guidance must explicitly scope to video loaders (LTX-2.5 & MiniMax-H3) in EN+ZH"
         )
-    all_h3_wfs = sorted(set(H3_STANDARD_8STEP_SPECS) | set(H3_FLEX_6STEP_SPECS))
+    all_h3_wfs = sorted(set(H3_LIGHTX2V_4STEP_SPECS) | set(H3_FLEX_6STEP_SPECS))
     for h3_wf in all_h3_wfs:
         needle = f"`{h3_wf}`" if doc_name == "docs/USER_GUIDE.md" else h3_wf
         row = next((ln for ln in text.splitlines() if needle in ln), "")
         if "`attention_backend` int8, `sparse_attn` fast, `quality_enhance` on" not in row:
             raise ValueError(f"{doc_name}: {h3_wf} row must document int8 + fast + quality_enhance on")
+        if "r64_base" in row:
+            raise ValueError(f"{doc_name}: {h3_wf} row contains stale 'r64_base'")
+        if "official `INT8 ConvRot`" not in row:
+            raise ValueError(f"{doc_name}: {h3_wf} row must document official `INT8 ConvRot`")
         if h3_wf in H3_FLEX_6STEP_SPECS:
             if "`lcm` + `QuantFuncH3FlexScheduler`" not in row or "6/7/8/9/10" not in row or "ManualSigmas" in row:
                 raise ValueError(
                     f"{doc_name}: {h3_wf} row must document `lcm` + `QuantFuncH3FlexScheduler` with 6/7/8/9/10 (not stale ManualSigmas)"
                 )
-        if h3_wf == "QuantFunc-MiniMaxH3-fl2va-double-sampling.json":
-            if "`lcm` + `QuantFuncH3FlexScheduler`" not in row or "two_stage_sharp" not in row:
+        if h3_wf in H3_LIGHTX2V_4STEP_SPECS:
+            if (
+                "LightX2V 4-step LoRA" not in row
+                or "`res_multistep` + `BasicScheduler`" not in row
+                or any(bad in row for bad in (H3_FLEX_SCHEDULER_TYPE, "two_stage_sharp", "lcm", "8-step", "8 steps", "3+5", "5 steps", "3 steps"))
+            ):
                 raise ValueError(
-                    f"{doc_name}: {h3_wf} row must document `lcm` + `QuantFuncH3FlexScheduler` with `two_stage_sharp`"
+                    f"{doc_name}: {h3_wf} row must document LightX2V 4-step LoRA + `res_multistep` + `BasicScheduler` (not stale 8-step/lcm)"
                 )
+            if H3_LIGHTX2V_4STEP_SPECS[h3_wf]["double_sampling"]:
+                exp_s1_str = "672x384" if "fl2va" in h3_wf else "896x512"
+                if "2+2" not in row or f"2 steps at {exp_s1_str}" not in row or "2 steps at 1344x768" not in row:
+                    raise ValueError(
+                        f"{doc_name}: {h3_wf} row must document 2+2 split with 2 steps at {exp_s1_str} and 2 steps at 1344x768"
+                    )
         if h3_wf in H3_FLEX_6STEP_SPECS and H3_FLEX_6STEP_SPECS[h3_wf]["double_sampling"]:
             exp_s1_str = "672x384" if "fl2va" in h3_wf else "896x512"
             if "3+3" not in row or "2+4" in row:
@@ -2482,7 +2660,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             ("QuantFunc-MiniMaxH3-ref2va.json", "lcm"),
             ("QuantFunc-MiniMaxH3-ref2va-double-sampling.json", "euler"),
             ("QuantFunc-MiniMaxH3-ref2va-double-sampling.json", "lcm"),
-            ("QuantFunc-MiniMaxH3-fl2va-double-sampling.json", "res_multistep"),
+            ("QuantFunc-MiniMaxH3-fl2va-double-sampling.json", "lcm"),
             ("QuantFunc-MiniMaxH3-fl2va-double-sampling.json", "euler"),
             ("QuantFunc-MiniMaxH3-fl2va-flex-6step.json", "res_multistep"),
             ("QuantFunc-MiniMaxH3-fl2va-flex-6step.json", "euler"),
@@ -2562,10 +2740,9 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "sol_vae"):
             validate_workflow(h3_wf, self._mutate_doc(h3_wf, restore_sol_vae), self.schemas)
 
-        # All 4 standard 8-step H3 workflows expect attention int8 + sparse_attn fast + quality_enhance on
-        # (single-stage: block_cache 0.03; double-sampling: block_cache 0.0)
-        for swf, sspec in sorted(H3_STANDARD_8STEP_SPECS.items()):
-            bad_bc = 0.0 if sspec["block_cache"] != 0.0 else 0.03
+        # All 4 LightX2V 4-step H3 workflows expect attention int8 + sparse_attn fast + quality_enhance on + block_cache 0.0
+        for swf, sspec in sorted(H3_LIGHTX2V_4STEP_SPECS.items()):
+            bad_bc = 0.03
             for field, bad_val in (
                 ("sparse_attn", "balanced"),
                 ("sparse_attn", "off"),
@@ -2600,6 +2777,741 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
 
                     with self.assertRaisesRegex(ValueError, "MarkdownNote"):
                         validate_workflow(swf, self._mutate_doc(swf, mut_snote), self.schemas)
+
+    def test_mutation_minimax_h3_official_int8_lightx2v_4step_contracts_rejected(self):
+        all_4step = sorted(H3_LIGHTX2V_4STEP_SPECS)
+        single_4step = [w for w, s in H3_LIGHTX2V_4STEP_SPECS.items() if not s["double_sampling"]]
+        double_4step = [w for w, s in H3_LIGHTX2V_4STEP_SPECS.items() if s["double_sampling"]]
+
+        def _sync_note(doc, fn):
+            note = next(n for n in doc["nodes"] if n["id"] == 1 and n["type"] == "MarkdownNote")
+            new_txt = fn(note["widgets_values"][0])
+            note["widgets_values"][0] = new_txt
+            note["widgets_values_named"]["text"] = new_txt
+
+        # 1. Transformer mismatch / bypass / duplicate loader
+        xfm_idx = self._widget_index("QuantFuncH3Loader", "transformer")
+        for wf in all_4step:
+            other_base = (
+                "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
+                if "fl2va" in wf
+                else "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
+            )
+            for bad_xfm in (
+                "minimax_h3_fl2va_4step_quantfunc_int4_r128.safetensors",
+                "minimax_h3_fl2va_quantfunc_int4_r64_base.safetensors",
+                other_base,
+            ):
+                with self.subTest(case="wrong_transformer", wf=wf, bad_xfm=bad_xfm):
+                    def mut_xfm(doc, x=bad_xfm):
+                        next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")["widgets_values"][xfm_idx] = x
+
+                    with self.assertRaisesRegex(ValueError, "transformer"):
+                        validate_workflow(wf, self._mutate_doc(wf, mut_xfm), self.schemas)
+
+            with self.subTest(case="bypass_loader", wf=wf):
+                def mut_bypass_loader(doc):
+                    next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")["mode"] = 4
+
+                with self.assertRaisesRegex(ValueError, "QuantFuncH3Loader"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_bypass_loader), self.schemas)
+
+            with self.subTest(case="missing_loader", wf=wf):
+                def mut_missing_loader(doc):
+                    loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")
+                    lid = loader["id"]
+                    drop_lids = {l[0] for l in doc["links"] if l[1] == lid or l[3] == lid}
+                    doc["nodes"] = [n for n in doc["nodes"] if n["id"] != lid]
+                    doc["links"] = [l for l in doc["links"] if l[0] not in drop_lids]
+                    for n in doc["nodes"]:
+                        for inp in n.get("inputs") or []:
+                            if inp.get("link") in drop_lids:
+                                inp["link"] = None
+
+                with self.assertRaisesRegex(ValueError, r"zero QuantFunc\*Loader nodes"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_missing_loader), self.schemas)
+
+            with self.subTest(case="duplicate_loader", wf=wf):
+                def mut_dup_loader(doc):
+                    loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")
+                    nid1 = doc["last_node_id"] + 1
+                    nid2 = nid1 + 1
+                    lid = doc["last_link_id"] + 1
+                    loader2 = copy.deepcopy(loader)
+                    loader2["id"] = nid1
+                    loader2["pos"] = [loader["pos"][0], loader["pos"][1] + 500]
+                    loader2["outputs"][0]["links"] = [lid]
+                    doc["nodes"].append(loader2)
+                    doc["nodes"].append({
+                        "id": nid2,
+                        "type": "ModelSamplingAuraFlow",
+                        "mode": 0,
+                        "inputs": [{"name": "model", "type": "MODEL", "link": lid}],
+                        "outputs": [{"name": "MODEL", "type": "MODEL", "links": []}],
+                        "widgets_values": [3.0],
+                    })
+                    doc["links"].append([lid, nid1, 0, nid2, 0, "MODEL"])
+                    doc["last_node_id"] = nid2
+                    doc["last_link_id"] = lid
+
+                with self.assertRaisesRegex(ValueError, "expected unique QuantFuncH3Loader, got 2"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_dup_loader), self.schemas)
+
+        # 2. QuantFuncNativeLoRA missing / bypass / duplicate / wrong lora / wrong strength / wvn drift / properties.models / overlap
+        for wf in all_4step:
+            spec = H3_LIGHTX2V_4STEP_SPECS[wf]
+            with self.subTest(case="lora_delete", wf=wf):
+                def mut_del_lora(doc):
+                    loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")
+                    lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
+                    out_links = list(lora["outputs"][0]["links"])
+                    doc["nodes"] = [n for n in doc["nodes"] if n["id"] != lora["id"]]
+                    doc["links"] = [l for l in doc["links"] if l[3] != lora["id"]]
+                    for l in doc["links"]:
+                        if l[1] == lora["id"]:
+                            l[1] = loader["id"]
+                    loader["outputs"][0]["links"] = out_links
+
+                with self.assertRaisesRegex(ValueError, "QuantFuncNativeLoRA"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_del_lora), self.schemas)
+
+            with self.subTest(case="lora_bypass", wf=wf):
+                def mut_bypass_lora(doc):
+                    next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")["mode"] = 4
+
+                with self.assertRaisesRegex(ValueError, "QuantFuncNativeLoRA.*active"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_bypass_lora), self.schemas)
+
+            with self.subTest(case="lora_duplicate", wf=wf):
+                def mut_dup_lora(doc):
+                    lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
+                    guider = next(n for n in doc["nodes"] if n["type"] == "BasicGuider")
+                    g_lid = guider["inputs"][0]["link"]
+                    nid = doc["last_node_id"] + 1
+                    lid = doc["last_link_id"] + 1
+                    lora2 = copy.deepcopy(lora)
+                    lora2["id"] = nid
+                    lora2["inputs"][0]["link"] = lid
+                    lora2["outputs"][0]["links"] = [g_lid]
+                    lora["outputs"][0]["links"] = [lid if x == g_lid else x for x in lora["outputs"][0]["links"]]
+                    for l in doc["links"]:
+                        if l[0] == g_lid:
+                            l[1] = nid
+                    doc["links"].append([lid, lora["id"], 0, nid, 0, "MODEL"])
+                    doc["nodes"].append(lora2)
+                    doc["last_node_id"] = nid
+                    doc["last_link_id"] = lid
+
+                with self.assertRaisesRegex(ValueError, "QuantFuncNativeLoRA"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_dup_lora), self.schemas)
+
+            wrong_turbo = (
+                H3_LIGHTX2V_4STEP_SPECS["QuantFunc-MiniMaxH3-ref2va.json"]["lora"]
+                if "fl2va" in wf
+                else H3_LIGHTX2V_4STEP_SPECS["QuantFunc-MiniMaxH3-fl2va.json"]["lora"]
+            )
+            wrong_flex = (
+                "flex_fl2av_adapter-qf-bf16.safetensors"
+                if "fl2va" in wf
+                else "flex_ref2av_adapter-qf-bf16.safetensors"
+            )
+            for bad_lora in (wrong_turbo, wrong_flex, "MysticXXX_MMH3-V1-qf.safetensors"):
+                with self.subTest(case="lora_wrong_name", wf=wf, bad_lora=bad_lora):
+                    def mut_lora_name(doc, ln=bad_lora):
+                        lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
+                        lora["widgets_values"][0] = ln
+                        lora["widgets_values_named"]["lora_name"] = ln
+
+                    with self.assertRaisesRegex(ValueError, "lora_name"):
+                        validate_workflow(wf, self._mutate_doc(wf, mut_lora_name), self.schemas)
+
+            for bad_str in (0.5, True):
+                with self.subTest(case="lora_wrong_strength", wf=wf, bad_str=bad_str):
+                    def mut_lora_str(doc, s=bad_str):
+                        lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
+                        lora["widgets_values"][1] = s
+                        lora["widgets_values_named"]["strength"] = s
+
+                    with self.assertRaisesRegex(ValueError, "strength"):
+                        validate_workflow(wf, self._mutate_doc(wf, mut_lora_str), self.schemas)
+
+            with self.subTest(case="lora_wvn_drift", wf=wf):
+                def mut_lora_wvn(doc):
+                    lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
+                    lora["widgets_values_named"]["strength"] = 0.8
+
+                with self.assertRaisesRegex(ValueError, "widgets_values_named"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_lora_wvn), self.schemas)
+
+            with self.subTest(case="lora_truncated_wv", wf=wf):
+                def mut_lora_trunc(doc):
+                    lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
+                    lora["widgets_values"] = lora["widgets_values"][:1]
+
+                with self.assertRaisesRegex(ValueError, "malformed"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_lora_trunc), self.schemas)
+
+            for bad_models_case, mut_fn in (
+                ("missing_models", lambda l: l["properties"].pop("models", None)),
+                ("wrong_url", lambda l: l["properties"]["models"][0].__setitem__("url", "https://example.com/bad.safetensors")),
+                ("wrong_dir", lambda l: l["properties"]["models"][0].__setitem__("directory", "diffusion_models")),
+                ("wrong_name", lambda l: l["properties"]["models"][0].__setitem__("name", "other.safetensors")),
+                ("extra_entry", lambda l: l["properties"]["models"].append(dict(l["properties"]["models"][0]))),
+            ):
+                with self.subTest(case=f"lora_{bad_models_case}", wf=wf):
+                    def mut_lora_models(doc, fn=mut_fn):
+                        lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
+                        fn(lora)
+
+                    with self.assertRaisesRegex(ValueError, "properties\\.models"):
+                        validate_workflow(wf, self._mutate_doc(wf, mut_lora_models), self.schemas)
+
+            with self.subTest(case="lora_overlap_detected", wf=wf):
+                def mut_lora_overlap(doc):
+                    lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
+                    loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")
+                    lora["pos"] = list(loader["pos"])
+
+                with self.assertRaisesRegex(ValueError, "overlaps"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_lora_overlap), self.schemas)
+
+            for bad_sr in ("WrongLoRANode", None):
+                with self.subTest(case="lora_sr_mismatch", wf=wf, bad_sr=bad_sr):
+                    def mut_lora_sr(doc, sr=bad_sr):
+                        lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
+                        if sr is None:
+                            lora["properties"].pop("Node name for S&R", None)
+                        else:
+                            lora["properties"]["Node name for S&R"] = sr
+
+                    with self.assertRaisesRegex(ValueError, "S&R property mismatch"):
+                        validate_workflow(wf, self._mutate_doc(wf, mut_lora_sr), self.schemas)
+
+            with self.subTest(case="lora_in_extra_source", wf=wf):
+                def mut_lora_in(doc):
+                    lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
+                    loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")
+                    orig_lid = loader["outputs"][0]["links"][0]
+                    extra_slot = len(lora["inputs"])
+                    lora["inputs"].append({"name": "model_extra", "type": "MODEL", "link": orig_lid})
+                    for l in doc["links"]:
+                        if l[0] == orig_lid:
+                            l[4] = extra_slot
+                    nid = doc["last_node_id"] + 1
+                    lid_out = doc["last_link_id"] + 1
+                    lid_in = lid_out + 1
+                    lora["outputs"][0]["links"].append(lid_out)
+                    lora["inputs"][0]["link"] = lid_in
+                    doc["nodes"].append({
+                        "id": nid,
+                        "type": "ModelSamplingAuraFlow",
+                        "mode": 0,
+                        "inputs": [{"name": "model", "type": "MODEL", "link": lid_out}],
+                        "outputs": [{"name": "MODEL", "type": "MODEL", "links": [lid_in]}],
+                        "widgets_values": [3.0],
+                    })
+                    doc["links"].append([lid_out, lora["id"], 0, nid, 0, "MODEL"])
+                    doc["links"].append([lid_in, nid, 0, lora["id"], 0, "MODEL"])
+                    doc["last_node_id"] = nid
+                    doc["last_link_id"] = lid_in
+
+                with self.assertRaisesRegex(ValueError, "QuantFuncNativeLoRA MODEL input must wire exclusively"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_lora_in), self.schemas)
+
+            with self.subTest(case="guider_bypass", wf=wf):
+                def mut_guider_bypass(doc):
+                    next(n for n in doc["nodes"] if n["type"] == "BasicGuider")["mode"] = 4
+
+                with self.assertRaisesRegex(ValueError, "active BasicGuider nodes"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_guider_bypass), self.schemas)
+
+            with self.subTest(case="guider_duplicate", wf=wf):
+                def mut_guider_dup(doc):
+                    lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
+                    g = next(n for n in doc["nodes"] if n["type"] == "BasicGuider")
+                    nid = doc["last_node_id"] + 1
+                    g2 = copy.deepcopy(g)
+                    g2["id"] = nid
+                    g2["outputs"][0]["links"] = []
+                    new_links = []
+                    next_lid = doc["last_link_id"]
+                    nodes_by_id = {n["id"]: n for n in doc["nodes"]}
+                    links_by_id = {l[0]: l for l in doc["links"]}
+                    for i_idx, inp in enumerate(g2["inputs"]):
+                        old_lid = inp.get("link")
+                        if old_lid is not None:
+                            ol = links_by_id[old_lid]
+                            next_lid += 1
+                            inp["link"] = next_lid
+                            nodes_by_id[ol[1]]["outputs"][ol[2]]["links"].append(next_lid)
+                            new_links.append([next_lid, ol[1], ol[2], nid, i_idx, ol[5]])
+                    doc["nodes"].append(g2)
+                    doc["links"].extend(new_links)
+                    doc["last_node_id"] = nid
+                    doc["last_link_id"] = next_lid
+
+                with self.assertRaisesRegex(ValueError, "active BasicGuider nodes"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_guider_dup), self.schemas)
+
+        # 3. MODEL wiring bypasses (BasicGuider / Stage 2 BasicGuider / BasicScheduler / extra / indirect)
+        for wf in all_4step:
+            doc0 = json.loads(self.raw_workflows[wf])
+            consumers = [
+                n["id"]
+                for n in doc0["nodes"]
+                if n.get("type") in ("BasicGuider", "BasicScheduler")
+            ]
+            for cid in consumers:
+                with self.subTest(case="direct_bypass", wf=wf, cid=cid):
+                    def mut_direct(doc, target_cid=cid):
+                        loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")
+                        lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
+                        consumer = next(n for n in doc["nodes"] if n["id"] == target_cid)
+                        lid = consumer["inputs"][0]["link"]
+                        lora["outputs"][0]["links"] = [x for x in lora["outputs"][0]["links"] if x != lid]
+                        loader["outputs"][0]["links"].append(lid)
+                        for l in doc["links"]:
+                            if l[0] == lid:
+                                l[1] = loader["id"]
+
+                    with self.assertRaisesRegex(ValueError, "bypass|wire.*QuantFuncNativeLoRA|MODEL"):
+                        validate_workflow(wf, self._mutate_doc(wf, mut_direct), self.schemas)
+
+            with self.subTest(case="extra_bypass_edge", wf=wf):
+                def mut_extra_bypass(doc):
+                    loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")
+                    nid = doc["last_node_id"] + 1
+                    lid = doc["last_link_id"] + 1
+                    loader["outputs"][0]["links"].append(lid)
+                    doc["nodes"].append({
+                        "id": nid,
+                        "type": "ModelSamplingAuraFlow",
+                        "mode": 0,
+                        "inputs": [{"name": "model", "type": "MODEL", "link": lid}],
+                        "outputs": [{"name": "MODEL", "type": "MODEL", "links": []}],
+                        "widgets_values": [3.0],
+                    })
+                    doc["links"].append([lid, loader["id"], 0, nid, 0, "MODEL"])
+                    doc["last_node_id"] = nid
+                    doc["last_link_id"] = lid
+
+                with self.assertRaisesRegex(ValueError, "bypass|wire.*QuantFuncNativeLoRA|MODEL"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_extra_bypass), self.schemas)
+
+        # 4. BasicScheduler & SplitSigmas contracts
+        for wf in all_4step:
+            for bad_wv, bad_wvn in (
+                (["simple", 8, 1], {"scheduler": "simple", "steps": 8, "denoise": 1}),
+                (["simple", 6, 1], {"scheduler": "simple", "steps": 6, "denoise": 1}),
+                (["karras", 4, 1], {"scheduler": "karras", "steps": 4, "denoise": 1}),
+                (["simple", 4, 0.8], {"scheduler": "simple", "steps": 4, "denoise": 0.8}),
+            ):
+                with self.subTest(case="bad_basic_sched", wf=wf, bad_wv=bad_wv):
+                    def mut_bs(doc, wv=bad_wv, wvn=bad_wvn):
+                        bs = next(n for n in doc["nodes"] if n["type"] == "BasicScheduler")
+                        bs["widgets_values"] = list(wv)
+                        bs["widgets_values_named"] = dict(wvn)
+
+                    with self.assertRaisesRegex(ValueError, "BasicScheduler"):
+                        validate_workflow(wf, self._mutate_doc(wf, mut_bs), self.schemas)
+
+            with self.subTest(case="basic_sched_wvn_drift", wf=wf):
+                def mut_bs_wvn(doc):
+                    bs = next(n for n in doc["nodes"] if n["type"] == "BasicScheduler")
+                    bs["widgets_values_named"] = {"scheduler": "simple", "steps": 8, "denoise": 1}
+
+                with self.assertRaisesRegex(ValueError, "BasicScheduler"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_bs_wvn), self.schemas)
+
+            with self.subTest(case="basic_sched_bypass", wf=wf):
+                def mut_bs_bypass(doc):
+                    next(n for n in doc["nodes"] if n["type"] == "BasicScheduler")["mode"] = 4
+
+                with self.assertRaisesRegex(ValueError, "BasicScheduler"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_bs_bypass), self.schemas)
+
+            with self.subTest(case="revert_to_flex_sched", wf=wf):
+                def mut_to_flex(doc):
+                    bs = next(n for n in doc["nodes"] if n["type"] == "BasicScheduler")
+                    bs["type"] = H3_FLEX_SCHEDULER_TYPE
+                    bs["inputs"] = [bs["inputs"][0]]
+                    bs["widgets_values"] = ["8", "two_stage_sharp"]
+                    bs["widgets_values_named"] = {"steps": "8", "schedule": "two_stage_sharp"}
+
+                with self.assertRaisesRegex(ValueError, "BasicScheduler"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_to_flex), self.schemas)
+
+            with self.subTest(case="basic_sched_delete", wf=wf):
+                def mut_bs_delete(doc):
+                    bs = next(n for n in doc["nodes"] if n["type"] == "BasicScheduler")
+                    bs_id = bs["id"]
+                    drop_lids = {l[0] for l in doc["links"] if l[1] == bs_id or l[3] == bs_id}
+                    doc["nodes"] = [n for n in doc["nodes"] if n["id"] != bs_id]
+                    doc["links"] = [l for l in doc["links"] if l[0] not in drop_lids]
+                    for n in doc["nodes"]:
+                        for out in n.get("outputs") or []:
+                            out["links"] = [x for x in (out.get("links") or []) if x not in drop_lids]
+                        for inp in n.get("inputs") or []:
+                            if inp.get("link") in drop_lids:
+                                inp["link"] = None
+
+                with self.assertRaisesRegex(ValueError, "expected unique BasicScheduler, got 0"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_bs_delete), self.schemas)
+
+            with self.subTest(case="basic_sched_duplicate", wf=wf):
+                def mut_bs_dup(doc):
+                    lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
+                    bs = next(n for n in doc["nodes"] if n["type"] == "BasicScheduler")
+                    nid = doc["last_node_id"] + 1
+                    lid = doc["last_link_id"] + 1
+                    bs2 = copy.deepcopy(bs)
+                    bs2["id"] = nid
+                    bs2["inputs"] = [{"name": "model", "type": "MODEL", "link": lid}]
+                    bs2["outputs"][0]["links"] = []
+                    lora["outputs"][0]["links"].append(lid)
+                    doc["nodes"].append(bs2)
+                    doc["links"].append([lid, lora["id"], 0, nid, 0, "MODEL"])
+                    doc["last_node_id"] = nid
+                    doc["last_link_id"] = lid
+
+                with self.assertRaisesRegex(ValueError, "expected unique BasicScheduler, got 2"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_bs_dup), self.schemas)
+
+            with self.subTest(case="basic_sched_missing_model_slot", wf=wf):
+                def mut_bs_no_inputs(doc):
+                    bs = next(n for n in doc["nodes"] if n["type"] == "BasicScheduler")
+                    old_lid = bs["inputs"][0]["link"]
+                    bs["inputs"] = []
+                    doc["links"] = [l for l in doc["links"] if l[0] != old_lid]
+                    for n in doc["nodes"]:
+                        for out in n.get("outputs") or []:
+                            out["links"] = [x for x in (out.get("links") or []) if x != old_lid]
+
+                with self.assertRaisesRegex(ValueError, "missing MODEL input 'model'"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_bs_no_inputs), self.schemas)
+
+            with self.subTest(case="basic_sched_wrong_model_input_name", wf=wf):
+                def mut_bs_bad_in_name(doc):
+                    bs = next(n for n in doc["nodes"] if n["type"] == "BasicScheduler")
+                    bs["inputs"][0]["name"] = "wrong_model"
+
+                with self.assertRaisesRegex(ValueError, "missing MODEL input 'model'"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_bs_bad_in_name), self.schemas)
+
+            with self.subTest(case="basic_sched_model_disconnected", wf=wf):
+                def mut_bs_model_unwired(doc):
+                    bs = next(n for n in doc["nodes"] if n["type"] == "BasicScheduler")
+                    old_lid = bs["inputs"][0]["link"]
+                    bs["inputs"][0]["link"] = None
+                    doc["links"] = [l for l in doc["links"] if l[0] != old_lid]
+                    for n in doc["nodes"]:
+                        for out in n.get("outputs") or []:
+                            out["links"] = [x for x in (out.get("links") or []) if x != old_lid]
+
+                with self.assertRaisesRegex(ValueError, "BasicScheduler.*MODEL input must wire exclusively"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_bs_model_unwired), self.schemas)
+
+            with self.subTest(case="basic_sched_model_wrong_src", wf=wf):
+                def mut_bs_model_wrong_src(doc):
+                    bs = next(n for n in doc["nodes"] if n["type"] == "BasicScheduler")
+                    lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
+                    old_lid = bs["inputs"][0]["link"]
+                    nid = doc["last_node_id"] + 1
+                    lid = doc["last_link_id"] + 1
+                    for l in doc["links"]:
+                        if l[0] == old_lid:
+                            l[3] = nid
+                            l[4] = 0
+                    bs["inputs"][0]["link"] = lid
+                    doc["nodes"].append({
+                        "id": nid,
+                        "type": "ModelSamplingAuraFlow",
+                        "mode": 0,
+                        "inputs": [{"name": "model", "type": "MODEL", "link": old_lid}],
+                        "outputs": [{"name": "MODEL", "type": "MODEL", "links": [lid]}],
+                        "widgets_values": [3.0],
+                    })
+                    doc["links"].append([lid, nid, 0, bs["id"], 0, "MODEL"])
+                    doc["last_node_id"] = nid
+                    doc["last_link_id"] = lid
+                    self.assertIn(old_lid, lora["outputs"][0]["links"])
+
+                with self.assertRaisesRegex(ValueError, "BasicScheduler.*MODEL input must wire exclusively"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_bs_model_wrong_src), self.schemas)
+
+        for wf in double_4step:
+            with self.subTest(case="guider_delete", wf=wf):
+                def mut_guider_delete(doc):
+                    guider = [n for n in doc["nodes"] if n["type"] == "BasicGuider"][1]
+                    gid = guider["id"]
+                    drop_lids = {l[0] for l in doc["links"] if l[1] == gid or l[3] == gid}
+                    doc["nodes"] = [n for n in doc["nodes"] if n["id"] != gid]
+                    doc["links"] = [l for l in doc["links"] if l[0] not in drop_lids]
+                    for n in doc["nodes"]:
+                        for out in n.get("outputs") or []:
+                            out["links"] = [x for x in (out.get("links") or []) if x not in drop_lids]
+                        for inp in n.get("inputs") or []:
+                            if inp.get("link") in drop_lids:
+                                inp["link"] = None
+
+                with self.assertRaisesRegex(ValueError, "expected 2 active BasicGuider nodes, got 1/1"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_guider_delete), self.schemas)
+
+            with self.subTest(case="split_delete", wf=wf):
+                def mut_split_delete(doc):
+                    bs = next(n for n in doc["nodes"] if n["type"] == "BasicScheduler")
+                    sp = next(n for n in doc["nodes"] if n["type"] == "SplitSigmas")
+                    sp_id = sp["id"]
+                    in_lid = sp["inputs"][0]["link"]
+                    out_lids = list(sp["outputs"][0]["links"]) + list(sp["outputs"][1]["links"])
+                    doc["nodes"] = [n for n in doc["nodes"] if n["id"] != sp_id]
+                    doc["links"] = [l for l in doc["links"] if l[0] != in_lid]
+                    bs["outputs"][0]["links"] = out_lids
+                    for l in doc["links"]:
+                        if l[0] in out_lids:
+                            l[1] = bs["id"]
+                            l[2] = 0
+
+                with self.assertRaisesRegex(ValueError, "expected unique active SplitSigmas"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_split_delete), self.schemas)
+
+            with self.subTest(case="split_duplicate", wf=wf):
+                def mut_split_dup(doc):
+                    sp = next(n for n in doc["nodes"] if n["type"] == "SplitSigmas")
+                    low_lid = sp["outputs"][1]["links"][0]
+                    nid = doc["last_node_id"] + 1
+                    lid = doc["last_link_id"] + 1
+                    sp2 = copy.deepcopy(sp)
+                    sp2["id"] = nid
+                    sp2["inputs"][0]["link"] = lid
+                    sp2["outputs"][0]["links"] = [low_lid]
+                    sp2["outputs"][1]["links"] = []
+                    sp["outputs"][1]["links"] = [lid]
+                    for l in doc["links"]:
+                        if l[0] == low_lid:
+                            l[1] = nid
+                            l[2] = 0
+                    doc["nodes"].append(sp2)
+                    doc["links"].append([lid, sp["id"], 1, nid, 0, "SIGMAS"])
+                    doc["last_node_id"] = nid
+                    doc["last_link_id"] = lid
+
+                with self.assertRaisesRegex(ValueError, "expected unique active SplitSigmas"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_split_dup), self.schemas)
+
+            with self.subTest(case="split_bypass", wf=wf):
+                def mut_split_bypass(doc):
+                    next(n for n in doc["nodes"] if n["type"] == "SplitSigmas")["mode"] = 4
+
+                with self.assertRaisesRegex(ValueError, "expected unique active SplitSigmas"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_split_bypass), self.schemas)
+
+            with self.subTest(case="split_bypass_stage1_sigmas", wf=wf):
+                def mut_bypass_s1_sigmas(doc):
+                    bs = next(n for n in doc["nodes"] if n["type"] == "BasicScheduler")
+                    sp = next(n for n in doc["nodes"] if n["type"] == "SplitSigmas")
+                    s1_lid = sp["outputs"][0]["links"][0]
+                    sp["outputs"][0]["links"] = []
+                    bs["outputs"][0]["links"].append(s1_lid)
+                    for l in doc["links"]:
+                        if l[0] == s1_lid:
+                            l[1] = bs["id"]
+                            l[2] = 0
+
+                with self.assertRaisesRegex(ValueError, "SIGMAS wiring mismatch"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_bypass_s1_sigmas), self.schemas)
+            for bad_split in (3, 1, 2.0, True):
+                with self.subTest(case="bad_split_step", wf=wf, bad_split=bad_split):
+                    def mut_split(doc, s=bad_split):
+                        sp = next(n for n in doc["nodes"] if n["type"] == "SplitSigmas")
+                        sp["widgets_values"] = [s]
+                        sp["widgets_values_named"] = {"step": s}
+
+                    with self.assertRaisesRegex(ValueError, "SplitSigmas"):
+                        validate_workflow(wf, self._mutate_doc(wf, mut_split), self.schemas)
+
+            with self.subTest(case="split_wvn_drift", wf=wf):
+                def mut_split_wvn(doc):
+                    next(n for n in doc["nodes"] if n["type"] == "SplitSigmas")["widgets_values_named"] = {"step": 3}
+
+                with self.assertRaisesRegex(ValueError, "SplitSigmas"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_split_wvn), self.schemas)
+
+            with self.subTest(case="split_swap_sigmas", wf=wf):
+                def mut_swap_sigmas(doc):
+                    sp = next(n for n in doc["nodes"] if n["type"] == "SplitSigmas")
+                    high_lids = list(sp["outputs"][0]["links"])
+                    low_lids = list(sp["outputs"][1]["links"])
+                    sp["outputs"][0]["links"] = low_lids
+                    sp["outputs"][1]["links"] = high_lids
+                    for l in doc["links"]:
+                        if l[0] in high_lids:
+                            l[2] = 1
+                        elif l[0] in low_lids:
+                            l[2] = 0
+
+                with self.assertRaisesRegex(ValueError, "SIGMAS wiring mismatch"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_swap_sigmas), self.schemas)
+
+        for wf in single_4step:
+            with self.subTest(case="single_forbids_split", wf=wf):
+                def inject_split(doc):
+                    bs = next(n for n in doc["nodes"] if n["type"] == "BasicScheduler")
+                    sig_lid = bs["outputs"][0]["links"][0]
+                    nid = doc["last_node_id"] + 1
+                    lid = doc["last_link_id"] + 1
+                    bs["outputs"][0]["links"] = [lid]
+                    doc["nodes"].append({
+                        "id": nid,
+                        "type": "SplitSigmas",
+                        "mode": 0,
+                        "inputs": [{"name": "sigmas", "type": "SIGMAS", "link": lid}],
+                        "outputs": [
+                            {"name": "high_sigmas", "type": "SIGMAS", "links": [sig_lid]},
+                            {"name": "low_sigmas", "type": "SIGMAS", "links": []},
+                        ],
+                        "widgets_values": [2],
+                    })
+                    for l in doc["links"]:
+                        if l[0] == sig_lid:
+                            l[1] = nid
+                    doc["links"].append([lid, bs["id"], 0, nid, 0, "SIGMAS"])
+                    doc["last_node_id"] = nid
+                    doc["last_link_id"] = lid
+
+                with self.assertRaisesRegex(ValueError, "single-sampling.*must not contain"):
+                    validate_workflow(wf, self._mutate_doc(wf, inject_split), self.schemas)
+
+            with self.subTest(case="single_forbids_latent_upscale", wf=wf):
+                def inject_upscale(doc):
+                    sca = next(n for n in doc["nodes"] if n["type"] == "SamplerCustomAdvanced")
+                    lat_lid = sca["outputs"][0]["links"][0]
+                    nid = doc["last_node_id"] + 1
+                    lid = doc["last_link_id"] + 1
+                    sca["outputs"][0]["links"] = [lid if x == lat_lid else x for x in sca["outputs"][0]["links"]]
+                    doc["nodes"].append({
+                        "id": nid,
+                        "type": "QuantFuncH3LatentUpscale",
+                        "mode": 0,
+                        "inputs": [{"name": "samples", "type": "LATENT", "link": lid}],
+                        "outputs": [{"name": "LATENT", "type": "LATENT", "links": [lat_lid]}],
+                        "widgets_values": [2.0, "nearest-exact", H3_NEURAL_UPSCALER_FILE, H3_NEURAL_UPSCALER_SHARPNESS],
+                    })
+                    for l in doc["links"]:
+                        if l[0] == lat_lid:
+                            l[1] = nid
+                            l[2] = 0
+                    doc["links"].append([lid, sca["id"], 0, nid, 0, "LATENT"])
+                    doc["last_node_id"] = nid
+                    doc["last_link_id"] = lid
+
+                with self.assertRaisesRegex(ValueError, "single-sampling.*must not contain.*QuantFuncH3LatentUpscale"):
+                    validate_workflow(wf, self._mutate_doc(wf, inject_upscale), self.schemas)
+
+            with self.subTest(case="single_duplicate_sampler", wf=wf):
+                def mut_dup_sca(doc):
+                    sca = next(n for n in doc["nodes"] if n["type"] == "SamplerCustomAdvanced")
+                    nid = doc["last_node_id"] + 1
+                    sca2 = copy.deepcopy(sca)
+                    sca2["id"] = nid
+                    sca2["outputs"] = [{"name": o["name"], "type": o["type"], "links": []} for o in sca2["outputs"]]
+                    nodes_by_id = {n["id"]: n for n in doc["nodes"]}
+                    links_by_id = {l[0]: l for l in doc["links"]}
+                    next_lid = doc["last_link_id"]
+                    for i_idx, inp in enumerate(sca2["inputs"]):
+                        old_lid = inp.get("link")
+                        if old_lid is not None:
+                            ol = links_by_id[old_lid]
+                            next_lid += 1
+                            inp["link"] = next_lid
+                            nodes_by_id[ol[1]]["outputs"][ol[2]]["links"].append(next_lid)
+                            doc["links"].append([next_lid, ol[1], ol[2], nid, i_idx, ol[5]])
+                    doc["nodes"].append(sca2)
+                    doc["last_node_id"] = nid
+                    doc["last_link_id"] = next_lid
+
+                with self.assertRaisesRegex(ValueError, "single-sampling BasicScheduler SIGMAS wiring mismatch"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_dup_sca), self.schemas)
+
+            with self.subTest(case="single_sigmas_disconnected", wf=wf):
+                def mut_sigmas_unwired(doc):
+                    bs = next(n for n in doc["nodes"] if n["type"] == "BasicScheduler")
+                    sca = next(n for n in doc["nodes"] if n["type"] == "SamplerCustomAdvanced")
+                    sig_lid = bs["outputs"][0]["links"][0]
+                    bs["outputs"][0]["links"] = []
+                    for inp in sca["inputs"]:
+                        if inp.get("link") == sig_lid:
+                            inp["link"] = None
+                    doc["links"] = [l for l in doc["links"] if l[0] != sig_lid]
+
+                with self.assertRaisesRegex(ValueError, "single-sampling BasicScheduler SIGMAS wiring mismatch"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_sigmas_unwired), self.schemas)
+
+            with self.subTest(case="single_insert_flip_sigmas", wf=wf):
+                def mut_insert_flip(doc):
+                    bs = next(n for n in doc["nodes"] if n["type"] == "BasicScheduler")
+                    sig_lid = bs["outputs"][0]["links"][0]
+                    nid = doc["last_node_id"] + 1
+                    lid = doc["last_link_id"] + 1
+                    bs["outputs"][0]["links"] = [lid]
+                    doc["nodes"].append({
+                        "id": nid,
+                        "type": "FlipSigmas",
+                        "mode": 0,
+                        "inputs": [{"name": "sigmas", "type": "SIGMAS", "link": lid}],
+                        "outputs": [{"name": "SIGMAS", "type": "SIGMAS", "links": [sig_lid]}],
+                    })
+                    for l in doc["links"]:
+                        if l[0] == sig_lid:
+                            l[1] = nid
+                            l[2] = 0
+                    doc["links"].append([lid, bs["id"], 0, nid, 0, "SIGMAS"])
+                    doc["last_node_id"] = nid
+                    doc["last_link_id"] = lid
+
+                with self.assertRaisesRegex(ValueError, "single-sampling BasicScheduler SIGMAS wiring mismatch"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_insert_flip), self.schemas)
+
+        # 5. MarkdownNote parity & stale token rejection
+        for wf in all_4step:
+            spec = H3_LIGHTX2V_4STEP_SPECS[wf]
+            req_tokens = [
+                spec["transformer"],
+                spec["lora"],
+                "Comfy-Org/MiniMax-H3",
+                "lightx2v/Minimax-h3-Turbo",
+                "v1.0",
+                "v0.1",
+                "BasicScheduler",
+                "res_multistep",
+                "4 total steps",
+                "4 步",
+                "pinned_memory",
+            ]
+            if spec["double_sampling"]:
+                req_tokens.extend(["2+2", "remaining 2 steps", "剩余 2 步"])
+            for tok in req_tokens:
+                with self.subTest(case="missing_note_tok", wf=wf, tok=tok):
+                    with self.assertRaisesRegex(ValueError, "MarkdownNote"):
+                        validate_workflow(wf, self._mutate_doc(wf, lambda d, t=tok: _sync_note(d, lambda x: x.replace(t, "REMOVED"))), self.schemas)
+
+            stale_tokens = (
+                H3_FLEX_SCHEDULER_TYPE,
+                "two_stage_sharp",
+                "lcm",
+                "8 total steps",
+                "8-step",
+                "8 步",
+                "3+5",
+                "0.03",
+                "quantfunc_int4_r128",
+                "r64_base",
+                "MysticXXX",
+            )
+            for stale_tok in stale_tokens:
+                with self.subTest(case="stale_note_tok", wf=wf, stale=stale_tok):
+                    with self.assertRaisesRegex(ValueError, "MarkdownNote"):
+                        validate_workflow(wf, self._mutate_doc(wf, lambda d, s=stale_tok: _sync_note(d, lambda x: x + f"\n{s}")), self.schemas)
 
     def test_mutation_corrupted_block_cache_and_switches_rejected(self):
         def high_bc(doc):
@@ -2946,11 +3858,15 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         xfm_idx = self._widget_index("QuantFuncH3Loader", "transformer")
         for wf in flex_all:
             other_base = (
-                "minimax_h3_ref2va_quantfunc_int4_r64_base.safetensors"
+                "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
                 if "fl2va" in wf
-                else "minimax_h3_fl2va_quantfunc_int4_r64_base.safetensors"
+                else "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
             )
-            for bad_xfm in ("minimax_h3_fl2va_4step_quantfunc_int4_r128.safetensors", other_base):
+            for bad_xfm in (
+                "minimax_h3_fl2va_4step_quantfunc_int4_r128.safetensors",
+                "minimax_h3_fl2va_quantfunc_int4_r64_base.safetensors",
+                other_base,
+            ):
                 with self.subTest(case="wrong_transformer", wf=wf, bad_xfm=bad_xfm):
                     def mut_xfm(doc, x=bad_xfm):
                         next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")["widgets_values"][xfm_idx] = x
@@ -3686,6 +4602,9 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 (H3_FLEX_SCHEDULER_TYPE, "BasicScheduler"),
                 ("6 / 7 / 8 / 9 / 10", "1.0, 0.5, 0.0"),
                 (spec["transformer"], "minimax_h3_fl2va_4step_quantfunc_int4_r128.safetensors"),
+                (spec["transformer"], "minimax_h3_fl2va_quantfunc_int4_r64_base.safetensors"),
+                ("Comfy-Org/MiniMax-H3", "REMOVED_REPO"),
+                ("QuantFunc INT4", "REMOVED_INT4"),
                 (spec["lora"], "other_lora.safetensors"),
                 (spec["expected_note_mode"], "sparse_attn balanced"),
                 (spec["expected_note_mode"], "sparse_attn off"),
@@ -3699,7 +4618,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             ]
             if not spec["double_sampling"]:
                 stale_replacements.append(("6 total steps", "3+3"))
-                stale_append_tokens = ("3+3", "2+4", "res_multistep", "BasicScheduler", "ManualSigmas", "quality_enhance off")
+                stale_append_tokens = ("3+3", "2+4", "8-step", "8 步", "r64_base", "res_multistep", "BasicScheduler", "ManualSigmas", "quality_enhance off")
             else:
                 stale_replacements.extend([
                     ("3+3", "3+5"),
@@ -3711,7 +4630,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     ("剩余 3 步", "剩余 4 步"),
                     ("independent Stage 2 RandomNoise", "shared RandomNoise"),
                 ])
-                stale_append_tokens = ("2+4", "Stage 1 runs 2 steps", "remaining 4 steps", "跑 2 步", "剩余 4 步", "res_multistep", "BasicScheduler", "ManualSigmas", "quality_enhance off")
+                stale_append_tokens = ("2+4", "8-step", "8 步", "r64_base", "Stage 1 runs 2 steps", "remaining 4 steps", "跑 2 步", "剩余 4 步", "res_multistep", "BasicScheduler", "ManualSigmas", "quality_enhance off")
             for old_s, new_s in stale_replacements:
                 with self.subTest(case="note_parity", wf=wf, old=old_s, new=new_s):
                     def mut_note(doc, o=old_s, n=new_s):
@@ -3912,7 +4831,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     mut = raw.replace("quality_enhance", "quality_enhance zqvcanary", 1)
                     with self.assertRaisesRegex(ValueError, "banned/NOTE_PARTS terms"):
                         _validate_docs_bilingual_and_guidance(rel, mut)
-            all_h3_wfs = sorted(set(H3_STANDARD_8STEP_SPECS) | set(H3_FLEX_6STEP_SPECS))
+            all_h3_wfs = sorted(set(H3_LIGHTX2V_4STEP_SPECS) | set(H3_FLEX_6STEP_SPECS))
             for h3_wf in all_h3_wfs:
                 needle = f"`{h3_wf}`" if rel == "docs/USER_GUIDE.md" else h3_wf
                 with self.subTest(doc=rel, h3_row_qe=h3_wf):
@@ -3922,6 +4841,39 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     )
                     with self.assertRaisesRegex(ValueError, h3_wf):
                         _validate_docs_bilingual_and_guidance(rel, mut)
+                with self.subTest(doc=rel, h3_row_stale_r64=h3_wf):
+                    mut = "\n".join(
+                        ln.replace("official `INT8 ConvRot`", "`r64_base`") if needle in ln else ln
+                        for ln in raw.splitlines()
+                    )
+                    with self.assertRaisesRegex(ValueError, h3_wf):
+                        _validate_docs_bilingual_and_guidance(rel, mut)
+                if h3_wf in H3_LIGHTX2V_4STEP_SPECS:
+                    for doc_case, old_s, new_s in (
+                        ("4step_row_lora", "LightX2V 4-step LoRA", "base only"),
+                        ("4step_row_sched", "`res_multistep` + `BasicScheduler`", "`lcm` + `QuantFuncH3FlexScheduler`"),
+                    ):
+                        with self.subTest(doc=rel, case=doc_case, h3_wf=h3_wf):
+                            mut = "\n".join(
+                                ln.replace(old_s, new_s) if needle in ln else ln
+                                for ln in raw.splitlines()
+                            )
+                            with self.assertRaisesRegex(ValueError, h3_wf):
+                                _validate_docs_bilingual_and_guidance(rel, mut)
+                    if H3_LIGHTX2V_4STEP_SPECS[h3_wf]["double_sampling"]:
+                        exp_s1_str = "672x384" if "fl2va" in h3_wf else "896x512"
+                        for old_st, new_st in (
+                            ("2+2", "3+5"),
+                            (f"2 steps at {exp_s1_str}", f"3 steps at {exp_s1_str}"),
+                            ("2 steps at 1344x768", "5 steps at 1344x768"),
+                        ):
+                            with self.subTest(doc=rel, case="4step_double_split", h3_wf=h3_wf, old=old_st):
+                                mut = "\n".join(
+                                    ln.replace(old_st, new_st) if needle in ln else ln
+                                    for ln in raw.splitlines()
+                                )
+                                with self.assertRaisesRegex(ValueError, h3_wf):
+                                    _validate_docs_bilingual_and_guidance(rel, mut)
                 if h3_wf in H3_FLEX_6STEP_SPECS:
                     for doc_case, old_s, new_s in (
                         ("flex_row_lcm", "`lcm` + `QuantFuncH3FlexScheduler`", "`res_multistep`"),
@@ -4372,39 +5324,39 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, H3_FLEX_SCHEDULER_TYPE):
                         validate_workflow(wf, self._mutate_doc(wf, mut_flex_sched), self.schemas)
 
-        # (6) FL2VA 8-step double-sampling reverting to BasicScheduler or standard schedule
-        wf_fl8 = "QuantFunc-MiniMaxH3-fl2va-double-sampling.json"
-        with self.subTest(case="fl2va_8step_revert_basic_scheduler"):
-            def mut_fl8_basic(doc):
-                sc = next(n for n in doc["nodes"] if n["type"] == H3_FLEX_SCHEDULER_TYPE)
-                sc["type"] = "BasicScheduler"
-                sc["widgets_values"] = ["simple", 8, 1]
-                sc["widgets_values_named"] = {"scheduler": "simple", "steps": 8, "denoise": 1}
+        # (6) FL2VA & Ref2VA 4-step double-sampling mutated to QuantFuncH3FlexScheduler or wrong step counts
+        for wf_4d in (
+            "QuantFunc-MiniMaxH3-fl2va-double-sampling.json",
+            "QuantFunc-MiniMaxH3-ref2va-double-sampling.json",
+        ):
+            with self.subTest(case="double_4step_mutated_to_flex_sched", wf=wf_4d):
+                def mut_4d_flex(doc):
+                    bs = next(n for n in doc["nodes"] if n["type"] == "BasicScheduler")
+                    bs["type"] = H3_FLEX_SCHEDULER_TYPE
+                    bs["inputs"] = [bs["inputs"][0]]
+                    bs["widgets_values"] = ["8", "two_stage_sharp"]
+                    bs["widgets_values_named"] = {"steps": "8", "schedule": "two_stage_sharp"}
 
-            with self.assertRaisesRegex(ValueError, "BasicScheduler"):
-                validate_workflow(wf_fl8, self._mutate_doc(wf_fl8, mut_fl8_basic), self.schemas)
+                with self.assertRaisesRegex(ValueError, "BasicScheduler"):
+                    validate_workflow(wf_4d, self._mutate_doc(wf_4d, mut_4d_flex), self.schemas)
 
-        with self.subTest(case="fl2va_8step_wrong_schedule"):
-            def mut_fl8_std(doc):
-                sc = next(n for n in doc["nodes"] if n["type"] == H3_FLEX_SCHEDULER_TYPE)
-                sc["widgets_values"] = ["8", "standard"]
-                sc["widgets_values_named"] = {"steps": "8", "schedule": "standard"}
+            with self.subTest(case="double_4step_reverted_to_8steps", wf=wf_4d):
+                def mut_4d_steps(doc):
+                    bs = next(n for n in doc["nodes"] if n["type"] == "BasicScheduler")
+                    bs["widgets_values"] = ["simple", 8, 1]
+                    bs["widgets_values_named"] = {"scheduler": "simple", "steps": 8, "denoise": 1}
 
-            with self.assertRaisesRegex(ValueError, H3_FLEX_SCHEDULER_TYPE):
-                validate_workflow(wf_fl8, self._mutate_doc(wf_fl8, mut_fl8_std), self.schemas)
+                with self.assertRaisesRegex(ValueError, "BasicScheduler"):
+                    validate_workflow(wf_4d, self._mutate_doc(wf_4d, mut_4d_steps), self.schemas)
 
-        # (7) Ref2VA 8-step double-sampling mutated to QuantFuncH3FlexScheduler
-        wf_ref8 = "QuantFunc-MiniMaxH3-ref2va-double-sampling.json"
-        with self.subTest(case="ref2va_8step_mutated_to_flex_sched"):
-            def mut_ref8_flex(doc):
-                bs = next(n for n in doc["nodes"] if n["type"] == "BasicScheduler")
-                bs["type"] = H3_FLEX_SCHEDULER_TYPE
-                bs["inputs"] = [bs["inputs"][0]]
-                bs["widgets_values"] = ["8", "two_stage_sharp"]
-                bs["widgets_values_named"] = {"steps": "8", "schedule": "two_stage_sharp"}
+            with self.subTest(case="double_4step_reverted_split3", wf=wf_4d):
+                def mut_4d_split(doc):
+                    sp = next(n for n in doc["nodes"] if n["type"] == "SplitSigmas")
+                    sp["widgets_values"] = [3]
+                    sp["widgets_values_named"] = {"step": 3}
 
-            with self.assertRaisesRegex(ValueError, "BasicScheduler"):
-                validate_workflow(wf_ref8, self._mutate_doc(wf_ref8, mut_ref8_flex), self.schemas)
+                with self.assertRaisesRegex(ValueError, "SplitSigmas"):
+                    validate_workflow(wf_4d, self._mutate_doc(wf_4d, mut_4d_split), self.schemas)
 
     def test_mutation_h3_image_and_moss_image_rejected(self):
         # All 4 MiniMax-H3-Image & MOSS-Image workflows must fail-closed on contract drift

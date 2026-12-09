@@ -374,19 +374,19 @@
   <tbody>
     <tr>
       <td align="left"><a href="example_workflows/QuantFunc-MiniMaxH3-fl2va.json">FL2VA</a> / <a href="example_workflows/QuantFunc-MiniMaxH3-ref2va.json">Ref2VA</a></td>
-      <td align="left">8 步单采（推荐 <code><= 480p</code> 或方形/<code>4:3</code>/<code>3:2</code>，默认 <code>640×640</code>）</td>
+      <td align="left">4 步单采（官方 <code>INT8 ConvRot</code> + LightX2V 4 步 LoRA，<code>res_multistep</code> + <code>BasicScheduler</code>，推荐 <code><= 480p</code> 或方形/<code>4:3</code>/<code>3:2</code>，默认 <code>640×640</code>）</td>
     </tr>
     <tr>
       <td align="left"><a href="example_workflows/QuantFunc-MiniMaxH3-fl2va-double-sampling.json">FL2VA · 双采</a> / <a href="example_workflows/QuantFunc-MiniMaxH3-ref2va-double-sampling.json">Ref2VA · 双采</a></td>
-      <td align="left">3+5 两阶段纯潜空间双采（<code>768p 16:9</code>：<code>QuantFuncH3LatentUpscale</code> <code>2.0x</code>/<code>1.5x</code> 神经超分 + <code>two_stage_sharp</code>）</td>
+      <td align="left">2+2 两阶段纯潜空间双采（官方 <code>INT8 ConvRot</code> + LightX2V 4 步 LoRA，<code>res_multistep</code> + <code>BasicScheduler</code>，<code>768p 16:9</code>：<code>QuantFuncH3LatentUpscale</code> <code>2.0x</code>/<code>1.5x</code> 神经超分）</td>
     </tr>
     <tr>
       <td align="left"><a href="example_workflows/QuantFunc-MiniMaxH3-fl2va-flex-6step.json">FL2VA · Flex 6 步</a> / <a href="example_workflows/QuantFunc-MiniMaxH3-ref2va-flex-6step.json">Ref2VA · Flex 6 步</a></td>
-      <td align="left"><code>r64_base</code> + <code>flex_bf16</code> LoRA 单采（<code>QuantFuncH3FlexScheduler</code> 6–10 步下拉）</td>
+      <td align="left">官方 <code>INT8 ConvRot</code> + <code>flex_bf16</code> LoRA 单采（<code>QuantFuncH3FlexScheduler</code> 6–10 步下拉）</td>
     </tr>
     <tr>
       <td align="left"><a href="example_workflows/QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json">FL2VA · Flex 双采</a> / <a href="example_workflows/QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json">Ref2VA · Flex 双采</a></td>
-      <td align="left">3+3 两阶段 Flex 纯潜空间双采（推荐 <code>768p</code>/<code>1080p</code> 宽屏或 <code>1080p 1:1</code>）</td>
+      <td align="left">3+3 两阶段 Flex 纯潜空间双采（官方 <code>INT8 ConvRot</code> + <code>flex_bf16</code> LoRA，推荐 <code>768p</code>/<code>1080p</code> 宽屏或 <code>1080p 1:1</code>）</td>
     </tr>
   </tbody>
 </table>
@@ -437,7 +437,9 @@
 
 ## 近期更新与致谢
 
-### Engine 0.0.25 · Plugin 0.0.18
+### Engine 0.0.25 · Plugin 0.0.19
+
+- **MiniMax-H3 示例工作流全量切官方 `INT8 ConvRot` + 非 6 步接入 LightX2V 4 步 LoRA（`0.0.19`）：** 全部 8 份 MiniMax-H3 视频示例工作流底模统一切换为 `Comfy-Org/MiniMax-H3` 官方 `INT8 ConvRot`（100% 离线免 API Key），4 份非 6 步工作流默认通过 `QuantFuncNativeLoRA` 挂载 LightX2V 4 步 768p ComfyUI LoRA 并统一为 4 步（双采 `2+2` 步、`res_multistep`、`block_cache=0.0`），持续启用 `QuantFunc Fast VAE` 与 `pinned_memory=False`；直接复用 Engine `0.0.25` 无需重下。
 
 - **全系默认关闭 `pinned_memory` 与工作流文档更新（`0.0.18`）：** 全部 6 个模型加载器（含 `QuantFuncLTXLoader`）及全部 20 份示例工作流统一默认关闭 `pinned_memory`（`False`）；全部 10 份 MiniMax 工作流持续启用 `QuantFunc Fast VAE`（`QuantFuncH3VAE`），视频默认权重保留 `minimax_h3_video_vae_int8_convrot.safetensors` 并补注可选轻量 `minimax-h3-fast-vae-int8.safetensors`，同时包含 `QF_AUTO_UPDATE=0` 离线控制与文档规范化；直接复用 Engine `0.0.25` 无需重下。
 - **独立 `INT8 ConvRot` 权重诊断与转换工具（`0.0.17`）：** 新增 [`scripts/qf_checkpoint_convert.py`](scripts/qf_checkpoint_convert.py)（[使用指南](docs/checkpoint-convert.md)），支持零 `torch` 1 ms `--inspect` 头部诊断、全部 8 大模型家族 BF16/FP16/FP32/FP8 浮点及量化权重转换、社区非标 `INT8` 方言无损重打包或补旋转规范化、`--verify` 双路径校验与原子写盘；直接复用 Engine `0.0.25` 无需重下。
@@ -449,7 +451,7 @@
 - **6 GB+ 低显存稳跑与稳定性提升：** `11/11` 全系模型（含 20 GB MiniMax-H3 + `1.87 GiB` LoRA）在 **`5.5 GiB`** 可用显存下实测零 OOM（LoRA 场景最高省 **`4,207 MiB`** 且画质零损）；连续多次生成完整回收显存，中途取消响应约 **`0.27 s`**。
 - **端到端无损提速：** Windows RTX 5060 Ti 8 GB 对比 `0.0.24` 实测：MiniMax-H3 `A8W4` **`1.83×`（耗时 `−45.3%`）**、LTX-2.5 `INT8` **`1.21×`（`−17.1%`）**、MiniMax-H3 Flex 6 步 640p 124 帧 **`1.13×`（`−11.7%`）**、Qwen-Image-2.1 `INT8` **`1.12×`（`−10.9%`）**。
 - **音频质量显著提升：** 默认 `auto` / 4-bit 模式下 LTX-2.5 4 秒人声误差分别降低 **`65.6%`**（SM89）、**`30.1%`**（SM120）、**`28.7%`**（SM75），生成速度基本持平。
-- **向后兼容：** 持续兼容 Plugin `0.0.08`–`0.0.18` 与 SDK `0.0.08`+。
+- **向后兼容：** 持续兼容 Plugin `0.0.08`–`0.0.19` 与 SDK `0.0.08`+。
 
 <details><summary>历史版本与第三方致谢（详见 CHANGELOG.md）</summary>
   <ul>

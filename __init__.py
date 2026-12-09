@@ -1405,6 +1405,11 @@ if _IMPORT_OK:
                 )
 
             if model_family == "minimax-h3" or any(tok in xfm_name for tok in ("fl2va", "ref2va", "fl2av", "ref2av")):
+                _REF_TOKS = ("ref2va", "ref2av", "transformer_ref", "ref2v_")
+                _FL_TOKS = ("fl2va", "fl2av", "fl2v_")
+                bname_l = bname.lower()
+                bname_ref2va = any(tok in bname_l for tok in _REF_TOKS)
+                bname_fl2va = any(tok in bname_l for tok in _FL_TOKS)
                 trunk_fields = " ".join(
                     (
                         meta.get("source_file", ""),
@@ -1416,8 +1421,12 @@ if _IMPORT_OK:
                         bname,
                     )
                 ).lower()
-                lora_ref2va = any(tok in trunk_fields for tok in ("ref2va", "ref2av", "transformer_ref"))
-                lora_fl2va = any(tok in trunk_fields for tok in ("fl2va", "fl2av", "fl2v_"))
+                # Unambiguous filename trunk overrides copy-pasted upstream base_model metadata.
+                if bname_ref2va != bname_fl2va:
+                    lora_ref2va, lora_fl2va = bname_ref2va, bname_fl2va
+                else:
+                    lora_ref2va = any(tok in trunk_fields for tok in _REF_TOKS)
+                    lora_fl2va = any(tok in trunk_fields for tok in _FL_TOKS)
                 lora_is_flex = any(
                     tok in trunk_fields for tok in ("flex_ref2av", "flex_fl2av", "flex_ref2va", "flex_fl2va")
                 )

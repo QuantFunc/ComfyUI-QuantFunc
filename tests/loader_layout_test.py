@@ -573,8 +573,6 @@ class LoaderLayout(unittest.TestCase):
         self.assertEqual(len(workflows), 20)
         shifted_files = {
             "QuantFunc-LTX25-t2v.json",
-            "QuantFunc-MiniMaxH3-fl2va.json",
-            "QuantFunc-MiniMaxH3-ref2va.json",
         }
         expected_video_sol = {
             "QuantFunc-LTX25-t2v.json": "fast",
@@ -588,6 +586,8 @@ class LoaderLayout(unittest.TestCase):
             "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json": "fast",
         }
         zero_bc_h3 = {
+            "QuantFunc-MiniMaxH3-fl2va.json",
+            "QuantFunc-MiniMaxH3-ref2va.json",
             "QuantFunc-MiniMaxH3-fl2va-double-sampling.json",
             "QuantFunc-MiniMaxH3-ref2va-double-sampling.json",
             "QuantFunc-MiniMaxH3-fl2va-flex-6step.json",
@@ -624,7 +624,6 @@ class LoaderLayout(unittest.TestCase):
         wf_files = sorted((PLUGIN / "example_workflows").glob("*.json"))
         self.assertEqual(len(wf_files), 20)
         lcm_wfs = {
-            "QuantFunc-MiniMaxH3-fl2va-double-sampling.json",
             "QuantFunc-MiniMaxH3-fl2va-flex-6step.json",
             "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json",
             "QuantFunc-MiniMaxH3-ref2va-flex-6step.json",

@@ -5,6 +5,20 @@ All notable changes to `ComfyUI-QuantFunc` are documented in this file.
 
 ---
 
+## [0.0.19] - 2026-12-09 (Engine 0.0.25)
+
+### English
+- **MiniMax-H3 Official `INT8 ConvRot` Default Across All 8 Video Workflows:** Switched all 8 shipped MiniMax-H3 video example workflows (4 FL2VA + 4 Ref2VA, both single-stage and double-sampling, including Flex 6-step) to official `Comfy-Org/MiniMax-H3` `INT8 ConvRot` checkpoints (`minimax_h3_fl2va_pruned_int8_convrot.safetensors` / `minimax_h3_ref2va_pruned_int8_convrot.safetensors`) for 100% offline, zero-API-key execution while keeping `QuantFunc Fast VAE` (`QuantFuncH3VAE`) and `pinned_memory=False`.
+- **LightX2V 4-Step LoRA on All 4 Non-6-Step Workflows:** Wired active `QuantFuncNativeLoRA` (`strength=1.0`) with the latest official LightX2V 4-step 768p ComfyUI BF16 LoRAs (`minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors` / `minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors`, with `Comfy-Org/MiniMax-H3` `v1.0`/`v0.1` 4-step ComfyUI LoRAs also drop-in compatible), unified to 4-step (`BasicScheduler (simple)` + `res_multistep`, `2+2` split on two-stage) and `block_cache=0.0`.
+- **Compatibility:** Reuses Engine `0.0.25` (no engine re-download needed if already installed); compatible with Plugin `0.0.08`–`0.0.19` and SDK `0.0.08`+.
+
+### 简体中文
+- **全部 8 份 MiniMax-H3 视频示例工作流底模统一切换官方 `INT8 ConvRot`：** 全部 8 份 MiniMax-H3 视频工作流（4 份 FL2VA + 4 份 Ref2VA，涵盖单采、双采及 Flex 6 步）统一默认采用 `Comfy-Org/MiniMax-H3` 官方 `INT8 ConvRot` 权重（`minimax_h3_fl2va_pruned_int8_convrot.safetensors` / `minimax_h3_ref2va_pruned_int8_convrot.safetensors`），100% 离线免 API Key 即开即用，同时保持 `QuantFunc Fast VAE`（`QuantFuncH3VAE`）与 `pinned_memory=False`。
+- **全部 4 份非 6 步工作流默认接入 LightX2V 4 步 LoRA：** 通过激活态 `QuantFuncNativeLoRA`（`strength=1.0`）挂载最新官方 LightX2V 4 步 768p ComfyUI BF16 LoRA（`minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors` / `minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors`，`Comfy-Org/MiniMax-H3` 的 `v1.0`/`v0.1` 同款 4 步 LoRA 亦即插即用），统一为 4 步采样（`BasicScheduler (simple)` + `res_multistep`，双采 `2+2` 步）与 `block_cache=0.0`。
+- **兼容性：** 直接复用 Engine `0.0.25`（已安装无需重复下载）；持续兼容 Plugin `0.0.08`–`0.0.19` 与 SDK `0.0.08`+。
+
+---
+
 ## [0.0.18] - 2026-12-09 (Engine 0.0.25)
 
 ### English

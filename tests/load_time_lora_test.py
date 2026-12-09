@@ -284,6 +284,62 @@ class UnifiedLoRATests(unittest.TestCase):
         self.assertEqual(len(got_rev), 1)
         self.assertIn("trunk mismatch", got_rev[0].lower())
 
+        # 3b. LightX2V ref2v_ LoRA with upstream copy-pasted fl2va base_model metadata:
+        #     Ref2VA base -> 0 warnings; FL2VA base -> trunk mismatch warning
+        p_ref2v = _write_st("minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors", {
+            "__metadata__": {"base_model": "Comfy-Org/MiniMax-H3 minimax_h3_fl2va_bf16.safetensors"},
+            "blocks.0.attn.qkv_proj.lora_A.weight": valid_tensor,
+        })
+        warnings_seen.clear()
+        got_ref2v_ok = Node._preflight_lora_compatibility(
+            str(p_ref2v), _fake_model("minimax-h3", "minimax_h3_ref2va_pruned_int8_convrot.safetensors")
+        )
+        self.assertEqual(got_ref2v_ok, [])
+        self.assertEqual(warnings_seen, [])
+
+        warnings_seen.clear()
+        got_ref2v_mis = Node._preflight_lora_compatibility(
+            str(p_ref2v), _fake_model("minimax-h3", "minimax_h3_fl2va_pruned_int8_convrot.safetensors")
+        )
+        self.assertEqual(len(got_ref2v_mis), 1)
+        self.assertIn("trunk mismatch", got_ref2v_mis[0].lower())
+        self.assertEqual(len(warnings_seen), 1)
+
+        # Clean ref2v_ filename without misleading metadata behaves symmetrically
+        p_ref2v_clean = _write_st("minimax_h3_ref2v_custom_lora.safetensors", {
+            "__metadata__": {"base_model": "MiniMaxAI/MiniMax-H3"},
+            "blocks.0.attn.qkv_proj.lora_A.weight": valid_tensor,
+        })
+        warnings_seen.clear()
+        self.assertEqual(
+            Node._preflight_lora_compatibility(
+                str(p_ref2v_clean), _fake_model("minimax-h3", "minimax_h3_ref2va_pruned_int8_convrot.safetensors")
+            ),
+            [],
+        )
+        got_ref2v_clean_mis = Node._preflight_lora_compatibility(
+            str(p_ref2v_clean), _fake_model("minimax-h3", "minimax_h3_fl2va_pruned_int8_convrot.safetensors")
+        )
+        self.assertEqual(len(got_ref2v_clean_mis), 1)
+        self.assertIn("trunk mismatch", got_ref2v_clean_mis[0].lower())
+
+        # 3c. Neutral filename (no trunk token) falls back to metadata trunk fields (kills else: False, False mutant)
+        for fname, meta, ok_base, bad_base in (
+            ("custom_h3_lora_a.safetensors", {"base_model": "Comfy-Org/MiniMax-H3 minimax_h3_ref2va_bf16.safetensors"},
+             "minimax_h3_ref2va_pruned_int8_convrot.safetensors", "minimax_h3_fl2va_pruned_int8_convrot.safetensors"),
+            ("custom_h3_lora_b.safetensors", {"source_file": "minimax_h3_fl2va_custom.safetensors"},
+             "minimax_h3_fl2va_pruned_int8_convrot.safetensors", "minimax_h3_ref2va_pruned_int8_convrot.safetensors"),
+        ):
+            p_neutral = _write_st(fname, {
+                "__metadata__": meta,
+                "blocks.0.attn.qkv_proj.lora_A.weight": valid_tensor,
+            })
+            warnings_seen.clear()
+            self.assertEqual(Node._preflight_lora_compatibility(str(p_neutral), _fake_model("minimax-h3", ok_base)), [])
+            got_meta_mis = Node._preflight_lora_compatibility(str(p_neutral), _fake_model("minimax-h3", bad_base))
+            self.assertEqual(len(got_meta_mis), 1)
+            self.assertIn("trunk mismatch", got_meta_mis[0].lower())
+
         # 4. Flex LoRA on distilled 8steps r128 base -> warning
         warnings_seen.clear()
         got_dist = Node._preflight_lora_compatibility(str(p_fl), _fake_model("minimax-h3", "minimax_h3_fl2va_quantfunc_int4_r128_8steps.safetensors"))
