@@ -582,6 +582,7 @@ def _t_begin_audio_receipt(src):
         log.append(fmt % a if a else fmt)
 
     qfe = types.SimpleNamespace(QFSessionBeginParams=_Bpx, QF_OK=0, QF_ERR_BUSY=6,
+                                options_use_cond_select=lambda _o: False,
                                 last_err=lambda lib: "begin refused (test)", info=_info)
     ons_ns = {"ctypes": _ct, "json": _json, "time": _time, "qfe": qfe, "_BUSY_BEGIN_RETRY_S": 2.0}
     exec(_extract_method(_shared_src_text(), "QFSessionModelMixin", "_open_native_session"), ons_ns)  # noqa: S102

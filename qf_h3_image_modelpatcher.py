@@ -18,6 +18,7 @@ import comfy.model_sampling
 import comfy.supported_models
 import comfy.supported_models_base
 
+from . import qf_cond_select
 from . import qf_engine as qfe
 from . import qf_modelpatcher as qfmp
 from .qf_modelpatcher import _qf_dtype
@@ -233,21 +234,7 @@ def _validate_sample_sigmas(raw_sigmas):
     return vals
 
 
-def _token_tags_to_vision_ranges(tags):
-    if tags is None:
-        return []
-    tl = tags.view(-1).tolist() if hasattr(tags, "view") else list(tags)
-    ranges = []
-    start = None
-    for idx, tv in enumerate(tl):
-        if int(tv) == 0 and start is None:
-            start = idx
-        elif int(tv) != 0 and start is not None:
-            ranges.append([start, idx - start])
-            start = None
-    if start is not None:
-        ranges.append([start, len(tl) - start])
-    return ranges
+_token_tags_to_vision_ranges = qf_cond_select.token_tags_to_vision_ranges
 
 
 @qfe.console_safe_methods
@@ -263,6 +250,7 @@ class QFH3ImageModel(qfmp.QFImageSessionModel, _H3_IMAGE_BASE):
     """MiniMax-H3-Image wrapper driving qf_xfm_session_begin + qf_xfm_step on 5-D [1, 24, 1, H, W] latents."""
 
     _TAG = "minimax_h3_image"
+    _SUPPORTS_COND_SELECT = True
     _NO_COND_HINT = "wire MiniMaxH3ImageConditioning."
     _REFUSED_HINT = " (only cross_attn, image-kind minimax_refs, and minimax_token_tags are consumed)"
     _SCRATCH_ATTRS = ("_out", "_out_padded")
@@ -337,7 +325,10 @@ class QFH3ImageModel(qfmp.QFImageSessionModel, _H3_IMAGE_BASE):
                         f"qf_native minimax_h3_image: cross_attn must be 3-D [B, S, D] "
                         f"(got {tuple(getattr(cross_attn, 'shape', ()))})")
                 out["c_crossattn"] = comfy.conds.CONDRegular(cross_attn)
-                self._max_ctx_seq = max(self._max_ctx_seq, int(cross_attn.shape[1]))
+                c_len = int(cross_attn.shape[1])
+                self._max_ctx_seq = max(self._max_ctx_seq, c_len)
+                prev_min = getattr(self, "_min_ctx_seq", None)
+                self._min_ctx_seq = c_len if prev_min is None else min(prev_min, c_len)
             out["minimax_payload"] = _H3ImagePayload(payload)
             return out
         except BaseException:
@@ -353,6 +344,7 @@ class QFH3ImageModel(qfmp.QFImageSessionModel, _H3_IMAGE_BASE):
         sigmas = transformer_options.get("sample_sigmas") if isinstance(transformer_options, dict) else None
         self._sample_sigmas = _validate_sample_sigmas(sigmas)
         self._bound_payload = dict(kwargs.get("minimax_payload") or {})
+        self._capture_cond_select_options(transformer_options)
 
     def _begin(self, x_group, ctx_group):
         scale = int(self.latent_format.spacial_downscale_ratio)
@@ -384,9 +376,24 @@ class QFH3ImageModel(qfmp.QFImageSessionModel, _H3_IMAGE_BASE):
             })
         if conds:
             opts["av_conds"] = conds
-        ranges = _token_tags_to_vision_ranges(self._bound_payload.get("text_token_tags"))
+        tags = self._bound_payload.get("text_token_tags")
+        ranges = qf_cond_select.token_tags_to_vision_ranges(tags)
         if ranges:
             opts["text_vision_row_ranges"] = ranges
+        qf_cond_select.apply_h3_av_cond_select(
+            opts,
+            attachment=self._effective_cond_select_options(),
+            conds=conds,
+            patch_hw=(2, 2),
+            temporal_grid=qf_cond_select.IMAGE_TEMPORAL_GRID,
+            text_token_tags=tags,
+            min_ctx_seq=getattr(self, "_min_ctx_seq", None),
+            max_ctx_seq=max_seq,
+            warn_mismatch_fn=lambda mn, mx: qfe.say(
+                f"[qf_native] minimax_h3_image: skipping text_keep_plan because positive and negative "
+                f"prompt lengths differ ({mn} != {mx})."
+            ),
+        )
 
         session = self._open_native_session(
             self._TAG,

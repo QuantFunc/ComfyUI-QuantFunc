@@ -211,6 +211,7 @@ class QFMossImageModel(qfmp.QFImageSessionModel, _MOSS_IMAGE_BASE):
     """MOSS-Image wrapper bypassing MOSSImage.extra_conds/diffusion_model and driving C-API native engine."""
 
     _TAG = "moss_image"
+    _SUPPORTS_COND_SELECT = True
     _NO_COND_HINT = "wire a MOSS-Image text encoder node"
     _REFUSED_HINT = " (controlnet, noise_concat, concat_mask, and hooks are unsupported)"
     _ENGINE_IGNORED_COND_KEYS = (
@@ -231,6 +232,7 @@ class QFMossImageModel(qfmp.QFImageSessionModel, _MOSS_IMAGE_BASE):
         self._ctx_biases_by_key = {}
         self._ctx_bias_digests = {}
         self._bound_bias_digests = {}
+        self._begin_ref_latents = None
 
     def concat_cond(self, **kwargs):
         noise = kwargs.get("noise", None)
@@ -355,6 +357,10 @@ class QFMossImageModel(qfmp.QFImageSessionModel, _MOSS_IMAGE_BASE):
         return assigned, changed
 
     def _prepare_begin_context(self, xin, ctx, transformer_options, kwargs):
+        self._capture_cond_select_options(transformer_options)
+        incoming_refs = kwargs.get("ref_latents")
+        if incoming_refs is not None:
+            self._begin_ref_latents = list(incoming_refs)
         ro = transformer_options.get("rope_options") if isinstance(transformer_options, dict) else None
         self._run_rope_options = _validate_rope_options(ro)
         if kwargs.get("ref_latents_method") is not None:
@@ -375,6 +381,9 @@ class QFMossImageModel(qfmp.QFImageSessionModel, _MOSS_IMAGE_BASE):
                 {"cfg_context_key": int(k), "bias": list(v)}
                 for k, v in sorted(self._ctx_biases_by_key.items())
             ]
+        extra_opts = self._cond_select_session_opts()
+        if extra_opts:
+            opts.update(extra_opts)
         saved_uuid_map = dict(self._ctx_key_assigner._uuid_to_key)
         saved_step_i = self._step_i
         saved_sess_denoise = self._sess_denoise

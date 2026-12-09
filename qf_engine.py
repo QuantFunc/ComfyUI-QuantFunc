@@ -151,6 +151,11 @@ _DT_NEEDED = 1
 # Consumer 4-SM scope (Turing 75, Ampere 86, Ada 89, Blackwell 120).
 _CONSUMER_SMS = (75, 86, 89, 120)
 
+# Minimum QuantFunc PC Engine version supporting condition selection and LoRA scope filtering.
+_MIN_ENGINE_VERSION_COND_SELECT = (0, 0, 26)
+_COND_SELECT_SESSION_KEYS = ("text_keep_plan", "step_ref_keep_masks", "cond_select_schedule")
+_VALID_LORA_SCOPES = frozenset(("auto", "all", "ref_only", "ref_visual_only"))
+
 
 def library_identity(lib):
     """Loaded image identity, not its filename (load_lib retains the CDLL)."""
@@ -821,6 +826,62 @@ def _sha256_of(path):
 
 def _version_key(v):
     return tuple(int(x) for x in v.split("."))
+
+
+def engine_version_tuple(lib):
+    """Best-effort (major, minor, patch) engine version tuple from qf_version, or None if unavailable."""
+    if lib is None:
+        return None
+    override = getattr(lib, "_qf_engine_version", None)
+    if isinstance(override, tuple) and len(override) >= 3:
+        return tuple(int(x) for x in override[:3])
+    fn = getattr(lib, "qf_version", None)
+    if not callable(fn):
+        return None
+    try:
+        raw = fn()
+    except Exception:  # noqa: BLE001
+        return None
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="ignore")
+    if not isinstance(raw, str):
+        return None
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", raw)
+    if m is None:
+        return None
+    return tuple(int(g) for g in m.groups())
+
+
+def options_use_cond_select(opts):
+    """Return True when session options carry any condition-selection wire field."""
+    if not isinstance(opts, dict):
+        return False
+    if any(k in opts and opts[k] is not None for k in _COND_SELECT_SESSION_KEYS):
+        return True
+    av_conds = opts.get("av_conds")
+    if isinstance(av_conds, (list, tuple)):
+        for cond in av_conds:
+            if isinstance(cond, dict) and cond.get("keep_mask_b64") is not None:
+                return True
+    return False
+
+
+def assert_engine_supports_cond_select(lib, feature="condition selection"):
+    """Fail closed when loaded engine library reports missing/unparseable or < (0, 0, 26) version."""
+    ver = engine_version_tuple(lib)
+    min_ver = _MIN_ENGINE_VERSION_COND_SELECT
+    min_str = ".".join(str(x) for x in min_ver)
+    if ver is None:
+        raise RuntimeError(
+            f"QuantFunc PC Engine version could not be determined (missing or unparseable qf_version) "
+            f"and cannot safely enable {feature}; upgrade QuantFunc PC Engine to >= {min_str}."
+        )
+    if ver < min_ver:
+        ver_str = ".".join(str(x) for x in ver)
+        raise RuntimeError(
+            f"QuantFunc PC Engine {ver_str} does not support {feature}; "
+            f"upgrade QuantFunc PC Engine to >= {min_str}."
+        )
 
 
 def engine_choice(device_idx=0):
@@ -2094,7 +2155,23 @@ class QFEngineHandle:
         """Hot-swap active LoRA stack in place via qf_xfm_set_loras (JSON array, [] clears)."""
         if self.xfm is None:
             raise RuntimeError("QuantFunc set_loras: no live transformer")
-        payload = [{"path": e["path"], "scale": float(e["scale"])} for e in (loras or ())]
+        eng_ver = engine_version_tuple(self.lib)
+        payload = []
+        for e in (loras or ()):
+            item = {"path": e["path"], "scale": float(e["scale"])}
+            scope = e.get("scope")
+            if scope is not None:
+                if not isinstance(scope, str) or scope not in _VALID_LORA_SCOPES:
+                    raise ValueError(
+                        f"QuantFunc set_loras: invalid LoRA scope {scope!r} "
+                        f"(expected one of {sorted(_VALID_LORA_SCOPES)})"
+                    )
+                if eng_ver is None or eng_ver < _MIN_ENGINE_VERSION_COND_SELECT:
+                    if scope not in ("auto", "all"):
+                        assert_engine_supports_cond_select(self.lib, f"LoRA scope={scope!r}")
+                else:
+                    item["scope"] = scope
+            payload.append(item)
         st = self.lib.qf_xfm_set_loras(self.xfm, json.dumps(payload).encode("utf-8"))
         if st != QF_OK:
             raise RuntimeError(f"QuantFunc qf_xfm_set_loras failed (status {st}): {last_err(self.lib)}")

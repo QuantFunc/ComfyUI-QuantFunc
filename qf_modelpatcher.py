@@ -294,6 +294,8 @@ class QFSessionModelMixin:
 
     _step_cache = 0.0
     _block_cache = 0.0
+    _cond_select_options = None
+    _SUPPORTS_COND_SELECT = False
     _SCRATCH_ATTRS = ("_out", "_out_video", "_out_audio")
     _ENGINE_IGNORED_COND_KEYS = ()
     _TAG = ""
@@ -325,9 +327,28 @@ class QFSessionModelMixin:
 
     def _reset_run_cond_state(self):
         self._max_ctx_seq = 0
+        self._min_ctx_seq = None
+        self._active_cond_select_options = None
+        self._has_active_cond_select = False
         clr = getattr(self, "_clear_schedule_cache", None)
         if callable(clr):
             clr()
+
+    def _resolve_cond_select_options(self, transformer_options=None):
+        if isinstance(transformer_options, dict) and "qf_cond_select" in transformer_options:
+            return transformer_options.get("qf_cond_select")
+        return getattr(self, "_cond_select_options", None)
+
+    def _capture_cond_select_options(self, transformer_options=None):
+        resolved = self._resolve_cond_select_options(transformer_options)
+        self._active_cond_select_options = resolved
+        self._has_active_cond_select = True
+        return resolved
+
+    def _effective_cond_select_options(self):
+        if getattr(self, "_has_active_cond_select", False):
+            return getattr(self, "_active_cond_select_options", None)
+        return self._resolve_cond_select_options(None)
 
     def _begin_extra_conds_guard(self, tag, *, on_close=None, noise=None):
         was_open, ok = self._qf.end_session_if_open()
@@ -388,6 +409,12 @@ class QFSessionModelMixin:
                              *, allow_busy_retry=True, before_begin=None, after_begin=None,
                              skip_end_if_open=False):
         lib = self._qf.lib
+        if qfe.options_use_cond_select(opts):
+            if not getattr(self, "_SUPPORTS_COND_SELECT", False):
+                raise RuntimeError(
+                    f"qf_native {tag}: condition selection is not supported for this model architecture"
+                )
+            qfe.assert_engine_supports_cond_select(lib, "condition selection")
         if not skip_end_if_open:
             self._qf.end_session_if_open()
         self._ctx_key_assigner.reset()
@@ -484,7 +511,10 @@ class QFSessionModelMixin:
     def set_video_enhance(self, on):
         self._video_enhance = bool(on)
 
-    _SESSION_DIALS = ("_step_cache", "_block_cache", "_attn_backend", "_sol_tau", "_sol_options", "_video_enhance")
+    _SESSION_DIALS = (
+        "_step_cache", "_block_cache", "_attn_backend", "_sol_tau",
+        "_sol_options", "_video_enhance", "_cond_select_options",
+    )
 
     def _effective_cat_ratio(self, quality_enhance):
         """Return quality ratio: 1.0 when quality_enhance=True, else default (QI21 overrides with edit/CFG/batch guard)."""
@@ -840,16 +870,31 @@ class QFImageSessionModel(QFSessionModelMixin):
             self._qf_conds_done = True
             raise
 
+    def _cond_select_session_opts(self):
+        """Return optional condition-selection session options for step-ref models."""
+        cp_opts = self._effective_cond_select_options()
+        if cp_opts is None or not cp_opts.config.enabled:
+            return {}
+        from . import qf_cond_select  # noqa: PLC0415
+
+        return qf_cond_select.build_step_ref_session_opts(
+            cp_opts, getattr(self, "_begin_ref_latents", None)
+        )
+
     def _begin(self, x_group, ctx_group):
         scale = int(self.latent_format.spacial_downscale_ratio)
         max_seq = max(self._max_ctx_seq, int(ctx_group.shape[1]))
+        opts = dict(self.dial_opts())
+        extra_opts = self._cond_select_session_opts()
+        if extra_opts:
+            opts.update(extra_opts)
         session = self._open_native_session(
             self._TAG,
             (int(ctx_group.shape[0]), max_seq, int(ctx_group.shape[2])),
             _qf_dtype(ctx_group.dtype),
             int(x_group.shape[-1]) * scale,
             int(x_group.shape[-2]) * scale,
-            self.dial_opts(),
+            opts,
         )
         qfe.info(f"[qf_native] {self._TAG.upper()} SESSION OPEN handle={session.value:#x} steps={self._num_steps} "
                  f"latent={tuple(x_group.shape)} cond={tuple(ctx_group.shape)}")

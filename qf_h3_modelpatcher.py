@@ -9,6 +9,7 @@ import comfy.model_base
 import comfy.supported_models
 from comfy.ldm.minimax.model import pack_audio, unpack_audio, patchify_video, unpatchify_video
 
+from . import qf_cond_select
 from . import qf_engine as qfe
 from . import qf_modelpatcher as qfmp
 from .qf_modelpatcher import _qf_dtype, QFSessionModelMixin
@@ -147,6 +148,7 @@ class QFH3Model(qfmp.QFAVSessionModel, comfy.model_base.MiniMaxH3):
     """MiniMax-H3 joint-AV model wrapper driving qf_xfm_session_begin + qf_xfm_step_av."""
 
     _TAG = "H3"
+    _SUPPORTS_COND_SELECT = True
     _NO_COND_HINT = "wire the H3 CLIP prompt."
     _SESSION_DIALS = QFSessionModelMixin._SESSION_DIALS + ("_audio_enhance",)
     _ENGINE_IGNORED_COND_KEYS = (
@@ -291,7 +293,10 @@ class QFH3Model(qfmp.QFAVSessionModel, comfy.model_base.MiniMaxH3):
             cross_attn = kwargs.get("cross_attn", None)
             if cross_attn is not None:
                 out["c_crossattn"] = comfy.conds.CONDRegular(cross_attn)
-                self._max_ctx_seq = max(self._max_ctx_seq, int(cross_attn.shape[1]))
+                c_len = int(cross_attn.shape[1])
+                self._max_ctx_seq = max(self._max_ctx_seq, c_len)
+                prev_min = getattr(self, "_min_ctx_seq", None)
+                self._min_ctx_seq = c_len if prev_min is None else min(prev_min, c_len)
             if payload:
                 out["minimax_payload"] = _make_h3_payload_cond(payload)
             return out
@@ -401,19 +406,23 @@ class QFH3Model(qfmp.QFAVSessionModel, comfy.model_base.MiniMaxH3):
         tags = pl.get("text_token_tags")
         if tags is None and isinstance(av_payload, dict):
             tags = av_payload.get("text_token_tags")
-        if tags is not None:
-            tl = tags.view(-1).tolist() if hasattr(tags, "view") else list(tags)
-            ranges, start = [], None
-            for i, tv in enumerate(tl):
-                if int(tv) == 0 and start is None:
-                    start = i
-                elif int(tv) != 0 and start is not None:
-                    ranges.append([start, i - start])
-                    start = None
-            if start is not None:
-                ranges.append([start, len(tl) - start])
-            if ranges:
-                opts["text_vision_row_ranges"] = ranges
+        ranges = qf_cond_select.token_tags_to_vision_ranges(tags)
+        if ranges:
+            opts["text_vision_row_ranges"] = ranges
+        qf_cond_select.apply_h3_av_cond_select(
+            opts,
+            attachment=self._effective_cond_select_options(),
+            conds=conds,
+            patch_hw=(_H3_PATCH[1], _H3_PATCH[2]),
+            temporal_grid=qf_cond_select.MINIMAX_H3_TEMPORAL_GRID,
+            text_token_tags=tags,
+            min_ctx_seq=getattr(self, "_min_ctx_seq", None),
+            max_ctx_seq=max_seq,
+            warn_mismatch_fn=lambda mn, mx: _log.warning(
+                "[qf_native] H3: skipping text_keep_plan because positive and negative prompt "
+                "lengths differ (%s != %s).", mn, mx,
+            ),
+        )
         session = self._open_native_session(
             "H3",
             (int(vemb.shape[0]), max_seq, int(vemb.shape[2])),
@@ -446,6 +455,7 @@ class QFH3Model(qfmp.QFAVSessionModel, comfy.model_base.MiniMaxH3):
                 self._qf_av_geom = geom
         if opening:
             qfmp.refuse_all_zero_initial_latent(x_video, "H3")
+            self._capture_cond_select_options(transformer_options)
             self._begin(x_video[0:1].contiguous(), x_audio[0:1].contiguous(), vemb[0:1].contiguous(),
                         av_payload=kwargs.get("minimax_payload"))
             self._qf_av_geom = geom

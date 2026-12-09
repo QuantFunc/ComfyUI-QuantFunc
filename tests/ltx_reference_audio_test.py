@@ -91,6 +91,7 @@ def production_namespace(source=None, engine_source=None, shared_source=None, ca
                 QF_DTYPE_FP32=ns["QF_DTYPE_FP32"], QF_DTYPE_FP16=ns["QF_DTYPE_FP16"],
                 QF_DTYPE_BF16=ns["QF_DTYPE_BF16"],
                 QF_OK=ns["QF_OK"], QF_ERR_BUSY=ns["QF_ERR_BUSY"], QF_UINT64_MAX=ns["QF_UINT64_MAX"],
+                options_use_cond_select=lambda _o: False,
                 last_err=lambda lib: lib.error, info=lambda *a, **k: None)
     ns["_KNO_CTX_KEY"] = 0
     ns["last_err"] = lambda lib: lib.error

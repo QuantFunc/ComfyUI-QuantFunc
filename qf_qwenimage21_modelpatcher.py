@@ -26,6 +26,7 @@ def matches(pipeline_class, transformer_class=""):
 @qfe.console_safe_methods
 class QFQwenImage21Model(qfmp.QFImageSessionModel, comfy.model_base.QwenImage21):
     _TAG = "qwenimage21"
+    _SUPPORTS_COND_SELECT = True
     _NO_COND_HINT = "wire TextEncodeQwenImage21"
     _ENGINE_IGNORED_COND_KEYS = (
         "attention_mask", "reference_latents_method", "cross_attn_controlnet",
@@ -38,6 +39,7 @@ class QFQwenImage21Model(qfmp.QFImageSessionModel, comfy.model_base.QwenImage21)
         self._run_batch = 1
         self._run_single_cond_group = True
         self._run_cond_groups = 0
+        self._begin_ref_latents = None
 
     @property
     def current_patcher(self):
@@ -78,6 +80,10 @@ class QFQwenImage21Model(qfmp.QFImageSessionModel, comfy.model_base.QwenImage21)
         cuuids = transformer_options.get("uuids") if isinstance(transformer_options, dict) else None
         self._run_has_refs = bool(kwargs.get("ref_latents")) or getattr(self, "_run_has_refs", False)
         self._run_batch = batch
+        self._capture_cond_select_options(transformer_options)
+        incoming_refs = kwargs.get("ref_latents")
+        if incoming_refs is not None:
+            self._begin_ref_latents = list(incoming_refs)
         # Note: ComfyUI's stock KSampler(cfg=1.0) calls extra_conds for both positive and negative
         # before skipping negative in sampling_function, so _run_cond_groups is 2 even for single-pass
         # CFG=1.0 T2I. Batched CFG>1 is caught here via batch/cond_or_uncond/uuids, and unbatched split

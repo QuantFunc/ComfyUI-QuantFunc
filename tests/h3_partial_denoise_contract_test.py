@@ -108,8 +108,18 @@ def _load_qf_sol():
     return module
 
 
+def _load_qf_cond_select():
+    name = "qf_cond_select_h3_partial_contract"
+    spec = importlib.util.spec_from_file_location(name, PLUGIN_ROOT / "qf_cond_select.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 qfe = _load_qf_engine()
 qf_sol = _load_qf_sol()
+qf_cond_select = _load_qf_cond_select()
 
 
 def _load_real_plugin(test_case):
@@ -200,7 +210,9 @@ for _cattr in ("_SCRATCH_ATTRS", "_ENGINE_IGNORED_COND_KEYS", "_TAG", "_REFUSED_
 for _mname in ("set_attn_backend", "set_video_enhance", "_effective_cat_ratio", "dial_opts", "residency_opts",
                "_clear_schedule_cache", "_cached_cpu_schedule", "_extract_sigma_values",
                "_sigma_step_index", "_call_denoise_step_av", "_stage_schedule",
-               "_reset_run_cond_state", "_begin_extra_conds_guard", "_reject_ignored_conds",
+               "_reset_run_cond_state", "_resolve_cond_select_options",
+               "_capture_cond_select_options", "_effective_cond_select_options",
+               "_begin_extra_conds_guard", "_reject_ignored_conds",
                "_ensure_scratch", "_release_scratch_buffers", "_open_native_session",
                "_close_session_on_latent_out"):
     _fn = _standalone_method(MIXIN_SOURCE, "QFSessionModelMixin", _mname, _mixin_namespace)
@@ -445,6 +457,7 @@ _h3_namespace = {
     "torch": torch,
     "comfy": _comfy_stub,
     "qfe": qfe,
+    "qf_cond_select": qf_cond_select,
     "qfmp": SimpleNamespace(
         refuse_all_zero_initial_latent=_module_function(MIXIN_SOURCE, "refuse_all_zero_initial_latent", {"RuntimeError": RuntimeError}),
         _AVPackedMeta=_mixin_namespace["_AVPackedMeta"],
@@ -477,7 +490,7 @@ for _h3_fn in ("_h3_frames_from_latent_t", "_validate_audio_cond_noise_aug",
 
 H3ContractModel = _subset_class(
     H3_SOURCE, "QFH3Model", "H3ContractModel", "_HarnessAVBase",
-    ("_TAG", "_NO_COND_HINT", "_ENGINE_IGNORED_COND_KEYS",
+    ("_TAG", "_SUPPORTS_COND_SELECT", "_NO_COND_HINT", "_ENGINE_IGNORED_COND_KEYS",
      "_reset_run_cond_state", "extra_conds_shapes",
      "set_audio_enhance", "extra_conds", "_derive_geometry", "_engine_supports_track6_av",
      "_begin", "_av_unpack_and_validate", "_av_prepare_session", "_av_step_tensors"),

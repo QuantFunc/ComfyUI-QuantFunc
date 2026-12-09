@@ -1,0 +1,1064 @@
+#!/usr/bin/env python3
+"""Track T16 unit & contract tests for QuantFuncConditionSelect, LoRA scope, and 4-model patchers.
+
+Runs pure-CPU (no GPU / no C++ compilation required) via both:
+  CUDA_VISIBLE_DEVICES="" pytest -q tests/cond_select_node_test.py
+  CUDA_VISIBLE_DEVICES="" python3 tests/cond_select_node_test.py
+"""
+
+from __future__ import annotations
+
+import ast
+import base64
+import ctypes
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import types
+
+import pytest
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import qf_cond_select as qfcs  # noqa: E402
+import qf_engine as qfe  # noqa: E402
+
+
+def _find_comfy_root() -> Path | None:
+    env = os.environ.get("COMFY_ROOT")
+    if env:
+        p = Path(env)
+        if p.is_dir():
+            return p
+    cand = ROOT.parents[1] / "ComfyUI"
+    return cand if cand.is_dir() else None
+
+
+def _find_sdk_root() -> Path | None:
+    cand = ROOT.parent / "qf-python-sdk-t16-codecopsd"
+    return cand if (cand / "quantfunc" / "core" / "cond_select.py").is_file() else None
+
+
+def _load_plugin_pkg(alias: str = "qfn_t16_test_pkg"):
+    """Load the repo root package cleanly against ComfyUI without global namespace collisions."""
+    comfy_root = _find_comfy_root()
+    if comfy_root is None:
+        pytest.skip("COMFY_ROOT not present on host")
+    if str(comfy_root) not in sys.path:
+        sys.path.insert(0, str(comfy_root))
+    if "comfy.cli_args" not in sys.modules:
+        saved_argv = sys.argv[:]
+        try:
+            sys.argv = [saved_argv[0], "--cpu"]
+            import comfy.cli_args  # noqa: PLC0415
+        finally:
+            sys.argv = saved_argv
+    else:
+        import comfy.cli_args  # noqa: PLC0415
+    comfy.cli_args.args.cpu = True
+    import comfy.conds  # noqa: F401, PLC0415
+    import comfy.model_base  # noqa: F401, PLC0415
+    import comfy.supported_models  # noqa: F401, PLC0415
+
+    if alias in sys.modules:
+        return sys.modules[alias]
+    spec = importlib.util.spec_from_file_location(
+        alias,
+        str(ROOT / "__init__.py"),
+        submodule_search_locations=[str(ROOT)],
+    )
+    pkg = importlib.util.module_from_spec(spec)
+    sys.modules[alias] = pkg
+    spec.loader.exec_module(pkg)
+    return pkg
+
+
+class _RecordingLib:
+    """Minimal pure-Python C-API library double recording session_begin and set_loras payloads."""
+
+    def __init__(self, version: bytes | None = b"0.0.26", set_loras_rc: int = 0):
+        self._version = version
+        self._set_loras_rc = set_loras_rc
+        self.begin_opts: list[dict] = []
+        self.begin_dims: list[tuple[int, int, int]] = []
+        self.lora_calls: list[list[dict]] = []
+        self.end_calls = 0
+
+    def qf_version(self):
+        return self._version
+
+    def qf_last_error(self):
+        return b"stub error"
+
+    def qf_xfm_session_begin(self, _xfm, bpx_ptr, sess_out):
+        bpx = ctypes.cast(bpx_ptr, ctypes.POINTER(qfe.QFSessionBeginParams)).contents
+        opts_raw = ctypes.string_at(bpx.options_json).decode("utf-8") if bpx.options_json else "{}"
+        self.begin_opts.append(json.loads(opts_raw))
+        self.begin_dims.append(tuple(int(d) for d in bpx.max_context_dims))
+        sess_out_ptr = ctypes.cast(sess_out, ctypes.POINTER(ctypes.c_void_p))
+        sess_out_ptr.contents.value = 0xCAFE0000 + len(self.begin_opts)
+        return qfe.QF_OK
+
+    def qf_xfm_session_end(self, _sess):
+        self.end_calls += 1
+        return qfe.QF_OK
+
+    def qf_xfm_set_loras(self, _xfm, payload_bytes):
+        self.lora_calls.append(json.loads(payload_bytes.decode("utf-8")))
+        return self._set_loras_rc
+
+
+class _MissingVersionLib(_RecordingLib):
+    """Stub C-API lib intentionally lacking qf_version."""
+
+    qf_version = None
+
+
+class _FakeLazyEngine:
+    def __init__(self, lib: _RecordingLib):
+        self.lib = lib
+        self.xfm = ctypes.c_void_p(0xBEEF0001)
+        self.current_session = None
+        self.step_count = 0
+        self.sampler_step_count = 0
+        self.device_id = 0
+
+    def end_session_if_open(self):
+        was = self.current_session is not None
+        self.current_session = None
+        return (was, True)
+
+
+class _DummyPatcher:
+    def __init__(self, model):
+        self.model = model
+        self.model_options = {}
+        self.backup = {}
+        self.backup_buffers = {}
+        self.object_patches_backup = {}
+        self.pinned = set()
+
+    def clone(self, model_override=None):
+        new_model = model_override[0] if model_override else self.model
+        cp = _DummyPatcher(new_model)
+        cp.model_options = dict(self.model_options)
+        return cp
+
+
+def _write_safetensors(path: Path, tensors: dict[str, torch.Tensor], metadata: dict[str, str]):
+    header = {"__metadata__": metadata}
+    offset = 0
+    blobs = []
+    for key, t in tensors.items():
+        raw = t.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
+        dtype_name = {
+            torch.float32: "F32",
+            torch.float16: "F16",
+            torch.bfloat16: "BF16",
+        }[t.dtype]
+        header[key] = {
+            "dtype": dtype_name,
+            "shape": list(t.shape),
+            "data_offsets": [offset, offset + len(raw)],
+        }
+        offset += len(raw)
+        blobs.append(raw)
+    hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    pad = (8 - (len(hdr_bytes) % 8)) % 8
+    hdr_bytes += b" " * pad
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", len(hdr_bytes)))
+        f.write(hdr_bytes)
+        for b in blobs:
+            f.write(b)
+
+
+def _read_safetensors_meta_and_keys(path: Path) -> tuple[dict[str, str], dict]:
+    with open(path, "rb") as f:
+        (hdr_len,) = struct.unpack("<Q", f.read(8))
+        header = json.loads(f.read(hdr_len).decode("utf-8"))
+    meta = header.pop("__metadata__", {})
+    return meta, header
+
+
+# ---------------------------------------------------------------------------
+# U01a: Clean-room isolation, bitmask codec, config validation, and Eq. 8 math
+# ---------------------------------------------------------------------------
+
+
+def test_cleanroom_ast_and_lazy_imports():
+    src = (ROOT / "qf_cond_select.py").read_text(encoding="utf-8")
+    low = src.lower()
+    assert "subprocess" not in low
+    assert "externalprocess" not in low
+    assert "ffmpeg" not in low
+    assert "libx264" not in low
+    assert "latent_fallback" not in low
+
+    tree = ast.parse(src)
+    top_imports = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            top_imports.update(a.name.split(".")[0] for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            top_imports.add(node.module.split(".")[0])
+    assert "torch" not in top_imports
+    assert "numpy" not in top_imports
+
+
+def test_keep_mask_b64_strict_lsb_and_rejections():
+    bits = [True, False, False, False, True, False, False, False]
+    b64 = qfcs.encode_keep_mask_b64(bits)
+    assert b64 == base64.b64encode(b"\x11").decode("ascii")
+    assert qfcs.decode_keep_mask_b64(b64, 8) == bits
+
+    for n in (1, 5, 7, 8, 9, 13, 17, 65):
+        mask = [(i % 3 == 0) or (i == n - 1) for i in range(n)]
+        enc = qfcs.encode_keep_mask_b64(mask)
+        assert qfcs.decode_keep_mask_b64(enc, n) == mask
+
+    # Strict element validation: reject strings, NaN/Inf, -1, 2
+    for bad_seq in (
+        [],
+        [False, False, False],
+        "0101",
+        b"0101",
+        ["0", "1"],
+        [1, float("nan")],
+        [1, float("inf")],
+        [1, -1],
+        [1, 2],
+        [1, 0.5],
+        ["x"],
+    ):
+        with pytest.raises(ValueError):
+            qfcs.encode_keep_mask_b64(bad_seq)
+
+    with pytest.raises(ValueError):
+        qfcs.decode_keep_mask_b64("EQ==", 0)
+    with pytest.raises(ValueError):
+        qfcs.decode_keep_mask_b64("EQ==", -3)
+    with pytest.raises(ValueError):
+        qfcs.decode_keep_mask_b64("EQ==", qfcs.MAX_COND_KEEP_TOKENS + 1)
+    with pytest.raises(ValueError):
+        qfcs.decode_keep_mask_b64("EQ=", 8)
+    with pytest.raises(ValueError):
+        qfcs.decode_keep_mask_b64("AA==", 5)
+    bad_tail = base64.b64encode(b"\x21").decode("ascii")
+    with pytest.raises(ValueError):
+        qfcs.decode_keep_mask_b64(bad_tail, 5)
+    with pytest.raises(ValueError):
+        qfcs.decode_keep_mask_b64("EB==", 8)
+
+
+def test_config_validation_and_split_per_cond_sources():
+    for kwargs in (
+        {"enabled": 1},
+        {"select_vlm_vision": "no"},
+        {"provider": "unknown"},
+        {"mode": "bogus"},
+        {"schedule_mode": "invalid"},
+        {"target_drop_ratio": 1.0},
+        {"target_drop_ratio": -0.1},
+        {"target_drop_ratio": float("nan")},
+        {"dense_tail_steps": -1},
+        {"dense_tail_steps": True},
+        {"vlm_image_tau_scale": 0.0},
+        {"vlm_image_tau_scale": 1.01},
+        {"vlm_image_tau_scale": float("inf")},
+        {"max_workers": 0},
+    ):
+        with pytest.raises(ValueError):
+            qfcs.ConditionSelectConfig(**kwargs)
+
+    assert qfcs.ConditionSelectConfig(enabled=True, vlm_image_tau_scale=1.0).vlm_image_tau_scale == 1.0
+
+    # Batch mismatch rejected cleanly
+    with pytest.raises(ValueError, match="batch size 3 != visual condition count 2"):
+        qfcs._split_per_cond_sources(torch.zeros((3, 64, 64, 3)), 2, [False, False], "reference_pixels")
+    with pytest.raises(ValueError, match="sequence length 1 != visual condition count 2"):
+        qfcs._split_per_cond_sources([torch.zeros((1, 64, 64, 3))], 2, [False, False], "reference_pixels")
+
+
+def test_sdk_bit_exact_parity_images_gradients_rgba_and_video():
+    sdk_root = _find_sdk_root()
+    if sdk_root is None:
+        pytest.skip("Quantfunc-Python-SDK cond_select module not present in sibling worktree")
+    if str(sdk_root) not in sys.path:
+        sys.path.insert(0, str(sdk_root))
+    import quantfunc.core.cond_select as sdk_sel  # noqa: PLC0415
+    import quantfunc.core.cond_select_providers as sdk_prov  # noqa: PLC0415
+
+    assert sdk_sel.NATIVE_MB_ALGO_VERSION == qfcs.LOCAL_NATIVE_MB_ALGO_VERSION
+    for n in (1, 5, 9, 17, 64):
+        mask = [(i % 2 == 0) for i in range(n)]
+        assert qfcs.encode_keep_mask_b64(mask) == sdk_sel.pack_keep_mask_b64(mask)
+        assert qfcs.decode_keep_mask_b64(qfcs.encode_keep_mask_b64(mask), n) == sdk_sel.unpack_keep_mask_b64(
+            sdk_sel.pack_keep_mask_b64(mask), n
+        )
+
+    local_mb = qfcs.NativeMacroblockProvider()
+    sdk_mb = sdk_prov.NativeMacroblockProvider()
+
+    # 1) Textured checkerboard across threshold / priority / hybrid + VLM
+    tex = torch.full((1, 128, 128, 3), 0.1, dtype=torch.float32)
+    yy = torch.arange(128).view(1, 128, 1, 1)
+    xx = torch.arange(128).view(1, 1, 128, 1)
+    checker = (((yy // 4) + (xx // 4)) % 2 == 0).float() * 0.8 + 0.1
+    tex = torch.where((yy >= 32) & (yy < 96) & (xx >= 32) & (xx < 96), checker, tex)
+
+    # 2) Smooth linear 2-D gradient image (exercises DCT deadzone & tie breaks)
+    grad = ((yy.float() / 127.0) * 0.6 + (xx.float() / 127.0) * 0.4).expand(1, 128, 128, 3).clone()
+
+    for name, img in (("textured", tex), ("gradient", grad)):
+        for mode, drop in (("threshold", None), ("priority", 0.70), ("hybrid", 0.50)):
+            cfg_l = qfcs.ConditionSelectConfig(
+                enabled=True, mode=mode, target_drop_ratio=drop, select_vlm_vision=True
+            )
+            cfg_s = sdk_sel.ConditionSelectConfig(
+                enabled=True, mode=mode, target_drop_ratio=drop, select_vlm_vision=True
+            )
+            k_loc, v_loc = local_mb.compute_keep_mask(img, (1, 4, 4), cfg_l, temporal_grid=qfcs.IMAGE_TEMPORAL_GRID)
+            ent = sdk_mb.compute_entry(img, cond_index=0, orig_grid=(1, 4, 4), config=cfg_s, is_video=False)
+            assert k_loc.reshape(-1).tolist() == list(ent.keep_mask), f"mismatch on {name}/{mode}"
+            assert v_loc.reshape(-1).tolist() == list(ent.vlm_keep_mask), f"VLM mismatch on {name}/{mode}"
+
+    # 3) 4-channel RGBA image: local NativeMB, RGBA->_compute_entry_mask->SDK bridge, and RGB->SDK match bit-for-bit
+    rgba = torch.cat([tex, torch.full((1, 128, 128, 1), 0.42, dtype=torch.float32)], dim=-1)
+    cfg_rgba = qfcs.ConditionSelectConfig(enabled=True, mode="priority", target_drop_ratio=0.5)
+    k_rgba_loc, _ = local_mb.compute_keep_mask(rgba, (1, 4, 4), cfg_rgba, temporal_grid=qfcs.IMAGE_TEMPORAL_GRID)
+    k_rgba_bridge, _ = qfcs._compute_entry_mask(
+        qfcs.CondSelectAttachment(config=cfg_rgba, reference_pixels=rgba),
+        (1, 4, 4),
+        rgba,
+        None,
+        temporal_grid=qfcs.IMAGE_TEMPORAL_GRID,
+    )
+    k_rgb_sdk = sdk_mb.compute_entry(
+        tex,
+        cond_index=0,
+        orig_grid=(1, 4, 4),
+        config=sdk_sel.ConditionSelectConfig(enabled=True, mode="priority", target_drop_ratio=0.5),
+        is_video=False,
+    )
+    assert k_rgba_loc.reshape(-1).tolist() == list(k_rgb_sdk.keep_mask)
+    assert k_rgba_bridge.reshape(-1).tolist() == list(k_rgb_sdk.keep_mask)
+
+    # 4) Video clip [17, 128, 128, 3] -> (5, 4, 4) matches SDK bit-for-bit
+    clip = torch.full((17, 128, 128, 3), 0.1, dtype=torch.float32)
+    for t in range(17):
+        x0 = 8 + t * 5
+        clip[t, 32:80, x0 : x0 + 24, :] = 0.85 if (t % 2 == 0) else 0.70
+    cfg_v_loc = qfcs.ConditionSelectConfig(enabled=True, mode="threshold")
+    cfg_v_sdk = sdk_sel.ConditionSelectConfig(enabled=True, mode="threshold")
+    kv_loc, _ = local_mb.compute_keep_mask(clip, (5, 4, 4), cfg_v_loc, temporal_grid=qfcs.MINIMAX_H3_TEMPORAL_GRID)
+    kv_sdk = sdk_mb.compute_entry(
+        clip,
+        cond_index=0,
+        orig_grid=(5, 4, 4),
+        config=cfg_v_sdk,
+        is_video=True,
+        temporal_grid=qfcs.MINIMAX_H3_TEMPORAL_GRID,
+    )
+    assert kv_loc.reshape(-1).tolist() == list(kv_sdk.keep_mask)
+
+    # 5) Non-(5+17n) video length (e.g., 10 frames for T_tok=5) works seamlessly through _compute_entry_mask
+    clip_10 = clip[:10]
+    kv_10, _ = qfcs._compute_entry_mask(
+        qfcs.CondSelectAttachment(config=cfg_v_loc, reference_pixels=clip_10),
+        (5, 4, 4),
+        clip_10,
+        None,
+        temporal_grid=qfcs.MINIMAX_H3_TEMPORAL_GRID,
+    )
+    assert tuple(kv_10.shape) == (5, 4, 4) and int(kv_10.sum()) >= 1
+
+
+def test_rescale_thresholds_and_frame_groups():
+    tm, tr = qfcs.rescale_thresholds(480, 640, tau_m0=5.0, tau_r0=1.5, residual_short_side=480)
+    assert math.isclose(tm, 5.0, rel_tol=1e-6)
+    assert math.isclose(tr, 1.5, rel_tol=1e-6)
+
+    tm2, tr2 = qfcs.rescale_thresholds(960, 1280, tau_m0=5.0, tau_r0=1.5, residual_short_side=480)
+    assert math.isclose(tm2, 10.0, rel_tol=1e-6)
+    assert math.isclose(tr2, 1.5 * math.sqrt(480.0 / 960.0), rel_tol=1e-6)
+
+    with pytest.raises(ValueError):
+        qfcs.rescale_thresholds(0, 640)
+    with pytest.raises(ValueError):
+        qfcs.rescale_thresholds(True, 640)
+
+    assert qfcs.frame_groups(17, qfcs.MINIMAX_H3_TEMPORAL_GRID) == [
+        [0], [1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16],
+    ]
+    assert qfcs.frame_groups(18, qfcs.MINIMAX_H3_TEMPORAL_GRID) == [
+        [0], [1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16], [17],
+    ]
+
+
+# ---------------------------------------------------------------------------
+# U01b: Clean-room NativeMacroblockProvider & CustomMaskProvider
+# ---------------------------------------------------------------------------
+
+
+def test_native_macroblock_image_solid_textured_and_rgba():
+    prov = qfcs.NativeMacroblockProvider()
+
+    solid = torch.full((1, 384, 384, 3), 0.5, dtype=torch.float32)
+    cfg_thr = qfcs.ConditionSelectConfig(enabled=True, mode="threshold")
+    keep_solid, _ = prov.compute_keep_mask(solid, (1, 12, 12), cfg_thr, temporal_grid=qfcs.IMAGE_TEMPORAL_GRID)
+    assert tuple(keep_solid.shape) == (1, 12, 12)
+    assert int(keep_solid.sum()) == 1
+
+    img = torch.full((1, 384, 384, 3), 0.1, dtype=torch.float32)
+    yy = torch.arange(384).view(1, 384, 1, 1)
+    xx = torch.arange(384).view(1, 1, 384, 1)
+    checker = (((yy // 8) + (xx // 8)) % 2 == 0).float() * 0.8 + 0.1
+    roi = (yy >= 128) & (yy < 256) & (xx >= 128) & (xx < 256)
+    img = torch.where(roi, checker, img)
+    keep_img, _ = prov.compute_keep_mask(img, (1, 12, 12), cfg_thr, temporal_grid=qfcs.IMAGE_TEMPORAL_GRID)
+    assert 1 <= int(keep_img.sum()) < 144
+    assert bool(keep_img[0, 5, 5].item()) is True
+    assert bool(keep_img[0, 0, 0].item()) is False
+
+    rgba = torch.cat([img, torch.ones((1, 384, 384, 1), dtype=torch.float32)], dim=-1)
+    keep_rgba, _ = prov.compute_keep_mask(rgba, (1, 12, 12), cfg_thr, temporal_grid=qfcs.IMAGE_TEMPORAL_GRID)
+    assert torch.equal(keep_img, keep_rgba)
+
+    cfg_pri = qfcs.ConditionSelectConfig(enabled=True, mode="priority", target_drop_ratio=0.75)
+    keep_pri, _ = prov.compute_keep_mask(img, (1, 12, 12), cfg_pri, temporal_grid=qfcs.IMAGE_TEMPORAL_GRID)
+    assert int(keep_pri.sum()) == int(round(0.25 * 144))
+
+    cfg_hyb = qfcs.ConditionSelectConfig(enabled=True, mode="hybrid", target_drop_ratio=0.50)
+    keep_hyb, _ = prov.compute_keep_mask(img, (1, 12, 12), cfg_hyb, temporal_grid=qfcs.IMAGE_TEMPORAL_GRID)
+    assert int(keep_hyb.sum()) <= min(int(round(0.50 * 144)), 144)
+
+    cfg_vlm = qfcs.ConditionSelectConfig(enabled=True, mode="threshold", select_vlm_vision=True)
+    keep_v, vlm_v = prov.compute_keep_mask(img, (1, 12, 12), cfg_vlm, temporal_grid=qfcs.IMAGE_TEMPORAL_GRID)
+    assert vlm_v is not None
+    assert bool((keep_v <= vlm_v).all())
+
+
+def test_native_macroblock_video_skip_and_motion():
+    prov = qfcs.NativeMacroblockProvider()
+    cfg = qfcs.ConditionSelectConfig(enabled=True, mode="threshold")
+
+    clip = torch.full((17, 256, 256, 3), 0.2, dtype=torch.float32)
+    yy = torch.arange(256).view(1, 256, 1, 1)
+    xx = torch.arange(256).view(1, 1, 256, 1)
+    patch = (((yy // 4) + (xx // 4)) % 2 == 0).float() * 0.7 + 0.1
+    clip = torch.where((yy >= 64) & (yy < 128) & (xx >= 64) & (xx < 128), patch, clip)
+    keep_static, _ = prov.compute_keep_mask(clip, (5, 16, 16), cfg, temporal_grid=qfcs.MINIMAX_H3_TEMPORAL_GRID)
+    assert tuple(keep_static.shape) == (5, 16, 16)
+    tail_kept = int(keep_static[1:].sum())
+    assert tail_kept <= int(0.05 * 4 * 256)
+
+    moving = torch.full((17, 256, 256, 3), 0.1, dtype=torch.float32)
+    for t in range(17):
+        x0 = 16 + t * 10
+        moving[t, 96:160, x0 : x0 + 32, :] = ((t % 2) * 0.15) + 0.85
+    keep_mov, _ = prov.compute_keep_mask(moving, (5, 16, 16), cfg, temporal_grid=qfcs.MINIMAX_H3_TEMPORAL_GRID)
+    assert int(keep_mov[1:].sum()) > tail_kept
+
+    bad_nan = torch.full((1, 64, 64, 3), float("nan"))
+    with pytest.raises(ValueError):
+        prov.compute_keep_mask(bad_nan, (1, 4, 4), cfg)
+    with pytest.raises(ValueError):
+        prov.compute_keep_mask(torch.zeros((1, 64, 64, 3), dtype=torch.bool), (1, 4, 4), cfg)
+
+
+def test_custom_mask_provider_continuous_float_and_video_pixel_masks(monkeypatch):
+    cp = qfcs.CustomMaskProvider()
+
+    # 1) Continuous float salience preservation in priority mode (both standalone AND via _compute_entry_mask)
+    salience = torch.tensor([[0.6, 0.9], [0.7, 0.8]], dtype=torch.float32)
+    cfg_pri = qfcs.ConditionSelectConfig(enabled=True, provider="custom_mask", mode="priority", target_drop_ratio=0.5)
+    out_pri = cp.align_mask(salience, (1, 2, 2), config=cfg_pri)
+    assert out_pri.reshape(-1).tolist() == [False, True, False, True]
+
+    # Check _compute_entry_mask WITH SDK (if installed) AND WITHOUT SDK both produce [False, True, False, True]
+    att_sal = qfcs.CondSelectAttachment(config=cfg_pri, custom_keep_mask=salience)
+    k_sdk, _ = qfcs._compute_entry_mask(att_sal, (1, 2, 2), None, salience, temporal_grid=qfcs.IMAGE_TEMPORAL_GRID)
+    assert k_sdk.reshape(-1).tolist() == [False, True, False, True]
+
+    monkeypatch.setitem(sys.modules, "quantfunc.core.cond_select", None)
+    monkeypatch.setitem(sys.modules, "quantfunc.core.cond_select_providers", None)
+    k_st, _ = qfcs._compute_entry_mask(att_sal, (1, 2, 2), None, salience, temporal_grid=qfcs.IMAGE_TEMPORAL_GRID)
+    assert k_st.reshape(-1).tolist() == [False, True, False, True]
+
+    # 2) Video pixel-space 3D (17, 64, 64) -> (5, 4, 4) and 2D (64, 64) -> (5, 4, 4)
+    vid3d = torch.zeros((17, 64, 64), dtype=torch.float32)
+    vid3d[0, 0:16, 0:16] = 1.0
+    vid3d[2, 32:48, 32:48] = 1.0
+    out_v3 = cp.align_mask(vid3d, (5, 4, 4), temporal_grid=qfcs.MINIMAX_H3_TEMPORAL_GRID)
+    assert tuple(out_v3.shape) == (5, 4, 4)
+    assert bool(out_v3[0, 0, 0]) is True and bool(out_v3[1, 2, 2]) is True and int(out_v3.sum()) == 2
+
+    vid2d = torch.zeros((64, 64), dtype=torch.float32)
+    vid2d[0:16, 0:16] = 1.0
+    out_v2 = cp.align_mask(vid2d, (5, 4, 4), temporal_grid=qfcs.MINIMAX_H3_TEMPORAL_GRID)
+    assert tuple(out_v2.shape) == (5, 4, 4) and int(out_v2.sum()) == 5
+
+    # 3) Standard 2D/3D/1D & rejections
+    m2d = torch.zeros((256, 256), dtype=torch.float32)
+    m2d[0:32, 0:32] = 1.0
+    assert int(cp.align_mask(m2d, (1, 16, 16)).sum()) == 4
+
+    m1d = [1 if i % 4 == 0 else 0 for i in range(64)]
+    assert int(cp.align_mask(m1d, (1, 8, 8)).sum()) == 16
+
+    for bad in (
+        None,
+        torch.zeros((8, 8)),
+        [1, 0, 1],
+        torch.zeros((2, 8, 8)),
+        torch.full((8, 8), float("nan")),
+        torch.tensor([0, 2, 1, 0]),
+    ):
+        with pytest.raises(ValueError):
+            cp.align_mask(bad, (1, 8, 8))
+
+
+def test_sdk_version_mismatch_fails_closed(monkeypatch):
+    monkeypatch.setitem(sys.modules, "quantfunc.core.cond_select", None)
+    monkeypatch.setitem(sys.modules, "quantfunc.core.cond_select_providers", None)
+    px = torch.zeros((1, 256, 256, 3), dtype=torch.float32)
+    px[:, 64:192, 64:192, :] = 0.8
+    att_standalone = qfcs.CondSelectAttachment(
+        config=qfcs.ConditionSelectConfig(enabled=True, provider="native_mb", mode="threshold"),
+        reference_pixels=px,
+    )
+    m_st, _ = qfcs._compute_entry_mask(att_standalone, (1, 16, 16), px, None, temporal_grid=qfcs.IMAGE_TEMPORAL_GRID)
+    assert tuple(m_st.shape) == (1, 16, 16) and 1 <= int(m_st.sum()) < 256
+
+    fake_sel = types.ModuleType("quantfunc.core.cond_select")
+    fake_sel.NATIVE_MB_ALGO_VERSION = 999
+    fake_providers = types.ModuleType("quantfunc.core.cond_select_providers")
+    fake_core = types.ModuleType("quantfunc.core")
+    fake_pkg = types.ModuleType("quantfunc")
+    monkeypatch.setitem(sys.modules, "quantfunc", fake_pkg)
+    monkeypatch.setitem(sys.modules, "quantfunc.core", fake_core)
+    monkeypatch.setitem(sys.modules, "quantfunc.core.cond_select", fake_sel)
+    monkeypatch.setitem(sys.modules, "quantfunc.core.cond_select_providers", fake_providers)
+
+    with pytest.raises(RuntimeError, match="NATIVE_MB_ALGO_VERSION"):
+        qfcs._resolve_sdk_cond_select()
+
+
+# ---------------------------------------------------------------------------
+# U01c + U02 + U03: Node UI, Clone/Rebuild Isolation, Unsupported Refusal, 4 Patchers, LoRA Scope & Version Gate
+# ---------------------------------------------------------------------------
+
+
+def _make_rebuild_patcher(pkg, model_cls, lib: _RecordingLib):
+    inner = _make_stub_model(model_cls, lib)
+    patcher = _DummyPatcher(inner)
+    stacks_log = []
+
+    def _rebuild(stack):
+        new_inner = _make_stub_model(model_cls, lib)
+        new_patcher = _DummyPatcher(new_inner)
+        new_patcher.adopt_comfy_state_from = lambda src: _adopt_helper(new_patcher, src)
+        setattr(new_inner, pkg.qf_modelpatcher.QF_LORA_REBUILD_ATTR, _rebuild)
+        setattr(new_inner, pkg.qf_modelpatcher.QF_LORA_STACK_ATTR, list(stack))
+        stacks_log.append(list(stack))
+        return new_patcher
+
+    def _adopt_helper(dst_p, src_p):
+        dst_p.model.adopt_session_dials_from(src_p.model)
+        dst_p.model_options = dict(src_p.model_options)
+        return dst_p
+
+    setattr(inner, pkg.qf_modelpatcher.QF_LORA_REBUILD_ATTR, _rebuild)
+    setattr(inner, pkg.qf_modelpatcher.QF_LORA_STACK_ATTR, [])
+    patcher.adopt_comfy_state_from = lambda src: _adopt_helper(patcher, src)
+    return patcher, stacks_log
+
+
+def test_node_schema_clone_rebuild_lora_chain_and_unsupported_refusal(monkeypatch):
+    pkg = _load_plugin_pkg()
+    assert "QuantFuncConditionSelect" in pkg.NODE_CLASS_MAPPINGS
+    assert pkg.NODE_DISPLAY_NAME_MAPPINGS["QuantFuncConditionSelect"] == "QuantFunc Condition Select"
+
+    node_cls = pkg.NODE_CLASS_MAPPINGS["QuantFuncConditionSelect"]
+    it = node_cls.INPUT_TYPES()
+    assert "model" in it["required"]
+    assert "enabled" in it["required"]
+    assert "select_vlm_vision" in it["required"]
+    assert "provider" in it["optional"]
+    assert "reference_pixels" in it["optional"]
+    assert "custom_keep_mask" in it["optional"]
+
+    lib = _RecordingLib(version=b"0.0.26")
+    base_patcher, _ = _make_rebuild_patcher(pkg, pkg.qf_h3_modelpatcher.QFH3Model, lib)
+    px = torch.rand((1, 64, 64, 3), dtype=torch.float32)
+
+    node = node_cls()
+    with pytest.raises(ValueError, match="reference_pixels"):
+        node.apply(base_patcher, enabled=True)
+    with pytest.raises(ValueError, match="custom_keep_mask"):
+        node.apply(base_patcher, enabled=True, provider="custom_mask", reference_pixels=px)
+
+    # Exercises rebuild is not None + adopt_comfy_state_from + clone isolation
+    (disabled_p,) = node.apply(base_patcher, enabled=False)
+    assert base_patcher.model._cond_select_options is None
+    assert "qf_cond_select" not in base_patcher.model_options.get("transformer_options", {})
+    assert disabled_p.model._cond_select_options.config.enabled is False
+
+    (enabled_p,) = node.apply(
+        disabled_p,
+        enabled=True,
+        reference_pixels=px,
+        schedule="prefix_sparse_tail_full",
+        dense_tail_steps=3,
+    )
+    assert disabled_p.model._cond_select_options.config.enabled is False
+    att = enabled_p.model_options["transformer_options"]["qf_cond_select"]
+    assert enabled_p.model._cond_select_options is att
+    assert att.config.enabled is True and att.config.dense_tail_steps == 3
+
+    # Chaining QuantFuncNativeLoRA downstream preserves _cond_select_options & transformer_options via adopt_session_dials_from
+    lora_cls = pkg.NODE_CLASS_MAPPINGS["QuantFuncNativeLoRA"]
+    with tempfile.TemporaryDirectory() as td:
+        lora_file = Path(td) / "demo.safetensors"
+        _write_safetensors(lora_file, {"blocks.0.attn.to_q.lora_A.weight": torch.zeros((4, 8), dtype=torch.float16)}, {})
+        monkeypatch.setattr(pkg, "_resolve_lora", lambda _n: str(lora_file))
+        monkeypatch.setattr(lora_cls, "_refuse_foreign_lora_format", classmethod(lambda cls, p: None))
+        monkeypatch.setattr(lora_cls, "_preflight_lora_compatibility", classmethod(lambda cls, p, m: None))
+        (chained_p,) = lora_cls().apply(enabled_p, "demo.safetensors", 0.6, scope="ref_visual_only")
+        assert chained_p.model._cond_select_options is att
+        assert chained_p.model_options["transformer_options"]["qf_cond_select"] is att
+
+    # Unsupported architectures (LTX-2.5, LTXAV, Krea-2) fail closed immediately
+    ltx_cls = pkg.qf_ltx_modelpatcher.QFLTXModel
+    ltxav_cls = pkg.qf_ltx_modelpatcher.QFLTXAVModel
+    krea_cls = pkg.qf_krea2_modelpatcher.QFKrea2Model
+    for bad_cls in (ltx_cls, ltxav_cls, krea_cls):
+        assert bad_cls._SUPPORTS_COND_SELECT is False
+        bad_inner = bad_cls.__new__(bad_cls)
+        with pytest.raises(RuntimeError, match="does not support"):
+            node.apply(_DummyPatcher(bad_inner), enabled=True, reference_pixels=px)
+
+
+def _make_stub_model(cls, lib: _RecordingLib):
+    obj = cls.__new__(cls)
+    torch.nn.Module.__init__(obj)
+    obj._qf = _FakeLazyEngine(lib)
+    obj._ctx_key_assigner = types.SimpleNamespace(
+        _uuid_to_key={}, reset=lambda: None, key=lambda _u=None: 0
+    )
+    obj._num_steps = 8
+    obj._max_ctx_seq = 0
+    obj._min_ctx_seq = None
+    obj._step_cache = 0.0
+    obj._block_cache = 0.0
+    obj._attn_backend = "i4xi8"
+    obj._sol_tau = 1.0
+    obj._sol_options = None
+    obj._video_enhance = False
+    obj._cond_select_options = None
+    obj._active_cond_select_options = None
+    obj._has_active_cond_select = False
+    obj._step_i = 0
+    obj._sess_denoise = 0
+    obj._kf_keep = []
+    obj._bound_payload = {}
+    obj._sample_sigmas = [1.0, 0.5, 0.0]
+    obj.latent_format = types.SimpleNamespace(spacial_downscale_ratio=8)
+    obj.model_sampling = types.SimpleNamespace(shift=1.0, audio_shift=1.0)
+    return obj
+
+
+def test_patcher_h3_and_h3_image_wiring_and_version_guards():
+    pkg = _load_plugin_pkg()
+
+    lib = _RecordingLib(version=b"0.0.26")
+    h3 = _make_stub_model(pkg.qf_h3_modelpatcher.QFH3Model, lib)
+    h3._audio_enhance = False
+    h3._num_frames = 17
+    h3._fps = 24.0
+    h3._frozen_av_template = None
+    h3._run_audio_cond_noise_aug = None
+    h3._run_seen_audio_split = False
+
+    img_px = torch.rand((1, 128, 128, 3), dtype=torch.float32)
+    vid_px = torch.rand((5, 128, 128, 3), dtype=torch.float32)
+    tags = torch.tensor([1, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1])
+    att = qfcs.CondSelectAttachment(
+        config=qfcs.ConditionSelectConfig(
+            enabled=True,
+            mode="priority",
+            target_drop_ratio=0.5,
+            schedule_mode="prefix_sparse_tail_full",
+            dense_tail_steps=2,
+            select_vlm_vision=True,
+        ),
+        reference_pixels=[img_px, vid_px],
+    )
+    h3._max_ctx_seq = 12
+    h3._min_ctx_seq = 12
+
+    x_vid = torch.zeros((1, 24, 5, 16, 16), dtype=torch.bfloat16)
+    x_aud = torch.zeros((1, 8, 4, 24), dtype=torch.bfloat16)
+    vemb = torch.zeros((1, 12, 64), dtype=torch.bfloat16)
+    ref_img_lat = torch.zeros((1, 24, 1, 16, 16), dtype=torch.bfloat16)
+    ref_vid_lat = torch.zeros((1, 24, 2, 16, 16), dtype=torch.bfloat16)
+    ref_aud_lat = torch.zeros((1, 8, 4, 24), dtype=torch.bfloat16)
+    av_payload = {
+        "refs": [
+            {"kind": "image", "latent": ref_img_lat},
+            {"kind": "audio", "audio_latent": ref_aud_lat},
+            {"kind": "video", "latent": ref_vid_lat},
+        ],
+        "text_token_tags": tags,
+    }
+    h3._capture_cond_select_options({"qf_cond_select": att})
+    h3._begin(x_vid, x_aud, vemb, av_payload=av_payload)
+
+    opts = lib.begin_opts[-1]
+    assert opts["cond_select_schedule"] == {"mode": "prefix_sparse_tail_full", "dense_tail_steps": 2}
+    avc = opts["av_conds"]
+    assert "keep_mask_b64" in avc[0]
+    assert "keep_mask_b64" not in avc[1]
+    assert "keep_mask_b64" in avc[2]
+    assert len(qfcs.decode_keep_mask_b64(avc[0]["keep_mask_b64"], 64)) == 64
+    assert len(qfcs.decode_keep_mask_b64(avc[2]["keep_mask_b64"], 128)) == 128
+    tkp = opts["text_keep_plan"]
+    assert tkp["orig_len"] == 12 and tkp["already_compacted"] is False
+    assert len(qfcs.decode_keep_mask_b64(tkp["keep_mask_b64"], 12)) == 12
+
+    h3._min_ctx_seq = 6
+    h3._max_ctx_seq = 12
+    h3._begin(x_vid, x_aud, vemb, av_payload=av_payload)
+    assert "text_keep_plan" not in lib.begin_opts[-1]
+
+    # H3 enabled=False is strict 0-op
+    att_off = qfcs.CondSelectAttachment(config=qfcs.ConditionSelectConfig(enabled=False))
+    h3._capture_cond_select_options({"qf_cond_select": att_off})
+    h3._begin(x_vid, x_aud, vemb, av_payload=av_payload)
+    off_opts = lib.begin_opts[-1]
+    assert "cond_select_schedule" not in off_opts and "text_keep_plan" not in off_opts
+    assert all("keep_mask_b64" not in c for c in off_opts["av_conds"])
+
+    # Missing pixels fails closed even bypassing node apply()
+    att_bad = qfcs.CondSelectAttachment(config=qfcs.ConditionSelectConfig(enabled=True))
+    h3._capture_cond_select_options({"qf_cond_select": att_bad})
+    with pytest.raises(ValueError, match="reference_pixels"):
+        h3._begin(x_vid, x_aud, vemb, av_payload=av_payload)
+
+    # H3 version gate: 0.0.25, b"dev-snapshot", and missing qf_version all fail CLOSED
+    for bad_lib in (
+        _RecordingLib(version=b"0.0.25"),
+        _RecordingLib(version=b"dev-snapshot"),
+        _RecordingLib(version=b""),
+        _MissingVersionLib(),
+    ):
+        h3_bad = _make_stub_model(pkg.qf_h3_modelpatcher.QFH3Model, bad_lib)
+        h3_bad._audio_enhance = False
+        h3_bad._num_frames = 17
+        h3_bad._fps = 24.0
+        h3_bad._frozen_av_template = None
+        h3_bad._run_audio_cond_noise_aug = None
+        h3_bad._run_seen_audio_split = False
+        h3_bad._max_ctx_seq = 12
+        h3_bad._min_ctx_seq = 12
+        h3_bad._capture_cond_select_options({"qf_cond_select": att})
+        with pytest.raises(RuntimeError, match="0.0.26"):
+            h3_bad._begin(x_vid, x_aud, vemb, av_payload=av_payload)
+
+    # 2) QFH3ImageModel: visual keep_mask_b64, VLM vision equal-len vs mismatch-len, enabled=False 0-op, version gate
+    h3img = _make_stub_model(pkg.qf_h3_image_modelpatcher.QFH3ImageModel, lib)
+    h3img._bound_payload = {"refs": [{"kind": "image", "latent": ref_img_lat}], "text_token_tags": tags}
+    h3img._max_ctx_seq = 12
+    h3img._min_ctx_seq = 12
+    h3img._capture_cond_select_options(
+        {"qf_cond_select": qfcs.CondSelectAttachment(
+            config=qfcs.ConditionSelectConfig(
+                enabled=True,
+                mode="priority",
+                target_drop_ratio=0.5,
+                schedule_mode="prefix_sparse_tail_full",
+                dense_tail_steps=2,
+                select_vlm_vision=True,
+            ),
+            reference_pixels=img_px,
+        )}
+    )
+    h3img._begin(torch.zeros((1, 24, 1, 16, 16)), torch.zeros((1, 12, 64)))
+    img_opts = lib.begin_opts[-1]
+    assert len(qfcs.decode_keep_mask_b64(img_opts["av_conds"][0]["keep_mask_b64"], 64)) == 64
+    assert img_opts["text_keep_plan"]["orig_len"] == 12
+    assert img_opts["cond_select_schedule"] == {"mode": "prefix_sparse_tail_full", "dense_tail_steps": 2}
+
+    h3img._min_ctx_seq = 7
+    h3img._max_ctx_seq = 12
+    h3img._begin(torch.zeros((1, 24, 1, 16, 16)), torch.zeros((1, 12, 64)))
+    assert "text_keep_plan" not in lib.begin_opts[-1]
+
+    h3img._capture_cond_select_options({"qf_cond_select": att_off})
+    h3img._begin(torch.zeros((1, 24, 1, 16, 16)), torch.zeros((1, 12, 64)))
+    assert "cond_select_schedule" not in lib.begin_opts[-1]
+    assert "keep_mask_b64" not in lib.begin_opts[-1]["av_conds"][0]
+
+    for bad_lib in (_RecordingLib(version=b"0.0.25"), _RecordingLib(version=b"dev-snapshot")):
+        h3img_old = _make_stub_model(pkg.qf_h3_image_modelpatcher.QFH3ImageModel, bad_lib)
+        h3img_old._bound_payload = {"refs": [{"kind": "image", "latent": ref_img_lat}]}
+        h3img_old._capture_cond_select_options(
+            {"qf_cond_select": qfcs.CondSelectAttachment(
+                config=qfcs.ConditionSelectConfig(enabled=True), reference_pixels=img_px
+            )}
+        )
+        with pytest.raises(RuntimeError, match="0.0.26"):
+            h3img_old._begin(torch.zeros((1, 24, 1, 16, 16)), torch.zeros((1, 8, 64)))
+
+
+def test_patcher_qi21_moss_reopen_0op_and_unsupported_session_guards():
+    pkg = _load_plugin_pkg()
+    lib = _RecordingLib(version=b"0.0.26")
+    px = torch.rand((1, 128, 128, 3), dtype=torch.float32)
+    ref_lat = torch.zeros((1, 16, 12, 16), dtype=torch.bfloat16)
+
+    for cls, extra_init in (
+        (pkg.qf_qwenimage21_modelpatcher.QFQwenImage21Model, {"_run_has_refs": True, "_run_batch": 1, "_run_single_cond_group": True}),
+        (pkg.qf_moss_modelpatcher.QFMossImageModel, {"_run_ref_latents_method": None, "_run_rope_options": None, "_ctx_biases_by_key": {}, "_ctx_bias_digests": {}, "_bound_bias_digests": {}}),
+    ):
+        m = _make_stub_model(cls, lib)
+        for k, v in extra_init.items():
+            setattr(m, k, v)
+        att = qfcs.CondSelectAttachment(
+            config=qfcs.ConditionSelectConfig(
+                enabled=True,
+                mode="priority",
+                target_drop_ratio=0.5,
+                schedule_mode="prefix_sparse_tail_full",
+                dense_tail_steps=4,
+            ),
+            reference_pixels=px,
+        )
+        m._prepare_begin_context(torch.zeros((1, 16, 12, 16)), torch.zeros((1, 8, 64)), {"qf_cond_select": att}, {"ref_latents": [ref_lat]})
+        m._begin(torch.zeros((1, 16, 12, 16)), torch.zeros((1, 8, 64)))
+        opts = lib.begin_opts[-1]
+        assert opts["cond_select_schedule"] == {"mode": "prefix_sparse_tail_full", "dense_tail_steps": 4}
+        srefs = opts["step_ref_keep_masks"]
+        assert len(srefs) == 1 and srefs[0]["orig_tokens"] == 192
+        assert sum(qfcs.decode_keep_mask_b64(srefs[0]["keep_mask_b64"], 192, max_tokens=qfcs.MAX_STEP_REF_MASK_TOKENS)) == 96
+
+        # enabled=False is strict 0-op even with ref_latents
+        att_off = qfcs.CondSelectAttachment(config=qfcs.ConditionSelectConfig(enabled=False))
+        m._prepare_begin_context(torch.zeros((1, 16, 12, 16)), torch.zeros((1, 8, 64)), {"qf_cond_select": att_off}, {"ref_latents": [ref_lat]})
+        m._begin(torch.zeros((1, 16, 12, 16)), torch.zeros((1, 8, 64)))
+        assert "step_ref_keep_masks" not in lib.begin_opts[-1]
+        assert "cond_select_schedule" not in lib.begin_opts[-1]
+
+        # Fresh T2I (no ref_latents recorded) is 0-op
+        m._reset_run_cond_state()
+        m._prepare_begin_context(torch.zeros((1, 16, 12, 16)), torch.zeros((1, 8, 64)), {"qf_cond_select": att}, {})
+        m._begin(torch.zeros((1, 16, 12, 16)), torch.zeros((1, 8, 64)))
+        assert "step_ref_keep_masks" not in lib.begin_opts[-1]
+        assert "cond_select_schedule" not in lib.begin_opts[-1]
+
+        # Missing pixels with ref_latents present fails closed
+        att_missing = qfcs.CondSelectAttachment(config=qfcs.ConditionSelectConfig(enabled=True))
+        m._prepare_begin_context(torch.zeros((1, 16, 12, 16)), torch.zeros((1, 8, 64)), {"qf_cond_select": att_missing}, {"ref_latents": [ref_lat]})
+        with pytest.raises(ValueError, match="reference_pixels"):
+            m._begin(torch.zeros((1, 16, 12, 16)), torch.zeros((1, 8, 64)))
+
+        # < (0,0,26) & unparseable versions fail closed on both QI21 and MOSS when ref_latents present
+        for bad_lib in (_RecordingLib(version=b"0.0.25"), _RecordingLib(version=b"dev-snapshot")):
+            m_old = _make_stub_model(cls, bad_lib)
+            for k, v in extra_init.items():
+                setattr(m_old, k, v)
+            m_old._prepare_begin_context(torch.zeros((1, 16, 12, 16)), torch.zeros((1, 8, 64)), {"qf_cond_select": att}, {"ref_latents": [ref_lat]})
+            with pytest.raises(RuntimeError, match="0.0.26"):
+                m_old._begin(torch.zeros((1, 16, 12, 16)), torch.zeros((1, 8, 64)))
+
+    # MOSS split-CFG bias_changed=True reopen where negative branch omits ref_latents retains cached _begin_ref_latents
+    moss = _make_stub_model(pkg.qf_moss_modelpatcher.QFMossImageModel, lib)
+    for k, v in (
+        ("_run_ref_latents_method", None),
+        ("_run_rope_options", None),
+        ("_ctx_biases_by_key", {}),
+        ("_ctx_bias_digests", {}),
+        ("_bound_bias_digests", {}),
+    ):
+        setattr(moss, k, v)
+    att = qfcs.CondSelectAttachment(
+        config=qfcs.ConditionSelectConfig(enabled=True, mode="priority", target_drop_ratio=0.5, schedule_mode="prefix_sparse_tail_full", dense_tail_steps=2),
+        reference_pixels=px,
+    )
+    moss._prepare_begin_context(torch.zeros((1, 16, 12, 16)), torch.zeros((1, 8, 64)), {"qf_cond_select": att}, {"ref_latents": [ref_lat]})
+    moss._begin(torch.zeros((1, 16, 12, 16)), torch.zeros((1, 8, 64)))
+    # Reopen pass on negative branch (bias_changed=True, kwargs omits ref_latents): must keep step_ref_keep_masks!
+    moss._prepare_begin_context(torch.zeros((1, 16, 12, 16)), torch.zeros((1, 8, 64)), {"qf_cond_select": att}, {})
+    moss._begin(torch.zeros((1, 16, 12, 16)), torch.zeros((1, 8, 64)))
+    assert "step_ref_keep_masks" in lib.begin_opts[-1]
+    assert lib.begin_opts[-1]["cond_select_schedule"] == {"mode": "prefix_sparse_tail_full", "dense_tail_steps": 2}
+
+    # Unsupported _SUPPORTS_COND_SELECT=False models (LTX, LTXAV, Krea2) refuse cond-select opts in _open_native_session
+    for unsup_cls, tag in (
+        (pkg.qf_ltx_modelpatcher.QFLTXModel, "ltx2"),
+        (pkg.qf_ltx_modelpatcher.QFLTXAVModel, "ltx2"),
+        (pkg.qf_krea2_modelpatcher.QFKrea2Model, "krea2"),
+    ):
+        unsup = _make_stub_model(unsup_cls, lib)
+        with pytest.raises(RuntimeError, match="not supported"):
+            unsup._open_native_session(tag, (1, 8, 64), 0, 512, 512, {"cond_select_schedule": {"mode": "static", "dense_tail_steps": 0}})
+
+
+def test_native_lora_scope_node_and_engine_version_gate(monkeypatch):
+    pkg = _load_plugin_pkg()
+    lora_cls = pkg.NODE_CLASS_MAPPINGS["QuantFuncNativeLoRA"]
+    it = lora_cls.INPUT_TYPES()
+    assert it["optional"]["scope"][0] == ["auto", "all", "ref_visual_only"]
+    assert it["optional"]["scope"][1]["default"] == "auto"
+
+    with tempfile.TemporaryDirectory() as td:
+        lora_file = Path(td) / "demo_h3.safetensors"
+        _write_safetensors(
+            lora_file,
+            {"blocks.0.attn.to_q.lora_A.weight": torch.zeros((8, 16), dtype=torch.float16)},
+            {"gazer": "codec"},
+        )
+        stacks_seen = []
+
+        def fake_rebuild(stack):
+            out_m = types.SimpleNamespace(adopt_session_dials_from=lambda _s: None)
+            out_p = _DummyPatcher(out_m)
+            setattr(out_m, pkg.qf_modelpatcher.QF_LORA_REBUILD_ATTR, fake_rebuild)
+            setattr(out_m, pkg.qf_modelpatcher.QF_LORA_STACK_ATTR, list(stack))
+            out_p.adopt_comfy_state_from = lambda src: out_p
+            stacks_seen.append([dict(e) for e in stack])
+            return out_p
+
+        model = _DummyPatcher(types.SimpleNamespace())
+        setattr(model.model, pkg.qf_modelpatcher.QF_LORA_REBUILD_ATTR, fake_rebuild)
+        setattr(model.model, pkg.qf_modelpatcher.QF_LORA_STACK_ATTR, [])
+        monkeypatch.setattr(pkg, "_resolve_lora", lambda _n: str(lora_file))
+        monkeypatch.setattr(lora_cls, "_refuse_foreign_lora_format", classmethod(lambda cls, p: None))
+        monkeypatch.setattr(lora_cls, "_preflight_lora_compatibility", classmethod(lambda cls, p, m: None))
+
+        node = lora_cls()
+        node.apply(model, "demo.safetensors", 0.8)
+        assert stacks_seen[-1] == [{"path": str(lora_file), "scale": 0.8}]
+
+        node.apply(model, "demo.safetensors", 0.8, scope="ref_visual_only")
+        assert stacks_seen[-1] == [{"path": str(lora_file), "scale": 0.8, "scope": "ref_visual_only"}]
+
+        node.apply(model, "demo.safetensors", 0.8, scope="all")
+        assert stacks_seen[-1] == [{"path": str(lora_file), "scale": 0.8, "scope": "all"}]
+
+        with pytest.raises(ValueError, match="invalid scope"):
+            node.apply(model, "demo.safetensors", 0.8, scope="bogus")
+
+    lib26 = _RecordingLib(version=b"quantfunc 0.0.26")
+    h26 = qfe.QFEngineHandle(lib26, ctypes.c_void_p(0x1111))
+    h26.set_loras([
+        {"path": "/a.safetensors", "scale": 1.0},
+        {"path": "/b.safetensors", "scale": 0.7, "scope": "ref_visual_only"},
+    ])
+    assert lib26.lora_calls[-1] == [
+        {"path": "/a.safetensors", "scale": 1.0},
+        {"path": "/b.safetensors", "scale": 0.7, "scope": "ref_visual_only"},
+    ]
+
+    # 0.0.25 and missing/unparseable versions: auto/all succeed safely without "scope"; ref_visual_only/ref_only fail CLOSED
+    for bad_lib in (
+        _RecordingLib(version=b"0.0.25"),
+        _RecordingLib(version=b"dev-snapshot"),
+        _RecordingLib(version=b""),
+        _MissingVersionLib(),
+    ):
+        h_old = qfe.QFEngineHandle(bad_lib, ctypes.c_void_p(0x2222))
+        h_old.set_loras([{"path": "/a.safetensors", "scale": 0.9, "scope": "all"}])
+        assert bad_lib.lora_calls[-1] == [{"path": "/a.safetensors", "scale": 0.9}]
+
+        for gated_scope in ("ref_visual_only", "ref_only"):
+            with pytest.raises(RuntimeError, match="0.0.26"):
+                h_old.set_loras([{"path": "/b.safetensors", "scale": 0.5, "scope": gated_scope}])
+
+    with pytest.raises(ValueError, match="invalid LoRA scope"):
+        h26.set_loras([{"path": "/c.safetensors", "scale": 1.0, "scope": "unknown"}])
+
+
+def test_lora_convert_preserves_gazer_alpha_and_ff_net():
+    import scripts.qf_lora_convert as conv  # noqa: PLC0415
+
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / "in.safetensors"
+        dst = Path(td) / "out.safetensors"
+        _write_safetensors(
+            src,
+            {
+                "lora_unet_blocks_0_ff_net_0_proj.lora_down.weight": torch.zeros((8, 16), dtype=torch.float16),
+                "lora_unet_blocks_0_ff_net_0_proj.lora_up.weight": torch.zeros((32, 8), dtype=torch.float16),
+                "lora_unet_blocks_0_ff_net_0_proj.alpha": torch.tensor(64.0, dtype=torch.float32),
+            },
+            {"gazer": "codec", "lora_alpha": "64"},
+        )
+        conv.convert_file(str(src), str(dst), verbose=False)
+        meta, header = _read_safetensors_meta_and_keys(dst)
+        assert meta.get("gazer") == "codec"
+        assert meta.get("lora_alpha") == "64"
+        assert "blocks.0.ff.net.0.proj.lora_A.weight" in header
+        assert "blocks.0.ff.net.0.proj.lora_B.weight" in header
+        assert "blocks.0.ff.net.0.proj.alpha" in header
+
+
+# ---------------------------------------------------------------------------
+# M-U1: Mutation Self-Checks (verify hygiene and hardcoded checks can fail!)
+# ---------------------------------------------------------------------------
+
+
+def test_mutation_banned_term_and_unlisted_constant_detected():
+    tests_dir = str(ROOT / "tests")
+    if tests_dir not in sys.path:
+        sys.path.insert(0, tests_dir)
+    import _banned_terms as bt  # noqa: PLC0415
+    import no_hardcoded_values_test as nhv  # noqa: PLC0415
+    import public_opsec_ip_hygiene_test as opsec  # noqa: PLC0415
+
+    canary_word = bytes.fromhex("77346134").decode("ascii")
+    assert bt.term_hits(f"uses {canary_word} projection") == [canary_word]
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp_root = Path(td)
+        fake_ui = tmp_root / "qf_cond_select.py"
+        fake_ui.write_text(
+            f'class FakeNode:\n    DESCRIPTION = "Uses {canary_word} transforms."\n',
+            encoding="utf-8",
+        )
+        t2_errs = opsec.check_tier2(
+            tmp_root,
+            skip_docs=frozenset({
+                "README.md", "README_zh.md", "CHANGELOG.md", "SECURITY.md",
+                "LICENSE", ".gitignore", "requirements.txt", "example_workflows/assets/README.md",
+            }),
+        )
+        assert any("UI:qf_cond_select.py" in e for e in t2_errs)
+
+    mutated_src = (ROOT / "qf_cond_select.py").read_text(encoding="utf-8") + "\n_M_U1_UNREGISTERED = 42\n"
+    tree = ast.parse(mutated_src)
+    found_names = set()
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and nhv._numeric(node.value):
+            for t in node.targets:
+                if isinstance(t, ast.Name):
+                    found_names.add(t.id)
+    assert "_M_U1_UNREGISTERED" in found_names
+    assert ("qf_cond_select.py", "_M_U1_UNREGISTERED") not in nhv.ALLOWED
+
+    for bad_lib in (_RecordingLib(version=b"0.0.25"), _RecordingLib(version=b"dev-snapshot")):
+        with pytest.raises(RuntimeError, match="0.0.26"):
+            qfe.assert_engine_supports_cond_select(bad_lib, "condition selection")
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-q"]))

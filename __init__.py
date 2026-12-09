@@ -1308,11 +1308,22 @@ if _IMPORT_OK:
 
         @classmethod
         def INPUT_TYPES(cls):
-            return {"required": {
-                "model": ("MODEL",),
-                "lora_name": (_lora_choices(),),
-                "strength": ("FLOAT", {"default": 1.0, "min": -100.0, "max": 100.0, "step": 0.01}),
-            }}
+            return {
+                "required": {
+                    "model": ("MODEL",),
+                    "lora_name": (_lora_choices(),),
+                    "strength": ("FLOAT", {"default": 1.0, "min": -100.0, "max": 100.0, "step": 0.01}),
+                },
+                "optional": {
+                    "scope": (
+                        ["auto", "all", "ref_visual_only"],
+                        {
+                            "default": "auto",
+                            "tooltip": "Modules receiving this LoRA: auto follows the default session routing; ref_visual_only restricts updates to reference image/video keys and values.",
+                        },
+                    ),
+                },
+            }
 
         RETURN_TYPES = ("MODEL",)
         FUNCTION = "apply"
@@ -1478,7 +1489,11 @@ if _IMPORT_OK:
                     "QuantFuncNativeLoRA: no recognizable LoRA keys (lora_A/lora_B/lora_down/lora_up) in this file. "
                     f"If it is a LoRA, convert it: python3 {conv} --in ... --out ...")
 
-        def apply(self, model, lora_name, strength):
+        def apply(self, model, lora_name, strength, scope="auto"):
+            if scope not in ("auto", "all", "ref_visual_only"):
+                raise ValueError(
+                    f"QuantFuncNativeLoRA: invalid scope {scope!r} (expected 'auto', 'all', or 'ref_visual_only')."
+                )
             rebuild = qfmp.rebuild_of(model)
             if rebuild is None:
                 raise RuntimeError(
@@ -1492,7 +1507,10 @@ if _IMPORT_OK:
                 raise
             self._preflight_lora_compatibility(path, model)
             stack = qfmp.lora_stack_of(model)
-            stack.append({"path": path, "scale": float(strength)})
+            entry = {"path": path, "scale": float(strength)}
+            if scope != "auto":
+                entry["scope"] = scope
+            stack.append(entry)
             rebuilt = rebuild(stack)
             return (rebuilt.adopt_comfy_state_from(model),)
 
@@ -1667,6 +1685,7 @@ if _IMPORT_OK:
     from .qf_h3_flex_scheduler import QuantFuncH3FlexScheduler
     from .qf_h3_vae import QuantFuncH3VAE
     from .qf_video_resolution import QuantFuncVideoResolution
+    from .qf_cond_select import QuantFuncConditionSelect
 
     NODE_CLASS_MAPPINGS.update({
         "QuantFuncLTXLoader": QuantFuncLTXLoader,
@@ -1676,6 +1695,7 @@ if _IMPORT_OK:
         "QuantFuncKrea2Loader": QuantFuncKrea2Loader,
         "QuantFuncQwenImage21Loader": QuantFuncQwenImage21Loader,
         "QuantFuncNativeLoRA": QuantFuncNativeLoRA,
+        "QuantFuncConditionSelect": QuantFuncConditionSelect,
         "QuantFuncH3LatentUpscale": QuantFuncH3LatentUpscale,
         "QuantFuncH3FlexScheduler": QuantFuncH3FlexScheduler,
         "QuantFuncH3VAE": QuantFuncH3VAE,
@@ -1689,6 +1709,7 @@ if _IMPORT_OK:
         "QuantFuncKrea2Loader": "QuantFunc Krea-2 Loader",
         "QuantFuncQwenImage21Loader": "QuantFunc Qwen-Image-2.1 Loader",
         "QuantFuncNativeLoRA": qfmp.NATIVE_LORA_NODE,
+        "QuantFuncConditionSelect": "QuantFunc Condition Select",
         "QuantFuncH3LatentUpscale": "QuantFunc MiniMax-H3 Latent Upscale",
         "QuantFuncH3FlexScheduler": "QuantFunc MiniMax-H3 Flex Scheduler",
         "QuantFuncH3VAE": "QuantFunc Fast VAE",

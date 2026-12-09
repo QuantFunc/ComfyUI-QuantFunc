@@ -515,6 +515,7 @@ BACKTICK_PY_RE = re.compile(r"`([A-Za-z0-9_./-]+\.py)`")
 
 UI_SOURCE_FILES = (
     "__init__.py",
+    "qf_cond_select.py",
     "qf_h3_vae.py",
     "qf_h3_flex_scheduler.py",
     "qf_h3_latent_upscaler.py",
