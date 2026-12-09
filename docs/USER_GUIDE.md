@@ -30,7 +30,9 @@ ComfyUI/
         ├── qf_engine.py               the engine bridge and the engine installer
         ├── qf_*_modelpatcher.py       one per model family
         ├── configs/                   one folder per model preset
+        ├── docs/                      user guide, LoRA & checkpoint conversion docs, network policy
         ├── example_workflows/
+        ├── scripts/                   standalone conversion tools (qf_lora_convert.py, qf_checkpoint_convert.py)
         ├── web/                       frontend extensions (API key, loader migration, note readability, resolution preview)
         └── bin/
             ├── linux/
@@ -177,7 +179,18 @@ python3 scripts/qf_lora_convert.py --in my_kohya_lora.safetensors --out my_lora-
 
 > **[LoRA Format Converter →](lora-convert.md)**
 
-### 3.3 Example Workflows
+### 3.3 INT8 ConvRot Checkpoint Conversion
+
+Convert BF16 / FP16 / FP32 floating-point, FP8, or community non-canonical INT8 checkpoints across all 8 QuantFunc families into canonical `INT8 ConvRot` (`groupsize=256`) using the standalone tool (zero repo imports; `--inspect` uses Python stdlib only with zero `torch`, conversion uses `torch` only):
+
+```bash
+python3 scripts/qf_checkpoint_convert.py --in model.safetensors --inspect
+python3 scripts/qf_checkpoint_convert.py --in model.safetensors --out model_int8_convrot.safetensors --device cuda --verify
+```
+
+> **[INT8 ConvRot Checkpoint Converter →](checkpoint-convert.md)**
+
+### 3.4 Example Workflows
 
 Qwen-Image-2.1 native-loader workflows are in [`example_workflows/`](../example_workflows/) — ComfyUI lists them under
 **Templates → ComfyUI-QuantFunc**. They use the stock `CLIPLoader` (type `qwen_image`), `TextEncodeQwenImage21`, VAE and
@@ -224,7 +237,7 @@ Download [`minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors`](https://hugg
 - **English:** All `LTX-2.5` and `MiniMax-H3` video workflows wire **QuantFunc Video Resolution** (`QuantFuncVideoResolution`), converging all 4 controls directly in one node (`resolution` `320p` / `480p` / `720p` / `768p` / `1080p`, `aspect_ratio`, `upscale_ratio`, and `upscale_method` — no longer collapsed in Advanced) with live Stage 1 / Output preview and bottom outputs (`stage1_width`, `stage1_height`, `output_width`, `output_height`, `upscale_method`). In double-sampling MiniMax-H3 workflows, `QuantFuncH3LatentUpscale` connects `target_width`, `target_height`, and `upscale_method` directly from `QuantFunc Video Resolution` (with fallback `scale_by` tucked in Advanced) for pure-latent neural upscaling with `nearest-exact` fallback (zero VAE decode/encode; `2.0x` for FL2VA and `1.5x` for Ref2VA) and zero rounding drift across every resolution tier and aspect ratio. Recommend pure-latent **double-sampling** at `768p`/`1080p` widescreen (`16:9` / `9:16`) or `1080p 1:1`, and **single-stage** workflows for `<= 480p` (`320p` / `480p`) or smaller square/`4:3`/`3:2` ratios. All MiniMax-H3 workflows enable `quality_enhance` by default: turning it `OFF` speeds up generation with some fine-detail loss (recommended `OFF` for calm dialogue / low-motion scenes, and `ON` for action / high-motion scenes). Loader default is `attention_backend = auto` (`i4xi8`) (all video workflows — LTX-2.5 and MiniMax-H3 — ship pre-set to `int8` + `sparse_attn = fast`); for maximum quality, switch `attention_backend` to `int8` or `fp16`, enable `quality_enhance`, set `sparse_attn` to `quality` or `off`, and on video loaders (`LTX-2.5` and `MiniMax-H3`) disable `block_cache` / `step_cache` (`0`). Every example workflow embeds a bilingual (English + 中文) `MarkdownNote` with workflow-specific instructions.
 - **中文：** 所有 `LTX-2.5` 与 `MiniMax-H3` 视频工作流均已接入 **QuantFunc Video Resolution**（`QuantFuncVideoResolution`）：将 `resolution`（`320p` / `480p` / `720p` / `768p` / `1080p`）、`aspect_ratio`、`upscale_ratio` 与 `upscale_method` 四个控件全部直接收敛在同一个节点中（不再折叠于 Advanced），节点内实时预览并在底部输出 `stage1_width`、`stage1_height`、`output_width`、`output_height` 与 `upscale_method`。双采 MiniMax-H3 工作流将 `output_width`、`output_height` 与 `upscale_method` 直接连入 `QuantFuncH3LatentUpscale`（`scale_by` 回退参数收于 Advanced），以纯潜空间神经超分（可回退 `nearest-exact`，无 VAE 解码/重编码；FL2VA 预置 `2.0x`，Ref2VA 保持 `1.5x`）消除任何取整偏差。MiniMax-H3 推荐在 `768p`/`1080p` 宽屏（`16:9` / `9:16`）或 `1080p 1:1` 时使用**双采**工作流；`<= 480p`（`320p` / `480p`）及较小的方形/`4:3`/`3:2` 比例建议使用**单采**工作流。所有 MiniMax-H3 工作流默认开启 `quality_enhance`：关闭可加速但细节会有损失（**建议文戏关闭、武戏开启**）。加载器默认 `attention_backend = auto`（`i4xi8`；所有视频工作流 LTX-2.5 与 MiniMax-H3 均预置 `int8` + `sparse_attn = fast`）；追求最佳画质时可手动改为 `int8` 或 `fp16`，开启 `quality_enhance`，将 `sparse_attn` 设为 `quality` 或 `off`，并在视频加载器（`LTX-2.5`、`MiniMax-H3`）上关闭 `block_cache` / `step_cache`（设为 `0`）。每个示例工作流均内置中英文 `MarkdownNote` 详细说明。
 
-### 3.4 VRAM
+### 3.5 VRAM
 
 A QuantFunc model takes part in ComfyUI's own memory management like any other model: ComfyUI sees its full size and
 what it holds on the GPU, frees VRAM for it before it loads, and asks it for VRAM back when another model needs room.

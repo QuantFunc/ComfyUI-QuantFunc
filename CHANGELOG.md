@@ -5,6 +5,26 @@ All notable changes to `ComfyUI-QuantFunc` are documented in this file.
 
 ---
 
+## [0.0.17] - 2026-12-09 (Engine 0.0.25)
+
+### English
+- **Standalone `INT8 ConvRot` Checkpoint Converter & Inspector (`scripts/qf_checkpoint_convert.py`, [`docs/checkpoint-convert.md`](docs/checkpoint-convert.md)):**
+  - **Zero-Dependency 1 ms Header Inspection (`--inspect` / `--inspect --json`):** Diagnoses checkpoint family, format, wrapper prefixes, and quantizable slot plan using Python standard library only (zero `torch`, zero writes), failing closed on unsupported formats or bare `INT8` weights missing rotation metadata.
+  - **BF16 / FP16 / FP32 & FP8 → Canonical `INT8 ConvRot`:** Converts floating-point and `FP8` checkpoints (all 5 scale layouts, per-layer `.comfy_quant`, raw `FP8`) across all 8 QuantFunc families (`krea2`, `ltx2`, `ltx2-connectors`, `minimax-h3`, `minimax-h3-image`, `qwenimage21`, `moss-image`, `h3-video-vae`) into canonical `INT8 ConvRot` (`groupsize=256`, strictly positive `F32 [N, 1]` scales, canonical 72-byte `.comfy_quant`, zero `FP8` residuals) while preserving must-stay-dense layers.
+  - **Automatic Community `INT8` Dialect Normalization:** Performs 100% bit-exact lossless repack for `gs=256` community `INT8 ConvRot` dialects, automatically unrotates/re-rotates unrotated or other power-of-4 `convrot_groupsize` dialects, and supports explicit `--assume-unrotated` / `--assume-rotated-gs256` flags for bare `INT8` checkpoints.
+  - **Safe Streaming & Verification:** Row-chunked streaming on CPU or CUDA (`--device auto|cuda|cpu`), built-in header/scale self-checks, optional `--verify` numerical verification before atomic publish, and clean signal cleanup.
+- **Compatibility:** Reuses Engine `0.0.25` (no engine re-download needed if already installed); compatible with Plugin `0.0.08`–`0.0.17` and SDK `0.0.08`+.
+
+### 简体中文
+- **新增独立 `INT8 ConvRot` 权重诊断与转换工具（`scripts/qf_checkpoint_convert.py`，详见 [`docs/checkpoint-convert.md`](docs/checkpoint-convert.md)）：**
+  - **零依赖 1 ms 头部体检（`--inspect` / `--inspect --json`）：** 仅用 Python 标准库（**零 `torch`、零写盘**）快速识别模型家族、输入格式、外层前缀与转换方案，遇不兼容格式或缺失旋转元数据的裸 `INT8` 自动 fail-closed 拒载。
+  - **BF16 / FP16 / FP32 浮点与 FP8 → 标准 `INT8 ConvRot`：** 支持全部 8 个 QuantFunc 家族（`krea2`、`ltx2`、`ltx2-connectors`、`minimax-h3`、`minimax-h3-image`、`qwenimage21`、`moss-image`、`h3-video-vae`），将浮点及各类 `FP8` 权重（5 种 scale 布局、逐层 `.comfy_quant`、raw `FP8`）流式转换为统一标准 `INT8 ConvRot`（`groupsize=256`、严格正 `F32 [N, 1]` scale、72 字节标准 `.comfy_quant`、零 `FP8` 残留），自动保护必保稠密层。
+  - **社区非标 `INT8` 方言自动规范化：** 已按 `gs=256` 旋转但元数据/scale/前缀非标的方言自动走 **100% 比特无损重打包**；未旋转或其它 4 的幂 `convrot_groupsize` 方言自动反旋转并重定量化至 `gs=256`；裸 `INT8` 支持显式 `--assume-unrotated` / `--assume-rotated-gs256` 声明。
+  - **安全流式执行与数值自检：** 支持 CPU / CUDA 流式分块（`--device auto|cuda|cpu`）、内置头结构与正 scale 自检、原子写盘前可选 `--verify` 双路径数值校验及中断清理。
+- **兼容性：** 直接复用 Engine `0.0.25`（已安装无需重复下载）；持续兼容 Plugin `0.0.08`–`0.0.17` 与 SDK `0.0.08`+。
+
+---
+
 ## [0.0.16] - 2026-12-08 (Engine 0.0.25)
 
 ### English

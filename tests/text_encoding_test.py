@@ -751,6 +751,12 @@ def _console_arms(root, tmp):
         rows.append((cp, "console qf_lora_convert --help", "rc 0 + the help text",
                      "ok" if help_ok else f"rc={h.returncode}: {h.stderr.decode('ascii', 'backslashreplace')[-200:]}",
                      help_ok))
+        hc = subprocess.run([sys.executable, os.path.join(root, "scripts", "qf_checkpoint_convert.py"), "--help"],
+                            env=env, capture_output=True)
+        chk_help_ok = hc.returncode == 0 and b"--inspect" in hc.stdout
+        rows.append((cp, "console qf_checkpoint_convert --help", "rc 0 + the help text",
+                     "ok" if chk_help_ok else f"rc={hc.returncode}: {hc.stderr.decode('ascii', 'backslashreplace')[-200:]}",
+                     chk_help_ok))
     return rows
 
 
