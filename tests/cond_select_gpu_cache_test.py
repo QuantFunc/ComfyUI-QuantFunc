@@ -764,6 +764,110 @@ class CondSelectGpuCacheTests(unittest.TestCase):
             gc.collect()
             self.assertIsNone(ref_leaked())
 
+    def test_u24b_cold_dct8_torch_cpu_no_reentrant_lock_deadlock(self) -> None:
+        """Calling _dct8_matrix_torch_cpu() on cold caches must not self-deadlock on _DCT_8X8_LOCK,
+        must preserve singleton identity under concurrent cold contention, must isolate torch memory
+        from _DCT_8X8_NP via copy(), and must fail if _dct8_matrix() is moved inside _DCT_8X8_LOCK."""
+        import threading
+
+        prev_np = qfcs._DCT_8X8_NP
+        prev_t = qfcs._DCT_8X8_TORCH_CPU
+        try:
+            # 1) Cold 8-thread Barrier race: exercises both outer `None` check, inner `None` -> create,
+            #    and inner `not None` (False branch at qf_cond_select.py:741) double-checked return.
+            qfcs._DCT_8X8_NP = None
+            qfcs._DCT_8X8_TORCH_CPU = None
+            num_threads = 8
+            barrier = threading.Barrier(num_threads)
+            results: list[Any] = [None] * num_threads
+            errs: list[BaseException] = []
+            err_lock = threading.Lock()
+
+            def _race_worker(idx: int) -> None:
+                try:
+                    barrier.wait(timeout=5.0)
+                    results[idx] = qfcs._dct8_matrix_torch_cpu()
+                except BaseException as exc:  # noqa: BLE001
+                    with err_lock:
+                        errs.append(exc)
+
+            threads = [threading.Thread(target=_race_worker, args=(i,), daemon=True) for i in range(num_threads)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+            self.assertFalse(any(t.is_alive() for t in threads), "_dct8_matrix_torch_cpu deadlocked under cold race!")
+            self.assertEqual(errs, [])
+            self.assertIsNotNone(qfcs._DCT_8X8_NP)
+            self.assertIsNotNone(qfcs._DCT_8X8_TORCH_CPU)
+
+            singleton = results[0]
+            self.assertIsNotNone(singleton)
+            self.assertEqual(tuple(singleton.shape), (8, 8))
+            self.assertEqual(singleton.dtype, torch.float32)
+            for idx, r in enumerate(results):
+                self.assertIs(r, singleton, f"thread {idx} did not receive the same singleton tensor")
+            self.assertTrue(
+                np.allclose(singleton.cpu().numpy(), qfcs._DCT_8X8_NP, atol=1e-6),
+                "cold _DCT_8X8_TORCH_CPU values diverged from _DCT_8X8_NP",
+            )
+
+            # 2) Memory isolation check: mat_np.copy() ensures torch tensor does not alias _DCT_8X8_NP storage.
+            self.assertNotEqual(
+                singleton.data_ptr(),
+                int(qfcs._DCT_8X8_NP.ctypes.data),
+                "_DCT_8X8_TORCH_CPU must not share memory with _DCT_8X8_NP",
+            )
+            orig_val = float(singleton[0, 0].item())
+            np_backup = float(qfcs._DCT_8X8_NP[0, 0])
+            try:
+                qfcs._DCT_8X8_NP[0, 0] = -999.0
+                self.assertAlmostEqual(float(singleton[0, 0].item()), orig_val, places=6)
+            finally:
+                qfcs._DCT_8X8_NP[0, 0] = np_backup
+
+            # 3) Mutation arm: reproduce the exact pre-fix defect using the real _DCT_8X8_LOCK and
+            #    real _dct8_matrix() on cold cache (acquiring _DCT_8X8_LOCK before _dct8_matrix()).
+            qfcs._DCT_8X8_NP = None
+            qfcs._DCT_8X8_TORCH_CPU = None
+            mut_entered = threading.Event()
+            mut_errs: list[BaseException] = []
+
+            def _mutant_reverted_call() -> None:
+                qfcs._DCT_8X8_LOCK.acquire()
+                mut_entered.set()
+                try:
+                    qfcs._dct8_matrix()
+                except BaseException as exc:  # noqa: BLE001
+                    mut_errs.append(exc)
+                finally:
+                    try:
+                        qfcs._DCT_8X8_LOCK.release()
+                    except RuntimeError:
+                        pass
+
+            t_mut = threading.Thread(target=_mutant_reverted_call, daemon=True)
+            t_mut.start()
+            self.assertTrue(mut_entered.wait(timeout=2.0), "mutant thread failed to acquire _DCT_8X8_LOCK")
+            t_mut.join(timeout=0.25)
+            try:
+                self.assertTrue(
+                    t_mut.is_alive(),
+                    "Expected reverted _DCT_8X8_LOCK -> _dct8_matrix() call order to self-deadlock",
+                )
+            finally:
+                # Release outer lock so the blocked _dct8_matrix() unblocks and finishes cleanly.
+                try:
+                    qfcs._DCT_8X8_LOCK.release()
+                except RuntimeError:
+                    pass
+                t_mut.join(timeout=2.0)
+            self.assertFalse(t_mut.is_alive(), "mutant thread did not terminate after lock release")
+            self.assertEqual(mut_errs, [])
+        finally:
+            qfcs._DCT_8X8_NP = prev_np
+            qfcs._DCT_8X8_TORCH_CPU = prev_t
+
 
 if __name__ == "__main__":
     unittest.main()

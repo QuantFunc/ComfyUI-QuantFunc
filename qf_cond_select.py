@@ -736,9 +736,10 @@ def _dct8_matrix_torch_cpu():
 
     global _DCT_8X8_TORCH_CPU
     if _DCT_8X8_TORCH_CPU is None:
+        mat_np = _dct8_matrix()
         with _DCT_8X8_LOCK:
             if _DCT_8X8_TORCH_CPU is None:
-                _DCT_8X8_TORCH_CPU = torch.from_numpy(_dct8_matrix().copy())
+                _DCT_8X8_TORCH_CPU = torch.from_numpy(mat_np.copy())
     return _DCT_8X8_TORCH_CPU
 
 
