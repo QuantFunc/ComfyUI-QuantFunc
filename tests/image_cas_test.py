@@ -126,7 +126,7 @@ def _make_edge_image(b=2, h=16, w=16):
     return edge
 
 
-def _make_h3_vae_stub(env, out_img, *, oom_fallback_to_tiled=False):
+def _make_h3_vae_stub(env, out_img, *, oom_fallback_to_tiled=False, fresh_copy=False):
     class _H3VideoStub(env["minimax_vae"].MiniMaxH3VideoVAE):
         pass
 
@@ -137,6 +137,7 @@ def _make_h3_vae_stub(env, out_img, *, oom_fallback_to_tiled=False):
             self.first_stage_model = first_stage
             self.decode_calls = 0
             self.decode_tiled_calls = 0
+            self.last_returned = None
 
         def temporal_compression_decode(self):
             return 4
@@ -148,19 +149,24 @@ def _make_h3_vae_stub(env, out_img, *, oom_fallback_to_tiled=False):
             self.decode_calls += 1
             if oom_fallback_to_tiled:
                 return self.decode_tiled(latent)
-            return out_img
+            ret = out_img.clone() if fresh_copy else out_img
+            self.last_returned = ret
+            return ret
 
         def decode_tiled(self, latent, **kwargs):
             self.decode_tiled_calls += 1
-            return out_img
+            ret = out_img.clone() if fresh_copy else out_img
+            self.last_returned = ret
+            return ret
 
     return _VAEWrapper()
 
 
-def _make_other_vae_stub(out_img, first_stage=None):
+def _make_other_vae_stub(out_img, first_stage=None, *, fresh_copy=False):
     class _OtherVAEWrapper:
         def __init__(self):
             self.first_stage_model = first_stage
+            self.last_returned = None
 
         def temporal_compression_decode(self):
             return 4
@@ -169,10 +175,14 @@ def _make_other_vae_stub(out_img, first_stage=None):
             return 16
 
         def decode(self, latent):
-            return out_img
+            ret = out_img.clone() if fresh_copy else out_img
+            self.last_returned = ret
+            return ret
 
         def decode_tiled(self, latent, **kwargs):
-            return out_img
+            ret = out_img.clone() if fresh_copy else out_img
+            self.last_returned = ret
+            return ret
 
     return _OtherVAEWrapper()
 
@@ -329,6 +339,132 @@ class TestImageCASCore(unittest.TestCase):
         got_c4 = cas_mod.apply_image_cas(batch17, strength=cas_mod.CAS_STRENGTH_DEFAULT, chunk_frames=4)
         self.assertEqual(float((got_c2 - ref_full).abs().max().item()), 0.0)
         self.assertEqual(float((got_c4 - ref_full).abs().max().item()), 0.0)
+
+    def test_inplace_contiguous_planar_default_and_unsafe_fallbacks(self):
+        # Positive 1: in_place=True on contiguous [B, H, W, 3] reuses buffer (zero empty_like), 0-ULP parity
+        src_c = torch.rand(5, 16, 16, 3, dtype=torch.float32)
+        ref_c = cas_mod.apply_image_cas(src_c, strength=0.25, chunk_frames=2, in_place=False)
+        buf_c = src_c.clone()
+        ptr_c = buf_c.data_ptr()
+        with mock.patch.object(torch, "empty_like", side_effect=AssertionError("empty_like must not be called")):
+            out_c = cas_mod.apply_image_cas(buf_c, strength=0.25, chunk_frames=2, in_place=True)
+        self.assertIs(out_c, buf_c)
+        self.assertEqual(out_c.data_ptr(), ptr_c)
+        self.assertTrue(torch.equal(out_c, ref_c))
+
+        # Positive 2: in_place=True on ComfyUI planar movedim(1,-1).reshape(T,H,W,3) non-contiguous view
+        raw_5d = torch.rand(1, 3, 5, 16, 16, dtype=torch.float32)
+        planar_ref_in = raw_5d.clone().movedim(1, -1).reshape(5, 16, 16, 3)
+        planar_in = raw_5d.movedim(1, -1).reshape(5, 16, 16, 3)
+        self.assertFalse(planar_in.is_contiguous())
+        self.assertEqual(planar_in.stride(), (16 * 16, 16, 1, 5 * 16 * 16))
+        ref_p = cas_mod.apply_image_cas(planar_ref_in, strength=0.25, chunk_frames=2, in_place=False)
+        ptr_p = planar_in.data_ptr()
+        with mock.patch.object(torch, "empty_like", side_effect=AssertionError("empty_like must not be called")):
+            out_p = cas_mod.apply_image_cas(planar_in, strength=0.25, chunk_frames=2, in_place=True)
+        self.assertIs(out_p, planar_in)
+        self.assertEqual(out_p.data_ptr(), ptr_p)
+        self.assertTrue(torch.equal(out_p, ref_p))
+
+        # Single-frame planar view (T=1 has equal dim-0 and dim-3 strides) is still safe because size-1 dims are ignored
+        planar_t1 = torch.rand(1, 3, 1, 16, 16, dtype=torch.float32).movedim(1, -1).reshape(1, 16, 16, 3)
+        ref_t1 = cas_mod.apply_image_cas(planar_t1.clone(), strength=0.25, in_place=False)
+        with mock.patch.object(torch, "empty_like", side_effect=AssertionError("empty_like must not be called")):
+            out_t1 = cas_mod.apply_image_cas(planar_t1, strength=0.25, in_place=True)
+        self.assertIs(out_t1, planar_t1)
+        self.assertTrue(torch.equal(out_t1, ref_t1))
+
+        # Positive 3: default in_place=False allocates fresh buffer and leaves input untouched
+        imm = _make_edge_image(b=3, h=12, w=12)
+        imm_snap = imm.clone()
+        out_def = cas_mod.apply_image_cas(imm, strength=0.25)
+        self.assertIsNot(out_def, imm)
+        self.assertNotEqual(out_def.data_ptr(), imm.data_ptr())
+        self.assertTrue(torch.equal(imm, imm_snap))
+
+        # Negative 2a: expanded zero-stride tensor falls back to fresh allocation without corrupting broadcast source
+        exp_src = _make_edge_image(b=1, h=12, w=12)
+        exp_snap = exp_src.clone()
+        exp_view = exp_src.expand(4, 12, 12, 3)
+        ref_exp = cas_mod.apply_image_cas(exp_view, strength=0.25, in_place=False)
+        out_exp = cas_mod.apply_image_cas(exp_view, strength=0.25, in_place=True)
+        self.assertIsNot(out_exp, exp_view)
+        self.assertTrue(torch.equal(exp_src, exp_snap))
+        self.assertTrue(torch.equal(out_exp, ref_exp))
+
+        # Negative 2b: overlapping as_strided view falls back to fresh allocation without corrupting base
+        ov_base = torch.rand(10, 12, 12, 3, dtype=torch.float32)
+        ov_snap = ov_base.clone()
+        ov_view = ov_base.as_strided((4, 12, 12, 3), (12, 36, 3, 1))
+        self.assertFalse(cas_mod._is_safe_inplace_target(ov_view))
+        ref_ov = cas_mod.apply_image_cas(ov_view, strength=0.25, in_place=False)
+        out_ov = cas_mod.apply_image_cas(ov_view, strength=0.25, in_place=True)
+        self.assertIsNot(out_ov, ov_view)
+        self.assertTrue(torch.equal(ov_base, ov_snap))
+        self.assertTrue(torch.equal(out_ov, ref_ov))
+
+        # Negative 2c: requires_grad=True falls back to fresh allocation without autograd error
+        grad_in = _make_edge_image(b=2, h=12, w=12).requires_grad_(True)
+        grad_snap = grad_in.detach().clone()
+        ref_grad = cas_mod.apply_image_cas(grad_in.detach(), strength=0.25, in_place=False)
+        out_grad = cas_mod.apply_image_cas(grad_in, strength=0.25, in_place=True)
+        self.assertIsNot(out_grad, grad_in)
+        self.assertTrue(torch.equal(grad_in.detach(), grad_snap))
+        self.assertTrue(torch.equal(out_grad, ref_grad))
+
+        # Negative 2d: inference tensor passed outside inference_mode falls back cleanly without RuntimeError;
+        # inside torch.inference_mode() (ComfyUI execution.py runtime) it takes the in-place zero-copy path.
+        with torch.inference_mode():
+            inf_t = _make_edge_image(b=2, h=12, w=12)
+        ref_inf = cas_mod.apply_image_cas(inf_t.clone(), strength=0.25, in_place=False)
+        out_inf = cas_mod.apply_image_cas(inf_t, strength=0.25, in_place=True)
+        self.assertIsNot(out_inf, inf_t)
+        self.assertTrue(torch.equal(out_inf, ref_inf))
+        with torch.inference_mode():
+            inf_planar = torch.rand(1, 3, 4, 12, 12, dtype=torch.float32).movedim(1, -1).reshape(4, 12, 12, 3)
+            ref_inf_p = cas_mod.apply_image_cas(inf_planar.clone(), strength=0.25, in_place=False)
+            with mock.patch.object(torch, "empty_like", side_effect=AssertionError("empty_like must not be called")):
+                out_inf_p = cas_mod.apply_image_cas(inf_planar, strength=0.25, in_place=True)
+            self.assertIs(out_inf_p, inf_planar)
+            self.assertTrue(torch.equal(out_inf_p, ref_inf_p))
+
+    def test_inplace_oom_halving_and_nan_rejection(self):
+        env = _get_comfy_env()
+        mm = env["mm"]
+        img8 = _make_edge_image(b=8, h=12, w=12)
+        ref8 = cas_mod.apply_image_cas(img8, strength=0.25, chunk_frames=2, in_place=False)
+        buf8 = img8.clone()
+        ptr8 = buf8.data_ptr()
+        fake_cuda = types.SimpleNamespace(type="cuda")
+        orig_chunk = cas_mod._cas_chunk
+        attempts = []
+
+        def oom_above_2(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod):
+            attempts.append(int(chunk.shape[0]))
+            if compute_dev is fake_cuda and int(chunk.shape[0]) > 2:
+                raise mm.OOM_EXCEPTION("CUDA OOM")
+            actual_dev = torch.device("cpu") if compute_dev is fake_cuda else compute_dev
+            return orig_chunk(chunk, s, actual_dev, orig_device, orig_dtype, torch_mod, F_mod)
+
+        with (
+            mock.patch.object(mm, "get_torch_device", return_value=fake_cuda),
+            mock.patch.object(mm, "get_free_memory", return_value=12 * (1 << 30)),
+            mock.patch.object(mm, "soft_empty_cache"),
+            mock.patch.object(cas_mod, "_cas_chunk", side_effect=oom_above_2),
+            mock.patch.object(torch, "empty_like", side_effect=AssertionError("empty_like must not be called")),
+        ):
+            out8 = cas_mod.apply_image_cas(buf8, strength=0.25, chunk_frames=None, in_place=True)
+        self.assertEqual(attempts, [8, 4, 2, 2, 2, 2])
+        self.assertIs(out8, buf8)
+        self.assertEqual(out8.data_ptr(), ptr8)
+        self.assertTrue(torch.equal(out8, ref8))
+
+        # NaN/Inf in later chunk still raises ValueError strictly under in_place=True
+        for nonfin in (float("nan"), float("inf")):
+            bad = _make_edge_image(b=4, h=8, w=8)
+            bad[3, 2, 2, 1] = nonfin
+            with self.assertRaisesRegex(ValueError, "NaN or Inf"):
+                cas_mod.apply_image_cas(bad, strength=0.25, chunk_frames=2, in_place=True)
 
 
 class TestImageCASGpuOffloadAndOOM(unittest.TestCase):
@@ -749,7 +885,8 @@ class TestImageCASTransparentHook(unittest.TestCase):
         double_ref = cas_mod.apply_image_cas(single_ref, strength=cas_mod.CAS_STRENGTH_DEFAULT)
         self.assertGreater(float((double_ref - single_ref).abs().max().item()), 1e-3)
 
-        h3_vae = _make_h3_vae_stub(env, edge)
+        h3_vae = _make_h3_vae_stub(env, edge, fresh_copy=True)
+        h3_vae_raw = _make_h3_vae_stub(env, edge)
         samples = {"samples": torch.zeros(1, 24, 1, 2, 2)}
 
         with _clean_vae_hooks(env, cas_mod) as nodes:
@@ -764,9 +901,16 @@ class TestImageCASTransparentHook(unittest.TestCase):
             self.assertEqual(inspect.signature(nodes.VAEDecode.decode), raw_dec_sig)
             self.assertEqual(inspect.signature(nodes.VAEDecodeTiled.decode), raw_tiled_sig)
 
-            # Positional call and keyword-arg call (as ComfyUI execution.py invokes) both apply CAS exactly once
-            (out_pos,) = nodes.VAEDecode().decode(h3_vae, samples)
-            (out_kw,) = nodes.VAEDecode().decode(vae=h3_vae, samples=samples)
+            # Positional call and keyword-arg call (as ComfyUI execution.py invokes) both apply CAS exactly once in place
+            with mock.patch.object(torch, "empty_like", side_effect=AssertionError("hook must sharpen in place")):
+                (out_pos,) = nodes.VAEDecode().decode(h3_vae, samples)
+                pos_buf = h3_vae.last_returned
+                (out_kw,) = nodes.VAEDecode().decode(vae=h3_vae, samples=samples)
+                kw_buf = h3_vae.last_returned
+            self.assertIs(out_pos, pos_buf)
+            self.assertEqual(out_pos.data_ptr(), pos_buf.data_ptr())
+            self.assertIs(out_kw, kw_buf)
+            self.assertEqual(out_kw.data_ptr(), kw_buf.data_ptr())
             for out in (out_pos, out_kw):
                 self.assertLess(float((out - single_ref).abs().max().item()), 1e-6)
                 self.assertGreater(float((out - double_ref).abs().max().item()), 1e-3)
@@ -776,7 +920,7 @@ class TestImageCASTransparentHook(unittest.TestCase):
             cas_mod.uninstall()
             self.assertIs(nodes.VAEDecode.decode, raw_dec)
             self.assertIs(nodes.VAEDecodeTiled.decode, raw_tiled)
-            (out_raw,) = nodes.VAEDecode().decode(h3_vae, samples)
+            (out_raw,) = nodes.VAEDecode().decode(h3_vae_raw, samples)
             self.assertIs(out_raw, edge)
 
     def test_vaedecode_tiled_non_h3_byte_unchanged_and_oom_fallback_once(self):
@@ -789,8 +933,8 @@ class TestImageCASTransparentHook(unittest.TestCase):
             pass
 
         audio_first_stage = object.__new__(_AudioVAEStub)
-        h3_vae = _make_h3_vae_stub(env, edge)
-        h3_oom_vae = _make_h3_vae_stub(env, edge, oom_fallback_to_tiled=True)
+        h3_vae = _make_h3_vae_stub(env, edge, fresh_copy=True)
+        h3_oom_vae = _make_h3_vae_stub(env, edge, oom_fallback_to_tiled=True, fresh_copy=True)
         non_h3_vaes = (
             ("dummy_obj", _make_other_vae_stub(edge, first_stage=object())),
             ("none_first_stage", _make_other_vae_stub(edge, first_stage=None)),
@@ -800,18 +944,22 @@ class TestImageCASTransparentHook(unittest.TestCase):
         with _clean_vae_hooks(env, cas_mod) as nodes:
             cas_mod.install()
 
-            # 1. VAEDecodeTiled on MiniMaxH3VideoVAE applies exact single CAS
-            (out_tiled,) = nodes.VAEDecodeTiled().decode(h3_vae, samples, tile_size=512)
+            # 1. VAEDecodeTiled on MiniMaxH3VideoVAE applies exact single CAS in place (reuses decoded buffer)
+            with mock.patch.object(torch, "empty_like", side_effect=AssertionError("hook must sharpen in place")):
+                (out_tiled,) = nodes.VAEDecodeTiled().decode(h3_vae, samples, tile_size=512)
+            self.assertIs(out_tiled, h3_vae.last_returned)
             self.assertLess(float((out_tiled - single_ref).abs().max().item()), 1e-6)
             self.assertGreater(float((out_tiled - edge).abs().max().item()), 1e-3)
 
             # 2. Non-H3 VAEs return exact original tensor object byte-unchanged on BOTH VAEDecode & VAEDecodeTiled
+            edge_snap = edge.clone()
             for tag, other_vae in non_h3_vaes:
                 with self.subTest(non_h3=tag):
                     (out_d,) = nodes.VAEDecode().decode(other_vae, samples)
                     (out_t,) = nodes.VAEDecodeTiled().decode(other_vae, samples, tile_size=512)
                     self.assertIs(out_d, edge)
                     self.assertIs(out_t, edge)
+                    self.assertTrue(torch.equal(edge, edge_snap))
 
             # 3. Internal VAE.decode -> decode_tiled OOM fallback applies CAS EXACTLY ONCE
             with mock.patch.object(cas_mod, "apply_image_cas", wraps=cas_mod.apply_image_cas) as cas_spy:
@@ -861,7 +1009,7 @@ class TestImageCASTransparentHook(unittest.TestCase):
         class _MarkedSolStub:
             _qf_is_minimax_h3_video_vae = True
 
-        marked_vae = _make_other_vae_stub(edge, first_stage=_MarkedSolStub())
+        marked_vae = _make_other_vae_stub(edge, first_stage=_MarkedSolStub(), fresh_copy=True)
         mock_vae = _make_other_vae_stub(edge, first_stage=mock.MagicMock())
         int_marker_vae = _make_other_vae_stub(
             edge, first_stage=types.SimpleNamespace(_qf_is_minimax_h3_video_vae=1)
@@ -895,6 +1043,7 @@ class TestImageCASTransparentHook(unittest.TestCase):
         ref_default = cas_mod.apply_image_cas(edge, strength=cas_mod.CAS_STRENGTH_DEFAULT)
         ref_050 = cas_mod.apply_image_cas(edge, strength=0.5)
         h3_vae = _make_h3_vae_stub(env, edge)
+        h3_vae_fresh = _make_h3_vae_stub(env, edge, fresh_copy=True)
         other_vae = _make_other_vae_stub(edge, first_stage=object())
 
         samples_plain = {"samples": torch.zeros(1, 24, 1, 2, 2)}
@@ -932,13 +1081,15 @@ class TestImageCASTransparentHook(unittest.TestCase):
 
                 # 3. Classic / plain samples apply post-decode sharpening at CAS_STRENGTH_DEFAULT
                 for s_dict in (samples_plain, samples_classic):
-                    (out_c,) = nodes.VAEDecode().decode(h3_vae, s_dict)
+                    (out_c,) = nodes.VAEDecode().decode(h3_vae_fresh, s_dict)
+                    self.assertIs(out_c, h3_vae_fresh.last_returned)
                     self.assertLess(float((out_c - ref_default).abs().max().item()), 1e-6)
                     self.assertGreater(float((out_c - edge).abs().max().item()), 1e-3)
 
             # 4. QUANTFUNC_H3_CAS_STRENGTH env override takes precedence over both default and qf_neural_upscaled
             with mock.patch.dict(os.environ, {"QUANTFUNC_H3_CAS_STRENGTH": "0.5"}, clear=False):
-                (out_ov,) = nodes.VAEDecode().decode(h3_vae, samples_neural)
+                (out_ov,) = nodes.VAEDecode().decode(h3_vae_fresh, samples_neural)
+                self.assertIs(out_ov, h3_vae_fresh.last_returned)
                 self.assertLess(float((out_ov - ref_050).abs().max().item()), 1e-6)
                 self.assertGreater(float((out_ov - edge).abs().max().item()), 1e-3)
 
@@ -1008,6 +1159,13 @@ class TestImageCASNegative(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     cas_mod.validate_cas_images(good_img, chunk_frames=bad_c)
 
+        # Negative 1: non-bool in_place must raise ValueError at both strength=0.25 and strength=0.0
+        for bad_ip in (1, 0, "true", "false", None, [True]):
+            for s in (0.25, 0.0):
+                with self.subTest(bad_in_place=bad_ip, strength=s):
+                    with self.assertRaisesRegex(ValueError, "in_place"):
+                        cas_mod.apply_image_cas(good_img, strength=s, in_place=bad_ip)
+
     def test_degraded_import_without_torch_or_comfy(self):
         child_code = (
             "import importlib.util, sys\n"
@@ -1073,8 +1231,8 @@ class TestImageCASMutations(unittest.TestCase):
             ),
             (
                 "m14_skip_apply_image_cas_on_neural_upscaled",
-                "                strength = _resolve_hook_cas_strength(samples)\n                sharpened = apply_image_cas(imgs, strength=strength)",
-                "                strength = _resolve_hook_cas_strength(samples)\n                if strength == 0.0:\n                    return res\n                sharpened = apply_image_cas(imgs, strength=strength)",
+                "                strength = _resolve_hook_cas_strength(samples)\n                sharpened = apply_image_cas(imgs, strength=strength, in_place=True)",
+                "                strength = _resolve_hook_cas_strength(samples)\n                if strength == 0.0:\n                    return res\n                sharpened = apply_image_cas(imgs, strength=strength, in_place=True)",
                 TestImageCASTransparentHook,
                 "test_neural_upscaled_skip_preserves_nan_guard_and_env_override",
                 AssertionError,
@@ -1253,6 +1411,62 @@ class TestImageCASMutations(unittest.TestCase):
                 '    if bool(getattr(first_stage, "_qf_is_minimax_h3_video_vae", False)):',
                 TestImageCASTransparentHook,
                 "test_qf_marker_triggers_cas_and_magicmock_never_false_triggers",
+                AssertionError,
+            ),
+            (
+                "drop_inplace_bool_check",
+                '    if not isinstance(in_place, bool):\n        raise ValueError(f"qf_image_cas: in_place must be a bool, got {in_place!r}")',
+                "    pass",
+                TestImageCASNegative,
+                "test_invalid_images_strength_and_chunks_rejected",
+                AssertionError,
+            ),
+            (
+                "drop_inplace_buffer_reuse",
+                "    out = images if (in_place and _is_safe_inplace_target(images)) else torch.empty_like(images)",
+                "    out = torch.empty_like(images)",
+                TestImageCASCore,
+                "test_inplace_contiguous_planar_default_and_unsafe_fallbacks",
+                AssertionError,
+            ),
+            (
+                "drop_inplace_overlap_check",
+                "        if next_stride < prev_stride * prev_size:\n            return False",
+                "        pass",
+                TestImageCASCore,
+                "test_inplace_contiguous_planar_default_and_unsafe_fallbacks",
+                AssertionError,
+            ),
+            (
+                "drop_inplace_zero_stride_check",
+                "            if stride <= 0:\n                return False",
+                "            pass",
+                TestImageCASCore,
+                "test_inplace_contiguous_planar_default_and_unsafe_fallbacks",
+                (AssertionError, RuntimeError),
+            ),
+            (
+                "drop_inplace_requires_grad_check",
+                '    if getattr(tensor, "requires_grad", False):\n        return False',
+                "    pass",
+                TestImageCASCore,
+                "test_inplace_contiguous_planar_default_and_unsafe_fallbacks",
+                (AssertionError, RuntimeError),
+            ),
+            (
+                "drop_inplace_inference_mode_check",
+                "    if tensor.is_inference() and not torch.is_inference_mode_enabled():\n        return False",
+                "    pass",
+                TestImageCASCore,
+                "test_inplace_contiguous_planar_default_and_unsafe_fallbacks",
+                (AssertionError, RuntimeError),
+            ),
+            (
+                "drop_hook_inplace_true",
+                "                sharpened = apply_image_cas(imgs, strength=strength, in_place=True)",
+                "                sharpened = apply_image_cas(imgs, strength=strength, in_place=False)",
+                TestImageCASTransparentHook,
+                "test_install_idempotency_signature_and_uninstall_restore",
                 AssertionError,
             ),
         ]

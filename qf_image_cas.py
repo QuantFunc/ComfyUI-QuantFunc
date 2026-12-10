@@ -226,8 +226,40 @@ def _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod)
     return res
 
 
-def apply_image_cas(images, strength=CAS_STRENGTH_DEFAULT, chunk_frames=None):
-    """Apply chunked post-decode contrast-adaptive sharpening to ComfyUI [B, H, W, 3] images."""
+def _is_safe_inplace_target(tensor):
+    """Return True iff tensor is safe to overwrite in place without aliasing or autograd errors."""
+    if getattr(tensor, "requires_grad", False):
+        return False
+    import torch  # noqa: PLC0415
+
+    if tensor.is_inference() and not torch.is_inference_mode_enabled():
+        return False
+    dims = []
+    for size, stride in zip(tensor.shape, tensor.stride()):
+        if size > 1:
+            if stride <= 0:
+                return False
+            dims.append((int(stride), int(size)))
+    dims.sort()
+    for i in range(1, len(dims)):
+        prev_stride, prev_size = dims[i - 1]
+        next_stride, _ = dims[i]
+        if next_stride < prev_stride * prev_size:
+            return False
+    return True
+
+
+def apply_image_cas(images, strength=CAS_STRENGTH_DEFAULT, chunk_frames=None, in_place=False):
+    """Apply chunked post-decode contrast-adaptive sharpening to ComfyUI [B, H, W, 3] images.
+
+    By default (in_place=False), input images is never modified and a fresh output tensor is
+    allocated. When in_place=True, safe non-overlapping tensors without autograd tracking are
+    overwritten in place to avoid doubling peak host RAM/VRAM; unsafe aliases or autograd
+    tensors automatically fall back to a fresh allocation. If a later chunk raises mid-pass
+    (e.g., NaN/Inf validation), earlier chunks may already have been written in place.
+    """
+    if not isinstance(in_place, bool):
+        raise ValueError(f"qf_image_cas: in_place must be a bool, got {in_place!r}")
     s = validate_cas_strength(strength)
     if s == 0.0:
         validate_cas_images(images, chunk_frames=chunk_frames)
@@ -243,7 +275,7 @@ def apply_image_cas(images, strength=CAS_STRENGTH_DEFAULT, chunk_frames=None):
     cpu_dev = torch.device("cpu")
     adaptive = chunk_frames is None
     cur_chunk = _plan_cas_chunk_frames(images, compute_dev) if adaptive else chunk_frames
-    out = torch.empty_like(images)
+    out = images if (in_place and _is_safe_inplace_target(images)) else torch.empty_like(images)
     prev_active = getattr(_CAS_DEFERRED_FINITE, "active", False)
     prev_fin = getattr(_CAS_DEFERRED_FINITE, "gpu_all_finite", None)
     _CAS_DEFERRED_FINITE.active = True
@@ -339,7 +371,7 @@ def _wrap_vae_decode(orig):
                 and imgs.shape[3] == 3
             ):
                 strength = _resolve_hook_cas_strength(samples)
-                sharpened = apply_image_cas(imgs, strength=strength)
+                sharpened = apply_image_cas(imgs, strength=strength, in_place=True)
                 return (sharpened,) + res[1:]
         return res
 
