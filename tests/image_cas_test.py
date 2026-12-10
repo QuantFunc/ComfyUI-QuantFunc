@@ -439,12 +439,12 @@ class TestImageCASCore(unittest.TestCase):
         orig_chunk = cas_mod._cas_chunk
         attempts = []
 
-        def oom_above_2(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod):
+        def oom_above_2(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod, dst=None):
             attempts.append(int(chunk.shape[0]))
             if compute_dev is fake_cuda and int(chunk.shape[0]) > 2:
                 raise mm.OOM_EXCEPTION("CUDA OOM")
             actual_dev = torch.device("cpu") if compute_dev is fake_cuda else compute_dev
-            return orig_chunk(chunk, s, actual_dev, orig_device, orig_dtype, torch_mod, F_mod)
+            return orig_chunk(chunk, s, actual_dev, orig_device, orig_dtype, torch_mod, F_mod, dst=dst)
 
         with (
             mock.patch.object(mm, "get_torch_device", return_value=fake_cuda),
@@ -491,10 +491,10 @@ class TestImageCASGpuOffloadAndOOM(unittest.TestCase):
         orig_chunk = cas_mod._cas_chunk
         seen_devs = []
 
-        def fake_gpu_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod):
+        def fake_gpu_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod, dst=None):
             seen_devs.append(getattr(compute_dev, "type", "cpu"))
             actual_dev = torch.device("cpu") if compute_dev is fake_cuda else compute_dev
-            return orig_chunk(chunk, s, actual_dev, orig_device, orig_dtype, torch_mod, F_mod)
+            return orig_chunk(chunk, s, actual_dev, orig_device, orig_dtype, torch_mod, F_mod, dst=dst)
 
         with (
             mock.patch.object(mm, "get_torch_device", return_value=fake_cuda),
@@ -521,7 +521,7 @@ class TestImageCASGpuOffloadAndOOM(unittest.TestCase):
                 sentinel_alive_at_empty = []
                 sentinel_holder = [None]
 
-                def oom_on_second_gpu_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod, factory=make_oom_exc):
+                def oom_on_second_gpu_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod, dst=None, factory=make_oom_exc):
                     dtype_tag = getattr(compute_dev, "type", "cpu")
                     chunk_devs.append(dtype_tag)
                     if compute_dev is fake_cuda and len(chunk_devs) == 2:
@@ -529,7 +529,7 @@ class TestImageCASGpuOffloadAndOOM(unittest.TestCase):
                         sentinel_holder[0] = weakref.ref(local_buf)
                         raise factory()
                     actual_dev = torch.device("cpu") if compute_dev is fake_cuda else compute_dev
-                    return orig_chunk(chunk, s, actual_dev, orig_device, orig_dtype, torch_mod, F_mod)
+                    return orig_chunk(chunk, s, actual_dev, orig_device, orig_dtype, torch_mod, F_mod, dst=dst)
 
                 def spy_soft_empty():
                     soft_empty_calls.append(1)
@@ -554,12 +554,12 @@ class TestImageCASGpuOffloadAndOOM(unittest.TestCase):
         non_oom_devs = []
         non_oom_empty = []
 
-        def non_oom_gpu_only(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod):
+        def non_oom_gpu_only(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod, dst=None):
             dev_type = getattr(compute_dev, "type", "cpu")
             non_oom_devs.append(dev_type)
             if dev_type != "cpu":
                 raise RuntimeError("illegal memory access")
-            return orig_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod)
+            return orig_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod, dst=dst)
 
         with (
             mock.patch.object(mm, "get_torch_device", return_value=fake_cuda),
@@ -575,11 +575,11 @@ class TestImageCASGpuOffloadAndOOM(unittest.TestCase):
         cpu_oom_calls = []
         cpu_oom_empty = []
 
-        def cpu_oom_first_call_only(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod):
+        def cpu_oom_first_call_only(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod, dst=None):
             cpu_oom_calls.append(getattr(compute_dev, "type", "cpu"))
             if len(cpu_oom_calls) == 1:
                 raise RuntimeError("out of memory")
-            return orig_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod)
+            return orig_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod, dst=dst)
 
         with (
             mock.patch.object(mm, "get_torch_device", return_value=torch.device("cpu")),
@@ -709,7 +709,7 @@ class TestImageCASGpuOffloadAndOOM(unittest.TestCase):
         alive_at_empty = []
         holder = [None]
 
-        def oom_above_2(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod):
+        def oom_above_2(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod, dst=None):
             dev_tag = getattr(compute_dev, "type", "cpu")
             attempts.append((int(chunk.shape[0]), dev_tag))
             if compute_dev is fake_cuda and int(chunk.shape[0]) > 2:
@@ -717,7 +717,7 @@ class TestImageCASGpuOffloadAndOOM(unittest.TestCase):
                 holder[0] = weakref.ref(buf)
                 raise mm.OOM_EXCEPTION("CUDA OOM on large batch")
             actual_dev = torch.device("cpu") if compute_dev is fake_cuda else compute_dev
-            return orig_chunk(chunk, s, actual_dev, orig_device, orig_dtype, torch_mod, F_mod)
+            return orig_chunk(chunk, s, actual_dev, orig_device, orig_dtype, torch_mod, F_mod, dst=dst)
 
         def spy_empty():
             empty_calls.append(1)
@@ -744,14 +744,14 @@ class TestImageCASGpuOffloadAndOOM(unittest.TestCase):
         alive_at_empty.clear()
         holder[0] = None
 
-        def oom_all_cuda(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod):
+        def oom_all_cuda(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod, dst=None):
             dev_tag = getattr(compute_dev, "type", "cpu")
             attempts.append((int(chunk.shape[0]), dev_tag))
             if compute_dev is fake_cuda:
                 buf = _FrameLocalSentinel()
                 holder[0] = weakref.ref(buf)
                 raise RuntimeError("CUDA out of memory")
-            return orig_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod)
+            return orig_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod, dst=dst)
 
         with (
             mock.patch.object(mm, "get_torch_device", return_value=fake_cuda),
@@ -859,6 +859,167 @@ class TestImageCASGpuOffloadAndOOM(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, "NaN or Inf"):
                 cas_mod.validate_cas_images(img5_nan, chunk_frames=None)
+
+    def test_cpu_staging_cap_and_d2h_subsliced_copy(self):
+        env = _get_comfy_env()
+        mm = env["mm"]
+        fake_cuda = types.SimpleNamespace(type="cuda")
+        cpu_dev = torch.device("cpu")
+
+        # Positive 1: High free VRAM + CPU video tensor is capped by _CAS_CPU_STAGE_MAX_BYTES (32 MiB),
+        # while an identical CUDA-resident tensor keeps full VRAM-planned batching.
+        def _fake_tensor_meta(shape, dev, elem_bytes):
+            return types.SimpleNamespace(shape=shape, device=dev, element_size=lambda b=elem_bytes: b)
+
+        cpu_480p = _fake_tensor_meta((124, 480, 768, 3), cpu_dev, 4)
+        cuda_480p = _fake_tensor_meta((124, 480, 768, 3), fake_cuda, 4)
+        cpu_768p = _fake_tensor_meta((124, 768, 1280, 3), cpu_dev, 4)
+        cpu_1080p = _fake_tensor_meta((124, 1080, 1920, 3), cpu_dev, 4)
+        cpu_4k = _fake_tensor_meta((124, 2160, 3840, 3), cpu_dev, 4)
+        with mock.patch.object(mm, "get_free_memory", return_value=8 * (1 << 30)):
+            cap_cpu_480p = cas_mod._plan_cas_chunk_frames(cpu_480p, fake_cuda)
+            cap_cuda_480p = cas_mod._plan_cas_chunk_frames(cuda_480p, fake_cuda)
+        frame_bytes_480p = 480 * 768 * 3 * 4
+        expected_cpu_480p = cas_mod._CAS_CPU_STAGE_MAX_BYTES // frame_bytes_480p
+        self.assertEqual(cap_cpu_480p, expected_cpu_480p)
+        self.assertLess(cap_cpu_480p, 124)
+        self.assertLessEqual(cap_cpu_480p * frame_bytes_480p, cas_mod._CAS_CPU_STAGE_MAX_BYTES)
+        self.assertEqual(cap_cuda_480p, 124)
+
+        with mock.patch.object(mm, "get_free_memory", return_value=12 * (1 << 30)):
+            self.assertEqual(cas_mod._plan_cas_chunk_frames(cpu_768p, fake_cuda), 2)
+            self.assertEqual(cas_mod._plan_cas_chunk_frames(cpu_1080p, fake_cuda), 1)
+            self.assertEqual(cas_mod._plan_cas_chunk_frames(cpu_4k, fake_cuda), 1)
+
+        # Positive 2: in_place=True on planar non-contiguous CPU video with simulated GPU compute
+        # and explicit large chunk_frames=10 writes back in <= stage_budget sub-slices via dst[i:j].copy_
+        # without ever allocating a full-chunk x.to(device=cpu) buffer or torch.empty_like.
+        orig_to = torch.Tensor.to
+        orig_copy = torch.Tensor.copy_
+
+        for dtype in (torch.float32, torch.float16):
+            with self.subTest(dtype=dtype):
+                raw_5d = torch.rand(1, 3, 10, 64, 64, dtype=dtype)
+                planar_ref_in = raw_5d.clone().movedim(1, -1).reshape(10, 64, 64, 3)
+                planar_in = raw_5d.movedim(1, -1).reshape(10, 64, 64, 3)
+                self.assertFalse(planar_in.is_contiguous())
+                ref_out = cas_mod.apply_image_cas(planar_ref_in, strength=0.25, chunk_frames=2, in_place=False)
+
+                frame_bytes = 64 * 64 * 3 * planar_in.element_size()
+                stage_budget = 3 * frame_bytes
+                d2h_to_calls = []
+                copy_slices = []
+                copy_bytes = []
+
+                def sim_to(self_t, *args, **kwargs):
+                    dev_arg = kwargs.get("device") if "device" in kwargs else (args[0] if args else None)
+                    if dev_arg is fake_cuda:
+                        if "device" in kwargs:
+                            kwargs = dict(kwargs, device=cpu_dev)
+                        else:
+                            args = (cpu_dev,) + args[1:]
+                    elif isinstance(dev_arg, torch.device) and dev_arg.type == "cpu":
+                        d2h_to_calls.append(tuple(self_t.shape))
+                    return orig_to(self_t, *args, **kwargs)
+
+                def spy_copy(self_t, src, *args, **kwargs):
+                    copy_slices.append(int(src.shape[0]))
+                    copy_bytes.append(int(src.numel()) * int(self_t.element_size()))
+                    return orig_copy(self_t, src, *args, **kwargs)
+
+                ptr_in = planar_in.data_ptr()
+                with (
+                    mock.patch.object(cas_mod, "_CAS_CPU_STAGE_MAX_BYTES", stage_budget),
+                    mock.patch.object(mm, "get_torch_device", return_value=fake_cuda),
+                    mock.patch.object(torch.Tensor, "to", sim_to),
+                    mock.patch.object(torch.Tensor, "copy_", spy_copy),
+                    mock.patch.object(torch, "empty_like", side_effect=AssertionError("empty_like must not be called")),
+                ):
+                    out_p = cas_mod.apply_image_cas(planar_in, strength=0.25, chunk_frames=10, in_place=True)
+
+                self.assertIs(out_p, planar_in)
+                self.assertEqual(out_p.data_ptr(), ptr_in)
+                self.assertEqual(d2h_to_calls, [], "dst write-back must not allocate full-chunk x.to(device=cpu)")
+                self.assertEqual(copy_slices, [3, 3, 3, 1])
+                self.assertTrue(all(b <= stage_budget for b in copy_bytes))
+                self.assertTrue(torch.equal(out_p, ref_out))
+
+        # CPU->CPU direct dst.copy_ path (no sub-slicing split, zero full res .to(device=cpu))
+        cpu_buf = _make_edge_image(b=6, h=16, w=16)
+        cpu_ref = cas_mod.apply_image_cas(cpu_buf.clone(), strength=0.25, chunk_frames=6, in_place=False)
+        cpu_copy_slices = []
+
+        def spy_cpu_copy(self_t, src, *args, **kwargs):
+            cpu_copy_slices.append(int(src.shape[0]))
+            return orig_copy(self_t, src, *args, **kwargs)
+
+        with (
+            mock.patch.object(mm, "get_torch_device", return_value=cpu_dev),
+            mock.patch.object(torch.Tensor, "copy_", spy_cpu_copy),
+            mock.patch.object(torch, "empty_like", side_effect=AssertionError("empty_like must not be called")),
+        ):
+            out_cpu = cas_mod.apply_image_cas(cpu_buf, strength=0.25, chunk_frames=6, in_place=True)
+        self.assertIs(out_cpu, cpu_buf)
+        self.assertEqual(cpu_copy_slices, [6])
+        self.assertTrue(torch.equal(out_cpu, cpu_ref))
+
+        # Backward-compat direct _cas_chunk(..., dst=None) still returns sharpened tensor
+        direct_out = cas_mod._cas_chunk(
+            cpu_ref[:2], 0.25, cpu_dev, cpu_dev, torch.float32, torch, torch.nn.functional,
+        )
+        self.assertIsInstance(direct_out, torch.Tensor)
+        self.assertEqual(tuple(direct_out.shape), (2, 16, 16, 3))
+
+        # Negative: OOM halving before dst write leaves out intact + NaN/Inf still raises on dst write-back path
+        oom_src = _make_edge_image(b=8, h=12, w=12)
+        oom_ref = cas_mod.apply_image_cas(oom_src.clone(), strength=0.25, chunk_frames=2, in_place=False)
+        oom_buf = oom_src.clone()
+        oom_attempts = []
+
+        def sim_to_oom_above_2(self_t, *args, **kwargs):
+            dev_arg = kwargs.get("device") if "device" in kwargs else (args[0] if args else None)
+            if dev_arg is fake_cuda:
+                oom_attempts.append(int(self_t.shape[0]))
+                if int(self_t.shape[0]) > 2:
+                    raise mm.OOM_EXCEPTION("CUDA OOM during H2D")
+                if "device" in kwargs:
+                    kwargs = dict(kwargs, device=cpu_dev)
+                else:
+                    args = (cpu_dev,) + args[1:]
+            return orig_to(self_t, *args, **kwargs)
+
+        with (
+            mock.patch.object(mm, "get_torch_device", return_value=fake_cuda),
+            mock.patch.object(mm, "get_free_memory", return_value=12 * (1 << 30)),
+            mock.patch.object(mm, "soft_empty_cache"),
+            mock.patch.object(torch.Tensor, "to", sim_to_oom_above_2),
+            mock.patch.object(torch, "empty_like", side_effect=AssertionError("empty_like must not be called")),
+        ):
+            oom_out = cas_mod.apply_image_cas(oom_buf, strength=0.25, chunk_frames=None, in_place=True)
+        self.assertEqual(oom_attempts, [8, 4, 2, 2, 2, 2])
+        self.assertIs(oom_out, oom_buf)
+        self.assertTrue(torch.equal(oom_out, oom_ref))
+
+        for nonfin in (float("nan"), float("inf")):
+            bad_d2h = _make_edge_image(b=4, h=8, w=8)
+            bad_d2h[-1, 2, 3, 0] = nonfin
+
+            def sim_to_ok(self_t, *args, **kwargs):
+                dev_arg = kwargs.get("device") if "device" in kwargs else (args[0] if args else None)
+                if dev_arg is fake_cuda:
+                    if "device" in kwargs:
+                        kwargs = dict(kwargs, device=cpu_dev)
+                    else:
+                        args = (cpu_dev,) + args[1:]
+                return orig_to(self_t, *args, **kwargs)
+
+            with (
+                mock.patch.object(mm, "get_torch_device", return_value=fake_cuda),
+                mock.patch.object(mm, "get_free_memory", return_value=12 * (1 << 30)),
+                mock.patch.object(torch.Tensor, "to", sim_to_ok),
+            ):
+                with self.assertRaisesRegex(ValueError, "NaN or Inf"):
+                    cas_mod.apply_image_cas(bad_d2h, strength=0.25, chunk_frames=None, in_place=True)
 
 
 class TestImageCASTransparentHook(unittest.TestCase):
@@ -1351,8 +1512,8 @@ class TestImageCASMutations(unittest.TestCase):
             ),
             (
                 "soft_empty_inside_except",
-                "                        oom_fallback = True\n                if oom_halve:\n                    del chunk\n                    _soft_empty_cache()\n                    cur_chunk = max(1, cur_chunk // 2)\n                    continue\n                if oom_fallback:\n                    _soft_empty_cache()\n                    compute_dev = cpu_dev\n                    chunk_out = _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch, F)",
-                "                        _soft_empty_cache()\n                        compute_dev = cpu_dev\n                        chunk_out = _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch, F)",
+                "                        oom_fallback = True\n                if oom_halve:\n                    del chunk, dst\n                    _soft_empty_cache()\n                    cur_chunk = max(1, cur_chunk // 2)\n                    continue\n                if oom_fallback:\n                    _soft_empty_cache()\n                    compute_dev = cpu_dev\n                    _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch, F, dst=dst)",
+                "                        _soft_empty_cache()\n                        compute_dev = cpu_dev\n                        _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch, F, dst=dst)",
                 TestImageCASGpuOffloadAndOOM,
                 "test_compute_device_resolution_gpu_offload_and_oom_cpu_fallback",
                 AssertionError,
@@ -1467,6 +1628,30 @@ class TestImageCASMutations(unittest.TestCase):
                 "                sharpened = apply_image_cas(imgs, strength=strength, in_place=False)",
                 TestImageCASTransparentHook,
                 "test_install_idempotency_signature_and_uninstall_restore",
+                AssertionError,
+            ),
+            (
+                "drop_plan_cpu_stage_cap",
+                '    if getattr(images.device, "type", "cpu") == "cpu":',
+                "    if False:",
+                TestImageCASGpuOffloadAndOOM,
+                "test_cpu_staging_cap_and_d2h_subsliced_copy",
+                AssertionError,
+            ),
+            (
+                "drop_d2h_subslice_copy",
+                '        if getattr(orig_device, "type", "cpu") == "cpu" and getattr(compute_dev, "type", "cpu") != "cpu":',
+                "        if False:",
+                TestImageCASGpuOffloadAndOOM,
+                "test_cpu_staging_cap_and_d2h_subsliced_copy",
+                AssertionError,
+            ),
+            (
+                "drop_dst_direct_copy",
+                "    if dst is not None:",
+                "    if False:",
+                TestImageCASGpuOffloadAndOOM,
+                "test_cpu_staging_cap_and_d2h_subsliced_copy",
                 AssertionError,
             ),
         ]

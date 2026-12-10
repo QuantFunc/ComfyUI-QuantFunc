@@ -13,6 +13,7 @@ CAS_CHUNK_FRAMES = 2
 _CAS_VRAM_HEADROOM_MIN_BYTES = 384 * 1024 * 1024
 _CAS_VRAM_BUDGET_FRAC = 0.50
 _CAS_WORK_FP32_CHANNELS = 12
+_CAS_CPU_STAGE_MAX_BYTES = 32 * 1024 * 1024
 _CAS_PEAK = -0.125
 _CAS_EPS = 1e-6
 _CAS_LUMA_R = 0.2126
@@ -97,7 +98,13 @@ def _plan_cas_chunk_frames(images, compute_dev, work_channels=_CAS_WORK_FP32_CHA
     h, w = int(images.shape[1]), int(images.shape[2])
     per_frame_bytes = h * w * int(work_channels) * 4 + h * w * 3 * int(images.element_size()) * 2
     usable = max(0, free_bytes - _CAS_VRAM_HEADROOM_MIN_BYTES) * _CAS_VRAM_BUDGET_FRAC
-    return max(1, min(n, int(usable // max(1, per_frame_bytes))))
+    vram_cap = max(1, int(usable // max(1, per_frame_bytes)))
+    cap = min(n, vram_cap)
+    if getattr(images.device, "type", "cpu") == "cpu":
+        cpu_frame_bytes = max(1, h * w * 3 * int(images.element_size()))
+        cpu_cap = max(1, _CAS_CPU_STAGE_MAX_BYTES // cpu_frame_bytes)
+        cap = min(cap, cpu_cap)
+    return max(1, cap)
 
 
 def validate_cas_images(images, chunk_frames=None):
@@ -174,7 +181,7 @@ def _soft_empty_cache():
         pass
 
 
-def _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod):
+def _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod, dst=None):
     """Run finiteness validation and adaptive contrast sharpening on a frame chunk."""
     x = chunk.to(device=compute_dev, dtype=torch_mod.float32, copy=True)
     chunk_fin = torch_mod.isfinite(x).all()
@@ -221,6 +228,20 @@ def _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod)
     del p, c, u, d, l, r, gate, cas_y
     x.add_(delta_y).clamp_(0.0, 1.0)
     del delta_y
+    if dst is not None:
+        x_out = x.to(dtype=orig_dtype)
+        del x
+        if getattr(orig_device, "type", "cpu") == "cpu" and getattr(compute_dev, "type", "cpu") != "cpu":
+            frame_bytes = max(1, int(x_out.shape[1]) * int(x_out.shape[2]) * 3 * int(dst.element_size()))
+            sub_frames = max(1, _CAS_CPU_STAGE_MAX_BYTES // frame_bytes)
+            n_frames = int(x_out.shape[0])
+            for i in range(0, n_frames, sub_frames):
+                j = min(n_frames, i + sub_frames)
+                dst[i:j].copy_(x_out[i:j])
+        else:
+            dst.copy_(x_out)
+        del x_out
+        return None
     res = x.to(device=orig_device, dtype=orig_dtype)
     del x
     return res
@@ -286,10 +307,11 @@ def apply_image_cas(images, strength=CAS_STRENGTH_DEFAULT, chunk_frames=None, in
             while start < n:
                 end = min(n, start + cur_chunk)
                 chunk = images[start:end]
+                dst = out[start:end]
                 oom_halve = False
                 oom_fallback = False
                 try:
-                    chunk_out = _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch, F)
+                    _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch, F, dst=dst)
                 except Exception as exc:  # noqa: BLE001
                     if getattr(compute_dev, "type", "cpu") == "cpu" or not _is_oom_error(exc):
                         raise
@@ -298,16 +320,15 @@ def apply_image_cas(images, strength=CAS_STRENGTH_DEFAULT, chunk_frames=None, in
                     else:
                         oom_fallback = True
                 if oom_halve:
-                    del chunk
+                    del chunk, dst
                     _soft_empty_cache()
                     cur_chunk = max(1, cur_chunk // 2)
                     continue
                 if oom_fallback:
                     _soft_empty_cache()
                     compute_dev = cpu_dev
-                    chunk_out = _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch, F)
-                out[start:end] = chunk_out
-                del chunk_out, chunk
+                    _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch, F, dst=dst)
+                del chunk, dst
                 start = end
         gpu_all_finite = getattr(_CAS_DEFERRED_FINITE, "gpu_all_finite", None)
         if gpu_all_finite is not None and not bool(gpu_all_finite.item()):

@@ -127,6 +127,7 @@ ALLOWED = {
     ("qf_image_cas.py", "_CAS_VRAM_HEADROOM_MIN_BYTES"): "minimum VRAM headroom reserve before adaptive CAS batch sizing (host VRAM policy)",
     ("qf_image_cas.py", "_CAS_VRAM_BUDGET_FRAC"): "usable free-VRAM safety fraction for adaptive CAS batch planning (host VRAM policy)",
     ("qf_image_cas.py", "_CAS_WORK_FP32_CHANNELS"): "peak simultaneous FP32 scratch channel equivalents per pixel in post-decode sharpening (algorithmic memory bound)",
+    ("qf_image_cas.py", "_CAS_CPU_STAGE_MAX_BYTES"): "maximum host RAM staging budget per H2D/D2H CAS chunk transfer (host RAM policy)",
     ("qf_image_cas.py", "_CAS_PEAK"): "post-decode sharpening peak kernel coefficient (algorithm constant)",
     ("qf_image_cas.py", "_CAS_EPS"): "numerical stability floor in post-decode sharpening denominator (algorithm constant)",
     ("qf_h3_vae.py", "_MAX_SAFETENSORS_HEADER_BYTES"): "upper bound on safetensors JSON header read (input validation at trust boundary)",
