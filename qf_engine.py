@@ -319,6 +319,16 @@ _CANCEL_CB_LOCK = threading.Lock()
 _CANCEL_CB_REF = None
 _CANCEL_CB_FN = None
 _CANCEL_CB_ATEXIT_REGISTERED = False
+
+_LOAD_PROGRESS_CB_TYPE = ctypes.CFUNCTYPE(
+    None, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_char_p, ctypes.c_void_p
+)
+_LOAD_PROGRESS_CB_LOCK = threading.Lock()
+_LOAD_PROGRESS_CB_REF = None
+_LOAD_PROGRESS_CB_FN = None
+_LOAD_PROGRESS_CB_ATEXIT_REGISTERED = False
+_LOAD_PROGRESS_TLS = threading.local()
+_LOAD_PROGRESS_TOTAL = 100
 _ENV_HOST_RESERVED_VRAM_MB = "QF_HOST_RESERVED_VRAM_MB"
 _ENV_WDDM_SIMULATE = "QF_WDDM_SIMULATE"
 _ENV_SAFETY_MARGIN_MB = "QF_SAFETY_MARGIN_MB"
@@ -479,6 +489,146 @@ def _register_cancel_cb(lib):
         return True
 
 
+def _progress_stack():
+    stack = getattr(_LOAD_PROGRESS_TLS, "stack", None)
+    if stack is None:
+        stack = []
+        _LOAD_PROGRESS_TLS.stack = stack
+    return stack
+
+
+def _make_load_progress_bar():
+    _sys = sys
+    if _sys is None or _sys.is_finalizing():
+        return None
+    cu = _sys.modules.get("comfy.utils")
+    if cu is None and "comfy.utils" not in _sys.modules:
+        comfy_pkg = _sys.modules.get("comfy")
+        cu = getattr(comfy_pkg, "utils", None) if comfy_pkg is not None else None
+        if cu is None:
+            try:
+                import comfy.utils as cu  # noqa: PLC0415
+            except Exception:  # noqa: BLE001
+                cu = None
+    pb_cls = getattr(cu, "ProgressBar", None) if cu is not None else None
+    if not callable(pb_cls):
+        return None
+    try:
+        return pb_cls(_LOAD_PROGRESS_TOTAL)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+class _LoadProgressSink:
+    """Per-thread scope pushing a lazy ComfyUI ProgressBar onto _LOAD_PROGRESS_TLS."""
+
+    def __init__(self):
+        self._bar = None
+        self._last_pct = -1
+
+    def __enter__(self):
+        self._bar = _make_load_progress_bar()
+        _progress_stack().append(self)
+        return self
+
+    def __exit__(self, _exc_type, _exc_val, _exc_tb):
+        stack = _progress_stack()
+        if stack and stack[-1] is self:
+            stack.pop()
+        elif self in stack:
+            stack.remove(self)
+
+    def update(self, current, total, _stage=None):
+        _sys = sys
+        if _sys is None or _sys.is_finalizing():
+            return
+        if self._bar is None:
+            return
+        try:
+            cur = int(current)
+            tot = int(total)
+        except (TypeError, ValueError):
+            return
+        if tot <= 0:
+            return
+        if cur <= 0:
+            pct = 0
+        elif cur >= tot:
+            pct = _LOAD_PROGRESS_TOTAL
+        else:
+            pct = (cur * _LOAD_PROGRESS_TOTAL) // tot
+        if pct <= self._last_pct:
+            return
+        self._last_pct = pct
+        upd = getattr(self._bar, "update_absolute", None)
+        if callable(upd):
+            try:
+                upd(pct)
+            except BaseException:  # noqa: BLE001
+                pass
+
+
+def _load_progress_trampoline(current, total, stage, _user_data):
+    """Load progress callback invoked by the C engine; never raises into C."""
+    try:
+        _sys = sys
+        if _sys is None or _sys.is_finalizing():
+            return
+        stack = getattr(_LOAD_PROGRESS_TLS, "stack", None)
+        if not stack:
+            return
+        sink = stack[-1]
+        if sink is not None:
+            sink.update(current, total, stage)
+    except BaseException:  # noqa: BLE001
+        pass
+
+
+def _unregister_load_progress_cb():
+    """Unregister load progress callback so C++ drains in-flight calls before dropping trampoline ref."""
+    global _LOAD_PROGRESS_CB_REF, _LOAD_PROGRESS_CB_FN
+    _sys = sys
+    if _sys is None or _sys.is_finalizing():
+        return
+    with _LOAD_PROGRESS_CB_LOCK:
+        fn = _LOAD_PROGRESS_CB_FN
+        _LOAD_PROGRESS_CB_FN = None
+        if fn is not None:
+            try:
+                fn(None, None)
+            except BaseException:  # noqa: BLE001
+                pass
+        _LOAD_PROGRESS_CB_REF = None
+
+
+def _register_load_progress_cb(lib):
+    """Optionally probe and register qf_set_load_progress_cb (compatible with 25..52-symbol engines)."""
+    global _LOAD_PROGRESS_CB_REF, _LOAD_PROGRESS_CB_FN, _LOAD_PROGRESS_CB_ATEXIT_REGISTERED
+    fn = getattr(lib, "qf_set_load_progress_cb", None)
+    if fn is None or not callable(fn):
+        return False
+    try:
+        fn.restype = ctypes.c_int
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    except (AttributeError, TypeError):
+        pass
+    with _LOAD_PROGRESS_CB_LOCK:
+        if _LOAD_PROGRESS_CB_REF is None:
+            _LOAD_PROGRESS_CB_REF = _LOAD_PROGRESS_CB_TYPE(_load_progress_trampoline)
+        cb = _LOAD_PROGRESS_CB_REF
+        try:
+            st = fn(cb, None)
+        except Exception:  # noqa: BLE001
+            return False
+        if st is not None and st != QF_OK:
+            return False
+        _LOAD_PROGRESS_CB_FN = fn
+        if not _LOAD_PROGRESS_CB_ATEXIT_REGISTERED:
+            atexit.register(_unregister_load_progress_cb)
+            _LOAD_PROGRESS_CB_ATEXIT_REGISTERED = True
+        return True
+
+
 def _sync_host_reserved_vram_env():
     """Propagate ComfyUI extra_reserved_memory() to QF_HOST_RESERVED_VRAM_MB unless already user-set."""
     if os.environ.get(_ENV_HOST_RESERVED_VRAM_MB, "").strip():
@@ -557,6 +707,7 @@ def _bind(lib):
         fn.argtypes = argtypes
     _register_host_oom_reclaim_cb(lib)
     _register_cancel_cb(lib)
+    _register_load_progress_cb(lib)
     _bind_optional_vae(lib)
     return lib
 
@@ -2266,7 +2417,8 @@ def create_transformer(lib, *, create_params=None, **create_kwargs):
     _refuse_session_knobs_in_create(p.config_json)
     _sync_host_reserved_vram_env()
     handle = ctypes.c_void_p()
-    st = lib.qf_xfm_create(ctypes.byref(p), ctypes.byref(handle))
+    with _LoadProgressSink():
+        st = lib.qf_xfm_create(ctypes.byref(p), ctypes.byref(handle))
     if st != QF_OK or not handle:
         detail = last_err(lib)
         if st == QF_ERR_AUTH:
@@ -2742,7 +2894,8 @@ class QFVaeEngineHandle:
             except Exception:  # noqa: BLE001
                 cold = None
         handle = ctypes.c_void_p()
-        st = lib.qf_vae_create(ctypes.byref(p), ctypes.byref(handle))
+        with _LoadProgressSink():
+            st = lib.qf_vae_create(ctypes.byref(p), ctypes.byref(handle))
         if st == QF_ERR_UNSUPPORTED:
             raise QFVaeUnsupportedError(
                 f"QuantFunc PC Engine native VAE unsupported for this configuration or checkpoint: {last_err(lib)}"

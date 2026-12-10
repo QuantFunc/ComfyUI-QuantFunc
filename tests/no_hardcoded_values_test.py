@@ -43,6 +43,9 @@ ALLOWED = {
     ("__init__.py", "_OS_PREFETCH_RAM_RESERVE_BYTES"): "host RAM headroom guard before OS page-cache prefetch (host memory policy)",
     ("__init__.py", "_OS_PREFETCH_CHUNK_BYTES"): "per-read chunk size for host OS page-cache prefetch (host I/O policy)",
     ("__init__.py", "_OS_PREFETCH_THREADS"): "worker thread count for host OS page-cache prefetch (host I/O policy)",
+    ("__init__.py", "_SYSFS_MAX_DEPTH"): "maximum recursion depth when walking Linux sysfs slave device links (host I/O policy)",
+    ("__init__.py", "_SYSFS_READ_MAX_BYTES"): "upper bound on bytes read from a sysfs rotational flag file (input validation)",
+    ("__init__.py", "_SYSFS_ROTA_CACHE_MAX_ENTRIES"): "bounded cache capacity for Linux sysfs rotational device lookups (host I/O policy)",
     ("qf_api_key.py", "_REF_HEX"): "length of the reference token this process issues (its own format)",
     ("qf_api_key.py", "_MAX_FIELD"): "upper bound on the POSTed field (input validation at a trust boundary)",
     **{("qf_capi.py", n): _ABI for n in (
@@ -72,6 +75,7 @@ ALLOWED = {
     ("qf_engine.py", "_ENGINE_VERIFY_SCHEMA_MAX"): "newest verify.json schema this plugin reads",
     ("qf_engine.py", "_ENGINE_HTTP_TIMEOUT_S"): "network timeout of the engine download",
     ("qf_engine.py", "_ENGINE_DEVICE"): "placeholder only: start_engine_install sets it to ComfyUI's device",
+    ("qf_engine.py", "_LOAD_PROGRESS_TOTAL"): "percentage scale upper bound (100) for ComfyUI ProgressBar updates (UI policy)",
     ("qf_engine.py", "_WDDM_MARGIN_1GIB_BYTES"): "small-VRAM threshold for engine WDDM safety margin policy (host/VRAM policy)",
     ("qf_engine.py", "_WDDM_MARGIN_4GIB_BYTES"): "4 GiB tier threshold for engine WDDM safety margin policy (host/VRAM policy)",
     ("qf_engine.py", "_WDDM_MARGIN_MIN_BYTES"): "minimum 1024 MiB WDDM safety margin on >=4 GiB GPUs (host/VRAM policy)",
@@ -200,6 +204,16 @@ ALLOWED = {
     ("qf_cond_select.py", "DIAMOND_SMALL"): "full-resolution small diamond block-matching pattern (SDK parity)",
     ("qf_cond_select.py", "MINIMAX_H3_TEMPORAL_GRID"): "MiniMax-H3 latent temporal compression stride and GOP reset period (4, 17)",
     ("qf_cond_select.py", "dense_tail_steps"): "ConditionSelectConfig dataclass default: zero tail full-reference steps (static)",
+    ("qf_cond_select.py", "_COND_SELECT_CACHE_MAX_ENTRIES"): "bounded LRU cache capacity for computed condition selection masks (host memory policy)",
+    ("qf_cond_select.py", "_SLICE_BUDGET_BYTES"): "maximum byte budget per slice when chunking pixel tensors for digest or luma conversion (host memory policy)",
+    ("qf_cond_select.py", "_DIGEST_DIRECT_MAX_BYTES"): "payload threshold below which content hashing runs directly before chunked thread-pool CRC32 (host CPU policy)",
+    ("qf_cond_select.py", "_HOST_POOL_MAX_WORKERS"): "maximum worker thread count for host CPU content hashing and macroblock estimation (host CPU policy)",
+    ("qf_cond_select.py", "_MB_GPU_MIN_FREE_VRAM_BYTES"): "minimum free VRAM headroom required before GPU macroblock selection instead of CPU fallback (host VRAM policy)",
+    ("qf_cond_select.py", "_MB_GPU_VRAM_BUDGET_CAP_BYTES"): "upper cap on dynamic VRAM scratch budget for GPU macroblock chunk sizing (host VRAM policy)",
+    ("qf_cond_select.py", "_MB_GPU_VRAM_HARD_CAP_BYTES"): "hard per-frame working VRAM limit above which macroblock selection falls back to CPU (host VRAM policy)",
+    ("qf_cond_select.py", "_MB_GPU_VRAM_FREE_FRAC"): "usable free-VRAM safety fraction for GPU macroblock chunk sizing (host VRAM policy)",
+    ("qf_cond_select.py", "_MB_GPU_FRAME_WORK_MULTIPLIER"): "peak scratch memory multiplier per frame in GPU macroblock analysis (host VRAM policy)",
+    ("qf_cond_select.py", "_MB_GPU_DCT_MICROBATCH_BLOCKS"): "micro-batch block count for bounded-VRAM 8x8 DCT energy computation (host VRAM policy)",
 }
 
 

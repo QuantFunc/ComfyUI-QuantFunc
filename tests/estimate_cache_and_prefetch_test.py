@@ -550,6 +550,7 @@ class OsPageCachePrefetchTests(unittest.TestCase):
 
             import torch
             with mock.patch.object(plugin, "_linux_mem_available_bytes", return_value=64 * 1024 ** 3), \
+                 mock.patch.object(plugin, "_is_linux_rotational_path", return_value=False), \
                  mock.patch.object(os, "pread", side_effect=spy_pread), \
                  mock.patch.object(os, "posix_fadvise", side_effect=spy_fadv), \
                  mock.patch.object(torch.cuda, "is_available", side_effect=AssertionError("prefetch must not touch CUDA")):
@@ -587,6 +588,7 @@ class OsPageCachePrefetchTests(unittest.TestCase):
             return orig_pread(fd, length, offset)
 
         with mock.patch.object(plugin, "_linux_mem_available_bytes", return_value=64 * 1024 ** 3), \
+             mock.patch.object(plugin, "_is_linux_rotational_path", return_value=False), \
              mock.patch.object(os, "pread", side_effect=gated_pread):
             ok1 = plugin._start_os_pagecache_prefetch(
                 str(self.medium), min_bytes=64 * 1024, ram_reserve_bytes=1024, chunk_bytes=16 * 1024, num_threads=4)
@@ -629,6 +631,7 @@ class OsPageCachePrefetchTests(unittest.TestCase):
             "assert isinstance(mod._ESTIMATE_CACHE, dict)\n"
             "assert callable(mod._start_os_pagecache_prefetch)\n"
             "assert callable(mod._cancel_os_pagecache_prefetch)\n"
+            "assert callable(mod._is_linux_rotational_path)\n"
             "assert callable(mod._linux_mem_available_bytes)\n"
             "print('IMPORT_OK_FALSE_PASS')\n"
         )
@@ -733,6 +736,7 @@ class OsPageCachePrefetchTests(unittest.TestCase):
                 cancel_done.set()
 
         with mock.patch.object(plugin, "_linux_mem_available_bytes", return_value=64 * 1024 ** 3), \
+             mock.patch.object(plugin, "_is_linux_rotational_path", return_value=False), \
              mock.patch.object(os, "open", side_effect=spy_open), \
              mock.patch.object(os, "close", side_effect=spy_close), \
              mock.patch.object(os, "pread", side_effect=gated_pread), \
@@ -784,6 +788,7 @@ class OsPageCachePrefetchTests(unittest.TestCase):
                     round_errors.append(exc)
 
             with mock.patch.object(plugin, "_linux_mem_available_bytes", return_value=64 * 1024 ** 3), \
+                 mock.patch.object(plugin, "_is_linux_rotational_path", return_value=False), \
                  mock.patch.object(os, "open", side_effect=spy_open), \
                  mock.patch.object(os, "close", side_effect=spy_close):
                 t_a = threading.Thread(target=run_start)
@@ -842,6 +847,7 @@ class OsPageCachePrefetchTests(unittest.TestCase):
             return orig_start(thread_self)
 
         with mock.patch.object(plugin, "_linux_mem_available_bytes", return_value=64 * 1024 ** 3), \
+             mock.patch.object(plugin, "_is_linux_rotational_path", return_value=False), \
              mock.patch.object(os, "open", side_effect=spy_open), \
              mock.patch.object(os, "close", side_effect=spy_close), \
              mock.patch.object(os, "pread", side_effect=gated_pread), \
@@ -888,6 +894,7 @@ class OsPageCachePrefetchTests(unittest.TestCase):
             return orig_start(thread_self)
 
         with mock.patch.object(plugin, "_linux_mem_available_bytes", return_value=64 * 1024 ** 3), \
+             mock.patch.object(plugin, "_is_linux_rotational_path", return_value=False), \
              mock.patch.object(os, "open", side_effect=spy_open), \
              mock.patch.object(os, "close", side_effect=spy_close), \
              mock.patch.object(threading.Thread, "start", fail_second_after_w0_done):
@@ -910,6 +917,7 @@ class OsPageCachePrefetchTests(unittest.TestCase):
             return orig_start(thread_self)
 
         with mock.patch.object(plugin, "_linux_mem_available_bytes", return_value=64 * 1024 ** 3), \
+             mock.patch.object(plugin, "_is_linux_rotational_path", return_value=False), \
              mock.patch.object(os, "open", side_effect=spy_open), \
              mock.patch.object(os, "close", side_effect=spy_close), \
              mock.patch.object(threading.Thread, "start", fail_first_start):
@@ -967,6 +975,7 @@ class OsPageCachePrefetchTests(unittest.TestCase):
                     return orig_start(t_self)
 
                 with mock.patch.object(plugin, "_linux_mem_available_bytes", return_value=64 * 1024 ** 3), \
+                     mock.patch.object(plugin, "_is_linux_rotational_path", return_value=False), \
                      mock.patch.object(os, "open", side_effect=spy_open), \
                      mock.patch.object(os, "close", side_effect=spy_close), \
                      mock.patch.object(os, "pread", side_effect=fake_pread), \
@@ -1057,6 +1066,7 @@ class OsPageCachePrefetchTests(unittest.TestCase):
                     mock.patch.object(plugin, "_OS_PREFETCH_RAM_RESERVE_BYTES", 1024),
                     mock.patch.object(plugin, "_OS_PREFETCH_CHUNK_BYTES", 16 * 1024),
                     mock.patch.object(plugin, "_linux_mem_available_bytes", return_value=64 * 1024 ** 3),
+                    mock.patch.object(plugin, "_is_linux_rotational_path", return_value=False),
                     mock.patch.object(os, "open", side_effect=spy_open),
                     mock.patch.object(os, "close", side_effect=spy_close),
                     mock.patch.object(os, "pread", side_effect=gated_pread),
@@ -1201,6 +1211,361 @@ class OsPageCachePrefetchTests(unittest.TestCase):
             self.assertEqual(len(opened_fds), 4)
             self.assertEqual(set(opened_fds), set(closed_fds))
         finally:
+            with plugin._ENGINE_IDENTITY_LOCK:
+                plugin._PIPELINE_CACHE.clear()
+                plugin._PIPELINE_MODELS.clear()
+                plugin._PIPELINE_SIGS.clear()
+                plugin._CREATE_LOCKS.clear()
+
+    def test_is_linux_rotational_path_sysfs_traversal_security_and_cache(self):
+        if not sys.platform.startswith("linux"):
+            self.assertFalse(plugin._is_linux_rotational_path(str(self.medium)))
+            return
+        with mock.patch.object(sys, "platform", "win32"):
+            self.assertFalse(plugin._is_linux_rotational_path(str(self.medium)))
+        self.assertFalse(plugin._is_linux_rotational_path(""))
+        self.assertFalse(plugin._is_linux_rotational_path(None))
+        self.assertFalse(plugin._is_linux_rotational_path(str(Path(self.tmp.name) / "missing_file.bin")))
+
+        sys_root = Path(self.tmp.name) / "sys_root"
+        outside = Path(self.tmp.name) / "outside_root"
+        (sys_root / "dev" / "block").mkdir(parents=True)
+        (sys_root / "devices" / "pci").mkdir(parents=True)
+        outside.mkdir(parents=True)
+
+        def _mk_dev(rel_dir, rota=None):
+            d = sys_root / rel_dir
+            d.mkdir(parents=True, exist_ok=True)
+            if rota is not None:
+                q = d / "queue"
+                q.mkdir(exist_ok=True)
+                (q / "rotational").write_bytes(rota)
+            return d
+
+        # 1. Direct HDD (8:0 -> devices/pci/sdb) and NVMe (259:0 -> devices/pci/nvme0n1)
+        sdb = _mk_dev("devices/pci/sdb", b"1\n")
+        nvme = _mk_dev("devices/pci/nvme0n1", b"0\n")
+        os.symlink("../../devices/pci/sdb", sys_root / "dev" / "block" / "8:0")
+        os.symlink("../../devices/pci/nvme0n1", sys_root / "dev" / "block" / "259:0")
+
+        # 2. Partition fallback via ../queue/rotational (8:19 -> sdb/sdb3; 259:1 -> nvme0n1/nvme0n1p1)
+        _mk_dev("devices/pci/sdb/sdb3")
+        _mk_dev("devices/pci/nvme0n1/nvme0n1p1")
+        os.symlink("../../devices/pci/sdb/sdb3", sys_root / "dev" / "block" / "8:19")
+        os.symlink("../../devices/pci/nvme0n1/nvme0n1p1", sys_root / "dev" / "block" / "259:1")
+
+        # 3. DM device reading '0' with underlying HDD slave reading '1' vs all-NVMe slaves
+        dm_hdd = _mk_dev("devices/virtual/block/dm-0", b"0\n")
+        (dm_hdd / "slaves").mkdir()
+        os.symlink("../../../../pci/sdb", dm_hdd / "slaves" / "sdb")
+        os.symlink("../../devices/virtual/block/dm-0", sys_root / "dev" / "block" / "253:0")
+
+        dm_ssd = _mk_dev("devices/virtual/block/dm-1", b"0\n")
+        (dm_ssd / "slaves").mkdir()
+        os.symlink("../../../../pci/nvme0n1", dm_ssd / "slaves" / "nvme0n1")
+        os.symlink("../../devices/virtual/block/dm-1", sys_root / "dev" / "block" / "253:1")
+
+        # 4. Symlink escapes (dev/block entry, slaves entry, queue dir, and root-self)
+        ext_dev = outside / "evil_dev"
+        (ext_dev / "queue").mkdir(parents=True)
+        (ext_dev / "queue" / "rotational").write_bytes(b"1\n")
+        os.symlink(ext_dev, sys_root / "dev" / "block" / "8:2")
+
+        dm_esc = _mk_dev("devices/virtual/block/dm-esc", b"0\n")
+        (dm_esc / "slaves").mkdir()
+        os.symlink(ext_dev, dm_esc / "slaves" / "evil")
+        os.symlink("../../devices/virtual/block/dm-esc", sys_root / "dev" / "block" / "253:2")
+
+        q_esc = _mk_dev("devices/pci/q_esc")
+        os.symlink(ext_dev / "queue", q_esc / "queue")
+        os.symlink("../../devices/pci/q_esc", sys_root / "dev" / "block" / "8:3")
+
+        (Path(self.tmp.name) / "queue").mkdir(exist_ok=True)
+        (Path(self.tmp.name) / "queue" / "rotational").write_bytes(b"1\n")
+        os.symlink("../..", sys_root / "dev" / "block" / "8:4")
+
+        # 5. Symlink cycle in slaves/*
+        cyc_a = _mk_dev("devices/virtual/block/cyc-a", b"0\n")
+        cyc_b = _mk_dev("devices/virtual/block/cyc-b", b"0\n")
+        (cyc_a / "slaves").mkdir()
+        (cyc_b / "slaves").mkdir()
+        os.symlink("../../cyc-b", cyc_a / "slaves" / "cyc-b")
+        os.symlink("../../cyc-a", cyc_b / "slaves" / "cyc-a")
+        os.symlink("../../devices/virtual/block/cyc-a", sys_root / "dev" / "block" / "253:3")
+
+        # 6. Depth cap boundary (depth=8 reachable -> True; depth=9 capped -> False)
+        for chain_tag, max_hop, maj_min in (("ok8", 8, "253:8"), ("deep9", 9, "253:9")):
+            nodes = [_mk_dev(f"devices/virtual/block/{chain_tag}-{i}", b"1\n" if i == max_hop else b"0\n")
+                     for i in range(max_hop + 1)]
+            for i in range(max_hop):
+                (nodes[i] / "slaves").mkdir()
+                os.symlink(f"../../{chain_tag}-{i + 1}", nodes[i] / "slaves" / "next")
+            os.symlink(f"../../devices/virtual/block/{chain_tag}-0", sys_root / "dev" / "block" / maj_min)
+
+        # 7. rotational file security: symlink rejected, FIFO rejected non-blocking, >64B whitespace padded rejected
+        sym_flag_dev = _mk_dev("devices/pci/symflag")
+        (sym_flag_dev / "queue").mkdir()
+        os.symlink(sdb / "queue" / "rotational", sym_flag_dev / "queue" / "rotational")
+        os.symlink("../../devices/pci/symflag", sys_root / "dev" / "block" / "8:5")
+
+        fifo_dev = _mk_dev("devices/pci/fifodev")
+        (fifo_dev / "queue").mkdir()
+        os.mkfifo(fifo_dev / "queue" / "rotational")
+        os.symlink("../../devices/pci/fifodev", sys_root / "dev" / "block" / "8:6")
+
+        long_dev = _mk_dev("devices/pci/longdev", (b" " * 80) + b"1\n")
+        os.symlink("../../devices/pci/longdev", sys_root / "dev" / "block" / "8:7")
+
+        def _probe_mm(maj, min_):
+            with mock.patch.object(os, "major", return_value=maj), \
+                 mock.patch.object(os, "minor", return_value=min_):
+                return plugin._is_linux_rotational_path(str(self.medium), _sysfs_root=str(sys_root))
+
+        self.assertFalse(_probe_mm(0, 1))
+        self.assertTrue(_probe_mm(8, 0))
+        self.assertFalse(_probe_mm(259, 0))
+        self.assertTrue(_probe_mm(8, 19))
+        self.assertFalse(_probe_mm(259, 1))
+        self.assertTrue(_probe_mm(253, 0))
+        self.assertFalse(_probe_mm(253, 1))
+        self.assertFalse(_probe_mm(8, 2))
+        self.assertFalse(_probe_mm(253, 2))
+        self.assertFalse(_probe_mm(8, 3))
+        self.assertFalse(_probe_mm(8, 4))
+        self.assertFalse(_probe_mm(253, 3))
+        self.assertTrue(_probe_mm(253, 8))
+        self.assertFalse(_probe_mm(253, 9))
+        self.assertFalse(_probe_mm(8, 5))
+        self.assertFalse(_probe_mm(8, 6))
+        self.assertFalse(_probe_mm(8, 7))
+
+        # 8. Default /sys cache stores per-(major, minor) result without polluting custom _sysfs_root
+        cache_key = (999999, 7)
+        with plugin._SYSFS_ROTA_LOCK:
+            saved_cache = dict(plugin._SYSFS_ROTA_CACHE)
+            plugin._SYSFS_ROTA_CACHE.clear()
+        try:
+            real_realpath = os.path.realpath
+            rp_calls = [0]
+
+            def spy_realpath(p, *a, **kw):
+                rp_calls[0] += 1
+                return real_realpath(p, *a, **kw)
+
+            with mock.patch.object(os, "major", return_value=cache_key[0]), \
+                 mock.patch.object(os, "minor", return_value=cache_key[1]), \
+                 mock.patch.object(os.path, "realpath", side_effect=spy_realpath):
+                self.assertFalse(plugin._is_linux_rotational_path(str(self.medium)))
+                first_calls = rp_calls[0]
+                self.assertGreater(first_calls, 0)
+                self.assertFalse(plugin._is_linux_rotational_path(str(self.medium)))
+                self.assertEqual(rp_calls[0], first_calls, "second default /sys probe must hit per-device cache")
+        finally:
+            with plugin._SYSFS_ROTA_LOCK:
+                plugin._SYSFS_ROTA_CACHE.clear()
+                plugin._SYSFS_ROTA_CACHE.update(saved_cache)
+
+    def test_rotational_disk_skips_prefetch_with_zero_threads(self):
+        if not sys.platform.startswith("linux"):
+            return
+        with mock.patch.object(plugin, "_linux_mem_available_bytes", return_value=64 * 1024 ** 3), \
+             mock.patch.object(plugin, "_is_linux_rotational_path", return_value=True) as rota_mock, \
+             mock.patch.object(os, "open", side_effect=AssertionError("os.open must not run for rotational disk")), \
+             mock.patch.object(threading, "Thread", side_effect=AssertionError("no prefetch thread may spawn")):
+            self.assertFalse(plugin._start_os_pagecache_prefetch(str(self.medium), min_bytes=64 * 1024))
+        rota_mock.assert_called_once_with(str(self.medium))
+
+    def test_get_engine_cancels_prefetch_before_create_wait_and_mutations(self):
+        if not sys.platform.startswith("linux"):
+            return
+        orig_pread = os.pread
+        entered = threading.Event()
+        release = threading.Event()
+
+        def gated_pread(fd, length, offset):
+            entered.set()
+            release.wait(timeout=5.0)
+            return orig_pread(fd, length, offset)
+
+        # 1. Verify wait=False vs wait=True behavior on _cancel_os_pagecache_prefetch
+        with mock.patch.object(plugin, "_linux_mem_available_bytes", return_value=64 * 1024 ** 3), \
+             mock.patch.object(plugin, "_is_linux_rotational_path", return_value=False), \
+             mock.patch.object(os, "pread", side_effect=gated_pread):
+            self.assertTrue(plugin._start_os_pagecache_prefetch(
+                str(self.medium), min_bytes=64 * 1024, ram_reserve_bytes=1024, chunk_bytes=16 * 1024, num_threads=2))
+            self.assertTrue(entered.wait(timeout=5.0))
+            st_med = os.stat(self.medium)
+            key = (int(st_med.st_dev), int(st_med.st_ino))
+            with plugin._OS_PREFETCH_LOCK:
+                threads_nw = list(plugin._OS_PREFETCH_ACTIVE[key]["threads"])
+            self.assertTrue(plugin._cancel_os_pagecache_prefetch(str(self.medium), wait=False))
+            with plugin._OS_PREFETCH_LOCK:
+                self.assertNotIn(key, plugin._OS_PREFETCH_ACTIVE)
+            release.set()
+            for t in threads_nw:
+                t.join(timeout=5.0)
+
+        # 2. Verify _get_engine cancels prefetch BEFORE QFEngineHandle.create and preserves cancel_log[-1] == (path, True)
+        with plugin._ENGINE_IDENTITY_LOCK:
+            plugin._PIPELINE_CACHE.clear()
+            plugin._PIPELINE_MODELS.clear()
+            plugin._PIPELINE_SIGS.clear()
+            plugin._CREATE_LOCKS.clear()
+        fake_lib = types.SimpleNamespace(
+            qf_xfm_estimate_vram=lambda _p, _e: plugin.qfe.QF_OK,
+            qf_last_error=lambda: b"",
+        )
+        event_log = []
+        cancel_log = []
+        orig_cancel = plugin._cancel_os_pagecache_prefetch
+
+        def spy_cancel(path, *, wait=True, timeout=5.0):
+            ret = orig_cancel(path, wait=wait, timeout=timeout)
+            event_log.append(("cancel", wait, ret))
+            cancel_log.append((path, ret))
+            return ret
+
+        def fake_builder(*, transformer1_path, bundle_dir, pinned_memory):
+            return types.SimpleNamespace(path=transformer1_path)
+
+        try:
+            entered.clear()
+            release.clear()
+            with contextlib.ExitStack() as stack:
+                for ctx_mgr in (
+                    mock.patch.dict(plugin._FAMILY_BUILDERS, {"krea2": fake_builder}, clear=False),
+                    mock.patch.object(plugin, "_resolve_transformer", return_value=str(self.medium)),
+                    mock.patch.object(plugin, "_cancel_os_pagecache_prefetch", side_effect=spy_cancel),
+                    mock.patch.object(plugin, "_OS_PREFETCH_MIN_BYTES", 64 * 1024),
+                    mock.patch.object(plugin, "_OS_PREFETCH_RAM_RESERVE_BYTES", 1024),
+                    mock.patch.object(plugin, "_OS_PREFETCH_CHUNK_BYTES", 16 * 1024),
+                    mock.patch.object(plugin, "_linux_mem_available_bytes", return_value=64 * 1024 ** 3),
+                    mock.patch.object(plugin, "_is_linux_rotational_path", return_value=False),
+                    mock.patch.object(os, "pread", side_effect=gated_pread),
+                    mock.patch.object(plugin.qfe, "_LIB", fake_lib),
+                    mock.patch.object(plugin.qfe, "load_lib", return_value=fake_lib),
+                    mock.patch.object(plugin.qfe, "loaded_so_path", return_value="/fake/libquantfunc.so"),
+                    mock.patch.object(plugin.qfe, "library_identity", return_value="img-1"),
+                    mock.patch.object(plugin.qfe, "_refuse_second_arch", lambda *_a, **_kw: None),
+                    mock.patch.object(plugin, "_read_auth", return_value=("", "https://srv.example")),
+                    mock.patch.object(plugin, "_estimate_vram_cached", return_value=plugin.qfe.ColdNeed(1024, None)),
+                ):
+                    stack.enter_context(ctx_mgr)
+
+                plugin._run_family_load(
+                    "krea2", "krea2-quantfunc-int4.safetensors", model_config="krea2-turbo-int4", pinned_memory=False)
+                self.assertTrue(entered.wait(timeout=5.0))
+                with plugin._OS_PREFETCH_LOCK:
+                    entry = plugin._OS_PREFETCH_ACTIVE[key]
+                    threads_active = list(entry["threads"])
+                    orig_stop_set = entry["stop"].set
+                    entry["stop"].set = lambda: (orig_stop_set(), release.set())[0]
+
+                def create_checking_no_active_prefetch(lib, *, create_params, capacity_bytes=0):
+                    with plugin._OS_PREFETCH_LOCK:
+                        self.assertNotIn(key, plugin._OS_PREFETCH_ACTIVE)
+                    self.assertTrue(all(not t.is_alive() for t in threads_active))
+                    event_log.append(("create_enter",))
+                    h = plugin.qfe.QFEngineHandle(lib, ctypes.c_void_p(0x9001), capacity_bytes=capacity_bytes)
+                    h.resident_vram_bytes = lambda: capacity_bytes
+                    return h
+
+                try:
+                    with mock.patch.object(plugin.qfe.QFEngineHandle, "create", side_effect=create_checking_no_active_prefetch):
+                        eng, _ = plugin._get_engine(str(self.medium), {"model_arch": "krea2"}, device_id=0)
+                finally:
+                    release.set()
+
+                self.assertIsNotNone(eng.xfm)
+                self.assertEqual(event_log, [("cancel", True, True), ("create_enter",)])
+                self.assertEqual(cancel_log, [(str(self.medium), True)])
+
+                # Negative control: when no prefetch was active beforehand, finally: cancels once after create
+                with plugin._ENGINE_IDENTITY_LOCK:
+                    plugin._PIPELINE_CACHE.clear()
+                event_log.clear()
+                cancel_log.clear()
+                with mock.patch.object(plugin.qfe.QFEngineHandle, "create", side_effect=create_checking_no_active_prefetch):
+                    plugin._get_engine(str(self.medium), {"model_arch": "krea2"}, device_id=0)
+                self.assertEqual(event_log, [("cancel", True, False), ("create_enter",), ("cancel", True, False)])
+
+            # 3. U11 Mutation checks on _get_engine AST:
+            # (a) moving cancel back to finally: violates pre-create cancellation order;
+            # (b) unconditional second cancel in finally: breaks cancel_log[-1] == (path, True).
+            src = (PLUGIN_DIR / "__init__.py").read_text(encoding="utf-8")
+            tree = ast.parse(src)
+            ge_ast = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_get_engine")
+
+            def _run_mutated_get_engine(fn_ast):
+                mut_events = []
+                mut_cancels = []
+                active_flag = [True]
+
+                def mut_cancel(path, *, wait=True, timeout=5.0):
+                    ret = active_flag[0]
+                    active_flag[0] = False
+                    mut_events.append(("cancel", wait, ret))
+                    mut_cancels.append((path, ret))
+                    return ret
+
+                class _MutH:
+                    @classmethod
+                    def create(cls, lib, *, create_params, capacity_bytes=0):
+                        mut_events.append(("create_enter",))
+                        return types.SimpleNamespace(lib=lib, xfm=object(), capacity_bytes=capacity_bytes)
+
+                env = {
+                    "os": os,
+                    "json": json,
+                    "threading": threading,
+                    "qfe": types.SimpleNamespace(
+                        load_lib=lambda *_a, **_k: "lib",
+                        loaded_so_path=lambda: "engine.so",
+                        library_identity=lambda _lib: "img",
+                        estimate_vram=lambda _lib, _params: types.SimpleNamespace(bytes=64),
+                        QFEngineHandle=_MutH,
+                    ),
+                    "_ENGINE_IDENTITY_LOCK": threading.RLock(),
+                    "_CREATE_LOCKS": {},
+                    "_PIPELINE_CACHE": {},
+                    "_prepare_params": lambda w, cfg, dev, api_key=None: types.SimpleNamespace(weights_path=w),
+                    "_pin_pipeline_consumer_locked": lambda _k: None,
+                    "_sweep_dead_pipelines": lambda _k: None,
+                    "_create_lock_for": lambda _k: threading.Lock(),
+                    "_engine_recipe": lambda w, cfg=None, dev=0: ("lib", (w, dev), cfg),
+                    "_cancel_os_pagecache_prefetch": mut_cancel,
+                }
+                ast.fix_missing_locations(fn_ast)
+                exec(compile(ast.Module(body=[fn_ast], type_ignores=[]), "<mut_ge>", "exec"), env)
+                env["_get_engine"](str(self.medium), {"model_arch": "krea2"})
+                return mut_events, mut_cancels
+
+            # Baseline check passes
+            base_ev, base_cl = _run_mutated_get_engine(copy.deepcopy(ge_ast))
+            self.assertEqual(base_ev, [("cancel", True, True), ("create_enter",)])
+            self.assertEqual(base_cl[-1], (str(self.medium), True))
+
+            # Mutation (a): drop pre-create cancellation (only cancel in finally:)
+            mut_a = copy.deepcopy(ge_ast)
+            for node in ast.walk(mut_a):
+                if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "pre_cancelled" for t in node.targets):
+                    node.value = ast.Constant(value=False)
+            ev_a, _cl_a = _run_mutated_get_engine(mut_a)
+            with self.assertRaises(AssertionError):
+                self.assertEqual(ev_a[0][0], "cancel")
+
+            # Mutation (b): unconditional cancel in finally: overwrites cancel_log[-1] with False
+            mut_b = copy.deepcopy(ge_ast)
+            for node in ast.walk(mut_b):
+                if isinstance(node, ast.Try) and node.finalbody:
+                    if_stmt = node.finalbody[0]
+                    if isinstance(if_stmt, ast.If):
+                        if_stmt.test = ast.Constant(value=True)
+            _ev_b, cl_b = _run_mutated_get_engine(mut_b)
+            with self.assertRaises(AssertionError):
+                self.assertEqual(cl_b[-1], (str(self.medium), True))
+        finally:
+            release.set()
             with plugin._ENGINE_IDENTITY_LOCK:
                 plugin._PIPELINE_CACHE.clear()
                 plugin._PIPELINE_MODELS.clear()

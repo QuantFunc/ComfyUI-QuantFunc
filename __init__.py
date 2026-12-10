@@ -660,6 +660,12 @@ _OS_PREFETCH_THREADS = 4
 _OS_PREFETCH_LOCK = threading.Lock()
 _OS_PREFETCH_ACTIVE = {}
 
+_SYSFS_MAX_DEPTH = 8
+_SYSFS_READ_MAX_BYTES = 64
+_SYSFS_ROTA_CACHE_MAX_ENTRIES = 256
+_SYSFS_ROTA_LOCK = threading.Lock()
+_SYSFS_ROTA_CACHE = {}
+
 
 def _estimate_cache_key(weights_path, params, device_id):
     """Build a credential-blinded cache key for cold VRAM estimates, or None to bypass cache."""
@@ -746,6 +752,142 @@ def _linux_mem_available_bytes():
     return None
 
 
+def _sysfs_is_subpath(canon_path, canon_root, *, strict=False):
+    if canon_path == canon_root:
+        return not strict
+    prefix = "/" if canon_root == "/" else canon_root + os.sep
+    return canon_path.startswith(prefix)
+
+
+def _read_sysfs_rotational_flag(flag_path):
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(flag_path, flags)
+    except OSError:
+        return False
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            return False
+        raw = os.read(fd, _SYSFS_READ_MAX_BYTES)
+    except OSError:
+        return False
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    stripped = raw.lstrip()
+    return bool(stripped) and stripped[:1] == b"1"
+
+
+def _check_queue_rotational(base_dir, canon_root):
+    try:
+        queue_dir = os.path.realpath(os.path.join(base_dir, "queue"))
+    except OSError:
+        return False
+    if not _sysfs_is_subpath(queue_dir, canon_root, strict=True):
+        return False
+    return _read_sysfs_rotational_flag(os.path.join(queue_dir, "rotational"))
+
+
+def _probe_sysfs_rotational_dir(dir_path, canon_root, visited, depth=0):
+    if depth > _SYSFS_MAX_DEPTH:
+        return False
+    try:
+        canon_dir = os.path.realpath(dir_path)
+    except OSError:
+        return False
+    if not _sysfs_is_subpath(canon_dir, canon_root, strict=True):
+        return False
+    try:
+        st_dir = os.stat(canon_dir)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st_dir.st_mode):
+        return False
+    dev_ino = (int(st_dir.st_dev), int(st_dir.st_ino))
+    if dev_ino in visited:
+        return False
+    visited.add(dev_ino)
+
+    if _check_queue_rotational(canon_dir, canon_root):
+        return True
+
+    try:
+        parent_dir = os.path.realpath(os.path.join(canon_dir, ".."))
+    except OSError:
+        parent_dir = None
+    if parent_dir is not None and _sysfs_is_subpath(parent_dir, canon_root, strict=False):
+        if _check_queue_rotational(parent_dir, canon_root):
+            return True
+
+    try:
+        slaves_dir = os.path.realpath(os.path.join(canon_dir, "slaves"))
+    except OSError:
+        return False
+    if not _sysfs_is_subpath(slaves_dir, canon_root, strict=True):
+        return False
+    try:
+        entries = sorted(os.listdir(slaves_dir))
+    except OSError:
+        return False
+    for name in entries:
+        if _probe_sysfs_rotational_dir(os.path.join(slaves_dir, name), canon_root, visited, depth + 1):
+            return True
+    return False
+
+
+def _is_linux_rotational_path(path, *, _sysfs_root="/sys"):
+    """Return True iff path resides on a Linux rotational block device."""
+    if not sys.platform.startswith("linux") or not path:
+        return False
+    major_fn = getattr(os, "major", None)
+    minor_fn = getattr(os, "minor", None)
+    if not callable(major_fn) or not callable(minor_fn):
+        return False
+    try:
+        st = os.stat(path)
+        maj = int(major_fn(st.st_dev))
+        min_ = int(minor_fn(st.st_dev))
+    except (OSError, TypeError, ValueError):
+        return False
+    if maj <= 0 or min_ < 0:
+        return False
+    use_cache = (_sysfs_root == "/sys")
+    dev_key = (maj, min_)
+    if use_cache:
+        with _SYSFS_ROTA_LOCK:
+            cached = _SYSFS_ROTA_CACHE.get(dev_key)
+        if cached is not None:
+            return cached
+    try:
+        canon_root = os.path.realpath(_sysfs_root)
+        root_st = os.stat(canon_root)
+    except (OSError, TypeError, ValueError):
+        return False
+    if not stat.S_ISDIR(root_st.st_mode):
+        return False
+    try:
+        dev_block_dir = os.path.realpath(os.path.join(canon_root, "dev", "block"))
+    except OSError:
+        return False
+    if not _sysfs_is_subpath(dev_block_dir, canon_root, strict=True):
+        return False
+    res = bool(_probe_sysfs_rotational_dir(os.path.join(dev_block_dir, f"{maj}:{min_}"), canon_root, set(), 0))
+    if use_cache:
+        with _SYSFS_ROTA_LOCK:
+            if len(_SYSFS_ROTA_CACHE) >= _SYSFS_ROTA_CACHE_MAX_ENTRIES:
+                _SYSFS_ROTA_CACHE.clear()
+            _SYSFS_ROTA_CACHE[dev_key] = res
+    return res
+
+
 def _start_os_pagecache_prefetch(path, *, min_bytes=None, ram_reserve_bytes=None, chunk_bytes=None, num_threads=None):
     """Warm a regular weight file into the Linux OS page cache with zero GPU/VRAM usage."""
     if not sys.platform.startswith("linux") or not path:
@@ -763,6 +905,9 @@ def _start_os_pagecache_prefetch(path, *, min_bytes=None, ram_reserve_bytes=None
     mem_avail = _linux_mem_available_bytes()
     reserve = _OS_PREFETCH_RAM_RESERVE_BYTES if ram_reserve_bytes is None else int(ram_reserve_bytes)
     if mem_avail is None or mem_avail < 2 * file_size + reserve:
+        return False
+    rota_fn = globals().get("_is_linux_rotational_path")
+    if callable(rota_fn) and rota_fn(path):
         return False
     key = (int(st.st_dev), int(st.st_ino))
     csize = max(4096, _OS_PREFETCH_CHUNK_BYTES if chunk_bytes is None else int(chunk_bytes))
@@ -958,11 +1103,12 @@ def _get_engine(weights_path, create_cfg=None, device_id=0, api_key=None):
         cold_bytes = int(cold.bytes or 0)
         min_off = int(getattr(cold, "min_offload_bytes", None) or 0)
         rec_mode = getattr(cold, "recommended_offload_mode", None)
+        cancel_fn = globals().get("_cancel_os_pagecache_prefetch")
+        pre_cancelled = bool(cancel_fn(weights_path, wait=True)) if cancel_fn is not None else False
         try:
             eng = qfe.QFEngineHandle.create(lib, create_params=params, capacity_bytes=cold_bytes)
         finally:
-            cancel_fn = globals().get("_cancel_os_pagecache_prefetch")
-            if cancel_fn is not None:
+            if not pre_cancelled and cancel_fn is not None:
                 cancel_fn(weights_path)
         eng.applied_api_key = api_key
         eng.host_weight_bytes = cold_bytes
