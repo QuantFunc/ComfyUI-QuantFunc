@@ -66,6 +66,7 @@ ALLOWED = {
        for n in ("_SHT_DYNAMIC", "_DT_NULL", "_DT_NEEDED", "_RTLD_DI_LINKMAP")},
     ("qf_engine.py", "_CONSUMER_SMS"): "QuantFunc PC Engine supported consumer GPU SM set (O6 product scope)",
     ("qf_engine.py", "_MIN_ENGINE_VERSION_COND_SELECT"): "minimum QuantFunc PC Engine version required for condition selection and LoRA scope",
+    ("qf_engine.py", "_LEGACY_PLACEHOLDER_VERSION"): "sentinel legacy version tuple assigned to historical *-pc placeholder strings (<= 0.0.25)",
     ("qf_engine.py", "_ENGINE_PLATFORMS"): "the published release layout (CUDA major -> engine library file name)",
     ("qf_engine.py", "_ENGINE_SETS_SCHEMA"): "schema version of the published engine sets.json",
     ("qf_engine.py", "_ENGINE_VERIFY_SCHEMA_MAX"): "newest verify.json schema this plugin reads",

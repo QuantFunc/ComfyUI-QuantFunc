@@ -153,6 +153,10 @@ _CONSUMER_SMS = (75, 86, 89, 120)
 
 # Minimum QuantFunc PC Engine version supporting condition selection and LoRA scope filtering.
 _MIN_ENGINE_VERSION_COND_SELECT = (0, 0, 26)
+_LEGACY_PLACEHOLDER_VERSION = (0, 0, 0)
+_STRICT_RUNTIME_VERSION_RE = re.compile(
+    r"^(?:quantfunc\s+)?v?(\d+)\.(\d+)\.(\d+)(?:\+[A-Za-z0-9._-]+)?$"
+)
 _COND_SELECT_SESSION_KEYS = ("text_keep_plan", "step_ref_keep_masks", "cond_select_schedule")
 _VALID_LORA_SCOPES = frozenset(("auto", "all", "ref_only", "ref_visual_only"))
 
@@ -828,13 +832,19 @@ def _version_key(v):
     return tuple(int(x) for x in v.split("."))
 
 
-def engine_version_tuple(lib):
-    """Best-effort (major, minor, patch) engine version tuple from qf_version, or None if unavailable."""
+def _normalize_version_tuple(val):
+    if isinstance(val, tuple) and len(val) >= 3:
+        return tuple(int(x) for x in val[:3])
+    if isinstance(val, str):
+        s = val.strip()
+        if _ENGINE_VERSION_RE.fullmatch(s):
+            return _version_key(s)
+    return None
+
+
+def _raw_engine_version_str(lib):
     if lib is None:
         return None
-    override = getattr(lib, "_qf_engine_version", None)
-    if isinstance(override, tuple) and len(override) >= 3:
-        return tuple(int(x) for x in override[:3])
     fn = getattr(lib, "qf_version", None)
     if not callable(fn):
         return None
@@ -846,10 +856,62 @@ def engine_version_tuple(lib):
         raw = raw.decode("utf-8", errors="ignore")
     if not isinstance(raw, str):
         return None
-    m = re.search(r"(\d+)\.(\d+)\.(\d+)", raw)
+    return raw.strip()
+
+
+def _parse_runtime_engine_version(raw_s):
+    if not raw_s:
+        return None
+    stripped = raw_s.strip()
+    body = re.sub(r"^quantfunc\s+", "", stripped)
+    if body.endswith("-pc"):
+        return _LEGACY_PLACEHOLDER_VERSION
+    m = _STRICT_RUNTIME_VERSION_RE.fullmatch(stripped)
     if m is None:
         return None
     return tuple(int(g) for g in m.groups())
+
+
+def _managed_marker_version(so_path):
+    """Best-effort (major, minor, patch) engine version from managed marker or versioned dir."""
+    if not so_path:
+        return None
+    _, marker = _marker_of(so_path)
+    if isinstance(marker, dict):
+        ver = marker.get("version")
+        if isinstance(ver, str) and _ENGINE_VERSION_RE.fullmatch(ver):
+            return _version_key(ver)
+    parent = os.path.realpath(os.path.dirname(so_path))
+    pm = _ENGINE_PAIR_RE.fullmatch(os.path.basename(parent))
+    if pm is not None:
+        return _version_key(pm.group(1))
+    vpath = os.path.join(parent, _ENGINE_PLUGIN_VERSION_FILE)
+    if os.path.isfile(vpath):
+        try:
+            with open(vpath, encoding="utf-8") as f:
+                doc = json.load(f)
+            eng_v = (doc.get("engine") or doc.get("version")) if isinstance(doc, dict) else None
+            if isinstance(eng_v, str) and _ENGINE_VERSION_RE.fullmatch(eng_v):
+                return _version_key(eng_v)
+        except (OSError, ValueError, TypeError):
+            pass
+    return None
+
+
+def engine_version_tuple(lib):
+    """Strict (major, minor, patch) engine version tuple, returning legacy (0,0,0) for *-pc or None if invalid."""
+    if lib is None:
+        return None
+    override = _normalize_version_tuple(getattr(lib, "_qf_engine_version", None))
+    if override is not None:
+        return override
+    marker_ver = _normalize_version_tuple(getattr(lib, "_qf_marker_version", None))
+    runtime_ver = _parse_runtime_engine_version(_raw_engine_version_str(lib))
+    if runtime_ver is None:
+        return None
+    if marker_ver is not None:
+        return min(marker_ver, runtime_ver)
+    return runtime_ver
 
 
 def options_use_cond_select(opts):
@@ -867,14 +929,24 @@ def options_use_cond_select(opts):
 
 
 def assert_engine_supports_cond_select(lib, feature="condition selection"):
-    """Fail closed when loaded engine library reports missing/unparseable or < (0, 0, 26) version."""
+    """Fail closed when loaded engine library reports missing/unparseable, legacy *-pc, or < (0, 0, 26) version."""
     ver = engine_version_tuple(lib)
     min_ver = _MIN_ENGINE_VERSION_COND_SELECT
     min_str = ".".join(str(x) for x in min_ver)
+    raw_s = _raw_engine_version_str(lib)
+    marker_ver = _normalize_version_tuple(getattr(lib, "_qf_marker_version", None))
     if ver is None:
+        detail = f"unparseable qf_version={raw_s!r}" if raw_s else "missing or empty qf_version"
         raise RuntimeError(
-            f"QuantFunc PC Engine version could not be determined (missing or unparseable qf_version) "
+            f"QuantFunc PC Engine version could not be determined ({detail}) "
             f"and cannot safely enable {feature}; upgrade QuantFunc PC Engine to >= {min_str}."
+        )
+    if ver == _LEGACY_PLACEHOLDER_VERSION:
+        raw_label = repr(raw_s) if raw_s else "'0.0.0'"
+        marker_note = f", marker={'.'.join(str(x) for x in marker_ver)}" if marker_ver is not None else ""
+        raise RuntimeError(
+            f"QuantFunc PC Engine legacy build (qf_version={raw_label}{marker_note}) "
+            f"does not support {feature}; upgrade QuantFunc PC Engine to >= {min_str}."
         )
     if ver < min_ver:
         ver_str = ".".join(str(x) for x in ver)
@@ -1915,6 +1987,12 @@ def load_lib(device_id=None):
             _engine_load_ok(so_path)
             _assert_torch_cuda_family(cuda_provided, cuda_dirs, _linker_path)
             bound = _bind(lib)
+            marker_ver = _managed_marker_version(so_path)
+            if marker_ver is not None:
+                try:
+                    setattr(bound, "_qf_marker_version", marker_ver)
+                except (AttributeError, TypeError):
+                    pass
             _LIB_PATH = so_path
             _LIB = bound
             if _LOG_LEVEL is not None:

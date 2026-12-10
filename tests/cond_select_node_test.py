@@ -969,9 +969,13 @@ def test_native_lora_scope_node_and_engine_version_gate(monkeypatch):
         {"path": "/b.safetensors", "scale": 0.7, "scope": "ref_visual_only"},
     ]
 
-    # 0.0.25 and missing/unparseable versions: auto/all succeed safely without "scope"; ref_visual_only/ref_only fail CLOSED
+    # 0.0.25 (including historical "1.0.0-pc" placeholder) and missing/unparseable versions:
+    # auto/all succeed safely without "scope"; ref_visual_only/ref_only fail CLOSED
     for bad_lib in (
         _RecordingLib(version=b"0.0.25"),
+        _RecordingLib(version=b"1.0.0-pc"),
+        _RecordingLib(version=b"dev-build"),
+        _RecordingLib(version=b"1.0.0-pc-dirty"),
         _RecordingLib(version=b"dev-snapshot"),
         _RecordingLib(version=b""),
         _MissingVersionLib(),
@@ -1055,9 +1059,109 @@ def test_mutation_banned_term_and_unlisted_constant_detected():
     assert "_M_U1_UNREGISTERED" in found_names
     assert ("qf_cond_select.py", "_M_U1_UNREGISTERED") not in nhv.ALLOWED
 
-    for bad_lib in (_RecordingLib(version=b"0.0.25"), _RecordingLib(version=b"dev-snapshot")):
+    for bad_lib in (
+        _RecordingLib(version=b"0.0.25"),
+        _RecordingLib(version=b"1.0.0-pc"),
+        _RecordingLib(version=b"1.0.0-pc-dirty"),
+        _RecordingLib(version=b"dev-build"),
+        _RecordingLib(version=b"dev-snapshot"),
+    ):
         with pytest.raises(RuntimeError, match="0.0.26"):
             qfe.assert_engine_supports_cond_select(bad_lib, "condition selection")
+
+
+def test_engine_version_strict_legacy_pc_and_marker_gate(monkeypatch):
+    # Real 0.0.25 binaries return historical placeholder "1.0.0-pc"; must classify as (0, 0, 0) and fail CLOSED.
+    for raw_legacy, expected_sub in (
+        (b"1.0.0-pc", "1.0.0-pc"),
+        (b"quantfunc 1.0.0-pc", "1.0.0-pc"),
+        (b" 1.0.0-pc\n", "1.0.0-pc"),
+        (b"2.0.0-pc", "2.0.0-pc"),
+    ):
+        lib_legacy = _RecordingLib(version=raw_legacy)
+        assert qfe.engine_version_tuple(lib_legacy) == (0, 0, 0)
+        with pytest.raises(RuntimeError) as exc_info:
+            qfe.assert_engine_supports_cond_select(lib_legacy, "condition selection")
+        msg = str(exc_info.value)
+        assert expected_sub in msg
+        assert "upgrade QuantFunc PC Engine to >= 0.0.26" in msg
+
+    # Accepted strictly anchored releases (including formal 1.0.0 without -pc suffix)
+    for raw_ok, want_ver in (
+        (b"0.0.26", (0, 0, 26)),
+        (b"quantfunc 0.0.26", (0, 0, 26)),
+        (b"v0.0.26+cu13", (0, 0, 26)),
+        (b"1.0.0", (1, 0, 0)),
+    ):
+        lib_ok = _RecordingLib(version=raw_ok)
+        assert qfe.engine_version_tuple(lib_ok) == want_ver
+        qfe.assert_engine_supports_cond_select(lib_ok, "condition selection")
+
+    # Unparseable / dirty strings must parse to None and fail CLOSED
+    for raw_bad in (b"dev-build", b"1.0.0-pc-dirty", b"dev-snapshot", b"", b"   "):
+        lib_bad = _RecordingLib(version=raw_bad)
+        assert qfe.engine_version_tuple(lib_bad) is None
+        with pytest.raises(RuntimeError, match="upgrade QuantFunc PC Engine to >= 0.0.26"):
+            qfe.assert_engine_supports_cond_select(lib_bad, "condition selection")
+
+    # min(marker_ver, runtime_ver) prevents downgrade/mismatch bypass, while _qf_engine_version override takes priority
+    lib_downgrade = _RecordingLib(version=b"0.0.26")
+    lib_downgrade._qf_marker_version = (0, 0, 25)
+    assert qfe.engine_version_tuple(lib_downgrade) == (0, 0, 25)
+    with pytest.raises(RuntimeError, match="upgrade QuantFunc PC Engine to >= 0.0.26"):
+        qfe.assert_engine_supports_cond_select(lib_downgrade, "condition selection")
+
+    lib_dirty_marker = _RecordingLib(version=b"1.0.0-pc-dirty")
+    lib_dirty_marker._qf_marker_version = (0, 0, 26)
+    assert qfe.engine_version_tuple(lib_dirty_marker) is None
+    with pytest.raises(RuntimeError, match="upgrade QuantFunc PC Engine to >= 0.0.26"):
+        qfe.assert_engine_supports_cond_select(lib_dirty_marker, "condition selection")
+
+    lib_override = _RecordingLib(version=b"0.0.26")
+    lib_override._qf_engine_version = (0, 0, 25)
+    assert qfe.engine_version_tuple(lib_override) == (0, 0, 25)
+
+    # load_lib() populates _qf_marker_version from managed pair dir and sibling version.json
+    with tempfile.TemporaryDirectory() as td:
+        bin_dir = Path(td)
+        pair_dir = bin_dir / "0.0.25-sm89-cu13"
+        pair_dir.mkdir(parents=True)
+        so_file = pair_dir / "libquantfunc.so"
+        so_file.write_bytes(b"\x7fELF")
+
+        vjson_dir = bin_dir / "local_vjson"
+        vjson_dir.mkdir(parents=True)
+        so_vjson = vjson_dir / "libquantfunc.so"
+        so_vjson.write_bytes(b"\x7fELF")
+        (vjson_dir / "version.json").write_text('{"engine": "0.0.25"}', encoding="utf-8")
+
+        monkeypatch.setattr(qfe, "_engine_bin_dir", lambda: str(bin_dir))
+        assert qfe._managed_marker_version(str(so_file)) == (0, 0, 25)
+        assert qfe._managed_marker_version(str(so_vjson)) == (0, 0, 25)
+
+        fake_loaded = _RecordingLib(version=b"0.0.26")
+        monkeypatch.setattr(qfe, "_LIB", None)
+        monkeypatch.setattr(qfe, "_LIB_PATH", None)
+        monkeypatch.setattr(qfe, "_FINGERPRINT_PENDING", None)
+        monkeypatch.setattr(qfe, "resolve_so_path", lambda: str(so_file))
+        monkeypatch.setattr(qfe, "assert_toolchain_compatible", lambda _p: None)
+        monkeypatch.setattr(qfe, "_engine_cuda_needs", lambda _p: set())
+        monkeypatch.setattr(qfe, "_torch_cuda_plan", lambda *_a: (set(), set(), []))
+        monkeypatch.setattr(qfe, "_sidecar_preloads", lambda _p: [])
+        monkeypatch.setattr(qfe, "_engine_load_ok", lambda _p: None)
+        monkeypatch.setattr(qfe, "_assert_torch_cuda_family", lambda *_a: None)
+        monkeypatch.setattr(qfe, "_emit_fingerprint", lambda: None)
+        monkeypatch.setattr(qfe, "_bind", lambda lib: lib)
+        monkeypatch.setattr(qfe.ctypes, "CDLL", lambda *_a, **_k: fake_loaded)
+        try:
+            loaded = qfe.load_lib()
+            assert getattr(loaded, "_qf_marker_version", None) == (0, 0, 25)
+            assert qfe.engine_version_tuple(loaded) == (0, 0, 25)
+            with pytest.raises(RuntimeError, match="upgrade QuantFunc PC Engine to >= 0.0.26"):
+                qfe.assert_engine_supports_cond_select(loaded, "condition selection")
+        finally:
+            qfe._LIB = None
+            qfe._LIB_PATH = None
 
 
 if __name__ == "__main__":
