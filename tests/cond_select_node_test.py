@@ -666,22 +666,18 @@ def test_node_schema_clone_rebuild_lora_chain_and_unsupported_refusal(monkeypatc
 def test_node_multi_slot_reference_pixels_and_custom_masks():
     pkg = _load_plugin_pkg()
     node_cls = pkg.NODE_CLASS_MAPPINGS["QuantFuncConditionSelect"]
+    assert qfcs.MAX_REF_SLOTS == 16
     it = node_cls.INPUT_TYPES()
+    assert type(it["optional"]) is dict
+    # Must remain strictly JSON-serializable for ComfyUI /object_info.
+    json.dumps(it)
+    expected_px_keys = ["reference_pixels"] + [f"reference_pixels_{i}" for i in range(2, qfcs.MAX_REF_SLOTS + 1)]
+    expected_msk_keys = ["custom_keep_mask"] + [f"custom_keep_mask_{i}" for i in range(2, qfcs.MAX_REF_SLOTS + 1)]
     opt_keys = list(it["optional"].keys())
-    assert opt_keys == [
-        "provider",
-        "reference_pixels",
-        "custom_keep_mask",
-        "reference_pixels_2",
-        "reference_pixels_3",
-        "reference_pixels_4",
-        "custom_keep_mask_2",
-        "custom_keep_mask_3",
-        "custom_keep_mask_4",
-    ]
-    for k in ("reference_pixels", "reference_pixels_2", "reference_pixels_3", "reference_pixels_4"):
+    assert opt_keys == ["provider", "reference_pixels", "custom_keep_mask"] + expected_px_keys[1:] + expected_msk_keys[1:]
+    for k in expected_px_keys:
         assert it["optional"][k][0] == "IMAGE"
-    for k in ("custom_keep_mask", "custom_keep_mask_2", "custom_keep_mask_3", "custom_keep_mask_4"):
+    for k in expected_msk_keys:
         assert it["optional"][k][0] == "MASK"
 
     lib = _RecordingLib(version=b"0.0.26")
@@ -846,6 +842,99 @@ def test_node_multi_slot_reference_pixels_and_custom_masks():
             expected_text_len=5,
         )
 
+    # 8. Dynamic 5-slot, 12-slot (9 images + 3 videos), and 16-slot collection & numeric ordering
+    px_pool = [torch.rand((1, 64 + (i % 4) * 16, 64 + ((i + 1) % 4) * 16, 3), dtype=torch.float32) for i in range(16)]
+    vid_pool = [torch.rand((5, 64, 64, 3), dtype=torch.float32) for _ in range(3)]
+    msk_pool = [torch.ones((1, 32, 32), dtype=torch.float32) for _ in range(16)]
+
+    # 5-slot mixed (3 images + 1 video + 1 extra image)
+    kw_5 = {
+        "reference_pixels": px_pool[0],
+        "reference_pixels_2": px_pool[1],
+        "reference_pixels_3": px_pool[2],
+        "reference_pixels_4": vid_pool[0],
+        "reference_pixels_5": px_pool[4],
+    }
+    (p_5,) = node.apply(base_patcher, enabled=True, mode="priority", target_drop_ratio=0.5, **kw_5)
+    assert p_5.model._cond_select_options.reference_pixels == [
+        px_pool[0], px_pool[1], px_pool[2], vid_pool[0], px_pool[4]
+    ]
+    conds_5 = [
+        {"kind": "image", "latent_dims": [1, 24, 1, 8, 10]},
+        {"kind": "image", "latent_dims": [1, 24, 1, 10, 12]},
+        {"kind": "image", "latent_dims": [1, 24, 1, 12, 14]},
+        {"kind": "video", "latent_dims": [1, 24, 2, 8, 8]},
+        {"kind": "image", "latent_dims": [1, 24, 1, 8, 10]},
+    ]
+    qfcs.build_av_cond_select_plan(p_5.model._cond_select_options, conds_5, patch_hw=(2, 2))
+    assert all("keep_mask_b64" in c for c in conds_5)
+
+    # 12-slot MiniMax-H3 max mix (9 images + 3 videos)
+    items_12 = px_pool[:9] + vid_pool[:3]
+    kw_12 = {"reference_pixels": items_12[0]}
+    for idx in range(2, 13):
+        kw_12[f"reference_pixels_{idx}"] = items_12[idx - 1]
+    (p_12,) = node.apply(base_patcher, enabled=True, mode="priority", target_drop_ratio=0.5, **kw_12)
+    assert p_12.model._cond_select_options.reference_pixels == items_12
+    conds_12 = [
+        {"kind": "image", "latent_dims": [1, 24, 1, 8, 8]} for _ in range(9)
+    ] + [
+        {"kind": "video", "latent_dims": [1, 24, 2, 8, 8]} for _ in range(3)
+    ]
+    qfcs.build_av_cond_select_plan(p_12.model._cond_select_options, conds_12, patch_hw=(2, 2))
+    assert all("keep_mask_b64" in c for c in conds_12)
+
+    # Full 16-slot pixels & masks (matches engine QF_MAX_STEP_REFS=16)
+    kw_16_px = {"reference_pixels": px_pool[0]}
+    kw_16_msk = {"custom_keep_mask": msk_pool[0]}
+    for idx in range(2, 17):
+        kw_16_px[f"reference_pixels_{idx}"] = px_pool[idx - 1]
+        kw_16_msk[f"custom_keep_mask_{idx}"] = msk_pool[idx - 1]
+    (p_16,) = node.apply(base_patcher, enabled=True, mode="priority", target_drop_ratio=0.5, **kw_16_px)
+    assert p_16.model._cond_select_options.reference_pixels == px_pool
+    ref_lats_16 = [torch.zeros((1, 16, 4, 4)) for _ in range(16)]
+    sref_16, _ = qfcs.build_step_ref_select_plan(p_16.model._cond_select_options, ref_lats_16)
+    assert len(sref_16) == 16
+
+    (p_16_m,) = node.apply(base_patcher, enabled=True, provider="custom_mask", **kw_16_msk)
+    assert p_16_m.model._cond_select_options.custom_keep_mask == msk_pool
+    sref_16_m, _ = qfcs.build_step_ref_select_plan(p_16_m.model._cond_select_options, ref_lats_16)
+    assert len(sref_16_m) == 16
+
+    # Sparse slots passed in reverse/non-numeric dict order MUST sort numerically (2 < 5 < 16, NOT "16" < "2")
+    (p_sp_px,) = node.apply(
+        base_patcher,
+        enabled=True,
+        reference_pixels_16=px_pool[15],
+        reference_pixels_5=px_pool[4],
+        reference_pixels_2=px_pool[1],
+    )
+    assert p_sp_px.model._cond_select_options.reference_pixels == [px_pool[1], px_pool[4], px_pool[15]]
+
+    (p_sp_msk,) = node.apply(
+        base_patcher,
+        enabled=True,
+        provider="custom_mask",
+        custom_keep_mask_16=msk_pool[15],
+        custom_keep_mask_5=msk_pool[4],
+        custom_keep_mask_2=msk_pool[1],
+    )
+    assert p_sp_msk.model._cond_select_options.custom_keep_mask == [msk_pool[1], msk_pool[4], msk_pool[15]]
+
+    # Out-of-range and unknown slot kwargs fail closed with ValueError (even when value is None)
+    for bad_kw in (
+        {"reference_pixels_17": px1},
+        {"reference_pixels_17": None},
+        {"reference_pixels_0": px1},
+        {"reference_pixels_1": px1},
+        {"custom_keep_mask_17": m1},
+        {"custom_keep_mask_0": m1},
+        {"custom_keep_mask_1": m1},
+        {"foo": px1},
+    ):
+        with pytest.raises(ValueError, match="unexpected input slot"):
+            node.apply(base_patcher, enabled=True, reference_pixels=px1, **bad_kw)
+
 
 def test_mutation_multi_slot_and_empty_native_guards_killed():
     pkg = _load_plugin_pkg()
@@ -915,6 +1004,16 @@ def test_mutation_multi_slot_and_empty_native_guards_killed():
         assert isinstance(att_msk.custom_keep_mask, list) and len(att_msk.custom_keep_mask) == 2
         assert att_msk.custom_keep_mask[0] is m1 and att_msk.custom_keep_mask[1] is m2
 
+    def _oracle_unknown_slot_guard(mod):
+        raised = False
+        try:
+            mod.QuantFuncConditionSelect().apply(
+                base_patcher, enabled=True, reference_pixels=px1, reference_pixels_17=px2
+            )
+        except ValueError:
+            raised = True
+        assert raised, "out-of-range reference_pixels_17 must raise ValueError"
+
     mutations = (
         (
             "drop_apply_custom_mask_guard",
@@ -947,16 +1046,28 @@ def test_mutation_multi_slot_and_empty_native_guards_killed():
         (
             "drop_multi_slot_merge",
             "        px_list = [\n"
-            "            p for p in (reference_pixels, reference_pixels_2, reference_pixels_3, reference_pixels_4)\n"
+            "            p for p in (reference_pixels, *(kwargs.get(name) for name in _REF_PIXEL_SLOT_NAMES[1:]))\n"
             "            if p is not None\n"
             "        ]\n"
             "        msk_list = [\n"
-            "            m for m in (custom_keep_mask, custom_keep_mask_2, custom_keep_mask_3, custom_keep_mask_4)\n"
+            "            m for m in (custom_keep_mask, *(kwargs.get(name) for name in _CUSTOM_MASK_SLOT_NAMES[1:]))\n"
             "            if m is not None\n"
             "        ]",
             "        px_list = [p for p in (reference_pixels,) if p is not None]\n"
             "        msk_list = [m for m in (custom_keep_mask,) if m is not None]",
             _oracle_multi_slot_merge,
+            AssertionError,
+        ),
+        (
+            "drop_unknown_slot_guard",
+            "        unknown_kwargs = sorted(k for k in kwargs if k not in _ALLOWED_EXTRA_SLOT_KWARGS)\n"
+            "        if unknown_kwargs:\n"
+            "            raise ValueError(\n"
+            "                f\"QuantFuncConditionSelect: unexpected input slot(s) {unknown_kwargs!r} \"\n"
+            "                f\"(allowed extra slots: reference_pixels_2..{MAX_REF_SLOTS}, custom_keep_mask_2..{MAX_REF_SLOTS}).\"\n"
+            "            )",
+            "        pass",
+            _oracle_unknown_slot_guard,
             AssertionError,
         ),
     )
@@ -968,6 +1079,498 @@ def test_mutation_multi_slot_and_empty_native_guards_killed():
         mut_mod = _exec_mutated(label, old, new)
         with pytest.raises(expected_exc):
             oracle(mut_mod)
+
+
+def test_web_cond_select_dynamic_js_syntax_behavior_and_mutations():
+    import shutil  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+
+    js_path = ROOT / "web" / "quantfunc_cond_select_dynamic.js"
+    src = js_path.read_text(encoding="utf-8")
+    assert all(ord(c) < 128 for c in src), "web/quantfunc_cond_select_dynamic.js must be pure ASCII"
+    assert 'import { app } from "../../scripts/app.js";' in src
+    for forbidden in ("/scripts/ui", "/extensions/core/", "widgetInputs.js", ".splice(", ".target_slot", "graph.links"):
+        assert forbidden not in src, f"forbidden pattern {forbidden!r} found in {js_path.name}"
+
+    node_bin = shutil.which("node")
+    assert node_bin, "node binary is required to verify web/quantfunc_cond_select_dynamic.js"
+    chk = subprocess.run([node_bin, "--check", str(js_path)], capture_output=True, encoding="utf-8", timeout=15)
+    assert chk.returncode == 0, f"node --check failed:\n{chk.stderr}"
+
+    harness = r"""
+import assert from "node:assert/strict";
+
+let registeredExt = null;
+const appObj = {
+  graph: null,
+  canvas: { graph: null },
+  registerExtension(ext) { registeredExt = ext; },
+};
+globalThis.__QF_TEST_APP__ = appObj;
+
+const mod = await import("./web/sub/quantfunc_cond_select_dynamic.js");
+assert.ok(registeredExt, "extension must register");
+assert.equal(registeredExt.name, "QuantFunc.CondSelectDynamicSlots");
+assert.equal(mod.MAX_REF_SLOTS, 16);
+assert.equal(mod.computeVisibleCount([], 16), 1);
+assert.equal(mod.computeVisibleCount([0], 16), 2);
+assert.equal(mod.computeVisibleCount([15], 16), 16);
+
+const flush = () => new Promise((r) => setTimeout(r, 0));
+
+// Authentic @comfyorg/litegraph 1.61.13 fixture:
+// - NodeInputSlot.link is a dynamic getter backed by graph targetIndex via inputs.indexOf(this)
+// - LLink.target_slot setter enforces occupied-target collision rejection
+// - node.isInputConnected(i) queries targetIndex directly (zero deprecated slot.link writes)
+// - node.removeInput(i) performs atomic captureInputLayout + batch replaceNodeInputs
+class FakeLLink {
+  constructor(graph, id, type, targetId, targetSlot) {
+    this._graph = graph;
+    this.id = id;
+    this.type = type;
+    this.target_id = targetId;
+    this._target_slot = targetSlot;
+  }
+  get target_slot() {
+    return this._target_slot;
+  }
+  set target_slot(nextSlot) {
+    const key = `${this.target_id}:${nextSlot}`;
+    const existing = this._graph._targetIndex.get(key);
+    if (existing !== undefined && existing !== this.id) {
+      throw new Error(`occupied-target collision at ${key} (existing=${existing}, incoming=${this.id})`);
+    }
+    const oldKey = `${this.target_id}:${this._target_slot}`;
+    if (this._graph._targetIndex.get(oldKey) === this.id) {
+      this._graph._targetIndex.delete(oldKey);
+    }
+    this._target_slot = nextSlot;
+    this._graph._targetIndex.set(key, this.id);
+  }
+}
+
+class FakeGraph {
+  constructor() {
+    this._nodes = [];
+    this.links = new Map();
+    this._targetIndex = new Map();
+    this._subgraphs = new Map();
+    this._nextNodeId = 1;
+    this._nextLinkId = 100;
+    this.dirtyCount = 0;
+  }
+  add(node) {
+    if (node.id == null) node.id = this._nextNodeId++;
+    node.graph = this;
+    this._nodes.push(node);
+    return node;
+  }
+  attachLink(node, slotIndex, type, forcedId = null) {
+    const id = forcedId ?? this._nextLinkId++;
+    const key = `${node.id}:${slotIndex}`;
+    if (this._targetIndex.has(key)) {
+      throw new Error(`occupied-target at ${key}`);
+    }
+    const lk = new FakeLLink(this, id, type, node.id, slotIndex);
+    this.links.set(id, lk);
+    this._targetIndex.set(key, id);
+    return lk;
+  }
+  detachLinkAt(node, slotIndex) {
+    const key = `${node.id}:${slotIndex}`;
+    const lid = this._targetIndex.get(key);
+    if (lid !== undefined) {
+      this._targetIndex.delete(key);
+      this.links.delete(lid);
+    }
+    return lid ?? null;
+  }
+  getLinkAt(node, slotIndex) {
+    const lid = this._targetIndex.get(`${node.id}:${slotIndex}`);
+    return lid === undefined ? null : (this.links.get(lid) ?? null);
+  }
+  replaceNodeInputs(node, nextInputs, survivingLinks) {
+    // Atomic batch rebuild of targetIndex + LLink._target_slot (mirrors litegraph replaceNodeInputs)
+    for (let i = 0; i < node.inputs.length; i += 1) {
+      this._targetIndex.delete(`${node.id}:${i}`);
+    }
+    node.inputs.splice(0, node.inputs.length, ...nextInputs);
+    for (const [slotObj, lk] of survivingLinks) {
+      const newIdx = node.inputs.indexOf(slotObj);
+      assert.notEqual(newIdx, -1, "surviving linked slot must remain in node.inputs");
+      lk._target_slot = newIdx;
+      this._targetIndex.set(`${node.id}:${newIdx}`, lk.id);
+    }
+  }
+  setDirtyCanvas() {
+    this.dirtyCount += 1;
+  }
+}
+
+class FakeNodeInputSlot {
+  constructor(node, spec) {
+    this._node = node;
+    this.name = spec.name;
+    this.type = spec.type;
+    if (spec.shape !== undefined) this.shape = spec.shape;
+    if (spec.widget !== undefined) this.widget = spec.widget;
+  }
+  get link() {
+    const idx = this._node.inputs.indexOf(this);
+    if (idx === -1 || !this._node.graph) return null;
+    const lk = this._node.graph.getLinkAt(this._node, idx);
+    return lk ? lk.id : null;
+  }
+  set link(_v) {
+    throw new Error("direct assignment to NodeInputSlot.link is deprecated/forbidden");
+  }
+}
+
+function makeFullSlotSpecs() {
+  const specs = [
+    { name: "model", type: "MODEL" },
+    { name: "reference_pixels", type: "IMAGE", shape: 7 },
+    { name: "custom_keep_mask", type: "MASK", shape: 7 },
+  ];
+  for (let i = 2; i <= 16; i += 1) {
+    specs.push({ name: `reference_pixels_${i}`, type: "IMAGE", shape: 7 });
+  }
+  for (let i = 2; i <= 16; i += 1) {
+    specs.push({ name: `custom_keep_mask_${i}`, type: "MASK", shape: 7 });
+  }
+  return specs;
+}
+
+function makeNodeClass(comfyClass) {
+  function FakeNode(graph) {
+    this.id = null;
+    this.comfyClass = comfyClass;
+    this.type = comfyClass;
+    this.graph = null;
+    this.inputs = [];
+    for (const spec of makeFullSlotSpecs()) {
+      this.inputs.push(new FakeNodeInputSlot(this, spec));
+    }
+    this.widgets = [{ name: "enabled", value: true }, { name: "provider", value: "native_mb" }];
+    this.size = [320, 200];
+    this.dirtyCount = 0;
+    if (graph) graph.add(this);
+  }
+  FakeNode.prototype.isInputConnected = function (slotIdx) {
+    if (!this.graph) return false;
+    return this.graph.getLinkAt(this, slotIdx) !== null;
+  };
+  FakeNode.prototype.getInputLink = function (slotIdx) {
+    return this.graph ? this.graph.getLinkAt(this, slotIdx) : null;
+  };
+  FakeNode.prototype.addInput = function (name, type, extra) {
+    const slot = new FakeNodeInputSlot(this, { name, type, ...(extra || {}) });
+    this.inputs.push(slot);
+    return slot;
+  };
+  FakeNode.prototype.removeInput = function (idx) {
+    if (idx < 0 || idx >= this.inputs.length) return;
+    if (this.graph) {
+      // captureInputLayout + atomic replaceNodeInputs
+      const surviving = [];
+      const nextInputs = [];
+      for (let i = 0; i < this.inputs.length; i += 1) {
+        if (i === idx) {
+          this.graph.detachLinkAt(this, i);
+          continue;
+        }
+        const slot = this.inputs[i];
+        nextInputs.push(slot);
+        const lk = this.graph.getLinkAt(this, i);
+        if (lk) surviving.push([slot, lk]);
+      }
+      this.graph.replaceNodeInputs(this, nextInputs, surviving);
+    } else {
+      this.inputs.splice(idx, 1);
+    }
+    this.setDirtyCanvas(true, true);
+  };
+  FakeNode.prototype.computeSize = function () {
+    return [300, 120 + this.inputs.length * 20];
+  };
+  FakeNode.prototype.setSize = function (sz) {
+    this.size = [sz[0], sz[1]];
+  };
+  FakeNode.prototype.setDirtyCanvas = function () {
+    this.dirtyCount += 1;
+  };
+  FakeNode.prototype.configure = function (info) {
+    if (this.graph) {
+      for (let i = 0; i < this.inputs.length; i += 1) {
+        this.graph.detachLinkAt(this, i);
+      }
+    }
+    this.inputs = info.inputs.map((spec) => new FakeNodeInputSlot(this, spec));
+    if (this.graph) {
+      for (let t = 0; t < info.inputs.length; t += 1) {
+        if (info.inputs[t].link != null) {
+          this.graph.attachLink(this, t, info.inputs[t].type, info.inputs[t].link);
+        }
+      }
+    }
+    // Mirror @comfyorg/litegraph: fire onConnectionsChange while iterating inputs!
+    for (let t = 0; t < this.inputs.length; t += 1) {
+      const slot = this.inputs[t];
+      assert.equal(slot.name, info.inputs[t].name, "inputs must not shift mid-configure()");
+      if (this.isInputConnected(t)) {
+        this.onConnectionsChange?.(1, t, true, this.getInputLink(t), slot);
+      }
+    }
+    this.onConfigure?.(info);
+  };
+  FakeNode.prototype.onNodeCreated = function () {};
+  FakeNode.prototype.onConfigure = function () {};
+  FakeNode.prototype.onConnectionsChange = function () {};
+  return FakeNode;
+}
+
+function connectByName(nd, slotName) {
+  const idx = nd.inputs.findIndex((s) => s.name === slotName);
+  assert.notEqual(idx, -1, `slot ${slotName} must exist before connect`);
+  const lk = nd.graph.attachLink(nd, idx, nd.inputs[idx].type);
+  nd.onConnectionsChange(1, idx, true, lk, nd.inputs[idx]);
+  return lk;
+}
+
+function disconnectByName(nd, slotName) {
+  const idx = nd.inputs.findIndex((s) => s.name === slotName);
+  assert.notEqual(idx, -1, `slot ${slotName} must exist before disconnect`);
+  nd.graph.detachLinkAt(nd, idx);
+  nd.onConnectionsChange(1, idx, false, null, nd.inputs[idx]);
+}
+
+function linkedSlotLink(nd, slotName) {
+  const idx = nd.inputs.findIndex((s) => s.name === slotName);
+  if (idx === -1) return null;
+  return nd.getInputLink(idx);
+}
+
+// 1. Non-target node is completely untouched
+const OtherClass = makeNodeClass("QuantFuncH3Loader");
+const origOtherCreated = OtherClass.prototype.onNodeCreated;
+registeredExt.beforeRegisterNodeDef(OtherClass, { name: "QuantFuncH3Loader" });
+assert.equal(OtherClass.prototype.onNodeCreated, origOtherCreated);
+
+// 2. Fresh QuantFuncConditionSelect collapses to [model, reference_pixels, custom_keep_mask]
+const CSClass = makeNodeClass("QuantFuncConditionSelect");
+registeredExt.beforeRegisterNodeDef(CSClass, { name: "QuantFuncConditionSelect" });
+
+const g1 = new FakeGraph();
+const node = new CSClass(g1);
+const origInputsRef = node.inputs;
+node.onNodeCreated();
+assert.equal(node.inputs, origInputsRef, "inputs array identity must be preserved for Vue proxy");
+assert.deepEqual(node.inputs.map((s) => s.name), ["model", "reference_pixels", "custom_keep_mask"]);
+assert.equal(node.size[0], 320, "user width preserved");
+assert.ok(node.dirtyCount >= 1);
+
+// 3. Output slot change (type === 2) must be ignored completely (no slot changes, no extra dirty)
+const dirtyBeforeOut = node.dirtyCount;
+const fakeMissingMask = node.inputs.findIndex((s) => s.name === "custom_keep_mask");
+g1.attachLink(node, fakeMissingMask, "MASK", 777);
+// Firing type=2 (OUTPUT) must NOT grow custom_keep_mask_2!
+node.onConnectionsChange(2, 0, true, null, null);
+assert.deepEqual(node.inputs.map((s) => s.name), ["model", "reference_pixels", "custom_keep_mask"]);
+assert.equal(node.dirtyCount, dirtyBeforeOut);
+g1.detachLinkAt(node, fakeMissingMask);
+
+// 4. Scenario B: connect custom_keep_mask FIRST, then reference_pixels, then reference_pixels_2
+//    -> zero MASK->IMAGE hijacking; custom_keep_mask stays stably connected at index 2 with its exact MASK link!
+const mskLk0 = connectByName(node, "custom_keep_mask");
+assert.equal(linkedSlotLink(node, "custom_keep_mask")?.id, mskLk0.id);
+assert.equal(linkedSlotLink(node, "custom_keep_mask")?.type, "MASK");
+assert.deepEqual(node.inputs.map((s) => s.name), [
+  "model", "reference_pixels", "custom_keep_mask", "custom_keep_mask_2",
+]);
+
+const pxLk0 = connectByName(node, "reference_pixels");
+assert.equal(linkedSlotLink(node, "custom_keep_mask")?.id, mskLk0.id);
+assert.equal(linkedSlotLink(node, "custom_keep_mask")?.type, "MASK");
+assert.equal(linkedSlotLink(node, "reference_pixels")?.id, pxLk0.id);
+assert.equal(linkedSlotLink(node, "reference_pixels_2"), null);
+assert.ok(node.inputs.some((s) => s.name === "reference_pixels_2"));
+
+const pxLk1 = connectByName(node, "reference_pixels_2");
+assert.equal(linkedSlotLink(node, "custom_keep_mask")?.id, mskLk0.id);
+assert.equal(linkedSlotLink(node, "reference_pixels_2")?.id, pxLk1.id);
+assert.ok(node.inputs.some((s) => s.name === "reference_pixels_3"));
+
+// 5. Independent custom_keep_mask 1..16 growth (pxCount < mskCount) and full collapse
+for (let i = 2; i <= 16; i += 1) {
+  const lk = connectByName(node, `custom_keep_mask_${i}`);
+  assert.equal(linkedSlotLink(node, `custom_keep_mask_${i}`)?.id, lk.id);
+}
+assert.equal(node.inputs.filter((s) => s.name.startsWith("custom_keep_mask")).length, 16);
+assert.equal(node.inputs.filter((s) => s.name.startsWith("reference_pixels")).length, 3);
+assert.equal(linkedSlotLink(node, "reference_pixels_2")?.id, pxLk1.id);
+
+for (let i = 16; i >= 2; i -= 1) {
+  disconnectByName(node, `custom_keep_mask_${i}`);
+}
+await flush();
+assert.equal(node.inputs.filter((s) => s.name.startsWith("custom_keep_mask")).length, 2);
+assert.equal(linkedSlotLink(node, "custom_keep_mask")?.id, mskLk0.id);
+assert.equal(linkedSlotLink(node, "reference_pixels_2")?.id, pxLk1.id);
+
+// 6. Grow reference_pixels up to 16 (stopping cleanly at 16, no _17), then collapse back to 3 connected + 1 empty
+for (let i = 3; i <= 16; i += 1) {
+  connectByName(node, `reference_pixels_${i}`);
+}
+assert.equal(node.inputs.filter((s) => s.name.startsWith("reference_pixels")).length, 16);
+assert.equal(linkedSlotLink(node, "custom_keep_mask")?.id, mskLk0.id);
+for (let i = 16; i >= 4; i -= 1) {
+  disconnectByName(node, `reference_pixels_${i}`);
+}
+await flush();
+assert.equal(node.inputs.filter((s) => s.name.startsWith("reference_pixels")).length, 4);
+assert.ok(node.inputs.some((s) => s.name === "reference_pixels_4"));
+assert.equal(linkedSlotLink(node, "custom_keep_mask")?.id, mskLk0.id);
+
+// 7. Sparse wire-swap on reference_pixels_3 while _2 is empty preserves _3 connected
+disconnectByName(node, "reference_pixels_2");
+await flush();
+assert.ok(node.inputs.some((s) => s.name === "reference_pixels_4"));
+disconnectByName(node, "reference_pixels_3");
+const swappedLk = connectByName(node, "reference_pixels_3");
+await flush();
+assert.equal(linkedSlotLink(node, "reference_pixels_3")?.id, swappedLk.id);
+assert.ok(node.inputs.some((s) => s.name === "reference_pixels_4"));
+
+// 8. Scenario A: Real 8-workflow multi-ref saved JSON restore (configure + afterConfigureGraph)
+//    [model(0,13), reference_pixels(1,14), custom_keep_mask(2,null), reference_pixels_2(3,15),
+//     reference_pixels_3(4,null), reference_pixels_4(5,null), custom_keep_mask_2..4(6..8,null),
+//     widget-converted residual_threshold(9,99)]
+//    -> 0 broken links, 0 hijacking, reference_pixels_2 stays at index 3, widget input remapped cleanly!
+const gSaved = new FakeGraph();
+const nSaved = new CSClass(gSaved);
+nSaved.onNodeCreated();
+nSaved.configure({
+  inputs: [
+    { name: "model", type: "MODEL", link: 13 },
+    { name: "reference_pixels", type: "IMAGE", shape: 7, link: 14 },
+    { name: "custom_keep_mask", type: "MASK", shape: 7, link: null },
+    { name: "reference_pixels_2", type: "IMAGE", shape: 7, link: 15 },
+    { name: "reference_pixels_3", type: "IMAGE", shape: 7, link: null },
+    { name: "reference_pixels_4", type: "IMAGE", shape: 7, link: null },
+    { name: "custom_keep_mask_2", type: "MASK", shape: 7, link: null },
+    { name: "custom_keep_mask_3", type: "MASK", shape: 7, link: null },
+    { name: "custom_keep_mask_4", type: "MASK", shape: 7, link: null },
+    { name: "residual_threshold", type: "FLOAT", widget: { name: "residual_threshold" }, link: 99 },
+  ],
+});
+appObj.graph = gSaved;
+appObj.canvas.graph = null;
+registeredExt.afterConfigureGraph();
+await flush();
+assert.deepEqual(nSaved.inputs.map((s) => s.name), [
+  "model", "reference_pixels", "custom_keep_mask",
+  "reference_pixels_2", "reference_pixels_3", "residual_threshold",
+]);
+assert.equal(linkedSlotLink(nSaved, "model")?.id, 13);
+assert.equal(linkedSlotLink(nSaved, "reference_pixels")?.id, 14);
+assert.equal(linkedSlotLink(nSaved, "custom_keep_mask"), null);
+assert.equal(linkedSlotLink(nSaved, "reference_pixels_2")?.id, 15);
+assert.equal(linkedSlotLink(nSaved, "reference_pixels_2")?.target_slot, 3);
+assert.equal(linkedSlotLink(nSaved, "residual_threshold")?.id, 99);
+assert.equal(linkedSlotLink(nSaved, "residual_threshold")?.target_slot, 5);
+
+// 9. afterConfigureGraph covers app.canvas.graph !== app.graph + nested _subgraphs with cycle guard
+const gCanvas = new FakeGraph();
+const nCanvas = new CSClass(gCanvas);
+const gSub1 = new FakeGraph();
+const nSub1 = new CSClass(gSub1);
+const gSub2 = new FakeGraph();
+const nSub2 = new CSClass(gSub2);
+gCanvas._subgraphs.set("sub1", gSub1);
+gSub1._subgraphs.set("sub2", gSub2);
+// Intentional cycle back to root and self to prove visited guard prevents infinite recursion!
+gSub2._subgraphs.set("cycle_root", gCanvas);
+gSub2._subgraphs.set("cycle_self", gSub2);
+appObj.graph = gSaved;
+appObj.canvas.graph = gCanvas;
+registeredExt.afterConfigureGraph();
+assert.deepEqual(nCanvas.inputs.map((s) => s.name), ["model", "reference_pixels", "custom_keep_mask"]);
+assert.deepEqual(nSub1.inputs.map((s) => s.name), ["model", "reference_pixels", "custom_keep_mask"]);
+assert.deepEqual(nSub2.inputs.map((s) => s.name), ["model", "reference_pixels", "custom_keep_mask"]);
+
+// 10. Prototype pollution negative test on minimal classic stub (no isInputConnected, plain links={})
+const plainGraph = { links: {}, setDirtyCanvas() {} };
+const protoNode = {
+  comfyClass: "QuantFuncConditionSelect",
+  graph: plainGraph,
+  inputs: [
+    { name: "model", type: "MODEL", link: 1 },
+    { name: "reference_pixels", type: "IMAGE", link: "__proto__" },
+    { name: "reference_pixels_2", type: "IMAGE", link: null },
+    { name: "custom_keep_mask", type: "MASK", link: null },
+  ],
+  addInput(name, type, extra) { this.inputs.push({ name, type, link: null, ...(extra || {}) }); },
+  removeInput(idx) { this.inputs.splice(idx, 1); },
+};
+mod.syncDynamicSlots(protoNode);
+assert.equal(({}).target_slot, undefined, "Object.prototype must never be polluted");
+assert.equal(Object.prototype.target_slot, undefined);
+assert.deepEqual(protoNode.inputs.map((s) => s.name), ["model", "reference_pixels", "custom_keep_mask"]);
+
+// 11. queueMicrotask absent fallback branch still collapses cleanly synchronously
+const savedQM = globalThis.queueMicrotask;
+globalThis.queueMicrotask = undefined;
+try {
+  const gSync = new FakeGraph();
+  const nSync = new CSClass(gSync);
+  nSync.onNodeCreated();
+  connectByName(nSync, "reference_pixels");
+  assert.ok(nSync.inputs.some((s) => s.name === "reference_pixels_2"));
+  disconnectByName(nSync, "reference_pixels");
+  assert.deepEqual(nSync.inputs.map((s) => s.name), ["model", "reference_pixels", "custom_keep_mask"]);
+} finally {
+  globalThis.queueMicrotask = savedQM;
+}
+
+console.log(JSON.stringify({ ok: true }));
+"""
+
+    def _run_js(js_src: str):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "package.json").write_text('{"type": "module"}\n', encoding="utf-8")
+            (root / "scripts").mkdir()
+            (root / "web" / "sub").mkdir(parents=True)
+            (root / "scripts" / "app.js").write_text(
+                "export const app = globalThis.__QF_TEST_APP__;\n",
+                encoding="utf-8",
+            )
+            (root / "web" / "sub" / "quantfunc_cond_select_dynamic.js").write_text(js_src, encoding="utf-8")
+            (root / "run.mjs").write_text(harness, encoding="utf-8")
+            return subprocess.run(
+                [node_bin, str(root / "run.mjs")],
+                cwd=str(root),
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+            )
+
+    proc = _run_js(src)
+    assert proc.returncode == 0, f"JS harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert json.loads(proc.stdout.strip().splitlines()[-1])["ok"] is True
+
+    js_mutations = (
+        ("drop_target_node_filter", "if (nodeData?.name !== TARGET_NODE) return;", "// removed"),
+        ("drop_max_slots_cap", "return Math.min(lastConnected + 2, maxSlots);", "return lastConnected + 2;"),
+        ("drop_configuring_guard", "CONFIGURING.add(this);", "// removed"),
+        ("drop_output_type_filter", "(type === undefined || type === INPUT_SLOT_TYPE)", "true"),
+        ("drop_subgraph_recursion", "for (const sub of iterCollection(graph._subgraphs)) {", "if (false) for (const sub of iterCollection(graph._subgraphs)) {"),
+    )
+    for label, old, new in js_mutations:
+        assert old in src, f"JS mutation {label}: anchor missing"
+        mut_proc = _run_js(src.replace(old, new, 1))
+        assert mut_proc.returncode != 0, f"JS mutation {label} unexpectedly passed harness"
 
 
 def _make_stub_model(cls, lib: _RecordingLib):

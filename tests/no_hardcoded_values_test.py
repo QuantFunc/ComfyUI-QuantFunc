@@ -168,6 +168,7 @@ ALLOWED = {
     ("qf_cond_select.py", "MAX_TEXT_KEEP_TOKENS"): "upper token bound matching C-API text_keep_plan orig_len limit",
     ("qf_cond_select.py", "MAX_STEP_REF_MASK_TOKENS"): "upper token bound matching C-API step_ref_keep_masks orig_tokens cap",
     ("qf_cond_select.py", "MAX_DENSE_TAIL_STEPS"): "upper step bound matching C-API cond_select_schedule dense_tail_steps limit",
+    ("qf_cond_select.py", "MAX_REF_SLOTS"): "maximum multi-reference IMAGE/MASK input slots matching engine QF_MAX_STEP_REFS=16",
     ("qf_cond_select.py", "DEFAULT_TAU_M"): "default motion salience threshold for native macroblock selection",
     ("qf_cond_select.py", "DEFAULT_TAU_R"): "default video inter-frame residual salience threshold for native macroblock selection",
     ("qf_cond_select.py", "DEFAULT_IMAGE_TAU_R"): "default image intra-residual salience threshold for native macroblock selection",

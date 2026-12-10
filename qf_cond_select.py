@@ -19,6 +19,7 @@ MAX_COND_KEEP_TOKENS = 262144
 MAX_TEXT_KEEP_TOKENS = 65536
 MAX_STEP_REF_MASK_TOKENS = 65536
 MAX_DENSE_TAIL_STEPS = 1024
+MAX_REF_SLOTS = 16
 
 DEFAULT_TAU_M = 5.0
 DEFAULT_TAU_R = 1.0
@@ -86,6 +87,14 @@ IMAGE_TEMPORAL_GRID = (1, None)
 VALID_PROVIDERS = ("native_mb", "custom_mask")
 VALID_MODES = ("threshold", "priority", "hybrid")
 VALID_SCHEDULES = ("static", "prefix_sparse_tail_full")
+
+_REF_PIXEL_SLOT_NAMES = ("reference_pixels",) + tuple(
+    f"reference_pixels_{i}" for i in range(2, MAX_REF_SLOTS + 1)
+)
+_CUSTOM_MASK_SLOT_NAMES = ("custom_keep_mask",) + tuple(
+    f"custom_keep_mask_{i}" for i in range(2, MAX_REF_SLOTS + 1)
+)
+_ALLOWED_EXTRA_SLOT_KWARGS = frozenset(_REF_PIXEL_SLOT_NAMES[1:] + _CUSTOM_MASK_SLOT_NAMES[1:])
 
 _DCT_8X8_NP = None
 
@@ -1467,6 +1476,41 @@ class QuantFuncConditionSelect:
 
     @classmethod
     def INPUT_TYPES(cls):
+        optional: dict[str, Any] = {
+            "provider": (
+                list(VALID_PROVIDERS),
+                {
+                    "default": "native_mb",
+                    "tooltip": "Source used to choose kept reference entries: native_mb analyzes pixels; custom_mask uses an explicit MASK.",
+                },
+            ),
+            "reference_pixels": (
+                "IMAGE",
+                {
+                    "tooltip": "Pixel frames of the reference image or video used to score salience.",
+                },
+            ),
+            "custom_keep_mask": (
+                "MASK",
+                {
+                    "tooltip": "Explicit binary keep mask choosing which reference regions to keep.",
+                },
+            ),
+        }
+        for slot_idx in range(2, MAX_REF_SLOTS + 1):
+            optional[f"reference_pixels_{slot_idx}"] = (
+                "IMAGE",
+                {
+                    "tooltip": f"Optional reference image or video #{slot_idx} when multiple visual conditions are wired.",
+                },
+            )
+        for slot_idx in range(2, MAX_REF_SLOTS + 1):
+            optional[f"custom_keep_mask_{slot_idx}"] = (
+                "MASK",
+                {
+                    "tooltip": f"Optional explicit binary keep mask #{slot_idx} for multi-reference conditions.",
+                },
+            )
         return {
             "required": {
                 "model": ("MODEL",),
@@ -1539,63 +1583,7 @@ class QuantFuncConditionSelect:
                     },
                 ),
             },
-            "optional": {
-                "provider": (
-                    list(VALID_PROVIDERS),
-                    {
-                        "default": "native_mb",
-                        "tooltip": "Source used to choose kept reference entries: native_mb analyzes pixels; custom_mask uses an explicit MASK.",
-                    },
-                ),
-                "reference_pixels": (
-                    "IMAGE",
-                    {
-                        "tooltip": "Pixel frames of the reference image or video used to score salience.",
-                    },
-                ),
-                "custom_keep_mask": (
-                    "MASK",
-                    {
-                        "tooltip": "Explicit binary keep mask choosing which reference regions to keep.",
-                    },
-                ),
-                "reference_pixels_2": (
-                    "IMAGE",
-                    {
-                        "tooltip": "Optional 2nd reference image or video when multiple visual conditions are wired.",
-                    },
-                ),
-                "reference_pixels_3": (
-                    "IMAGE",
-                    {
-                        "tooltip": "Optional 3rd reference image or video when multiple visual conditions are wired.",
-                    },
-                ),
-                "reference_pixels_4": (
-                    "IMAGE",
-                    {
-                        "tooltip": "Optional 4th reference image or video when multiple visual conditions are wired.",
-                    },
-                ),
-                "custom_keep_mask_2": (
-                    "MASK",
-                    {
-                        "tooltip": "Optional 2nd explicit binary keep mask for multi-reference conditions.",
-                    },
-                ),
-                "custom_keep_mask_3": (
-                    "MASK",
-                    {
-                        "tooltip": "Optional 3rd explicit binary keep mask for multi-reference conditions.",
-                    },
-                ),
-                "custom_keep_mask_4": (
-                    "MASK",
-                    {
-                        "tooltip": "Optional 4th explicit binary keep mask for multi-reference conditions.",
-                    },
-                ),
-            },
+            "optional": optional,
         }
 
     RETURN_TYPES = ("MODEL",)
@@ -1620,13 +1608,14 @@ class QuantFuncConditionSelect:
         provider="native_mb",
         reference_pixels=None,
         custom_keep_mask=None,
-        reference_pixels_2=None,
-        reference_pixels_3=None,
-        reference_pixels_4=None,
-        custom_keep_mask_2=None,
-        custom_keep_mask_3=None,
-        custom_keep_mask_4=None,
+        **kwargs,
     ):
+        unknown_kwargs = sorted(k for k in kwargs if k not in _ALLOWED_EXTRA_SLOT_KWARGS)
+        if unknown_kwargs:
+            raise ValueError(
+                f"QuantFuncConditionSelect: unexpected input slot(s) {unknown_kwargs!r} "
+                f"(allowed extra slots: reference_pixels_2..{MAX_REF_SLOTS}, custom_keep_mask_2..{MAX_REF_SLOTS})."
+            )
         inner = getattr(model, "model", None)
         if inner is None or not getattr(inner, "_SUPPORTS_COND_SELECT", False):
             tag = getattr(inner, "_TAG", type(inner).__name__ if inner is not None else type(model).__name__)
@@ -1637,11 +1626,11 @@ class QuantFuncConditionSelect:
         if not isinstance(enabled, bool):
             raise ValueError(f"QuantFuncConditionSelect: enabled must be a boolean, got {enabled!r}")
         px_list = [
-            p for p in (reference_pixels, reference_pixels_2, reference_pixels_3, reference_pixels_4)
+            p for p in (reference_pixels, *(kwargs.get(name) for name in _REF_PIXEL_SLOT_NAMES[1:]))
             if p is not None
         ]
         msk_list = [
-            m for m in (custom_keep_mask, custom_keep_mask_2, custom_keep_mask_3, custom_keep_mask_4)
+            m for m in (custom_keep_mask, *(kwargs.get(name) for name in _CUSTOM_MASK_SLOT_NAMES[1:]))
             if m is not None
         ]
         merged_px = None if not px_list else (px_list[0] if len(px_list) == 1 else px_list)

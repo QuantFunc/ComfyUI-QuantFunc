@@ -81,12 +81,14 @@ COND_SELECT_WIDGET_KEYS = (
     "select_vlm_vision",
     "provider",
 )
-COND_SELECT_PIXEL_SLOTS = (
-    "reference_pixels",
-    "reference_pixels_2",
-    "reference_pixels_3",
-    "reference_pixels_4",
+COND_SELECT_MAX_REF_SLOTS = 16
+COND_SELECT_PIXEL_SLOTS = ("reference_pixels",) + tuple(
+    f"reference_pixels_{i}" for i in range(2, COND_SELECT_MAX_REF_SLOTS + 1)
 )
+COND_SELECT_MASK_SLOTS = ("custom_keep_mask",) + tuple(
+    f"custom_keep_mask_{i}" for i in range(2, COND_SELECT_MAX_REF_SLOTS + 1)
+)
+COND_SELECT_ALLOWED_INPUT_NAMES = frozenset(("model",) + COND_SELECT_PIXEL_SLOTS + COND_SELECT_MASK_SLOTS)
 COND_SELECT_IMAGE_WIDGETS = [True, "threshold", 0.7, 1.5, 5.0, "static", 0, False, "native_mb"]
 COND_SELECT_H3_4STEP_WIDGETS = [True, "threshold", 0.7, 1.5, 5.0, "prefix_sparse_tail_full", 1, False, "native_mb"]
 COND_SELECT_H3_6STEP_WIDGETS = [True, "threshold", 0.7, 1.5, 5.0, "prefix_sparse_tail_full", 2, False, "native_mb"]
@@ -2461,12 +2463,19 @@ def _validate_cond_select(name, doc):
             )
 
     # Verify reference_pixels* wiring matches conditioning node visual reference sources in exact order (Stage 1 & Stage 2)
-    cs_in_by_name = {inp.get("name"): inp for inp in (cs.get("inputs") or [])}
+    cs_in_by_name = {}
+    for inp in (cs.get("inputs") or []):
+        sname = inp.get("name")
+        if inp.get("widget") is None and sname not in COND_SELECT_ALLOWED_INPUT_NAMES:
+            raise ValueError(f"{name}: {COND_SELECT_NODE_TYPE} has unexpected input slot {sname!r}")
+        cs_in_by_name[sname] = inp
+    if "reference_pixels" not in cs_in_by_name:
+        raise ValueError(f"{name}: {COND_SELECT_NODE_TYPE} missing input slot 'reference_pixels'")
     wired_px_srcs = []
     for slot_name in COND_SELECT_PIXEL_SLOTS:
         inp = cs_in_by_name.get(slot_name)
         if inp is None:
-            raise ValueError(f"{name}: {COND_SELECT_NODE_TYPE} missing input slot {slot_name!r}")
+            continue
         lid = inp.get("link")
         if lid is not None:
             src_id = links_by_id[lid][1]
@@ -6125,6 +6134,47 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
 
                 with self.assertRaisesRegex(ValueError, f"{s2_type}.*missing wired visual reference slot"):
                     validate_workflow(ds_wf, self._mutate_doc(ds_wf, mut_s2_drop), self.schemas)
+
+        # 4) Dynamic 1..16 slot contract branches:
+        #    (a) Positive: compacted single-ref workflow carrying only [model, reference_pixels, custom_keep_mask] passes
+        #    (b) Negative: out-of-range/unknown slot (reference_pixels_17 / reference_pixels_0) rejected
+        #    (c) Negative: missing base reference_pixels slot rejected
+        compact_wf = "QuantFunc-QwenImage21-edit.json"
+        with self.subTest(case="compact_dynamic_slots_accepted", wf=compact_wf):
+            def mut_compact(doc):
+                cs = next(n for n in doc["nodes"] if n["type"] == COND_SELECT_NODE_TYPE)
+                cs["inputs"] = [
+                    i for i in cs["inputs"]
+                    if i["name"] in ("model", "reference_pixels", "custom_keep_mask")
+                ]
+
+            validate_workflow(compact_wf, self._mutate_doc(compact_wf, mut_compact), self.schemas)
+
+        for bad_slot in ("reference_pixels_17", "reference_pixels_0", "custom_keep_mask_17"):
+            with self.subTest(case="unexpected_cs_slot_rejected", slot=bad_slot):
+                def mut_bad_slot(doc, sname=bad_slot):
+                    cs = next(n for n in doc["nodes"] if n["type"] == COND_SELECT_NODE_TYPE)
+                    cs["inputs"].append({"name": sname, "type": "IMAGE", "shape": 7, "link": None})
+
+                with self.assertRaisesRegex(ValueError, "unexpected input slot"):
+                    validate_workflow(compact_wf, self._mutate_doc(compact_wf, mut_bad_slot), self.schemas)
+
+        with self.subTest(case="missing_base_reference_pixels_rejected", wf=compact_wf):
+            def mut_drop_base_px(doc):
+                cs = next(n for n in doc["nodes"] if n["type"] == COND_SELECT_NODE_TYPE)
+                idx = next(i for i, inp in enumerate(cs["inputs"]) if inp["name"] == "reference_pixels")
+                old_lid = cs["inputs"][idx]["link"]
+                cs["inputs"].pop(idx)
+                doc["links"] = [l for l in doc["links"] if l[0] != old_lid]
+                for l in doc["links"]:
+                    if l[3] == cs["id"] and l[4] > idx:
+                        l[4] -= 1
+                for n in doc["nodes"]:
+                    for out in n.get("outputs") or []:
+                        out["links"] = [x for x in (out.get("links") or []) if x != old_lid]
+
+            with self.assertRaisesRegex(ValueError, "missing input slot 'reference_pixels'"):
+                validate_workflow(compact_wf, self._mutate_doc(compact_wf, mut_drop_base_px), self.schemas)
 
 
 if __name__ == "__main__":
