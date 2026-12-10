@@ -266,17 +266,21 @@ def make_engine_factory(get_engine_fn, bind_pipeline_model):
     """Weakref-backed deferred factory so model<->engine cycles never occur."""
     engine_models = []
 
-    def factory():
-        eng, ckey = get_engine_fn()
+    def bind_models(ckey):
         for wr in engine_models:
             m = wr()
             if m is not None:
                 bind_pipeline_model(ckey, m)
+
+    def factory():
+        eng, ckey = get_engine_fn()
+        bind_models(ckey)
         return eng, ckey
 
     def register_model(m):
         engine_models.append(weakref.ref(m))
 
+    factory._bind_models = bind_models
     return factory, register_model
 
 
@@ -702,16 +706,28 @@ class QFSessionModelMixin:
         floor = int(super().memory_required(
             self._qf_engine_latent_dims(input_shape, strict=False),
             cond_shapes=cond_shapes or {})) if (eng is None and not cold_known) else 0
-        total = int(max(floor, comfy_side + need))
-        sig = (tuple(int(d) for d in input_shape), comfy_side, need, floor, eng is None, cold_known)
+        dev = getattr(self, "device", None)
+        if getattr(dev, "type", None) != "cuda":
+            patcher = getattr(self, "current_patcher", None)
+            cand = getattr(patcher, "load_device", None) if patcher is not None else None
+            if getattr(cand, "type", None) != "cuda":
+                cand = getattr(self, "_qf_load_device", None)
+            if cand is not None:
+                dev = cand
+        budget = int(getattr(lazy, "vram_budget_bytes", 0) or 0) if lazy is not None else 0
+        wddm_delta = (int(qfe.wddm_safety_margin_delta_bytes(dev, vram_budget_bytes=budget))
+                      if (eng is not None or cold_known) else 0)
+        total = int(max(floor, comfy_side + need + wddm_delta))
+        sig = (tuple(int(d) for d in input_shape), comfy_side, need, floor, wddm_delta, eng is None, cold_known)
         if sig != getattr(self, "_qf_ledger_last", None):
             self._qf_ledger_last = sig
             try:
                 hold = f"{int(eng.resident_vram_bytes()) >> 20} MB" if eng is not None else "0 MB"
             except Exception as error:  # noqa: BLE001
                 hold = f"unknown ({type(error).__name__}: {error})"
+            wddm_note = f", wddm delta {wddm_delta >> 20} MB" if wddm_delta else ""
             qfe.info(
-                "[qf_native] VRAM ledger: memory_required%s = %d MB (comfy-side %d MB, engine need %d MB%s); "
+                "[qf_native] VRAM ledger: memory_required%s = %d MB (comfy-side %d MB, engine need %d MB%s%s); "
                 "engine hold %s"
                 % (list(sig[0]), total >> 20, comfy_side >> 20, need >> 20,
                    (" (cold: incremental working set; resident weights reported via model_size)"
@@ -721,6 +737,7 @@ class QFSessionModelMixin:
                     " (cold: no pipeline yet; comfy's own estimate %d MB is the floor)" % (floor >> 20))
                    if eng is None else
                    ("" if need else " (0: covered by what it holds, or nothing measured yet)"),
+                   wddm_note,
                    hold), flush=True)
         return total
 
@@ -1151,10 +1168,12 @@ class QFLazyEngine:
     """Deferred QFEngineHandle proxy: materializes on first real use and applies API key + LoRAs in place."""
 
     def __init__(self, factory, api_key=None, read_auth=None, peek_cached=None, estimate_cold=None,
-                 vram_budget_bytes=0, recipe_key=None):
+                 vram_budget_bytes=0, recipe_key=None, retire=None, bind_cached=None):
         self._factory = factory
         self._peek_cached = peek_cached
         self._estimate_cold = estimate_cold
+        self._retire = retire
+        self._bind_cached = bind_cached if callable(bind_cached) else getattr(factory, "_bind_models", None)
         self._real = None
         self._ckey = None
         self._recipe_key = recipe_key
@@ -1270,12 +1289,16 @@ class QFLazyEngine:
             return self._real
         self._drop_dead_real()
         if callable(self._peek_cached):
-            hit = self._peek_cached()
-            if hit is not None:
-                eng, ckey = hit
-                if isinstance(eng, qfe.QFEngineHandle) and eng.xfm is not None:
-                    self._adopt_real(eng, ckey)
-                    return self._real
+            with _engine_cache_acquisition(self) as acquisition:
+                hit = self._peek_cached()
+                if hit is not None:
+                    eng, ckey = hit
+                    if isinstance(eng, qfe.QFEngineHandle) and eng.xfm is not None:
+                        if callable(self._bind_cached):
+                            self._bind_cached(ckey)
+                        self._adopt_real(eng, ckey)
+                        return self._real
+                acquisition.rollback()
         return None
 
     def lora_set(self):
@@ -1314,6 +1337,23 @@ class QFLazyEngine:
     def unload_vram(self, bytes_requested=qfe.QF_UINT64_MAX):
         entry = self._real if self.materialized else self.ensure_if_cached()
         return 0 if entry is None else entry.unload_vram(bytes_requested)
+
+    def retire_for_full_unload(self):
+        """Retire the cached native handle directly (zero D2H) during unload_all_models if unshared."""
+        real = self._real
+        ckey = self._ckey
+        if real is None or getattr(real, "xfm", None) is None:
+            return False
+        if ckey is None or not callable(self._retire):
+            return False
+        if not self._retire(ckey, real, self):
+            return False
+        self._real = None
+        self._ckey = None
+        self.capacity_bytes = None
+        self.host_weight_bytes = None
+        self._destroyed = False
+        return True
 
     def reference_audio_pending(self):
         return self._real is not None and self._real.reference_audio_pending()
@@ -1379,6 +1419,7 @@ def family_build(deps, weights_path, create_extra, supported_model, unet_config,
     peek_engine = deps.get("peek_engine")
     estimate_engine = deps.get("estimate_engine")
     recipe_key_fn = deps.get("recipe_key")
+    retire_engine = deps.get("retire_engine")
     loader_sig = LOADER_SIG.get()
     api_key = LOADER_API_KEY.get()
 
@@ -1404,7 +1445,7 @@ def family_build(deps, weights_path, create_extra, supported_model, unet_config,
         engine = QFLazyEngine(factory, api_key=api_key, read_auth=read_auth,
                               peek_cached=peek_fn, estimate_cold=est_fn,
                               vram_budget_bytes=max(0, budget_mb) << 20,
-                              recipe_key=rk)
+                              recipe_key=rk, retire=retire_engine)
         model = make_model(model_config, engine, device)
         model._qf_loader_sig = loader_sig
         register_model(model)
@@ -1449,6 +1490,8 @@ class QFModelPatcher(comfy.model_patcher.ModelPatcher):
         super().__init__(*args, **kwargs)
         # Keep self.size strictly for Torch module bytes so clone() never compounds native VRAM.
         self.size = 0
+        if getattr(self, "model", None) is not None and getattr(self, "load_device", None) is not None:
+            self.model._qf_load_device = self.load_device
         self.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE,
                                   "quantfunc.request_geometry", QFModelPatcher._sampling_geometry)
         self.add_callback_with_key(comfy.patcher_extension.CallbacksMP.ON_CLEANUP,
@@ -1597,22 +1640,30 @@ class QFModelPatcher(comfy.model_patcher.ModelPatcher):
             return base
         resident = int(eng.resident_vram_bytes())
         cap = int(getattr(eng, "capacity_bytes", 0) or 0)
-        if resident or cap:
+        is_cuda = getattr(getattr(self, "load_device", None), "type", None) == "cuda"
+        if (resident or cap) and not is_cuda:
             return base + max(resident, cap)
-        cold = eng.cold_vram_need_bytes() if callable(getattr(eng, "cold_vram_need_bytes", None)) else None
-        if cold is None:
-            return base
-        total_vram = None
-        if getattr(getattr(self, "load_device", None), "type", None) == "cuda":
+        eff_target = 0
+        cold_fn = getattr(eng, "cold_vram_need_bytes", None)
+        if callable(cold_fn):
             try:
-                total_vram = int(comfy.model_management.get_total_memory(self.load_device))
+                cold = cold_fn()
             except Exception:  # noqa: BLE001
+                cold = None
+            if cold is not None and getattr(cold, "bytes", None) is not None:
                 total_vram = None
-        budget = int(getattr(eng, "vram_budget_bytes", 0) or 0)
-        eff_fn = getattr(cold, "effective_model_bytes", None)
-        if callable(eff_fn):
-            return base + int(eff_fn(total_vram, vram_budget_bytes=budget))
-        return base + int(getattr(cold, "bytes", 0) or 0)
+                if is_cuda:
+                    try:
+                        total_vram = int(comfy.model_management.get_total_memory(self.load_device))
+                    except Exception:  # noqa: BLE001
+                        total_vram = None
+                budget = int(getattr(eng, "vram_budget_bytes", 0) or 0)
+                eff_fn = getattr(cold, "effective_model_bytes", None)
+                eff_target = (int(eff_fn(total_vram, vram_budget_bytes=budget))
+                              if callable(eff_fn) else int(getattr(cold, "bytes", 0) or 0))
+        if resident or cap:
+            return base + max(resident, cap, eff_target)
+        return base + eff_target
 
     def partially_load(self, device_to, extra_memory=0, force_patch_weights=False):
         if device_to != self.load_device:
@@ -1623,6 +1674,10 @@ class QFModelPatcher(comfy.model_patcher.ModelPatcher):
         eng = self._engine()
         before_native = int(eng.resident_vram_bytes()) if eng is not None else 0
         if eng is not None and callable(getattr(eng, "ensure", None)):
+            if getattr(device_to, "type", None) == "cuda":
+                real = getattr(eng, "_real", None)
+                if real is None or getattr(real, "xfm", None) is None:
+                    _maybe_soft_empty_torch_cache(device_to)
             eng.ensure()
         before_torch = int(getattr(self.model, "model_loaded_weight_memory", 0))
         super().partially_load(device_to, extra_memory, force_patch_weights=force_patch_weights)
@@ -1670,14 +1725,32 @@ class QFModelPatcher(comfy.model_patcher.ModelPatcher):
     def detach(self, unpatch_all=True):
         if unpatch_all:
             eng = self._engine()
+            closed = True
             if eng is not None and callable(getattr(eng, "end_session_if_open", None)):
                 try:
                     was_open, closed = eng.end_session_if_open()
                     if was_open and closed and hasattr(self.model, "_qf_needs_begin"):
                         self.model._qf_needs_begin = True
                 except Exception as exc:  # noqa: BLE001
+                    closed = False
                     _log.warning("[qf_native] session close during detach returned error: %s", exc)
-            if eng is not None and callable(getattr(eng, "unload_vram", None)):
+            retired = False
+            if eng is not None and qfe.in_unload_all_models() and closed:
+                ref_pending_fn = getattr(eng, "reference_audio_pending", None)
+                ref_pending = False
+                if callable(ref_pending_fn):
+                    try:
+                        ref_pending = bool(ref_pending_fn())
+                    except Exception:  # noqa: BLE001
+                        ref_pending = True
+                retire_fn = getattr(eng, "retire_for_full_unload", None)
+                if not ref_pending and callable(retire_fn):
+                    try:
+                        retired = bool(retire_fn())
+                    except Exception as exc:  # noqa: BLE001
+                        _log.warning("[qf_native] full-unload retire during detach fell back to unload_vram: %s", exc)
+                        retired = False
+            if not retired and eng is not None and callable(getattr(eng, "unload_vram", None)):
                 try:
                     eng.unload_vram(qfe.QF_UINT64_MAX)
                 except Exception as exc:  # noqa: BLE001 - OOM handler / POST /free has no failure channel

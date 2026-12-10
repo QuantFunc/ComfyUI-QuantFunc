@@ -2750,6 +2750,731 @@ class ModelPatcherContract(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "version"):
             _verify_inference_mode_regression(_MutInfImg)
 
+    def test_w1_partially_load_cold_cache_and_t6_preserved(self):
+        """P06: partially_load empties excess torch cache before cold CUDA create, preserves extra_memory < 0 & CPU; mutation kills."""
+        import inspect
+        import textwrap
+
+        cuda0 = torch.device("cuda", 0)
+        cpu = torch.device("cpu")
+
+        def _verify_p06(patcher_cls):
+            order = []
+            lib = pc_engine_library()
+            handle = qfe.QFEngineHandle(lib, ctypes.c_void_p(XFM_PTR), capacity_bytes=4096)
+
+            def _factory():
+                order.append("create")
+                return handle, ("k_p06",)
+
+            lazy = qfm.QFLazyEngine(_factory)
+            m = _ColdTorchModel(lazy)
+            m.device = cuda0
+            p = patcher_cls(m, cuda0, cpu)
+
+            # (1) Cold CUDA create with excess >= 256 MiB -> soft_empty BEFORE create
+            with mock.patch.object(torch.cuda, "is_available", return_value=True), \
+                 mock.patch.object(torch.cuda, "memory_reserved", return_value=512 * MIB), \
+                 mock.patch.object(torch.cuda, "memory_allocated", return_value=256 * MIB), \
+                 mock.patch.object(mm, "soft_empty_cache", side_effect=lambda: order.append("soft_empty")):
+                p.partially_load(cuda0, 0)
+            self.assertEqual(order, ["soft_empty", "create"])
+
+            # (2) Already materialized CUDA handle -> NO redundant soft_empty
+            order.clear()
+            with mock.patch.object(torch.cuda, "is_available", return_value=True), \
+                 mock.patch.object(torch.cuda, "memory_reserved", return_value=512 * MIB), \
+                 mock.patch.object(torch.cuda, "memory_allocated", return_value=0), \
+                 mock.patch.object(mm, "soft_empty_cache", side_effect=lambda: order.append("soft_empty")):
+                p.partially_load(cuda0, 0)
+            self.assertEqual(order, [])
+
+            # (3) Cold CUDA create with excess == 0 -> NO soft_empty
+            order.clear()
+            lazy0 = qfm.QFLazyEngine(_factory)
+            m0 = _ColdTorchModel(lazy0)
+            m0.device = cuda0
+            p0 = patcher_cls(m0, cuda0, cpu)
+            with mock.patch.object(torch.cuda, "is_available", return_value=True), \
+                 mock.patch.object(torch.cuda, "memory_reserved", return_value=256 * MIB), \
+                 mock.patch.object(torch.cuda, "memory_allocated", return_value=256 * MIB), \
+                 mock.patch.object(mm, "soft_empty_cache", side_effect=lambda: order.append("soft_empty")):
+                p0.partially_load(cuda0, 0)
+            self.assertEqual(order, ["create"])
+
+            # (4) CPU device with mocked CUDA excess -> NO soft_empty
+            order.clear()
+            lazy_cpu = qfm.QFLazyEngine(_factory)
+            m_cpu = _ColdTorchModel(lazy_cpu)
+            m_cpu.device = cpu
+            p_cpu = patcher_cls(m_cpu, cpu, cpu)
+            with mock.patch.object(torch.cuda, "is_available", return_value=True), \
+                 mock.patch.object(torch.cuda, "memory_reserved", return_value=512 * MIB), \
+                 mock.patch.object(torch.cuda, "memory_allocated", return_value=0), \
+                 mock.patch.object(mm, "soft_empty_cache", side_effect=lambda: order.append("soft_empty")):
+                p_cpu.partially_load(cpu, 0)
+            self.assertEqual(order, ["create"])
+
+            # (5) extra_memory < 0 unloads exact -extra_memory without subtracting reclaimed cache (preserves test_t6)
+            unloaded_req = []
+            lib_neg = pc_engine_library()
+            lib_neg.held = 500 * MIB
+            h_neg = qfe.QFEngineHandle(lib_neg, ctypes.c_void_p(XFM_PTR), capacity_bytes=500 * MIB)
+            h_neg.unload_vram = lambda n: (unloaded_req.append(int(n)), int(n))[1]
+            m_neg = _ColdTorchModel(h_neg)
+            m_neg.device = cuda0
+            p_neg = patcher_cls(m_neg, cuda0, cpu)
+            emptied_neg = []
+            with mock.patch.object(torch.cuda, "is_available", return_value=True), \
+                 mock.patch.object(torch.cuda, "memory_reserved", return_value=512 * MIB), \
+                 mock.patch.object(torch.cuda, "memory_allocated", return_value=0), \
+                 mock.patch.object(mm, "soft_empty_cache", side_effect=lambda: emptied_neg.append(1)), \
+                 mock.patch.object(qfm.comfy.model_patcher.ModelPatcher, "partially_unload", return_value=0):
+                got_neg = p_neg.partially_load(cuda0, -200 * MIB)
+            self.assertEqual(got_neg, 0)
+            self.assertEqual(unloaded_req, [200 * MIB])
+            self.assertEqual(emptied_neg, [])
+
+        _verify_p06(qfm.QFModelPatcher)
+
+        # Mutation P06: remove _maybe_soft_empty_torch_cache(device_to) -> cold order assertion MUST fail RED
+        pl_src = textwrap.dedent(inspect.getsource(qfm.QFModelPatcher.partially_load))
+        self.assertIn("_maybe_soft_empty_torch_cache(device_to)", pl_src)
+        mut_pl = pl_src.replace("_maybe_soft_empty_torch_cache(device_to)", "pass", 1).replace(
+            "super().partially_load(", "super(_OrigMP, self).partially_load(", 1
+        )
+        g_pl = dict(qfm.__dict__, _OrigMP=qfm.QFModelPatcher)
+        ns_pl = {}
+        exec(compile(mut_pl, "<mut_p06_partially_load>", "exec"), g_pl, ns_pl)
+
+        class _MutP06Patcher(qfm.QFModelPatcher):
+            partially_load = ns_pl["partially_load"]
+
+        with self.assertRaises(AssertionError):
+            _verify_p06(_MutP06Patcher)
+
+    def test_w4_post_free_full_chain_multiconsumer_oom_and_thread_isolation(self):
+        """P09+P10: Full POST /free chain, single/multi-consumer DiT+VAE, unload_model_and_clones, OOM TLS, threads, 5 mutations."""
+        import gc
+        import inspect
+        import textwrap
+        import threading
+        import weakref
+
+        plugin = _load_plugin_module()
+        p_qfe = plugin.qfe
+        p_qfmp = plugin.qfmp
+        p_vae = plugin._h3_vae_mod()
+        p_up = getattr(plugin, "qfh3up", None)
+        self.assertIsNotNone(p_vae)
+        self.assertIsNotNone(p_up)
+
+        cuda0 = torch.device("cuda", 0)
+        cpu = torch.device("cpu")
+
+        saved_cache = dict(plugin._PIPELINE_CACHE)
+        saved_models = {k: list(v) for k, v in plugin._PIPELINE_MODELS.items()}
+        saved_sigs = {k: set(v) for k, v in plugin._PIPELINE_SIGS.items()}
+        saved_vae_cache = dict(p_vae._VAE_CACHE)
+        saved_vae_cons = {k: list(v) for k, v in p_vae._VAE_CONSUMERS.items()}
+        saved_free = mm.free_memory
+        saved_unload_all = mm.unload_all_models
+        saved_soft_empty = mm.soft_empty_cache
+        saved_loaded = list(mm.current_loaded_models)
+        saved_pending_tls = getattr(plugin._UNLOAD_ALL_TLS, "post_unload_all_sweep_pending", False)
+
+        def _reset_caches():
+            plugin._PIPELINE_CACHE.clear()
+            plugin._PIPELINE_MODELS.clear()
+            plugin._PIPELINE_SIGS.clear()
+            p_vae._VAE_CACHE.clear()
+            p_vae._VAE_CONSUMERS.clear()
+            plugin._UNLOAD_ALL_TLS.post_unload_all_sweep_pending = False
+
+        def _make_dit_lib():
+            lib = types.SimpleNamespace(
+                held=8 * GIB, unloads=[], destroys=[], creates=0, session_open=False,
+                fail_session_end=False,
+            )
+
+            def _resident(_xfm, out_ptr):
+                out_ptr._obj.value = lib.held
+                return p_qfe.QF_OK
+
+            def _unload(xfm, target, out_freed):
+                lib.unloads.append((int(xfm.value), int(target)))
+                freed = lib.held if target >= lib.held else target
+                lib.held -= freed
+                out_freed._obj.value = freed
+                return p_qfe.QF_OK
+
+            def _destroy(xfm):
+                lib.destroys.append(int(xfm.value))
+                lib.held = 0
+
+            def _sess_end(_sess):
+                if lib.fail_session_end:
+                    return p_qfe.QF_ERR_BUSY
+                lib.session_open = False
+                return p_qfe.QF_OK
+
+            lib.qf_xfm_resident_vram_bytes = _resident
+            lib.qf_xfm_unload_vram = _unload
+            lib.qf_xfm_destroy = _destroy
+            lib.qf_xfm_session_end = _sess_end
+            lib.qf_xfm_set_loras = lambda _xfm, _spec: p_qfe.QF_OK
+            lib.qf_last_error = lambda: b"busy"
+            return lib
+
+        def _make_real_family_patcher(dit_lib, weights_path="/w4_dit.safetensors", lora_entries=()):
+            """Build a real QFModelPatcher through family_build() using plugin's deps['retire_engine']."""
+            import comfy.supported_models as supported
+            krea2_mod = importlib.import_module(f"{plugin.__name__}.qf_krea2_modelpatcher")
+
+            def _fake_get_engine(wp, create_cfg=None, device_id=0, api_key=None):
+                ckey = ("so_w4", wp, int(device_id), json.dumps(create_cfg or {}, sort_keys=True))
+                with plugin._ENGINE_IDENTITY_LOCK:
+                    existing = plugin._PIPELINE_CACHE.get(ckey)
+                    if existing is not None and existing.xfm is not None:
+                        plugin._pin_pipeline_consumer_locked(ckey)
+                        return existing, ckey
+                dit_lib.creates += 1
+                h = p_qfe.QFEngineHandle(
+                    dit_lib, ctypes.c_void_p(0x5000 + dit_lib.creates), capacity_bytes=8 * GIB
+                )
+                dit_lib.held = 8 * GIB
+                with plugin._ENGINE_IDENTITY_LOCK:
+                    plugin._PIPELINE_CACHE[ckey] = h
+                    plugin._pin_pipeline_consumer_locked(ckey)
+                return h, ckey
+
+            deps = {
+                "get_engine": _fake_get_engine,
+                "bind_pipeline_model": plugin._bind_pipeline_model,
+                "read_auth": lambda _k=None: ("", "https://auth.example"),
+                "peek_engine": plugin._peek_engine,
+                "estimate_engine": lambda *a, **kw: p_qfe.ColdNeed(8 * GIB, None, 2 * GIB, 512 * MIB, 0),
+                "recipe_key": plugin._canonical_recipe_key,
+                "retire_engine": lambda ckey, real, req: plugin._retire_handle(
+                    ckey, real, req, keep_binding=True, reason="unload_all_models"
+                ),
+            }
+            with mock.patch.object(p_qfmp, "current_torch_device", return_value=(cuda0, 0)), \
+                 mock.patch.object(p_qfmp.comfy.model_management, "unet_offload_device", return_value=cpu):
+                build = p_qfmp.family_build(
+                    deps, weights_path, {"model_arch": "krea2"},
+                    supported.Krea2, {"image_model": "krea2", "disable_unet_model_creation": True},
+                    krea2_mod.QFKrea2Model, "[test] w4", False,
+                )
+                return build(list(lora_entries))
+
+        def _make_fake_vae_lazy(ckey, vae_events):
+            class _FakeVaeReal:
+                def __init__(self):
+                    self.vae = ctypes.c_void_p(0x9001)
+                    self.lib = object()
+                    self.capacity_bytes = 2 * GIB
+                    self.cold_estimate = None
+
+                def resident_vram_bytes(self):
+                    return 2 * GIB if self.vae is not None else 0
+
+                def unload_vram(self, _req):
+                    vae_events.append("vae_unload")
+                    return 2 * GIB
+
+                def destroy(self):
+                    if self.vae is not None:
+                        self.vae = None
+                        vae_events.append("vae_destroy")
+
+            with p_vae._VAE_CACHE_LOCK:
+                real = p_vae._VAE_CACHE.get(ckey)
+                if real is None or real.vae is None:
+                    real = _FakeVaeReal()
+                    p_vae._VAE_CACHE[ckey] = real
+            lz = p_vae.QFLazyVaeEngine(
+                lib=real.lib, weights_path="/w4_vae.safetensors", device_id=0,
+                create_cfg={}, recipe_key=("vae_w4", ckey),
+            )
+            lz._real = real
+            lz._ckey = ckey
+            lz.capacity_bytes = real.capacity_bytes
+            with p_vae._VAE_CACHE_LOCK:
+                p_vae._register_vae_consumer_locked(ckey, lz)
+            return lz, real
+
+        try:
+            # Verify real _register_families wires deps["retire_engine"] into production family builders
+            reg_src = inspect.getsource(plugin._register_families)
+            self.assertIn('"retire_engine"', reg_src)
+            self.assertIn("_retire_handle", reg_src)
+
+            # ── Arm 1 & 2: Single-consumer DiT via real family_build + POST /free chain + single upscaler clear ──
+            _reset_caches()
+            dit_lib = _make_dit_lib()
+            p_single = _make_real_family_patcher(dit_lib)
+            p_clone_ref = _make_real_family_patcher(dit_lib)
+            p_single.model._qf.ensure()
+            self.assertEqual(len(plugin._PIPELINE_CACHE), 1)
+
+            chain_events = []
+            upscaler_clears = []
+
+            def _sim_orig_soft_empty(*a, **kw):
+                chain_events.append(("orig_soft_empty", getattr(plugin._UNLOAD_ALL_TLS, "post_unload_all_sweep_pending", False)))
+
+            def _sim_orig_free(mem_req, dev, keep_loaded=(), *a, **kw):
+                chain_events.append(("orig_free", p_qfe.in_unload_all_models()))
+                for lm in list(mm.current_loaded_models):
+                    if lm not in keep_loaded:
+                        lm.detach(unpatch_all=True)
+                mm.soft_empty_cache()
+                return []
+
+            def _sim_orig_unload_all(*a, **kw):
+                chain_events.append(("orig_unload_all", p_qfe.in_unload_all_models()))
+                mm.free_memory(1e30, cuda0)
+
+            mm.soft_empty_cache = _sim_orig_soft_empty
+            mm.free_memory = _sim_orig_free
+            mm.unload_all_models = _sim_orig_unload_all
+            plugin._install_vram_lifecycle_hooks()
+
+            mm.current_loaded_models[:] = [p_single]
+            with mock.patch.object(p_up, "clear_upscaler_cache", side_effect=lambda: upscaler_clears.append(1)):
+                mm.unload_all_models()
+                # Strictly AFTER orig_unload_all_models returns, TLS pending flag is True
+                self.assertTrue(getattr(plugin._UNLOAD_ALL_TLS, "post_unload_all_sweep_pending", False))
+                self.assertFalse(p_qfe.in_unload_all_models())
+                # Inner soft_empty_cache saw pending=False (never prematurely consumed!)
+                self.assertIn(("orig_soft_empty", False), chain_events)
+                # Outer soft_empty_cache (main.py:465) consumes the flag once and does NOT re-clear upscaler
+                mm.soft_empty_cache()
+
+            self.assertEqual(len(upscaler_clears), 1)
+            self.assertEqual(dit_lib.unloads, [])          # 0 D2H copies!
+            self.assertEqual(dit_lib.destroys, [0x5001])   # Retired directly via _retire_handle!
+            self.assertIsNone(p_single.model._qf._real)
+            self.assertFalse(p_single.model._qf._destroyed)
+            self.assertEqual(plugin._PIPELINE_CACHE, {})
+            self.assertTrue(p_single.is_clone(p_clone_ref))
+            # Transparent recreation on next ensure()
+            rebuilt_real = p_single.model._qf.ensure()
+            self.assertEqual(int(rebuilt_real.xfm.value), 0x5002)
+            self.assertTrue(p_single.is_clone(p_clone_ref))
+
+            # Guarded upscaler clear: _IMPORT_OK=False or exception must not break unload_all_models
+            upscaler_clears.clear()
+            mm.current_loaded_models[:] = []
+            with mock.patch.object(plugin, "_IMPORT_OK", False), \
+                 mock.patch.object(p_up, "clear_upscaler_cache", side_effect=lambda: upscaler_clears.append(1)):
+                mm.unload_all_models()
+            self.assertEqual(upscaler_clears, [])
+            with mock.patch.object(p_up, "clear_upscaler_cache", side_effect=RuntimeError("upscaler err")):
+                mm.unload_all_models()
+            plugin._UNLOAD_ALL_TLS.post_unload_all_sweep_pending = False
+
+            # ── Arm 3: Multi-consumer shared ckey (DiT & VAE): no sibling poison, outer soft_empty sweeps after GC ──
+            _reset_caches()
+            dit_mc = _make_dit_lib()
+            p_a = _make_real_family_patcher(dit_mc, weights_path="/mc_dit.safetensors")
+            p_b = _make_real_family_patcher(dit_mc, weights_path="/mc_dit.safetensors",
+                                            lora_entries=[{"path": "l.safetensors", "scale": 1.0}])
+            p_a.model._qf.ensure()
+            p_b.model._qf.ensure()
+            self.assertIs(p_a.model._qf._real, p_b.model._qf._real)
+
+            vae_events = []
+            vae_ckey = ("mc_vae_key",)
+            vae_a, vae_real = _make_fake_vae_lazy(vae_ckey, vae_events)
+            vae_b, vae_real2 = _make_fake_vae_lazy(vae_ckey, vae_events)
+            self.assertIs(vae_real, vae_real2)
+
+            # Detach A & B via unload_all_models while both consumers still live (before e.reset())
+            def _make_vae_detach_shim(lz):
+                return types.SimpleNamespace(
+                    detach=lambda unpatch_all=True: (
+                        None if (p_qfe.in_unload_all_models() and lz.retire_for_full_unload())
+                        else lz.unload_vram(p_qfe.QF_UINT64_MAX)
+                    )
+                )
+
+            mm.current_loaded_models[:] = [p_a, p_b, _make_vae_detach_shim(vae_a), _make_vae_detach_shim(vae_b)]
+            upscaler_clears.clear()
+            with mock.patch.object(p_up, "clear_upscaler_cache", side_effect=lambda: upscaler_clears.append(1)):
+                mm.unload_all_models()
+            # Neither DiT nor VAE destroyed yet because siblings are alive -> fell back to unload_vram, 0 sibling poison!
+            self.assertEqual(dit_mc.destroys, [])
+            self.assertGreaterEqual(len(dit_mc.unloads), 1)
+            self.assertFalse(p_a.model._qf._destroyed)
+            self.assertFalse(p_b.model._qf._destroyed)
+            self.assertIsNotNone(p_b.model._qf._real.xfm)
+            self.assertNotIn("vae_destroy", vae_events)
+            self.assertIn("vae_unload", vae_events)
+            self.assertFalse(vae_a._destroyed)
+            self.assertFalse(vae_b._destroyed)
+            self.assertIsNotNone(vae_real.vae)
+            # Both A and B still in _VAE_CONSUMERS (keep_requester_if_foreign preserved A!)
+            live_vae_cons = [r() for r in p_vae._VAE_CONSUMERS.get(vae_ckey, ()) if r() is not None]
+            self.assertIn(vae_a, live_vae_cons)
+            self.assertIn(vae_b, live_vae_cons)
+            del live_vae_cons
+
+            # Now simulate main.py:457-465: e.reset() (drop all refs) -> gc.collect() -> outer soft_empty_cache()
+            mm.current_loaded_models[:] = []
+            del p_a, p_b, vae_a, vae_b
+            gc.collect()
+            with mock.patch.object(p_up, "clear_upscaler_cache", side_effect=lambda: upscaler_clears.append(1)):
+                mm.soft_empty_cache()
+            self.assertEqual(dit_mc.destroys, [0x5001])
+            self.assertEqual(plugin._PIPELINE_CACHE, {})
+            self.assertEqual(vae_events.count("vae_destroy"), 1)
+            self.assertEqual(p_vae._VAE_CACHE, {})
+            self.assertEqual(len(upscaler_clears), 1)  # Hook C NEVER re-clears upscaler!
+
+            # ── Arm 3b: Real _peek_engine + ensure_if_cached() MUST bind p2 into _PIPELINE_MODELS[ckey] ──
+            # p1.ensure() -> p2.model_size() (ensure_if_cached) -> p2.partially_load() must protect p2 from
+            # BOTH (A) unload_all_models() -> p1.detach(True) AND (B) del p1; Hook A free_memory()!
+            def _verify_ensure_if_cached_binding(peek_fn, ensure_if_cached_fn):
+                _reset_caches()
+                dit_peek = _make_dit_lib()
+                ck_peek = ("so_w4", "/peek_bind.safetensors", 0, json.dumps({"model_arch": "krea2"}, sort_keys=True))
+                with mock.patch.object(p_qfe, "loaded_so_path", return_value="so_w4"), \
+                     mock.patch.object(plugin, "_peek_engine", peek_fn), \
+                     mock.patch.object(p_qfmp.QFLazyEngine, "ensure_if_cached", ensure_if_cached_fn), \
+                     mock.patch.object(mm, "get_total_memory", return_value=24 * GIB), \
+                     mock.patch.object(mm, "get_free_memory", return_value=1 * GIB), \
+                     mock.patch.object(p_up, "clear_upscaler_cache"):
+                    p1 = _make_real_family_patcher(dit_peek, weights_path="/peek_bind.safetensors")
+                    p2 = _make_real_family_patcher(dit_peek, weights_path="/peek_bind.safetensors",
+                                                   lora_entries=[{"path": "b.safetensors", "scale": 1.0}])
+                    p1.model._qf.ensure()
+                    # p2 adopts cached handle via model_size() -> ensure_if_cached() -> partially_load()
+                    _ = p2.model_size()
+                    p2.partially_load(cuda0, 0)
+                    live_now = plugin._live_pipeline_models(ck_peek)
+                    if p2.model not in live_now:
+                        raise AssertionError("p2.model was not bound into _PIPELINE_MODELS[ckey] by ensure_if_cached()")
+                    del live_now
+                    # (A) unload_all_models -> p1.detach(True) MUST NOT destroy shared handle while p2 lives
+                    mm.current_loaded_models[:] = [p1]
+                    mm.unload_all_models()
+                    if dit_peek.destroys or not p2.model._qf.materialized:
+                        raise AssertionError(f"scenario A killed live p2: destroys={dit_peek.destroys}, mat={p2.model._qf.materialized}")
+                    # (B) del p1; gc.collect(); Hook A free_memory() under pressure MUST NOT sweep live p2
+                    mm.current_loaded_models[:] = []
+                    del p1
+                    gc.collect()
+                    mm.free_memory(10 * GIB, cuda0)
+                    if dit_peek.destroys or not p2.model._qf.materialized or ck_peek not in plugin._PIPELINE_CACHE:
+                        raise AssertionError(f"scenario B Hook A swept live p2: destroys={dit_peek.destroys}, cache={list(plugin._PIPELINE_CACHE)}")
+                    # Once p2 is also dropped, Hook A sweeps cleanly
+                    del p2
+                    gc.collect()
+                    mm.free_memory(10 * GIB, cuda0)
+                    if dit_peek.destroys != [0x5001] or plugin._PIPELINE_CACHE:
+                        raise AssertionError(f"expected final cleanup after p2 GC: destroys={dit_peek.destroys}")
+
+            _verify_ensure_if_cached_binding(plugin._peek_engine, p_qfmp.QFLazyEngine.ensure_if_cached)
+
+            # Mutation arm: removing binding in ensure_if_cached + _peek_engine MUST fail RED
+            eic_src = textwrap.dedent(inspect.getsource(p_qfmp.QFLazyEngine.ensure_if_cached))
+            self.assertIn("self._bind_cached(ckey)", eic_src)
+            mut_eic_src = eic_src.replace("self._bind_cached(ckey)", "pass", 1)
+            ns_eic = {}
+            exec(compile(mut_eic_src, "<mut_w4_eic>", "exec"), p_qfmp.__dict__, ns_eic)
+
+            pk_src = textwrap.dedent(inspect.getsource(plugin._peek_engine))
+            self.assertIn("_pin_pipeline_consumer_locked(ckey)", pk_src)
+            mut_pk_src = pk_src.replace("_pin_pipeline_consumer_locked(ckey)", "pass", 1)
+            ns_pk = {}
+            exec(compile(mut_pk_src, "<mut_w4_peek>", "exec"), plugin.__dict__, ns_pk)
+
+            with self.assertRaises(AssertionError):
+                _verify_ensure_if_cached_binding(ns_pk["_peek_engine"], ns_eic["ensure_if_cached"])
+
+            # ── Arm 4: unload_model_and_clones (free_memory(1e30) outside unload_all_models) ──
+            _reset_caches()
+            dit_umc = _make_dit_lib()
+            p_umc = _make_real_family_patcher(dit_umc, weights_path="/umc_dit.safetensors")
+            p_umc.model._qf.ensure()
+            mm.current_loaded_models[:] = [p_umc]
+            upscaler_clears.clear()
+            with mock.patch.object(p_up, "clear_upscaler_cache", side_effect=lambda: upscaler_clears.append(1)), \
+                 mock.patch.object(mm, "get_free_memory", return_value=24 * GIB):
+                mm.free_memory(1e30, cuda0)
+            self.assertEqual(upscaler_clears, [])
+            self.assertEqual(dit_umc.destroys, [])          # Kept hot, NOT destroyed!
+            self.assertEqual(len(dit_umc.unloads), 1)       # Normal unload_vram fallback
+            self.assertIn(("so_w4", "/umc_dit.safetensors", 0, json.dumps({"model_arch": "krea2"}, sort_keys=True)),
+                          plugin._PIPELINE_CACHE)
+
+            # ── Arm 5: OOM (execution.py:669) + next normal prompt TLS isolation (#748 + upscaler safe!) ──
+            _reset_caches()
+            sig_oom = ("ltx2", "oom.safetensors", None, False)
+            sig_next = ("ltx2", "next.safetensors", None, False)
+
+            def _make_server_queue(xfm_name):
+                prompt = {
+                    "1": {"class_type": "QuantFuncLTXLoader", "inputs": {"transformer": xfm_name}},
+                    "8": {"class_type": "KSampler", "inputs": {"model": ["1", 0]}},
+                    "9": {"class_type": "SaveImage", "inputs": {"images": ["8", 0]}},
+                }
+                q = types.SimpleNamespace(mutex=threading.RLock(), currently_running={0: (0, "p", prompt, {}, ["9"])})
+                return types.SimpleNamespace(PromptServer=types.SimpleNamespace(instance=types.SimpleNamespace(prompt_queue=q)))
+
+            def _plant_dead_sig(ckey, sig, destroyed_log):
+                class _H:
+                    lib = object()
+                    xfm = object()
+                    capacity_bytes = 4 * GIB
+                    def destroy(self):
+                        self.xfm = None
+                        destroyed_log.append(ckey)
+
+                class _C:
+                    pass
+
+                c = _C()
+                c._qf_loader_sig = sig
+                plugin._PIPELINE_CACHE[ckey] = _H()
+                plugin._PIPELINE_MODELS[ckey] = [weakref.ref(c)]
+                plugin._PIPELINE_SIGS[ckey] = {sig}
+                del c
+                gc.collect()
+
+            oom_destroyed = []
+            _plant_dead_sig("oom_dead", sig_oom, oom_destroyed)
+            mm.current_loaded_models[:] = []
+            with mock.patch.dict(sys.modules, {"server": _make_server_queue("oom.safetensors")}), \
+                 mock.patch.object(p_up, "clear_upscaler_cache", side_effect=lambda: upscaler_clears.append("oom")):
+                mm.unload_all_models()
+            # OOM unload_all_models uses ignore_pending_sigs=True -> sweeps oom_dead even while in currently_running!
+            self.assertEqual(oom_destroyed, ["oom_dead"])
+            self.assertTrue(getattr(plugin._UNLOAD_ALL_TLS, "post_unload_all_sweep_pending", False))
+
+            # OOM did NOT run outer main.py:465 soft_empty_cache -> Prompt 2 starts with #748 protected sig_next!
+            next_destroyed = []
+            _plant_dead_sig("next_protected", sig_next, next_destroyed)
+            upscaler_clears.clear()
+            with mock.patch.dict(sys.modules, {"server": _make_server_queue("next.safetensors")}), \
+                 mock.patch.object(mm, "get_free_memory", return_value=1 * GIB), \
+                 mock.patch.object(p_up, "clear_upscaler_cache", side_effect=lambda: upscaler_clears.append("leak")):
+                mm.free_memory(10 * GIB, cuda0)
+                # Hook A cleared TLS pending flag!
+                self.assertFalse(getattr(plugin._UNLOAD_ALL_TLS, "post_unload_all_sweep_pending", False))
+            self.assertEqual(next_destroyed, [])
+            self.assertIn("next_protected", plugin._PIPELINE_CACHE)
+            self.assertEqual(upscaler_clears, [])
+
+            # Even if Hook C runs directly while pending flag is True, Hook C uses default ignore_pending_sigs=False!
+            plugin._UNLOAD_ALL_TLS.post_unload_all_sweep_pending = True
+            with mock.patch.dict(sys.modules, {"server": _make_server_queue("next.safetensors")}), \
+                 mock.patch.object(p_up, "clear_upscaler_cache", side_effect=lambda: upscaler_clears.append("hookc")):
+                mm.soft_empty_cache()
+            self.assertIn("next_protected", plugin._PIPELINE_CACHE)
+            self.assertEqual(upscaler_clears, [])
+
+            # ── Arm 6: Cross-thread isolation + reference_audio_pending / closed=False guards ──
+            _reset_caches()
+            dit_t2 = _make_dit_lib()
+            p_t2 = _make_real_family_patcher(dit_t2, weights_path="/t2_dit.safetensors")
+            p_t2.model._qf.ensure()
+            entered = threading.Event()
+            release = threading.Event()
+            t2_obs = {}
+
+            def _blocking_unload_all(*a, **kw):
+                entered.set()
+                release.wait(timeout=5.0)
+
+            mm.unload_all_models = _blocking_unload_all
+            plugin._install_vram_lifecycle_hooks()
+
+            def _worker_t1():
+                with mock.patch.object(p_up, "clear_upscaler_cache"):
+                    mm.unload_all_models()
+
+            t1 = threading.Thread(target=_worker_t1)
+            t1.start()
+            self.assertTrue(entered.wait(timeout=5.0))
+            try:
+                t2_obs["in_unload"] = p_qfe.in_unload_all_models()
+                p_t2.detach(unpatch_all=True)
+            finally:
+                release.set()
+                t1.join(timeout=5.0)
+            t2_obs["pending_after_t1"] = getattr(plugin._UNLOAD_ALL_TLS, "post_unload_all_sweep_pending", False)
+            self.assertFalse(t2_obs["in_unload"])
+            self.assertFalse(t2_obs["pending_after_t1"])
+            self.assertEqual(dit_t2.destroys, [])       # Thread 2 did NOT retire!
+            self.assertEqual(len(dit_t2.unloads), 1)    # Thread 2 used normal unload_vram!
+
+            # reference_audio_pending() == True & closed == False MUST refuse retire_for_full_unload under unload_all_models
+            for guard_kind in ("ref_audio_pending", "session_busy"):
+                with self.subTest(detach_guard=guard_kind):
+                    _reset_caches()
+                    dit_g = _make_dit_lib()
+                    p_g = _make_real_family_patcher(dit_g, weights_path=f"/guard_{guard_kind}.safetensors")
+                    p_g.model._qf.ensure()
+                    if guard_kind == "ref_audio_pending":
+                        p_g.model._qf._real._reference_audio_pending = True
+                    else:
+                        dit_g.fail_session_end = True
+                        p_g.model._qf._real.current_session = ctypes.c_void_p(0xBEEF)
+                    tok = p_qfe._enter_unload_all_models()
+                    try:
+                        p_g.detach(unpatch_all=True)
+                    finally:
+                        p_qfe._exit_unload_all_models(tok)
+                    self.assertEqual(dit_g.destroys, [])
+                    self.assertEqual(len(dit_g.unloads), 1)
+                    self.assertIsNotNone(p_g.model._qf._real)
+                    self.assertEqual(len(plugin._PIPELINE_CACHE), 1)
+                    if guard_kind == "ref_audio_pending":
+                        p_g.model._qf._real._reference_audio_pending = False
+
+            # ── P10: All 5 live mutation arms MUST fail RED ──
+            hooks_src = textwrap.dedent(inspect.getsource(plugin._install_vram_lifecycle_hooks))
+
+            # P10-M1: setting TLS pending flag BEFORE orig_unload_all_models causes inner soft_empty to consume it early
+            mut_m1 = hooks_src.replace(
+                "res = orig_unload_all_models(*args, **kwargs)",
+                "_UNLOAD_ALL_TLS.post_unload_all_sweep_pending = True\n                res = orig_unload_all_models(*args, **kwargs)",
+                1,
+            ).replace(
+                "                _UNLOAD_ALL_TLS.post_unload_all_sweep_pending = True\n\n        unload_all_models._qf_vram_lifecycle_hook",
+                "                pass\n\n        unload_all_models._qf_vram_lifecycle_hook",
+                1,
+            )
+            self.assertNotEqual(mut_m1, hooks_src)
+            ns_m1 = {}
+            exec(compile(mut_m1, "<mut_p10_m1>", "exec"), plugin.__dict__, ns_m1)
+            _reset_caches()
+            dit_m1 = _make_dit_lib()
+            pa1 = _make_real_family_patcher(dit_m1, weights_path="/m1.safetensors")
+            pb1 = _make_real_family_patcher(dit_m1, weights_path="/m1.safetensors",
+                                            lora_entries=[{"path": "a.safetensors", "scale": 1.0}])
+            pa1.model._qf.ensure()
+            pb1.model._qf.ensure()
+            mm.soft_empty_cache = _sim_orig_soft_empty
+            mm.free_memory = _sim_orig_free
+            mm.unload_all_models = _sim_orig_unload_all
+            ns_m1["_install_vram_lifecycle_hooks"]()
+            mm.current_loaded_models[:] = [pa1, pb1]
+            with mock.patch.object(p_up, "clear_upscaler_cache"):
+                mm.unload_all_models()
+            mm.current_loaded_models[:] = []
+            del pa1, pb1
+            gc.collect()
+            mm.soft_empty_cache()
+            with self.assertRaises(AssertionError):
+                self.assertEqual(plugin._PIPELINE_CACHE, {})
+
+            # P10-M2: deleting Hook A TLS clear leaves pending flag dangling into next prompt
+            target_m2 = "_UNLOAD_ALL_TLS.post_unload_all_sweep_pending = False"
+            self.assertIn(target_m2, hooks_src)
+            mut_m2 = hooks_src.replace(target_m2, "pass", 1)
+            ns_m2 = {}
+            exec(compile(mut_m2, "<mut_p10_m2>", "exec"), plugin.__dict__, ns_m2)
+            _reset_caches()
+            mm.soft_empty_cache = _sim_orig_soft_empty
+            mm.free_memory = _sim_orig_free
+            mm.unload_all_models = _sim_orig_unload_all
+            ns_m2["_install_vram_lifecycle_hooks"]()
+            plugin._UNLOAD_ALL_TLS.post_unload_all_sweep_pending = True
+            mm.current_loaded_models[:] = []
+            with mock.patch.object(mm, "get_free_memory", return_value=24 * GIB):
+                # Call free_memory without triggering soft_empty_cache inside it to test Hook A's explicit clear
+                def _no_soft_free(mem_req, dev, *a, **kw):
+                    return []
+                mm.free_memory = _no_soft_free
+                ns_m2["_install_vram_lifecycle_hooks"]()
+                mm.free_memory(10 * GIB, cuda0)
+            with self.assertRaises(AssertionError):
+                self.assertFalse(getattr(plugin._UNLOAD_ALL_TLS, "post_unload_all_sweep_pending", False))
+
+            # P10-M3: changing Hook C _sweep_dead_pipelines(None) -> ignore_pending_sigs=True kills #748 protection
+            target_m3 = "_sweep_dead_pipelines(None)"
+            self.assertIn(target_m3, hooks_src)
+            mut_m3 = hooks_src.replace(target_m3, "_sweep_dead_pipelines(None, ignore_pending_sigs=True)", 1)
+            ns_m3 = {}
+            exec(compile(mut_m3, "<mut_p10_m3>", "exec"), plugin.__dict__, ns_m3)
+            _reset_caches()
+            _plant_dead_sig("m3_prot", sig_next, [])
+            mm.soft_empty_cache = _sim_orig_soft_empty
+            ns_m3["_install_vram_lifecycle_hooks"]()
+            plugin._UNLOAD_ALL_TLS.post_unload_all_sweep_pending = True
+            with mock.patch.dict(sys.modules, {"server": _make_server_queue("next.safetensors")}):
+                mm.soft_empty_cache()
+            with self.assertRaises(AssertionError):
+                self.assertIn("m3_prot", plugin._PIPELINE_CACHE)
+
+            # P10-M4: dropping keep_requester_if_foreign in _retire_vae_handle poisons sibling consumer
+            rv_src = textwrap.dedent(inspect.getsource(p_vae._retire_vae_handle))
+            self.assertIn("if refs and keep_requester_if_foreign:", rv_src)
+            mut_m4 = rv_src.replace("if refs and keep_requester_if_foreign:", "if False:", 1)
+            ns_m4 = {}
+            exec(compile(mut_m4, "<mut_p10_m4>", "exec"), p_vae.__dict__, ns_m4)
+            _reset_caches()
+            m4_ev = []
+            va4, vr4 = _make_fake_vae_lazy(("m4_vae",), m4_ev)
+            vb4, _ = _make_fake_vae_lazy(("m4_vae",), m4_ev)
+            with mock.patch.object(p_vae, "_retire_vae_handle", ns_m4["_retire_vae_handle"]):
+                self.assertFalse(va4.retire_for_full_unload())
+                # Because va4 was wrongly unsubscribed, vb4 now thinks it is the last consumer and destroys vr4!
+                vb4.retire_for_full_unload()
+            with self.assertRaises(AssertionError):
+                self.assertIsNotNone(vr4.vae)
+
+            # P10-M5: dropping not ref_pending guard in QFModelPatcher.detach retires while ref audio is pending
+            det_src = textwrap.dedent(inspect.getsource(p_qfmp.QFModelPatcher.detach))
+            self.assertIn("if not ref_pending and callable(retire_fn):", det_src)
+            mut_m5 = det_src.replace(
+                "if not ref_pending and callable(retire_fn):",
+                "if callable(retire_fn):",
+                1,
+            ).replace("super().detach(", "super(_OrigDetMP, self).detach(", 1)
+            g_m5 = dict(p_qfmp.__dict__, _OrigDetMP=p_qfmp.QFModelPatcher)
+            ns_m5 = {}
+            exec(compile(mut_m5, "<mut_p10_m5>", "exec"), g_m5, ns_m5)
+            _reset_caches()
+            dit_m5 = _make_dit_lib()
+            p_m5 = _make_real_family_patcher(dit_m5, weights_path="/m5_ref.safetensors")
+            p_m5.model._qf.ensure()
+            real_m5 = p_m5.model._qf._real
+            real_m5._reference_audio_pending = True
+            tok5 = p_qfe._enter_unload_all_models()
+            try:
+                ns_m5["detach"](p_m5, unpatch_all=True)
+            finally:
+                p_qfe._exit_unload_all_models(tok5)
+            try:
+                # Without the ref_pending guard, detach wrongly retired & popped cache instead of falling back to unload_vram
+                with self.assertRaises(AssertionError):
+                    self.assertIsNotNone(p_m5.model._qf._real)
+                with self.assertRaises(AssertionError):
+                    self.assertEqual(len(dit_m5.unloads), 1)
+            finally:
+                real_m5._reference_audio_pending = False
+        finally:
+            mm.free_memory = saved_free
+            mm.unload_all_models = saved_unload_all
+            mm.soft_empty_cache = saved_soft_empty
+            mm.current_loaded_models[:] = saved_loaded
+            plugin._UNLOAD_ALL_TLS.post_unload_all_sweep_pending = saved_pending_tls
+            plugin._PIPELINE_CACHE.clear()
+            plugin._PIPELINE_CACHE.update(saved_cache)
+            plugin._PIPELINE_MODELS.clear()
+            plugin._PIPELINE_MODELS.update(saved_models)
+            plugin._PIPELINE_SIGS.clear()
+            plugin._PIPELINE_SIGS.update(saved_sigs)
+            p_vae._VAE_CACHE.clear()
+            p_vae._VAE_CACHE.update(saved_vae_cache)
+            p_vae._VAE_CONSUMERS.clear()
+            p_vae._VAE_CONSUMERS.update(saved_vae_cons)
+
 
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0]])

@@ -221,6 +221,8 @@ _ENGINE_IDENTITY_LOCK = threading.RLock()
 _CREATE_LOCKS = {}
 _PIPELINE_MODELS = {}
 _PIPELINE_SIGS = {}
+_UNLOAD_ALL_TLS = threading.local()
+_HOOK_OWNER = object()
 
 
 def _create_lock_for(ckey):
@@ -316,8 +318,8 @@ def _retire_handle(ckey, eng, requester=None, *, keep_binding=False, reason="", 
     return True
 
 
-def _sweep_dead_pipelines(keep_key):
-    for k in _dead_keys():
+def _sweep_dead_pipelines(keep_key=None, *, ignore_pending_sigs=False):
+    for k in _dead_keys(ignore_pending_sigs=ignore_pending_sigs):
         if k == keep_key:
             continue
         with _ENGINE_IDENTITY_LOCK:
@@ -424,12 +426,12 @@ def _pending_loader_sigs():
     return sigs
 
 
-def _dead_keys():
+def _dead_keys(ignore_pending_sigs=False):
     with _ENGINE_IDENTITY_LOCK:
         dead = [k for k in _PIPELINE_CACHE
                 if _PIPELINE_MODELS.get(k) and all(r() is None for r in _PIPELINE_MODELS[k])]
-    if not dead:
-        return []
+    if not dead or ignore_pending_sigs:
+        return dead
     pending = _pending_loader_sigs()
     with _ENGINE_IDENTITY_LOCK:
         return [k for k in dead if not (_PIPELINE_SIGS.get(k, set()) & pending)]
@@ -448,15 +450,50 @@ def _dead_pipelines():
         return len(dead), total
 
 
+def _h3_vae_mod():
+    mod = globals().get("qf_h3_vae")
+    if mod is not None:
+        return mod
+    return sys.modules.get(f"{__name__}.qf_h3_vae")
+
+
+def _dead_vae_stats_safe():
+    mod = _h3_vae_mod()
+    fn = getattr(mod, "_dead_vae_handles_bytes", None) if mod is not None else None
+    return fn() if callable(fn) else (0, 0)
+
+
+def _sweep_dead_vae_safe(keep_key=None):
+    mod = _h3_vae_mod()
+    fn = getattr(mod, "_sweep_dead_vae_handles", None) if mod is not None else None
+    if callable(fn):
+        fn(keep_key)
+
+
+def _clear_upscaler_cache_safe():
+    try:
+        up = globals().get("qfh3up") if _IMPORT_OK else None
+        if up is not None:
+            up.clear_upscaler_cache()
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("[qf_native] upscaler cache clear skipped: %s", ascii(exc))
+
+
 def _install_host_ram_release():
     import torch
     import comfy.memory_management as cmm
-    orig, cpu = cmm.extra_ram_release, torch.device("cpu")
+    if getattr(cmm.extra_ram_release, "_qf_hook_owner", None) is _HOOK_OWNER:
+        return
+    orig = getattr(cmm.extra_ram_release, "_qf_orig", cmm.extra_ram_release)
+    cpu = torch.device("cpu")
 
     def extra_ram_release(target, *args, **kwargs):
         freed = orig(target, *args, **kwargs)
         try:
-            count, held = _dead_pipelines()
+            dit_count, dit_held = _dead_pipelines()
+            vae_count, vae_held = _dead_vae_stats_safe()
+            count = dit_count + vae_count
+            held = dit_held + vae_held
             if count:
                 available = comfy.model_management.get_free_memory(cpu)
                 if available < target + held:
@@ -464,13 +501,109 @@ def _install_host_ram_release():
                         f"[qf_native] host RAM: {int(available) >> 20} MB available, under ComfyUI's "
                         f"{int(target) >> 20} MB headroom plus {held >> 20} MB in {count} dropped model(s): releasing",
                         flush=True)
-                    _sweep_dead_pipelines(None)
+                    if dit_count:
+                        try:
+                            _sweep_dead_pipelines(None)
+                        except Exception as exc:  # noqa: BLE001
+                            _log.warning("[qf_native] host-RAM pipeline sweep skipped: %s", ascii(exc))
+                    if vae_count:
+                        try:
+                            _sweep_dead_vae_safe(None)
+                        except Exception as exc:  # noqa: BLE001
+                            _log.warning("[qf_native] host-RAM VAE sweep skipped: %s", ascii(exc))
         except Exception as exc:  # noqa: BLE001
             _log.warning("[qf_native] host-RAM release skipped: %s", ascii(exc))
         return freed
 
     extra_ram_release._qf_host_ram_release = True
+    extra_ram_release._qf_hook_owner = _HOOK_OWNER
+    extra_ram_release._qf_orig = orig
     cmm.extra_ram_release = extra_ram_release
+
+
+def _install_vram_lifecycle_hooks():
+    import comfy.model_management as mm
+
+    if getattr(mm.free_memory, "_qf_hook_owner", None) is not _HOOK_OWNER:
+        orig_free_memory = getattr(mm.free_memory, "_qf_orig", mm.free_memory)
+
+        def free_memory(memory_required, device, *args, **kwargs):
+            if not qfe.in_unload_all_models():
+                _UNLOAD_ALL_TLS.post_unload_all_sweep_pending = False
+                if getattr(device, "type", None) == "cuda":
+                    try:
+                        if mm.get_free_memory(device) < memory_required:
+                            try:
+                                _sweep_dead_pipelines(None, ignore_pending_sigs=False)
+                            except Exception as exc:  # noqa: BLE001
+                                _log.warning("[qf_native] VRAM-pressure pipeline sweep skipped: %s", ascii(exc))
+                            try:
+                                _sweep_dead_vae_safe(None)
+                            except Exception as exc:  # noqa: BLE001
+                                _log.warning("[qf_native] VRAM-pressure VAE sweep skipped: %s", ascii(exc))
+                    except Exception as exc:  # noqa: BLE001
+                        _log.warning("[qf_native] VRAM-pressure orphan sweep skipped: %s", ascii(exc))
+            return orig_free_memory(memory_required, device, *args, **kwargs)
+
+        free_memory._qf_vram_lifecycle_hook = True
+        free_memory._qf_hook_owner = _HOOK_OWNER
+        free_memory._qf_orig = orig_free_memory
+        mm.free_memory = free_memory
+
+    if getattr(mm.unload_all_models, "_qf_hook_owner", None) is not _HOOK_OWNER:
+        orig_unload_all_models = getattr(mm.unload_all_models, "_qf_orig", mm.unload_all_models)
+
+        def unload_all_models(*args, **kwargs):
+            token = qfe._enter_unload_all_models()
+            try:
+                try:
+                    _sweep_dead_pipelines(None, ignore_pending_sigs=True)
+                except Exception as exc:  # noqa: BLE001
+                    _log.warning("[qf_native] pre-unload pipeline sweep skipped: %s", ascii(exc))
+                try:
+                    _sweep_dead_vae_safe(None)
+                except Exception as exc:  # noqa: BLE001
+                    _log.warning("[qf_native] pre-unload VAE sweep skipped: %s", ascii(exc))
+                _clear_upscaler_cache_safe()
+                res = orig_unload_all_models(*args, **kwargs)
+                try:
+                    _sweep_dead_pipelines(None, ignore_pending_sigs=True)
+                except Exception as exc:  # noqa: BLE001
+                    _log.warning("[qf_native] post-detach pipeline sweep skipped: %s", ascii(exc))
+                try:
+                    _sweep_dead_vae_safe(None)
+                except Exception as exc:  # noqa: BLE001
+                    _log.warning("[qf_native] post-detach VAE sweep skipped: %s", ascii(exc))
+                return res
+            finally:
+                qfe._exit_unload_all_models(token)
+                _UNLOAD_ALL_TLS.post_unload_all_sweep_pending = True
+
+        unload_all_models._qf_vram_lifecycle_hook = True
+        unload_all_models._qf_hook_owner = _HOOK_OWNER
+        unload_all_models._qf_orig = orig_unload_all_models
+        mm.unload_all_models = unload_all_models
+
+    if getattr(mm.soft_empty_cache, "_qf_hook_owner", None) is not _HOOK_OWNER:
+        orig_soft_empty_cache = getattr(mm.soft_empty_cache, "_qf_orig", mm.soft_empty_cache)
+
+        def soft_empty_cache(*args, **kwargs):
+            if getattr(_UNLOAD_ALL_TLS, "post_unload_all_sweep_pending", False):
+                _UNLOAD_ALL_TLS.post_unload_all_sweep_pending = False
+                try:
+                    _sweep_dead_pipelines(None)
+                except Exception as exc:  # noqa: BLE001
+                    _log.warning("[qf_native] post-unload GC pipeline sweep skipped: %s", ascii(exc))
+                try:
+                    _sweep_dead_vae_safe(None)
+                except Exception as exc:  # noqa: BLE001
+                    _log.warning("[qf_native] post-unload GC VAE sweep skipped: %s", ascii(exc))
+            return orig_soft_empty_cache(*args, **kwargs)
+
+        soft_empty_cache._qf_vram_lifecycle_hook = True
+        soft_empty_cache._qf_hook_owner = _HOOK_OWNER
+        soft_empty_cache._qf_orig = orig_soft_empty_cache
+        mm.soft_empty_cache = soft_empty_cache
 
 
 def _canonical_recipe_key(weights_path, create_cfg=None, device_id=0):
@@ -502,6 +635,7 @@ def _peek_engine(weights_path, create_cfg=None, device_id=0):
     with _ENGINE_IDENTITY_LOCK:
         eng = _PIPELINE_CACHE.get(ckey)
         if eng is not None and eng.xfm is not None:
+            _pin_pipeline_consumer_locked(ckey)
             return eng, ckey
     return None
 
@@ -839,8 +973,11 @@ def _get_engine(weights_path, create_cfg=None, device_id=0, api_key=None):
                 actual_res = int(res_fn() or 0)
             except Exception:  # noqa: BLE001
                 actual_res = 0
-        if cold_bytes > 0 and ((0 < actual_res < cold_bytes) or (rec_mode == 1 and (actual_res > 0 or min_off > 0))):
-            eng.capacity_bytes = min(cold_bytes, max(actual_res, min_off))
+        if cold_bytes > 0:
+            if rec_mode == 1 and (actual_res > 0 or min_off > 0):
+                eng.capacity_bytes = min(cold_bytes, max(actual_res, min_off))
+            else:
+                eng.capacity_bytes = max(actual_res, cold_bytes)
         with _ENGINE_IDENTITY_LOCK:
             _PIPELINE_CACHE[ckey] = eng
             _pin_pipeline_consumer_locked(ckey)
@@ -864,6 +1001,9 @@ if _IMPORT_OK:
             "peek_engine": _peek_engine,
             "estimate_engine": _estimate_engine,
             "recipe_key": _canonical_recipe_key,
+            "retire_engine": lambda ckey, real, req: _retire_handle(
+                ckey, real, req, keep_binding=True, reason="unload_all_models"
+            ),
         }
         for mod_name in _FAMILY_MODULES:
             try:
@@ -1683,6 +1823,7 @@ if _IMPORT_OK:
             return (out, out_w, out_h)
 
     from .qf_h3_flex_scheduler import QuantFuncH3FlexScheduler
+    from . import qf_h3_vae
     from .qf_h3_vae import QuantFuncH3VAE
     from .qf_video_resolution import QuantFuncVideoResolution
     from .qf_cond_select import QuantFuncConditionSelect
@@ -1757,6 +1898,10 @@ if _IMPORT_OK:
         _install_host_ram_release()
     except Exception as _qf_hr_exc:  # noqa: BLE001
         _log.warning("[qf_native] host-RAM release hook not installed: %s", ascii(_qf_hr_exc))
+    try:
+        _install_vram_lifecycle_hooks()
+    except Exception as _qf_vl_exc:  # noqa: BLE001
+        _log.warning("[qf_native] VRAM lifecycle hooks not installed: %s", ascii(_qf_vl_exc))
     try:
         from . import qf_image_cas as _qf_image_cas
         qfe.logger(_qf_image_cas.__name__)

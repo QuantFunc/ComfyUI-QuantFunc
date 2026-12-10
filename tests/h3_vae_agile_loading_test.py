@@ -1091,6 +1091,179 @@ class TestComfyHotCache(_AgileBaseTestCase):
             vae_b.first_stage_model._qf.destroy()
             vae_other.first_stage_model._qf.destroy()
 
+    def test_w4_vae_retire_for_full_unload_multiconsumer_and_detach(self):
+        """P09/P10 VAE arm: single-consumer zero-D2H retire on unload_all_models, multi-consumer preservation, dead sweep."""
+        lib = _AgileMockEngineLibrary(self.qfe, include_oom_cb=True, include_vae=True, dso_handle=0x2009)
+        self.qfe._bind(lib)
+        ckpt_s = self._write_ckpt("w4_single.safetensors", arch="sol", num_layers=2, include_encoder=False)
+        ckpt_m = self._write_ckpt("w4_multi.safetensors", arch="sol", num_layers=2, include_encoder=False)
+
+        with (
+            mock.patch.object(self.qfe, "has_ready_so", return_value=True),
+            mock.patch.object(self.qfe, "load_lib", return_value=lib),
+            mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "auto"}),
+        ):
+            vae_s = self.qfh3.load_h3_comfy_vae(ckpt_s, device=torch.device("cuda", 0), dtype="fp16")
+            vae_s_ref = self.qfh3.load_h3_comfy_vae(ckpt_s, device=torch.device("cuda", 0), dtype="fp16")
+
+        try:
+            # Outside unload_all_models: detach(True) uses unload_vram and keeps handle cached
+            real_s1 = vae_s.first_stage_model._qf.ensure()
+            hid_s1 = int(real_s1.vae.value)
+            unloads_before = len(lib.unload_requests)
+            vae_s.patcher.detach(unpatch_all=True)
+            self.assertEqual(len(lib.unload_requests), unloads_before + 1)
+            self.assertNotIn(hid_s1, lib.destroyed_handles)
+            self.assertTrue(vae_s.first_stage_model._qf.materialized)
+
+            # Inside unload_all_models (single consumer): detach(True) retires directly (0 unload_vram, _destroyed=False)
+            unloads_before2 = len(lib.unload_requests)
+            tok = self.qfe._enter_unload_all_models()
+            try:
+                vae_s.patcher.detach(unpatch_all=True)
+            finally:
+                self.qfe._exit_unload_all_models(tok)
+            self.assertEqual(len(lib.unload_requests), unloads_before2)
+            self.assertIn(hid_s1, lib.destroyed_handles)
+            self.assertIsNone(vae_s.first_stage_model._qf._real)
+            self.assertFalse(vae_s.first_stage_model._qf._destroyed)
+            self.assertTrue(vae_s.patcher.is_clone(vae_s_ref.patcher))
+            # Transparent rebuild on next ensure()
+            real_s2 = vae_s.first_stage_model._qf.ensure()
+            self.assertNotEqual(int(real_s2.vae.value), hid_s1)
+            self.assertTrue(vae_s.patcher.is_clone(vae_s_ref.patcher))
+        finally:
+            vae_s.first_stage_model._qf.destroy()
+            vae_s_ref.first_stage_model._qf.destroy()
+
+        # Multi-consumer shared ckey: keep_requester_if_foreign prevents sibling poisoning across sequential detaches
+        with (
+            mock.patch.object(self.qfe, "has_ready_so", return_value=True),
+            mock.patch.object(self.qfe, "load_lib", return_value=lib),
+            mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "auto"}),
+        ):
+            va = self.qfh3.load_h3_comfy_vae(ckpt_m, device=torch.device("cuda", 0), dtype="fp16")
+            vb = self.qfh3.load_h3_comfy_vae(ckpt_m, device=torch.device("cuda", 0), dtype="fp16")
+
+        real_a = va.first_stage_model._qf.ensure()
+        real_b = vb.first_stage_model._qf.ensure()
+        self.assertIs(real_a, real_b)
+        hid_m = int(real_a.vae.value)
+        ckey_m = va.first_stage_model._qf._ckey
+
+        tok_m = self.qfe._enter_unload_all_models()
+        try:
+            va.patcher.detach(unpatch_all=True)
+            vb.patcher.detach(unpatch_all=True)
+        finally:
+            self.qfe._exit_unload_all_models(tok_m)
+        # Neither consumer poisoned or destroyed the shared handle
+        self.assertNotIn(hid_m, lib.destroyed_handles)
+        self.assertFalse(va.first_stage_model._qf._destroyed)
+        self.assertFalse(vb.first_stage_model._qf._destroyed)
+        self.assertIsNotNone(real_a.vae)
+        cons = [r() for r in self.qfh3._VAE_CONSUMERS.get(ckey_m, ()) if r() is not None]
+        self.assertIn(va.first_stage_model._qf, cons)
+        self.assertIn(vb.first_stage_model._qf, cons)
+        del cons
+
+        # Drop both consumers -> _dead_vae_handles_bytes reports (1, >0) and _sweep_dead_vae_handles destroys handle
+        del va, vb, real_a, real_b
+        gc.collect()
+        cnt, held_b = self.qfh3._dead_vae_handles_bytes()
+        self.assertEqual(cnt, 1)
+        self.assertGreater(held_b, 0)
+        self.qfh3._sweep_dead_vae_handles(None)
+        self.assertIn(hid_m, lib.destroyed_handles)
+        self.assertEqual(self.qfh3._VAE_CACHE, {})
+        self.assertEqual(self.qfh3._dead_vae_handles_bytes(), (0, 0))
+
+    def test_w4_vae_retire_for_full_unload_concurrent_ensure_no_poisoning(self):
+        """W4 concurrency race + mutation: concurrent ensure() during real.destroy() never poisons _destroyed=True."""
+        ckpt = self._write_ckpt("w4_race.safetensors", arch="sol", num_layers=2, include_encoder=False)
+
+        def _run_race(retire_fn):
+            lib = _AgileMockEngineLibrary(self.qfe, include_oom_cb=True, include_vae=True, dso_handle=0x2019)
+            self.qfe._bind(lib)
+            destroy_entered = threading.Event()
+            destroy_release = threading.Event()
+            orig_impl_destroy = lib._impl_destroy
+
+            def _blocking_destroy(handle):
+                orig_impl_destroy(handle)
+                if not destroy_entered.is_set():
+                    destroy_entered.set()
+                    destroy_release.wait(timeout=5.0)
+
+            lib._impl_destroy = _blocking_destroy
+            lib.qf_vae_destroy = _blocking_destroy
+
+            with (
+                mock.patch.object(self.qfe, "has_ready_so", return_value=True),
+                mock.patch.object(self.qfe, "load_lib", return_value=lib),
+                mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "auto"}),
+                mock.patch.object(self.qfh3.QFLazyVaeEngine, "retire_for_full_unload", retire_fn),
+            ):
+                vae = self.qfh3.load_h3_comfy_vae(ckpt, device=torch.device("cuda", 0), dtype="fp16")
+                lz = vae.first_stage_model._qf
+                try:
+                    real1 = lz.ensure()
+                    hid1 = int(real1.vae.value)
+                    t1_out = {}
+
+                    def _retirer():
+                        t1_out["ret"] = lz.retire_for_full_unload()
+
+                    t1 = threading.Thread(target=_retirer)
+                    t1.start()
+                    self.assertTrue(destroy_entered.wait(timeout=5.0))
+                    # real1.vae is now None inside destroy() before t1 reacquires lz._lock
+                    t2_exc = None
+                    real2 = None
+                    try:
+                        real2 = lz.ensure()
+                    except Exception as exc:  # noqa: BLE001
+                        t2_exc = exc
+                    finally:
+                        destroy_release.set()
+                        t1.join(timeout=5.0)
+                    if t2_exc is not None:
+                        raise t2_exc
+                    if lz._destroyed:
+                        raise AssertionError("lz._destroyed was poisoned to True")
+                    if real2 is None or real2 is real1 or int(real2.vae.value) == hid1:
+                        raise AssertionError("concurrent ensure() did not create a fresh live handle")
+                    if lz._real is not real2:
+                        raise AssertionError("t1 completion clobbered t2's newly created handle")
+                finally:
+                    lz.destroy()
+
+        # Fixed implementation passes the concurrent race cleanly
+        _run_race(self.qfh3.QFLazyVaeEngine.retire_for_full_unload)
+
+        # Mutation: old TOCTOU code that kept self._real set until after _retire_vae_handle MUST fail RED
+        def _buggy_retire(self_lz):
+            with self_lz._lock:
+                self_lz._drop_dead_real()
+                if self_lz._destroyed or self_lz._real is None:
+                    return False
+                real = self_lz._real
+                ckey = self_lz._ckey
+            if ckey is None:
+                return False
+            if not self.qfh3._retire_vae_handle(ckey, requester=self_lz, keep_requester_if_foreign=True, expected_real=real):
+                return False
+            with self_lz._lock:
+                if self_lz._real is real:
+                    self_lz._real = None
+                    self_lz._ckey = None
+                    self_lz.capacity_bytes = 0
+                    self_lz._destroyed = False
+            return True
+
+        with self.assertRaisesRegex(RuntimeError, "native VAE handle has been destroyed"):
+            _run_race(_buggy_retire)
+
 
 class TestComfyAtexitOrder(_AgileBaseTestCase):
     def test_single_atexit_lifo_order_isolation_and_epoch(self):

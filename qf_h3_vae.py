@@ -3985,7 +3985,19 @@ def _get_comfy_vae_classes():
             def detach(self, unpatch_all=True):
                 if unpatch_all:
                     eng = self._engine()
-                    if eng is not None and callable(getattr(eng, "unload_vram", None)):
+                    retired = False
+                    if eng is not None and qfe is not None and qfe.in_unload_all_models():
+                        retire_fn = getattr(eng, "retire_for_full_unload", None)
+                        if callable(retire_fn):
+                            try:
+                                retired = bool(retire_fn())
+                            except Exception as exc:  # noqa: BLE001
+                                _log.warning(
+                                    "[qf_native] VAE full-unload retire during detach fell back to unload_vram: %s",
+                                    exc,
+                                )
+                                retired = False
+                    if not retired and eng is not None and callable(getattr(eng, "unload_vram", None)):
                         try:
                             u64_max = qfe.QF_UINT64_MAX if qfe is not None else (1 << 64) - 1
                             eng.unload_vram(u64_max)
@@ -4256,16 +4268,24 @@ def _peek_vae_handle(lib, weights_path, device_id, create_cfg):
     return None
 
 
-def _retire_vae_handle(ckey, requester=None):
-    """Unconditionally unsubscribe requester; destroy cached handle outside lock only if no foreign consumer lives."""
+def _retire_vae_handle(ckey, requester=None, *, keep_requester_if_foreign=False, expected_real=None):
+    """Unsubscribe requester (unless keep_requester_if_foreign and a foreign consumer lives); destroy outside lock if last."""
     eng = None
     with _VAE_CACHE_LOCK:
+        if expected_real is not None and _VAE_CACHE.get(ckey) is not expected_real:
+            return False
         if ckey in _VAE_CONSUMERS:
+            all_live = []
             refs = []
             for r in _VAE_CONSUMERS.get(ckey, ()):
                 obj = r()
-                if obj is not None and (requester is None or obj is not requester):
-                    refs.append(r)
+                if obj is not None:
+                    all_live.append(r)
+                    if (requester is None or obj is not requester):
+                        refs.append(r)
+            if refs and keep_requester_if_foreign:
+                _VAE_CONSUMERS[ckey] = all_live
+                return False
             if refs:
                 _VAE_CONSUMERS[ckey] = refs
                 return False
@@ -4278,6 +4298,27 @@ def _retire_vae_handle(ckey, requester=None):
             pass
         return True
     return False
+
+
+def _dead_vae_handles_bytes():
+    """Return (count, held_bytes) for cached native VAE handles with zero live consumers."""
+    with _VAE_CACHE_LOCK:
+        count = 0
+        total = 0
+        for k, h in list(_VAE_CACHE.items()):
+            refs = [r for r in _VAE_CONSUMERS.get(k, ()) if r() is not None]
+            if refs:
+                _VAE_CONSUMERS[k] = refs
+                continue
+            count += 1
+            cold = getattr(h, "cold_estimate", None)
+            cold_b = int(getattr(cold, "bytes", 0) or 0) if cold is not None else 0
+            total += max(
+                int(getattr(h, "host_weight_bytes", 0) or 0),
+                int(getattr(h, "capacity_bytes", 0) or 0),
+                cold_b,
+            )
+        return count, total
 
 
 def _sweep_dead_vae_handles(keep_key=None):
@@ -4551,6 +4592,38 @@ class QFLazyVaeEngine:
 
     def decode(self, params):
         return self.ensure().decode(params)
+
+    def retire_for_full_unload(self):
+        """Retire cached native VAE handle directly (zero D2H) during unload_all_models if unshared."""
+        with self._lock:
+            self._drop_dead_real()
+            if self._destroyed or self._real is None or self._ckey is None:
+                return False
+            real = self._real
+            ckey = self._ckey
+            cap = self.capacity_bytes
+            self._real = None
+            self._ckey = None
+            self.capacity_bytes = 0
+        retired = False
+        try:
+            retired = bool(
+                _retire_vae_handle(ckey, requester=self, keep_requester_if_foreign=True, expected_real=real)
+            )
+        finally:
+            if not retired:
+                with self._lock:
+                    if self._real is None and not self._destroyed and getattr(real, "vae", None) is not None:
+                        self._real = real
+                        self._ckey = ckey
+                        self.capacity_bytes = cap
+            else:
+                with self._lock:
+                    if self._real is real:
+                        self._real = None
+                        self._ckey = None
+                        self.capacity_bytes = 0
+        return retired
 
     def destroy(self):
         with self._lock:

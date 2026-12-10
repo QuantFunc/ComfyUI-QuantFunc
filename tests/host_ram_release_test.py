@@ -8,17 +8,22 @@ ComfyUI's own release, once the available RAM is less than ComfyUI's headroom pl
 capacity_bytes), and only for handles whose every consumer is gone. Run with COMFY_ROOT and its Python environment (CPU
 mode).
 """
+import ast
+import copy
 import gc
+import inspect
 import logging
 import os
 import re
 import sys
+import textwrap
 import threading
 import types
 import unittest
 import weakref
 from unittest import mock
 
+import torch
 from host_loader_contract_test import plugin
 
 import comfy.memory_management as cmm
@@ -51,6 +56,13 @@ class HostRamRelease(unittest.TestCase):
         plugin._PIPELINE_CACHE.clear()
         plugin._PIPELINE_MODELS.clear()
         plugin._PIPELINE_SIGS.clear()
+        vae_mod = plugin._h3_vae_mod()
+        if vae_mod is not None:
+            self.saved_vae = (dict(vae_mod._VAE_CACHE), {k: list(v) for k, v in vae_mod._VAE_CONSUMERS.items()})
+            vae_mod._VAE_CACHE.clear()
+            vae_mod._VAE_CONSUMERS.clear()
+        else:
+            self.saved_vae = None
         self.events = []
         cmm.set_ram_cache_release_state(lambda target, free_active=False: self.events.append(("comfy", target)) or 0,
                                         3 * GiB)
@@ -60,6 +72,12 @@ class HostRamRelease(unittest.TestCase):
         for live, saved in zip((plugin._PIPELINE_CACHE, plugin._PIPELINE_MODELS, plugin._PIPELINE_SIGS), self.saved):
             live.clear()
             live.update(saved)
+        vae_mod = plugin._h3_vae_mod()
+        if vae_mod is not None and self.saved_vae is not None:
+            vae_mod._VAE_CACHE.clear()
+            vae_mod._VAE_CACHE.update(self.saved_vae[0])
+            vae_mod._VAE_CONSUMERS.clear()
+            vae_mod._VAE_CONSUMERS.update(self.saved_vae[1])
 
     def cached(self, key, alive, capacity=10 * GiB):
         consumer, handle = Consumer(), Handle(self.events, capacity)
@@ -363,6 +381,311 @@ class HostRamRelease(unittest.TestCase):
                         plugin._log.removeHandler(cap)
                     self.assertEqual(sigs, {(family, "m.safetensors", None, default_pm)})
                     self.assertEqual(cap.msgs, [])
+
+    def test_w1_get_engine_preserves_capacity_for_rec_mode_0(self):
+        """P01+P02: rec_mode==0 never narrows capacity_bytes on partial load; rec_mode==1 stays narrowed; mutation kills."""
+        cold_12p9 = int(12.9 * GiB)
+        res_9p8 = int(9.8 * GiB)
+
+        def _run_get_engine(get_engine_fn, cold_need, res_val):
+            saved_cache = dict(plugin._PIPELINE_CACHE)
+            plugin._PIPELINE_CACHE.clear()
+            try:
+                fake_lib = object()
+
+                class _Eng:
+                    def __init__(self):
+                        self.xfm = object()
+                        self.lib = fake_lib
+                        self.capacity_bytes = int(cold_need.bytes or 0)
+                        self.host_weight_bytes = int(cold_need.bytes or 0)
+
+                    def resident_vram_bytes(self):
+                        return res_val
+
+                with mock.patch.object(plugin.qfe, "_LIB", fake_lib), \
+                     mock.patch.object(plugin.qfe, "library_identity", return_value=("id", 1)), \
+                     mock.patch.object(plugin, "_prepare_params", return_value=object()), \
+                     mock.patch.object(plugin.qfe, "estimate_vram", return_value=cold_need), \
+                     mock.patch.object(plugin.qfe.QFEngineHandle, "create", return_value=_Eng()):
+                    eng, _ = get_engine_fn("/m_w1.safetensors", {"model_arch": "minimax_h3"}, device_id=0)
+                return eng
+            finally:
+                plugin._PIPELINE_CACHE.clear()
+                plugin._PIPELINE_CACHE.update(saved_cache)
+
+        # P01a: rec_mode == 0 + actual_res < cold_bytes -> preserves full cold_bytes (12.9 GiB)
+        eng0 = _run_get_engine(
+            plugin._get_engine,
+            plugin.qfe.ColdNeed(cold_12p9, None, 3 * GiB, 1 * GiB, 0),
+            res_9p8,
+        )
+        self.assertEqual(eng0.capacity_bytes, cold_12p9)
+        self.assertEqual(eng0.host_weight_bytes, cold_12p9)
+
+        # P01b: rec_mode == 0 + actual_res > cold_bytes -> max(actual_res, cold_bytes)
+        eng_hi = _run_get_engine(
+            plugin._get_engine,
+            plugin.qfe.ColdNeed(cold_12p9, None, 3 * GiB, 1 * GiB, 0),
+            14 * GiB,
+        )
+        self.assertEqual(eng_hi.capacity_bytes, 14 * GiB)
+
+        # P01c: rec_mode == None (legacy ColdNeed) + partial actual_res -> preserves cold_bytes
+        eng_none = _run_get_engine(
+            plugin._get_engine,
+            plugin.qfe.ColdNeed(cold_12p9, None),
+            res_9p8,
+        )
+        self.assertEqual(eng_none.capacity_bytes, cold_12p9)
+
+        # P01d: rec_mode == 1 regression (matches test_t10 narrowing)
+        eng1 = _run_get_engine(
+            plugin._get_engine,
+            plugin.qfe.ColdNeed(23 * GiB, None, 3 * GiB, 1 * GiB, 1),
+            5 * GiB,
+        )
+        self.assertEqual(eng1.capacity_bytes, 5 * GiB)
+
+        # P02 mutation: restoring (0 < actual_res < cold_bytes) narrowing MUST fail the rec_mode==0 oracle
+        src = textwrap.dedent(inspect.getsource(plugin._get_engine))
+        old_block = (
+            "        if cold_bytes > 0:\n"
+            "            if rec_mode == 1 and (actual_res > 0 or min_off > 0):\n"
+            "                eng.capacity_bytes = min(cold_bytes, max(actual_res, min_off))\n"
+            "            else:\n"
+            "                eng.capacity_bytes = max(actual_res, cold_bytes)"
+        )
+        self.assertIn(old_block, src)
+        mut_src = src.replace(
+            old_block,
+            "        if cold_bytes > 0 and ((0 < actual_res < cold_bytes) or (rec_mode == 1 and (actual_res > 0 or min_off > 0))):\n"
+            "            eng.capacity_bytes = min(cold_bytes, max(actual_res, min_off))",
+            1,
+        )
+        ns = {}
+        exec(compile(mut_src, "<mut_p02_get_engine>", "exec"), plugin.__dict__, ns)
+        mut_eng = _run_get_engine(
+            ns["_get_engine"],
+            plugin.qfe.ColdNeed(cold_12p9, None, 3 * GiB, 1 * GiB, 0),
+            res_9p8,
+        )
+        with self.assertRaises(AssertionError):
+            self.assertEqual(mut_eng.capacity_bytes, cold_12p9)
+
+    def _cached_vae(self, key, alive, capacity=10 * GiB, tag="destroy_vae"):
+        vae_mod = plugin._h3_vae_mod()
+        self.assertIsNotNone(vae_mod)
+        events = self.events
+
+        class _VaeHandle:
+            def __init__(self):
+                self.vae = object()
+                self.lib = object()
+                self.capacity_bytes = capacity
+                self.cold_estimate = None
+
+            def destroy(self):
+                self.vae = None
+                events.append(tag)
+
+        consumer, handle = Consumer(), _VaeHandle()
+        vae_mod._VAE_CACHE[key] = handle
+        vae_mod._VAE_CONSUMERS[key] = [weakref.ref(consumer)]
+        if not alive:
+            del consumer
+            gc.collect()
+            consumer = None
+        return handle, consumer
+
+    def test_w4_free_memory_sweeps_orphan_dit_and_vae_respects_pending(self):
+        """P07+P08: free_memory sweeps orphan DiT+VAE before orig_free_memory under CUDA pressure; respects ample/#748; mutations kill."""
+        vae_mod = plugin._h3_vae_mod()
+        self.assertIsNotNone(vae_mod)
+        self.assertTrue(getattr(cmodel.free_memory, "_qf_vram_lifecycle_hook", False))
+        self.assertTrue(getattr(cmodel.unload_all_models, "_qf_vram_lifecycle_hook", False))
+        self.assertTrue(getattr(cmodel.soft_empty_cache, "_qf_vram_lifecycle_hook", False))
+        # Idempotency check
+        before_fn = cmodel.free_memory
+        plugin._install_vram_lifecycle_hooks()
+        self.assertIs(cmodel.free_memory, before_fn)
+
+        saved_free = cmodel.free_memory
+        cuda0 = torch.device("cuda", 0)
+        cpu = torch.device("cpu")
+
+        def _fake_orig_free(mem_req, dev, *a, **kw):
+            self.events.append("orig_free")
+            return ["orig_ok"]
+
+        try:
+            cmodel.free_memory = _fake_orig_free
+            plugin._install_vram_lifecycle_hooks()
+
+            # (1) Under CUDA VRAM pressure: destroys dead DiT then dead VAE strictly BEFORE orig_free_memory
+            self.events.clear()
+            dit_h = Handle(self.events, 6 * GiB)
+            dit_h.destroy = lambda: self.events.append("destroy_dit")
+            c_dit = Consumer()
+            plugin._PIPELINE_CACHE["orphan_dit"] = dit_h
+            plugin._PIPELINE_MODELS["orphan_dit"] = [weakref.ref(c_dit)]
+            del c_dit
+            gc.collect()
+            self._cached_vae("orphan_vae", alive=False, capacity=2 * GiB)
+
+            with mock.patch.object(cmodel, "get_free_memory", return_value=2 * GiB):
+                res = cmodel.free_memory(10 * GiB, cuda0)
+            self.assertEqual(res, ["orig_ok"])
+            self.assertEqual(self.events, ["destroy_dit", "destroy_vae", "orig_free"])
+            self.assertEqual(plugin._PIPELINE_CACHE, {})
+            self.assertEqual(vae_mod._VAE_CACHE, {})
+
+            # (2) Negative: ample VRAM -> 0 destroys, both handles retained
+            self.events.clear()
+            self.cached("ample_dit", alive=False, capacity=6 * GiB)
+            self._cached_vae("ample_vae", alive=False, capacity=2 * GiB)
+            with mock.patch.object(cmodel, "get_free_memory", return_value=12 * GiB):
+                cmodel.free_memory(10 * GiB, cuda0)
+            self.assertEqual(self.events, ["orig_free"])
+            self.assertIn("ample_dit", plugin._PIPELINE_CACHE)
+            self.assertIn("ample_vae", vae_mod._VAE_CACHE)
+
+            # (3) Negative: CPU device -> 0 destroys
+            self.events.clear()
+            with mock.patch.object(cmodel, "get_free_memory", return_value=0):
+                cmodel.free_memory(10 * GiB, cpu)
+            self.assertEqual(self.events, ["orig_free"])
+            self.assertIn("ample_dit", plugin._PIPELINE_CACHE)
+            self.assertIn("ample_vae", vae_mod._VAE_CACHE)
+
+            # (4) Negative: #748 pending loader sig -> DiT protected, unprotected VAE still swept
+            plugin._PIPELINE_CACHE.clear()
+            plugin._PIPELINE_MODELS.clear()
+            plugin._PIPELINE_SIGS.clear()
+            vae_mod._VAE_CACHE.clear()
+            vae_mod._VAE_CONSUMERS.clear()
+            self.events.clear()
+            self.dead_ltx()
+            self._cached_vae("orphan_vae_2", alive=False, capacity=2 * GiB)
+            self.running(self.prompt({}))
+            with mock.patch.object(cmodel, "get_free_memory", return_value=1 * GiB):
+                cmodel.free_memory(10 * GiB, cuda0)
+            self.assertIn("ltx", plugin._PIPELINE_CACHE)
+            self.assertNotIn("orphan_vae_2", vae_mod._VAE_CACHE)
+            self.assertEqual(self.events, ["destroy_vae", "orig_free"])
+
+            # (5) Fault isolation: pipeline sweep failure does not skip VAE sweep or break orig_free_memory
+            self.events.clear()
+            self._cached_vae("orphan_vae_fault", alive=False, capacity=2 * GiB)
+            with mock.patch.object(plugin, "_sweep_dead_pipelines", side_effect=RuntimeError("boom")), \
+                 mock.patch.object(cmodel, "get_free_memory", return_value=1 * GiB):
+                res_f = cmodel.free_memory(10 * GiB, cuda0)
+            self.assertEqual(res_f, ["orig_ok"])
+            self.assertEqual(self.events, ["destroy_vae", "orig_free"])
+
+            # (6) P08 mutations: (a) sweeping AFTER orig_free_memory; (b) omitting VAE sweep
+            inst_src = textwrap.dedent(inspect.getsource(plugin._install_vram_lifecycle_hooks))
+
+            def _run_pressure_oracle():
+                plugin._PIPELINE_CACHE.clear()
+                plugin._PIPELINE_MODELS.clear()
+                plugin._PIPELINE_SIGS.clear()
+                vae_mod._VAE_CACHE.clear()
+                vae_mod._VAE_CONSUMERS.clear()
+                self.events.clear()
+                dh = Handle(self.events, 6 * GiB)
+                dh.destroy = lambda: self.events.append("destroy_dit")
+                cd = Consumer()
+                plugin._PIPELINE_CACHE["m_dit"] = dh
+                plugin._PIPELINE_MODELS["m_dit"] = [weakref.ref(cd)]
+                del cd
+                gc.collect()
+                self._cached_vae("m_vae", alive=False, capacity=2 * GiB)
+                with mock.patch.object(cmodel, "get_free_memory", return_value=1 * GiB):
+                    cmodel.free_memory(10 * GiB, cuda0)
+                self.assertEqual(self.events, ["destroy_dit", "destroy_vae", "orig_free"])
+                self.assertEqual(vae_mod._VAE_CACHE, {})
+
+            # Mutation P08a: move orig_free_memory BEFORE sweep
+            mut_a = inst_src.replace(
+                "        def free_memory(memory_required, device, *args, **kwargs):\n",
+                "        def free_memory(memory_required, device, *args, **kwargs):\n"
+                "            _early_res = orig_free_memory(memory_required, device, *args, **kwargs)\n",
+                1,
+            ).replace(
+                "            return orig_free_memory(memory_required, device, *args, **kwargs)",
+                "            return _early_res",
+                1,
+            )
+            self.assertNotEqual(mut_a, inst_src)
+            ns_a = {}
+            exec(compile(mut_a, "<mut_p08a>", "exec"), plugin.__dict__, ns_a)
+            cmodel.free_memory = _fake_orig_free
+            ns_a["_install_vram_lifecycle_hooks"]()
+            with self.assertRaises(AssertionError):
+                _run_pressure_oracle()
+
+            # Mutation P08b: drop _sweep_dead_vae_safe in Hook A
+            target_vae_call = "_sweep_dead_vae_safe(None)"
+            self.assertIn(target_vae_call, inst_src)
+            mut_b = inst_src.replace(target_vae_call, "pass", 1)
+            ns_b = {}
+            exec(compile(mut_b, "<mut_p08b>", "exec"), plugin.__dict__, ns_b)
+            cmodel.free_memory = _fake_orig_free
+            ns_b["_install_vram_lifecycle_hooks"]()
+            with self.assertRaises(AssertionError):
+                _run_pressure_oracle()
+        finally:
+            cmodel.free_memory = saved_free
+
+    def test_w4_extra_ram_release_sweeps_dead_vae(self):
+        """P11: extra_ram_release counts & sweeps dead _VAE_CACHE under RAM pressure, keeps when ample; mutation kills."""
+        vae_mod = plugin._h3_vae_mod()
+        self.assertIsNotNone(vae_mod)
+
+        # (1) Positive: only _VAE_CACHE holds dead handle (10 GiB); 12 GiB < 3 + 10 -> swept
+        self._cached_vae("dead_vae", alive=False, capacity=10 * GiB)
+        self.assertEqual(vae_mod._dead_vae_handles_bytes(), (1, 10 * GiB))
+        self.stage(12 * GiB)
+        self.assertNotIn("dead_vae", vae_mod._VAE_CACHE)
+        self.assertEqual(self.events, [("comfy", 3 * GiB), "destroy_vae"])
+
+        # (2) Negative: ample RAM (13 GiB >= 3 + 10 GiB) -> _VAE_CACHE preserved for warm reuse
+        self.events.clear()
+        self._cached_vae("ample_vae", alive=False, capacity=10 * GiB)
+        self.stage(13 * GiB)
+        self.assertIn("ample_vae", vae_mod._VAE_CACHE)
+        self.assertEqual(self.events, [("comfy", 3 * GiB)])
+
+        # (3) Negative: live VAE consumer under deep pressure -> untouched, no availability query
+        vae_mod._VAE_CACHE.clear()
+        vae_mod._VAE_CONSUMERS.clear()
+        self.events.clear()
+        _, keep_vae = self._cached_vae("live_vae", alive=True, capacity=10 * GiB)
+        avail = self.stage(1 * GiB)
+        self.assertIn("live_vae", vae_mod._VAE_CACHE)
+        self.assertFalse(avail.called)
+        del keep_vae
+
+        # (4) Mutation: removing VAE stats/sweep from _install_host_ram_release MUST fail positive oracle
+        hr_src = textwrap.dedent(inspect.getsource(plugin._install_host_ram_release))
+        self.assertIn("_dead_vae_stats_safe()", hr_src)
+        mut_hr = hr_src.replace("_dead_vae_stats_safe()", "(0, 0)", 1)
+        ns_hr = {}
+        exec(compile(mut_hr, "<mut_p11_hr>", "exec"), plugin.__dict__, ns_hr)
+        saved_hr = cmm.extra_ram_release
+        try:
+            cmm.extra_ram_release = getattr(saved_hr, "_qf_orig", saved_hr)
+            ns_hr["_install_host_ram_release"]()
+            vae_mod._VAE_CACHE.clear()
+            vae_mod._VAE_CONSUMERS.clear()
+            self.events.clear()
+            self._cached_vae("mut_dead_vae", alive=False, capacity=10 * GiB)
+            self.stage(12 * GiB)
+            with self.assertRaises(AssertionError):
+                self.assertNotIn("mut_dead_vae", vae_mod._VAE_CACHE)
+        finally:
+            cmm.extra_ram_release = saved_hr
 
 
 if __name__ == "__main__":

@@ -17,11 +17,16 @@ Every branch, BOTH directions, against fake engine handles (no GPU, no comfy mod
 
 Run:  python tests/vram_ledger_test.py   (needs comfy importable — the ComfyUI env; SKIPs (77) without it)
 """
+import ast
+import copy
+import inspect
 import io
 import os
 import sys
+import textwrap
 import contextlib
 from types import SimpleNamespace
+from unittest import mock
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _PLUGIN = os.path.dirname(_HERE)
@@ -314,6 +319,340 @@ del m_cold_av.latent_shapes
 _quiet(m_cold_av.memory_required, PACKED, cond_shapes=COND)
 check(_TorchBase.asked[-1] == PACKED,
       f"T10c cold packed [2,1,N] without latent_shapes falls back to [2,1,N] ({_TorchBase.asked[-1]})")
+
+# ---- P03+P04: wddm_safety_margin_delta_bytes & memory_required() all branches + 3 mutations ------------------
+def test_w1_wddm_safety_margin_delta_all_branches():
+    qfe = qfmp.qfe
+    cmm = comfy.model_management
+    cuda0 = torch.device("cuda", 0)
+    cpu = torch.device("cpu")
+
+    def _clean_env(**overrides):
+        base = {k: v for k, v in os.environ.items()
+                if k not in ("QF_WDDM_SIMULATE", "QF_SAFETY_MARGIN_MB", "QF_HOST_RESERVED_VRAM_MB")}
+        base.update(overrides)
+        return mock.patch.dict(os.environ, base, clear=True)
+
+    # 1. Linux (non-WDDM) & CPU/None return 0
+    with _clean_env(), mock.patch.object(qfe, "_IS_WINDOWS", False), \
+         mock.patch.object(cmm, "get_total_memory", return_value=12 * GiB), \
+         mock.patch.object(cmm, "extra_reserved_memory", return_value=600 * MB):
+        check(qfe.wddm_safety_margin_delta_bytes(cuda0) == 0, "P03a: Linux without QF_WDDM_SIMULATE -> delta 0")
+
+    with _clean_env(QF_WDDM_SIMULATE="1"), mock.patch.object(qfe, "_IS_WINDOWS", False), \
+         mock.patch.object(cmm, "get_total_memory", return_value=12 * GiB), \
+         mock.patch.object(cmm, "extra_reserved_memory", return_value=600 * MB):
+        check(qfe.wddm_safety_margin_delta_bytes(cpu) == 0 and qfe.wddm_safety_margin_delta_bytes(None) == 0,
+              "P03b: CPU and None devices always return delta 0 under WDDM")
+
+    # 2. Win 12G / 24G / 6G / <4G / <1G tiers
+    with _clean_env(QF_WDDM_SIMULATE="1"), mock.patch.object(qfe, "_IS_WINDOWS", False):
+        with mock.patch.object(cmm, "get_total_memory", return_value=12 * GiB), \
+             mock.patch.object(cmm, "extra_reserved_memory", return_value=600 * MB):
+            want_12g = ((12 * GiB * 12) // 100) - 600 * MB
+            check(qfe.wddm_safety_margin_delta_bytes(cuda0) == want_12g,
+                  f"P03c: Win 12G delta == 12% - 600M ({want_12g >> 20} MB)")
+        with mock.patch.object(cmm, "get_total_memory", return_value=24 * GiB), \
+             mock.patch.object(cmm, "extra_reserved_memory", return_value=700 * MB):
+            check(qfe.wddm_safety_margin_delta_bytes(cuda0) == (1536 - 700) * MB,
+                  "P03d: Win 24G delta == 1536M cap - 700M == 836 MB")
+        with mock.patch.object(cmm, "get_total_memory", return_value=6 * GiB), \
+             mock.patch.object(cmm, "extra_reserved_memory", return_value=600 * MB):
+            check(qfe.wddm_safety_margin_delta_bytes(cuda0) == (1024 - 600) * MB,
+                  "P03e: Win 6G delta == 1024M floor - 600M == 424 MB")
+        with mock.patch.object(cmm, "get_total_memory", return_value=2 * GiB), \
+             mock.patch.object(cmm, "extra_reserved_memory", return_value=200 * MB):
+            check(qfe.wddm_safety_margin_delta_bytes(cuda0) == (2 * GiB // 5) - 200 * MB,
+                  "P03f: Win <4G (2G) uses total//5 - reserved")
+        with mock.patch.object(cmm, "get_total_memory", return_value=512 * MB), \
+             mock.patch.object(cmm, "extra_reserved_memory", return_value=10 * MB):
+            check(qfe.wddm_safety_margin_delta_bytes(cuda0) == (512 * MB // 10) - 10 * MB,
+                  "P03g: Win <1G (512M) uses total//10 - reserved")
+
+    # 3. _IS_WINDOWS=True works without QF_WDDM_SIMULATE
+    with _clean_env(), mock.patch.object(qfe, "_IS_WINDOWS", True), \
+         mock.patch.object(cmm, "get_total_memory", return_value=24 * GiB), \
+         mock.patch.object(cmm, "extra_reserved_memory", return_value=700 * MB):
+        check(qfe.wddm_safety_margin_delta_bytes(cuda0) == 836 * MB,
+              "P03h: _IS_WINDOWS=True activates WDDM margin without QF_WDDM_SIMULATE")
+
+    # 4. QF_SAFETY_MARGIN_MB: "0", explicit, >half_total clamp, and invalid strings (no ValueError)
+    with _clean_env(QF_WDDM_SIMULATE="1", QF_SAFETY_MARGIN_MB="0"), mock.patch.object(qfe, "_IS_WINDOWS", False), \
+         mock.patch.object(cmm, "get_total_memory", return_value=12 * GiB), \
+         mock.patch.object(cmm, "extra_reserved_memory", return_value=600 * MB):
+        check(qfe.wddm_safety_margin_delta_bytes(cuda0) == 0,
+              "P03i: QF_SAFETY_MARGIN_MB='0' disables margin -> delta 0")
+
+    with _clean_env(QF_WDDM_SIMULATE="1", QF_SAFETY_MARGIN_MB="10000"), mock.patch.object(qfe, "_IS_WINDOWS", False), \
+         mock.patch.object(cmm, "get_total_memory", return_value=12 * GiB), \
+         mock.patch.object(cmm, "extra_reserved_memory", return_value=600 * MB):
+        check(qfe.wddm_safety_margin_delta_bytes(cuda0) == 6 * GiB - 600 * MB,
+              "P03j: QF_SAFETY_MARGIN_MB > half_total clamped to total//2")
+
+    for bad_env in ("abc", "-5", " 512", "12.5", str((qfe.QF_UINT64_MAX >> 20) + 1)):
+        with _clean_env(QF_WDDM_SIMULATE="1", QF_SAFETY_MARGIN_MB=bad_env), \
+             mock.patch.object(qfe, "_IS_WINDOWS", False), \
+             mock.patch.object(cmm, "get_total_memory", return_value=24 * GiB), \
+             mock.patch.object(cmm, "extra_reserved_memory", return_value=700 * MB):
+            check(qfe.wddm_safety_margin_delta_bytes(cuda0) == 836 * MB,
+                  f"P03k: invalid QF_SAFETY_MARGIN_MB={bad_env!r} ignored safely without ValueError")
+
+    # 5. QF_HOST_RESERVED_VRAM_MB & --reserve-vram (no double deduction)
+    with _clean_env(QF_WDDM_SIMULATE="1", QF_HOST_RESERVED_VRAM_MB="2048"), \
+         mock.patch.object(qfe, "_IS_WINDOWS", False), \
+         mock.patch.object(cmm, "get_total_memory", return_value=12 * GiB), \
+         mock.patch.object(cmm, "extra_reserved_memory", return_value=600 * MB):
+        check(qfe.wddm_safety_margin_delta_bytes(cuda0) == (2048 - 600) * MB,
+              "P03l: QF_HOST_RESERVED_VRAM_MB raises engine margin above base")
+
+    with _clean_env(QF_WDDM_SIMULATE="1"), mock.patch.object(qfe, "_IS_WINDOWS", False), \
+         mock.patch.object(cmm, "get_total_memory", return_value=24 * GiB), \
+         mock.patch.object(cmm, "extra_reserved_memory", return_value=2048 * MB):
+        check(qfe.wddm_safety_margin_delta_bytes(cuda0) == 0,
+              "P03m: --reserve-vram >= engine margin produces delta 0 (no double deduction)")
+
+    # 5b. Low-VRAM <4G / <1G & half_avail 1:1 parity + vram_budget_bytes + pre-eviction non-collapse
+    with _clean_env(QF_WDDM_SIMULATE="1"), mock.patch.object(qfe, "_IS_WINDOWS", False):
+        check(qfe._engine_wddm_safety_margin_bytes(1500 * MB, 12 * GiB) == 750 * MB,
+              "P03o: _engine_wddm_safety_margin_bytes clamps >=4G base by half_avail (750M)")
+        check(qfe._engine_wddm_safety_margin_bytes(2 * GiB, 3 * GiB) == (2 * GiB) // 5,
+              "P03p: <4G tier uses avail//5 (not total//5)")
+        check(qfe._engine_wddm_safety_margin_bytes(400 * MB, 512 * MB) == (400 * MB) // 10,
+              "P03q: <1G tier uses avail//10 (not total//10)")
+        with mock.patch.dict(os.environ, {"QF_SAFETY_MARGIN_MB": "1024"}):
+            check(qfe._engine_wddm_safety_margin_bytes(1500 * MB, 12 * GiB) == 750 * MB,
+                  "P03r: explicit QF_SAFETY_MARGIN_MB clamped by half_avail")
+        with mock.patch.dict(os.environ, {"QF_HOST_RESERVED_VRAM_MB": "1024"}):
+            check(qfe._engine_wddm_safety_margin_bytes(1500 * MB, 12 * GiB) == 750 * MB,
+                  "P03s: QF_HOST_RESERVED_VRAM_MB clamped by half_avail")
+        with mock.patch.object(cmm, "get_total_memory", return_value=12 * GiB), \
+             mock.patch.object(cmm, "extra_reserved_memory", return_value=600 * MB):
+            check(qfe.wddm_safety_margin_delta_bytes(cuda0, avail_vram_bytes=1500 * MB) == 150 * MB,
+                  "P03t: wddm_safety_margin_delta_bytes honors explicit avail_vram_bytes half_avail clamp")
+        with mock.patch.object(cmm, "get_total_memory", return_value=12 * GiB), \
+             mock.patch.object(cmm, "extra_reserved_memory", return_value=200 * MB):
+            check(qfe.wddm_safety_margin_delta_bytes(cuda0, vram_budget_bytes=2 * GiB) == (2 * GiB) // 5 - 200 * MB,
+                  "P03u: wddm_safety_margin_delta_bytes clamps eff_total by vram_budget_bytes (<4G -> avail//5)")
+        with mock.patch.object(cmm, "get_total_memory", return_value=24 * GiB), \
+             mock.patch.object(cmm, "get_free_memory", return_value=1300 * MB), \
+             mock.patch.object(cmm, "extra_reserved_memory", return_value=700 * MB):
+            check(qfe.wddm_safety_margin_delta_bytes(cuda0) == 836 * MB,
+                  "P03v: pre-eviction low free VRAM (TE+DiT loaded) must NOT collapse wddm_delta to 0")
+
+    # 6. memory_required() integration: hot Engine, cold_known, PyTorch floor (no double deduction), sig refresh
+    def _verify_memory_required(model_cls):
+        with _clean_env(QF_WDDM_SIMULATE="1"), mock.patch.object(qfe, "_IS_WINDOWS", False), \
+             mock.patch.object(cmm, "get_total_memory", return_value=24 * GiB), \
+             mock.patch.object(cmm, "extra_reserved_memory", return_value=700 * MB):
+            # Hot Engine on CUDA adds 836 MB
+            mh = model_cls(device=cuda0)
+            mh._qf = _engine(need_mb=2000)
+            s_h = mh._qf_comfy_side_bytes(SHAPE, COND)
+            r_h, log_h = _quiet(mh.memory_required, SHAPE, cond_shapes=COND)
+            if r_h != s_h + 2000 * MB + 836 * MB:
+                raise AssertionError(f"hot memory_required={r_h} != {s_h + 2000 * MB + 836 * MB}")
+            if not log_h:
+                raise AssertionError("expected initial ledger log line")
+            # Same call stays silent
+            r_h2, log_h2 = _quiet(mh.memory_required, SHAPE, cond_shapes=COND)
+            if r_h2 != r_h or log_h2 != "":
+                raise AssertionError("duplicate call must not re-log")
+            # Changing wddm_delta via QF_SAFETY_MARGIN_MB changes sig and refreshes log
+            with mock.patch.dict(os.environ, {"QF_SAFETY_MARGIN_MB": "0"}):
+                r_h3, log_h3 = _quiet(mh.memory_required, SHAPE, cond_shapes=COND)
+                if r_h3 != s_h + 2000 * MB or not log_h3:
+                    raise AssertionError(f"wddm_delta change must update total & log (r={r_h3}, log={log_h3!r})")
+
+            # Cold known on CUDA adds 836 MB
+            mc = model_cls(device=cuda0)
+            mc._qf = SimpleNamespace(
+                ensure_if_cached=lambda: None,
+                cold_vram_need_bytes=lambda: qfe.ColdNeed(12 * GiB, None, 3 * GiB, 1000 * MB, 0),
+            )
+            r_c, _ = _quiet(mc.memory_required, SHAPE, cond_shapes=COND)
+            if r_c != s_h + 1000 * MB + 836 * MB:
+                raise AssertionError(f"cold_known memory_required={r_c} != {s_h + 1000 * MB + 836 * MB}")
+
+            # PyTorch fallback floor (eng is None and not cold_known) MUST NOT add wddm_delta!
+            mf = model_cls(device=cuda0)
+            mf._qf = SimpleNamespace(
+                ensure_if_cached=lambda: None,
+                cold_vram_need_bytes=lambda: qfe.ColdNeed(None, None),
+            )
+            mf._floor_mb = 500
+            r_f, _ = _quiet(mf.memory_required, SHAPE, cond_shapes=COND)
+            if r_f != 500 * MB:
+                raise AssertionError(f"PyTorch fallback floor must NOT add wddm_delta (got {r_f}, want {500 * MB})")
+
+    _verify_memory_required(_Model)
+    check(True, "P03n: memory_required adds wddm_delta on hot/cold_known, skips PyTorch floor, refreshes sig log")
+
+    # P04 mutations (all 3 MUST fail _verify_memory_required!)
+    mr_src = textwrap.dedent(inspect.getsource(Mixin.memory_required))
+    for mut_label, old_s, new_s in (
+        ("P04a: drop wddm_delta", "comfy_side + need + wddm_delta", "comfy_side + need"),
+        ("P04b: add wddm_delta to floor path", "if (eng is not None or cold_known) else 0", "if True else 0"),
+        ("P04c: drop wddm_delta from sig", "floor, wddm_delta, eng is None", "floor, eng is None"),
+    ):
+        assert old_s in mr_src, f"missing anchor for {mut_label}"
+        mut_src = mr_src.replace(old_s, new_s, 1).replace(
+            "super().memory_required(", "super(_OrigMixin, self).memory_required(", 1
+        )
+        if mut_label.startswith("P04b"):
+            mut_src = mut_src.replace("max(floor, comfy_side + need + wddm_delta)",
+                                      "max(floor + wddm_delta, comfy_side + need + wddm_delta)", 1)
+        g_mr = dict(qfmp.__dict__, _OrigMixin=Mixin)
+        ns = {}
+        exec(compile(mut_src, f"<mut_{mut_label}>", "exec"), g_mr, ns)
+
+        class _MutModel(Mixin, _TorchBase):
+            memory_required = ns["memory_required"]
+
+        killed = False
+        try:
+            _verify_memory_required(_MutModel)
+        except AssertionError:
+            killed = True
+        check(killed, f"{mut_label} -> mutation killed RED")
+
+    # 7. Pass 2 after cleanup() + detach(unpatch_all=True) where model.device == cpu & current_patcher is None
+    class _Pass2Model(Mixin, torch.nn.Module):
+        def __init__(self, eng_obj, dev):
+            torch.nn.Module.__init__(self)
+            self.device = dev
+            self.current_patcher = None
+            self.model_lowvram = False
+            self.lowvram_patch_counter = 0
+            self._qf = eng_obj
+
+        def memory_required(self, input_shape, cond_shapes=None, **_kw):
+            return Mixin.memory_required(self, input_shape, cond_shapes=cond_shapes, **_kw)
+
+    def _verify_pass2_after_detach(model_cls):
+        with _clean_env(QF_WDDM_SIMULATE="1"), mock.patch.object(qfe, "_IS_WINDOWS", False), \
+             mock.patch.object(cmm, "get_total_memory", return_value=24 * GiB), \
+             mock.patch.object(cmm, "extra_reserved_memory", return_value=700 * MB):
+            eng_p2 = _engine(need_mb=2000)
+            eng_p2.unload_vram = lambda _n: 0
+            m_cuda = model_cls(eng_p2, cuda0)
+            p_cuda = Patcher(m_cuda, cuda0, cpu)
+            p_cuda.cleanup()
+            p_cuda.detach(unpatch_all=True)
+            if getattr(m_cuda.device, "type", None) != "cpu" or m_cuda.current_patcher is not None:
+                raise AssertionError(f"expected detached cpu model with current_patcher=None, got {m_cuda.device}/{m_cuda.current_patcher}")
+            s_p2 = m_cuda._qf_comfy_side_bytes(SHAPE, COND)
+            r_p2, _ = _quiet(m_cuda.memory_required, SHAPE, cond_shapes=COND)
+            if r_p2 != s_p2 + 2000 * MB + 836 * MB:
+                raise AssertionError(f"Pass 2 detached CUDA model lost wddm_delta: got {r_p2}, want {s_p2 + 2000 * MB + 836 * MB}")
+            # Pure CPU patcher after detach stays 0 delta
+            eng_cpu = _engine(need_mb=2000)
+            eng_cpu.unload_vram = lambda _n: 0
+            m_cpu = model_cls(eng_cpu, cpu)
+            p_cpu = Patcher(m_cpu, cpu, cpu)
+            p_cpu.cleanup()
+            p_cpu.detach(unpatch_all=True)
+            r_cpu, _ = _quiet(m_cpu.memory_required, SHAPE, cond_shapes=COND)
+            if r_cpu != s_p2 + 2000 * MB:
+                raise AssertionError(f"pure CPU patcher must keep 0 wddm_delta: got {r_cpu}")
+
+    _verify_pass2_after_detach(_Pass2Model)
+    check(True, "P03w: Pass 2 memory_required preserves wddm_delta after cleanup()+detach(True) sets device=cpu (CPU patcher stays 0)")
+
+    # P04d mutation: reverting device check to `if dev is None:` loses wddm_delta after detach(True) -> MUST fail RED
+    old_dev_check = 'if getattr(dev, "type", None) != "cuda":'
+    assert old_dev_check in mr_src
+    mut_p04d = mr_src.replace(old_dev_check, "if dev is None:", 1).replace(
+        "super().memory_required(", "super(_OrigMixin, self).memory_required(", 1
+    )
+    ns_d = {}
+    exec(compile(mut_p04d, "<mut_P04d_detach_cpu>", "exec"), dict(qfmp.__dict__, _OrigMixin=Mixin), ns_d)
+
+    class _MutPass2Model(_Pass2Model):
+        def memory_required(self, input_shape, cond_shapes=None, **_kw):
+            return ns_d["memory_required"](self, input_shape, cond_shapes=cond_shapes, **_kw)
+
+    killed_d = False
+    try:
+        _verify_pass2_after_detach(_MutPass2Model)
+    except AssertionError:
+        killed_d = True
+    check(killed_d, "P04d: mutation dropping non-cuda load_device fallback after detach(True) killed RED")
+
+
+test_w1_wddm_safety_margin_delta_all_branches()
+
+
+# ---- P05: QFModelPatcher.model_size() 12GB eff_target floor + vram_budget_bytes + CPU + mutation -------------
+def test_w2a_model_size_uses_effective_floor_on_12gb_and_budget():
+    qfe = qfmp.qfe
+    cmm = comfy.model_management
+    cuda0 = torch.device("cuda", 0)
+    cpu = torch.device("cpu")
+    cn_13g = qfe.ColdNeed(13 * GiB, None, 3 * GiB, int(1.5 * GiB), 1)
+    want_12g_eff = (12 * GiB * 17) // 20 - int(1.5 * GiB)  # 8.7 GiB
+    want_8g_eff = (8 * GiB * 17) // 20 - int(1.5 * GiB)    # 5.3 GiB
+
+    def _make_live_patcher(dev, resident_b, cap_b, budget_b=0, patcher_cls=Patcher):
+        m_mod = torch.nn.Module()
+        m_mod.weight = torch.nn.Parameter(torch.ones(4, dtype=torch.float32))
+        m_mod.device = dev
+        eng = SimpleNamespace(
+            resident_vram_bytes=lambda: resident_b,
+            capacity_bytes=cap_b,
+            vram_budget_bytes=budget_b,
+            cold_vram_need_bytes=lambda: cn_13g,
+        )
+        m_mod._qf = eng
+        return patcher_cls(m_mod, dev, cpu), eng
+
+    def _verify_p05(patcher_cls):
+        p12, eng12 = _make_live_patcher(cuda0, int(7.5 * GiB), int(7.5 * GiB), 0, patcher_cls)
+        with mock.patch.object(cmm, "get_total_memory", return_value=12 * GiB):
+            sz12 = p12.model_size()
+        if sz12 != 16 + want_12g_eff or sz12 < int(8.7 * GiB):
+            raise AssertionError(f"12G CUDA model_size={sz12} != {16 + want_12g_eff}")
+        if (sz12 - p12.loaded_size()) <= 0:
+            raise AssertionError("12G CUDA model_offloaded_memory must be > 0")
+        if eng12.capacity_bytes != int(7.5 * GiB):
+            raise AssertionError("model_size must not mutate eng.capacity_bytes")
+
+        # vram_budget_bytes constrains eff_target (24G card with 8G budget -> 5.3G, NOT 18.9G)
+        p_bud, _ = _make_live_patcher(cuda0, 4 * GiB, 4 * GiB, 8 * GiB, patcher_cls)
+        with mock.patch.object(cmm, "get_total_memory", return_value=24 * GiB):
+            sz_bud = p_bud.model_size()
+        if sz_bud != 16 + want_8g_eff:
+            raise AssertionError(f"budget-capped model_size={sz_bud} != {16 + want_8g_eff}")
+
+        # CPU device stays unchanged and never calls get_total_memory
+        p_cpu, _ = _make_live_patcher(cpu, int(7.5 * GiB), int(7.5 * GiB), 0, patcher_cls)
+        with mock.patch.object(cmm, "get_total_memory", side_effect=AssertionError("must not query GPU on CPU")):
+            sz_cpu = p_cpu.model_size()
+        if sz_cpu != 16 + int(7.5 * GiB):
+            raise AssertionError(f"CPU model_size={sz_cpu} != {16 + int(7.5 * GiB)}")
+
+    _verify_p05(Patcher)
+    check(True, "P05a: model_size uses effective_model_bytes floor on 12G CUDA, respects budget, leaves CPU unchanged")
+
+    # P05 mutation: drop eff_target from model_size -> 12G CUDA assertion MUST fail RED
+    ms_src = textwrap.dedent(inspect.getsource(Patcher.model_size))
+    self_anchor = "return base + max(resident, cap, eff_target)"
+    assert self_anchor in ms_src
+    mut_ms = ms_src.replace(self_anchor, "return base + max(resident, cap)", 1)
+    ns_ms = {}
+    exec(compile(mut_ms, "<mut_p05_model_size>", "exec"), qfmp.__dict__, ns_ms)
+
+    class _MutPatcher(Patcher):
+        model_size = ns_ms["model_size"]
+
+    killed_p05 = False
+    try:
+        _verify_p05(_MutPatcher)
+    except AssertionError:
+        killed_p05 = True
+    check(killed_p05, "P05b: mutation dropping eff_target in model_size() killed RED")
+
+
+test_w2a_model_size_uses_effective_floor_on_12gb_and_budget()
 
 print("VRAM_LEDGER: %s (%d failing checks)" % ("PASS" if fails == 0 else "FAIL", fails))
 sys.exit(0 if fails == 0 else 1)

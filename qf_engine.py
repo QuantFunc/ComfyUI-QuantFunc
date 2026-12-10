@@ -8,6 +8,7 @@ import atexit
 import builtins
 from collections import OrderedDict
 import contextlib
+from contextvars import ContextVar
 import ctypes
 import functools
 import glob
@@ -319,6 +320,105 @@ _CANCEL_CB_REF = None
 _CANCEL_CB_FN = None
 _CANCEL_CB_ATEXIT_REGISTERED = False
 _ENV_HOST_RESERVED_VRAM_MB = "QF_HOST_RESERVED_VRAM_MB"
+_ENV_WDDM_SIMULATE = "QF_WDDM_SIMULATE"
+_ENV_SAFETY_MARGIN_MB = "QF_SAFETY_MARGIN_MB"
+_WDDM_MARGIN_1GIB_BYTES = 1 << 30
+_WDDM_MARGIN_4GIB_BYTES = 4 << 30
+_WDDM_MARGIN_MIN_BYTES = 1024 << 20
+_WDDM_MARGIN_MAX_BYTES = 1536 << 20
+_WDDM_MARGIN_PCT = 12
+_IN_UNLOAD_ALL_MODELS = ContextVar("qf_in_unload_all_models", default=False)
+
+
+def in_unload_all_models():
+    """Return True while the current execution context is inside ComfyUI's unload_all_models()."""
+    return bool(_IN_UNLOAD_ALL_MODELS.get())
+
+
+def _enter_unload_all_models():
+    return _IN_UNLOAD_ALL_MODELS.set(True)
+
+
+def _exit_unload_all_models(token):
+    _IN_UNLOAD_ALL_MODELS.reset(token)
+
+
+def _parse_optional_env_mb(env_key):
+    """Parse an optional non-negative integer MiB env var without raising; returns bytes or None."""
+    raw = os.environ.get(env_key)
+    if not raw:
+        return None
+    if not (raw.isascii() and raw.isdigit()):
+        return None
+    mb = int(raw)
+    if mb > (QF_UINT64_MAX >> 20):
+        return None
+    return mb << 20
+
+
+def _engine_wddm_safety_margin_bytes(avail_bytes, total_vram_bytes=0):
+    """Compute the engine's WDDM VRAM safety margin from available and total VRAM."""
+    avail = int(avail_bytes or 0)
+    if avail <= 0:
+        return 0
+    total = int(total_vram_bytes or 0)
+    eff_total = total if total > 0 else avail
+    half_avail = avail // 2
+    explicit = _parse_optional_env_mb(_ENV_SAFETY_MARGIN_MB)
+    if explicit is not None:
+        return min(half_avail, explicit)
+    host_reserved = _parse_optional_env_mb(_ENV_HOST_RESERVED_VRAM_MB)
+    host_reserved_bytes = min(half_avail, host_reserved) if host_reserved is not None else 0
+    if eff_total < _WDDM_MARGIN_1GIB_BYTES:
+        base = avail // 10
+    elif eff_total >= _WDDM_MARGIN_4GIB_BYTES:
+        pct = (eff_total * _WDDM_MARGIN_PCT) // 100
+        base = max(_WDDM_MARGIN_MIN_BYTES, min(_WDDM_MARGIN_MAX_BYTES, pct))
+    else:
+        base = avail // 5
+    return min(half_avail, max(base, host_reserved_bytes))
+
+
+def wddm_safety_margin_delta_bytes(device, *, avail_vram_bytes=None, vram_budget_bytes=0):
+    """Extra WDDM safety margin the engine reserves above ComfyUI's extra_reserved_memory() on CUDA."""
+    if not (_IS_WINDOWS or os.environ.get(_ENV_WDDM_SIMULATE) == "1"):
+        return 0
+    if device is None or getattr(device, "type", None) != "cuda":
+        return 0
+    cmm = sys.modules.get("comfy.model_management")
+    if cmm is None:
+        comfy_pkg = sys.modules.get("comfy")
+        cmm = getattr(comfy_pkg, "model_management", None) if comfy_pkg is not None else None
+    if cmm is None:
+        return 0
+    get_total = getattr(cmm, "get_total_memory", None)
+    if not callable(get_total):
+        return 0
+    try:
+        total_vram = int(get_total(device) or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+    if total_vram <= 0:
+        return 0
+    budget = int(vram_budget_bytes or 0)
+    eff_total = min(total_vram, budget) if budget > 0 else total_vram
+    if avail_vram_bytes is not None:
+        avail_v = int(avail_vram_bytes or 0)
+        eff_avail = avail_v if avail_v > 0 else eff_total
+    else:
+        eff_avail = eff_total
+    engine_margin = _engine_wddm_safety_margin_bytes(eff_avail, eff_total)
+    comfy_reserved = 0
+    extra_fn = getattr(cmm, "extra_reserved_memory", None)
+    if callable(extra_fn):
+        try:
+            raw_res = extra_fn()
+            if (not isinstance(raw_res, bool) and isinstance(raw_res, (int, float))
+                    and math.isfinite(raw_res) and raw_res > 0):
+                comfy_reserved = int(raw_res)
+        except Exception:  # noqa: BLE001
+            comfy_reserved = 0
+    return max(0, engine_margin - comfy_reserved)
 
 
 def _cancel_poll_trampoline(_user_data):
