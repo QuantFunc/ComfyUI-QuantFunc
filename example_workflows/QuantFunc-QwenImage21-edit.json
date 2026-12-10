@@ -1,6 +1,6 @@
 {
- "last_node_id": 10,
- "last_link_id": 11,
+ "last_node_id": 11,
+ "last_link_id": 13,
  "nodes": [
   {
    "id": 1,
@@ -20,7 +20,7 @@
    "outputs": [],
    "properties": {},
    "widgets_values": [
-    "## QuantFunc Qwen-Image-2.1 (Image Edit / 单图编辑)\n\n### Usage (English)\n- **QuantFunc Qwen-Image-2.1 Loader** replaces the official `Load Diffusion Model` (UNETLoader): the QuantFunc engine runs the 32-block transformer; `CLIPLoader` (type `qwen_image`), `TextEncodeQwenImage21`, RGBA VAE, sampler and CFG stay stock ComfyUI.\n- `transformer`: `qwen_image_21_base_quantfunc_int4_r128.safetensors` under `models/diffusion_models`.\n- Output is **RGBA**: `VAE Decode` + `Save Image` preserve the alpha channel for transparent PNGs.\n- Default settings: 6 steps, CFG 1, `res_multistep` / `simple` with `QuantFuncNativeLoRA` (`qwen_image_21_lightning_v2_rl_4steps_lora_rank64.safetensors`, strength 1.0).\n- **Single-reference edit:** `TextEncodeQwenImage21` encodes the reference image and splices its VAE latent into the sequence; refer to it as `<image1>` in the prompt. Output size follows the reference image.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, best speed/quality balance). Manually switch to `int8` for sharper text/edges/details, or `fp16` for full-fidelity attention (slower, higher VRAM).\n- **`quality_enhance`**: OFF is faster (the subject and scene stay the same, though fine details such as poses, faces or small objects can differ); ON (already enabled by default here) gives the highest quality and cleanest alpha edges (no model reload).\n- **`sparse_attn`**: keep `off` (default) at 1K resolution; if scaling up to 2K/4K, switch `sparse_attn` to `balanced` for speedup (keep `quality` or `off` for best detail).\n\n---\n\n### 用法说明（中文）\n- **QuantFunc Qwen-Image-2.1 Loader** 替换原生模型加载器，引擎运行 32 层主干；文本编码器（`CLIPLoader`，类型 `qwen_image`）、`TextEncodeQwenImage21`、RGBA VAE 与采样器均保持 ComfyUI 原生节点。\n- 权重放置：`qwen_image_21_base_quantfunc_int4_r128.safetensors` 放入 `models/diffusion_models`；输出原生支持 **RGBA 透明通道**。\n- 默认配置：6 步、CFG 1、`res_multistep` / `simple` + 4 步加速 LoRA（强度 1.0）。\n- **单参考图编辑**：`TextEncodeQwenImage21` 会同时编码参考图并拼接其 VAE 潜变量；在提示词中用 `<image1>` 指代该图，输出分辨率自动跟随参考图。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`，速度与画质均衡）；追求更锐利文字/边缘与细节可手动改为 **`int8`**，追求最高无损画质改为 **`fp16`**（速度较慢、显存略增）。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以保障最佳画质与透明边缘（关闭可提速，切换不重载模型）。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**；若生成 **2K/4K** 大图可改为 **`balanced`** 加速，追求极致画质保持 **`off`** 或 **`quality`**。"
+    "## QuantFunc Qwen-Image-2.1 (Image Edit / 单图编辑)\n\n### Usage (English)\n- **QuantFunc Qwen-Image-2.1 Loader** replaces the official `Load Diffusion Model` (UNETLoader): the QuantFunc engine runs the 32-block transformer; `CLIPLoader` (type `qwen_image`), `TextEncodeQwenImage21`, RGBA VAE, sampler and CFG stay stock ComfyUI.\n- `transformer`: `qwen_image_21_base_quantfunc_int4_r128.safetensors` under `models/diffusion_models`.\n- Output is **RGBA**: `VAE Decode` + `Save Image` preserve the alpha channel for transparent PNGs.\n- Default settings: 6 steps, CFG 1, `res_multistep` / `simple` with `QuantFuncNativeLoRA` (`qwen_image_21_lightning_v2_rl_4steps_lora_rank64.safetensors`, strength 1.0).\n- **Single-reference edit:** `TextEncodeQwenImage21` encodes the reference image and splices its VAE latent into the sequence; refer to it as `<image1>` in the prompt. Output size follows the reference image.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, best speed/quality balance). Manually switch to `int8` for sharper text/edges/details, or `fp16` for full-fidelity attention (slower, higher VRAM).\n- **`quality_enhance`**: OFF is faster (the subject and scene stay the same, though fine details such as poses, faces or small objects can differ); ON (already enabled by default here) gives the highest quality and cleanest alpha edges (no model reload).\n- **`sparse_attn`**: keep `off` (default) at 1K resolution; if scaling up to 2K/4K, switch `sparse_attn` to `balanced` for speedup (keep `quality` or `off` for best detail).\n\n---\n- **Reference Condition Selection (`QuantFuncConditionSelect`)**: Enabled by default (`mode = threshold`, `residual_threshold = 1.5`, `schedule = static`) to trim redundant reference regions for faster editing while keeping subject details. Toggle `enabled = OFF` for full reference conditioning.\n\n### 用法说明（中文）\n- **QuantFunc Qwen-Image-2.1 Loader** 替换原生模型加载器，引擎运行 32 层主干；文本编码器（`CLIPLoader`，类型 `qwen_image`）、`TextEncodeQwenImage21`、RGBA VAE 与采样器均保持 ComfyUI 原生节点。\n- 权重放置：`qwen_image_21_base_quantfunc_int4_r128.safetensors` 放入 `models/diffusion_models`；输出原生支持 **RGBA 透明通道**。\n- 默认配置：6 步、CFG 1、`res_multistep` / `simple` + 4 步加速 LoRA（强度 1.0）。\n- **单参考图编辑**：`TextEncodeQwenImage21` 会同时编码参考图并拼接其 VAE 潜变量；在提示词中用 `<image1>` 指代该图，输出分辨率自动跟随参考图。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`，速度与画质均衡）；追求更锐利文字/边缘与细节可手动改为 **`int8`**，追求最高无损画质改为 **`fp16`**（速度较慢、显存略增）。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以保障最佳画质与透明边缘（关闭可提速，切换不重载模型）。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**；若生成 **2K/4K** 大图可改为 **`balanced`** 加速，追求极致画质保持 **`off`** 或 **`quality`**。\n- **参考条件精选**（`QuantFuncConditionSelect`）：默认已开启（`mode = threshold`、`residual_threshold = 1.5`、`schedule = static`），在保留主体关键细节的前提下精简冗余参考区域以提速；如需全量参考条件可将 `enabled` 设为关闭（`OFF`）。"
    ]
   },
   {
@@ -88,7 +88,7 @@
      "name": "MODEL",
      "type": "MODEL",
      "links": [
-      4
+      12
      ],
      "slot_index": 0
     }
@@ -188,7 +188,8 @@
      "name": "IMAGE",
      "type": "IMAGE",
      "links": [
-      2
+      2,
+      13
      ],
      "slot_index": 0
     },
@@ -414,6 +415,111 @@
    "widgets_values": [
     "QuantFunc_QwenImage21_edit"
    ]
+  },
+  {
+   "id": 11,
+   "type": "QuantFuncConditionSelect",
+   "pos": [
+    920,
+    -450
+   ],
+   "size": [
+    320,
+    390
+   ],
+   "flags": {},
+   "order": 10,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "model",
+     "type": "MODEL",
+     "link": 12
+    },
+    {
+     "name": "reference_pixels",
+     "type": "IMAGE",
+     "shape": 7,
+     "link": 13
+    },
+    {
+     "name": "custom_keep_mask",
+     "type": "MASK",
+     "shape": 7,
+     "link": null
+    },
+    {
+     "name": "reference_pixels_2",
+     "type": "IMAGE",
+     "shape": 7,
+     "link": null
+    },
+    {
+     "name": "reference_pixels_3",
+     "type": "IMAGE",
+     "shape": 7,
+     "link": null
+    },
+    {
+     "name": "reference_pixels_4",
+     "type": "IMAGE",
+     "shape": 7,
+     "link": null
+    },
+    {
+     "name": "custom_keep_mask_2",
+     "type": "MASK",
+     "shape": 7,
+     "link": null
+    },
+    {
+     "name": "custom_keep_mask_3",
+     "type": "MASK",
+     "shape": 7,
+     "link": null
+    },
+    {
+     "name": "custom_keep_mask_4",
+     "type": "MASK",
+     "shape": 7,
+     "link": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "MODEL",
+     "type": "MODEL",
+     "links": [
+      4
+     ],
+     "slot_index": 0
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "QuantFuncConditionSelect"
+   },
+   "widgets_values": [
+    true,
+    "threshold",
+    0.7,
+    1.5,
+    5.0,
+    "static",
+    0,
+    false,
+    "native_mb"
+   ],
+   "widgets_values_named": {
+    "enabled": true,
+    "mode": "threshold",
+    "target_drop_ratio": 0.7,
+    "residual_threshold": 1.5,
+    "motion_threshold": 5.0,
+    "schedule": "static",
+    "dense_tail_steps": 0,
+    "select_vlm_vision": false,
+    "provider": "native_mb"
+   }
   }
  ],
  "links": [
@@ -443,7 +549,7 @@
   ],
   [
    4,
-   10,
+   11,
    0,
    7,
    0,
@@ -504,6 +610,22 @@
    10,
    0,
    "MODEL"
+  ],
+  [
+   12,
+   10,
+   0,
+   11,
+   0,
+   "MODEL"
+  ],
+  [
+   13,
+   5,
+   0,
+   11,
+   1,
+   "IMAGE"
   ]
  ],
  "groups": [],

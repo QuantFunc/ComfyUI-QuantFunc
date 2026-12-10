@@ -1366,8 +1366,8 @@ def build_av_cond_select_plan(
             conds[cond_idx]["keep_mask_b64"] = encode_keep_mask_b64(keep_mask)
             if vlm_mask is not None:
                 vlm_masks.append(vlm_mask)
-    elif attachment.reference_pixels is None and attachment.custom_keep_mask is None:
-        raise ValueError("qf_cond_select: reference_pixels or custom_keep_mask is required when enabled=True")
+    elif cfg.provider == "custom_mask" and attachment.custom_keep_mask is None:
+        raise ValueError("qf_cond_select: custom_mask provider requires custom_keep_mask (MASK); latent fallback is forbidden")
 
     text_plan = None
     if cfg.select_vlm_vision and allow_text_select and text_token_tags is not None and vlm_masks:
@@ -1419,6 +1419,10 @@ def build_step_ref_select_plan(
     if attachment is None or not attachment.config.enabled:
         return None, None
     cfg = attachment.config
+    if cfg.provider == "custom_mask" and attachment.custom_keep_mask is None:
+        raise ValueError(
+            "qf_cond_select: custom_mask provider requires custom_keep_mask (MASK); latent fallback is forbidden"
+        )
     refs = list(ref_latents or ())
     if not refs:
         return None, None
@@ -1555,6 +1559,42 @@ class QuantFuncConditionSelect:
                         "tooltip": "Explicit binary keep mask choosing which reference regions to keep.",
                     },
                 ),
+                "reference_pixels_2": (
+                    "IMAGE",
+                    {
+                        "tooltip": "Optional 2nd reference image or video when multiple visual conditions are wired.",
+                    },
+                ),
+                "reference_pixels_3": (
+                    "IMAGE",
+                    {
+                        "tooltip": "Optional 3rd reference image or video when multiple visual conditions are wired.",
+                    },
+                ),
+                "reference_pixels_4": (
+                    "IMAGE",
+                    {
+                        "tooltip": "Optional 4th reference image or video when multiple visual conditions are wired.",
+                    },
+                ),
+                "custom_keep_mask_2": (
+                    "MASK",
+                    {
+                        "tooltip": "Optional 2nd explicit binary keep mask for multi-reference conditions.",
+                    },
+                ),
+                "custom_keep_mask_3": (
+                    "MASK",
+                    {
+                        "tooltip": "Optional 3rd explicit binary keep mask for multi-reference conditions.",
+                    },
+                ),
+                "custom_keep_mask_4": (
+                    "MASK",
+                    {
+                        "tooltip": "Optional 4th explicit binary keep mask for multi-reference conditions.",
+                    },
+                ),
             },
         }
 
@@ -1580,6 +1620,12 @@ class QuantFuncConditionSelect:
         provider="native_mb",
         reference_pixels=None,
         custom_keep_mask=None,
+        reference_pixels_2=None,
+        reference_pixels_3=None,
+        reference_pixels_4=None,
+        custom_keep_mask_2=None,
+        custom_keep_mask_3=None,
+        custom_keep_mask_4=None,
     ):
         inner = getattr(model, "model", None)
         if inner is None or not getattr(inner, "_SUPPORTS_COND_SELECT", False):
@@ -1590,17 +1636,21 @@ class QuantFuncConditionSelect:
             )
         if not isinstance(enabled, bool):
             raise ValueError(f"QuantFuncConditionSelect: enabled must be a boolean, got {enabled!r}")
-        if enabled:
-            if provider == "custom_mask" and custom_keep_mask is None:
-                raise ValueError(
-                    "QuantFuncConditionSelect: provider='custom_mask' requires custom_keep_mask (MASK); "
-                    "latent fallback is not allowed."
-                )
-            if reference_pixels is None and custom_keep_mask is None:
-                raise ValueError(
-                    "QuantFuncConditionSelect: enabled=True requires reference_pixels (IMAGE) or "
-                    "custom_keep_mask (MASK); latent fallback is not allowed."
-                )
+        px_list = [
+            p for p in (reference_pixels, reference_pixels_2, reference_pixels_3, reference_pixels_4)
+            if p is not None
+        ]
+        msk_list = [
+            m for m in (custom_keep_mask, custom_keep_mask_2, custom_keep_mask_3, custom_keep_mask_4)
+            if m is not None
+        ]
+        merged_px = None if not px_list else (px_list[0] if len(px_list) == 1 else px_list)
+        merged_msk = None if not msk_list else (msk_list[0] if len(msk_list) == 1 else msk_list)
+        if enabled and provider == "custom_mask" and merged_msk is None:
+            raise ValueError(
+                "QuantFuncConditionSelect: provider='custom_mask' requires custom_keep_mask (MASK); "
+                "latent fallback is not allowed."
+            )
 
         eff_drop = None if mode == "threshold" else float(target_drop_ratio)
         cfg = ConditionSelectConfig(
@@ -1617,8 +1667,8 @@ class QuantFuncConditionSelect:
         )
         attachment = CondSelectAttachment(
             config=cfg,
-            reference_pixels=reference_pixels,
-            custom_keep_mask=custom_keep_mask,
+            reference_pixels=merged_px,
+            custom_keep_mask=merged_msk,
         )
 
         from . import qf_modelpatcher as qfmp  # noqa: PLC0415

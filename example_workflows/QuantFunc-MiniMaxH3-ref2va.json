@@ -1,8 +1,8 @@
 {
   "id": "7cf5a794-1087-4fad-83b5-7c6d25a3942c",
   "revision": 0,
-  "last_node_id": 19,
-  "last_link_id": 23,
+  "last_node_id": 20,
+  "last_link_id": 26,
   "nodes": [
     {
       "id": 1,
@@ -22,10 +22,10 @@
       "outputs": [],
       "properties": {},
       "widgets_values": [
-        "## QuantFunc MiniMax-H3 — Ref2VA Single-Stage (参考图音视频·单采)\n\n### Usage (English)\nQuantFunc runs the H3 transformer with the LightX2V 4-step LoRA, Video VAE (`QuantFuncH3VAE`, automatic native C++ acceleration), and joint video/audio sampling. CLIPLoader (type minimax), the audio VAE (`VAELoader`), conditioning, `BasicScheduler`, and `KSamplerSelect` are stock ComfyUI.\n\n- Transformer: `minimax_h3_ref2va_pruned_int8_convrot.safetensors` (official `INT8 ConvRot` from [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3), 100% offline with no API key required; QuantFunc INT4 weights are also optionally supported for lower VRAM), in `models/diffusion_models`.\n- LoRA: `minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors` (`QuantFuncNativeLoRA`, strength 1.0, active, from [lightx2v/Minimax-h3-Turbo](https://huggingface.co/lightx2v/Minimax-h3-Turbo)), in `models/loras`. The `v1.0`/`v0.1` 4-step ComfyUI LoRAs from `Comfy-Org/MiniMax-H3` are also drop-in compatible.\n- Text encoder: `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`. Video VAE: `minimax_h3_video_vae_int8_convrot.safetensors`. Audio VAE: `minimax_h3_audio_vae_fp32.safetensors`, from [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3).\n- **Optional lightweight video VAE:** `QuantFunc Fast VAE (video)` (`QuantFuncH3VAE`) also supports `minimax-h3-fast-vae-int8.safetensors` (downloadable from [QuantFunc/Minimax-H3-Quantfunc-4bit](https://modelscope.cn/models/QuantFunc/Minimax-H3-Quantfunc-4bit)).\n- Saved canvas: 640x640, 124 frames (`QuantFunc Video Resolution`: `480p`, `1:1 (Square)`).\n- Saved sampling: 4 total steps, res_multistep / `BasicScheduler` (`simple`), denoise 1, attention int8.\n- Saved loader mode: sparse_attn fast, block_cache 0.0, quality_enhance on, `pinned_memory` `False` (disabled by default).\n- Saved seed: 42 (randomize).\n- References: `ComfyUI_temp_tupev_00031_.png` is active (`<Picture 1>`); `mecha_dragon_lightning.png` is bypassed. Reference sizing: `match`; connect more references in order as needed.\n- **Single-stage vs Double-sampling (MiniMax-H3):** `QuantFunc Video Resolution` (`320p` / `480p` / `720p` / `768p` / `1080p`) converges `resolution`, `aspect_ratio`, `upscale_ratio`, and `upscale_method` in one node with bottom outputs (`stage1_width`, `stage1_height`, `output_width`, `output_height`, `upscale_method`). Use **single-stage** for videos up to **480p** (`320p` / `480p`) or smaller square / `4:3` / `3:2` ratios (to avoid native low-res pure-latent upscale streak/ring artifacts), and pure-latent **double-sampling** (`2.0x` for FL2VA, `1.5x` for Ref2VA, `nearest-exact` fallback, zero VAE decode/encode) for `768p` / `1080p` widescreen (`16:9` / `9:16`) or `1080p 1:1`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: saved as `int8` here for sharp subject and audio fidelity. Switch `attention_backend` to `fp16` for full-fidelity attention (slower, higher VRAM), or `auto` (`i4xi8`) for extra speed.\n- **`quality_enhance`**: enabled (`ON`) by default for highest subject consistency & fine details (no model reload). Turning it `OFF` speeds up generation with some fine-detail loss — recommended `OFF` for calm dialogue / low-motion scenes, and `ON` for action / high-motion scenes.\n- **`sparse_attn`**: saved as `fast` here to pair with `int8` for fast generation. Switch `sparse_attn` to `balanced`, `quality`, or `off` for maximum quality. For combat / fighting scenes, set `sparse_attn` to `off` (`off` gives the best quality; test and balance speed vs. quality for your scene).\n- **Caches (`block_cache` / `step_cache`) & `pinned_memory`**: `block_cache = 0.0` and `step_cache = 0.0` are disabled by default for maximum fidelity; `pinned_memory` is `False` (disabled) by default.\n\n---\n\n### 用法说明（中文）\n- QuantFunc 引擎负责 MiniMax-H3 参考图音视频主干推理；视频 VAE 使用 `QuantFuncH3VAE`（自动启用原生 C++ 加速）；文本编码器、音频 VAE（`VAELoader`）、`BasicScheduler` 与采样器均保持 ComfyUI 原生节点。\n- 权重放置：主干使用官方 `minimax_h3_ref2va_pruned_int8_convrot.safetensors`（来自 Hugging Face [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3)，全程 100% 离线免 API Key；亦可选用 QuantFunc INT4 权重降低显存占用）放入 `models/diffusion_models`；4 步 LoRA 使用 `minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors`（`QuantFuncNativeLoRA`，strength 1.0，来自 [lightx2v/Minimax-h3-Turbo](https://huggingface.co/lightx2v/Minimax-h3-Turbo)，放入 `models/loras`；来自 `Comfy-Org/MiniMax-H3` 的 `v1.0`/`v0.1` 4 步 ComfyUI LoRA 同样即插即用）。文本编码器与音视频 VAE 来自 Hugging Face `Comfy-Org/MiniMax-H3`。\n- 采样配置：4 步采样，`res_multistep` + `BasicScheduler`（`simple`，`denoise = 1`）。\n- 参考图默认启用 `ComfyUI_temp_tupev_00031_.png`（对应提示词中 `<Picture 1>`），第二张参考图默认 Bypass，按顺序接入即可扩展多参考图。\n- **分辨率预设（`QuantFunc Video Resolution`）**：已预置 `480p`、`1:1 (Square)`（`640×640`），直接选择档位与宽高比即可自动换算。\n- **MiniMax-H3 单采 vs 双采建议**：`QuantFunc Video Resolution`（`320p` / `480p` / `720p` / `768p` / `1080p`）已在同一节点内收敛分辨率、宽高比、放大倍率与放大算法，底部统一输出 `stage1_width`、`stage1_height`、`output_width`、`output_height` 与 `upscale_method`；生成 **480p 及以内**（`320p` / `480p`）或较小的方形 / `4:3` / `3:2` 比例推荐使用本**单采工作流**（避免原生低分辨率纯潜空间放大产生条纹或振铃伪影）；`768p` / `1080p` 宽屏（`16:9` / `9:16`）或 `1080p 1:1` 场景下推荐使用纯潜空间**双采工作流**（`1.5x` `nearest-exact`，零 VAE 解码/重编码）。\n- **可选轻量视频 VAE**：`QuantFunc Fast VAE (video)`（`QuantFuncH3VAE`）同样支持可选轻量加速权重 `minimax-h3-fast-vae-int8.safetensors`（可从 [QuantFunc/Minimax-H3-Quantfunc-4bit](https://modelscope.cn/models/QuantFunc/Minimax-H3-Quantfunc-4bit) 下载）。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：本工作流预置 **`int8`** 以兼顾主体一致性与速度；追求最高无损画质可手动改为 **`fp16`**（速度较慢、显存略增），追求更高速度可改为 `auto`（`i4xi8`）。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以保障最佳主体一致性与细节画质（切换不重载模型）；关闭（`OFF`）可加速但细节会有损失，**建议文戏关闭、武戏开启**。\n- **`sparse_attn`**：本工作流预置 **`fast`** 配合 `int8` 提速；追求极致画质可调为 **`balanced`**、**`quality`** 或 **`off`**。如有**打斗场景**，建议将稀疏注意力（`sparse_attn`）调到 **`off`**（`off` 为最佳画质，用户可结合速度自行测试与平衡）。\n- **缓存与内存锁定（`block_cache` / `step_cache` / `pinned_memory`）**：默认 `block_cache = 0.0`、`step_cache = 0.0`（均设为 `0.0` 避免缓存损失细节）；`pinned_memory` 默认设为 `False`（不锁定系统内存）。"
+        "## QuantFunc MiniMax-H3 — Ref2VA Single-Stage (参考图音视频·单采)\n\n### Usage (English)\nQuantFunc runs the H3 transformer with the LightX2V 4-step LoRA, Video VAE (`QuantFuncH3VAE`, automatic native C++ acceleration), and joint video/audio sampling. CLIPLoader (type minimax), the audio VAE (`VAELoader`), conditioning, `BasicScheduler`, and `KSamplerSelect` are stock ComfyUI.\n\n- Transformer: `minimax_h3_ref2va_pruned_int8_convrot.safetensors` (official `INT8 ConvRot` from [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3), 100% offline with no API key required; QuantFunc INT4 weights are also optionally supported for lower VRAM), in `models/diffusion_models`.\n- LoRA: `minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors` (`QuantFuncNativeLoRA`, strength 1.0, active, from [lightx2v/Minimax-h3-Turbo](https://huggingface.co/lightx2v/Minimax-h3-Turbo)), in `models/loras`. The `v1.0`/`v0.1` 4-step ComfyUI LoRAs from `Comfy-Org/MiniMax-H3` are also drop-in compatible.\n- Text encoder: `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`. Video VAE: `minimax_h3_video_vae_int8_convrot.safetensors`. Audio VAE: `minimax_h3_audio_vae_fp32.safetensors`, from [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3).\n- **Optional lightweight video VAE:** `QuantFunc Fast VAE (video)` (`QuantFuncH3VAE`) also supports `minimax-h3-fast-vae-int8.safetensors` (downloadable from [QuantFunc/Minimax-H3-Quantfunc-4bit](https://modelscope.cn/models/QuantFunc/Minimax-H3-Quantfunc-4bit)).\n- Saved canvas: 640x640, 124 frames (`QuantFunc Video Resolution`: `480p`, `1:1 (Square)`).\n- Saved sampling: 4 total steps, res_multistep / `BasicScheduler` (`simple`), denoise 1, attention int8.\n- Saved loader mode: sparse_attn fast, block_cache 0.0, quality_enhance on, `pinned_memory` `False` (disabled by default).\n- Saved seed: 42 (randomize).\n- References: `ComfyUI_temp_tupev_00031_.png` is active (`<Picture 1>`); `mecha_dragon_lightning.png` is bypassed. Reference sizing: `match`; connect more references in order as needed.\n- **Single-stage vs Double-sampling (MiniMax-H3):** `QuantFunc Video Resolution` (`320p` / `480p` / `720p` / `768p` / `1080p`) converges `resolution`, `aspect_ratio`, `upscale_ratio`, and `upscale_method` in one node with bottom outputs (`stage1_width`, `stage1_height`, `output_width`, `output_height`, `upscale_method`). Use **single-stage** for videos up to **480p** (`320p` / `480p`) or smaller square / `4:3` / `3:2` ratios (to avoid native low-res pure-latent upscale streak/ring artifacts), and pure-latent **double-sampling** (`2.0x` for FL2VA, `1.5x` for Ref2VA, `nearest-exact` fallback, zero VAE decode/encode) for `768p` / `1080p` widescreen (`16:9` / `9:16`) or `1080p 1:1`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: saved as `int8` here for sharp subject and audio fidelity. Switch `attention_backend` to `fp16` for full-fidelity attention (slower, higher VRAM), or `auto` (`i4xi8`) for extra speed.\n- **`quality_enhance`**: enabled (`ON`) by default for highest subject consistency & fine details (no model reload). Turning it `OFF` speeds up generation with some fine-detail loss — recommended `OFF` for calm dialogue / low-motion scenes, and `ON` for action / high-motion scenes.\n- **`sparse_attn`**: saved as `fast` here to pair with `int8` for fast generation. Switch `sparse_attn` to `balanced`, `quality`, or `off` for maximum quality. For combat / fighting scenes, set `sparse_attn` to `off` (`off` gives the best quality; test and balance speed vs. quality for your scene).\n- **Caches (`block_cache` / `step_cache`) & `pinned_memory`**: `block_cache = 0.0` and `step_cache = 0.0` are disabled by default for maximum fidelity; `pinned_memory` is `False` (disabled) by default.\n\n---\n- **Reference Condition Selection (`QuantFuncConditionSelect`)**: Enabled by default (`mode = threshold`, `residual_threshold = 1.5`, `schedule = prefix_sparse_tail_full`, `dense_tail_steps = 1`) to trim redundant reference regions during initial passes and restore full references on the final pass. Toggle `enabled = OFF` for full reference conditioning.\n\n### 用法说明（中文）\n- QuantFunc 引擎负责 MiniMax-H3 参考图音视频主干推理；视频 VAE 使用 `QuantFuncH3VAE`（自动启用原生 C++ 加速）；文本编码器、音频 VAE（`VAELoader`）、`BasicScheduler` 与采样器均保持 ComfyUI 原生节点。\n- 权重放置：主干使用官方 `minimax_h3_ref2va_pruned_int8_convrot.safetensors`（来自 Hugging Face [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3)，全程 100% 离线免 API Key；亦可选用 QuantFunc INT4 权重降低显存占用）放入 `models/diffusion_models`；4 步 LoRA 使用 `minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors`（`QuantFuncNativeLoRA`，strength 1.0，来自 [lightx2v/Minimax-h3-Turbo](https://huggingface.co/lightx2v/Minimax-h3-Turbo)，放入 `models/loras`；来自 `Comfy-Org/MiniMax-H3` 的 `v1.0`/`v0.1` 4 步 ComfyUI LoRA 同样即插即用）。文本编码器与音视频 VAE 来自 Hugging Face `Comfy-Org/MiniMax-H3`。\n- 采样配置：4 步采样，`res_multistep` + `BasicScheduler`（`simple`，`denoise = 1`）。\n- 参考图默认启用 `ComfyUI_temp_tupev_00031_.png`（对应提示词中 `<Picture 1>`），第二张参考图默认 Bypass，按顺序接入即可扩展多参考图。\n- **分辨率预设（`QuantFunc Video Resolution`）**：已预置 `480p`、`1:1 (Square)`（`640×640`），直接选择档位与宽高比即可自动换算。\n- **MiniMax-H3 单采 vs 双采建议**：`QuantFunc Video Resolution`（`320p` / `480p` / `720p` / `768p` / `1080p`）已在同一节点内收敛分辨率、宽高比、放大倍率与放大算法，底部统一输出 `stage1_width`、`stage1_height`、`output_width`、`output_height` 与 `upscale_method`；生成 **480p 及以内**（`320p` / `480p`）或较小的方形 / `4:3` / `3:2` 比例推荐使用本**单采工作流**（避免原生低分辨率纯潜空间放大产生条纹或振铃伪影）；`768p` / `1080p` 宽屏（`16:9` / `9:16`）或 `1080p 1:1` 场景下推荐使用纯潜空间**双采工作流**（`1.5x` `nearest-exact`，零 VAE 解码/重编码）。\n- **可选轻量视频 VAE**：`QuantFunc Fast VAE (video)`（`QuantFuncH3VAE`）同样支持可选轻量加速权重 `minimax-h3-fast-vae-int8.safetensors`（可从 [QuantFunc/Minimax-H3-Quantfunc-4bit](https://modelscope.cn/models/QuantFunc/Minimax-H3-Quantfunc-4bit) 下载）。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：本工作流预置 **`int8`** 以兼顾主体一致性与速度；追求最高无损画质可手动改为 **`fp16`**（速度较慢、显存略增），追求更高速度可改为 `auto`（`i4xi8`）。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以保障最佳主体一致性与细节画质（切换不重载模型）；关闭（`OFF`）可加速但细节会有损失，**建议文戏关闭、武戏开启**。\n- **`sparse_attn`**：本工作流预置 **`fast`** 配合 `int8` 提速；追求极致画质可调为 **`balanced`**、**`quality`** 或 **`off`**。如有**打斗场景**，建议将稀疏注意力（`sparse_attn`）调到 **`off`**（`off` 为最佳画质，用户可结合速度自行测试与平衡）。\n- **缓存与内存锁定（`block_cache` / `step_cache` / `pinned_memory`）**：默认 `block_cache = 0.0`、`step_cache = 0.0`（均设为 `0.0` 避免缓存损失细节）；`pinned_memory` 默认设为 `False`（不锁定系统内存）。\n- **参考条件精选**（`QuantFuncConditionSelect`）：默认已开启（`mode = threshold`、`residual_threshold = 1.5`、`schedule = prefix_sparse_tail_full`、`dense_tail_steps = 1`），前序精简冗余参考区域提速、尾步恢复全量参考保障细节；如需全量参考可将 `enabled` 设为关闭（`OFF`）。"
       ],
       "widgets_values_named": {
-        "text": "## QuantFunc MiniMax-H3 — Ref2VA Single-Stage (参考图音视频·单采)\n\n### Usage (English)\nQuantFunc runs the H3 transformer with the LightX2V 4-step LoRA, Video VAE (`QuantFuncH3VAE`, automatic native C++ acceleration), and joint video/audio sampling. CLIPLoader (type minimax), the audio VAE (`VAELoader`), conditioning, `BasicScheduler`, and `KSamplerSelect` are stock ComfyUI.\n\n- Transformer: `minimax_h3_ref2va_pruned_int8_convrot.safetensors` (official `INT8 ConvRot` from [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3), 100% offline with no API key required; QuantFunc INT4 weights are also optionally supported for lower VRAM), in `models/diffusion_models`.\n- LoRA: `minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors` (`QuantFuncNativeLoRA`, strength 1.0, active, from [lightx2v/Minimax-h3-Turbo](https://huggingface.co/lightx2v/Minimax-h3-Turbo)), in `models/loras`. The `v1.0`/`v0.1` 4-step ComfyUI LoRAs from `Comfy-Org/MiniMax-H3` are also drop-in compatible.\n- Text encoder: `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`. Video VAE: `minimax_h3_video_vae_int8_convrot.safetensors`. Audio VAE: `minimax_h3_audio_vae_fp32.safetensors`, from [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3).\n- **Optional lightweight video VAE:** `QuantFunc Fast VAE (video)` (`QuantFuncH3VAE`) also supports `minimax-h3-fast-vae-int8.safetensors` (downloadable from [QuantFunc/Minimax-H3-Quantfunc-4bit](https://modelscope.cn/models/QuantFunc/Minimax-H3-Quantfunc-4bit)).\n- Saved canvas: 640x640, 124 frames (`QuantFunc Video Resolution`: `480p`, `1:1 (Square)`).\n- Saved sampling: 4 total steps, res_multistep / `BasicScheduler` (`simple`), denoise 1, attention int8.\n- Saved loader mode: sparse_attn fast, block_cache 0.0, quality_enhance on, `pinned_memory` `False` (disabled by default).\n- Saved seed: 42 (randomize).\n- References: `ComfyUI_temp_tupev_00031_.png` is active (`<Picture 1>`); `mecha_dragon_lightning.png` is bypassed. Reference sizing: `match`; connect more references in order as needed.\n- **Single-stage vs Double-sampling (MiniMax-H3):** `QuantFunc Video Resolution` (`320p` / `480p` / `720p` / `768p` / `1080p`) converges `resolution`, `aspect_ratio`, `upscale_ratio`, and `upscale_method` in one node with bottom outputs (`stage1_width`, `stage1_height`, `output_width`, `output_height`, `upscale_method`). Use **single-stage** for videos up to **480p** (`320p` / `480p`) or smaller square / `4:3` / `3:2` ratios (to avoid native low-res pure-latent upscale streak/ring artifacts), and pure-latent **double-sampling** (`2.0x` for FL2VA, `1.5x` for Ref2VA, `nearest-exact` fallback, zero VAE decode/encode) for `768p` / `1080p` widescreen (`16:9` / `9:16`) or `1080p 1:1`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: saved as `int8` here for sharp subject and audio fidelity. Switch `attention_backend` to `fp16` for full-fidelity attention (slower, higher VRAM), or `auto` (`i4xi8`) for extra speed.\n- **`quality_enhance`**: enabled (`ON`) by default for highest subject consistency & fine details (no model reload). Turning it `OFF` speeds up generation with some fine-detail loss — recommended `OFF` for calm dialogue / low-motion scenes, and `ON` for action / high-motion scenes.\n- **`sparse_attn`**: saved as `fast` here to pair with `int8` for fast generation. Switch `sparse_attn` to `balanced`, `quality`, or `off` for maximum quality. For combat / fighting scenes, set `sparse_attn` to `off` (`off` gives the best quality; test and balance speed vs. quality for your scene).\n- **Caches (`block_cache` / `step_cache`) & `pinned_memory`**: `block_cache = 0.0` and `step_cache = 0.0` are disabled by default for maximum fidelity; `pinned_memory` is `False` (disabled) by default.\n\n---\n\n### 用法说明（中文）\n- QuantFunc 引擎负责 MiniMax-H3 参考图音视频主干推理；视频 VAE 使用 `QuantFuncH3VAE`（自动启用原生 C++ 加速）；文本编码器、音频 VAE（`VAELoader`）、`BasicScheduler` 与采样器均保持 ComfyUI 原生节点。\n- 权重放置：主干使用官方 `minimax_h3_ref2va_pruned_int8_convrot.safetensors`（来自 Hugging Face [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3)，全程 100% 离线免 API Key；亦可选用 QuantFunc INT4 权重降低显存占用）放入 `models/diffusion_models`；4 步 LoRA 使用 `minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors`（`QuantFuncNativeLoRA`，strength 1.0，来自 [lightx2v/Minimax-h3-Turbo](https://huggingface.co/lightx2v/Minimax-h3-Turbo)，放入 `models/loras`；来自 `Comfy-Org/MiniMax-H3` 的 `v1.0`/`v0.1` 4 步 ComfyUI LoRA 同样即插即用）。文本编码器与音视频 VAE 来自 Hugging Face `Comfy-Org/MiniMax-H3`。\n- 采样配置：4 步采样，`res_multistep` + `BasicScheduler`（`simple`，`denoise = 1`）。\n- 参考图默认启用 `ComfyUI_temp_tupev_00031_.png`（对应提示词中 `<Picture 1>`），第二张参考图默认 Bypass，按顺序接入即可扩展多参考图。\n- **分辨率预设（`QuantFunc Video Resolution`）**：已预置 `480p`、`1:1 (Square)`（`640×640`），直接选择档位与宽高比即可自动换算。\n- **MiniMax-H3 单采 vs 双采建议**：`QuantFunc Video Resolution`（`320p` / `480p` / `720p` / `768p` / `1080p`）已在同一节点内收敛分辨率、宽高比、放大倍率与放大算法，底部统一输出 `stage1_width`、`stage1_height`、`output_width`、`output_height` 与 `upscale_method`；生成 **480p 及以内**（`320p` / `480p`）或较小的方形 / `4:3` / `3:2` 比例推荐使用本**单采工作流**（避免原生低分辨率纯潜空间放大产生条纹或振铃伪影）；`768p` / `1080p` 宽屏（`16:9` / `9:16`）或 `1080p 1:1` 场景下推荐使用纯潜空间**双采工作流**（`1.5x` `nearest-exact`，零 VAE 解码/重编码）。\n- **可选轻量视频 VAE**：`QuantFunc Fast VAE (video)`（`QuantFuncH3VAE`）同样支持可选轻量加速权重 `minimax-h3-fast-vae-int8.safetensors`（可从 [QuantFunc/Minimax-H3-Quantfunc-4bit](https://modelscope.cn/models/QuantFunc/Minimax-H3-Quantfunc-4bit) 下载）。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：本工作流预置 **`int8`** 以兼顾主体一致性与速度；追求最高无损画质可手动改为 **`fp16`**（速度较慢、显存略增），追求更高速度可改为 `auto`（`i4xi8`）。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以保障最佳主体一致性与细节画质（切换不重载模型）；关闭（`OFF`）可加速但细节会有损失，**建议文戏关闭、武戏开启**。\n- **`sparse_attn`**：本工作流预置 **`fast`** 配合 `int8` 提速；追求极致画质可调为 **`balanced`**、**`quality`** 或 **`off`**。如有**打斗场景**，建议将稀疏注意力（`sparse_attn`）调到 **`off`**（`off` 为最佳画质，用户可结合速度自行测试与平衡）。\n- **缓存与内存锁定（`block_cache` / `step_cache` / `pinned_memory`）**：默认 `block_cache = 0.0`、`step_cache = 0.0`（均设为 `0.0` 避免缓存损失细节）；`pinned_memory` 默认设为 `False`（不锁定系统内存）。"
+        "text": "## QuantFunc MiniMax-H3 — Ref2VA Single-Stage (参考图音视频·单采)\n\n### Usage (English)\nQuantFunc runs the H3 transformer with the LightX2V 4-step LoRA, Video VAE (`QuantFuncH3VAE`, automatic native C++ acceleration), and joint video/audio sampling. CLIPLoader (type minimax), the audio VAE (`VAELoader`), conditioning, `BasicScheduler`, and `KSamplerSelect` are stock ComfyUI.\n\n- Transformer: `minimax_h3_ref2va_pruned_int8_convrot.safetensors` (official `INT8 ConvRot` from [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3), 100% offline with no API key required; QuantFunc INT4 weights are also optionally supported for lower VRAM), in `models/diffusion_models`.\n- LoRA: `minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors` (`QuantFuncNativeLoRA`, strength 1.0, active, from [lightx2v/Minimax-h3-Turbo](https://huggingface.co/lightx2v/Minimax-h3-Turbo)), in `models/loras`. The `v1.0`/`v0.1` 4-step ComfyUI LoRAs from `Comfy-Org/MiniMax-H3` are also drop-in compatible.\n- Text encoder: `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`. Video VAE: `minimax_h3_video_vae_int8_convrot.safetensors`. Audio VAE: `minimax_h3_audio_vae_fp32.safetensors`, from [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3).\n- **Optional lightweight video VAE:** `QuantFunc Fast VAE (video)` (`QuantFuncH3VAE`) also supports `minimax-h3-fast-vae-int8.safetensors` (downloadable from [QuantFunc/Minimax-H3-Quantfunc-4bit](https://modelscope.cn/models/QuantFunc/Minimax-H3-Quantfunc-4bit)).\n- Saved canvas: 640x640, 124 frames (`QuantFunc Video Resolution`: `480p`, `1:1 (Square)`).\n- Saved sampling: 4 total steps, res_multistep / `BasicScheduler` (`simple`), denoise 1, attention int8.\n- Saved loader mode: sparse_attn fast, block_cache 0.0, quality_enhance on, `pinned_memory` `False` (disabled by default).\n- Saved seed: 42 (randomize).\n- References: `ComfyUI_temp_tupev_00031_.png` is active (`<Picture 1>`); `mecha_dragon_lightning.png` is bypassed. Reference sizing: `match`; connect more references in order as needed.\n- **Single-stage vs Double-sampling (MiniMax-H3):** `QuantFunc Video Resolution` (`320p` / `480p` / `720p` / `768p` / `1080p`) converges `resolution`, `aspect_ratio`, `upscale_ratio`, and `upscale_method` in one node with bottom outputs (`stage1_width`, `stage1_height`, `output_width`, `output_height`, `upscale_method`). Use **single-stage** for videos up to **480p** (`320p` / `480p`) or smaller square / `4:3` / `3:2` ratios (to avoid native low-res pure-latent upscale streak/ring artifacts), and pure-latent **double-sampling** (`2.0x` for FL2VA, `1.5x` for Ref2VA, `nearest-exact` fallback, zero VAE decode/encode) for `768p` / `1080p` widescreen (`16:9` / `9:16`) or `1080p 1:1`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: saved as `int8` here for sharp subject and audio fidelity. Switch `attention_backend` to `fp16` for full-fidelity attention (slower, higher VRAM), or `auto` (`i4xi8`) for extra speed.\n- **`quality_enhance`**: enabled (`ON`) by default for highest subject consistency & fine details (no model reload). Turning it `OFF` speeds up generation with some fine-detail loss — recommended `OFF` for calm dialogue / low-motion scenes, and `ON` for action / high-motion scenes.\n- **`sparse_attn`**: saved as `fast` here to pair with `int8` for fast generation. Switch `sparse_attn` to `balanced`, `quality`, or `off` for maximum quality. For combat / fighting scenes, set `sparse_attn` to `off` (`off` gives the best quality; test and balance speed vs. quality for your scene).\n- **Caches (`block_cache` / `step_cache`) & `pinned_memory`**: `block_cache = 0.0` and `step_cache = 0.0` are disabled by default for maximum fidelity; `pinned_memory` is `False` (disabled) by default.\n\n---\n- **Reference Condition Selection (`QuantFuncConditionSelect`)**: Enabled by default (`mode = threshold`, `residual_threshold = 1.5`, `schedule = prefix_sparse_tail_full`, `dense_tail_steps = 1`) to trim redundant reference regions during initial passes and restore full references on the final pass. Toggle `enabled = OFF` for full reference conditioning.\n\n### 用法说明（中文）\n- QuantFunc 引擎负责 MiniMax-H3 参考图音视频主干推理；视频 VAE 使用 `QuantFuncH3VAE`（自动启用原生 C++ 加速）；文本编码器、音频 VAE（`VAELoader`）、`BasicScheduler` 与采样器均保持 ComfyUI 原生节点。\n- 权重放置：主干使用官方 `minimax_h3_ref2va_pruned_int8_convrot.safetensors`（来自 Hugging Face [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3)，全程 100% 离线免 API Key；亦可选用 QuantFunc INT4 权重降低显存占用）放入 `models/diffusion_models`；4 步 LoRA 使用 `minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors`（`QuantFuncNativeLoRA`，strength 1.0，来自 [lightx2v/Minimax-h3-Turbo](https://huggingface.co/lightx2v/Minimax-h3-Turbo)，放入 `models/loras`；来自 `Comfy-Org/MiniMax-H3` 的 `v1.0`/`v0.1` 4 步 ComfyUI LoRA 同样即插即用）。文本编码器与音视频 VAE 来自 Hugging Face `Comfy-Org/MiniMax-H3`。\n- 采样配置：4 步采样，`res_multistep` + `BasicScheduler`（`simple`，`denoise = 1`）。\n- 参考图默认启用 `ComfyUI_temp_tupev_00031_.png`（对应提示词中 `<Picture 1>`），第二张参考图默认 Bypass，按顺序接入即可扩展多参考图。\n- **分辨率预设（`QuantFunc Video Resolution`）**：已预置 `480p`、`1:1 (Square)`（`640×640`），直接选择档位与宽高比即可自动换算。\n- **MiniMax-H3 单采 vs 双采建议**：`QuantFunc Video Resolution`（`320p` / `480p` / `720p` / `768p` / `1080p`）已在同一节点内收敛分辨率、宽高比、放大倍率与放大算法，底部统一输出 `stage1_width`、`stage1_height`、`output_width`、`output_height` 与 `upscale_method`；生成 **480p 及以内**（`320p` / `480p`）或较小的方形 / `4:3` / `3:2` 比例推荐使用本**单采工作流**（避免原生低分辨率纯潜空间放大产生条纹或振铃伪影）；`768p` / `1080p` 宽屏（`16:9` / `9:16`）或 `1080p 1:1` 场景下推荐使用纯潜空间**双采工作流**（`1.5x` `nearest-exact`，零 VAE 解码/重编码）。\n- **可选轻量视频 VAE**：`QuantFunc Fast VAE (video)`（`QuantFuncH3VAE`）同样支持可选轻量加速权重 `minimax-h3-fast-vae-int8.safetensors`（可从 [QuantFunc/Minimax-H3-Quantfunc-4bit](https://modelscope.cn/models/QuantFunc/Minimax-H3-Quantfunc-4bit) 下载）。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：本工作流预置 **`int8`** 以兼顾主体一致性与速度；追求最高无损画质可手动改为 **`fp16`**（速度较慢、显存略增），追求更高速度可改为 `auto`（`i4xi8`）。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以保障最佳主体一致性与细节画质（切换不重载模型）；关闭（`OFF`）可加速但细节会有损失，**建议文戏关闭、武戏开启**。\n- **`sparse_attn`**：本工作流预置 **`fast`** 配合 `int8` 提速；追求极致画质可调为 **`balanced`**、**`quality`** 或 **`off`**。如有**打斗场景**，建议将稀疏注意力（`sparse_attn`）调到 **`off`**（`off` 为最佳画质，用户可结合速度自行测试与平衡）。\n- **缓存与内存锁定（`block_cache` / `step_cache` / `pinned_memory`）**：默认 `block_cache = 0.0`、`step_cache = 0.0`（均设为 `0.0` 避免缓存损失细节）；`pinned_memory` 默认设为 `False`（不锁定系统内存）。\n- **参考条件精选**（`QuantFuncConditionSelect`）：默认已开启（`mode = threshold`、`residual_threshold = 1.5`、`schedule = prefix_sparse_tail_full`、`dense_tail_steps = 1`），前序精简冗余参考区域提速、尾步恢复全量参考保障细节；如需全量参考可将 `enabled` 设为关闭（`OFF`）。"
       },
       "color": "#432",
       "bgcolor": "#653"
@@ -364,7 +364,8 @@
           "name": "IMAGE",
           "type": "IMAGE",
           "links": [
-            4
+            4,
+            25
           ]
         },
         {
@@ -427,7 +428,8 @@
           "name": "IMAGE",
           "type": "IMAGE",
           "links": [
-            5
+            5,
+            26
           ]
         },
         {
@@ -1255,8 +1257,7 @@
           "name": "MODEL",
           "type": "MODEL",
           "links": [
-            6,
-            8
+            24
           ]
         }
       ],
@@ -1278,12 +1279,118 @@
         "lora_name": "minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors",
         "strength": 1.0
       }
+    },
+    {
+      "id": 20,
+      "type": "QuantFuncConditionSelect",
+      "pos": [
+        450,
+        770
+      ],
+      "size": [
+        320,
+        390
+      ],
+      "flags": {},
+      "order": 19,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 24
+        },
+        {
+          "name": "reference_pixels",
+          "type": "IMAGE",
+          "shape": 7,
+          "link": 25
+        },
+        {
+          "name": "custom_keep_mask",
+          "type": "MASK",
+          "shape": 7,
+          "link": null
+        },
+        {
+          "name": "reference_pixels_2",
+          "type": "IMAGE",
+          "shape": 7,
+          "link": 26
+        },
+        {
+          "name": "reference_pixels_3",
+          "type": "IMAGE",
+          "shape": 7,
+          "link": null
+        },
+        {
+          "name": "reference_pixels_4",
+          "type": "IMAGE",
+          "shape": 7,
+          "link": null
+        },
+        {
+          "name": "custom_keep_mask_2",
+          "type": "MASK",
+          "shape": 7,
+          "link": null
+        },
+        {
+          "name": "custom_keep_mask_3",
+          "type": "MASK",
+          "shape": 7,
+          "link": null
+        },
+        {
+          "name": "custom_keep_mask_4",
+          "type": "MASK",
+          "shape": 7,
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            6,
+            8
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "QuantFuncConditionSelect"
+      },
+      "widgets_values": [
+        true,
+        "threshold",
+        0.7,
+        1.5,
+        5.0,
+        "prefix_sparse_tail_full",
+        1,
+        false,
+        "native_mb"
+      ],
+      "widgets_values_named": {
+        "enabled": true,
+        "mode": "threshold",
+        "target_drop_ratio": 0.7,
+        "residual_threshold": 1.5,
+        "motion_threshold": 5.0,
+        "schedule": "prefix_sparse_tail_full",
+        "dense_tail_steps": 1,
+        "select_vlm_vision": false,
+        "provider": "native_mb"
+      }
     }
   ],
   "links": [
     [
       6,
-      19,
+      20,
       0,
       10,
       0,
@@ -1299,7 +1406,7 @@
     ],
     [
       8,
-      19,
+      20,
       0,
       12,
       0,
@@ -1464,6 +1571,30 @@
       19,
       0,
       "MODEL"
+    ],
+    [
+      24,
+      19,
+      0,
+      20,
+      0,
+      "MODEL"
+    ],
+    [
+      25,
+      6,
+      0,
+      20,
+      1,
+      "IMAGE"
+    ],
+    [
+      26,
+      7,
+      0,
+      20,
+      3,
+      "IMAGE"
     ]
   ],
   "groups": [],

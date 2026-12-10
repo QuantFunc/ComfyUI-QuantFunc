@@ -602,10 +602,25 @@ def test_node_schema_clone_rebuild_lora_chain_and_unsupported_refusal(monkeypatc
     px = torch.rand((1, 64, 64, 3), dtype=torch.float32)
 
     node = node_cls()
-    with pytest.raises(ValueError, match="reference_pixels"):
-        node.apply(base_patcher, enabled=True)
+    # provider='custom_mask' without any custom_keep_mask* still fails closed immediately at apply()
     with pytest.raises(ValueError, match="custom_keep_mask"):
         node.apply(base_patcher, enabled=True, provider="custom_mask", reference_pixels=px)
+    # provider='native_mb' with all pixels=None (e.g. all LoadImage bypassed for T2V/T2I) passes through as
+    # 0-op when no visual conditions exist, and fails closed at session-begin when visual conditions exist.
+    (empty_native_p,) = node.apply(base_patcher, enabled=True)
+    att_empty = empty_native_p.model._cond_select_options
+    assert att_empty.config.enabled is True and att_empty.reference_pixels is None
+    assert qfcs.build_av_cond_select_plan(att_empty, [], patch_hw=(2, 2)) == (None, None)
+    assert qfcs.build_av_cond_select_plan(
+        att_empty, [{"kind": "audio", "audio_latent_dims": [1, 8, 4, 24]}], patch_hw=(2, 2)
+    ) == (None, None)
+    assert qfcs.build_step_ref_select_plan(att_empty, []) == (None, None)
+    with pytest.raises(ValueError, match="reference_pixels"):
+        qfcs.build_av_cond_select_plan(
+            att_empty, [{"kind": "image", "latent_dims": [1, 24, 1, 16, 16]}], patch_hw=(2, 2)
+        )
+    with pytest.raises(ValueError, match="reference_pixels"):
+        qfcs.build_step_ref_select_plan(att_empty, [torch.zeros((1, 16, 8, 8))])
 
     # Exercises rebuild is not None + adopt_comfy_state_from + clone isolation
     (disabled_p,) = node.apply(base_patcher, enabled=False)
@@ -646,6 +661,313 @@ def test_node_schema_clone_rebuild_lora_chain_and_unsupported_refusal(monkeypatc
         bad_inner = bad_cls.__new__(bad_cls)
         with pytest.raises(RuntimeError, match="does not support"):
             node.apply(_DummyPatcher(bad_inner), enabled=True, reference_pixels=px)
+
+
+def test_node_multi_slot_reference_pixels_and_custom_masks():
+    pkg = _load_plugin_pkg()
+    node_cls = pkg.NODE_CLASS_MAPPINGS["QuantFuncConditionSelect"]
+    it = node_cls.INPUT_TYPES()
+    opt_keys = list(it["optional"].keys())
+    assert opt_keys == [
+        "provider",
+        "reference_pixels",
+        "custom_keep_mask",
+        "reference_pixels_2",
+        "reference_pixels_3",
+        "reference_pixels_4",
+        "custom_keep_mask_2",
+        "custom_keep_mask_3",
+        "custom_keep_mask_4",
+    ]
+    for k in ("reference_pixels", "reference_pixels_2", "reference_pixels_3", "reference_pixels_4"):
+        assert it["optional"][k][0] == "IMAGE"
+    for k in ("custom_keep_mask", "custom_keep_mask_2", "custom_keep_mask_3", "custom_keep_mask_4"):
+        assert it["optional"][k][0] == "MASK"
+
+    lib = _RecordingLib(version=b"0.0.26")
+    base_patcher, _ = _make_rebuild_patcher(pkg, pkg.qf_h3_modelpatcher.QFH3Model, lib)
+    node = node_cls()
+
+    px1 = torch.rand((1, 128, 192, 3), dtype=torch.float32)
+    px2 = torch.rand((1, 192, 128, 3), dtype=torch.float32)
+    px3 = torch.rand((1, 96, 160, 3), dtype=torch.float32)
+    px4 = torch.rand((1, 160, 96, 3), dtype=torch.float32)
+    vid2 = torch.rand((5, 128, 128, 3), dtype=torch.float32)
+    m1 = torch.ones((1, 64, 96), dtype=torch.float32)
+    m2 = torch.ones((1, 96, 64), dtype=torch.float32)
+    m3 = torch.ones((1, 48, 80), dtype=torch.float32)
+    m4 = torch.ones((1, 80, 48), dtype=torch.float32)
+
+    # 1. Single-slot backward compat: tensor stays unwrapped (not a 1-element list); programmatic list preserved
+    (p_single,) = node.apply(base_patcher, enabled=True, reference_pixels=px1)
+    att_single = p_single.model._cond_select_options
+    assert att_single.reference_pixels is px1
+    assert att_single.custom_keep_mask is None
+    (p_legacy_list,) = node.apply(base_patcher, enabled=True, reference_pixels=[px1, px2])
+    assert p_legacy_list.model._cond_select_options.reference_pixels == [px1, px2]
+
+    # 2. Dual-slot different resolutions -> list fed cleanly to step-ref (QI21/MOSS) and H3 Stage 1 & Stage 2 av_conds
+    (p_dual,) = node.apply(
+        base_patcher,
+        enabled=True,
+        mode="priority",
+        target_drop_ratio=0.5,
+        reference_pixels=px1,
+        reference_pixels_2=px2,
+    )
+    att_dual = p_dual.model._cond_select_options
+    assert isinstance(att_dual.reference_pixels, list) and len(att_dual.reference_pixels) == 2
+    assert att_dual.reference_pixels[0] is px1 and att_dual.reference_pixels[1] is px2
+
+    ref_lats_2 = [torch.zeros((1, 16, 8, 12)), torch.zeros((1, 16, 12, 8))]
+    sref_masks, _ = qfcs.build_step_ref_select_plan(att_dual, ref_lats_2)
+    assert len(sref_masks) == 2
+    assert sref_masks[0]["orig_tokens"] == 96 and sref_masks[1]["orig_tokens"] == 96
+
+    # H3 Stage 1 (low-res) and Stage 2 (high-res) keyframes both have 2 visual av_conds matching [px1, px2]
+    stage1_conds = [
+        {"kind": "keyframe", "frame_index": 0, "latent_dims": [1, 24, 1, 16, 24]},
+        {"kind": "keyframe", "frame_index": -1, "latent_dims": [1, 24, 1, 16, 24]},
+    ]
+    stage2_conds = [
+        {"kind": "keyframe", "frame_index": 0, "latent_dims": [1, 24, 1, 32, 48]},
+        {"kind": "keyframe", "frame_index": -1, "latent_dims": [1, 24, 1, 32, 48]},
+    ]
+    qfcs.build_av_cond_select_plan(att_dual, stage1_conds, patch_hw=(2, 2))
+    qfcs.build_av_cond_select_plan(att_dual, stage2_conds, patch_hw=(2, 2))
+    assert all("keep_mask_b64" in c for c in stage1_conds)
+    assert all("keep_mask_b64" in c for c in stage2_conds)
+    assert len(qfcs.decode_keep_mask_b64(stage1_conds[0]["keep_mask_b64"], 96)) == 96
+    assert len(qfcs.decode_keep_mask_b64(stage2_conds[0]["keep_mask_b64"], 384)) == 384
+
+    # Mixed image + video across slots 1 & 2 works without ImageBatch resize conflict
+    (p_mix,) = node.apply(base_patcher, enabled=True, mode="priority", target_drop_ratio=0.5, reference_pixels=px1, reference_pixels_2=vid2)
+    mix_conds = [
+        {"kind": "image", "latent_dims": [1, 24, 1, 16, 24]},
+        {"kind": "video", "latent_dims": [1, 24, 2, 16, 16]},
+    ]
+    qfcs.build_av_cond_select_plan(p_mix.model._cond_select_options, mix_conds, patch_hw=(2, 2))
+    assert all("keep_mask_b64" in c for c in mix_conds)
+
+    # 3. All 4 slots wired with distinct resolutions
+    (p_quad,) = node.apply(
+        base_patcher,
+        enabled=True,
+        mode="priority",
+        target_drop_ratio=0.5,
+        reference_pixels=px1,
+        reference_pixels_2=px2,
+        reference_pixels_3=px3,
+        reference_pixels_4=px4,
+    )
+    att_quad = p_quad.model._cond_select_options
+    assert att_quad.reference_pixels == [px1, px2, px3, px4]
+    ref_lats_4 = [
+        torch.zeros((1, 16, 8, 12)),
+        torch.zeros((1, 16, 12, 8)),
+        torch.zeros((1, 16, 6, 10)),
+        torch.zeros((1, 16, 10, 6)),
+    ]
+    sref_4, _ = qfcs.build_step_ref_select_plan(att_quad, ref_lats_4)
+    assert [m["orig_tokens"] for m in sref_4] == [96, 96, 60, 60]
+
+    # 4. Sparse slots (only _2 -> unwrapped single tensor; _2 + _4 -> ordered 2-element list)
+    (p_sparse1,) = node.apply(base_patcher, enabled=True, reference_pixels_2=px2)
+    assert p_sparse1.model._cond_select_options.reference_pixels is px2
+    (p_sparse2,) = node.apply(base_patcher, enabled=True, reference_pixels_2=px2, reference_pixels_4=px4)
+    assert p_sparse2.model._cond_select_options.reference_pixels == [px2, px4]
+
+    # 5. Multi-slot and sparse custom_keep_mask with provider="custom_mask"
+    (p_msk_sparse,) = node.apply(base_patcher, enabled=True, provider="custom_mask", custom_keep_mask_3=m3)
+    assert p_msk_sparse.model._cond_select_options.custom_keep_mask is m3
+
+    (p_msk_quad,) = node.apply(
+        base_patcher,
+        enabled=True,
+        provider="custom_mask",
+        custom_keep_mask=m1,
+        custom_keep_mask_2=m2,
+        custom_keep_mask_3=m3,
+        custom_keep_mask_4=m4,
+    )
+    att_msk = p_msk_quad.model._cond_select_options
+    assert att_msk.custom_keep_mask == [m1, m2, m3, m4]
+    msk_4, _ = qfcs.build_step_ref_select_plan(att_msk, ref_lats_4)
+    assert len(msk_4) == 4
+
+    # 6. Scheme A positive/negative boundary checks:
+    #    - native_mb with all slots empty -> 0-op on pure T2V/T2I, strict fail-closed on non-empty visual conds / ref_latents
+    #    - custom_mask with all mask slots empty -> immediate ValueError at apply() AND at plan builders
+    #    - slot count mismatch -> ValueError
+    (p_t2v,) = node.apply(base_patcher, enabled=True, schedule="prefix_sparse_tail_full", dense_tail_steps=1)
+    att_t2v = p_t2v.model._cond_select_options
+    assert qfcs.build_av_cond_select_plan(att_t2v, [], patch_hw=(2, 2)) == (None, None)
+    assert qfcs.build_step_ref_select_plan(att_t2v, []) == (None, None)
+    with pytest.raises(ValueError, match="reference_pixels"):
+        qfcs.build_av_cond_select_plan(att_t2v, [dict(stage1_conds[0])], patch_hw=(2, 2))
+    with pytest.raises(ValueError, match="reference_pixels"):
+        qfcs.build_step_ref_select_plan(att_t2v, ref_lats_2[:1])
+
+    with pytest.raises(ValueError, match="custom_keep_mask"):
+        node.apply(base_patcher, enabled=True, provider="custom_mask", reference_pixels_2=px2)
+    att_bad_cm = qfcs.CondSelectAttachment(
+        config=qfcs.ConditionSelectConfig(enabled=True, provider="custom_mask"),
+    )
+    with pytest.raises(ValueError, match="custom_keep_mask"):
+        qfcs.build_av_cond_select_plan(att_bad_cm, [], patch_hw=(2, 2))
+    with pytest.raises(ValueError, match="custom_keep_mask"):
+        qfcs.build_step_ref_select_plan(att_bad_cm, [])
+    with pytest.raises(ValueError, match="sequence length 2 != visual condition count 3"):
+        qfcs.build_step_ref_select_plan(att_dual, ref_lats_4[:3])
+
+    # 7. Edge cases:
+    #    (a) enabled=False + provider="custom_mask" + custom_keep_mask=None must NOT be rejected
+    (p_cm_off,) = node.apply(base_patcher, enabled=False, provider="custom_mask")
+    att_cm_off = p_cm_off.model._cond_select_options
+    assert att_cm_off.config.enabled is False
+    assert att_cm_off.config.provider == "custom_mask"
+    assert att_cm_off.custom_keep_mask is None
+
+    #    (b) select_vlm_vision=True + provider="native_mb" + reference_pixels=None:
+    #        pure T2V (visual_indices==[]) safely returns (None, None) with no spurious text_plan,
+    #        while non-empty visual_indices strictly raises ValueError.
+    (p_vlm_empty,) = node.apply(base_patcher, enabled=True, select_vlm_vision=True, provider="native_mb")
+    att_vlm_empty = p_vlm_empty.model._cond_select_options
+    tags_5 = torch.tensor([1, 0, 0, 0, 1])
+    assert qfcs.build_av_cond_select_plan(
+        att_vlm_empty, [], patch_hw=(2, 2), text_token_tags=tags_5, expected_text_len=5
+    ) == (None, None)
+    with pytest.raises(ValueError, match="reference_pixels"):
+        qfcs.build_av_cond_select_plan(
+            att_vlm_empty,
+            [dict(stage1_conds[0])],
+            patch_hw=(2, 2),
+            text_token_tags=tags_5,
+            expected_text_len=5,
+        )
+
+
+def test_mutation_multi_slot_and_empty_native_guards_killed():
+    pkg = _load_plugin_pkg()
+    lib = _RecordingLib(version=b"0.0.26")
+    base_patcher, _ = _make_rebuild_patcher(pkg, pkg.qf_h3_modelpatcher.QFH3Model, lib)
+    px1 = torch.rand((1, 64, 96, 3), dtype=torch.float32)
+    px2 = torch.rand((1, 96, 64, 3), dtype=torch.float32)
+    m1 = torch.ones((1, 32, 48), dtype=torch.float32)
+    m2 = torch.ones((1, 48, 32), dtype=torch.float32)
+
+    orig_src = (ROOT / "qf_cond_select.py").read_text(encoding="utf-8")
+
+    def _exec_mutated(label: str, old: str, new: str):
+        assert old in orig_src, f"mutation {label}: anchor not found in qf_cond_select.py"
+        mut_src = orig_src.replace(old, new, 1)
+        assert mut_src != orig_src, f"mutation {label}: source unchanged"
+        mod_name = f"{pkg.__name__}._qf_cond_select_mut_{label}"
+        mod = types.ModuleType(mod_name)
+        mod.__file__ = str(ROOT / "qf_cond_select.py")
+        mod.__package__ = pkg.__name__
+        sys.modules[mod_name] = mod
+        try:
+            exec(compile(mut_src, mod.__file__, "exec"), mod.__dict__)
+        finally:
+            sys.modules.pop(mod_name, None)
+        return mod
+
+    def _oracle_apply_custom_mask_guard(mod):
+        raised = False
+        try:
+            mod.QuantFuncConditionSelect().apply(
+                base_patcher, enabled=True, provider="custom_mask", reference_pixels_2=px2
+            )
+        except ValueError:
+            raised = True
+        assert raised, "provider='custom_mask' without custom_keep_mask* must raise ValueError"
+
+    def _oracle_av_empty_px_noop(mod):
+        att = mod.CondSelectAttachment(
+            config=mod.ConditionSelectConfig(enabled=True, provider="native_mb", schedule_mode="prefix_sparse_tail_full", dense_tail_steps=1),
+        )
+        assert mod.build_av_cond_select_plan(att, [], patch_hw=(2, 2)) == (None, None)
+
+    def _oracle_step_ref_custom_mask_guard(mod):
+        att = mod.CondSelectAttachment(
+            config=mod.ConditionSelectConfig(enabled=True, provider="custom_mask"),
+        )
+        raised = False
+        try:
+            mod.build_step_ref_select_plan(att, [])
+        except ValueError:
+            raised = True
+        assert raised, "build_step_ref_select_plan with provider='custom_mask' and no mask must raise ValueError"
+
+    def _oracle_multi_slot_merge(mod):
+        (p_px,) = mod.QuantFuncConditionSelect().apply(
+            base_patcher, enabled=True, reference_pixels=px1, reference_pixels_2=px2
+        )
+        att_px = p_px.model._cond_select_options
+        assert isinstance(att_px.reference_pixels, list) and len(att_px.reference_pixels) == 2
+        assert att_px.reference_pixels[0] is px1 and att_px.reference_pixels[1] is px2
+
+        (p_msk,) = mod.QuantFuncConditionSelect().apply(
+            base_patcher, enabled=True, provider="custom_mask", custom_keep_mask=m1, custom_keep_mask_2=m2
+        )
+        att_msk = p_msk.model._cond_select_options
+        assert isinstance(att_msk.custom_keep_mask, list) and len(att_msk.custom_keep_mask) == 2
+        assert att_msk.custom_keep_mask[0] is m1 and att_msk.custom_keep_mask[1] is m2
+
+    mutations = (
+        (
+            "drop_apply_custom_mask_guard",
+            '        if enabled and provider == "custom_mask" and merged_msk is None:\n'
+            '            raise ValueError(\n'
+            '                "QuantFuncConditionSelect: provider=\'custom_mask\' requires custom_keep_mask (MASK); "\n'
+            '                "latent fallback is not allowed."\n'
+            '            )',
+            "        pass",
+            _oracle_apply_custom_mask_guard,
+            AssertionError,
+        ),
+        (
+            "restore_av_empty_px_block",
+            '    elif cfg.provider == "custom_mask" and attachment.custom_keep_mask is None:',
+            "    elif attachment.reference_pixels is None and attachment.custom_keep_mask is None:",
+            _oracle_av_empty_px_noop,
+            ValueError,
+        ),
+        (
+            "drop_step_ref_custom_mask_guard",
+            '    if cfg.provider == "custom_mask" and attachment.custom_keep_mask is None:\n'
+            '        raise ValueError(\n'
+            '            "qf_cond_select: custom_mask provider requires custom_keep_mask (MASK); latent fallback is forbidden"\n'
+            '        )',
+            "    pass",
+            _oracle_step_ref_custom_mask_guard,
+            AssertionError,
+        ),
+        (
+            "drop_multi_slot_merge",
+            "        px_list = [\n"
+            "            p for p in (reference_pixels, reference_pixels_2, reference_pixels_3, reference_pixels_4)\n"
+            "            if p is not None\n"
+            "        ]\n"
+            "        msk_list = [\n"
+            "            m for m in (custom_keep_mask, custom_keep_mask_2, custom_keep_mask_3, custom_keep_mask_4)\n"
+            "            if m is not None\n"
+            "        ]",
+            "        px_list = [p for p in (reference_pixels,) if p is not None]\n"
+            "        msk_list = [m for m in (custom_keep_mask,) if m is not None]",
+            _oracle_multi_slot_merge,
+            AssertionError,
+        ),
+    )
+
+    clean_mod = pkg.qf_cond_select
+    for label, old, new, oracle, expected_exc in mutations:
+        # Clean production module MUST satisfy the oracle before verifying the mutant kills it.
+        oracle(clean_mod)
+        mut_mod = _exec_mutated(label, old, new)
+        with pytest.raises(expected_exc):
+            oracle(mut_mod)
 
 
 def _make_stub_model(cls, lib: _RecordingLib):

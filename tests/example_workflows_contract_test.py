@@ -69,6 +69,120 @@ H3_NEURAL_UPSCALER_MODEL_ENTRY = {
 }
 H3_NEURAL_UPSCALER_SHARPNESS = 3
 FORBIDDEN_CAS_NODE_TYPE = "QuantFuncImageCAS"
+COND_SELECT_NODE_TYPE = "QuantFuncConditionSelect"
+COND_SELECT_WIDGET_KEYS = (
+    "enabled",
+    "mode",
+    "target_drop_ratio",
+    "residual_threshold",
+    "motion_threshold",
+    "schedule",
+    "dense_tail_steps",
+    "select_vlm_vision",
+    "provider",
+)
+COND_SELECT_PIXEL_SLOTS = (
+    "reference_pixels",
+    "reference_pixels_2",
+    "reference_pixels_3",
+    "reference_pixels_4",
+)
+COND_SELECT_IMAGE_WIDGETS = [True, "threshold", 0.7, 1.5, 5.0, "static", 0, False, "native_mb"]
+COND_SELECT_H3_4STEP_WIDGETS = [True, "threshold", 0.7, 1.5, 5.0, "prefix_sparse_tail_full", 1, False, "native_mb"]
+COND_SELECT_H3_6STEP_WIDGETS = [True, "threshold", 0.7, 1.5, 5.0, "prefix_sparse_tail_full", 2, False, "native_mb"]
+
+COND_SELECT_WORKFLOW_SPECS = {
+    "QuantFunc-QwenImage21-edit.json": {
+        "upstream_type": "QuantFuncNativeLoRA",
+        "consumer_types": ("KSampler",),
+        "cond_slots": (("TextEncodeQwenImage21", ("images.image_1",)),),
+        "expected_widgets": COND_SELECT_IMAGE_WIDGETS,
+    },
+    "QuantFunc-QwenImage21-edit-remove-background.json": {
+        "upstream_type": "QuantFuncNativeLoRA",
+        "consumer_types": ("KSampler",),
+        "cond_slots": (("TextEncodeQwenImage21", ("images.image_1",)),),
+        "expected_widgets": COND_SELECT_IMAGE_WIDGETS,
+    },
+    "QuantFunc-MOSS-Image-edit.json": {
+        "upstream_type": "QuantFuncMOSSImageLoader",
+        "consumer_types": ("KSampler",),
+        "cond_slots": (("TextEncodeMOSSImageEdit", ("images.image_1",)),),
+        "expected_widgets": COND_SELECT_IMAGE_WIDGETS,
+    },
+    "QuantFunc-MiniMaxH3-Image-edit.json": {
+        "upstream_type": "QuantFuncH3ImageLoader",
+        "consumer_types": ("KSampler",),
+        "cond_slots": (("MiniMaxH3ImageConditioning", ("images.image_1",)),),
+        "expected_widgets": COND_SELECT_IMAGE_WIDGETS,
+    },
+    "QuantFunc-QwenImage21-edit-multi-reference.json": {
+        "upstream_type": "QuantFuncNativeLoRA",
+        "consumer_types": ("KSampler",),
+        "cond_slots": (("TextEncodeQwenImage21", ("images.image_1", "images.image_2")),),
+        "expected_widgets": COND_SELECT_IMAGE_WIDGETS,
+    },
+    "QuantFunc-MiniMaxH3-ref2va.json": {
+        "upstream_type": "QuantFuncNativeLoRA",
+        "consumer_types": ("BasicGuider", "BasicScheduler"),
+        "cond_slots": (("MiniMaxH3ReferenceToVideo", ("ref_images.ref_image_0", "ref_images.ref_image_1")),),
+        "expected_widgets": COND_SELECT_H3_4STEP_WIDGETS,
+    },
+    "QuantFunc-MiniMaxH3-ref2va-double-sampling.json": {
+        "upstream_type": "QuantFuncNativeLoRA",
+        "consumer_types": ("BasicGuider", "BasicScheduler"),
+        "cond_slots": (
+            ("MiniMaxH3ReferenceToVideo", ("ref_images.ref_image_0", "ref_images.ref_image_1")),
+            ("QuantFuncH3ReferenceToVideoStage2", ("ref_images.ref_image_0", "ref_images.ref_image_1")),
+        ),
+        "expected_widgets": COND_SELECT_H3_4STEP_WIDGETS,
+    },
+    "QuantFunc-MiniMaxH3-ref2va-flex-6step.json": {
+        "upstream_type": "QuantFuncNativeLoRA",
+        "consumer_types": ("BasicGuider", H3_FLEX_SCHEDULER_TYPE),
+        "cond_slots": (("MiniMaxH3ReferenceToVideo", ("ref_images.ref_image_0", "ref_images.ref_image_1")),),
+        "expected_widgets": COND_SELECT_H3_6STEP_WIDGETS,
+    },
+    "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json": {
+        "upstream_type": "QuantFuncNativeLoRA",
+        "consumer_types": ("BasicGuider", H3_FLEX_SCHEDULER_TYPE),
+        "cond_slots": (
+            ("MiniMaxH3ReferenceToVideo", ("ref_images.ref_image_0", "ref_images.ref_image_1")),
+            ("QuantFuncH3ReferenceToVideoStage2", ("ref_images.ref_image_0", "ref_images.ref_image_1")),
+        ),
+        "expected_widgets": COND_SELECT_H3_6STEP_WIDGETS,
+    },
+    "QuantFunc-MiniMaxH3-fl2va.json": {
+        "upstream_type": "QuantFuncNativeLoRA",
+        "consumer_types": ("BasicGuider", "BasicScheduler"),
+        "cond_slots": (("MiniMaxH3ImageToVideo", ("first_frame", "last_frame")),),
+        "expected_widgets": COND_SELECT_H3_4STEP_WIDGETS,
+    },
+    "QuantFunc-MiniMaxH3-fl2va-double-sampling.json": {
+        "upstream_type": "QuantFuncNativeLoRA",
+        "consumer_types": ("BasicGuider", "BasicScheduler"),
+        "cond_slots": (
+            ("MiniMaxH3ImageToVideo", ("first_frame", "last_frame")),
+            ("QuantFuncH3ImageToVideoStage2", ("first_frame", "last_frame")),
+        ),
+        "expected_widgets": COND_SELECT_H3_4STEP_WIDGETS,
+    },
+    "QuantFunc-MiniMaxH3-fl2va-flex-6step.json": {
+        "upstream_type": "QuantFuncNativeLoRA",
+        "consumer_types": ("BasicGuider", H3_FLEX_SCHEDULER_TYPE),
+        "cond_slots": (("MiniMaxH3ImageToVideo", ("first_frame", "last_frame")),),
+        "expected_widgets": COND_SELECT_H3_6STEP_WIDGETS,
+    },
+    "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json": {
+        "upstream_type": "QuantFuncNativeLoRA",
+        "consumer_types": ("BasicGuider", H3_FLEX_SCHEDULER_TYPE),
+        "cond_slots": (
+            ("MiniMaxH3ImageToVideo", ("first_frame", "last_frame")),
+            ("QuantFuncH3ImageToVideoStage2", ("first_frame", "last_frame")),
+        ),
+        "expected_widgets": COND_SELECT_H3_6STEP_WIDGETS,
+    },
+}
 
 H3_LIGHTX2V_4STEP_SPECS = {
     "QuantFunc-MiniMaxH3-fl2va.json": {
@@ -764,9 +878,20 @@ def _validate_qi21(name, doc, loaders):
             raise ValueError(f"{name}: QI-2.1 KSampler sampler_name={kwv[4]!r} != 'res_multistep'")
 
     lora_ids = {n["id"] for n in active_loras}
-    if not any((lid, loid) in model_edges and (loid, sid) in model_edges
-               for lid in loader_ids for loid in lora_ids for sid in sampler_ids):
-        raise ValueError(f"{name}: QI-2.1 must wire QuantFuncQwenImage21Loader -> QuantFuncNativeLoRA -> KSampler")
+    if name in COND_SELECT_WORKFLOW_SPECS:
+        cs_ids = {n["id"] for n in doc["nodes"] if n.get("type") == COND_SELECT_NODE_TYPE and n.get("mode", 0) == 0}
+        if not any((lid, loid) in model_edges and (loid, csid) in model_edges and (csid, sid) in model_edges
+                   for lid in loader_ids for loid in lora_ids for csid in cs_ids for sid in sampler_ids):
+            raise ValueError(
+                f"{name}: QI-2.1 edit must wire QuantFuncQwenImage21Loader -> QuantFuncNativeLoRA -> "
+                f"{COND_SELECT_NODE_TYPE} -> KSampler"
+            )
+        if any((lid, csid) in model_edges for lid in loader_ids for csid in cs_ids):
+            raise ValueError(f"{name}: QI-2.1 must not bypass QuantFuncNativeLoRA with direct Loader -> {COND_SELECT_NODE_TYPE} link")
+    else:
+        if not any((lid, loid) in model_edges and (loid, sid) in model_edges
+                   for lid in loader_ids for loid in lora_ids for sid in sampler_ids):
+            raise ValueError(f"{name}: QI-2.1 must wire QuantFuncQwenImage21Loader -> QuantFuncNativeLoRA -> KSampler")
     if any((lid, sid) in model_edges for lid in loader_ids for sid in sampler_ids):
         raise ValueError(f"{name}: QI-2.1 must not bypass QuantFuncNativeLoRA with direct Loader -> KSampler link")
 
@@ -1238,14 +1363,25 @@ def _validate_h3_lora_and_model_chain(
             f"{name}: expected {expected_guiders} active BasicGuider nodes, got {len(active_guiders)}/{len(all_guiders)}"
         )
 
+    cs_nodes = [n for n in doc["nodes"] if n.get("type") == COND_SELECT_NODE_TYPE and n.get("mode", 0) == 0]
+    if len(cs_nodes) != 1:
+        raise ValueError(f"{name}: expected unique active {COND_SELECT_NODE_TYPE} in H3 model chain, got {len(cs_nodes)}")
+    cs_id = cs_nodes[0]["id"]
+    lora_out = [dst for src, dst in model_edges if src == lora_id]
+    if lora_out != [cs_id]:
+        raise ValueError(
+            f"{name}: QuantFuncNativeLoRA MODEL output must wire exclusively to {COND_SELECT_NODE_TYPE} "
+            f"id={cs_id} (no bypass), got {lora_out!r}"
+        )
+
     consumers = active_guiders + ([sched_node] if sched_node is not None else [])
     for consumer in consumers:
         cid = consumer["id"]
         in_srcs = [src for src, dst in model_edges if dst == cid]
-        if in_srcs != [lora_id]:
+        if in_srcs != [cs_id]:
             raise ValueError(
-                f"{name}: {consumer['type']} id={cid} MODEL input must wire exclusively from QuantFuncNativeLoRA "
-                f"id={lora_id} (no bypass), got {in_srcs!r}"
+                f"{name}: {consumer['type']} id={cid} MODEL input must wire exclusively from {COND_SELECT_NODE_TYPE} "
+                f"id={cs_id} (no bypass of QuantFuncNativeLoRA / {COND_SELECT_NODE_TYPE}), got {in_srcs!r}"
             )
 
     _check_node_no_overlap(name, doc, lora)
@@ -2240,6 +2376,144 @@ def _validate_moss_image(name, doc, loaders):
         raise ValueError(f"{name}: MOSS-Image workflow missing SaveImage")
 
 
+def _validate_cond_select(name, doc):
+    """Validate QuantFuncConditionSelect presence, wiring, widget contract, ref parity, and absence on T2I/unsupported."""
+    cs_nodes = [n for n in doc["nodes"] if n.get("type") == COND_SELECT_NODE_TYPE]
+    spec = COND_SELECT_WORKFLOW_SPECS.get(name)
+    if spec is None:
+        if cs_nodes:
+            raise ValueError(f"{name}: T2I/unsupported workflow must not contain {COND_SELECT_NODE_TYPE}")
+        return None
+
+    if len(cs_nodes) != 1:
+        raise ValueError(f"{name}: expected unique {COND_SELECT_NODE_TYPE} node, got {len(cs_nodes)}")
+    cs = cs_nodes[0]
+    if cs.get("mode", 0) != 0:
+        raise ValueError(f"{name}: {COND_SELECT_NODE_TYPE} id={cs['id']} must be active (mode=0)")
+
+    props = cs.get("properties")
+    if not isinstance(props, dict) or props.get("Node name for S&R") != COND_SELECT_NODE_TYPE:
+        raise ValueError(f"{name}: {COND_SELECT_NODE_TYPE} id={cs['id']} S&R property mismatch")
+
+    expected_wv = spec["expected_widgets"]
+    wv = cs.get("widgets_values")
+    if not isinstance(wv, list) or len(wv) != len(COND_SELECT_WIDGET_KEYS):
+        raise ValueError(f"{name}: malformed {COND_SELECT_NODE_TYPE} widgets_values {wv!r}")
+    for idx, (key, exp) in enumerate(zip(COND_SELECT_WIDGET_KEYS, expected_wv)):
+        got = wv[idx]
+        if isinstance(exp, bool):
+            if got is not exp:
+                raise ValueError(f"{name}: {COND_SELECT_NODE_TYPE}.{key}={got!r} != {exp!r}")
+        elif isinstance(exp, int):
+            if not _is_strict_int(got) or got != exp:
+                raise ValueError(f"{name}: {COND_SELECT_NODE_TYPE}.{key}={got!r} != {exp!r}")
+        elif isinstance(exp, float):
+            if not _is_finite_number(got) or float(got) != exp:
+                raise ValueError(f"{name}: {COND_SELECT_NODE_TYPE}.{key}={got!r} != {exp!r}")
+        else:
+            if got != exp:
+                raise ValueError(f"{name}: {COND_SELECT_NODE_TYPE}.{key}={got!r} != {exp!r}")
+
+    wvn = cs.get("widgets_values_named")
+    expected_wvn = dict(zip(COND_SELECT_WIDGET_KEYS, expected_wv))
+    if not isinstance(wvn, dict) or set(wvn) != set(COND_SELECT_WIDGET_KEYS):
+        raise ValueError(f"{name}: {COND_SELECT_NODE_TYPE} widgets_values_named keys invalid: {wvn!r}")
+    for key, exp in expected_wvn.items():
+        got = wvn[key]
+        if isinstance(exp, bool):
+            ok = got is exp
+        elif isinstance(exp, int):
+            ok = _is_strict_int(got) and got == exp
+        elif isinstance(exp, float):
+            ok = _is_finite_number(got) and float(got) == exp
+        else:
+            ok = got == exp
+        if not ok:
+            raise ValueError(f"{name}: {COND_SELECT_NODE_TYPE} widgets_values_named[{key!r}]={got!r} != {exp!r}")
+
+    nodes_by_id = {n["id"]: n for n in doc["nodes"]}
+    links_by_id = {l[0]: l for l in doc["links"]}
+    model_edges = [(l[1], l[3]) for l in doc["links"] if l[5] == "MODEL"]
+    cs_id = cs["id"]
+
+    upstreams = [n for n in doc["nodes"] if n.get("type") == spec["upstream_type"] and n.get("mode", 0) == 0]
+    if len(upstreams) != 1:
+        raise ValueError(f"{name}: expected unique active {spec['upstream_type']} upstream of {COND_SELECT_NODE_TYPE}")
+    up_id = upstreams[0]["id"]
+    if [src for src, dst in model_edges if dst == cs_id] != [up_id]:
+        raise ValueError(
+            f"{name}: {COND_SELECT_NODE_TYPE} id={cs_id} MODEL input must wire exclusively from {spec['upstream_type']} id={up_id}"
+        )
+    if [dst for src, dst in model_edges if src == up_id] != [cs_id]:
+        raise ValueError(
+            f"{name}: {spec['upstream_type']} id={up_id} MODEL output must wire exclusively to {COND_SELECT_NODE_TYPE} id={cs_id} (no bypass)"
+        )
+
+    consumers = [n for n in doc["nodes"] if n.get("type") in spec["consumer_types"] and n.get("mode", 0) == 0]
+    if not consumers:
+        raise ValueError(f"{name}: missing active MODEL consumers {spec['consumer_types']!r} downstream of {COND_SELECT_NODE_TYPE}")
+    for consumer in consumers:
+        cid = consumer["id"]
+        in_srcs = [src for src, dst in model_edges if dst == cid]
+        if in_srcs != [cs_id]:
+            raise ValueError(
+                f"{name}: {consumer['type']} id={cid} MODEL input must wire exclusively from {COND_SELECT_NODE_TYPE} id={cs_id} (no bypass), got {in_srcs!r}"
+            )
+
+    # Verify reference_pixels* wiring matches conditioning node visual reference sources in exact order (Stage 1 & Stage 2)
+    cs_in_by_name = {inp.get("name"): inp for inp in (cs.get("inputs") or [])}
+    wired_px_srcs = []
+    for slot_name in COND_SELECT_PIXEL_SLOTS:
+        inp = cs_in_by_name.get(slot_name)
+        if inp is None:
+            raise ValueError(f"{name}: {COND_SELECT_NODE_TYPE} missing input slot {slot_name!r}")
+        lid = inp.get("link")
+        if lid is not None:
+            src_id = links_by_id[lid][1]
+            src_node = nodes_by_id[src_id]
+            if src_node.get("type") != "LoadImage":
+                raise ValueError(
+                    f"{name}: {COND_SELECT_NODE_TYPE}.{slot_name} must wire from LoadImage, got {src_node.get('type')!r}"
+                )
+            wired_px_srcs.append(src_id)
+
+    for cond_type, slot_names in spec["cond_slots"]:
+        cond_nodes = [n for n in doc["nodes"] if n.get("type") == cond_type and n.get("mode", 0) == 0]
+        if not cond_nodes:
+            raise ValueError(f"{name}: missing active conditioning node {cond_type} for {COND_SELECT_NODE_TYPE} parity")
+        for cnode in cond_nodes:
+            cin_by_name = {inp.get("name"): inp for inp in (cnode.get("inputs") or [])}
+            cond_px_srcs = []
+            for sname in slot_names:
+                cinp = cin_by_name.get(sname)
+                if cinp is None or cinp.get("link") is None:
+                    raise ValueError(f"{name}: {cond_type} id={cnode['id']} missing wired visual reference slot {sname!r}")
+                cond_px_srcs.append(links_by_id[cinp["link"]][1])
+            if wired_px_srcs != cond_px_srcs:
+                raise ValueError(
+                    f"{name}: {COND_SELECT_NODE_TYPE} reference_pixels sources {wired_px_srcs!r} != "
+                    f"{cond_type} id={cnode['id']} visual reference sources {cond_px_srcs!r}"
+                )
+
+    _check_node_no_overlap(name, doc, cs)
+
+    note = next(n for n in doc["nodes"] if n.get("id") == 1 and n.get("type") == "MarkdownNote")
+    ntext = note["widgets_values"][0]
+    for tok in (
+        COND_SELECT_NODE_TYPE,
+        "Reference Condition Selection",
+        "参考条件精选",
+        f"`schedule = {expected_wvn['schedule']}`",
+    ):
+        if tok not in ntext:
+            raise ValueError(f"{name}: MarkdownNote id=1 missing {COND_SELECT_NODE_TYPE} guidance token {tok!r}")
+    if expected_wvn["dense_tail_steps"] > 0:
+        tail_tok = f"`dense_tail_steps = {expected_wvn['dense_tail_steps']}`"
+        if tail_tok not in ntext:
+            raise ValueError(f"{name}: MarkdownNote id=1 missing {COND_SELECT_NODE_TYPE} tail token {tail_tok!r}")
+    return cs
+
+
 def validate_workflow(name, raw_text, loader_schemas):
     """Validate one shipped example workflow JSON against all plugin contracts."""
     if not isinstance(raw_text, str):
@@ -2273,6 +2547,8 @@ def validate_workflow(name, raw_text, loader_schemas):
         _validate_moss_image(name, doc, loaders)
     elif name.startswith("QuantFunc-MiniMaxH3-"):
         _validate_minimax_h3(name, raw_text, doc, loaders)
+
+    _validate_cond_select(name, doc)
     return doc
 
 
@@ -2885,17 +3161,17 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             with self.subTest(case="lora_duplicate", wf=wf):
                 def mut_dup_lora(doc):
                     lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
-                    guider = next(n for n in doc["nodes"] if n["type"] == "BasicGuider")
-                    g_lid = guider["inputs"][0]["link"]
+                    cs = next(n for n in doc["nodes"] if n["type"] == COND_SELECT_NODE_TYPE)
+                    c_lid = cs["inputs"][0]["link"]
                     nid = doc["last_node_id"] + 1
                     lid = doc["last_link_id"] + 1
                     lora2 = copy.deepcopy(lora)
                     lora2["id"] = nid
                     lora2["inputs"][0]["link"] = lid
-                    lora2["outputs"][0]["links"] = [g_lid]
-                    lora["outputs"][0]["links"] = [lid if x == g_lid else x for x in lora["outputs"][0]["links"]]
+                    lora2["outputs"][0]["links"] = [c_lid]
+                    lora["outputs"][0]["links"] = [lid if x == c_lid else x for x in lora["outputs"][0]["links"]]
                     for l in doc["links"]:
-                        if l[0] == g_lid:
+                        if l[0] == c_lid:
                             l[1] = nid
                     doc["links"].append([lid, lora["id"], 0, nid, 0, "MODEL"])
                     doc["nodes"].append(lora2)
@@ -3065,10 +3341,10 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 with self.subTest(case="direct_bypass", wf=wf, cid=cid):
                     def mut_direct(doc, target_cid=cid):
                         loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")
-                        lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
+                        cs = next(n for n in doc["nodes"] if n["type"] == COND_SELECT_NODE_TYPE)
                         consumer = next(n for n in doc["nodes"] if n["id"] == target_cid)
                         lid = consumer["inputs"][0]["link"]
-                        lora["outputs"][0]["links"] = [x for x in lora["outputs"][0]["links"] if x != lid]
+                        cs["outputs"][0]["links"] = [x for x in cs["outputs"][0]["links"] if x != lid]
                         loader["outputs"][0]["links"].append(lid)
                         for l in doc["links"]:
                             if l[0] == lid:
@@ -3160,7 +3436,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
 
             with self.subTest(case="basic_sched_duplicate", wf=wf):
                 def mut_bs_dup(doc):
-                    lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
+                    cs = next(n for n in doc["nodes"] if n["type"] == COND_SELECT_NODE_TYPE)
                     bs = next(n for n in doc["nodes"] if n["type"] == "BasicScheduler")
                     nid = doc["last_node_id"] + 1
                     lid = doc["last_link_id"] + 1
@@ -3168,9 +3444,9 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     bs2["id"] = nid
                     bs2["inputs"] = [{"name": "model", "type": "MODEL", "link": lid}]
                     bs2["outputs"][0]["links"] = []
-                    lora["outputs"][0]["links"].append(lid)
+                    cs["outputs"][0]["links"].append(lid)
                     doc["nodes"].append(bs2)
-                    doc["links"].append([lid, lora["id"], 0, nid, 0, "MODEL"])
+                    doc["links"].append([lid, cs["id"], 0, nid, 0, "MODEL"])
                     doc["last_node_id"] = nid
                     doc["last_link_id"] = lid
 
@@ -3214,7 +3490,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             with self.subTest(case="basic_sched_model_wrong_src", wf=wf):
                 def mut_bs_model_wrong_src(doc):
                     bs = next(n for n in doc["nodes"] if n["type"] == "BasicScheduler")
-                    lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
+                    cs = next(n for n in doc["nodes"] if n["type"] == COND_SELECT_NODE_TYPE)
                     old_lid = bs["inputs"][0]["link"]
                     nid = doc["last_node_id"] + 1
                     lid = doc["last_link_id"] + 1
@@ -3234,7 +3510,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     doc["links"].append([lid, nid, 0, bs["id"], 0, "MODEL"])
                     doc["last_node_id"] = nid
                     doc["last_link_id"] = lid
-                    self.assertIn(old_lid, lora["outputs"][0]["links"])
+                    self.assertIn(old_lid, cs["outputs"][0]["links"])
 
                 with self.assertRaisesRegex(ValueError, "BasicScheduler.*MODEL input must wire exclusively"):
                     validate_workflow(wf, self._mutate_doc(wf, mut_bs_model_wrong_src), self.schemas)
@@ -3950,17 +4226,17 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             with self.subTest(case="lora_duplicate", wf=wf):
                 def mut_dup_lora(doc):
                     lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
-                    guider = next(n for n in doc["nodes"] if n["type"] == "BasicGuider")
-                    g_lid = guider["inputs"][0]["link"]
+                    cs = next(n for n in doc["nodes"] if n["type"] == COND_SELECT_NODE_TYPE)
+                    c_lid = cs["inputs"][0]["link"]
                     nid = doc["last_node_id"] + 1
                     lid = doc["last_link_id"] + 1
                     lora2 = copy.deepcopy(lora)
                     lora2["id"] = nid
                     lora2["inputs"][0]["link"] = lid
-                    lora2["outputs"][0]["links"] = [g_lid]
-                    lora["outputs"][0]["links"] = [lid if x == g_lid else x for x in lora["outputs"][0]["links"]]
+                    lora2["outputs"][0]["links"] = [c_lid]
+                    lora["outputs"][0]["links"] = [lid if x == c_lid else x for x in lora["outputs"][0]["links"]]
                     for l in doc["links"]:
-                        if l[0] == g_lid:
+                        if l[0] == c_lid:
                             l[1] = nid
                     doc["links"].append([lid, lora["id"], 0, nid, 0, "MODEL"])
                     doc["nodes"].append(lora2)
@@ -4019,10 +4295,10 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 with self.subTest(case="direct_bypass", wf=wf, cid=cid):
                     def mut_direct(doc, target_cid=cid):
                         loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")
-                        lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
+                        cs = next(n for n in doc["nodes"] if n["type"] == COND_SELECT_NODE_TYPE)
                         consumer = next(n for n in doc["nodes"] if n["id"] == target_cid)
                         lid = consumer["inputs"][0]["link"]
-                        lora["outputs"][0]["links"] = [x for x in lora["outputs"][0]["links"] if x != lid]
+                        cs["outputs"][0]["links"] = [x for x in cs["outputs"][0]["links"] if x != lid]
                         loader["outputs"][0]["links"].append(lid)
                         for l in doc["links"]:
                             if l[0] == lid:
@@ -4055,12 +4331,12 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             with self.subTest(case="indirect_loader_bypass", wf=wf):
                 def mut_indirect_loader(doc):
                     loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")
-                    lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
+                    cs = next(n for n in doc["nodes"] if n["type"] == COND_SELECT_NODE_TYPE)
                     guider = next(n for n in doc["nodes"] if n["type"] == "BasicGuider")
                     g_lid = guider["inputs"][0]["link"]
                     nid = doc["last_node_id"] + 1
                     lid = doc["last_link_id"] + 1
-                    lora["outputs"][0]["links"] = [x for x in lora["outputs"][0]["links"] if x != g_lid]
+                    cs["outputs"][0]["links"] = [x for x in cs["outputs"][0]["links"] if x != g_lid]
                     loader["outputs"][0]["links"].append(lid)
                     doc["nodes"].append({
                         "id": nid,
@@ -4082,12 +4358,12 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
 
             with self.subTest(case="indirect_after_lora", wf=wf):
                 def mut_indirect_after_lora(doc):
-                    lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
+                    cs = next(n for n in doc["nodes"] if n["type"] == COND_SELECT_NODE_TYPE)
                     guider = next(n for n in doc["nodes"] if n["type"] == "BasicGuider")
                     g_lid = guider["inputs"][0]["link"]
                     nid = doc["last_node_id"] + 1
                     lid = doc["last_link_id"] + 1
-                    lora["outputs"][0]["links"] = [lid if x == g_lid else x for x in lora["outputs"][0]["links"]]
+                    cs["outputs"][0]["links"] = [lid if x == g_lid else x for x in cs["outputs"][0]["links"]]
                     doc["nodes"].append({
                         "id": nid,
                         "type": "ModelSamplingAuraFlow",
@@ -4099,7 +4375,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     for l in doc["links"]:
                         if l[0] == g_lid:
                             l[1] = nid
-                    doc["links"].append([lid, lora["id"], 0, nid, 0, "MODEL"])
+                    doc["links"].append([lid, cs["id"], 0, nid, 0, "MODEL"])
                     doc["last_node_id"] = nid
                     doc["last_link_id"] = lid
 
@@ -4166,10 +4442,10 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         with self.subTest(case="flex_sched_bypass_lora_model_wire"):
             def mut_sched_direct_loader(doc):
                 loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")
-                lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
+                cs = next(n for n in doc["nodes"] if n["type"] == COND_SELECT_NODE_TYPE)
                 ms = next(n for n in doc["nodes"] if n["type"] == H3_FLEX_SCHEDULER_TYPE)
                 mlid = ms["inputs"][0]["link"]
-                lora["outputs"][0]["links"] = [x for x in lora["outputs"][0]["links"] if x != mlid]
+                cs["outputs"][0]["links"] = [x for x in cs["outputs"][0]["links"] if x != mlid]
                 loader["outputs"][0]["links"].append(mlid)
                 for l in doc["links"]:
                     if l[0] == mlid:
@@ -4199,7 +4475,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         with self.subTest(case="flex_sched_duplicate"):
             def mut_dup_ms(doc):
                 ms = next(n for n in doc["nodes"] if n["type"] == H3_FLEX_SCHEDULER_TYPE)
-                lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
+                cs = next(n for n in doc["nodes"] if n["type"] == COND_SELECT_NODE_TYPE)
                 sca = next(n for n in doc["nodes"] if n["type"] == "SamplerCustomAdvanced")
                 old_lid = next(inp["link"] for inp in sca["inputs"] if inp.get("name") == "sigmas")
                 nid = doc["last_node_id"] + 1
@@ -4210,13 +4486,13 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 m2["inputs"][0]["link"] = lid_mod
                 m2["outputs"][0]["links"] = [lid_sig]
                 doc["nodes"].append(m2)
-                lora["outputs"][0]["links"].append(lid_mod)
+                cs["outputs"][0]["links"].append(lid_mod)
                 for inp in sca["inputs"]:
                     if inp.get("name") == "sigmas":
                         inp["link"] = lid_sig
                 ms["outputs"][0]["links"] = [old_lid]
                 doc["links"].append([lid_sig, nid, 0, sca["id"], 3, "SIGMAS"])
-                doc["links"].append([lid_mod, lora["id"], 0, nid, 0, "MODEL"])
+                doc["links"].append([lid_mod, cs["id"], 0, nid, 0, "MODEL"])
                 nid2 = nid + 1
                 doc["nodes"].append({
                     "id": nid2,
@@ -5659,6 +5935,196 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             with self.subTest(wf=wf, case="note_wvn_desync"):
                 with self.assertRaisesRegex(ValueError, "out of sync"):
                     validate_workflow(wf, self._mutate_doc(wf, desync_note), self.schemas)
+
+    def test_mutation_cond_select_workflow_contracts_rejected(self):
+        # 1) All 7 T2I / unsupported workflows (Krea2, LTX25, MOSS-t2i, H3-Image-t2i, QI21-t2i*) MUST reject QuantFuncConditionSelect
+        excluded_wfs = sorted(EXPECTED_WORKFLOWS - set(COND_SELECT_WORKFLOW_SPECS))
+        self.assertEqual(len(excluded_wfs), 7)
+        self.assertEqual(len(COND_SELECT_WORKFLOW_SPECS), 13)
+        for wf in excluded_wfs:
+            with self.subTest(case="forbidden_on_excluded", wf=wf):
+                def mut_inject_cs(doc):
+                    src_node = next(
+                        n for n in doc["nodes"]
+                        if (n.get("type") or "").startswith("QuantFunc") and (n.get("type") or "").endswith("Loader")
+                    )
+                    nid = doc["last_node_id"] + 1
+                    lid = doc["last_link_id"] + 1
+                    src_node["outputs"][0]["links"].append(lid)
+                    doc["nodes"].append({
+                        "id": nid,
+                        "type": COND_SELECT_NODE_TYPE,
+                        "pos": [2000, -1000],
+                        "size": [320, 390],
+                        "mode": 0,
+                        "inputs": [{"name": "model", "type": "MODEL", "link": lid}],
+                        "outputs": [{"name": "MODEL", "type": "MODEL", "links": []}],
+                        "properties": {"Node name for S&R": COND_SELECT_NODE_TYPE},
+                        "widgets_values": list(COND_SELECT_IMAGE_WIDGETS),
+                    })
+                    doc["links"].append([lid, src_node["id"], 0, nid, 0, "MODEL"])
+                    doc["last_node_id"] = nid
+                    doc["last_link_id"] = lid
+
+                with self.assertRaisesRegex(ValueError, f"must not contain {COND_SELECT_NODE_TYPE}"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_inject_cs), self.schemas)
+
+        # 2) All 13 reference/edit/video workflows: delete / bypass / disconnect ref / wrong count / swap / widget drift / overlap / note
+        for wf, spec in sorted(COND_SELECT_WORKFLOW_SPECS.items()):
+            with self.subTest(case="delete_cs", wf=wf):
+                def mut_del_cs(doc, up_type=spec["upstream_type"]):
+                    cs = next(n for n in doc["nodes"] if n["type"] == COND_SELECT_NODE_TYPE)
+                    up = next(n for n in doc["nodes"] if n["type"] == up_type)
+                    out_lids = list(cs["outputs"][0]["links"])
+                    in_lids = {inp["link"] for inp in cs["inputs"] if inp.get("link") is not None}
+                    doc["nodes"] = [n for n in doc["nodes"] if n["id"] != cs["id"]]
+                    for n in doc["nodes"]:
+                        for out in n.get("outputs") or []:
+                            out["links"] = [x for x in (out.get("links") or []) if x not in in_lids]
+                    doc["links"] = [l for l in doc["links"] if l[0] not in in_lids]
+                    for l in doc["links"]:
+                        if l[0] in out_lids:
+                            l[1] = up["id"]
+                    up["outputs"][0]["links"] = out_lids
+
+                with self.assertRaisesRegex(ValueError, COND_SELECT_NODE_TYPE):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_del_cs), self.schemas)
+
+            with self.subTest(case="bypass_cs", wf=wf):
+                def mut_bypass_cs(doc):
+                    next(n for n in doc["nodes"] if n["type"] == COND_SELECT_NODE_TYPE)["mode"] = 4
+
+                with self.assertRaisesRegex(
+                    ValueError,
+                    f"(?:active.*{COND_SELECT_NODE_TYPE}|{COND_SELECT_NODE_TYPE}.*active|wire.*{COND_SELECT_NODE_TYPE})",
+                ):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_bypass_cs), self.schemas)
+
+            with self.subTest(case="disconnect_ref1", wf=wf):
+                def mut_unwire_ref1(doc):
+                    cs = next(n for n in doc["nodes"] if n["type"] == COND_SELECT_NODE_TYPE)
+                    inp = next(i for i in cs["inputs"] if i["name"] == "reference_pixels")
+                    old_lid = inp["link"]
+                    inp["link"] = None
+                    doc["links"] = [l for l in doc["links"] if l[0] != old_lid]
+                    for n in doc["nodes"]:
+                        for out in n.get("outputs") or []:
+                            out["links"] = [x for x in (out.get("links") or []) if x != old_lid]
+
+                with self.assertRaisesRegex(ValueError, "reference_pixels sources"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_unwire_ref1), self.schemas)
+
+            with self.subTest(case="extra_ref_slot_mismatch", wf=wf):
+                def mut_extra_ref(doc):
+                    cs = next(n for n in doc["nodes"] if n["type"] == COND_SELECT_NODE_TYPE)
+                    li = next(n for n in doc["nodes"] if n["type"] == "LoadImage")
+                    slot_idx = next(idx for idx, i in enumerate(cs["inputs"]) if i["name"] == "reference_pixels_3")
+                    lid = doc["last_link_id"] + 1
+                    cs["inputs"][slot_idx]["link"] = lid
+                    li["outputs"][0]["links"].append(lid)
+                    doc["links"].append([lid, li["id"], 0, cs["id"], slot_idx, "IMAGE"])
+                    doc["last_link_id"] = lid
+
+                with self.assertRaisesRegex(ValueError, "reference_pixels sources"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_extra_ref), self.schemas)
+
+            expected_ref_n = len(spec["cond_slots"][0][1])
+            if expected_ref_n == 2:
+                with self.subTest(case="disconnect_ref2", wf=wf):
+                    def mut_unwire_ref2(doc):
+                        cs = next(n for n in doc["nodes"] if n["type"] == COND_SELECT_NODE_TYPE)
+                        inp = next(i for i in cs["inputs"] if i["name"] == "reference_pixels_2")
+                        old_lid = inp["link"]
+                        inp["link"] = None
+                        doc["links"] = [l for l in doc["links"] if l[0] != old_lid]
+                        for n in doc["nodes"]:
+                            for out in n.get("outputs") or []:
+                                out["links"] = [x for x in (out.get("links") or []) if x != old_lid]
+
+                    with self.assertRaisesRegex(ValueError, "reference_pixels sources"):
+                        validate_workflow(wf, self._mutate_doc(wf, mut_unwire_ref2), self.schemas)
+
+                with self.subTest(case="swap_ref1_ref2_order", wf=wf):
+                    def mut_swap_refs(doc):
+                        cs = next(n for n in doc["nodes"] if n["type"] == COND_SELECT_NODE_TYPE)
+                        i1 = next(idx for idx, i in enumerate(cs["inputs"]) if i["name"] == "reference_pixels")
+                        i2 = next(idx for idx, i in enumerate(cs["inputs"]) if i["name"] == "reference_pixels_2")
+                        l1, l2 = cs["inputs"][i1]["link"], cs["inputs"][i2]["link"]
+                        cs["inputs"][i1]["link"], cs["inputs"][i2]["link"] = l2, l1
+                        for l in doc["links"]:
+                            if l[0] == l1:
+                                l[4] = i2
+                            elif l[0] == l2:
+                                l[4] = i1
+
+                    with self.assertRaisesRegex(ValueError, "reference_pixels sources"):
+                        validate_workflow(wf, self._mutate_doc(wf, mut_swap_refs), self.schemas)
+
+            with self.subTest(case="disable_cs_widget", wf=wf):
+                def mut_disable(doc):
+                    cs = next(n for n in doc["nodes"] if n["type"] == COND_SELECT_NODE_TYPE)
+                    cs["widgets_values"][0] = False
+                    cs["widgets_values_named"]["enabled"] = False
+
+                with self.assertRaisesRegex(ValueError, f"{COND_SELECT_NODE_TYPE}\\.enabled"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_disable), self.schemas)
+
+            with self.subTest(case="bad_tail_steps", wf=wf):
+                def mut_tail(doc):
+                    cs = next(n for n in doc["nodes"] if n["type"] == COND_SELECT_NODE_TYPE)
+                    bad_t = 3 if cs["widgets_values"][6] != 3 else 0
+                    cs["widgets_values"][6] = bad_t
+                    cs["widgets_values_named"]["dense_tail_steps"] = bad_t
+
+                with self.assertRaisesRegex(ValueError, f"{COND_SELECT_NODE_TYPE}\\.dense_tail_steps"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_tail), self.schemas)
+
+            with self.subTest(case="wvn_drift", wf=wf):
+                def mut_wvn(doc):
+                    cs = next(n for n in doc["nodes"] if n["type"] == COND_SELECT_NODE_TYPE)
+                    cs["widgets_values_named"]["provider"] = "custom_mask"
+
+                with self.assertRaisesRegex(ValueError, "widgets_values_named"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_wvn), self.schemas)
+
+            with self.subTest(case="cs_overlap", wf=wf):
+                def mut_overlap(doc):
+                    cs = next(n for n in doc["nodes"] if n["type"] == COND_SELECT_NODE_TYPE)
+                    other = next(n for n in doc["nodes"] if n["id"] != cs["id"] and (n.get("size") or [0, 0])[0] > 0)
+                    cs["pos"] = list(other["pos"])
+
+                with self.assertRaisesRegex(ValueError, "overlaps"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_overlap), self.schemas)
+
+            with self.subTest(case="strip_note_cs", wf=wf):
+                def mut_strip_note(doc):
+                    note = next(n for n in doc["nodes"] if n["id"] == 1)
+                    txt = note["widgets_values"][0].replace(COND_SELECT_NODE_TYPE, "REMOVED")
+                    note["widgets_values"][0] = txt
+                    if isinstance(note.get("widgets_values_named"), dict) and "text" in note["widgets_values_named"]:
+                        note["widgets_values_named"]["text"] = txt
+
+                with self.assertRaisesRegex(ValueError, "MarkdownNote"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_strip_note), self.schemas)
+
+        # 3) Double-sampling Stage 2 visual conditioning mismatch caught immediately
+        for ds_wf, s2_type, s2_drop_slot in (
+            ("QuantFunc-MiniMaxH3-fl2va-double-sampling.json", "QuantFuncH3ImageToVideoStage2", "last_frame"),
+            ("QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json", "QuantFuncH3ReferenceToVideoStage2", "ref_images.ref_image_1"),
+        ):
+            with self.subTest(case="stage2_ref_mismatch", wf=ds_wf):
+                def mut_s2_drop(doc, stype=s2_type, sslot=s2_drop_slot):
+                    s2 = next(n for n in doc["nodes"] if n["type"] == stype)
+                    inp = next(i for i in s2["inputs"] if i["name"] == sslot)
+                    old_lid = inp["link"]
+                    inp["link"] = None
+                    doc["links"] = [l for l in doc["links"] if l[0] != old_lid]
+                    for n in doc["nodes"]:
+                        for out in n.get("outputs") or []:
+                            out["links"] = [x for x in (out.get("links") or []) if x != old_lid]
+
+                with self.assertRaisesRegex(ValueError, f"{s2_type}.*missing wired visual reference slot"):
+                    validate_workflow(ds_wf, self._mutate_doc(ds_wf, mut_s2_drop), self.schemas)
 
 
 if __name__ == "__main__":

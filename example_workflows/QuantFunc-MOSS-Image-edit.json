@@ -1,6 +1,6 @@
 {
-  "last_node_id": 11,
-  "last_link_id": 13,
+  "last_node_id": 12,
+  "last_link_id": 15,
   "nodes": [
     {
       "id": 1,
@@ -20,10 +20,10 @@
       "outputs": [],
       "properties": {},
       "widgets_values": [
-        "## QuantFunc MOSS-Image (Reference Image Edit / 参考图编辑)\n\n### Usage (English)\n- **QuantFunc MOSS-Image Loader** replaces stock `Load Diffusion Model`: load `models/diffusion_models/moss_image_sft_int8_convrot.safetensors` (or `moss_image_sft_W4A8.safetensors`), `CLIPLoader` (`moss_image`, `models/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors`), and `VAELoader` (`models/vae/flux2-vae.safetensors`).\n- `LoadImage` feeds `TextEncodeMOSSImageEdit` (`images.image_1`); keep `edit_format` matched to your edit adapter (`ai-toolkit` or `Moss-Image-Edit`). Reference images are passed to both positive and negative conditioning.\n- Default settings: `1024x1024` via `EmptyFlux2LatentImage`, `20` steps, `CFG 3.0`, `res_multistep` / `simple`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, best speed/quality balance). Switch to `int8` or `fp16` when testing subtle detail or strong reference fidelity.\n- **`quality_enhance`**: OFF is faster; ON (enabled by default here) maintains full rendering quality across edit passes without reloading.\n- **`sparse_attn`**: keep `off` (default) at 1K resolution to preserve subject identity and edge sharpness; use `balanced` only for higher-resolution outputs.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc MOSS-Image Loader** 替换原生扩散模型加载器：将 `moss_image_sft_int8_convrot.safetensors`（或 `moss_image_sft_W4A8.safetensors`）放入 `models/diffusion_models`，`qwen3.5_9b_w4a8_gptq.safetensors` 放入 `models/text_encoders`（类型 `moss_image`），`flux2-vae.safetensors` 放入 `models/vae`。\n- `LoadImage` 连接至正/负条件 `TextEncodeMOSSImageEdit` 的 `images.image_1`；`edit_format` 保持与编辑训练格式一致（`ai-toolkit` 或 `Moss-Image-Edit`）。\n- 默认参数：`EmptyFlux2LatentImage` 设 `1024x1024`、`20` 步、`CFG 3.0`、`res_multistep` / `simple`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`，速度与画质均衡）；需要更高细节与一致性时可切换 **`int8`** 或 **`fp16`**。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以保证参考编辑细节质量，关闭可提速，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`** 以保护参考主体一致性；仅在更高分辨率下可尝试 **`balanced`**。"
+        "## QuantFunc MOSS-Image (Reference Image Edit / 参考图编辑)\n\n### Usage (English)\n- **QuantFunc MOSS-Image Loader** replaces stock `Load Diffusion Model`: load `models/diffusion_models/moss_image_sft_int8_convrot.safetensors` (or `moss_image_sft_W4A8.safetensors`), `CLIPLoader` (`moss_image`, `models/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors`), and `VAELoader` (`models/vae/flux2-vae.safetensors`).\n- `LoadImage` feeds `TextEncodeMOSSImageEdit` (`images.image_1`); keep `edit_format` matched to your edit adapter (`ai-toolkit` or `Moss-Image-Edit`). Reference images are passed to both positive and negative conditioning.\n- Default settings: `1024x1024` via `EmptyFlux2LatentImage`, `20` steps, `CFG 3.0`, `res_multistep` / `simple`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, best speed/quality balance). Switch to `int8` or `fp16` when testing subtle detail or strong reference fidelity.\n- **`quality_enhance`**: OFF is faster; ON (enabled by default here) maintains full rendering quality across edit passes without reloading.\n- **`sparse_attn`**: keep `off` (default) at 1K resolution to preserve subject identity and edge sharpness; use `balanced` only for higher-resolution outputs.\n\n---\n- **Reference Condition Selection (`QuantFuncConditionSelect`)**: Enabled by default (`mode = threshold`, `residual_threshold = 1.5`, `schedule = static`) to trim redundant reference regions for faster editing while keeping subject details. Toggle `enabled = OFF` for full reference conditioning.\n\n### 用法说明（中文）\n- **QuantFunc MOSS-Image Loader** 替换原生扩散模型加载器：将 `moss_image_sft_int8_convrot.safetensors`（或 `moss_image_sft_W4A8.safetensors`）放入 `models/diffusion_models`，`qwen3.5_9b_w4a8_gptq.safetensors` 放入 `models/text_encoders`（类型 `moss_image`），`flux2-vae.safetensors` 放入 `models/vae`。\n- `LoadImage` 连接至正/负条件 `TextEncodeMOSSImageEdit` 的 `images.image_1`；`edit_format` 保持与编辑训练格式一致（`ai-toolkit` 或 `Moss-Image-Edit`）。\n- 默认参数：`EmptyFlux2LatentImage` 设 `1024x1024`、`20` 步、`CFG 3.0`、`res_multistep` / `simple`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`，速度与画质均衡）；需要更高细节与一致性时可切换 **`int8`** 或 **`fp16`**。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以保证参考编辑细节质量，关闭可提速，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`** 以保护参考主体一致性；仅在更高分辨率下可尝试 **`balanced`**。\n- **参考条件精选**（`QuantFuncConditionSelect`）：默认已开启（`mode = threshold`、`residual_threshold = 1.5`、`schedule = static`），在保留主体关键细节的前提下精简冗余参考区域以提速；如需全量参考条件可将 `enabled` 设为关闭（`OFF`）。"
       ],
       "widgets_values_named": {
-        "text": "## QuantFunc MOSS-Image (Reference Image Edit / 参考图编辑)\n\n### Usage (English)\n- **QuantFunc MOSS-Image Loader** replaces stock `Load Diffusion Model`: load `models/diffusion_models/moss_image_sft_int8_convrot.safetensors` (or `moss_image_sft_W4A8.safetensors`), `CLIPLoader` (`moss_image`, `models/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors`), and `VAELoader` (`models/vae/flux2-vae.safetensors`).\n- `LoadImage` feeds `TextEncodeMOSSImageEdit` (`images.image_1`); keep `edit_format` matched to your edit adapter (`ai-toolkit` or `Moss-Image-Edit`). Reference images are passed to both positive and negative conditioning.\n- Default settings: `1024x1024` via `EmptyFlux2LatentImage`, `20` steps, `CFG 3.0`, `res_multistep` / `simple`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, best speed/quality balance). Switch to `int8` or `fp16` when testing subtle detail or strong reference fidelity.\n- **`quality_enhance`**: OFF is faster; ON (enabled by default here) maintains full rendering quality across edit passes without reloading.\n- **`sparse_attn`**: keep `off` (default) at 1K resolution to preserve subject identity and edge sharpness; use `balanced` only for higher-resolution outputs.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc MOSS-Image Loader** 替换原生扩散模型加载器：将 `moss_image_sft_int8_convrot.safetensors`（或 `moss_image_sft_W4A8.safetensors`）放入 `models/diffusion_models`，`qwen3.5_9b_w4a8_gptq.safetensors` 放入 `models/text_encoders`（类型 `moss_image`），`flux2-vae.safetensors` 放入 `models/vae`。\n- `LoadImage` 连接至正/负条件 `TextEncodeMOSSImageEdit` 的 `images.image_1`；`edit_format` 保持与编辑训练格式一致（`ai-toolkit` 或 `Moss-Image-Edit`）。\n- 默认参数：`EmptyFlux2LatentImage` 设 `1024x1024`、`20` 步、`CFG 3.0`、`res_multistep` / `simple`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`，速度与画质均衡）；需要更高细节与一致性时可切换 **`int8`** 或 **`fp16`**。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以保证参考编辑细节质量，关闭可提速，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`** 以保护参考主体一致性；仅在更高分辨率下可尝试 **`balanced`**。"
+        "text": "## QuantFunc MOSS-Image (Reference Image Edit / 参考图编辑)\n\n### Usage (English)\n- **QuantFunc MOSS-Image Loader** replaces stock `Load Diffusion Model`: load `models/diffusion_models/moss_image_sft_int8_convrot.safetensors` (or `moss_image_sft_W4A8.safetensors`), `CLIPLoader` (`moss_image`, `models/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors`), and `VAELoader` (`models/vae/flux2-vae.safetensors`).\n- `LoadImage` feeds `TextEncodeMOSSImageEdit` (`images.image_1`); keep `edit_format` matched to your edit adapter (`ai-toolkit` or `Moss-Image-Edit`). Reference images are passed to both positive and negative conditioning.\n- Default settings: `1024x1024` via `EmptyFlux2LatentImage`, `20` steps, `CFG 3.0`, `res_multistep` / `simple`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, best speed/quality balance). Switch to `int8` or `fp16` when testing subtle detail or strong reference fidelity.\n- **`quality_enhance`**: OFF is faster; ON (enabled by default here) maintains full rendering quality across edit passes without reloading.\n- **`sparse_attn`**: keep `off` (default) at 1K resolution to preserve subject identity and edge sharpness; use `balanced` only for higher-resolution outputs.\n\n---\n- **Reference Condition Selection (`QuantFuncConditionSelect`)**: Enabled by default (`mode = threshold`, `residual_threshold = 1.5`, `schedule = static`) to trim redundant reference regions for faster editing while keeping subject details. Toggle `enabled = OFF` for full reference conditioning.\n\n### 用法说明（中文）\n- **QuantFunc MOSS-Image Loader** 替换原生扩散模型加载器：将 `moss_image_sft_int8_convrot.safetensors`（或 `moss_image_sft_W4A8.safetensors`）放入 `models/diffusion_models`，`qwen3.5_9b_w4a8_gptq.safetensors` 放入 `models/text_encoders`（类型 `moss_image`），`flux2-vae.safetensors` 放入 `models/vae`。\n- `LoadImage` 连接至正/负条件 `TextEncodeMOSSImageEdit` 的 `images.image_1`；`edit_format` 保持与编辑训练格式一致（`ai-toolkit` 或 `Moss-Image-Edit`）。\n- 默认参数：`EmptyFlux2LatentImage` 设 `1024x1024`、`20` 步、`CFG 3.0`、`res_multistep` / `simple`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`，速度与画质均衡）；需要更高细节与一致性时可切换 **`int8`** 或 **`fp16`**。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以保证参考编辑细节质量，关闭可提速，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`** 以保护参考主体一致性；仅在更高分辨率下可尝试 **`balanced`**。\n- **参考条件精选**（`QuantFuncConditionSelect`）：默认已开启（`mode = threshold`、`residual_threshold = 1.5`、`schedule = static`），在保留主体关键细节的前提下精简冗余参考区域以提速；如需全量参考条件可将 `enabled` 设为关闭（`OFF`）。"
       }
     },
     {
@@ -46,7 +46,7 @@
           "name": "MODEL",
           "type": "MODEL",
           "links": [
-            1
+            14
           ],
           "slot_index": 0
         }
@@ -176,7 +176,8 @@
           "type": "IMAGE",
           "links": [
             6,
-            7
+            7,
+            15
           ],
           "slot_index": 0
         },
@@ -465,12 +466,117 @@
       "widgets_values": [
         "QuantFunc_MOSS_Image_edit"
       ]
+    },
+    {
+      "id": 12,
+      "type": "QuantFuncConditionSelect",
+      "pos": [
+        570,
+        -450
+      ],
+      "size": [
+        320,
+        390
+      ],
+      "flags": {},
+      "order": 11,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 14
+        },
+        {
+          "name": "reference_pixels",
+          "type": "IMAGE",
+          "shape": 7,
+          "link": 15
+        },
+        {
+          "name": "custom_keep_mask",
+          "type": "MASK",
+          "shape": 7,
+          "link": null
+        },
+        {
+          "name": "reference_pixels_2",
+          "type": "IMAGE",
+          "shape": 7,
+          "link": null
+        },
+        {
+          "name": "reference_pixels_3",
+          "type": "IMAGE",
+          "shape": 7,
+          "link": null
+        },
+        {
+          "name": "reference_pixels_4",
+          "type": "IMAGE",
+          "shape": 7,
+          "link": null
+        },
+        {
+          "name": "custom_keep_mask_2",
+          "type": "MASK",
+          "shape": 7,
+          "link": null
+        },
+        {
+          "name": "custom_keep_mask_3",
+          "type": "MASK",
+          "shape": 7,
+          "link": null
+        },
+        {
+          "name": "custom_keep_mask_4",
+          "type": "MASK",
+          "shape": 7,
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            1
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "QuantFuncConditionSelect"
+      },
+      "widgets_values": [
+        true,
+        "threshold",
+        0.7,
+        1.5,
+        5.0,
+        "static",
+        0,
+        false,
+        "native_mb"
+      ],
+      "widgets_values_named": {
+        "enabled": true,
+        "mode": "threshold",
+        "target_drop_ratio": 0.7,
+        "residual_threshold": 1.5,
+        "motion_threshold": 5.0,
+        "schedule": "static",
+        "dense_tail_steps": 0,
+        "select_vlm_vision": false,
+        "provider": "native_mb"
+      }
     }
   ],
   "links": [
     [
       1,
-      2,
+      12,
       0,
       9,
       0,
@@ -570,6 +676,22 @@
       0,
       11,
       0,
+      "IMAGE"
+    ],
+    [
+      14,
+      2,
+      0,
+      12,
+      0,
+      "MODEL"
+    ],
+    [
+      15,
+      5,
+      0,
+      12,
+      1,
       "IMAGE"
     ]
   ],
