@@ -53,12 +53,12 @@ ComfyUI/
 |-------------|---------|
 | **GPU** | NVIDIA, on an x86_64 host. Linux and Windows: consumer compute capability 7.5 / 8.6 / 8.9 / 12.0 (RTX 20/30/40/50, T4, A10/A40, L4/L40, RTX PRO 6000 Blackwell). Not published: server SM 8.0/9.0/10.0/10.3, embedded 8.7/11.0/12.1, and Grace (aarch64) systems |
 | **VRAM** | 6 GB+ (low-VRAM GPUs stream blocks automatically; `pinned_memory` ON speeds up streaming when system RAM is plentiful) |
-| **Driver** | NVIDIA ≥ 575 (CUDA 12 engine) or ≥ 580 (CUDA 13 engine) |
+| **Driver** | NVIDIA ≥ 575 (CUDA 12 engine) or ≥ 580 (CUDA 13 engine; SM120 native 4-bit acceleration requires R615+/R620+) |
 | **CUDA Runtime** | PyTorch built for CUDA 12.6 or newer (CUDA 12 engine) or CUDA 13.0 or newer (CUDA 13 engine); the engine matches PyTorch's CUDA major |
 | **cuDNN** | 9.x |
 | **OS** | Linux (glibc 2.31+) or Windows 10/11 |
 | **Python** | 3.9+ (ComfyUI's embedded Python) |
-| **Engine build** (0.0.25, Linux & Windows) | CUDA 13.0 (CUDA 13 engine) and CUDA 12.9 (CUDA 12 engine); OpenSSL / curl linked statically |
+| **Engine build** (0.0.26, Linux & Windows) | CUDA 13.0 / 13.2.86 (CUDA 13 engine; SM120 built with NVCC 13.2.86) and CUDA 12.9 (CUDA 12 engine); OpenSSL / curl linked statically |
 
 ### 2.4 Runtime Dependencies
 

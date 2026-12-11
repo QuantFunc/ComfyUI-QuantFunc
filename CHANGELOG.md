@@ -5,6 +5,22 @@ All notable changes to `ComfyUI-QuantFunc` are documented in this file.
 
 ---
 
+## [0.0.20] - 2026-12-11 (Engine 0.0.26)
+
+### English
+- **Engine `0.0.26` Unified Upgrade:** Faster multi-SM kernels, parallel cold loading with ComfyUI progress bar and HDD rotational prefetch guard, universal `>=90%` VRAM utilization across 6–24 GB GPUs with zero OOM, Windows warm-start WDDM margin and `POST /free` orphan VRAM reclaim, and native support for high-rank `>512` LoRAs (such as Pika 4-step fused `rank=768` LoRAs).
+- **One-Switch Reference Acceleration (`refs_speedup`) & `QuantFuncConditionSelect`:** Added loader `refs_speedup` across `MiniMax-H3`, `MiniMax-H3-Image`, `Qwen-Image-2.1`, and `MOSS-Image` (exact wiring-order auto-binding, stage/step-aware adaptive dense tail, GPU-accelerated `native_mb` with bounded LRU cache), plus standalone `QuantFuncConditionSelect` (1–16 dynamic auto-growing reference slots overriding the loader switch when connected).
+- **4-Step MiniMax-H3 Workflows (`1+3`) & `qf_layout=6` Migration:** Renamed the 4-step MiniMax-H3 workflows (`QuantFunc-MiniMaxH3-{fl2va,ref2va}-4step{,-double-sampling}.json`) with `1+3` low-res 1-step double sampling and enabled `refs_speedup=True` across all 13 reference-conditioned workflows (`qf_layout=6` seamless migration).
+- **Compatibility:** Engine `0.0.26` ships hardened Linux (Ubuntu 22.04+ `cu12`/`cu13`) and Windows (`cu12`/`cu13`) binaries for SM75/SM86/SM89/SM120 (SM120 built with NVCC 13.2.86 for native 4-bit execution on R615+/R620+ drivers); backward compatible with Plugin `0.0.08`–`0.0.20` and SDK `0.0.08`+.
+
+### 简体中文
+- **Engine `0.0.26` 全面升级：** 进一步提升全多 SM 核函数速度，新增带 ComfyUI 进度条与机械硬盘（HDD）旋转盘预读保护的并行冷加载，实现 6–24 GB 全系列显卡 `>=90%` 显存利用率与零 OOM，补齐 Windows 热启动 WDDM 安全余量保护与 `POST /free` 孤立显存回收，并原生支持 `>512` 高秩 LoRA（如 Pika 4 步融合 `rank=768` LoRA）。
+- **加载器一键参考加速（`refs_speedup`）与 `QuantFuncConditionSelect`：** 为 `MiniMax-H3`、`MiniMax-H3-Image`、`Qwen-Image-2.1` 与 `MOSS-Image` 加载器新增 `refs_speedup` 一键参考条件加速开关（按参考连线顺序精确自动绑定、阶段与步数自适应稠密尾步、带有限容量 LRU 缓存的 GPU 加速 `native_mb`），并提供独立 `QuantFuncConditionSelect` 节点（1–16 动态自增长参考槽位，串联后自动覆盖加载器开关）。
+- **4 步 MiniMax-H3 工作流（`1+3`）与 `qf_layout=6` 无缝迁移：** 4 步 MiniMax-H3 示例工作流更名为 `QuantFunc-MiniMaxH3-{fl2va,ref2va}-4step{,-double-sampling}.json`（双采升级为低分 1 步 + 高分 3 步），全部 13 份参考条件工作流默认开启 `refs_speedup=True` 并支持 `qf_layout=6` 无感迁移。
+- **兼容性：** Engine `0.0.26` 提供加固版 Linux（Ubuntu 22.04+ `cu12`/`cu13`）与 Windows（`cu12`/`cu13`）双平台二进制，覆盖 SM75/SM86/SM89/SM120（SM120 基于 NVCC 13.2.86 构建，在 R615+/R620+ 驱动上支持原生 4-bit 加速）；持续兼容 Plugin `0.0.08`–`0.0.20` 与 SDK `0.0.08`+。
+
+---
+
 ## [0.0.19] - 2026-12-09 (Engine 0.0.25)
 
 ### English

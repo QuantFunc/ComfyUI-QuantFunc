@@ -439,24 +439,16 @@
 
 ## 近期更新与致谢
 
-### Engine 0.0.25 · Plugin 0.0.19
+### Engine 0.0.26 · Plugin 0.0.20
 
-- **MiniMax-H3 示例工作流全量切官方 `INT8 ConvRot` + 非 6 步接入 LightX2V 4 步 LoRA（`0.0.19`）：** 全部 8 份 MiniMax-H3 视频示例工作流底模统一切换为 `Comfy-Org/MiniMax-H3` 官方 `INT8 ConvRot`（100% 离线免 API Key），4 份非 6 步工作流默认通过 `QuantFuncNativeLoRA` 挂载 LightX2V 4 步 768p ComfyUI LoRA 并统一为 4 步（双采 `2+2` 步、`res_multistep`、`block_cache=0.0`），持续启用 `QuantFunc Fast VAE` 与 `pinned_memory=False`；直接复用 Engine `0.0.25` 无需重下。
-
-- **全系默认关闭 `pinned_memory` 与工作流文档更新（`0.0.18`）：** 全部 6 个模型加载器（含 `QuantFuncLTXLoader`）及全部 20 份示例工作流统一默认关闭 `pinned_memory`（`False`）；全部 10 份 MiniMax 工作流持续启用 `QuantFunc Fast VAE`（`QuantFuncH3VAE`），视频默认权重保留 `minimax_h3_video_vae_int8_convrot.safetensors` 并补注可选轻量 `minimax-h3-fast-vae-int8.safetensors`，同时包含 `QF_AUTO_UPDATE=0` 离线控制与文档规范化；直接复用 Engine `0.0.25` 无需重下。
-- **独立 `INT8 ConvRot` 权重诊断与转换工具（`0.0.17`）：** 新增 [`scripts/qf_checkpoint_convert.py`](scripts/qf_checkpoint_convert.py)（[使用指南](docs/checkpoint-convert.md)），支持零 `torch` 1 ms `--inspect` 头部诊断、全部 8 大模型家族 BF16/FP16/FP32/FP8 浮点及量化权重转换、社区非标 `INT8` 方言无损重打包或补旋转规范化、`--verify` 双路径校验与原子写盘；直接复用 Engine `0.0.25` 无需重下。
-- **VAE 极速按需加载（`0.0.16`）：** `QuantFunc Fast VAE` 支持按需加载（解码前 **`0 B`** 显存、二次热复用约 **`11–16 ms`**），参考图编码按需读权重更省 CPU 内存，多轮生成卸载后显存完整归零且重载完全一致，并默认关闭 `pinned_memory`（`False`）；直接复用 Engine `0.0.25` 无需重下。
-
-- **VAE 节点命名优化（`0.0.15`）：** 将 `QuantFuncH3VAE` 显示名调整为 **`QuantFunc Fast VAE`**（内部节点 ID 不变，100% 兼容既有工作流），8 个 MiniMax-H3 视频工作流标题同步为 `QuantFunc Fast VAE (video)`。更新插件后请重启 ComfyUI；`MiniMax-H3-Image` / `MOSS-Image` 工作流需配合较新版官方 ComfyUI（如 `v0.47.0`+）。
-- **新增两大图像模型（`100% 离线、无需 API Key`）：** 原生支持 **MOSS-Image** 与 **MiniMax-H3-Image**（`INT8 ConvRot` / `A8W4`），配套提供 `t2i` 与 `edit` 示例工作流。
-- **MiniMax-H3 视频与图像 VAE 全面提速降显存（`QuantFunc Fast VAE`）：** 简洁单下拉框样式并接入全部 10 个 MiniMax 工作流（音频 VAE 保持原生 `VAELoader`）：轻量视频 VAE 解码提速最高 **`6.24×`**（对比分块 PyTorch **`3.18×–7.14×`**，`52.47–54.83 dB` PSNR）；标准视频 VAE 提速 **`1.07×–1.33×`** 且峰值显存降低 **`1.95×–2.15×`**（对比分块 PyTorch 提速 **`3.19×–6.93×`**、显存降低 **`2.7×–3.4×`**，`52.72–55.75 dB` PSNR）；图像 VAE 保持 **`54.77–71.5 dB`** 高保真画质且峰值显存降低 **`14.4%–19.0%`**，卸载后显存彻底释放。
-- **6 GB+ 低显存稳跑与稳定性提升：** `11/11` 全系模型（含 20 GB MiniMax-H3 + `1.87 GiB` LoRA）在 **`5.5 GiB`** 可用显存下实测零 OOM（LoRA 场景最高省 **`4,207 MiB`** 且画质零损）；连续多次生成完整回收显存，中途取消响应约 **`0.27 s`**。
-- **端到端无损提速：** Windows RTX 5060 Ti 8 GB 对比 `0.0.24` 实测：MiniMax-H3 `A8W4` **`1.83×`（耗时 `−45.3%`）**、LTX-2.5 `INT8` **`1.21×`（`−17.1%`）**、MiniMax-H3 Flex 6 步 640p 124 帧 **`1.13×`（`−11.7%`）**、Qwen-Image-2.1 `INT8` **`1.12×`（`−10.9%`）**。
-- **音频质量显著提升：** 默认 `auto` / 4-bit 模式下 LTX-2.5 4 秒人声误差分别降低 **`65.6%`**（SM89）、**`30.1%`**（SM120）、**`28.7%`**（SM75），生成速度基本持平。
-- **向后兼容：** 持续兼容 Plugin `0.0.08`–`0.0.19` 与 SDK `0.0.08`+。
+- **Engine `0.0.26` 全面升级：** 进一步提升全多 SM 核函数速度，新增带 ComfyUI 进度条与机械硬盘（HDD）旋转盘预读保护的并行冷加载，实现 6–24 GB 全系列显卡 `>=90%` 显存利用率与零 OOM，补齐 Windows 热启动 WDDM 安全余量保护与 `POST /free` 孤立显存回收，并原生支持 `>512` 高秩 LoRA（如 Pika 4 步融合 `rank=768` LoRA）。
+- **加载器一键参考加速（`refs_speedup`）与 `QuantFuncConditionSelect`：** 为 `MiniMax-H3`、`MiniMax-H3-Image`、`Qwen-Image-2.1` 与 `MOSS-Image` 加载器新增 `refs_speedup` 一键参考条件加速开关（按参考连线顺序精确自动绑定、阶段与步数自适应稠密尾步、带有限容量 LRU 缓存的 GPU 加速 `native_mb`），并提供独立 `QuantFuncConditionSelect` 节点（1–16 动态自增长参考槽位，串联后自动覆盖加载器开关）。
+- **4 步 MiniMax-H3 工作流（`1+3`）与 `qf_layout=6` 无缝迁移：** 4 步 MiniMax-H3 示例工作流更名为 `QuantFunc-MiniMaxH3-{fl2va,ref2va}-4step{,-double-sampling}.json`（双采升级为低分 1 步 + 高分 3 步），全部 13 份参考条件工作流默认开启 `refs_speedup=True` 并支持 `qf_layout=6` 无感迁移。
+- **向后兼容：** Engine `0.0.26` 提供加固版 Linux（Ubuntu 22.04+ `cu12`/`cu13`）与 Windows（`cu12`/`cu13`）双平台二进制，覆盖 SM75/SM86/SM89/SM120（SM120 基于 NVCC 13.2.86 构建，在 R615+/R620+ 驱动上支持原生 4-bit 加速）；持续兼容 Plugin `0.0.08`–`0.0.20` 与 SDK `0.0.08`+。
 
 <details><summary>历史版本与第三方致谢（详见 CHANGELOG.md）</summary>
   <ul>
+    <li><strong>Engine 0.0.25 · Plugin 0.0.14–0.0.19：</strong> 全部 8 份 MiniMax-H3 视频示例工作流切换官方 <code>INT8 ConvRot</code> 并为 4 份非 6 步工作流接入 LightX2V 4 步 LoRA（<code>0.0.19</code>）；全系默认关闭 <code>pinned_memory</code> 与 <code>QF_AUTO_UPDATE=0</code> 离线控制（<code>0.0.18</code>）；新增独立转换工具 <code>scripts/qf_checkpoint_convert.py</code>（<code>0.0.17</code>）；极速按需加载 <code>QuantFunc Fast VAE</code>（<code>QuantFuncH3VAE</code>，<code>0.0.15</code>–<code>0.0.16</code>）；新增 <strong>MOSS-Image</strong> 与 <strong>MiniMax-H3-Image</strong>、<code>11/11</code> 全模型 <code>5.5 GiB</code> 零 OOM、Windows RTX 5060 Ti 提速最高 <strong>1.83×</strong> 及 LTX-2.5 音频优化（<code>0.0.14</code>）。</li>
     <li><strong>Engine 0.0.24 · Plugin 0.0.13：</strong> 四代 GPU 原生支持 ComfyUI 官方 <code>INT8 ConvRot</code>、<code>A8W4</code>（混合与非对称）与 SM120 <code>NVFP4</code>，覆盖全部 4 大模型系列（端到端 <strong>1.09×–4.26×</strong>、最高省 <strong>11.0 GiB</strong> 显存、<strong>17/17 GEMM</strong>、<strong>48/48 注意力</strong>），<strong>全程 100% 离线、无需 API Key</strong>；通过 <strong>6 GB+ 低显存流式实测</strong>（<code>2.19–3.61 GiB</code> 覆盖 Qwen-Image-2.1 / Krea-2 / LTX-2.5 22B AV）；向后兼容 Plugin <code>0.0.08</code>–<code>0.0.12</code> 与 SDK <code>0.0.08</code>。</li>
     <li><strong>Engine 0.0.23 · Plugin 0.0.12：</strong> 内置 <code>QuantFuncH3LatentUpscale</code> 纯潜空间神经超分（<code>LBH 2D v1</code> + <code>two_stage_sharp</code>）、解码后自动清晰度增强与更高精度的时间步条件计算。</li>
     <li><strong>Plugin 0.0.11：</strong> 全部视频工作流接入 <code>QuantFuncVideoResolution</code> 与 <code>QuantFuncH3FlexScheduler</code>。</li>
