@@ -373,12 +373,12 @@
   </thead>
   <tbody>
     <tr>
-      <td align="left"><a href="example_workflows/QuantFunc-MiniMaxH3-fl2va.json">FL2VA</a> / <a href="example_workflows/QuantFunc-MiniMaxH3-ref2va.json">Ref2VA</a></td>
+      <td align="left"><a href="example_workflows/QuantFunc-MiniMaxH3-fl2va-4step.json">FL2VA · 4 步</a> / <a href="example_workflows/QuantFunc-MiniMaxH3-ref2va-4step.json">Ref2VA · 4 步</a></td>
       <td align="left">4 步单采（官方 <code>INT8 ConvRot</code> + LightX2V 4 步 LoRA，<code>res_multistep</code> + <code>BasicScheduler</code>，推荐 <code><= 480p</code> 或方形/<code>4:3</code>/<code>3:2</code>，默认 <code>640×640</code>）</td>
     </tr>
     <tr>
-      <td align="left"><a href="example_workflows/QuantFunc-MiniMaxH3-fl2va-double-sampling.json">FL2VA · 双采</a> / <a href="example_workflows/QuantFunc-MiniMaxH3-ref2va-double-sampling.json">Ref2VA · 双采</a></td>
-      <td align="left">2+2 两阶段纯潜空间双采（官方 <code>INT8 ConvRot</code> + LightX2V 4 步 LoRA，<code>res_multistep</code> + <code>BasicScheduler</code>，<code>768p 16:9</code>：<code>QuantFuncH3LatentUpscale</code> <code>2.0x</code>/<code>1.5x</code> 神经超分）</td>
+      <td align="left"><a href="example_workflows/QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json">FL2VA · 4 步双采</a> / <a href="example_workflows/QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json">Ref2VA · 4 步双采</a></td>
+      <td align="left">1+3 两阶段纯潜空间双采（官方 <code>INT8 ConvRot</code> + LightX2V 4 步 LoRA，<code>res_multistep</code> + <code>BasicScheduler</code>，<code>768p 16:9</code>：低分 Stage 1 跑 1 步、<code>QuantFuncH3LatentUpscale</code> <code>2.0x</code>/<code>1.5x</code> 神经超分、高分 Stage 2 跑 3 步）</td>
     </tr>
     <tr>
       <td align="left"><a href="example_workflows/QuantFunc-MiniMaxH3-fl2va-flex-6step.json">FL2VA · Flex 6 步</a> / <a href="example_workflows/QuantFunc-MiniMaxH3-ref2va-flex-6step.json">Ref2VA · Flex 6 步</a></td>
@@ -396,6 +396,8 @@
 **高速 MiniMax-H3 视频与图像 VAE：** 全部 10 个 MiniMax 工作流均已接入 **QuantFunc Fast VAE**（`QuantFuncH3VAE`，对齐官方 `VAELoader` 简洁单下拉框样式，自动加速 MiniMax-H3 视频与图像 VAE）；音频 VAE 保持原生 `VAELoader`。
 
 > **调优提示：** `quality_enhance` 默认开启（**建议文戏关闭提速、武戏开启保细节**）；追求极限画质可将 `attention_backend` 调为 `int8`/`fp16`、`sparse_attn` 调为 `quality`/`off`，并关闭 `block_cache`/`step_cache`（`0`）。
+
+**参考条件加速（`refs_speedup`）：** 4 款支持参考条件加速的加载器（`MiniMax-H3`、`MiniMax-H3-Image`、`Qwen-Image-2.1`、`MOSS-Image`）默认 `refs_speedup = False`，而仓库内置全部 13 份参考/编辑/视频示例工作流默认开启 `refs_speedup = True`，按参考连线顺序自动提速（MiniMax-H3 4 步尾步恢复全量参考，Flex 6 步最后 2 步恢复全量参考）；需要自定义蒙版或手动调参时，可串联可选的独立 `QuantFuncConditionSelect` 节点完全接管。
 
 ---
 

@@ -355,6 +355,7 @@ class QFH3ImageModel(qfmp.QFImageSessionModel, _H3_IMAGE_BASE):
         }
         self._kf_keep = []
         conds = []
+        visual_orig_latents = []
         refs = self._bound_payload.get("refs") or []
         self._bound_ref_count = len(refs)
         for ref in refs:
@@ -364,6 +365,7 @@ class QFH3ImageModel(qfmp.QFImageSessionModel, _H3_IMAGE_BASE):
             lat = ref.get("latent")
             if lat is None or getattr(lat, "ndim", 0) != _VIDEO_LATENT_NDIM:
                 raise RuntimeError("qf_native minimax_h3_image: image ref lacks a 5-D latent")
+            visual_orig_latents.append(lat)
             if not lat.is_cuda and x_group.is_cuda:
                 lat = lat.to(x_group.device)
             lat = lat.contiguous()
@@ -393,6 +395,7 @@ class QFH3ImageModel(qfmp.QFImageSessionModel, _H3_IMAGE_BASE):
                 f"[qf_native] minimax_h3_image: skipping text_keep_plan because positive and negative "
                 f"prompt lengths differ ({mn} != {mx})."
             ),
+            visual_orig_latents=visual_orig_latents,
         )
 
         session = self._open_native_session(

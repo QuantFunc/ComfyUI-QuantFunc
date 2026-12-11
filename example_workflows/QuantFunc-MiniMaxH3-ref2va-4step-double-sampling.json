@@ -1,15 +1,15 @@
 {
-  "id": "fbc04cb5-4f11-404a-bb13-4e0549856e49",
+  "id": "88df3e97-1da7-4822-b84d-3854ee30e7bc",
   "revision": 0,
-  "last_node_id": 35,
-  "last_link_id": 51,
+  "last_node_id": 34,
+  "last_link_id": 50,
   "nodes": [
     {
       "id": 1,
       "type": "MarkdownNote",
       "pos": [
-        2.090650565524072,
-        -224.74424673874876
+        0,
+        0
       ],
       "size": [
         520,
@@ -22,10 +22,10 @@
       "outputs": [],
       "properties": {},
       "widgets_values": [
-        "## QuantFunc MiniMax-H3 — FL2VA Double Sampling (首尾帧音视频·双采)\n\n### Usage (English)\nQuantFunc runs the H3 transformer with the LightX2V 4-step LoRA, Video VAE (`QuantFuncH3VAE`, automatic native C++ acceleration), and joint video/audio sampling. CLIPLoader (type minimax), the audio VAE (`VAELoader`), `BasicScheduler`, and `KSamplerSelect` are stock ComfyUI; Stage 2 uses the QuantFunc conditioning reuse node.\n\n- Transformer: `minimax_h3_fl2va_pruned_int8_convrot.safetensors` (official `INT8 ConvRot` from [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3), 100% offline with no API key required; QuantFunc INT4 weights are also optionally supported for lower VRAM), in `models/diffusion_models`.\n- LoRA: `minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors` (`QuantFuncNativeLoRA`, strength 1.0, active, from [lightx2v/Minimax-h3-Turbo](https://huggingface.co/lightx2v/Minimax-h3-Turbo)), in `models/loras`. The `v1.0`/`v0.1` 4-step ComfyUI LoRAs from `Comfy-Org/MiniMax-H3` are also drop-in compatible.\n- **Latent upscaler (download & placement):** Download [`minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors`](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler/resolve/main/minimax_h3_latent_upscaler_2d_conv_v1/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors) (Apache-2.0, from [LBH-123-AI on Hugging Face](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler)) and place it in `ComfyUI/models/latent_upscale_models/`, then select it in the `QuantFunc MiniMax-H3 Latent Upscale` node's `upscale_model` dropdown (or set `upscale_model` to `none` to fall back to `nearest-exact` interpolation).\n- Text encoder: `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`. Video VAE: `minimax_h3_video_vae_int8_convrot.safetensors`. Audio VAE: `minimax_h3_audio_vae_fp32.safetensors`, from [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3).\n- **Optional lightweight video VAE:** `QuantFunc Fast VAE (video)` (`QuantFuncH3VAE`) also supports `minimax-h3-fast-vae-int8.safetensors` (downloadable from [QuantFunc/Minimax-H3-Quantfunc-4bit](https://modelscope.cn/models/QuantFunc/Minimax-H3-Quantfunc-4bit)).\n- Saved canvas: 672x384 -> 1344x768, 124 frames (`QuantFunc Video Resolution`: `768p`, `16:9 (Widescreen)`, `upscale_ratio 2.0`, `upscale_method nearest-exact`; Stage 1 runs 2 steps at 672x384; `QuantFuncH3LatentUpscale` pure-latent `2.0x` neural upscaling via `minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors` at `sharpness = 3`, zero VAE decode/encode, with `nearest-exact` fallback when `upscale_model` is `none`; Stage 2 runs remaining 2 steps at 1344x768, keeping Stage 1 audio & Qwen embeddings).\n- Saved sampling: 4 total steps (2+2), res_multistep / `BasicScheduler` (`simple`, denoise 1), attention int8.\n- Saved loader mode: sparse_attn fast, block_cache 0.0, quality_enhance on, `pinned_memory` `False` (disabled by default).\n- Saved seed: 925645863395627 (randomize).\n- First/last frames: both image inputs are bypassed in this saved workflow (text-to-video); enable them to use `minimax_h3_fl2va_beach_reference.png`. Edit prompt and frame count once in Prompt and Length (frames). `audio_enhance` is deprecated and ignored.\n- **Unified `QuantFunc Video Resolution` & Double-Sampling Guide (MiniMax-H3):** `resolution` (`320p` / `480p` / `720p` / `768p` / `1080p`), `aspect_ratio`, `upscale_ratio`, and `upscale_method` are converged in one node with bottom outputs (`stage1_width`, `stage1_height`, `output_width`, `output_height`, `upscale_method`). Recommend pure-latent **double-sampling** at `768p`/`1080p` widescreen (`16:9` / `9:16`) or `1080p 1:1`, and **single-stage** for `<= 480p` (`320p` / `480p`) or smaller square/`4:3`/`3:2` ratios.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: saved as `int8` here for sharp high-res detail and audio fidelity. Switch `attention_backend` to `fp16` for full-fidelity attention (slower, higher VRAM), or `auto` (`i4xi8`) for extra speed.\n- **`quality_enhance`**: enabled (`ON`) by default for best detail & motion fidelity (no model reload). Turning it `OFF` speeds up generation with some fine-detail loss — recommended `OFF` for calm dialogue / low-motion scenes, and `ON` for action / high-motion scenes.\n- **`sparse_attn`**: saved as `fast` here to pair with `int8` for fast high-res Stage 2. Switch `sparse_attn` to `balanced`, `quality`, or `off` for maximum quality.\n- **Caches (`block_cache` / `step_cache`) & `pinned_memory`**: `block_cache = 0.0` and `step_cache = 0.0` are disabled by default for maximum fidelity; `pinned_memory` is `False` (disabled) by default.\n\n---\n- **Reference Condition Selection (`QuantFuncConditionSelect`)**: Enabled by default (`mode = threshold`, `residual_threshold = 1.5`, `schedule = prefix_sparse_tail_full`, `dense_tail_steps = 1`) to trim redundant reference regions during initial passes and restore full references on the final pass. Toggle `enabled = OFF` for full reference conditioning.\n\n### 用法说明（中文）\n- **两阶段双采流程（2+2 步，共 4 步）**：使用官方 `minimax_h3_fl2va_pruned_int8_convrot.safetensors`（来自 Hugging Face [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3)，全程 100% 离线免 API Key；亦可选用 QuantFunc INT4 权重降低显存占用）+ `minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors`（`QuantFuncNativeLoRA`，strength 1.0，来自 [lightx2v/Minimax-h3-Turbo](https://huggingface.co/lightx2v/Minimax-h3-Turbo)；来自 `Comfy-Org/MiniMax-H3` 的 `v1.0`/`v0.1` 4 步 ComfyUI LoRA 同样即插即用），配合 `res_multistep` + `BasicScheduler`（`simple`，`steps = 4`，`SplitSigmas step = 2`）；通过 `QuantFunc Video Resolution` 选择档位与宽高比（默认 `768p` / `16:9 (Widescreen)`，`upscale_ratio 2.0`，`upscale_method nearest-exact`）：Stage 1 以 672×384 跑 2 步，经 `QuantFuncH3LatentUpscale` 纯潜空间 `2.0x` 神经超分（`minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors`，`sharpness = 3`，零 VAE 解码/重编码；将 `upscale_model` 设为 `none` 可回退至 `nearest-exact` 插值）放大至 1344×768 后，Stage 2 复用一阶段 Qwen 编码继续完成剩余 2 步并保留音频潜变量。\n- **神经潜空间超分权重（下载与存放路径）**：请下载 [`minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors`](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler/resolve/main/minimax_h3_latent_upscaler_2d_conv_v1/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors)（Apache-2.0，来源 [LBH-123-AI Hugging Face](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler)），放到 **`ComfyUI/models/latent_upscale_models/`** 目录下，在 `QuantFunc MiniMax-H3 Latent Upscale` 节点的 `upscale_model` 下拉框选择该模型即可（设为 `none` 可回退 `nearest-exact` 插值）。\n- 首尾帧图片输入默认已 Bypass（当前为文生音视频），启用对应节点即可传入 `minimax_h3_fl2va_beach_reference.png`；提示词与帧数只需在 `Prompt` / `Length (frames)` 处修改一次。\n- **`QuantFunc Video Resolution` 收敛与单采/双采建议**：`resolution`（`320p` / `480p` / `720p` / `768p` / `1080p`）、`aspect_ratio`、`upscale_ratio` 与 `upscale_method` 已收敛于同一节点，底部统一输出 `stage1_width`、`stage1_height`、`output_width`、`output_height` 与 `upscale_method`。推荐在 `768p`/`1080p` 宽屏（`16:9` / `9:16`）或 `1080p 1:1` 场景下使用纯潜空间**双采工作流**；`<= 480p`（`320p` / `480p`）及较小的方形/`4:3`/`3:2` 比例建议使用**单采工作流**。\n- **视频 VAE（`QuantFuncH3VAE`）**：自动启用原生 C++ 加速；音频 VAE 保持原生 `VAELoader`。\n- **可选轻量视频 VAE**：`QuantFunc Fast VAE (video)`（`QuantFuncH3VAE`）同样支持可选轻量加速权重 `minimax-h3-fast-vae-int8.safetensors`（可从 [QuantFunc/Minimax-H3-Quantfunc-4bit](https://modelscope.cn/models/QuantFunc/Minimax-H3-Quantfunc-4bit) 下载）。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：本工作流预置 **`int8`** 以兼顾高分双采清晰度与速度；追求最高无损画质可手动改为 **`fp16`**（速度较慢、显存略增），追求更高速度可改为 `auto`（`i4xi8`）。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以保障最佳细节与动态画质（切换不重载模型）；关闭（`OFF`）可加速但细节会有损失，**建议文戏关闭、武戏开启**。\n- **`sparse_attn`**：本工作流预置 **`fast`** 配合 `int8` 加速高分二阶段；追求极致画质可调为 **`balanced`**、**`quality`** 或 **`off`**。\n- **缓存与内存锁定（`block_cache` / `step_cache` / `pinned_memory`）**：默认 `block_cache = 0.0`、`step_cache = 0.0`（已关闭，无缓存细节损失）；`pinned_memory` 默认设为 `False`（不锁定系统内存）。\n- **参考条件精选**（`QuantFuncConditionSelect`）：默认已开启（`mode = threshold`、`residual_threshold = 1.5`、`schedule = prefix_sparse_tail_full`、`dense_tail_steps = 1`），前序精简冗余参考区域提速、尾步恢复全量参考保障细节；如需全量参考可将 `enabled` 设为关闭（`OFF`）。"
+        "## QuantFunc MiniMax-H3 — Ref2VA 4-Step Double Sampling (参考图音视频·4 步双采)\n\n### Usage (English)\nQuantFunc runs the H3 transformer with the LightX2V 4-step LoRA, Video VAE (`QuantFuncH3VAE`, automatic native C++ acceleration), and joint video/audio sampling. CLIPLoader (type minimax), the audio VAE (`VAELoader`), `BasicScheduler`, and `KSamplerSelect` are stock ComfyUI; Stage 2 uses the QuantFunc conditioning reuse node.\n\n- Transformer: `minimax_h3_ref2va_pruned_int8_convrot.safetensors` (official `INT8 ConvRot` from [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3), 100% offline with no API key required; QuantFunc INT4 weights are also optionally supported for lower VRAM), in `models/diffusion_models`.\n- LoRA: `minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors` (`QuantFuncNativeLoRA`, strength 1.0, active, from [lightx2v/Minimax-h3-Turbo](https://huggingface.co/lightx2v/Minimax-h3-Turbo)), in `models/loras`. The `v1.0`/`v0.1` 4-step ComfyUI LoRAs from `Comfy-Org/MiniMax-H3` are also drop-in compatible.\n- **Latent upscaler (download & placement):** Download [`minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors`](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler/resolve/main/minimax_h3_latent_upscaler_2d_conv_v1/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors) (Apache-2.0, from [LBH-123-AI on Hugging Face](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler)) and place it in `ComfyUI/models/latent_upscale_models/`, then select it in the `QuantFunc MiniMax-H3 Latent Upscale` node's `upscale_model` dropdown (or set `upscale_model` to `none` to fall back to `nearest-exact` interpolation).\n- Text encoder: `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`. Video VAE: `minimax_h3_video_vae_int8_convrot.safetensors`. Audio VAE: `minimax_h3_audio_vae_fp32.safetensors`, from [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3).\n- **Optional lightweight video VAE:** `QuantFunc Fast VAE (video)` (`QuantFuncH3VAE`) also supports `minimax-h3-fast-vae-int8.safetensors` (downloadable from [QuantFunc/Minimax-H3-Quantfunc-4bit](https://modelscope.cn/models/QuantFunc/Minimax-H3-Quantfunc-4bit)).\n- Saved canvas: 896x512 -> 1344x768, 124 frames (`QuantFunc Video Resolution`: `768p`, `16:9 (Widescreen)`, `upscale_ratio 1.5`, `upscale_method nearest-exact`; Stage 1 runs 1 step at 896x512; `QuantFuncH3LatentUpscale` pure-latent `1.5x` neural upscaling via `minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors` at `sharpness = 3`, zero VAE decode/encode, with `nearest-exact` fallback when `upscale_model` is `none`; Stage 2 runs remaining 3 steps at 1344x768, keeping Stage 1 audio & Qwen embeddings and rebuilding reference VAE conditions at Stage 2 size).\n- Saved sampling: 4 total steps (1+3), res_multistep / `BasicScheduler` (`simple`, denoise 1), attention int8.\n- Saved loader mode: sparse_attn fast, block_cache 0.0, quality_enhance on, `pinned_memory` `False` (disabled by default).\n- Saved seed: 42 (randomize).\n- References: `ComfyUI_temp_tupev_00031_.png` is active (`<Picture 1>`); `mecha_dragon_lightning.png` is bypassed. Reference sizing: `match`. Edit prompt and frame count once in Prompt and Length (frames). `audio_enhance` is deprecated and ignored.\n- **Unified `QuantFunc Video Resolution` & Double-Sampling Guide (MiniMax-H3):** `resolution` (`320p` / `480p` / `720p` / `768p` / `1080p`), `aspect_ratio`, `upscale_ratio`, and `upscale_method` are converged in one node with bottom outputs (`stage1_width`, `stage1_height`, `output_width`, `output_height`, `upscale_method`). Recommend pure-latent **double-sampling** at `768p`/`1080p` widescreen (`16:9` / `9:16`) or `1080p 1:1`, and **single-stage** for `<= 480p` (`320p` / `480p`) or smaller square/`4:3`/`3:2` ratios.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: saved as `int8` here for sharp subject and audio fidelity. Switch `attention_backend` to `fp16` for full-fidelity attention (slower, higher VRAM), or `auto` (`i4xi8`) for extra speed.\n- **`quality_enhance`**: enabled (`ON`) by default for highest subject & fine-detail fidelity (no model reload). Turning it `OFF` speeds up generation with some fine-detail loss — recommended `OFF` for calm dialogue / low-motion scenes, and `ON` for action / high-motion scenes.\n- **`sparse_attn`**: saved as `fast` here to pair with `int8` for fast high-res Stage 2. Switch `sparse_attn` to `balanced`, `quality`, or `off` for maximum quality. For combat / fighting scenes, set `sparse_attn` to `off` (`off` gives the best quality; test and balance speed vs. quality for your scene).\n- **Caches (`block_cache` / `step_cache`) & `pinned_memory`**: `block_cache = 0.0` and `step_cache = 0.0` are disabled by default for maximum fidelity; `pinned_memory` is `False` (disabled) by default.\n\n---\n- **Reference Speedup (`refs_speedup = true`):** Enabled by default on `QuantFuncH3Loader` to automatically speed up reference-conditioned passes using your wired references in exact wiring order while restoring full references on the final pass. Set `refs_speedup = false` for full reference conditioning, or connect an optional standalone `QuantFuncConditionSelect` node downstream for custom masks or schedule tuning (which overrides the loader switch).\n\n### 用法说明（中文）\n- **两阶段双采流程（1+3 步，共 4 步）**：使用官方 `minimax_h3_ref2va_pruned_int8_convrot.safetensors`（来自 Hugging Face [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3)，全程 100% 离线免 API Key；亦可选用 QuantFunc INT4 权重降低显存占用）+ `minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors`（`QuantFuncNativeLoRA`，strength 1.0，来自 [lightx2v/Minimax-h3-Turbo](https://huggingface.co/lightx2v/Minimax-h3-Turbo)；来自 `Comfy-Org/MiniMax-H3` 的 `v1.0`/`v0.1` 4 步 ComfyUI LoRA 同样即插即用），配合 `res_multistep` + `BasicScheduler`（`simple`，`steps = 4`，`SplitSigmas step = 1`）；通过 `QuantFunc Video Resolution` 选择档位与宽高比（默认 `768p` / `16:9 (Widescreen)`，`upscale_ratio 1.5`，`upscale_method nearest-exact`）：Stage 1 以 896×512 跑 1 步，经 `QuantFuncH3LatentUpscale` 纯潜空间 `1.5x` 神经超分（`minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors`，`sharpness = 3`，零 VAE 解码/重编码；将 `upscale_model` 设为 `none` 可回退至 `nearest-exact` 插值）放大至 1344×768 后，Stage 2 复用一阶段 Qwen 编码并按二阶段尺寸重建参考图 VAE 条件，继续跑剩余 3 步并保留音频潜变量。\n- **神经潜空间超分权重（下载与存放路径）**：请下载 [`minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors`](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler/resolve/main/minimax_h3_latent_upscaler_2d_conv_v1/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors)（Apache-2.0，来源 [LBH-123-AI Hugging Face](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler)），放到 **`ComfyUI/models/latent_upscale_models/`** 目录下，在 `QuantFunc MiniMax-H3 Latent Upscale` 节点的 `upscale_model` 下拉框选择该模型即可（设为 `none` 可回退 `nearest-exact` 插值）。\n- 参考图默认启用 `ComfyUI_temp_tupev_00031_.png`（`<Picture 1>`），第二张默认 Bypass；提示词与帧数只需修改一次。\n- **`QuantFunc Video Resolution` 收敛与单采/双采建议**：`resolution`（`320p` / `480p` / `720p` / `768p` / `1080p`）、`aspect_ratio`、`upscale_ratio` 与 `upscale_method` 已收敛于同一节点，底部统一输出 `stage1_width`、`stage1_height`、`output_width`、`output_height` 与 `upscale_method`。推荐在 `768p`/`1080p` 宽屏（`16:9` / `9:16`）或 `1080p 1:1` 场景下使用纯潜空间**双采工作流**；`<= 480p`（`320p` / `480p`）及较小的方形/`4:3`/`3:2` 比例建议使用**单采工作流**。\n- **视频 VAE（`QuantFuncH3VAE`）**：自动启用原生 C++ 加速；音频 VAE 保持原生 `VAELoader`。\n- **可选轻量视频 VAE**：`QuantFunc Fast VAE (video)`（`QuantFuncH3VAE`）同样支持可选轻量加速权重 `minimax-h3-fast-vae-int8.safetensors`（可从 [QuantFunc/Minimax-H3-Quantfunc-4bit](https://modelscope.cn/models/QuantFunc/Minimax-H3-Quantfunc-4bit) 下载）。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：本工作流预置 **`int8`** 以兼顾高分双采主体一致性与速度；追求最高无损画质可手动改为 **`fp16`**（速度较慢、显存略增），追求更高速度可改为 `auto`（`i4xi8`）。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以保障最佳人物与细节保真度（切换不重载模型）；关闭（`OFF`）可加速但细节会有损失，**建议文戏关闭、武戏开启**。\n- **`sparse_attn`**：本工作流预置 **`fast`** 配合 `int8` 加速高分二阶段；追求极致画质可调为 **`balanced`**、**`quality`** 或 **`off`**。如有**打斗场景**，建议将稀疏注意力（`sparse_attn`）调到 **`off`**（`off` 为最佳画质，用户可结合速度自行测试与平衡）。\n- **缓存与内存锁定（`block_cache` / `step_cache` / `pinned_memory`）**：默认 `block_cache = 0.0`、`step_cache = 0.0`（已关闭，无缓存细节损失）；`pinned_memory` 默认设为 `False`（不锁定系统内存）。\n- **参考条件加速**（`refs_speedup = true`）：`QuantFuncH3Loader` 默认已开启，自动按参考图/首尾帧连线顺序在前序步精简冗余参考提速、尾步恢复全量参考保障细节；如需全量参考条件可将 `refs_speedup` 设为 `false`，或在下游串联可选的独立 `QuantFuncConditionSelect` 节点自定义蒙版或调度参数（串联后会完全接管加载器开关）。"
       ],
       "widgets_values_named": {
-        "text": "## QuantFunc MiniMax-H3 — FL2VA Double Sampling (首尾帧音视频·双采)\n\n### Usage (English)\nQuantFunc runs the H3 transformer with the LightX2V 4-step LoRA, Video VAE (`QuantFuncH3VAE`, automatic native C++ acceleration), and joint video/audio sampling. CLIPLoader (type minimax), the audio VAE (`VAELoader`), `BasicScheduler`, and `KSamplerSelect` are stock ComfyUI; Stage 2 uses the QuantFunc conditioning reuse node.\n\n- Transformer: `minimax_h3_fl2va_pruned_int8_convrot.safetensors` (official `INT8 ConvRot` from [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3), 100% offline with no API key required; QuantFunc INT4 weights are also optionally supported for lower VRAM), in `models/diffusion_models`.\n- LoRA: `minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors` (`QuantFuncNativeLoRA`, strength 1.0, active, from [lightx2v/Minimax-h3-Turbo](https://huggingface.co/lightx2v/Minimax-h3-Turbo)), in `models/loras`. The `v1.0`/`v0.1` 4-step ComfyUI LoRAs from `Comfy-Org/MiniMax-H3` are also drop-in compatible.\n- **Latent upscaler (download & placement):** Download [`minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors`](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler/resolve/main/minimax_h3_latent_upscaler_2d_conv_v1/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors) (Apache-2.0, from [LBH-123-AI on Hugging Face](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler)) and place it in `ComfyUI/models/latent_upscale_models/`, then select it in the `QuantFunc MiniMax-H3 Latent Upscale` node's `upscale_model` dropdown (or set `upscale_model` to `none` to fall back to `nearest-exact` interpolation).\n- Text encoder: `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`. Video VAE: `minimax_h3_video_vae_int8_convrot.safetensors`. Audio VAE: `minimax_h3_audio_vae_fp32.safetensors`, from [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3).\n- **Optional lightweight video VAE:** `QuantFunc Fast VAE (video)` (`QuantFuncH3VAE`) also supports `minimax-h3-fast-vae-int8.safetensors` (downloadable from [QuantFunc/Minimax-H3-Quantfunc-4bit](https://modelscope.cn/models/QuantFunc/Minimax-H3-Quantfunc-4bit)).\n- Saved canvas: 672x384 -> 1344x768, 124 frames (`QuantFunc Video Resolution`: `768p`, `16:9 (Widescreen)`, `upscale_ratio 2.0`, `upscale_method nearest-exact`; Stage 1 runs 2 steps at 672x384; `QuantFuncH3LatentUpscale` pure-latent `2.0x` neural upscaling via `minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors` at `sharpness = 3`, zero VAE decode/encode, with `nearest-exact` fallback when `upscale_model` is `none`; Stage 2 runs remaining 2 steps at 1344x768, keeping Stage 1 audio & Qwen embeddings).\n- Saved sampling: 4 total steps (2+2), res_multistep / `BasicScheduler` (`simple`, denoise 1), attention int8.\n- Saved loader mode: sparse_attn fast, block_cache 0.0, quality_enhance on, `pinned_memory` `False` (disabled by default).\n- Saved seed: 925645863395627 (randomize).\n- First/last frames: both image inputs are bypassed in this saved workflow (text-to-video); enable them to use `minimax_h3_fl2va_beach_reference.png`. Edit prompt and frame count once in Prompt and Length (frames). `audio_enhance` is deprecated and ignored.\n- **Unified `QuantFunc Video Resolution` & Double-Sampling Guide (MiniMax-H3):** `resolution` (`320p` / `480p` / `720p` / `768p` / `1080p`), `aspect_ratio`, `upscale_ratio`, and `upscale_method` are converged in one node with bottom outputs (`stage1_width`, `stage1_height`, `output_width`, `output_height`, `upscale_method`). Recommend pure-latent **double-sampling** at `768p`/`1080p` widescreen (`16:9` / `9:16`) or `1080p 1:1`, and **single-stage** for `<= 480p` (`320p` / `480p`) or smaller square/`4:3`/`3:2` ratios.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: saved as `int8` here for sharp high-res detail and audio fidelity. Switch `attention_backend` to `fp16` for full-fidelity attention (slower, higher VRAM), or `auto` (`i4xi8`) for extra speed.\n- **`quality_enhance`**: enabled (`ON`) by default for best detail & motion fidelity (no model reload). Turning it `OFF` speeds up generation with some fine-detail loss — recommended `OFF` for calm dialogue / low-motion scenes, and `ON` for action / high-motion scenes.\n- **`sparse_attn`**: saved as `fast` here to pair with `int8` for fast high-res Stage 2. Switch `sparse_attn` to `balanced`, `quality`, or `off` for maximum quality.\n- **Caches (`block_cache` / `step_cache`) & `pinned_memory`**: `block_cache = 0.0` and `step_cache = 0.0` are disabled by default for maximum fidelity; `pinned_memory` is `False` (disabled) by default.\n\n---\n- **Reference Condition Selection (`QuantFuncConditionSelect`)**: Enabled by default (`mode = threshold`, `residual_threshold = 1.5`, `schedule = prefix_sparse_tail_full`, `dense_tail_steps = 1`) to trim redundant reference regions during initial passes and restore full references on the final pass. Toggle `enabled = OFF` for full reference conditioning.\n\n### 用法说明（中文）\n- **两阶段双采流程（2+2 步，共 4 步）**：使用官方 `minimax_h3_fl2va_pruned_int8_convrot.safetensors`（来自 Hugging Face [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3)，全程 100% 离线免 API Key；亦可选用 QuantFunc INT4 权重降低显存占用）+ `minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors`（`QuantFuncNativeLoRA`，strength 1.0，来自 [lightx2v/Minimax-h3-Turbo](https://huggingface.co/lightx2v/Minimax-h3-Turbo)；来自 `Comfy-Org/MiniMax-H3` 的 `v1.0`/`v0.1` 4 步 ComfyUI LoRA 同样即插即用），配合 `res_multistep` + `BasicScheduler`（`simple`，`steps = 4`，`SplitSigmas step = 2`）；通过 `QuantFunc Video Resolution` 选择档位与宽高比（默认 `768p` / `16:9 (Widescreen)`，`upscale_ratio 2.0`，`upscale_method nearest-exact`）：Stage 1 以 672×384 跑 2 步，经 `QuantFuncH3LatentUpscale` 纯潜空间 `2.0x` 神经超分（`minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors`，`sharpness = 3`，零 VAE 解码/重编码；将 `upscale_model` 设为 `none` 可回退至 `nearest-exact` 插值）放大至 1344×768 后，Stage 2 复用一阶段 Qwen 编码继续完成剩余 2 步并保留音频潜变量。\n- **神经潜空间超分权重（下载与存放路径）**：请下载 [`minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors`](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler/resolve/main/minimax_h3_latent_upscaler_2d_conv_v1/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors)（Apache-2.0，来源 [LBH-123-AI Hugging Face](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler)），放到 **`ComfyUI/models/latent_upscale_models/`** 目录下，在 `QuantFunc MiniMax-H3 Latent Upscale` 节点的 `upscale_model` 下拉框选择该模型即可（设为 `none` 可回退 `nearest-exact` 插值）。\n- 首尾帧图片输入默认已 Bypass（当前为文生音视频），启用对应节点即可传入 `minimax_h3_fl2va_beach_reference.png`；提示词与帧数只需在 `Prompt` / `Length (frames)` 处修改一次。\n- **`QuantFunc Video Resolution` 收敛与单采/双采建议**：`resolution`（`320p` / `480p` / `720p` / `768p` / `1080p`）、`aspect_ratio`、`upscale_ratio` 与 `upscale_method` 已收敛于同一节点，底部统一输出 `stage1_width`、`stage1_height`、`output_width`、`output_height` 与 `upscale_method`。推荐在 `768p`/`1080p` 宽屏（`16:9` / `9:16`）或 `1080p 1:1` 场景下使用纯潜空间**双采工作流**；`<= 480p`（`320p` / `480p`）及较小的方形/`4:3`/`3:2` 比例建议使用**单采工作流**。\n- **视频 VAE（`QuantFuncH3VAE`）**：自动启用原生 C++ 加速；音频 VAE 保持原生 `VAELoader`。\n- **可选轻量视频 VAE**：`QuantFunc Fast VAE (video)`（`QuantFuncH3VAE`）同样支持可选轻量加速权重 `minimax-h3-fast-vae-int8.safetensors`（可从 [QuantFunc/Minimax-H3-Quantfunc-4bit](https://modelscope.cn/models/QuantFunc/Minimax-H3-Quantfunc-4bit) 下载）。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：本工作流预置 **`int8`** 以兼顾高分双采清晰度与速度；追求最高无损画质可手动改为 **`fp16`**（速度较慢、显存略增），追求更高速度可改为 `auto`（`i4xi8`）。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以保障最佳细节与动态画质（切换不重载模型）；关闭（`OFF`）可加速但细节会有损失，**建议文戏关闭、武戏开启**。\n- **`sparse_attn`**：本工作流预置 **`fast`** 配合 `int8` 加速高分二阶段；追求极致画质可调为 **`balanced`**、**`quality`** 或 **`off`**。\n- **缓存与内存锁定（`block_cache` / `step_cache` / `pinned_memory`）**：默认 `block_cache = 0.0`、`step_cache = 0.0`（已关闭，无缓存细节损失）；`pinned_memory` 默认设为 `False`（不锁定系统内存）。\n- **参考条件精选**（`QuantFuncConditionSelect`）：默认已开启（`mode = threshold`、`residual_threshold = 1.5`、`schedule = prefix_sparse_tail_full`、`dense_tail_steps = 1`），前序精简冗余参考区域提速、尾步恢复全量参考保障细节；如需全量参考可将 `enabled` 设为关闭（`OFF`）。"
+        "text": "## QuantFunc MiniMax-H3 — Ref2VA 4-Step Double Sampling (参考图音视频·4 步双采)\n\n### Usage (English)\nQuantFunc runs the H3 transformer with the LightX2V 4-step LoRA, Video VAE (`QuantFuncH3VAE`, automatic native C++ acceleration), and joint video/audio sampling. CLIPLoader (type minimax), the audio VAE (`VAELoader`), `BasicScheduler`, and `KSamplerSelect` are stock ComfyUI; Stage 2 uses the QuantFunc conditioning reuse node.\n\n- Transformer: `minimax_h3_ref2va_pruned_int8_convrot.safetensors` (official `INT8 ConvRot` from [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3), 100% offline with no API key required; QuantFunc INT4 weights are also optionally supported for lower VRAM), in `models/diffusion_models`.\n- LoRA: `minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors` (`QuantFuncNativeLoRA`, strength 1.0, active, from [lightx2v/Minimax-h3-Turbo](https://huggingface.co/lightx2v/Minimax-h3-Turbo)), in `models/loras`. The `v1.0`/`v0.1` 4-step ComfyUI LoRAs from `Comfy-Org/MiniMax-H3` are also drop-in compatible.\n- **Latent upscaler (download & placement):** Download [`minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors`](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler/resolve/main/minimax_h3_latent_upscaler_2d_conv_v1/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors) (Apache-2.0, from [LBH-123-AI on Hugging Face](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler)) and place it in `ComfyUI/models/latent_upscale_models/`, then select it in the `QuantFunc MiniMax-H3 Latent Upscale` node's `upscale_model` dropdown (or set `upscale_model` to `none` to fall back to `nearest-exact` interpolation).\n- Text encoder: `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`. Video VAE: `minimax_h3_video_vae_int8_convrot.safetensors`. Audio VAE: `minimax_h3_audio_vae_fp32.safetensors`, from [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3).\n- **Optional lightweight video VAE:** `QuantFunc Fast VAE (video)` (`QuantFuncH3VAE`) also supports `minimax-h3-fast-vae-int8.safetensors` (downloadable from [QuantFunc/Minimax-H3-Quantfunc-4bit](https://modelscope.cn/models/QuantFunc/Minimax-H3-Quantfunc-4bit)).\n- Saved canvas: 896x512 -> 1344x768, 124 frames (`QuantFunc Video Resolution`: `768p`, `16:9 (Widescreen)`, `upscale_ratio 1.5`, `upscale_method nearest-exact`; Stage 1 runs 1 step at 896x512; `QuantFuncH3LatentUpscale` pure-latent `1.5x` neural upscaling via `minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors` at `sharpness = 3`, zero VAE decode/encode, with `nearest-exact` fallback when `upscale_model` is `none`; Stage 2 runs remaining 3 steps at 1344x768, keeping Stage 1 audio & Qwen embeddings and rebuilding reference VAE conditions at Stage 2 size).\n- Saved sampling: 4 total steps (1+3), res_multistep / `BasicScheduler` (`simple`, denoise 1), attention int8.\n- Saved loader mode: sparse_attn fast, block_cache 0.0, quality_enhance on, `pinned_memory` `False` (disabled by default).\n- Saved seed: 42 (randomize).\n- References: `ComfyUI_temp_tupev_00031_.png` is active (`<Picture 1>`); `mecha_dragon_lightning.png` is bypassed. Reference sizing: `match`. Edit prompt and frame count once in Prompt and Length (frames). `audio_enhance` is deprecated and ignored.\n- **Unified `QuantFunc Video Resolution` & Double-Sampling Guide (MiniMax-H3):** `resolution` (`320p` / `480p` / `720p` / `768p` / `1080p`), `aspect_ratio`, `upscale_ratio`, and `upscale_method` are converged in one node with bottom outputs (`stage1_width`, `stage1_height`, `output_width`, `output_height`, `upscale_method`). Recommend pure-latent **double-sampling** at `768p`/`1080p` widescreen (`16:9` / `9:16`) or `1080p 1:1`, and **single-stage** for `<= 480p` (`320p` / `480p`) or smaller square/`4:3`/`3:2` ratios.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: saved as `int8` here for sharp subject and audio fidelity. Switch `attention_backend` to `fp16` for full-fidelity attention (slower, higher VRAM), or `auto` (`i4xi8`) for extra speed.\n- **`quality_enhance`**: enabled (`ON`) by default for highest subject & fine-detail fidelity (no model reload). Turning it `OFF` speeds up generation with some fine-detail loss — recommended `OFF` for calm dialogue / low-motion scenes, and `ON` for action / high-motion scenes.\n- **`sparse_attn`**: saved as `fast` here to pair with `int8` for fast high-res Stage 2. Switch `sparse_attn` to `balanced`, `quality`, or `off` for maximum quality. For combat / fighting scenes, set `sparse_attn` to `off` (`off` gives the best quality; test and balance speed vs. quality for your scene).\n- **Caches (`block_cache` / `step_cache`) & `pinned_memory`**: `block_cache = 0.0` and `step_cache = 0.0` are disabled by default for maximum fidelity; `pinned_memory` is `False` (disabled) by default.\n\n---\n- **Reference Speedup (`refs_speedup = true`):** Enabled by default on `QuantFuncH3Loader` to automatically speed up reference-conditioned passes using your wired references in exact wiring order while restoring full references on the final pass. Set `refs_speedup = false` for full reference conditioning, or connect an optional standalone `QuantFuncConditionSelect` node downstream for custom masks or schedule tuning (which overrides the loader switch).\n\n### 用法说明（中文）\n- **两阶段双采流程（1+3 步，共 4 步）**：使用官方 `minimax_h3_ref2va_pruned_int8_convrot.safetensors`（来自 Hugging Face [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3)，全程 100% 离线免 API Key；亦可选用 QuantFunc INT4 权重降低显存占用）+ `minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors`（`QuantFuncNativeLoRA`，strength 1.0，来自 [lightx2v/Minimax-h3-Turbo](https://huggingface.co/lightx2v/Minimax-h3-Turbo)；来自 `Comfy-Org/MiniMax-H3` 的 `v1.0`/`v0.1` 4 步 ComfyUI LoRA 同样即插即用），配合 `res_multistep` + `BasicScheduler`（`simple`，`steps = 4`，`SplitSigmas step = 1`）；通过 `QuantFunc Video Resolution` 选择档位与宽高比（默认 `768p` / `16:9 (Widescreen)`，`upscale_ratio 1.5`，`upscale_method nearest-exact`）：Stage 1 以 896×512 跑 1 步，经 `QuantFuncH3LatentUpscale` 纯潜空间 `1.5x` 神经超分（`minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors`，`sharpness = 3`，零 VAE 解码/重编码；将 `upscale_model` 设为 `none` 可回退至 `nearest-exact` 插值）放大至 1344×768 后，Stage 2 复用一阶段 Qwen 编码并按二阶段尺寸重建参考图 VAE 条件，继续跑剩余 3 步并保留音频潜变量。\n- **神经潜空间超分权重（下载与存放路径）**：请下载 [`minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors`](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler/resolve/main/minimax_h3_latent_upscaler_2d_conv_v1/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors)（Apache-2.0，来源 [LBH-123-AI Hugging Face](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler)），放到 **`ComfyUI/models/latent_upscale_models/`** 目录下，在 `QuantFunc MiniMax-H3 Latent Upscale` 节点的 `upscale_model` 下拉框选择该模型即可（设为 `none` 可回退 `nearest-exact` 插值）。\n- 参考图默认启用 `ComfyUI_temp_tupev_00031_.png`（`<Picture 1>`），第二张默认 Bypass；提示词与帧数只需修改一次。\n- **`QuantFunc Video Resolution` 收敛与单采/双采建议**：`resolution`（`320p` / `480p` / `720p` / `768p` / `1080p`）、`aspect_ratio`、`upscale_ratio` 与 `upscale_method` 已收敛于同一节点，底部统一输出 `stage1_width`、`stage1_height`、`output_width`、`output_height` 与 `upscale_method`。推荐在 `768p`/`1080p` 宽屏（`16:9` / `9:16`）或 `1080p 1:1` 场景下使用纯潜空间**双采工作流**；`<= 480p`（`320p` / `480p`）及较小的方形/`4:3`/`3:2` 比例建议使用**单采工作流**。\n- **视频 VAE（`QuantFuncH3VAE`）**：自动启用原生 C++ 加速；音频 VAE 保持原生 `VAELoader`。\n- **可选轻量视频 VAE**：`QuantFunc Fast VAE (video)`（`QuantFuncH3VAE`）同样支持可选轻量加速权重 `minimax-h3-fast-vae-int8.safetensors`（可从 [QuantFunc/Minimax-H3-Quantfunc-4bit](https://modelscope.cn/models/QuantFunc/Minimax-H3-Quantfunc-4bit) 下载）。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：本工作流预置 **`int8`** 以兼顾高分双采主体一致性与速度；追求最高无损画质可手动改为 **`fp16`**（速度较慢、显存略增），追求更高速度可改为 `auto`（`i4xi8`）。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以保障最佳人物与细节保真度（切换不重载模型）；关闭（`OFF`）可加速但细节会有损失，**建议文戏关闭、武戏开启**。\n- **`sparse_attn`**：本工作流预置 **`fast`** 配合 `int8` 加速高分二阶段；追求极致画质可调为 **`balanced`**、**`quality`** 或 **`off`**。如有**打斗场景**，建议将稀疏注意力（`sparse_attn`）调到 **`off`**（`off` 为最佳画质，用户可结合速度自行测试与平衡）。\n- **缓存与内存锁定（`block_cache` / `step_cache` / `pinned_memory`）**：默认 `block_cache = 0.0`、`step_cache = 0.0`（已关闭，无缓存细节损失）；`pinned_memory` 默认设为 `False`（不锁定系统内存）。\n- **参考条件加速**（`refs_speedup = true`）：`QuantFuncH3Loader` 默认已开启，自动按参考图/首尾帧连线顺序在前序步精简冗余参考提速、尾步恢复全量参考保障细节；如需全量参考条件可将 `refs_speedup` 设为 `false`，或在下游串联可选的独立 `QuantFuncConditionSelect` 节点自定义蒙版或调度参数（串联后会完全接管加载器开关）。"
       },
       "color": "#432",
       "bgcolor": "#653"
@@ -34,8 +34,8 @@
       "id": 2,
       "type": "QuantFuncH3Loader",
       "pos": [
-        0,
-        446.3742357746955
+        -23.325416466071374,
+        739.0644396298069
       ],
       "size": [
         307.151953125,
@@ -141,17 +141,17 @@
           "name": "MODEL",
           "type": "MODEL",
           "links": [
-            39
+            47
           ]
         }
       ],
       "properties": {
-        "qf_layout": 5,
+        "qf_layout": 6,
         "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncH3Loader"
       },
       "widgets_values": [
-        "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
         "minimax-h3-fl2va",
         "int8",
         "fast",
@@ -159,6 +159,7 @@
         0.0,
         true,
         false,
+        true,
         false
       ]
     },
@@ -166,8 +167,8 @@
       "id": 3,
       "type": "CLIPLoader",
       "pos": [
-        0,
-        850
+        -17.278056391721748,
+        1153.2297971363264
       ],
       "size": [
         270,
@@ -234,8 +235,8 @@
       "id": 4,
       "type": "QuantFuncH3VAE",
       "pos": [
-        0,
-        1026
+        -17.278056391721748,
+        1329.2297971363264
       ],
       "size": [
         270,
@@ -282,8 +283,8 @@
       "id": 5,
       "type": "VAELoader",
       "pos": [
-        0,
-        1154
+        -17.278056391721748,
+        1457.2297971363264
       ],
       "size": [
         270,
@@ -309,7 +310,9 @@
           "name": "VAE",
           "type": "VAE",
           "links": [
-            35
+            35,
+            39,
+            40
           ]
         }
       ],
@@ -328,8 +331,8 @@
       "id": 6,
       "type": "LoadImage",
       "pos": [
-        585.7492574734996,
-        -368.42771052008493
+        482.3789742684344,
+        -850.0801585497996
       ],
       "size": [
         282.798828125,
@@ -337,7 +340,7 @@
       ],
       "flags": {},
       "order": 5,
-      "mode": 4,
+      "mode": 0,
       "inputs": [
         {
           "localized_name": "图像",
@@ -365,8 +368,7 @@
           "type": "IMAGE",
           "links": [
             3,
-            24,
-            50
+            24
           ]
         },
         {
@@ -376,16 +378,16 @@
           "links": null
         }
       ],
-      "title": "First frame",
+      "title": "Reference 1",
       "properties": {
         "Node name for S&R": "LoadImage"
       },
       "widgets_values": [
-        "minimax_h3_fl2va_beach_reference.png",
+        "ComfyUI_temp_tupev_00031_.png",
         "image"
       ],
       "widgets_values_named": {
-        "image": "minimax_h3_fl2va_beach_reference.png",
+        "image": "ComfyUI_temp_tupev_00031_.png",
         "upload": "image"
       }
     },
@@ -393,8 +395,8 @@
       "id": 7,
       "type": "LoadImage",
       "pos": [
-        594.9481199618056,
-        17.91952704624947
+        491.88195511224535,
+        -412.86208310248173
       ],
       "size": [
         282.798828125,
@@ -430,8 +432,7 @@
           "type": "IMAGE",
           "links": [
             4,
-            25,
-            51
+            25
           ]
         },
         {
@@ -441,29 +442,29 @@
           "links": null
         }
       ],
-      "title": "Last frame",
+      "title": "Reference 2",
       "properties": {
         "Node name for S&R": "LoadImage"
       },
       "widgets_values": [
-        "minimax_h3_fl2va_beach_reference.png",
+        "mecha_dragon_lightning.png",
         "image"
       ],
       "widgets_values_named": {
-        "image": "minimax_h3_fl2va_beach_reference.png",
+        "image": "mecha_dragon_lightning.png",
         "upload": "image"
       }
     },
     {
       "id": 8,
-      "type": "MiniMaxH3ImageToVideo",
+      "type": "MiniMaxH3ReferenceToVideo",
       "pos": [
         922.798828125,
         0
       ],
       "size": [
         421.085546875,
-        220
+        404
       ],
       "flags": {},
       "order": 12,
@@ -478,22 +479,72 @@
         {
           "localized_name": "vae",
           "name": "vae",
+          "shape": 7,
           "type": "VAE",
           "link": 2
         },
         {
-          "localized_name": "首帧",
-          "name": "first_frame",
+          "localized_name": "audio_vae",
+          "name": "audio_vae",
+          "shape": 7,
+          "type": "VAE",
+          "link": 39
+        },
+        {
+          "localized_name": "ref_image_0",
+          "name": "ref_images.ref_image_0",
           "shape": 7,
           "type": "IMAGE",
           "link": 3
         },
         {
-          "localized_name": "末帧",
-          "name": "last_frame",
+          "localized_name": "ref_image_1",
+          "name": "ref_images.ref_image_1",
           "shape": 7,
           "type": "IMAGE",
           "link": 4
+        },
+        {
+          "localized_name": "ref_image_2",
+          "name": "ref_images.ref_image_2",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "localized_name": "ref_video_0",
+          "name": "ref_videos.ref_video_0",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "localized_name": "ref_video_audio_0",
+          "name": "ref_video_audios.ref_video_audio_0",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": null
+        },
+        {
+          "localized_name": "ref_audio_0",
+          "name": "ref_audios.ref_audio_0",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": null
+        },
+        {
+          "localized_name": "ref_audio_1",
+          "name": "ref_audios.ref_audio_1",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": null
+        },
+        {
+          "localized_name": "ref_audio_2",
+          "name": "ref_audios.ref_audio_2",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": null
         },
         {
           "localized_name": "提示词",
@@ -511,7 +562,7 @@
           "widget": {
             "name": "width"
           },
-          "link": 44
+          "link": 42
         },
         {
           "localized_name": "高度",
@@ -520,7 +571,7 @@
           "widget": {
             "name": "height"
           },
-          "link": 45
+          "link": 43
         },
         {
           "localized_name": "长度",
@@ -530,6 +581,15 @@
             "name": "length"
           },
           "link": 6
+        },
+        {
+          "localized_name": "参考图像尺寸",
+          "name": "ref_image_size",
+          "type": "COMBO",
+          "widget": {
+            "name": "ref_image_size"
+          },
+          "link": null
         }
       ],
       "outputs": [
@@ -539,7 +599,7 @@
           "type": "CONDITIONING",
           "links": [
             8,
-            43
+            41
           ]
         },
         {
@@ -553,27 +613,29 @@
       ],
       "title": "Stage 1 conditioning (low-res)",
       "properties": {
-        "Node name for S&R": "MiniMaxH3ImageToVideo"
+        "Node name for S&R": "MiniMaxH3ReferenceToVideo"
       },
       "widgets_values": [
-        "Cinematic crane shot inside an iridescent translucent pavilion: a red-haired woman in a long black dress stands at the edge of a circular reflecting pool. The camera slowly rises from eye level to a high top-down view as she looks up, the pool reflecting the shimmering walls. Soft ambient hum, gentle water ripples, a distant echo.",
-        672,
-        384,
-        124
+        "Bold comic-book ink style, heavy linework, red and blue-black palette, night city. Use <Picture 1> and <Picture 2> as references. CUT 1: the little red-caped superhero boy from <Picture 1> stands on a rooftop, hands on his hips, grins at the camera and shouts \"Get ready!\". CUT 2: the giant black mech-kaiju from <Picture 2> rears back and ROARS, red chest core flaring, blue lightning arcing off its head, thunder rumbling over the skyline.",
+        896,
+        512,
+        124,
+        "match"
       ],
       "widgets_values_named": {
-        "prompt": "Cinematic crane shot inside an iridescent translucent pavilion: a red-haired woman in a long black dress stands at the edge of a circular reflecting pool. The camera slowly rises from eye level to a high top-down view as she looks up, the pool reflecting the shimmering walls. Soft ambient hum, gentle water ripples, a distant echo.",
-        "width": 672,
-        "height": 384,
-        "length": 124
+        "prompt": "Bold comic-book ink style, heavy linework, red and blue-black palette, night city. Use <Picture 1> and <Picture 2> as references. CUT 1: the little red-caped superhero boy from <Picture 1> stands on a rooftop, hands on his hips, grins at the camera and shouts \"Get ready!\". CUT 2: the giant black mech-kaiju from <Picture 2> rears back and ROARS, red chest core flaring, blue lightning arcing off its head, thunder rumbling over the skyline.",
+        "width": 896,
+        "height": 512,
+        "length": 124,
+        "ref_image_size": "match"
       }
     },
     {
       "id": 9,
       "type": "RandomNoise",
       "pos": [
-        922.798828125,
-        290
+        918.4793258909658,
+        445.96437347855516
       ],
       "size": [
         270,
@@ -608,11 +670,11 @@
         "Node name for S&R": "RandomNoise"
       },
       "widgets_values": [
-        925645863395627,
+        42,
         "randomize"
       ],
       "widgets_values_named": {
-        "noise_seed": 925645863395627,
+        "noise_seed": 42,
         "control_after_generate": "randomize"
       }
     },
@@ -621,7 +683,7 @@
       "type": "BasicGuider",
       "pos": [
         922.798828125,
-        442
+        566
       ],
       "size": [
         159.568359375,
@@ -635,7 +697,7 @@
           "localized_name": "模型",
           "name": "model",
           "type": "MODEL",
-          "link": 40
+          "link": 7
         },
         {
           "localized_name": "条件",
@@ -663,7 +725,7 @@
       "type": "KSamplerSelect",
       "pos": [
         922.798828125,
-        558
+        682
       ],
       "size": [
         270,
@@ -709,21 +771,21 @@
       "type": "BasicScheduler",
       "pos": [
         922.798828125,
-        686
+        810
       ],
       "size": [
         300.7935546875,
         106
       ],
       "flags": {},
-      "order": 13,
+      "order": 11,
       "mode": 0,
       "inputs": [
         {
           "localized_name": "模型",
           "name": "model",
           "type": "MODEL",
-          "link": 41
+          "link": 9
         },
         {
           "localized_name": "调度器",
@@ -782,15 +844,15 @@
       "id": 13,
       "type": "SamplerCustomAdvanced",
       "pos": [
-        1413.1131177719553,
-        8.362609439753555
+        1382.798828125,
+        0
       ],
       "size": [
         267.5572265625,
         106
       ],
       "flags": {},
-      "order": 16,
+      "order": 15,
       "mode": 0,
       "inputs": [
         {
@@ -849,15 +911,15 @@
       "id": 14,
       "type": "SplitSigmas",
       "pos": [
-        919.3493494369602,
-        915.1382616222566
+        919.3432548111234,
+        994.3785484057039
       ],
       "size": [
         339.6421875,
         78
       ],
       "flags": {},
-      "order": 15,
+      "order": 13,
       "mode": 0,
       "inputs": [
         {
@@ -899,25 +961,25 @@
         "Node name for S&R": "SplitSigmas"
       },
       "widgets_values": [
-        2
+        1
       ],
       "widgets_values_named": {
-        "step": 2
+        "step": 1
       }
     },
     {
       "id": 16,
       "type": "SamplerCustomAdvanced",
       "pos": [
-        2172.9998851574846,
-        5.226583347867177
+        2173,
+        0
       ],
       "size": [
-        225,
-        116.06634307724545
+        408.5552734375,
+        106
       ],
       "flags": {},
-      "order": 20,
+      "order": 19,
       "mode": 0,
       "inputs": [
         {
@@ -985,7 +1047,7 @@
         46
       ],
       "flags": {},
-      "order": 21,
+      "order": 20,
       "mode": 0,
       "inputs": [
         {
@@ -1027,7 +1089,7 @@
         46
       ],
       "flags": {},
-      "order": 22,
+      "order": 21,
       "mode": 0,
       "inputs": [
         {
@@ -1061,15 +1123,15 @@
       "id": 19,
       "type": "CreateVideo",
       "pos": [
-        2441.9547034278667,
-        11.4985493997537
+        2612.324848236587,
+        5.183407426399583
       ],
       "size": [
         270,
         150
       ],
       "flags": {},
-      "order": 24,
+      "order": 23,
       "mode": 0,
       "inputs": [
         {
@@ -1155,15 +1217,15 @@
       "id": 20,
       "type": "SaveVideo",
       "pos": [
-        2443,
-        220
+        2612.324848236587,
+        225.18340742639958
       ],
       "size": [
-        679.7663693834575,
-        871.1350787874919
+        850.5293612510346,
+        1206.2244363878638
       ],
       "flags": {},
-      "order": 25,
+      "order": 24,
       "mode": 0,
       "inputs": [
         {
@@ -1220,13 +1282,13 @@
       ],
       "properties": {},
       "widgets_values": [
-        "video/QuantFunc_H3_fl2va_two_stage",
+        "video/QuantFunc_H3_ref2va_4step_two_stage",
         "auto",
         "auto",
         "auto"
       ],
       "widgets_values_named": {
-        "filename_prefix": "video/QuantFunc_H3_fl2va_two_stage",
+        "filename_prefix": "video/QuantFunc_H3_ref2va_4step_two_stage",
         "format": "auto",
         "format.codec": "auto",
         "codec": "auto"
@@ -1244,7 +1306,7 @@
         162
       ],
       "flags": {},
-      "order": 17,
+      "order": 16,
       "mode": 0,
       "inputs": [
         {
@@ -1269,21 +1331,21 @@
           "widget": {
             "name": "upscale_method"
           },
-          "link": 48
+          "link": 46
         },
         {
           "localized_name": "target_width",
           "name": "target_width",
           "shape": 7,
           "type": "INT",
-          "link": 46
+          "link": 44
         },
         {
           "localized_name": "target_height",
           "name": "target_height",
           "shape": 7,
           "type": "INT",
-          "link": 47
+          "link": 45
         },
         {
           "localized_name": "upscale_model",
@@ -1344,13 +1406,13 @@
         ]
       },
       "widgets_values": [
-        2.0,
+        1.5,
         "nearest-exact",
         "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors",
         3
       ],
       "widgets_values_named": {
-        "scale_by": 2.0,
+        "scale_by": 1.5,
         "upscale_method": "nearest-exact",
         "upscale_model": "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors",
         "sharpness": 3
@@ -1358,43 +1420,93 @@
     },
     {
       "id": 26,
-      "type": "QuantFuncH3ImageToVideoStage2",
+      "type": "QuantFuncH3ReferenceToVideoStage2",
       "pos": [
         1713,
         0
       ],
       "size": [
         433.089453125,
-        220
+        404
       ],
       "flags": {},
-      "order": 18,
+      "order": 17,
       "mode": 0,
       "inputs": [
         {
           "name": "positive",
           "type": "CONDITIONING",
-          "link": 43
+          "link": 41
         },
         {
           "localized_name": "vae",
           "name": "vae",
+          "shape": 7,
           "type": "VAE",
           "link": 23
         },
         {
-          "localized_name": "首帧",
-          "name": "first_frame",
+          "localized_name": "audio_vae",
+          "name": "audio_vae",
+          "shape": 7,
+          "type": "VAE",
+          "link": 40
+        },
+        {
+          "localized_name": "ref_image_0",
+          "name": "ref_images.ref_image_0",
           "shape": 7,
           "type": "IMAGE",
           "link": 24
         },
         {
-          "localized_name": "末帧",
-          "name": "last_frame",
+          "localized_name": "ref_image_1",
+          "name": "ref_images.ref_image_1",
           "shape": 7,
           "type": "IMAGE",
           "link": 25
+        },
+        {
+          "localized_name": "ref_image_2",
+          "name": "ref_images.ref_image_2",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "localized_name": "ref_video_0",
+          "name": "ref_videos.ref_video_0",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "localized_name": "ref_video_audio_0",
+          "name": "ref_video_audios.ref_video_audio_0",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": null
+        },
+        {
+          "localized_name": "ref_audio_0",
+          "name": "ref_audios.ref_audio_0",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": null
+        },
+        {
+          "localized_name": "ref_audio_1",
+          "name": "ref_audios.ref_audio_1",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": null
+        },
+        {
+          "localized_name": "ref_audio_2",
+          "name": "ref_audios.ref_audio_2",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": null
         },
         {
           "localized_name": "宽度",
@@ -1422,6 +1534,15 @@
             "name": "length"
           },
           "link": 27
+        },
+        {
+          "localized_name": "参考图像尺寸",
+          "name": "ref_image_size",
+          "type": "COMBO",
+          "widget": {
+            "name": "ref_image_size"
+          },
+          "link": null
         }
       ],
       "outputs": [
@@ -1440,41 +1561,43 @@
           "links": null
         }
       ],
-      "title": "Stage 2 conditioning (reuse Stage 1 CLIP; rebuild high-res keyframes)",
+      "title": "Stage 2 conditioning (reuse Stage 1 CLIP; rebuild high-res references)",
       "properties": {
-        "Node name for S&R": "QuantFuncH3ImageToVideoStage2"
+        "Node name for S&R": "QuantFuncH3ReferenceToVideoStage2"
       },
       "widgets_values": [
         1344,
         768,
-        124
+        124,
+        "match"
       ],
       "widgets_values_named": {
         "width": 1344,
         "height": 768,
-        "length": 124
+        "length": 124,
+        "ref_image_size": "match"
       }
     },
     {
       "id": 27,
       "type": "BasicGuider",
       "pos": [
-        1692.0936091872743,
-        331.5351423704092
+        1382.1252841635678,
+        372.2721896152693
       ],
       "size": [
         160,
         46
       ],
       "flags": {},
-      "order": 19,
+      "order": 18,
       "mode": 0,
       "inputs": [
         {
           "localized_name": "模型",
           "name": "model",
           "type": "MODEL",
-          "link": 42
+          "link": 30
         },
         {
           "localized_name": "条件",
@@ -1538,10 +1661,10 @@
         "Node name for S&R": "PrimitiveStringMultiline"
       },
       "widgets_values": [
-        "integrated_multimodal_description: [Shot 1] Live-action, cinematic, a waist-up medium close-up of a young adult woman dancing on a beach at golden hour. She wears an ivory dress embroidered with delicate colorful flowers, with visible stitched texture across the bodice and sleeves. Her loose dark hair, sleeves, and skirt move naturally in the sea breeze. Warm sunlight illuminates her skin and the embroidery; ocean waves, wet sand, and the distant horizon form a softly blurred background. She performs a fluid dance with gentle shoulder rolls, torso sways, and graceful arm movements, keeping her hands within the frame. Over ten seconds, the camera smoothly orbits clockwise around her through a full 360-degree arc, traveling from the front to her profile, behind her, and back to the front. It maintains a constant distance and chest-level height, keeping her upper body centered and the horizon level. The sea and shoreline shift continuously through the background with natural parallax. She dances mostly in place, independently of the camera’s orbit. As the camera returns to the front, she finishes with a gentle shoulder accent and a relaxed smile toward the lens. One uninterrupted shot, smooth camera movement, consistent facial features and embroidered patterns, natural anatomy, sharp subject detail, and subtle motion blur in her hair and hands.\n\noverall_soundscape: Gentle surf washes onto the sand beneath a light sea breeze. Soft fabric rustling accompanies her movements. No speech.\n\nnon_diegetic_music: A steady instrumental groove at 105 BPM, with warm bass, light percussion, and delicate acoustic guitar accents. The rhythm remains consistent and ends on a clean musical accent."
+        "subject_definitions: <Subject 1> is the woman in the supplied <Picture 1>, with long black hair and white-and-purple armor with glowing violet details.\n\nsummary: [reference generation] A five-second video of <Subject 1> dancing on a peaceful beach.\n\nretention_analysis: <Subject 1>: fully_preserved - Keep her face, hair, and original armor. Place her on a beach.\n\ndetailed_description: [Shot 1] Photorealistic. <Subject 1> dances gently on a quiet beach at golden hour. She sways her torso and makes graceful arm gestures, ending with a soft smile. Her hair flows in the sea breeze, and the armor plates retain their shape. Warm sunlight, soft ocean waves, pale sand, and a clear sky.\n\noverall_soundscape: Gentle ocean waves and a soft sea breeze.\n\nnon_diegetic_music: Light piano and fingerpicked acoustic guitar at 85 BPM, with delicate percussion and a gentle ending."
       ],
       "widgets_values_named": {
-        "value": "integrated_multimodal_description: [Shot 1] Live-action, cinematic, a waist-up medium close-up of a young adult woman dancing on a beach at golden hour. She wears an ivory dress embroidered with delicate colorful flowers, with visible stitched texture across the bodice and sleeves. Her loose dark hair, sleeves, and skirt move naturally in the sea breeze. Warm sunlight illuminates her skin and the embroidery; ocean waves, wet sand, and the distant horizon form a softly blurred background. She performs a fluid dance with gentle shoulder rolls, torso sways, and graceful arm movements, keeping her hands within the frame. Over ten seconds, the camera smoothly orbits clockwise around her through a full 360-degree arc, traveling from the front to her profile, behind her, and back to the front. It maintains a constant distance and chest-level height, keeping her upper body centered and the horizon level. The sea and shoreline shift continuously through the background with natural parallax. She dances mostly in place, independently of the camera’s orbit. As the camera returns to the front, she finishes with a gentle shoulder accent and a relaxed smile toward the lens. One uninterrupted shot, smooth camera movement, consistent facial features and embroidered patterns, natural anatomy, sharp subject detail, and subtle motion blur in her hair and hands.\n\noverall_soundscape: Gentle surf washes onto the sand beneath a light sea breeze. Soft fabric rustling accompanies her movements. No speech.\n\nnon_diegetic_music: A steady instrumental groove at 105 BPM, with warm bass, light percussion, and delicate acoustic guitar accents. The rhythm remains consistent and ends on a clean musical accent."
+        "value": "subject_definitions: <Subject 1> is the woman in the supplied <Picture 1>, with long black hair and white-and-purple armor with glowing violet details.\n\nsummary: [reference generation] A five-second video of <Subject 1> dancing on a peaceful beach.\n\nretention_analysis: <Subject 1>: fully_preserved - Keep her face, hair, and original armor. Place her on a beach.\n\ndetailed_description: [Shot 1] Photorealistic. <Subject 1> dances gently on a quiet beach at golden hour. She sways her torso and makes graceful arm gestures, ending with a soft smile. Her hair flows in the sea breeze, and the armor plates retain their shape. Warm sunlight, soft ocean waves, pale sand, and a clear sky.\n\noverall_soundscape: Gentle ocean waves and a soft sea breeze.\n\nnon_diegetic_music: Light piano and fingerpicked acoustic guitar at 85 BPM, with delicate percussion and a gentle ending."
       }
     },
     {
@@ -1594,25 +1717,98 @@
       }
     },
     {
+      "id": 32,
+      "type": "QuantFuncVideoResolution",
+      "pos": [
+        922.8,
+        -380
+      ],
+      "size": [
+        340,
+        290
+      ],
+      "flags": {},
+      "order": 24,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "localized_name": "stage1_width",
+          "name": "stage1_width",
+          "type": "INT",
+          "links": [
+            42
+          ]
+        },
+        {
+          "localized_name": "stage1_height",
+          "name": "stage1_height",
+          "type": "INT",
+          "links": [
+            43
+          ]
+        },
+        {
+          "localized_name": "output_width",
+          "name": "output_width",
+          "type": "INT",
+          "links": [
+            44
+          ]
+        },
+        {
+          "localized_name": "output_height",
+          "name": "output_height",
+          "type": "INT",
+          "links": [
+            45
+          ]
+        },
+        {
+          "localized_name": "upscale_method",
+          "name": "upscale_method",
+          "type": "COMBO",
+          "links": [
+            46
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "QuantFuncVideoResolution"
+      },
+      "widgets_values": [
+        "768p",
+        "16:9 (Widescreen)",
+        1.5,
+        "nearest-exact"
+      ],
+      "widgets_values_named": {
+        "resolution": "768p",
+        "aspect_ratio": "16:9 (Widescreen)",
+        "upscale_ratio": 1.5,
+        "upscale_method": "nearest-exact"
+      }
+    },
+    {
       "id": 33,
       "type": "QuantFuncNativeLoRA",
       "pos": [
-        587.4041352206207,
-        744.7912491350436
+        580,
+        750
       ],
       "size": [
-        267.1491120009103,
-        113.94094612577089
+        270,
+        82
       ],
       "flags": {},
-      "order": 11,
+      "order": 25,
       "mode": 0,
       "inputs": [
         {
           "localized_name": "model",
           "name": "model",
           "type": "MODEL",
-          "link": 39
+          "link": 47
         },
         {
           "localized_name": "lora_name",
@@ -1639,7 +1835,9 @@
           "name": "MODEL",
           "type": "MODEL",
           "links": [
-            49
+            7,
+            9,
+            30
           ]
         }
       ],
@@ -1647,250 +1845,30 @@
         "Node name for S&R": "QuantFuncNativeLoRA",
         "models": [
           {
-            "name": "minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors",
-            "url": "https://huggingface.co/lightx2v/Minimax-h3-Turbo/resolve/main/minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors",
+            "name": "minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors",
+            "url": "https://huggingface.co/lightx2v/Minimax-h3-Turbo/resolve/main/minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors",
             "directory": "loras"
           }
         ]
       },
       "widgets_values": [
-        "minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors",
+        "minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors",
         1.0
       ],
       "widgets_values_named": {
-        "lora_name": "minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors",
+        "lora_name": "minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors",
         "strength": 1.0
-      }
-    },
-    {
-      "id": 34,
-      "type": "QuantFuncVideoResolution",
-      "pos": [
-        922.8,
-        -380
-      ],
-      "size": [
-        340,
-        290
-      ],
-      "flags": {},
-      "order": 25,
-      "mode": 0,
-      "inputs": [],
-      "outputs": [
-        {
-          "localized_name": "stage1_width",
-          "name": "stage1_width",
-          "type": "INT",
-          "links": [
-            44
-          ]
-        },
-        {
-          "localized_name": "stage1_height",
-          "name": "stage1_height",
-          "type": "INT",
-          "links": [
-            45
-          ]
-        },
-        {
-          "localized_name": "output_width",
-          "name": "output_width",
-          "type": "INT",
-          "links": [
-            46
-          ]
-        },
-        {
-          "localized_name": "output_height",
-          "name": "output_height",
-          "type": "INT",
-          "links": [
-            47
-          ]
-        },
-        {
-          "localized_name": "upscale_method",
-          "name": "upscale_method",
-          "type": "COMBO",
-          "links": [
-            48
-          ]
-        }
-      ],
-      "properties": {
-        "Node name for S&R": "QuantFuncVideoResolution"
-      },
-      "widgets_values": [
-        "768p",
-        "16:9 (Widescreen)",
-        2.0,
-        "nearest-exact"
-      ],
-      "widgets_values_named": {
-        "resolution": "768p",
-        "aspect_ratio": "16:9 (Widescreen)",
-        "upscale_ratio": 2.0,
-        "upscale_method": "nearest-exact"
-      }
-    },
-    {
-      "id": 35,
-      "type": "QuantFuncConditionSelect",
-      "pos": [
-        540,
-        930
-      ],
-      "size": [
-        320,
-        390
-      ],
-      "flags": {},
-      "order": 26,
-      "mode": 0,
-      "inputs": [
-        {
-          "name": "model",
-          "type": "MODEL",
-          "link": 49
-        },
-        {
-          "name": "reference_pixels",
-          "type": "IMAGE",
-          "shape": 7,
-          "link": 50
-        },
-        {
-          "name": "custom_keep_mask",
-          "type": "MASK",
-          "shape": 7,
-          "link": null
-        },
-        {
-          "name": "reference_pixels_2",
-          "type": "IMAGE",
-          "shape": 7,
-          "link": 51
-        },
-        {
-          "name": "reference_pixels_3",
-          "type": "IMAGE",
-          "shape": 7,
-          "link": null
-        },
-        {
-          "name": "reference_pixels_4",
-          "type": "IMAGE",
-          "shape": 7,
-          "link": null
-        },
-        {
-          "name": "custom_keep_mask_2",
-          "type": "MASK",
-          "shape": 7,
-          "link": null
-        },
-        {
-          "name": "custom_keep_mask_3",
-          "type": "MASK",
-          "shape": 7,
-          "link": null
-        },
-        {
-          "name": "custom_keep_mask_4",
-          "type": "MASK",
-          "shape": 7,
-          "link": null
-        }
-      ],
-      "outputs": [
-        {
-          "name": "MODEL",
-          "type": "MODEL",
-          "links": [
-            40,
-            41,
-            42
-          ],
-          "slot_index": 0
-        }
-      ],
-      "properties": {
-        "Node name for S&R": "QuantFuncConditionSelect"
-      },
-      "widgets_values": [
-        true,
-        "threshold",
-        0.7,
-        1.5,
-        5.0,
-        "prefix_sparse_tail_full",
-        1,
-        false,
-        "native_mb"
-      ],
-      "widgets_values_named": {
-        "enabled": true,
-        "mode": "threshold",
-        "target_drop_ratio": 0.7,
-        "residual_threshold": 1.5,
-        "motion_threshold": 5.0,
-        "schedule": "prefix_sparse_tail_full",
-        "dense_tail_steps": 1,
-        "select_vlm_vision": false,
-        "provider": "native_mb"
       }
     }
   ],
   "links": [
     [
-      1,
-      3,
-      0,
-      8,
-      0,
-      "CLIP"
-    ],
-    [
-      2,
-      4,
-      0,
-      8,
-      1,
-      "VAE"
-    ],
-    [
-      3,
-      6,
-      0,
-      8,
-      2,
-      "IMAGE"
-    ],
-    [
-      4,
       7,
+      33,
       0,
-      8,
-      3,
-      "IMAGE"
-    ],
-    [
-      5,
-      30,
+      10,
       0,
-      8,
-      4,
-      "STRING"
-    ],
-    [
-      6,
-      31,
-      0,
-      8,
-      7,
-      "INT"
+      "MODEL"
     ],
     [
       8,
@@ -1899,6 +1877,14 @@
       10,
       1,
       "CONDITIONING"
+    ],
+    [
+      9,
+      33,
+      0,
+      12,
+      0,
+      "MODEL"
     ],
     [
       10,
@@ -1997,52 +1983,12 @@
       "LATENT"
     ],
     [
-      23,
-      4,
+      30,
+      33,
       0,
-      26,
-      1,
-      "VAE"
-    ],
-    [
-      24,
-      6,
-      0,
-      26,
-      2,
-      "IMAGE"
-    ],
-    [
-      25,
-      7,
-      0,
-      26,
-      3,
-      "IMAGE"
-    ],
-    [
       27,
-      31,
       0,
-      26,
-      6,
-      "INT"
-    ],
-    [
-      28,
-      21,
-      1,
-      26,
-      4,
-      "INT"
-    ],
-    [
-      29,
-      21,
-      2,
-      26,
-      5,
-      "INT"
+      "MODEL"
     ],
     [
       31,
@@ -2109,39 +2055,119 @@
       "VIDEO"
     ],
     [
-      39,
+      1,
+      3,
+      0,
+      8,
+      0,
+      "CLIP"
+    ],
+    [
       2,
+      4,
       0,
-      33,
+      8,
+      1,
+      "VAE"
+    ],
+    [
+      39,
+      5,
       0,
-      "MODEL"
+      8,
+      2,
+      "VAE"
+    ],
+    [
+      3,
+      6,
+      0,
+      8,
+      3,
+      "IMAGE"
+    ],
+    [
+      4,
+      7,
+      0,
+      8,
+      4,
+      "IMAGE"
+    ],
+    [
+      5,
+      30,
+      0,
+      8,
+      11,
+      "STRING"
+    ],
+    [
+      6,
+      31,
+      0,
+      8,
+      14,
+      "INT"
+    ],
+    [
+      23,
+      4,
+      0,
+      26,
+      1,
+      "VAE"
     ],
     [
       40,
-      35,
+      5,
       0,
-      10,
+      26,
+      2,
+      "VAE"
+    ],
+    [
+      24,
+      6,
       0,
-      "MODEL"
+      26,
+      3,
+      "IMAGE"
+    ],
+    [
+      25,
+      7,
+      0,
+      26,
+      4,
+      "IMAGE"
+    ],
+    [
+      28,
+      21,
+      1,
+      26,
+      11,
+      "INT"
+    ],
+    [
+      29,
+      21,
+      2,
+      26,
+      12,
+      "INT"
+    ],
+    [
+      27,
+      31,
+      0,
+      26,
+      13,
+      "INT"
     ],
     [
       41,
-      35,
-      0,
-      12,
-      0,
-      "MODEL"
-    ],
-    [
-      42,
-      35,
-      0,
-      27,
-      0,
-      "MODEL"
-    ],
-    [
-      43,
       8,
       0,
       26,
@@ -2149,78 +2175,62 @@
       "CONDITIONING"
     ],
     [
-      44,
-      34,
+      42,
+      32,
       0,
       8,
-      5,
+      12,
       "INT"
     ],
     [
-      45,
-      34,
+      43,
+      32,
       1,
       8,
-      6,
+      13,
       "INT"
     ],
     [
-      46,
-      34,
+      44,
+      32,
       2,
       21,
       3,
       "INT"
     ],
     [
-      47,
-      34,
+      45,
+      32,
       3,
       21,
       4,
       "INT"
     ],
     [
-      48,
-      34,
+      46,
+      32,
       4,
       21,
       2,
       "COMBO"
     ],
     [
-      49,
+      47,
+      2,
+      0,
       33,
       0,
-      35,
-      0,
       "MODEL"
-    ],
-    [
-      50,
-      6,
-      0,
-      35,
-      1,
-      "IMAGE"
-    ],
-    [
-      51,
-      7,
-      0,
-      35,
-      3,
-      "IMAGE"
     ]
   ],
   "groups": [],
   "config": {},
   "extra": {
     "ds": {
-      "scale": 1.169230260000001,
+      "scale": 1.2861532860000013,
       "offset": [
-        -284.3190911001735,
-        -123.17396257927017
+        -753.2223920466022,
+        -111.1264274072294
       ]
     }
   },

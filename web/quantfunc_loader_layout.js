@@ -5,7 +5,7 @@
 // layout it is saved with, so a remapped or new node is never remapped again.
 import { app } from "../../scripts/app.js";
 
-const LAYOUT = 5;                  // node.properties.qf_layout of a loader saved with the current order
+const LAYOUT = 6;                  // node.properties.qf_layout of a loader saved with the current order
 const SOL_VERSION = 3;             // node.properties.qf_sol_version of the unified sparse_attn widget schema
 // Earlier saved orders the loaders may meet, with the type each number / switch / dropdown value had: a saved workflow
 // is remapped only when its values have exactly one of these shapes. Layout 3 trailing switch slots leave type empty
@@ -47,6 +47,9 @@ const EARLIER = {
      V("sol_start_percent", "number"), V("sol_end_percent", "number"), V("step_cache", "number"),
      V("block_cache", "number"), V("quality_enhance", "boolean"), V("audio_enhance", "boolean"),
      V("pinned_memory", "boolean")],
+    [V("transformer"), V("model_config"), V("attention_backend"), V("sparse_attn", "string"),
+     V("step_cache", "number"), V("block_cache", "number"), V("quality_enhance", "boolean"),
+     V("audio_enhance", "boolean"), V("pinned_memory", "boolean")],
   ],
   QuantFuncKrea2Loader: [
     [V("transformer"), V("model_config"), V("attention_backend"), V("quality_enhance", "boolean"), V("pinned_memory", "boolean")],
@@ -69,13 +72,23 @@ const EARLIER = {
     [V("transformer"), V("model_config"), V("attention_backend"), V("sparse_attn", "string"),
      V("sol_start_percent", "number"), V("sol_end_percent", "number"), V("quality_enhance", "boolean"),
      V("pinned_memory", "boolean")],
+    [V("transformer"), V("model_config"), V("attention_backend"), V("sparse_attn", "string"),
+     V("quality_enhance", "boolean"), V("pinned_memory", "boolean")],
+  ],
+  QuantFuncH3ImageLoader: [
+    [V("transformer"), V("model_config"), V("attention_backend"), V("sparse_attn", "string"),
+     V("quality_enhance", "boolean"), V("pinned_memory", "boolean")],
+  ],
+  QuantFuncMOSSImageLoader: [
+    [V("transformer"), V("model_config"), V("attention_backend"), V("sparse_attn", "string"),
+     V("quality_enhance", "boolean"), V("pinned_memory", "boolean")],
   ],
 };
 
 const isLoader = (name) => typeof name === "string" && name.startsWith("QuantFunc") && name.endsWith("Loader");
 const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
 const V2_ONLY_KEYS = ["sol_enabled", "sol_window_enabled", "sol_min_tokens", "sol_sink_conditioning"];
-const TRAILING_SWITCHES = ["quality_enhance", "audio_enhance", "pinned_memory"];
+const TRAILING_SWITCHES = ["quality_enhance", "audio_enhance", "refs_speedup", "pinned_memory"];
 const KNOWN_LEGACY_WIDGETS = new Set(
   Object.values(EARLIER).flatMap(orders => orders.flatMap(order => order.map(([name]) => name)))
 );

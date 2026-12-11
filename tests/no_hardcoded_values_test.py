@@ -214,6 +214,12 @@ ALLOWED = {
     ("qf_cond_select.py", "_MB_GPU_VRAM_FREE_FRAC"): "usable free-VRAM safety fraction for GPU macroblock chunk sizing (host VRAM policy)",
     ("qf_cond_select.py", "_MB_GPU_FRAME_WORK_MULTIPLIER"): "peak scratch memory multiplier per frame in GPU macroblock analysis (host VRAM policy)",
     ("qf_cond_select.py", "_MB_GPU_DCT_MICROBATCH_BLOCKS"): "micro-batch block count for bounded-VRAM 8x8 DCT energy computation (host VRAM policy)",
+    ("qf_cond_select.py", "_PROVENANCE_MAX_TOTAL_BYTES"): "hard host-RAM cap across all cached VAE latent provenance uint8 luma entries (host memory policy)",
+    ("qf_cond_select.py", "_PROVENANCE_MAX_ENTRY_BYTES"): "per-entry host-RAM cap for O(1) pre-allocation guard in VAE provenance capture (host memory policy)",
+    ("qf_cond_select.py", "_PROVENANCE_MAX_ENTRIES"): "maximum active entry count in bounded LRU VAE latent provenance registry (host memory policy)",
+    ("qf_cond_select.py", "_TERMINAL_SIGMA_EPS"): "epsilon distinguishing terminal last_sigma==0 from non-terminal stage-1 schedules (schedule policy)",
+    ("qf_cond_select.py", "_H3_LOADER_TAIL2_MIN_STEPS"): "minimum terminal step count for H3 Loader refs_speedup to allocate 2 dense tail steps (schedule policy)",
+    ("qf_cond_select.py", "_H3_LOADER_TAIL1_MIN_STEPS"): "minimum terminal step count for H3 Loader refs_speedup to allocate 1 dense tail step (schedule policy)",
 }
 
 

@@ -19,6 +19,7 @@ import comfy.supported_models
 import comfy.supported_models_base
 import comfy.utils
 
+from . import qf_cond_select
 from . import qf_engine as qfe
 from . import qf_modelpatcher as qfmp
 from .qf_modelpatcher import _qf_dtype
@@ -301,8 +302,9 @@ class QFMossImageModel(qfmp.QFImageSessionModel, _MOSS_IMAGE_BASE):
                     scaled = self.process_latent_in(lat)
                     if int(scaled.shape[1]) < self._in_channels:
                         scaled = F.pad(scaled, (0, 0, 0, 0, 0, self._in_channels - int(scaled.shape[1])))
+                    qf_cond_select.propagate_latent_provenance(lat, scaled)
                     processed.append(scaled)
-                out["ref_latents"] = comfy.conds.CONDList(processed)
+                out["ref_latents"] = qf_cond_select.wrap_provenance_cond_list(comfy.conds.CONDList(processed))
                 out["ref_latents_method"] = comfy.conds.CONDConstant(canon_method)
                 self._run_ref_latents_method = canon_method
             elif raw_method is not None:

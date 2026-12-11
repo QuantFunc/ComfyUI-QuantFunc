@@ -10,6 +10,7 @@ import os
 import comfy.model_base
 import comfy.supported_models
 
+from . import qf_cond_select
 from . import qf_engine as qfe
 from . import qf_modelpatcher as qfmp
 
@@ -62,8 +63,16 @@ class QFQwenImage21Model(qfmp.QFImageSessionModel, comfy.model_base.QwenImage21)
         out = super().extra_conds(**kwargs)
         try:
             self._run_cond_groups = getattr(self, "_run_cond_groups", 0) + 1
-            if kwargs.get("reference_latents") is not None:
+            raw_refs = kwargs.get("reference_latents")
+            if raw_refs is not None:
                 self._run_has_refs = True
+                ref_cond = out.get("ref_latents")
+                proc_refs = getattr(ref_cond, "cond", None)
+                if isinstance(proc_refs, (list, tuple)) and len(proc_refs) == len(raw_refs):
+                    for raw_lat, proc_lat in zip(raw_refs, proc_refs):
+                        qf_cond_select.propagate_latent_provenance(raw_lat, proc_lat)
+                if ref_cond is not None:
+                    out["ref_latents"] = qf_cond_select.wrap_provenance_cond_list(ref_cond)
             return out
         except BaseException:
             self._reset_run_cond_state()

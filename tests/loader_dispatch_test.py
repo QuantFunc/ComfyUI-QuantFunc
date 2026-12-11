@@ -274,16 +274,25 @@ def main():
               for v in _real.values()))
 
     _sparse_common = ["model_config", "attention_backend", "sparse_attn"]
-    check("LTX node surface matches Layout 5 spec",
+    check("LTX node surface matches Layout 6 spec (no refs_speedup)",
           list(LtxL.INPUT_TYPES()["required"]) == ["transformer"]
-          and list(LtxL.INPUT_TYPES()["optional"]) == _sparse_common + ["step_cache", "block_cache", "quality_enhance", "pinned_memory"])
-    check("H3 node surface matches Layout 5 spec",
+          and list(LtxL.INPUT_TYPES()["optional"]) == _sparse_common + ["step_cache", "block_cache", "quality_enhance", "pinned_memory"]
+          and "refs_speedup" not in LtxL.INPUT_TYPES()["optional"])
+    check("Krea2 node surface matches Layout 6 spec (no refs_speedup)",
+          list(KreaL.INPUT_TYPES()["required"]) == ["transformer"]
+          and list(KreaL.INPUT_TYPES()["optional"]) == _sparse_common + ["quality_enhance", "pinned_memory"]
+          and "refs_speedup" not in KreaL.INPUT_TYPES()["optional"])
+    check("H3 node surface matches Layout 6 spec (refs_speedup before pinned_memory, default False)",
           list(H3L.INPUT_TYPES()["required"]) == ["transformer"]
-          and list(H3L.INPUT_TYPES()["optional"]) == _sparse_common + ["step_cache", "block_cache", "quality_enhance", "audio_enhance", "pinned_memory"])
-    check("Krea2, QI21, H3Image & MOSSImage node surfaces match Layout 5 spec",
+          and list(H3L.INPUT_TYPES()["optional"]) == _sparse_common + ["step_cache", "block_cache", "quality_enhance", "audio_enhance", "refs_speedup", "pinned_memory"]
+          and H3L.INPUT_TYPES()["optional"]["refs_speedup"][0] == "BOOLEAN"
+          and H3L.INPUT_TYPES()["optional"]["refs_speedup"][1]["default"] is False)
+    check("QI21, H3Image & MOSSImage node surfaces match Layout 6 spec (refs_speedup before pinned_memory, default False)",
           all(list(cls.INPUT_TYPES()["required"]) == ["transformer"]
-              and list(cls.INPUT_TYPES()["optional"]) == _sparse_common + ["quality_enhance", "pinned_memory"]
-              for cls in (KreaL, QiL, H3ImgL, MossL)))
+              and list(cls.INPUT_TYPES()["optional"]) == _sparse_common + ["quality_enhance", "refs_speedup", "pinned_memory"]
+              and cls.INPUT_TYPES()["optional"]["refs_speedup"][0] == "BOOLEAN"
+              and cls.INPUT_TYPES()["optional"]["refs_speedup"][1]["default"] is False
+              for cls in (QiL, H3ImgL, MossL)))
     _legacy_hidden_keys = {
         "quality", "sol_tau", "sol_version", "sol_enabled", "sol_window_enabled",
         "sol_start_percent", "sol_end_percent", "sol_min_tokens", "sol_sink_conditioning",
@@ -884,6 +893,12 @@ def main():
         and qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES()["optional"]["pinned_memory"][1]["default"] is False
         for n in _SIX
     )
+    _refs_load_sigs_ok = (
+        all(inspect.signature(qfn.NODE_CLASS_MAPPINGS[n].load).parameters["refs_speedup"].default is False
+            for n in ("QuantFuncH3Loader", "QuantFuncH3ImageLoader", "QuantFuncQwenImage21Loader", "QuantFuncMOSSImageLoader"))
+        and all("refs_speedup" not in inspect.signature(qfn.NODE_CLASS_MAPPINGS[n].load).parameters
+                for n in ("QuantFuncLTXLoader", "QuantFuncKrea2Loader"))
+    )
     check("T13/T19 polymorphism MRO, loader base inheritance & fresh QFLTXModel _pending_frame_t_scale is None",
           issubclass(qh3.QFH3Model, qfmp.QFAVSessionModel)
           and issubclass(qlm.QFLTXAVModel, qfmp.QFAVSessionModel)
@@ -895,16 +910,22 @@ def main():
           and issubclass(qmoss.QFMossImageModel, qfmp.QFImageSessionModel)
           and all(issubclass(qfn.NODE_CLASS_MAPPINGS[n], qfn._QuantFuncLoaderBase) for n in _SIX)
           and _load_sigs_ok
+          and _refs_load_sigs_ok
           and _ltx_plain._pending_frame_t_scale is None and _ltx_plain._pending_audio_frame_t_scale is None)
 
     # ── 10) P05/P06: _num_steps lifecycle, LoRA isolation & live session JSON multi-stage ──
-    _h3_bal = H3L.load("fx-minimax-h3-quantfunc-int4.safetensors", "minimax-h3-fl2va", sparse_attn="balanced")[0]
+    _h3_bal = H3L.load("fx-minimax-h3-quantfunc-int4.safetensors", "minimax-h3-fl2va", sparse_attn="balanced", refs_speedup=True)[0]
     _m_h3 = _h3_bal.model
-    _init_num_steps_ok = _m_h3._num_steps == 0 and "plan_interval" not in _m_h3.dial_opts()["sparse"]
+    _init_num_steps_ok = (
+        _m_h3._num_steps == 0
+        and _m_h3._loader_refs_speedup is True
+        and "plan_interval" not in _m_h3.dial_opts()["sparse"]
+    )
     _m_h3._num_steps = 3
     _h3_bal_lora = LoraNode.apply(_h3_bal, "a.safetensors", 0.5)[0]
     _lora_num_steps_ok = (
         _h3_bal_lora.model._num_steps == 0
+        and _h3_bal_lora.model._loader_refs_speedup is True
         and "plan_interval" not in _h3_bal_lora.model.dial_opts()["sparse"]
     )
     _bad_sol_type_ok = False

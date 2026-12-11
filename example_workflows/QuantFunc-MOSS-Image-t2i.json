@@ -52,7 +52,7 @@
         }
       ],
       "properties": {
-        "qf_layout": 5,
+        "qf_layout": 6,
         "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncMOSSImageLoader",
         "models": [
@@ -69,6 +69,7 @@
         "auto",
         "off",
         true,
+        false,
         false
       ]
     },

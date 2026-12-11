@@ -12,12 +12,16 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
+import logging
 import math
 import os
 import sys
 import threading
 from typing import Any
+import weakref
 import zlib
+
+_log = logging.getLogger(__name__)
 
 LOCAL_NATIVE_MB_ALGO_VERSION = 1
 NATIVE_MB_ALGO_VERSION = LOCAL_NATIVE_MB_ALGO_VERSION
@@ -113,6 +117,13 @@ _MB_GPU_VRAM_HARD_CAP_BYTES = 128 * 1024 * 1024
 _MB_GPU_VRAM_FREE_FRAC = 0.25
 _MB_GPU_FRAME_WORK_MULTIPLIER = 6
 _MB_GPU_DCT_MICROBATCH_BLOCKS = 4096
+
+_PROVENANCE_MAX_TOTAL_BYTES = 256 * 1024 * 1024
+_PROVENANCE_MAX_ENTRY_BYTES = 256 * 1024 * 1024
+_PROVENANCE_MAX_ENTRIES = 128
+_TERMINAL_SIGMA_EPS = 1e-6
+_H3_LOADER_TAIL2_MIN_STEPS = 6
+_H3_LOADER_TAIL1_MIN_STEPS = 2
 
 _ENV_COND_SELECT_DEVICE = "QF_COND_SELECT_DEVICE"
 _VALID_DEVICE_MODES = ("auto", "cuda", "cpu")
@@ -358,11 +369,12 @@ class ConditionSelectConfig:
 
 @dataclass(frozen=True)
 class CondSelectAttachment:
-    """Immutable per-model condition selection state attached by QuantFuncConditionSelect."""
+    """Immutable per-model condition selection state attached by QuantFuncConditionSelect or Loader refs_speedup."""
 
     config: ConditionSelectConfig
     reference_pixels: Any = None
     custom_keep_mask: Any = None
+    auto_bind: bool = False
 
 
 def token_tags_to_vision_ranges(tags: Any) -> list[list[int]]:
@@ -2583,6 +2595,466 @@ def _compute_entry_mask(
     return NativeMacroblockProvider().compute_keep_mask(px_src, orig_grid, cfg, temporal_grid=temporal_grid)
 
 
+class _ProvenancePayload:
+    """Shared compact CPU uint8 luma [T, H, W, 1] payload with deduplicated alias tracking."""
+
+    __slots__ = ("luma_u8", "nbytes", "ref_keys")
+
+    def __init__(self, luma_u8: Any, nbytes: int):
+        self.luma_u8 = luma_u8
+        self.nbytes = int(nbytes)
+        self.ref_keys: set[int] = set()
+
+
+class _ProvenanceEntry:
+    """Per-tensor provenance binding with monotonic token ABA guard and GC finalizer."""
+
+    __slots__ = ("tid", "token", "ref", "payload", "finalizer")
+
+    def __init__(self, tid: int, token: int, ref: Any, payload: _ProvenancePayload, finalizer: Any):
+        self.tid = tid
+        self.token = token
+        self.ref = ref
+        self.payload = payload
+        self.finalizer = finalizer
+
+
+class _LatentProvenanceRegistry:
+    """Thread-safe bounded LRU mapping encoded latent tensor identity -> compact uint8 luma payload."""
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._entries: OrderedDict[int, _ProvenanceEntry] = OrderedDict()
+        self._total_bytes = 0
+        self._token_seq = 0
+
+    def _remove_entry_locked(self, tid: int, *, detach_finalizer: bool) -> None:
+        ent = self._entries.pop(tid, None)
+        if ent is None:
+            return
+        ent.payload.ref_keys.discard(tid)
+        if not ent.payload.ref_keys:
+            self._total_bytes = max(0, self._total_bytes - ent.payload.nbytes)
+        if detach_finalizer:
+            ent.finalizer.detach()
+
+    def _evict_if_token(self, tid: int, token: int) -> None:
+        with self._lock:
+            cur = self._entries.get(tid)
+            if cur is not None and cur.token == token:
+                self._remove_entry_locked(tid, detach_finalizer=False)
+
+    def _enforce_limits_locked(self, protect_tid: int) -> None:
+        while (
+            len(self._entries) > _PROVENANCE_MAX_ENTRIES
+            or self._total_bytes > _PROVENANCE_MAX_TOTAL_BYTES
+        ):
+            oldest_tid = next(iter(self._entries))
+            if oldest_tid == protect_tid:
+                break
+            self._remove_entry_locked(oldest_tid, detach_finalizer=True)
+
+    def bind_payload(self, tensor: Any, payload: _ProvenancePayload) -> bool:
+        if tensor is None or payload is None:
+            return False
+        if payload.nbytes <= 0 or payload.nbytes > _PROVENANCE_MAX_ENTRY_BYTES:
+            return False
+        tid = id(tensor)
+        with self._lock:
+            cur = self._entries.get(tid)
+            if cur is not None:
+                if cur.ref() is tensor and cur.payload is payload:
+                    self._entries.move_to_end(tid)
+                    return True
+                self._remove_entry_locked(tid, detach_finalizer=True)
+            self._token_seq += 1
+            token = self._token_seq
+            try:
+                ref = weakref.ref(tensor)
+                finalizer = weakref.finalize(tensor, self._evict_if_token, tid, token)
+            except TypeError:
+                return False
+            finalizer.atexit = False
+            if not payload.ref_keys:
+                self._total_bytes += payload.nbytes
+            payload.ref_keys.add(tid)
+            self._entries[tid] = _ProvenanceEntry(tid, token, ref, payload, finalizer)
+            self._entries.move_to_end(tid)
+            self._enforce_limits_locked(tid)
+            return True
+
+    def lookup_payload(self, tensor: Any) -> _ProvenancePayload | None:
+        if tensor is None:
+            return None
+        tid = id(tensor)
+        with self._lock:
+            ent = self._entries.get(tid)
+            if ent is None:
+                return None
+            if ent.ref() is not tensor:
+                self._remove_entry_locked(tid, detach_finalizer=True)
+                return None
+            self._entries.move_to_end(tid)
+            return ent.payload
+
+    def propagate(self, src: Any, dst: Any) -> None:
+        if src is dst:
+            return
+        if src is None or dst is None:
+            return
+        with self._lock:
+            payload = self.lookup_payload(src)
+            if payload is None:
+                return
+            self.bind_payload(dst, payload)
+
+    def clear(self) -> None:
+        with self._lock:
+            for tid in list(self._entries.keys()):
+                self._remove_entry_locked(tid, detach_finalizer=True)
+            self._total_bytes = 0
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            live_payloads = {id(ent.payload) for ent in self._entries.values()}
+            return {
+                "entries": len(self._entries),
+                "payloads": len(live_payloads),
+                "total_bytes": self._total_bytes,
+            }
+
+
+_PROVENANCE_REGISTRY = _LatentProvenanceRegistry()
+_PROVENANCE_HOOK_LOCAL = threading.local()
+_PROVENANCE_COND_LIST_CLASSES: dict[type, type] = {}
+_PROVENANCE_COND_LIST_LOCK = threading.Lock()
+
+
+def _extract_compact_luma_u8(pixels: Any):
+    """Extract compact CPU uint8 BT.601 luma [T, H, W, 1] with O(1) cap pre-check and <=32 MiB slicing."""
+    import torch  # noqa: PLC0415
+
+    if not torch.is_tensor(pixels) or int(pixels.ndim) != 4:
+        return None
+    t_eff, h_crop, w_crop, c_in = (int(d) for d in pixels.shape)
+    if t_eff <= 0 or h_crop <= 0 or w_crop <= 0 or c_in not in (1, 3, 4):
+        return None
+    nbytes = t_eff * h_crop * w_crop
+    if nbytes > _PROVENANCE_MAX_ENTRY_BYTES:
+        _log.warning(
+            "qf_cond_select: skipping VAE provenance for shape (%d, %d, %d) (%d bytes exceeds %d cap)",
+            t_eff, h_crop, w_crop, nbytes, _PROVENANCE_MAX_ENTRY_BYTES,
+        )
+        return None
+
+    rgb = _strip_alpha_if_rgba(pixels.detach())
+    c_rgb = int(rgb.shape[-1])
+    if c_rgb not in (1, 3):
+        return None
+    scale_mode = _prescan_torch_scale_mode(rgb)
+
+    with torch.no_grad():
+        if rgb.dtype == torch.uint8 and c_rgb == 1:
+            dst = rgb.to(device="cpu", dtype=torch.uint8).contiguous()
+            if dst.data_ptr() == rgb.data_ptr():
+                dst = dst.clone()
+            return dst
+
+        dst = torch.empty((t_eff, h_crop, w_crop, 1), dtype=torch.uint8, device="cpu")
+        frame_f32_bytes = max(1, h_crop * w_crop * c_rgb * 4)
+        work_dev = rgb.device
+        if frame_f32_bytes <= _SLICE_BUDGET_BYTES:
+            step_t = max(1, _SLICE_BUDGET_BYTES // frame_f32_bytes)
+            for t0 in range(0, t_eff, step_t):
+                t1 = min(t_eff, t0 + step_t)
+                y = _frames_slice_to_luma_torch(rgb[t0:t1], scale_mode, work_dev)
+                dst[t0:t1, :, :, 0].copy_(
+                    torch.clamp(torch.round(y), 0.0, 255.0).to(dtype=torch.uint8).cpu(),
+                    non_blocking=False,
+                )
+                del y
+        else:
+            row_f32_bytes = max(1, w_crop * c_rgb * 4)
+            rows_per_chunk = max(1, _SLICE_BUDGET_BYTES // row_f32_bytes)
+            for t in range(t_eff):
+                frame_slice = rgb[t : t + 1]
+                for y0 in range(0, h_crop, rows_per_chunk):
+                    y1 = min(h_crop, y0 + rows_per_chunk)
+                    y = _frames_slice_to_luma_torch(frame_slice[:, y0:y1, :, :], scale_mode, work_dev)
+                    dst[t : t + 1, y0:y1, :, 0].copy_(
+                        torch.clamp(torch.round(y), 0.0, 255.0).to(dtype=torch.uint8).cpu(),
+                        non_blocking=False,
+                    )
+                    del y
+    return dst
+
+
+def register_latent_provenance(latent: Any, pixels: Any) -> bool:
+    """Register compact CPU uint8 luma provenance for an encoded latent tensor."""
+    if latent is None or pixels is None:
+        return False
+    luma_u8 = _extract_compact_luma_u8(pixels)
+    if luma_u8 is None:
+        return False
+    nbytes = int(luma_u8.numel()) * int(luma_u8.element_size())
+    payload = _ProvenancePayload(luma_u8, nbytes)
+    return _PROVENANCE_REGISTRY.bind_payload(latent, payload)
+
+
+def propagate_latent_provenance(src: Any, dst: Any) -> None:
+    """Alias provenance from src latent to dst latent without duplicating pixel bytes."""
+    if src is dst:
+        return
+    _PROVENANCE_REGISTRY.propagate(src, dst)
+
+
+def lookup_latent_provenance(latent: Any) -> Any:
+    """Return compact CPU uint8 luma [T, H, W, 1] for latent, or None on miss / stale id."""
+    payload = _PROVENANCE_REGISTRY.lookup_payload(latent)
+    return None if payload is None else payload.luma_u8
+
+
+def _clear_latent_provenance() -> None:
+    """Clear all entries in the latent provenance registry (test helper)."""
+    _PROVENANCE_REGISTRY.clear()
+
+
+def _provenance_registry_stats() -> dict[str, int]:
+    """Return read-only entry/payload/byte statistics for the provenance registry."""
+    return _PROVENANCE_REGISTRY.stats()
+
+
+def _provenance_depth_enter() -> int:
+    depth = int(getattr(_PROVENANCE_HOOK_LOCAL, "depth", 0)) + 1
+    _PROVENANCE_HOOK_LOCAL.depth = depth
+    return depth
+
+
+def _provenance_depth_exit() -> None:
+    depth = int(getattr(_PROVENANCE_HOOK_LOCAL, "depth", 1)) - 1
+    _PROVENANCE_HOOK_LOCAL.depth = max(0, depth)
+
+
+def _record_vae_encode_provenance(vae: Any, pixel_samples: Any, out: Any, *, tiled: bool) -> None:
+    try:
+        import torch  # noqa: PLC0415
+
+        if getattr(vae, "latent_dim", 2) == 1 or getattr(vae, "extra_1d_channel", None) is not None:
+            return
+        if not torch.is_tensor(pixel_samples) or not torch.is_tensor(out):
+            return
+        if int(pixel_samples.ndim) != 4 or int(pixel_samples.shape[-1]) not in (1, 3, 4):
+            return
+        if int(out.ndim) not in (4, 5):
+            return
+        is_video_vae = (getattr(vae, "latent_dim", 2) == 3) and not bool(getattr(vae, "not_video", False))
+        if not is_video_vae and int(pixel_samples.shape[0]) != 1:
+            return
+
+        crop_fn = getattr(vae, "vae_encode_crop_pixels", None)
+        cropped = crop_fn(pixel_samples) if callable(crop_fn) else pixel_samples
+        if not torch.is_tensor(cropped) or int(cropped.ndim) != 4:
+            return
+
+        if tiled and is_video_vae and not bool(getattr(vae, "handles_tiling", False)):
+            up_r = getattr(vae, "upscale_ratio", None)
+            dn_r = getattr(vae, "downscale_ratio", None)
+            if isinstance(up_r, (tuple, list)) and isinstance(dn_r, (tuple, list)) and up_r and dn_r:
+                if callable(up_r[0]) and callable(dn_r[0]):
+                    maximum = int(up_r[0](dn_r[0](int(cropped.shape[0]))))
+                    if maximum <= 0:
+                        return
+                    if maximum < int(cropped.shape[0]):
+                        cropped = cropped[:maximum]
+
+        register_latent_provenance(out, cropped)
+    except Exception as exc:  # noqa: BLE001
+        _log.debug("qf_cond_select: VAE provenance capture skipped: %s", exc)
+
+
+def install_vae_provenance_hook(vae_cls: Any = None) -> bool:
+    """Idempotently wrap VAE.encode and VAE.encode_tiled to capture compact luma provenance."""
+    if vae_cls is None:
+        import comfy.sd as csd  # noqa: PLC0415
+
+        vae_cls = csd.VAE
+    if vae_cls.__dict__.get("_qf_provenance_wrapped", False):
+        return False
+
+    orig_encode = vae_cls.encode
+    orig_encode_tiled = getattr(vae_cls, "encode_tiled", None)
+
+    def _wrapped_encode(self, pixel_samples, *args, **kwargs):
+        depth = _provenance_depth_enter()
+        try:
+            out = orig_encode(self, pixel_samples, *args, **kwargs)
+            if depth == 1:
+                _record_vae_encode_provenance(self, pixel_samples, out, tiled=False)
+            return out
+        finally:
+            _provenance_depth_exit()
+
+    vae_cls._qf_orig_encode = orig_encode
+    vae_cls.encode = _wrapped_encode
+
+    if orig_encode_tiled is not None:
+        def _wrapped_encode_tiled(self, pixel_samples, *args, **kwargs):
+            depth = _provenance_depth_enter()
+            try:
+                out = orig_encode_tiled(self, pixel_samples, *args, **kwargs)
+                if depth == 1:
+                    _record_vae_encode_provenance(self, pixel_samples, out, tiled=True)
+                return out
+            finally:
+                _provenance_depth_exit()
+
+        vae_cls._qf_orig_encode_tiled = orig_encode_tiled
+        vae_cls.encode_tiled = _wrapped_encode_tiled
+
+    vae_cls._qf_provenance_wrapped = True
+    return True
+
+
+def uninstall_vae_provenance_hook(vae_cls: Any = None) -> bool:
+    """Restore original VAE.encode and VAE.encode_tiled methods (test helper)."""
+    if vae_cls is None:
+        import comfy.sd as csd  # noqa: PLC0415
+
+        vae_cls = csd.VAE
+    if not vae_cls.__dict__.get("_qf_provenance_wrapped", False):
+        return False
+    orig_encode = vae_cls.__dict__.get("_qf_orig_encode")
+    orig_encode_tiled = vae_cls.__dict__.get("_qf_orig_encode_tiled")
+    if orig_encode is not None:
+        vae_cls.encode = orig_encode
+    if orig_encode_tiled is not None:
+        vae_cls.encode_tiled = orig_encode_tiled
+    delattr(vae_cls, "_qf_provenance_wrapped")
+    if "_qf_orig_encode" in vae_cls.__dict__:
+        delattr(vae_cls, "_qf_orig_encode")
+    if "_qf_orig_encode_tiled" in vae_cls.__dict__:
+        delattr(vae_cls, "_qf_orig_encode_tiled")
+    return True
+
+
+def _get_provenance_cond_list_class(base_cls: type) -> type:
+    with _PROVENANCE_COND_LIST_LOCK:
+        sub = _PROVENANCE_COND_LIST_CLASSES.get(base_cls)
+        if sub is not None:
+            return sub
+
+        class _QFProvenanceCONDList(base_cls):
+            _qf_provenance_cond_list_tag = "provenance"
+
+            def process_cond(self, batch_size, **kwargs):
+                res = super().process_cond(batch_size, **kwargs)
+                res_cond = getattr(res, "cond", None)
+                if isinstance(res_cond, (list, tuple)) and len(res_cond) == len(self.cond):
+                    for src, dst in zip(self.cond, res_cond):
+                        propagate_latent_provenance(src, dst)
+                return res
+
+            def concat(self, others):
+                out = super().concat(others)
+                if not others:
+                    if isinstance(out, (list, tuple)) and len(out) == len(self.cond):
+                        for src, dst in zip(self.cond, out):
+                            propagate_latent_provenance(src, dst)
+                    return out
+                if not isinstance(out, (list, tuple)):
+                    return out
+                import torch  # noqa: PLC0415
+
+                branches = [self, *others]
+                for idx, dst in enumerate(out):
+                    payloads = []
+                    for br in branches:
+                        bcond = getattr(br, "cond", None)
+                        if isinstance(bcond, (list, tuple)) and idx < len(bcond):
+                            payloads.append(_PROVENANCE_REGISTRY.lookup_payload(bcond[idx]))
+                        else:
+                            payloads.append(None)
+                    if any(p is None for p in payloads):
+                        if any(p is not None for p in payloads):
+                            _log.warning(
+                                "qf_cond_select: CFG ref_latents[%d] provenance missing on one or more branches; "
+                                "keeping full reference tokens for this slot.",
+                                idx,
+                            )
+                        continue
+                    p0 = payloads[0]
+                    if all(p is p0 for p in payloads[1:]):
+                        _PROVENANCE_REGISTRY.bind_payload(dst, p0)
+                        continue
+                    matched = True
+                    for p in payloads[1:]:
+                        if tuple(p.luma_u8.shape) != tuple(p0.luma_u8.shape) or not bool(
+                            torch.equal(p.luma_u8, p0.luma_u8)
+                        ):
+                            matched = False
+                            break
+                    if matched:
+                        _PROVENANCE_REGISTRY.bind_payload(dst, p0)
+                    else:
+                        _log.warning(
+                            "qf_cond_select: CFG ref_latents[%d] provenance differs across branches; "
+                            "keeping full reference tokens for this slot.",
+                            idx,
+                        )
+                return out
+
+        _QFProvenanceCONDList.__name__ = f"_QFProvenance{base_cls.__name__}"
+        _PROVENANCE_COND_LIST_CLASSES[base_cls] = _QFProvenanceCONDList
+        return _QFProvenanceCONDList
+
+
+def wrap_provenance_cond_list(cond_list: Any) -> Any:
+    """Wrap a ComfyUI CONDList so process_cond and concat propagate latent provenance."""
+    if cond_list is None or not hasattr(cond_list, "cond"):
+        return cond_list
+    if getattr(cond_list, "_qf_provenance_cond_list_tag", None) == "provenance":
+        return cond_list
+    sub_cls = _get_provenance_cond_list_class(type(cond_list))
+    return sub_cls(cond_list.cond)
+
+
+def resolve_loader_h3_schedule(num_steps: int | None, last_sigma: float | None) -> tuple[str, int]:
+    """Choose optimal (schedule_mode, dense_tail_steps) for H3 video Loader refs_speedup."""
+    if last_sigma is not None and float(last_sigma) > _TERMINAL_SIGMA_EPS:
+        return ("static", 0)
+    n = int(num_steps or 0)
+    if n >= _H3_LOADER_TAIL2_MIN_STEPS:
+        return ("prefix_sparse_tail_full", 2)
+    if n >= _H3_LOADER_TAIL1_MIN_STEPS:
+        return ("prefix_sparse_tail_full", 1)
+    return ("static", 0)
+
+
+def build_loader_default_attachment(
+    *,
+    is_video_model: bool,
+    num_steps: int | None = None,
+    last_sigma: float | None = None,
+) -> CondSelectAttachment:
+    """Synthesize Loader refs_speedup=True default attachment using VAE provenance auto-binding."""
+    sched_mode, dts = (
+        resolve_loader_h3_schedule(num_steps, last_sigma) if is_video_model else ("static", 0)
+    )
+    cfg = ConditionSelectConfig(
+        enabled=True,
+        provider="native_mb",
+        mode="threshold",
+        tau_m=DEFAULT_TAU_M,
+        tau_r=DEFAULT_IMAGE_TAU_R,
+        image_tau_r=DEFAULT_IMAGE_TAU_R,
+        target_drop_ratio=None,
+        schedule_mode=sched_mode,
+        dense_tail_steps=dts,
+        select_vlm_vision=False,
+    )
+    return CondSelectAttachment(config=cfg, auto_bind=True)
+
+
 def build_cond_select_schedule_dict(cfg: ConditionSelectConfig) -> dict[str, Any] | None:
     """Return engine wire cond_select_schedule dict when non-default, else None."""
     if cfg.schedule_mode == "static" and cfg.dense_tail_steps == 0:
@@ -2602,6 +3074,7 @@ def build_av_cond_select_plan(
     text_token_tags: Any = None,
     allow_text_select: bool = True,
     expected_text_len: int | None = None,
+    visual_orig_latents: list[Any] | tuple[Any, ...] | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Populate keep_mask_b64 onto visual av_conds items and return (text_keep_plan, cond_select_schedule)."""
     if attachment is None or not attachment.config.enabled:
@@ -2612,12 +3085,28 @@ def build_av_cond_select_plan(
         if isinstance(c, dict) and c.get("kind") != "audio" and "latent_dims" in c
     ]
     vlm_masks: list[Any] = []
+    any_visual_masked = False
     if visual_indices:
-        is_videos = [int(conds[idx]["latent_dims"][2]) > 1 for idx in visual_indices]
-        px_sources = _split_per_cond_sources(attachment.reference_pixels, len(visual_indices), is_videos, "reference_pixels")
-        msk_sources = _split_per_cond_sources(attachment.custom_keep_mask, len(visual_indices), is_videos, "custom_keep_mask")
         ph, pw = int(patch_hw[0]), int(patch_hw[1])
+        if attachment.auto_bind:
+            orig_list = list(visual_orig_latents or ())
+            px_sources = [
+                lookup_latent_provenance(orig_list[pos]) if pos < len(orig_list) else None
+                for pos in range(len(visual_indices))
+            ]
+            msk_sources = [None] * len(visual_indices)
+        else:
+            is_videos = [int(conds[idx]["latent_dims"][2]) > 1 for idx in visual_indices]
+            px_sources = _split_per_cond_sources(attachment.reference_pixels, len(visual_indices), is_videos, "reference_pixels")
+            msk_sources = _split_per_cond_sources(attachment.custom_keep_mask, len(visual_indices), is_videos, "custom_keep_mask")
         for pos, cond_idx in enumerate(visual_indices):
+            if attachment.auto_bind and px_sources[pos] is None:
+                _log.warning(
+                    "qf_cond_select: refs_speedup could not find VAE pixel provenance for av_conds[%d]; "
+                    "keeping full reference tokens for this item.",
+                    cond_idx,
+                )
+                continue
             dims = conds[cond_idx]["latent_dims"]
             t_tok = int(dims[2])
             h_tok = int(dims[3]) // ph
@@ -2631,6 +3120,7 @@ def build_av_cond_select_plan(
                 attachment, orig_grid, px_sources[pos], msk_sources[pos], temporal_grid=t_grid
             )
             conds[cond_idx]["keep_mask_b64"] = encode_keep_mask_b64(keep_mask)
+            any_visual_masked = True
             if vlm_mask is not None:
                 vlm_masks.append(vlm_mask)
     elif cfg.provider == "custom_mask" and attachment.custom_keep_mask is None:
@@ -2639,7 +3129,7 @@ def build_av_cond_select_plan(
     text_plan = None
     if cfg.select_vlm_vision and allow_text_select and text_token_tags is not None and vlm_masks:
         text_plan = _derive_text_keep_plan(text_token_tags, vlm_masks, expected_text_len)
-    if not visual_indices and text_plan is None:
+    if not any_visual_masked and text_plan is None:
         return None, None
     sched = build_cond_select_schedule_dict(cfg)
     return text_plan, sched
@@ -2656,6 +3146,7 @@ def apply_h3_av_cond_select(
     min_ctx_seq: int | None,
     max_ctx_seq: int,
     warn_mismatch_fn: Any = None,
+    visual_orig_latents: list[Any] | tuple[Any, ...] | None = None,
 ) -> None:
     """Shared session-begin wiring populating keep_mask_b64, text_keep_plan, and cond_select_schedule."""
     if attachment is None or not attachment.config.enabled:
@@ -2671,6 +3162,7 @@ def apply_h3_av_cond_select(
         text_token_tags=text_token_tags,
         allow_text_select=allow_text_select,
         expected_text_len=max_ctx_seq,
+        visual_orig_latents=visual_orig_latents,
     )
     if text_plan is not None:
         opts["text_keep_plan"] = text_plan
@@ -2681,7 +3173,7 @@ def apply_h3_av_cond_select(
 def build_step_ref_select_plan(
     attachment: CondSelectAttachment | None,
     ref_latents: list[Any] | tuple[Any, ...],
-) -> tuple[list[dict[str, Any]] | None, dict[str, Any] | None]:
+) -> tuple[list[dict[str, Any] | None] | None, dict[str, Any] | None]:
     """Build step_ref_keep_masks and cond_select_schedule for step-ref models (QI21 / MOSS-Image)."""
     if attachment is None or not attachment.config.enabled:
         return None, None
@@ -2694,12 +3186,25 @@ def build_step_ref_select_plan(
     if not refs:
         return None, None
     n_refs = len(refs)
-    is_videos = [False] * n_refs
-    px_sources = _split_per_cond_sources(attachment.reference_pixels, n_refs, is_videos, "reference_pixels")
-    msk_sources = _split_per_cond_sources(attachment.custom_keep_mask, n_refs, is_videos, "custom_keep_mask")
+    if attachment.auto_bind:
+        px_sources = [lookup_latent_provenance(ref) for ref in refs]
+        msk_sources = [None] * n_refs
+    else:
+        is_videos = [False] * n_refs
+        px_sources = _split_per_cond_sources(attachment.reference_pixels, n_refs, is_videos, "reference_pixels")
+        msk_sources = _split_per_cond_sources(attachment.custom_keep_mask, n_refs, is_videos, "custom_keep_mask")
 
-    out_masks: list[dict[str, Any]] = []
+    out_masks: list[dict[str, Any] | None] = []
+    any_masked = False
     for idx, ref in enumerate(refs):
+        if attachment.auto_bind and px_sources[idx] is None:
+            _log.warning(
+                "qf_cond_select: refs_speedup could not find VAE pixel provenance for ref_latents[%d]; "
+                "keeping full reference tokens for this slot.",
+                idx,
+            )
+            out_masks.append(None)
+            continue
         rh, rw = int(ref.shape[2]), int(ref.shape[3])
         orig_tokens = rh * rw
         if orig_tokens <= 0 or orig_tokens > MAX_STEP_REF_MASK_TOKENS:
@@ -2710,6 +3215,9 @@ def build_step_ref_select_plan(
             attachment, (1, rh, rw), px_sources[idx], msk_sources[idx], temporal_grid=IMAGE_TEMPORAL_GRID
         )
         out_masks.append({"orig_tokens": orig_tokens, "keep_mask_b64": encode_keep_mask_b64(keep_mask)})
+        any_masked = True
+    if not any_masked:
+        return None, None
     return out_masks, build_cond_select_schedule_dict(cfg)
 
 

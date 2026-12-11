@@ -299,7 +299,10 @@ class QFSessionModelMixin:
     _step_cache = 0.0
     _block_cache = 0.0
     _cond_select_options = None
+    _loader_refs_speedup = False
     _SUPPORTS_COND_SELECT = False
+    _COND_SELECT_VIDEO_SCHEDULE = False
+    _stage_last_sigma = None
     _SCRATCH_ATTRS = ("_out", "_out_video", "_out_audio")
     _ENGINE_IGNORED_COND_KEYS = ()
     _TAG = ""
@@ -311,6 +314,7 @@ class QFSessionModelMixin:
             self.diffusion_model.arm_concat_shape(int(arm_concat_channels))
         self._qf = engine
         self._num_steps = 0
+        self._stage_last_sigma = None
         self._step_i = 0
         self._sess_denoise = 0
         self._ctx_key_assigner = _CtxKeyAssigner()
@@ -332,6 +336,7 @@ class QFSessionModelMixin:
     def _reset_run_cond_state(self):
         self._max_ctx_seq = 0
         self._min_ctx_seq = None
+        self._stage_last_sigma = None
         self._active_cond_select_options = None
         self._has_active_cond_select = False
         clr = getattr(self, "_clear_schedule_cache", None)
@@ -341,7 +346,18 @@ class QFSessionModelMixin:
     def _resolve_cond_select_options(self, transformer_options=None):
         if isinstance(transformer_options, dict) and "qf_cond_select" in transformer_options:
             return transformer_options.get("qf_cond_select")
-        return getattr(self, "_cond_select_options", None)
+        explicit = getattr(self, "_cond_select_options", None)
+        if explicit is not None:
+            return explicit
+        if getattr(self, "_loader_refs_speedup", False) and getattr(self, "_SUPPORTS_COND_SELECT", False):
+            from . import qf_cond_select  # noqa: PLC0415
+
+            return qf_cond_select.build_loader_default_attachment(
+                is_video_model=bool(getattr(self, "_COND_SELECT_VIDEO_SCHEDULE", False)),
+                num_steps=getattr(self, "_num_steps", None),
+                last_sigma=getattr(self, "_stage_last_sigma", None),
+            )
+        return None
 
     def _capture_cond_select_options(self, transformer_options=None):
         resolved = self._resolve_cond_select_options(transformer_options)
@@ -515,9 +531,12 @@ class QFSessionModelMixin:
     def set_video_enhance(self, on):
         self._video_enhance = bool(on)
 
+    def set_refs_speedup(self, on):
+        self._loader_refs_speedup = bool(on)
+
     _SESSION_DIALS = (
         "_step_cache", "_block_cache", "_attn_backend", "_sol_tau",
-        "_sol_options", "_video_enhance", "_cond_select_options",
+        "_sol_options", "_video_enhance", "_cond_select_options", "_loader_refs_speedup",
     )
 
     def _effective_cat_ratio(self, quality_enhance):
@@ -568,6 +587,7 @@ class QFSessionModelMixin:
                 "(transformer_options['sample_sigmas']) - the engine session needs the step count. "
                 "Use a stock KSampler / SamplerCustom on this model.")
         self._num_steps = len(sigmas) - 1
+        self._stage_last_sigma = None
         try:
             cache_fn = getattr(self, "_cached_cpu_schedule", None)
             if callable(cache_fn):
@@ -581,6 +601,7 @@ class QFSessionModelMixin:
             raise RuntimeError(
                 f"qf_native {tag}: sigma schedule must be strictly DECREASING (got "
                 f"{first:.4f}->{last:.4f}) - a non-decreasing schedule would drive the session backwards.")
+        self._stage_last_sigma = float(last)
         return first, last
 
     def adopt_session_dials_from(self, src):

@@ -149,6 +149,7 @@ class QFH3Model(qfmp.QFAVSessionModel, comfy.model_base.MiniMaxH3):
 
     _TAG = "H3"
     _SUPPORTS_COND_SELECT = True
+    _COND_SELECT_VIDEO_SCHEDULE = True
     _NO_COND_HINT = "wire the H3 CLIP prompt."
     _SESSION_DIALS = QFSessionModelMixin._SESSION_DIALS + ("_audio_enhance",)
     _ENGINE_IGNORED_COND_KEYS = (
@@ -365,9 +366,11 @@ class QFH3Model(qfmp.QFAVSessionModel, comfy.model_base.MiniMaxH3):
         self._bound_av_visual_sig, self._bound_av_full_sig = _payload_sigs(pl)
         self._kf_keep = []
         conds = []
+        visual_orig_latents = []
         self._bound_av_counts = (len(pl.get("keyframes") or []), len(pl.get("refs") or []))
         for e in (pl.get("keyframes") or []):
             lat = e["latent"]
+            visual_orig_latents.append(lat)
             if not lat.is_cuda:
                 lat = lat.to(x_video.device)
             lat = lat.contiguous()
@@ -384,6 +387,8 @@ class QFH3Model(qfmp.QFAVSessionModel, comfy.model_base.MiniMaxH3):
             c = {"kind": r["kind"]}
             if r.get("latent") is not None:
                 lat = r["latent"]
+                if r.get("kind") != "audio":
+                    visual_orig_latents.append(lat)
                 if not lat.is_cuda:
                     lat = lat.to(x_video.device)
                 lat = lat.contiguous()
@@ -422,6 +427,7 @@ class QFH3Model(qfmp.QFAVSessionModel, comfy.model_base.MiniMaxH3):
                 "[qf_native] H3: skipping text_keep_plan because positive and negative prompt "
                 "lengths differ (%s != %s).", mn, mx,
             ),
+            visual_orig_latents=visual_orig_latents,
         )
         session = self._open_native_session(
             "H3",

@@ -39,8 +39,10 @@ LOADERS = (
     "QuantFuncLTXLoader", "QuantFuncH3Loader", "QuantFuncH3ImageLoader",
     "QuantFuncMOSSImageLoader", "QuantFuncKrea2Loader", "QuantFuncQwenImage21Loader",
 )
-_LEGACY_SOL_LOADERS = {
-    "QuantFuncLTXLoader", "QuantFuncH3Loader", "QuantFuncKrea2Loader", "QuantFuncQwenImage21Loader",
+_LEGACY_SOL_LOADERS = set(LOADERS)
+_REFS_SPEEDUP_LOADERS = {
+    "QuantFuncH3Loader", "QuantFuncH3ImageLoader",
+    "QuantFuncMOSSImageLoader", "QuantFuncQwenImage21Loader",
 }
 
 
@@ -58,7 +60,7 @@ def current_orders():
 
 
 ORDERS = current_orders()
-BOOLEANS = {"quality_enhance", "audio_enhance", "pinned_memory"}
+BOOLEANS = {"quality_enhance", "audio_enhance", "refs_speedup", "pinned_memory"}
 NUMBERS = {"step_cache", "block_cache"}
 
 # Saved exactly as the earlier plugins saved them (Layout 1, 1-RC, 2, 3, 4), with distinct values per widget.
@@ -101,8 +103,16 @@ SAVED = {
                       ["k.safetensors", "krea2", "fp16", "fast", 0.2, 0.9, True, False]),
     "qi21_layout4": ("QuantFuncQwenImage21Loader",
                      ["q.safetensors", "qwenimage21", "i4xi8", "off", 0.2, 0.9, True, True]),
+    "h3_layout5": ("QuantFuncH3Loader",
+                   ["h3.safetensors", "minimax-h3", "int8", "fast", 0.05, 0.02, True, False, True]),
+    "qi21_layout5": ("QuantFuncQwenImage21Loader",
+                     ["q.safetensors", "qwenimage21", "i4xi8", "off", True, True]),
+    "h3img_layout5": ("QuantFuncH3ImageLoader",
+                      ["h3i.safetensors", "minimax-h3-image", "auto", "off", True, True]),
+    "moss_layout5": ("QuantFuncMOSSImageLoader",
+                     ["moss.safetensors", "moss-image", "i4xi8", "off", False, True]),
 }
-DEFAULTS = {"pinned_memory": "DEFAULT_PINNED"}
+DEFAULTS = {"pinned_memory": "DEFAULT_PINNED", "refs_speedup": False}
 WANT = {
     "ltx_published": {"transformer": "ltx.safetensors", "model_config": "ltx2", "attention_backend": "sage",
                       "sol_tau": 0.7, "step_cache": 0.11, "block_cache": 0.22, "quality_enhance": True,
@@ -157,6 +167,15 @@ WANT = {
                       "sparse_attn": "fast", "quality_enhance": True, "pinned_memory": False},
     "qi21_layout4": {"transformer": "q.safetensors", "model_config": "qwenimage21", "attention_backend": "i4xi8",
                      "sparse_attn": "off", "quality_enhance": True, "pinned_memory": True},
+    "h3_layout5": {"transformer": "h3.safetensors", "model_config": "minimax-h3", "attention_backend": "int8",
+                   "step_cache": 0.05, "block_cache": 0.02, "sparse_attn": "fast",
+                   "quality_enhance": True, "audio_enhance": False, "refs_speedup": False, "pinned_memory": True},
+    "qi21_layout5": {"transformer": "q.safetensors", "model_config": "qwenimage21", "attention_backend": "i4xi8",
+                     "sparse_attn": "off", "quality_enhance": True, "refs_speedup": False, "pinned_memory": True},
+    "h3img_layout5": {"transformer": "h3i.safetensors", "model_config": "minimax-h3-image", "attention_backend": "auto",
+                      "sparse_attn": "off", "quality_enhance": True, "refs_speedup": False, "pinned_memory": True},
+    "moss_layout5": {"transformer": "moss.safetensors", "model_config": "moss-image", "attention_backend": "i4xi8",
+                     "sparse_attn": "off", "quality_enhance": False, "refs_speedup": False, "pinned_memory": True},
 }
 
 for label, (cls, saved) in list(SAVED.items()):
@@ -169,7 +188,9 @@ for cls, label in [("QuantFuncKrea2Loader", "krea2"), ("QuantFuncQwenImage21Load
     SAVED[label + "_layout2"] = (cls, ["m.safetensors", "model", "sage", True, False])
     WANT[label + "_layout2"] = dict(zip(["transformer", "model_config", "attention_backend", "quality_enhance", "pinned_memory"], SAVED[label + "_layout2"][1]))
 for label, want in WANT.items():
-    if any(tok in label for tok in ("_layout3", "_layout4")):
+    if SAVED[label][0] in _REFS_SPEEDUP_LOADERS:
+        want.setdefault("refs_speedup", False)
+    if any(tok in label for tok in ("_layout3", "_layout4", "_layout5")):
         continue
     raw_tau = want.pop("sol_tau", None)
     opt = from_loader(sol_tau=raw_tau)
@@ -206,7 +227,8 @@ for (const [label, [cls, saved]] of Object.entries(SAVED)) {
   const node = { comfyClass: cls, widgets: ws, properties: {} };
   const props = label.endsWith("layout2") ? { qf_layout: 2 }
     : (label.endsWith("_layout3") || label.includes("_layout3_")) ? { qf_layout: 3, qf_sol_version: 2 }
-    : (label.endsWith("_layout4") || label.includes("_layout4_high")) ? { qf_layout: 4, qf_sol_version: 3 } : {};
+    : (label.endsWith("_layout4") || label.includes("_layout4_high")) ? { qf_layout: 4, qf_sol_version: 3 }
+    : label.endsWith("_layout5") ? { qf_layout: 5, qf_sol_version: 3 } : {};
   const original = { widgets_values: saved, properties: props };
   const before = JSON.stringify(original);
   types[cls].prototype.configure.call(node, original);
@@ -230,24 +252,36 @@ const namedL4 = {
 };
 out.namedL4 = values("QuantFuncLTXLoader", widgets("QuantFuncLTXLoader"),
   remappedValues("QuantFuncLTXLoader", widgets("QuantFuncLTXLoader"), namedL4));
-// L3: Layout 5 marked + unmarked currentShape + v3 quality/fast idempotency
+// L3: Layout 6 marked + unmarked currentShape + v3 quality/fast idempotency + H3 len-10 disambiguation
 const current = ORDERS.QuantFuncLTXLoader.map(n => (%s.includes(n) ? false : %s.includes(n) ? 0.5 : "x"));
 current[ORDERS.QuantFuncLTXLoader.indexOf("sparse_attn")] = "quality";
 out.untouched.marked = remappedValues("QuantFuncLTXLoader", widgets("QuantFuncLTXLoader"),
-                                      { widgets_values: current, properties: { qf_layout: 5, qf_sol_version: 3 } });
+                                      { widgets_values: current, properties: { qf_layout: 6, qf_sol_version: 3 } });
 out.untouched.currentShape = remappedValues("QuantFuncLTXLoader", widgets("QuantFuncLTXLoader"),
                                             { widgets_values: current, properties: {} });
+const h3Current = ["h3.safetensors", "minimax-h3", "int8", "fast", 0.05, 0.02, true, false, true, false];
+{
+  const ws = widgets("QuantFuncH3Loader");
+  const n = { comfyClass: "QuantFuncH3Loader", widgets: ws, properties: {} };
+  types.QuantFuncH3Loader.prototype.configure.call(n, { widgets_values: h3Current, properties: {} });
+  const i1 = types.QuantFuncH3Loader.got.at(-1);
+  out.h3UnmarkedLayout6 = {
+    values: values("QuantFuncH3Loader", ws, i1.widgets_values),
+    stamp: n.properties.qf_layout,
+    solVersion: i1.properties.qf_sol_version,
+  };
+}
 const fastValues = current.slice();
 fastValues[ORDERS.QuantFuncLTXLoader.indexOf("sparse_attn")] = "fast";
-out.layout5 = {};
+out.layout6 = {};
 for (const [k, vals] of [["quality", current], ["fast", fastValues]]) {
   const ws = widgets("QuantFuncLTXLoader");
   const n = { comfyClass: "QuantFuncLTXLoader", widgets: ws, properties: {} };
-  types.QuantFuncLTXLoader.prototype.configure.call(n, { widgets_values: vals, properties: { qf_layout: 5, qf_sol_version: 3 } });
+  types.QuantFuncLTXLoader.prototype.configure.call(n, { widgets_values: vals, properties: { qf_layout: 6, qf_sol_version: 3 } });
   const i1 = types.QuantFuncLTXLoader.got.at(-1);
   types.QuantFuncLTXLoader.prototype.configure.call(n, i1);
   const i2 = types.QuantFuncLTXLoader.got.at(-1);
-  out.layout5[k] = {
+  out.layout6[k] = {
     sparse_attn: values("QuantFuncLTXLoader", ws, i1.widgets_values).sparse_attn,
     stamp: n.properties.qf_layout,
     propSolVersion: n.properties.qf_sol_version,
@@ -478,7 +512,7 @@ class LoaderLayout(unittest.TestCase):
                 got = self.out["loaded"][label]
                 self.assertEqual(got["values"], want)
                 self.assertEqual(got["length"], len(ORDERS[cls]))
-                self.assertEqual(got.get("stamp"), 5)
+                self.assertEqual(got.get("stamp"), 6)
                 self.assertEqual(got.get("propSolVersion"), 3)
                 self.assertEqual(got["named"], want)
                 self.assertEqual(got["version"], 3)
@@ -507,15 +541,23 @@ class LoaderLayout(unittest.TestCase):
         self.assertEqual(self.out["untouched"], {"marked": self.out["current"], "currentShape": self.out["current"], "unknownShape": True,
                                                  "otherNode": None, "otherNodeStamp": None, "otherNodeGot": [5]})
         for profile in ("quality", "fast"):
-            entry = self.out["layout5"][profile]
+            entry = self.out["layout6"][profile]
             self.assertEqual(entry["sparse_attn"], profile)
-            self.assertEqual(entry["stamp"], 5)
+            self.assertEqual(entry["stamp"], 6)
             self.assertEqual(entry["propSolVersion"], 3)
             self.assertEqual(entry["infoSolVersion"], 3)
             self.assertTrue(entry["idempotent"])
+        h3_unmarked = self.out["h3UnmarkedLayout6"]
+        self.assertEqual(h3_unmarked["stamp"], 6)
+        self.assertEqual(h3_unmarked["solVersion"], 3)
+        self.assertEqual(h3_unmarked["values"], {
+            "transformer": "h3.safetensors", "model_config": "minimax-h3", "attention_backend": "int8",
+            "step_cache": 0.05, "block_cache": 0.02, "sparse_attn": "fast",
+            "quality_enhance": True, "audio_enhance": False, "refs_speedup": True, "pinned_memory": False,
+        })
 
     def test_l4_loader_nodes_are_stamped_when_created(self):
-        self.assertEqual(self.out["stamped"], {**{cls: 5 for cls in LOADERS}, "KSampler": None})
+        self.assertEqual(self.out["stamped"], {**{cls: 6 for cls in LOADERS}, "KSampler": None})
         self.assertEqual(
             self.out["stampedSol"],
             {**{cls: (3 if cls in _LEGACY_SOL_LOADERS else None) for cls in LOADERS}, "KSampler": None},
@@ -542,7 +584,7 @@ class LoaderLayout(unittest.TestCase):
 
     def test_l5_anomalous_layout2_tail_coercion_and_block_cache_reset(self):
         ltx = self.out["anomalous"]["ltx_shifted"]
-        self.assertEqual(ltx["stamp"], 5)
+        self.assertEqual(ltx["stamp"], 6)
         self.assertEqual(ltx["solVersion"], 3)
         self.assertEqual(ltx["values"]["sparse_attn"], "balanced")
         self.assertIs(ltx["values"]["quality_enhance"], False)
@@ -553,19 +595,21 @@ class LoaderLayout(unittest.TestCase):
         self.assertIs(ltx_no_def["values"]["pinned_memory"], False)
 
         h3 = self.out["anomalous"]["h3_shifted"]
-        self.assertEqual(h3["stamp"], 5)
+        self.assertEqual(h3["stamp"], 6)
         self.assertEqual(h3["solVersion"], 3)
         self.assertEqual(h3["values"]["sparse_attn"], "balanced")
         self.assertIs(h3["values"]["quality_enhance"], False)
         self.assertIs(h3["values"]["audio_enhance"], False)
+        self.assertIs(h3["values"]["refs_speedup"], False)
         self.assertIs(h3["values"]["pinned_memory"], False)
         self.assertAlmostEqual(h3["values"]["block_cache"], 0.03, places=6)
 
         unshifted = self.out["anomalous"]["h3_unshifted_high_bc"]
-        self.assertEqual(unshifted["stamp"], 5)
+        self.assertEqual(unshifted["stamp"], 6)
         self.assertEqual(unshifted["solVersion"], 3)
         self.assertEqual(unshifted["values"]["sparse_attn"], "balanced")
         self.assertAlmostEqual(unshifted["values"]["block_cache"], 0.8, places=6)
+        self.assertIs(unshifted["values"]["refs_speedup"], False)
         self.assertIs(unshifted["values"]["pinned_memory"], True)
 
     def test_l6_all_20_shipped_example_workflows_migrate_cleanly(self):
@@ -576,20 +620,20 @@ class LoaderLayout(unittest.TestCase):
         }
         expected_video_sol = {
             "QuantFunc-LTX25-t2v.json": "fast",
-            "QuantFunc-MiniMaxH3-fl2va.json": "fast",
-            "QuantFunc-MiniMaxH3-ref2va.json": "fast",
-            "QuantFunc-MiniMaxH3-fl2va-double-sampling.json": "fast",
-            "QuantFunc-MiniMaxH3-ref2va-double-sampling.json": "fast",
+            "QuantFunc-MiniMaxH3-fl2va-4step.json": "fast",
+            "QuantFunc-MiniMaxH3-ref2va-4step.json": "fast",
+            "QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json": "fast",
+            "QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json": "fast",
             "QuantFunc-MiniMaxH3-fl2va-flex-6step.json": "fast",
             "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json": "fast",
             "QuantFunc-MiniMaxH3-ref2va-flex-6step.json": "fast",
             "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json": "fast",
         }
         zero_bc_h3 = {
-            "QuantFunc-MiniMaxH3-fl2va.json",
-            "QuantFunc-MiniMaxH3-ref2va.json",
-            "QuantFunc-MiniMaxH3-fl2va-double-sampling.json",
-            "QuantFunc-MiniMaxH3-ref2va-double-sampling.json",
+            "QuantFunc-MiniMaxH3-fl2va-4step.json",
+            "QuantFunc-MiniMaxH3-ref2va-4step.json",
+            "QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json",
+            "QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json",
             "QuantFunc-MiniMaxH3-fl2va-flex-6step.json",
             "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json",
             "QuantFunc-MiniMaxH3-ref2va-flex-6step.json",
@@ -600,10 +644,10 @@ class LoaderLayout(unittest.TestCase):
             for entry in nodes:
                 with self.subTest(workflow=wf_name, node_id=entry["id"]):
                     vals = entry["values"]
-                    self.assertEqual(entry["stamp"], 5)
+                    self.assertEqual(entry["stamp"], 6)
                     self.assertEqual(entry["solVersion"], 3)
                     self.assertTrue(entry["idempotent"])
-                    for sw in ("quality_enhance", "audio_enhance", "pinned_memory"):
+                    for sw in ("quality_enhance", "audio_enhance", "refs_speedup", "pinned_memory"):
                         if sw in vals:
                             self.assertIsInstance(vals[sw], bool, f"{wf_name}.{sw}={vals[sw]!r}")
                     self.assertIs(vals["pinned_memory"], False, f"{wf_name}.pinned_memory={vals['pinned_memory']!r}")
@@ -686,6 +730,65 @@ class LoaderLayout(unittest.TestCase):
         ])
         self.assertEqual(h3["links"]["sol_end_percent"], 7)
         self.assertEqual(h3["sparse_attn"], "balanced")
+
+    def test_m07_mutation_dropping_layout5_earlier_breaks_migration(self):
+        node = shutil.which("node")
+        src = (PLUGIN / "web" / "quantfunc_loader_layout.js").read_text(encoding="utf-8")
+        mutants = [
+            (
+                "drop_h3_image_layout5",
+                '  QuantFuncH3ImageLoader: [\n'
+                '    [V("transformer"), V("model_config"), V("attention_backend"), V("sparse_attn", "string"),\n'
+                '     V("quality_enhance", "boolean"), V("pinned_memory", "boolean")],\n'
+                '  ],\n',
+                "",
+                "QuantFuncH3ImageLoader",
+                SAVED["h3img_layout5"][1],
+            ),
+            (
+                "drop_h3_layout5",
+                '    [V("transformer"), V("model_config"), V("attention_backend"), V("sparse_attn", "string"),\n'
+                '     V("step_cache", "number"), V("block_cache", "number"), V("quality_enhance", "boolean"),\n'
+                '     V("audio_enhance", "boolean"), V("pinned_memory", "boolean")],\n',
+                "",
+                "QuantFuncH3Loader",
+                SAVED["h3_layout5"][1],
+            ),
+        ]
+        probe_js = (
+            'const { remappedValues } = await import("./extensions/ComfyUI-QuantFunc/quantfunc_loader_layout.js");\n'
+            'const ORDERS = %s, cls = %s, saved = %s;\n'
+            'const ws = ORDERS[cls].map(name => ({ name, value: name === "refs_speedup" ? false : "DEF_" + name }));\n'
+            'const res = remappedValues(cls, ws, { widgets_values: saved, properties: { qf_layout: 5, qf_sol_version: 3 } });\n'
+            'console.log(JSON.stringify(res));\n'
+        )
+        for label, old, new, cls_name, saved_vals in mutants:
+            with self.subTest(mutant=label):
+                self.assertIn(old, src, f"mutation anchor missing for {label}")
+                mutated = src.replace(old, new, 1)
+                d = tempfile.mkdtemp(prefix="qf_layout_m07_")
+                try:
+                    (Path(d) / "package.json").write_text('{"type": "module"}', encoding="utf-8")
+                    (Path(d) / "scripts").mkdir()
+                    (Path(d) / "scripts" / "app.js").write_text(_APP_STUB, encoding="utf-8")
+                    ext = Path(d) / "extensions" / "ComfyUI-QuantFunc"
+                    ext.mkdir(parents=True)
+                    (ext / "quantfunc_loader_layout.js").write_text(mutated, encoding="utf-8")
+                    (Path(d) / "probe.mjs").write_text(
+                        probe_js % (json.dumps(ORDERS), json.dumps(cls_name), json.dumps(saved_vals)),
+                        encoding="utf-8",
+                    )
+                    r = subprocess.run([node, "probe.mjs"], cwd=d, capture_output=True, encoding="utf-8", timeout=30)
+                    if r.returncode == 0:
+                        got = json.loads(r.stdout.strip().splitlines()[-1])
+                        # Without EARLIER Layout 5 entry, remappedValues returns null or misaligned list.
+                        self.assertNotEqual(
+                            None if got is None else dict(zip(ORDERS[cls_name], got)),
+                            WANT["h3img_layout5" if cls_name == "QuantFuncH3ImageLoader" else "h3_layout5"],
+                            f"mutant {label} unexpectedly passed migration",
+                        )
+                finally:
+                    shutil.rmtree(d, ignore_errors=True)
 
 
 if __name__ == "__main__":

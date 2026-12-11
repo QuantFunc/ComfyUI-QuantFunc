@@ -1220,6 +1220,16 @@ if _IMPORT_OK:
                                          "faces or small objects can differ. ON: the highest quality, a little slower. Takes "
                                          "effect on the next run."})
 
+    _REFS_SPEEDUP_INPUT = ("BOOLEAN", {
+        "default": False,
+        "tooltip": (
+            "OFF (default): keep all reference image/video inputs unchanged. "
+            "ON: speed up multi-reference and image/video-guided runs automatically using the reference images or clips "
+            "already wired into your workflow, in exact wiring order. Has no effect on text-only runs; if a standalone "
+            "QuantFuncConditionSelect node is connected downstream, it overrides this switch completely."
+        ),
+    })
+
     _PINNED_MEMORY_INPUT = ("BOOLEAN", {"default": False, "tooltip": (
         "OFF (default): the model is kept in ordinary system memory. ON: faster on graphics cards with little VRAM. "
         "When enough RAM is free, the model is kept in locked system memory, which the rest of the PC cannot use while "
@@ -1321,7 +1331,8 @@ if _IMPORT_OK:
 
     def _apply_common_loader_dials(patcher, attention_backend, quality_enhance, quality,
                                    sparse_attn, sol_version, sol_tau, sol_enabled, sol_window_enabled,
-                                   sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning):
+                                   sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
+                                   *, refs_speedup=False):
         attn = _attn_backend_to_engine(attention_backend)
         sol = qf_sol.from_loader(
             sparse_attn=sparse_attn, sol_version=sol_version, sol_tau=sol_tau, sol_enabled=sol_enabled,
@@ -1329,6 +1340,7 @@ if _IMPORT_OK:
             sol_end_percent=sol_end_percent, sol_min_tokens=sol_min_tokens,
             sol_sink_conditioning=sol_sink_conditioning)
         enhance = _quality_enhance_on(quality_enhance, quality)
+        refs_on = _coerce_bool_switch(refs_speedup, False, "refs_speedup")
         mm = getattr(patcher, "model", None)
         if mm is None:
             return None
@@ -1338,6 +1350,8 @@ if _IMPORT_OK:
             mm.set_sol_options(sol)
         if hasattr(mm, "set_video_enhance"):
             mm.set_video_enhance(enhance)
+        if hasattr(mm, "set_refs_speedup"):
+            mm.set_refs_speedup(refs_on)
         return mm
 
     class _QuantFuncLoaderBase:
@@ -1374,14 +1388,17 @@ if _IMPORT_OK:
 
         def _load_common(self, transformer, model_config, attention_backend, quality_enhance, quality,
                          pinned_memory, sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
-                         sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning):
+                         sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
+                         *, refs_speedup=False):
             pinned_memory = _coerce_bool_switch(pinned_memory, self._DEFAULT_PINNED_MEMORY, "pinned_memory")
             quality_enhance = _coerce_bool_switch(quality_enhance, False, "quality_enhance", allow_none=True)
+            refs_speedup = _coerce_bool_switch(refs_speedup, False, "refs_speedup")
             p = _run_family_load(self.QF_FAMILY, transformer, model_config, pinned_memory)
             mm = _apply_common_loader_dials(
                 p, attention_backend, quality_enhance, quality,
                 sparse_attn, sol_version, sol_tau, sol_enabled, sol_window_enabled,
-                sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning)
+                sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
+                refs_speedup=refs_speedup)
             return p, mm
 
     class QuantFuncLTXLoader(_QuantFuncLoaderBase):
@@ -1467,6 +1484,7 @@ if _IMPORT_OK:
                 "attention_backend": _attn_backend_input(),
                 "sparse_attn": _SPARSE_ATTN_OFF_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
+                "refs_speedup": _REFS_SPEEDUP_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
             }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
 
@@ -1477,12 +1495,13 @@ if _IMPORT_OK:
 
         def load(self, transformer, model_config=None, attention_backend="auto",
                  sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
-                 quality_enhance=None, pinned_memory=False, quality=None, sol_tau=None, sol_version=None,
+                 quality_enhance=None, refs_speedup=False, pinned_memory=False, quality=None, sol_tau=None, sol_version=None,
                  sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
-                sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning)
+                sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
+                refs_speedup=refs_speedup)
             return (p,)
 
     class QuantFuncH3Loader(_QuantFuncLoaderBase):
@@ -1503,6 +1522,7 @@ if _IMPORT_OK:
                 "block_cache": _BLOCK_CACHE_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "audio_enhance": _AUDIO_ENHANCE_INPUT,
+                "refs_speedup": _REFS_SPEEDUP_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
             }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
 
@@ -1512,13 +1532,14 @@ if _IMPORT_OK:
         def load(self, transformer, model_config=None,
                  attention_backend="auto", sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
                  step_cache=0.0, block_cache=0.0, quality_enhance=None, audio_enhance=False,
-                 pinned_memory=False, quality=None, sol_tau=None, sol_version=None, sol_enabled=None,
+                 refs_speedup=False, pinned_memory=False, quality=None, sol_tau=None, sol_version=None, sol_enabled=None,
                  sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
             audio_enhance = _coerce_bool_switch(audio_enhance, False, "audio_enhance")
             p, mm = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
-                sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning)
+                sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
+                refs_speedup=refs_speedup)
             if mm is not None and hasattr(mm, "set_audio_enhance"):
                 mm.set_audio_enhance(audio_enhance)
             _arm_session_caches(mm, step_cache, block_cache)
@@ -1539,6 +1560,7 @@ if _IMPORT_OK:
                 "attention_backend": _attn_backend_input(),
                 "sparse_attn": _SPARSE_ATTN_OFF_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
+                "refs_speedup": _REFS_SPEEDUP_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
             }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
 
@@ -1549,12 +1571,13 @@ if _IMPORT_OK:
 
         def load(self, transformer, model_config=None, attention_backend="auto",
                  sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
-                 quality_enhance=None, pinned_memory=False, quality=None, sol_tau=None, sol_version=None,
+                 quality_enhance=None, refs_speedup=False, pinned_memory=False, quality=None, sol_tau=None, sol_version=None,
                  sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
-                sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning)
+                sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
+                refs_speedup=refs_speedup)
             return (p,)
 
     class QuantFuncMOSSImageLoader(_QuantFuncLoaderBase):
@@ -1572,6 +1595,7 @@ if _IMPORT_OK:
                 "attention_backend": _attn_backend_input(),
                 "sparse_attn": _SPARSE_ATTN_OFF_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
+                "refs_speedup": _REFS_SPEEDUP_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
             }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
 
@@ -1581,12 +1605,13 @@ if _IMPORT_OK:
 
         def load(self, transformer, model_config=None, attention_backend="auto",
                  sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
-                 quality_enhance=None, pinned_memory=False, quality=None, sol_tau=None, sol_version=None,
+                 quality_enhance=None, refs_speedup=False, pinned_memory=False, quality=None, sol_tau=None, sol_version=None,
                  sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
-                sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning)
+                sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
+                refs_speedup=refs_speedup)
             return (p,)
 
     class QuantFuncNativeLoRA:
@@ -2054,6 +2079,12 @@ if _IMPORT_OK:
         _qf_image_cas.install()
     except Exception as _qf_cas_exc:  # noqa: BLE001
         _log.warning("[qf_native] MiniMax-H3 post-decode CAS not installed: %s", ascii(_qf_cas_exc))
+    try:
+        from . import qf_cond_select as _qf_cond_select
+        qfe.logger(_qf_cond_select.__name__)
+        _qf_cond_select.install_vae_provenance_hook()
+    except Exception as _qf_cs_hook_exc:  # noqa: BLE001
+        _log.warning("[qf_native] VAE provenance hook not installed: %s", ascii(_qf_cs_hook_exc))
 
 try:
     from . import qf_ltx_ancestral_audio_fix as _qf_ltx_afix
