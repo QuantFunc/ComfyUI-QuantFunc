@@ -39,9 +39,9 @@
 
 **QuantFunc** 原生 C++/CUDA ComfyUI 加速插件 —— **最快的扩散模型推理引擎**。零 Python 模型依赖，全面覆盖 **Turing (SM75)、Ampere (SM86)、Ada (SM89) 与 Blackwell (SM120)**，支持 **MiniMax-H3**、**LTX-2.5**、**Krea-2**、**Qwen-Image-2.1**、**MOSS-Image** 与 **MiniMax-H3-Image**。
 
+- **替换 1 个 Loader 即享 `1.5×` 加速（零侵入接入）：** 仅需在现有 ComfyUI 工作流中替换一个加载器即可获得 **`1.5×` 加速** —— 全 6 大系列原生加载器（含 LTX-2.5 96 层量化 Connectors、`QuantFuncVideoResolution` 及官方样式 **QuantFunc Fast VAE** / `QuantFuncH3VAE`）直接对接原生文本编码器、LoRA 与采样器，无需改流；切换 `quality_enhance`、注意力、缓存或 LoRA 均原地复用免重载。
 - **旗舰 `QuantFunc INT4` + 最低 6 GB 显存可跑：** 支持低显存稳跑（`11/11` 全模型含 20 GB H3 INT8 + `1.87 GiB` LoRA 在 `5.5 GiB` 可用显存下实测零 OOM），**6 GB 以上显存即可运行**；33B MiniMax-H3 仅占 **`13.8–14.6 GiB`** 全量驻留、端到端快 **`1.44×–14.5×`**；**在 RTX 50 系（Blackwell / SM120）显卡上 `INT4` 性能与原生 `NVFP4` 持平甚至更快**（GEMM `1,008` vs ComfyUI `NVFP4` `1,003 TFLOPS`，MiniMax-H3 端到端 `3.13 s` vs `4.06 s`），横扫 **36/36 GEMM** 与 **48/48 注意力**（`i8`/`i4xi8`/`i4` 较 ComfyUI `INT8` 快至 **`1.75×`**、Blackwell 达 **`1,065 TFLOPS`**）。
 - **直接跑官方量化权重（`INT8 ConvRot` / `A8W4` / `NVFP4`）同样端到端更快：** 无需转换权重，覆盖全部 **6 大模型系列**（含 100% 离线 **MOSS-Image** 与 **MiniMax-H3-Image** `INT8 ConvRot` / `A8W4`），直接拖入 ComfyUI 官方量化权重即可获得全模型加速 —— `INT8 ConvRot` 与 `A8W4` 端到端快 **`1.09×–1.78×`**，SM120 `NVFP4` 快 **`1.32×–4.26×`**，同时最高节省 **`11.0 GiB`** 峰值显存。
-- **零侵入接入与即时免重载：** 6 大系列原生加载器（含 LTX-2.5 96 层量化 Connectors、`QuantFuncVideoResolution` 以及对齐官方 `VAELoader` 简洁样式的 **QuantFunc Fast VAE** / `QuantFuncH3VAE` 视频/图像 VAE）直接对接原生文本编码器与采样器；切换 `quality_enhance`、注意力、缓存或 LoRA 均原地复用模型不重载。
 - **离线优先与零遥测：** 官方 `INT8 ConvRot` / `A8W4` / `SM120 NVFP4` **全程 100% 离线、无需 API Key**；`QuantFunc INT4` 仅首次加载缓存一次 metadata，后续全程离线、零后台心跳。
 
 ---
