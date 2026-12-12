@@ -1,0 +1,27 @@
+{
+  "_class_name": "WanTransformer3DModel",
+  "image_model": "wan",
+  "model_type": "t2v",
+  "dim": 5120,
+  "ffn_dim": 13824,
+  "num_heads": 40,
+  "num_layers": 40,
+  "in_dim": 16,
+  "out_dim": 16,
+  "text_dim": 4096,
+  "freq_dim": 256,
+  "patch_size": [
+    1,
+    2,
+    2
+  ],
+  "qk_norm": true,
+  "cross_attn_norm": true,
+  "eps": 1e-06,
+  "rope_theta": 10000.0,
+  "rope_axes_dim": [
+    44,
+    42,
+    42
+  ]
+}

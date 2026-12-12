@@ -120,6 +120,43 @@ _AUDITED_MODELS = (
            {"attention_mask", "context_attention_bias", "reference_latents",
             "reference_latents_method", "concat_latent_image"},
            ("concat_cond", "encode_adm")),
+    # v0.0.27 new model families (7 families, 8 ComfyUI model_base classes):
+    #  • Fibo2 (QFFibo2Model): consumes reference_latents (multi-ref edit) and honours sampler denoise_mask.
+    _Model("Fibo2", "qf_fibo2_modelpatcher.py",
+           {"denoise_mask", "reference_latents"},
+           ("concat_cond", "encode_adm")),
+    #  • Flux2 (QFFlux2Model): consumes guidance (Dev 32B), reference_latents & reference_latents_method;
+    #    denoise_mask honoured by sampler.
+    _Model("Flux2", "qf_flux2_modelpatcher.py",
+           {"denoise_mask", "guidance", "reference_latents", "reference_latents_method"},
+           ("concat_cond", "encode_adm")),
+    #  • Flux3 (QFFlux3Model): consumes reference_latents; denoise_mask honoured by sampler.
+    _Model("Flux3", "qf_flux3_modelpatcher.py",
+           {"denoise_mask", "reference_latents"},
+           ("concat_cond", "encode_adm")),
+    #  • Ideogram4 (QFIdeogram46Model): consumes attention_mask (per-row valid text length) & reference_latents;
+    #    denoise_mask honoured by sampler.
+    _Model("Ideogram4", "qf_ideogram46_modelpatcher.py",
+           {"attention_mask", "denoise_mask", "reference_latents"},
+           ("concat_cond", "encode_adm")),
+    #  • QwenImage (QFQwenImageModel, 60L): consumes attention_mask, reference_latents & reference_latents_method;
+    #    denoise_mask honoured by sampler.
+    _Model("QwenImage", "qf_qwen_image_modelpatcher.py",
+           {"attention_mask", "denoise_mask", "reference_latents", "reference_latents_method"},
+           ("concat_cond", "encode_adm")),
+    #  • WAN21 / WAN22 (QFWan22A14BModel & QFWan22TI2VModel, Wan 2.2 ONLY): consumes concat_latent_image,
+    #    concat_mask, concat_mask_index (I2V 36ch / TI2V 48ch) and denoise_mask (sampler).
+    _Model("WAN21", "qf_wan_modelpatcher.py",
+           {"concat_latent_image", "concat_mask", "concat_mask_index", "denoise_mask"},
+           ("concat_cond", "encode_adm")),
+    _Model("WAN22", "qf_wan_modelpatcher.py",
+           {"concat_latent_image", "concat_mask", "concat_mask_index", "denoise_mask"},
+           ("concat_cond", "encode_adm")),
+    #  • Lumina2 (QFZImageModel): consumes attention_mask (TE padding mask) & reference_latents (Omni);
+    #    denoise_mask honoured by sampler.
+    _Model("Lumina2", "qf_zimage_modelpatcher.py",
+           {"attention_mask", "denoise_mask", "reference_latents"},
+           ("concat_cond", "encode_adm")),
 )
 
 

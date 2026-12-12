@@ -58,6 +58,7 @@ class Options:
         }
         if steps is not None and steps <= _SHORT_SCHEDULE_MAX_STEPS:
             out["plan_interval"] = 1
+            out["budget_edge_steps"] = 0
         if self.sink_conditioning is not None:
             out["sink_conditioning"] = self.sink_conditioning
         return out

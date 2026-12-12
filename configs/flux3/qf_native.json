@@ -1,0 +1,61 @@
+{
+  "family": "flux3",
+  "display": "FLUX.3 Image (5.6B Base & Distilled)",
+  "notes": "FLUX.3 Image 5.6B early-mode and single-stream image generation and multi-reference editing DiT (Base and Distilled flow-map variants, 128-channel 16x latent); ComfyUI owns text conditioning, Flux2 VAE decode, and sampling.",
+  "require_header_check": true,
+  "min_sigmas_len": 2,
+  "max_sigmas_len": 1024,
+  "all_tensor_hints": [
+    [
+      "content_mode_blocks.image.0."
+    ],
+    [
+      "txt_mode_blocks.0."
+    ],
+    [
+      "single_stream_modulations.txt."
+    ]
+  ],
+  "exclude_tensor_hints": [
+    "vector_in.",
+    ".img_mod.",
+    ".txt_mod.",
+    "double_stream_modulation_img."
+  ],
+  "sampling_settings": {
+    "shift": 1.93586
+  },
+  "file_hints": {
+    "transformer1": [
+      "*flux3*convrot*",
+      "*flux3*a8w4*",
+      "*flux3*mixed*",
+      "*flux3*quantfunc*",
+      "*flux3*nvfp4*",
+      "*flux-3*convrot*",
+      "*flux-3*a8w4*",
+      "*flux-3*mixed*",
+      "*flux-3*quantfunc*",
+      "*flux-3*nvfp4*",
+      "*flux_3*convrot*",
+      "*flux_3*a8w4*",
+      "*flux_3*mixed*",
+      "*flux_3*quantfunc*",
+      "*flux_3*nvfp4*"
+    ]
+  },
+  "exclude_file_hints": [
+    "*vae*",
+    "*text_encoder*",
+    "*clip*",
+    "*t5*",
+    "*qwen3*",
+    "*lora*",
+    "*flux1*",
+    "*flux-1*",
+    "*flux_1*",
+    "*flux2*",
+    "*flux-2*",
+    "*flux_2*"
+  ]
+}

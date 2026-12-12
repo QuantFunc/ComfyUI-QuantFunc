@@ -1,0 +1,427 @@
+{
+  "last_node_id": 10,
+  "last_link_id": 16,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [
+        -420,
+        0
+      ],
+      "size": [
+        500,
+        420
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {},
+      "widgets_values": [
+        "## QuantFunc FIBO 2.0 Dev (Text-to-Image / 文生图)\n\n### Usage (English)\n- **QuantFunc FIBO-2.0 Loader** replaces stock `Load Diffusion Model`: the QuantFunc engine runs the 44-layer transformer (`models/diffusion_models/fibo2_dev_int8_convrot.safetensors`); `CLIPLoader` (type `fibo2`, `models/text_encoders/qwen_3_vl_4b_fp8_scaled.safetensors`), `TextEncodeFibo2`, **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`, `models/vae/flux2-vae.safetensors`), `KSampler`, and `VAEDecode` stay stock ComfyUI.\n- `TextEncodeFibo2` accepts either a plain prompt or a structured JSON caption (including `text_render` entries, which switch automatically at `sigma <= 0.9`) and outputs `positive`, `negative`, and the matching `latent`.\n- Default settings: `1024x1024`, `50` steps, `CFG 5.0`, `res_multistep` / `simple`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, balanced speed and quality). Switch to `int8` for crisp typography and fine structure, or `fp16` for full-fidelity attention.\n- **`quality_enhance`**: ON (enabled by default here) preserves the highest rendering fidelity without reloading the model.\n- **`sparse_attn`**: keep `off` (default) at 1K resolution; switch to `balanced` only for higher resolutions.\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n- **Optional Face / Region Post-Processing:** For dedicated face refinement with optional reference identity anchoring and lossless RGBA alpha pass-through, run the standalone `QuantFunc-FaceRefine-Image.json` workflow on the saved image.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc FIBO-2.0 Loader** 替换原生扩散模型加载器，引擎运行 44 层主干（将 `fibo2_dev_int8_convrot.safetensors` 放入 `models/diffusion_models`）；`CLIPLoader`（类型 `fibo2`，`qwen_3_vl_4b_fp8_scaled.safetensors` 放入 `models/text_encoders`）、`TextEncodeFibo2`、**QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`，将 `flux2-vae.safetensors` 放入 `models/vae`）与采样器均保持 ComfyUI 原生节点。\n- `TextEncodeFibo2` 支持纯文本或结构化 JSON 提示词（含 `text_render` 文字渲染两阶段自动切换），直接输出 `positive`、`negative` 与匹配尺寸的 `latent`。\n- 默认参数：`1024x1024`、`50` 步、`CFG 5.0`、`res_multistep` / `simple`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`，速度与画质均衡）；需要更锐利的排版文字与细节可切换 **`int8`**，追求最高精度可切换 **`fp16`**。\n- **`quality_enhance`**：本工作流默认**开启**（`ON`）以获得最佳画质，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**；更高分辨率可按需切换 **`balanced`** 加速。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。\n- **可选人脸 / 区域精修后处理**：如需对生成图像做独立人脸精修（支持可选参考图身份锚定与 RGBA 透明通道无损保留），请直接使用独立后处理工作流 `QuantFunc-FaceRefine-Image.json`。"
+      ],
+      "widgets_values_named": {
+        "text": "## QuantFunc FIBO 2.0 Dev (Text-to-Image / 文生图)\n\n### Usage (English)\n- **QuantFunc FIBO-2.0 Loader** replaces stock `Load Diffusion Model`: the QuantFunc engine runs the 44-layer transformer (`models/diffusion_models/fibo2_dev_int8_convrot.safetensors`); `CLIPLoader` (type `fibo2`, `models/text_encoders/qwen_3_vl_4b_fp8_scaled.safetensors`), `TextEncodeFibo2`, **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`, `models/vae/flux2-vae.safetensors`), `KSampler`, and `VAEDecode` stay stock ComfyUI.\n- `TextEncodeFibo2` accepts either a plain prompt or a structured JSON caption (including `text_render` entries, which switch automatically at `sigma <= 0.9`) and outputs `positive`, `negative`, and the matching `latent`.\n- Default settings: `1024x1024`, `50` steps, `CFG 5.0`, `res_multistep` / `simple`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, balanced speed and quality). Switch to `int8` for crisp typography and fine structure, or `fp16` for full-fidelity attention.\n- **`quality_enhance`**: ON (enabled by default here) preserves the highest rendering fidelity without reloading the model.\n- **`sparse_attn`**: keep `off` (default) at 1K resolution; switch to `balanced` only for higher resolutions.\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n- **Optional Face / Region Post-Processing:** For dedicated face refinement with optional reference identity anchoring and lossless RGBA alpha pass-through, run the standalone `QuantFunc-FaceRefine-Image.json` workflow on the saved image.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc FIBO-2.0 Loader** 替换原生扩散模型加载器，引擎运行 44 层主干（将 `fibo2_dev_int8_convrot.safetensors` 放入 `models/diffusion_models`）；`CLIPLoader`（类型 `fibo2`，`qwen_3_vl_4b_fp8_scaled.safetensors` 放入 `models/text_encoders`）、`TextEncodeFibo2`、**QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`，将 `flux2-vae.safetensors` 放入 `models/vae`）与采样器均保持 ComfyUI 原生节点。\n- `TextEncodeFibo2` 支持纯文本或结构化 JSON 提示词（含 `text_render` 文字渲染两阶段自动切换），直接输出 `positive`、`negative` 与匹配尺寸的 `latent`。\n- 默认参数：`1024x1024`、`50` 步、`CFG 5.0`、`res_multistep` / `simple`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`，速度与画质均衡）；需要更锐利的排版文字与细节可切换 **`int8`**，追求最高精度可切换 **`fp16`**。\n- **`quality_enhance`**：本工作流默认**开启**（`ON`）以获得最佳画质，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**；更高分辨率可按需切换 **`balanced`** 加速。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。\n- **可选人脸 / 区域精修后处理**：如需对生成图像做独立人脸精修（支持可选参考图身份锚定与 RGBA 透明通道无损保留），请直接使用独立后处理工作流 `QuantFunc-FaceRefine-Image.json`。"
+      }
+    },
+    {
+      "id": 2,
+      "type": "QuantFuncFibo2Loader",
+      "pos": [
+        120,
+        0
+      ],
+      "size": [
+        400,
+        290
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            1
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "qf_layout": 7,
+        "qf_sol_version": 3,
+        "Node name for S&R": "QuantFuncFibo2Loader",
+        "models": [
+          {
+            "name": "fibo2_dev_int8_convrot.safetensors",
+            "url": "https://huggingface.co/Comfy-Org/Fibo-2.0/resolve/main/diffusion_models/fibo2_dev_int8_convrot.safetensors",
+            "directory": "diffusion_models"
+          }
+        ]
+      },
+      "widgets_values": [
+        "fibo2_dev_int8_convrot.safetensors",
+        "fibo2",
+        "auto",
+        "off",
+        0.0,
+        0.0,
+        true,
+        false,
+        false
+      ]
+    },
+    {
+      "id": 3,
+      "type": "CLIPLoader",
+      "pos": [
+        120,
+        340
+      ],
+      "size": [
+        400,
+        110
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [
+            2
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPLoader",
+        "models": [
+          {
+            "name": "qwen_3_vl_4b_fp8_scaled.safetensors",
+            "url": "https://huggingface.co/Comfy-Org/Fibo-2.0/resolve/main/text_encoders/qwen_3_vl_4b_fp8_scaled.safetensors",
+            "directory": "text_encoders"
+          }
+        ]
+      },
+      "widgets_values": [
+        "qwen_3_vl_4b_fp8_scaled.safetensors",
+        "fibo2",
+        "default"
+      ]
+    },
+    {
+      "id": 4,
+      "type": "QuantFuncFastVAE",
+      "pos": [
+        120,
+        500
+      ],
+      "size": [
+        400,
+        58
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            3
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "QuantFuncFastVAE",
+        "models": [
+          {
+            "name": "flux2-vae.safetensors",
+            "url": "https://huggingface.co/Comfy-Org/Fibo-2.0/resolve/main/vae/flux2-vae.safetensors",
+            "directory": "vae"
+          }
+        ]
+      },
+      "widgets_values": [
+        "flux2-vae.safetensors"
+      ],
+      "widgets_values_named": {
+        "vae_name": "flux2-vae.safetensors"
+      }
+    },
+    {
+      "id": 5,
+      "type": "TextEncodeFibo2",
+      "pos": [
+        570,
+        0
+      ],
+      "size": [
+        440,
+        340
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 2
+        }
+      ],
+      "outputs": [
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "links": [
+            4
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "negative",
+          "type": "CONDITIONING",
+          "links": [
+            5
+          ],
+          "slot_index": 1
+        },
+        {
+          "name": "latent",
+          "type": "LATENT",
+          "links": [
+            6
+          ],
+          "slot_index": 2
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "TextEncodeFibo2"
+      },
+      "widgets_values": [
+        "{\"short_description\":\"A sunlit botanical bookshop storefront with a clean wooden signboard reading FIBO STUDIO\",\"text_render\":[{\"text\":\"FIBO STUDIO\"}]}",
+        "",
+        1024,
+        1024,
+        1
+      ]
+    },
+    {
+      "id": 6,
+      "type": "KSampler",
+      "pos": [
+        1060,
+        0
+      ],
+      "size": [
+        320,
+        270
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 1
+        },
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "link": 4
+        },
+        {
+          "name": "negative",
+          "type": "CONDITIONING",
+          "link": 5
+        },
+        {
+          "name": "latent_image",
+          "type": "LATENT",
+          "link": 6
+        }
+      ],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            7
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "KSampler"
+      },
+      "widgets_values": [
+        0,
+        "randomize",
+        50,
+        5.0,
+        "res_multistep",
+        "simple",
+        1.0
+      ]
+    },
+    {
+      "id": 7,
+      "type": "VAEDecode",
+      "pos": [
+        1420,
+        0
+      ],
+      "size": [
+        220,
+        50
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 7
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 3
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            16
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAEDecode"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 8,
+      "type": "SaveImage",
+      "pos": [
+        2480,
+        0
+      ],
+      "size": [
+        500,
+        540
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 16
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveImage"
+      },
+      "widgets_values": [
+        "QuantFunc_Fibo2_t2i"
+      ]
+    }
+  ],
+  "links": [
+    [
+      1,
+      2,
+      0,
+      6,
+      0,
+      "MODEL"
+    ],
+    [
+      2,
+      3,
+      0,
+      5,
+      0,
+      "CLIP"
+    ],
+    [
+      3,
+      4,
+      0,
+      7,
+      1,
+      "VAE"
+    ],
+    [
+      4,
+      5,
+      0,
+      6,
+      1,
+      "CONDITIONING"
+    ],
+    [
+      5,
+      5,
+      1,
+      6,
+      2,
+      "CONDITIONING"
+    ],
+    [
+      6,
+      5,
+      2,
+      6,
+      3,
+      "LATENT"
+    ],
+    [
+      7,
+      6,
+      0,
+      7,
+      0,
+      "LATENT"
+    ],
+    [
+      16,
+      7,
+      0,
+      8,
+      0,
+      "IMAGE"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.8,
+      "offset": [
+        0,
+        0
+      ]
+    }
+  },
+  "version": 0.4
+}

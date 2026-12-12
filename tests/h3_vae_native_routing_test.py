@@ -71,6 +71,7 @@ class _MockEngineLibrary:
         *,
         include_oom_cb=True,
         include_vae=True,
+        include_vae_encode=False,
         omit_vae_symbol=None,
         oom_cb_rc=0,
         oom_cb_raise=None,
@@ -82,6 +83,10 @@ class _MockEngineLibrary:
         decode_rc=0,
         unload_rc=0,
         query_rc=0,
+        has_encoder_flag=True,
+        encode_rc=0,
+        query_encode_rc=0,
+        encode_value=0.25,
         unsupported_groupsizes=(),
         decode_value=0.375,
         last_error_text="mock engine diagnostic",
@@ -99,12 +104,17 @@ class _MockEngineLibrary:
         self.decode_rc = decode_rc
         self.unload_rc = unload_rc
         self.query_rc = query_rc
+        self.has_encoder_flag = bool(has_encoder_flag)
+        self.encode_rc = encode_rc
+        self.query_encode_rc = query_encode_rc
+        self.encode_value = float(encode_value)
         self.unsupported_groupsizes = set(unsupported_groupsizes)
         self.decode_value = float(decode_value)
         self.handles = {}
         self._next_handle = 0xCAFE0001
         self.created_configs = []
         self.decode_records = []
+        self.encode_records = []
         self.unload_requests = []
         self.destroyed_handles = []
 
@@ -119,6 +129,10 @@ class _MockEngineLibrary:
                 if name == omit_vae_symbol:
                     continue
                 setattr(self, name, _FakeFunc(self._make_vae_impl(name)))
+
+        if include_vae_encode:
+            for name, _restype, _argtypes in qfe._OPTIONAL_VAE_ENCODE_CAPI_SIGNATURES:
+                setattr(self, name, _FakeFunc(self._make_vae_encode_impl(name)))
 
     def _make_base_impl(self, name):
         def _base_impl(*args):
@@ -304,6 +318,88 @@ class _MockEngineLibrary:
         assert int(params.pixels_out_capacity) >= numel * elem_sz
         raw_bytes = (ctypes.c_uint8 * (numel * elem_sz)).from_address(int(params.pixels_out))
         tensor_bytes = torch.full((numel,), self.decode_value, dtype=dt).contiguous().view(torch.uint8)
+        ctypes.memmove(raw_bytes, tensor_bytes.numpy().tobytes(), numel * elem_sz)
+        return self.qfe.QF_OK
+
+    def _make_vae_encode_impl(self, name):
+        qfe = self.qfe
+        if name == "qf_default_vae_encode_params":
+            return lambda: qfe._QFVaeEncodeParams(struct_size=ctypes.sizeof(qfe._QFVaeEncodeParams))
+        if name == "qf_vae_has_encoder":
+            return self._impl_has_encoder
+        if name == "qf_vae_query_encode_output_shape":
+            return self._impl_query_encode_output_shape
+        if name == "qf_vae_encode":
+            return self._impl_encode
+        raise AssertionError(f"unexpected VAE encode C-API name: {name}")
+
+    def _compute_encode_out_shape(self, dims, in_layout):
+        if int(in_layout) == self.qfe._QF_VAE_LAYOUT_BTHWC:
+            b, f_in, h_px, w_px, _c = (int(d) for d in dims)
+        else:
+            b, _c, f_in, h_px, w_px = (int(d) for d in dims)
+        if f_in == 1:
+            t_lat = 1
+        else:
+            clips = (f_in + 16) // 17
+            t_lat = max(1, clips * 5 - 3)
+        return (b, 24, t_lat, h_px // 16, w_px // 16)
+
+    def _impl_has_encoder(self, _handle, out_ptr):
+        _extract_ptr(out_ptr).value = 1 if self.has_encoder_flag else 0
+        return self.qfe.QF_OK
+
+    def _impl_query_encode_output_shape(self, _handle, params_ptr, out_dims_ptr, out_bytes_ptr):
+        if self.query_encode_rc != self.qfe.QF_OK:
+            return self.query_encode_rc
+        params = _extract_ptr(params_ptr)
+        out_shape = self._compute_encode_out_shape(params.dims, params.in_layout)
+        arr = ctypes.cast(out_dims_ptr, ctypes.POINTER(ctypes.c_int32))
+        for idx, dim in enumerate(out_shape):
+            arr[idx] = dim
+        elem_sz = 4 if int(params.out_dtype) == self.qfe.QF_DTYPE_FP32 else 2
+        numel = 1
+        for dim in out_shape:
+            numel *= dim
+        _extract_ptr(out_bytes_ptr).value = numel * elem_sz
+        return self.qfe.QF_OK
+
+    def _impl_encode(self, handle, params_ptr):
+        params = _extract_ptr(params_ptr)
+        rec = {
+            "struct_size": int(params.struct_size),
+            "pixels_in": int(params.pixels_in or 0),
+            "latent_out": int(params.latent_out or 0),
+            "latent_out_capacity": int(params.latent_out_capacity),
+            "dims": tuple(int(d) for d in params.dims),
+            "pixels_dtype": int(params.pixels_dtype),
+            "out_dtype": int(params.out_dtype),
+            "in_layout": int(params.in_layout),
+            "color_space": int(params.color_space),
+            "flags": int(params.flags),
+            "tile_h": int(params.tile_h),
+            "tile_w": int(params.tile_w),
+            "tile_overlap": int(params.tile_overlap),
+            "producer_stream": int(params.producer_stream),
+            "active_stage_patchers": self.qfe._snapshot_active_stage_patchers(),
+        }
+        self.encode_records.append(rec)
+        if self.encode_rc != self.qfe.QF_OK:
+            return self.encode_rc
+        out_shape = self._compute_encode_out_shape(params.dims, params.in_layout)
+        numel = 1
+        for dim in out_shape:
+            numel *= dim
+        dtype_map = {
+            self.qfe.QF_DTYPE_FP32: torch.float32,
+            self.qfe.QF_DTYPE_FP16: torch.float16,
+            self.qfe.QF_DTYPE_BF16: torch.bfloat16,
+        }
+        dt = dtype_map[int(params.out_dtype)]
+        elem_sz = torch.tensor([], dtype=dt).element_size()
+        assert int(params.latent_out_capacity) >= numel * elem_sz
+        raw_bytes = (ctypes.c_uint8 * (numel * elem_sz)).from_address(int(params.latent_out))
+        tensor_bytes = torch.full((numel,), self.encode_value, dtype=dt).contiguous().view(torch.uint8)
         ctypes.memmove(raw_bytes, tensor_bytes.numpy().tobytes(), numel * elem_sz)
         return self.qfe.QF_OK
 
@@ -1333,6 +1429,8 @@ class TestDecodeOutputBufferAndComfyIntegration(unittest.TestCase):
 
             z_comfy = torch.zeros((1, 24, 2, 2, 2), dtype=torch.float32)
             with (
+                mock.patch.object(vae, "device", torch.device("cpu")),
+                mock.patch.object(vae.patcher, "load_device", torch.device("cpu")),
                 mock.patch.object(vae.patcher, "partially_load", return_value=0),
                 mock.patch.object(model, "to", return_value=model),
             ):
@@ -1509,6 +1607,8 @@ class TestDecodeOutputBufferAndComfyIntegration(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "non-finite"):
                     m_img.decode(z_ov)
             with (
+                mock.patch.object(vae_img, "device", torch.device("cpu")),
+                mock.patch.object(vae_img.patcher, "load_device", torch.device("cpu")),
                 mock.patch.object(vae_img.patcher, "partially_load", return_value=0),
                 mock.patch.object(m_img, "to", return_value=m_img),
             ):
@@ -1531,6 +1631,8 @@ class TestDecodeOutputBufferAndComfyIntegration(unittest.TestCase):
 
             # Full ComfyUI VAEDecode & VAEDecodeTiled with 4D latent
             with (
+                mock.patch.object(vae_img, "device", torch.device("cpu")),
+                mock.patch.object(vae_img.patcher, "load_device", torch.device("cpu")),
                 mock.patch.object(vae_img.patcher, "partially_load", return_value=0),
                 mock.patch.object(m_img, "to", return_value=m_img),
             ):
@@ -1942,6 +2044,192 @@ class TestNativeVaeMutations(unittest.TestCase):
                 TestNativeRoutingAndFallback,
                 "test_auto_routes_image_variants_and_unsupported_fallback_and_create_leak_guard",
             )
+
+
+class TestNativeH3VaeEncodeRouting(unittest.TestCase):
+    def setUp(self):
+        self.env, self.qfe, self.qfh3 = _load_plugin_modules()
+        self.qfcs = importlib.import_module(f"{self.env['plugin'].__name__}.qf_cond_select")
+        self.tmp_ctx = tempfile.TemporaryDirectory()
+        self.tmp_dir = Path(self.tmp_ctx.name)
+
+    def tearDown(self):
+        self.tmp_ctx.cleanup()
+
+    def _load_encode_pair(
+        self,
+        *,
+        include_encoder=True,
+        has_encoder_flag=True,
+        encode_rc=0,
+        query_encode_rc=0,
+        encode_value=0.25,
+    ):
+        lib = _MockEngineLibrary(
+            self.qfe,
+            include_oom_cb=True,
+            include_vae=True,
+            include_vae_encode=True,
+            has_encoder_flag=has_encoder_flag,
+            encode_rc=encode_rc,
+            query_encode_rc=query_encode_rc,
+            encode_value=encode_value,
+        )
+        self.qfe._bind(lib)
+        ckpt = self.tmp_dir / f"sol_enc_{int(include_encoder)}_{int(has_encoder_flag)}_{encode_rc}.safetensors"
+        h3_vae_test._write_synthetic_h3_vae(ckpt, arch="sol", vae_ratio_t=4, num_layers=2, include_encoder=include_encoder)
+        with (
+            mock.patch.object(self.qfe, "has_ready_so", return_value=True),
+            mock.patch.object(self.qfe, "load_lib", return_value=lib),
+            mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "auto"}),
+        ):
+            vae = self.qfh3.load_h3_comfy_vae(ckpt, device=torch.device("cuda", 0), dtype="fp16")
+        return lib, vae
+
+    def test_native_encode_dispatch_tiling_provenance_reclaim_and_guards(self):
+        lib, vae = self._load_encode_pair(encode_value=0.25)
+        model = vae.first_stage_model
+        reclaim_calls = []
+        try:
+            # 1. Positive: direct encode (F==1 still image + multi-frame video) hits native C++ qf_vae_encode,
+            #    uses BCTHW + RGB_NEG1_1 + APPLY_LATENT_NORM, reclaims VRAM, protects via active_stage_patchers,
+            #    and NEVER loads Python encoder weights.
+            with mock.patch.object(
+                self.qfe,
+                "reclaim_comfy_vram_for_stage",
+                side_effect=lambda needed, dev, keep_patchers=(), **kw: (reclaim_calls.append((needed, dev, keep_patchers)), needed)[1],
+            ):
+                lat_still = model.encode(torch.zeros((1, 3, 1, 32, 32), dtype=torch.float16), device=torch.device("cuda", 0))
+                lat_vid = model.encode(torch.zeros((1, 3, 5, 32, 32), dtype=torch.float16), device=torch.device("cuda", 0))
+            self.assertIsNone(model.encoder)
+            self.assertIsNone(model.quant_conv)
+            self.assertEqual(tuple(lat_still.shape), (1, 24, 1, 2, 2))
+            self.assertEqual(tuple(lat_vid.shape), (1, 24, 2, 2, 2))
+            self.assertTrue(torch.allclose(lat_still, torch.full_like(lat_still, 0.25)))
+            self.assertEqual(len(lib.encode_records), 2)
+            rec0 = lib.encode_records[0]
+            self.assertEqual(rec0["in_layout"], self.qfe._QF_VAE_LAYOUT_BCTHW)
+            self.assertEqual(rec0["color_space"], self.qfe._QF_VAE_COLOR_RGB_NEG1_1)
+            self.assertTrue(rec0["flags"] & self.qfe._QF_VAE_ENC_FLAG_APPLY_LATENT_NORM)
+            self.assertTrue(rec0["flags"] & self.qfe._QF_VAE_ENC_FLAG_PIXELS_IS_HOST)
+            self.assertTrue(rec0["flags"] & self.qfe._QF_VAE_ENC_FLAG_OUTPUT_IS_HOST)
+            self.assertEqual((rec0["tile_h"], rec0["tile_w"], rec0["tile_overlap"]), (0, 0, 0))
+            self.assertIn(model, rec0["active_stage_patchers"])
+            self.assertGreaterEqual(len(reclaim_calls), 2)
+
+            # 2. Positive: encode_tiled aligns tile_h/tile_w/tile_overlap and clamps overlap < active tile
+            lat_t = model.encode_tiled(torch.zeros((1, 3, 1, 64, 64), dtype=torch.float32), tile_x=35, tile_y=33, overlap=48)
+            self.assertEqual(tuple(lat_t.shape), (1, 24, 1, 4, 4))
+            rec_t = lib.encode_records[-1]
+            self.assertEqual((rec_t["tile_h"], rec_t["tile_w"], rec_t["tile_overlap"]), (32, 32, 16))
+            self.assertIsNone(model.encoder)
+
+            # 3. Positive: ComfyUI outer VAE.encode & VAE.encode_tiled preserve provenance hook seamlessly
+            import comfy.model_management as cmm  # noqa: PLC0415
+            import comfy.sd as csd  # noqa: PLC0415
+
+            self.qfcs.install_vae_provenance_hook(csd.VAE)
+            px_in = torch.rand((1, 32, 32, 3), dtype=torch.float32)
+            with (
+                mock.patch.object(cmm, "load_models_gpu", lambda *a, **k: None),
+                mock.patch.object(vae.patcher, "get_free_memory", return_value=1 << 34),
+                mock.patch.object(cmm, "cuda_device_context", return_value=mock.MagicMock(__enter__=lambda s: None, __exit__=lambda *a: False)),
+            ):
+                with mock.patch.object(vae, "device", torch.device("cuda", 0)):
+                    out_comfy = vae.encode(px_in)
+                with mock.patch.object(vae, "device", torch.device("cpu")):
+                    out_comfy_tiled = vae.encode_tiled(px_in, tile_x=32, tile_y=32, overlap=0)
+            self.assertEqual(tuple(out_comfy.shape), (1, 24, 1, 2, 2))
+            self.assertEqual(tuple(out_comfy_tiled.shape), (1, 24, 1, 2, 2))
+            self.assertIsNotNone(self.qfcs.lookup_latent_provenance(out_comfy))
+            self.assertIsNotNone(self.qfcs.lookup_latent_provenance(out_comfy_tiled))
+            self.assertEqual(len(lib.encode_records), 5)
+
+            # 4. Negative: explicit device=cpu skips native CUDA encode and runs Python CPU encoder
+            n_before_cpu = len(lib.encode_records)
+            lat_cpu = model.encode(torch.zeros((1, 3, 1, 32, 32), dtype=torch.float32), device=torch.device("cpu"))
+            self.assertEqual(tuple(lat_cpu.shape), (1, 24, 1, 2, 2))
+            self.assertEqual(len(lib.encode_records), n_before_cpu)
+            self.assertIsNotNone(model.encoder)
+
+            # 5. Negative: trust-boundary input rejections (non-finite, bad channels, unaligned spatial)
+            with self.assertRaises(ValueError):
+                model.encode(torch.full((1, 3, 1, 32, 32), float("nan"), dtype=torch.float32), device=torch.device("cuda", 0))
+            with self.assertRaises(ValueError):
+                model.encode(torch.zeros((1, 4, 1, 32, 32), dtype=torch.float32), device=torch.device("cuda", 0))
+            with self.assertRaises(ValueError):
+                model.encode(torch.zeros((1, 3, 1, 30, 32), dtype=torch.float32), device=torch.device("cuda", 0))
+        finally:
+            model._qf.destroy()
+
+    def test_native_encode_fallbacks_oom_and_mutation(self):
+        # 1. Negative: !has_encoder() falls back cleanly to Python encoder and keeps native handle alive for decode
+        lib_noenc, vae_noenc = self._load_encode_pair(has_encoder_flag=False)
+        m_noenc = vae_noenc.first_stage_model
+        try:
+            lat_fb1 = m_noenc.encode(torch.zeros((1, 3, 1, 32, 32), dtype=torch.float32))
+            self.assertEqual(tuple(lat_fb1.shape), (1, 24, 1, 2, 2))
+            self.assertEqual(lib_noenc.encode_records, [])
+            self.assertIsNotNone(m_noenc.encoder)
+            self.assertTrue(m_noenc._qf_is_native_vae and m_noenc._qf is not None)
+            # Native decode still works on the same handle
+            dec_out = m_noenc.decode(torch.zeros((1, 24, 1, 2, 2), dtype=torch.float16))
+            self.assertEqual(tuple(dec_out.shape), (1, 3, 1, 32, 32))
+            self.assertEqual(len(lib_noenc.decode_records), 1)
+        finally:
+            m_noenc._qf.destroy()
+
+        # 2. Negative: QF_ERR_UNSUPPORTED from qf_vae_encode falls back cleanly to Python encoder, keeps native handle
+        lib_unsup, vae_unsup = self._load_encode_pair(encode_rc=self.qfe.QF_ERR_UNSUPPORTED)
+        m_unsup = vae_unsup.first_stage_model
+        try:
+            lat_fb2 = m_unsup.encode(torch.zeros((1, 3, 1, 32, 32), dtype=torch.float32))
+            self.assertEqual(tuple(lat_fb2.shape), (1, 24, 1, 2, 2))
+            self.assertEqual(len(lib_unsup.encode_records), 1)
+            self.assertIsNotNone(m_unsup.encoder)
+            self.assertTrue(m_unsup._qf_is_native_vae and m_unsup._qf is not None)
+        finally:
+            m_unsup._qf.destroy()
+
+        # 3. Negative: QF_ERR_OOM propagates (NOT swallowed into Python fallback)
+        lib_oom, vae_oom = self._load_encode_pair(encode_rc=self.qfe.QF_ERR_OOM)
+        m_oom = vae_oom.first_stage_model
+        try:
+            with self.assertRaises(Exception) as ctx:
+                m_oom.encode(torch.zeros((1, 3, 1, 32, 32), dtype=torch.float32))
+            self.assertIn("QF_ERR_OOM", str(ctx.exception))
+            self.assertIsNone(m_oom.encoder)
+        finally:
+            m_oom._qf.destroy()
+
+        # 4. Negative: decoder-only checkpoint raises RuntimeError without materializing native handle
+        lib_dec, vae_dec = self._load_encode_pair(include_encoder=False)
+        m_dec = vae_dec.first_stage_model
+        try:
+            with self.assertRaises(RuntimeError):
+                m_dec.encode(torch.zeros((1, 3, 1, 32, 32), dtype=torch.float32))
+            self.assertEqual(lib_dec.created_configs, [])
+            self.assertFalse(m_dec._qf.materialized)
+        finally:
+            m_dec._qf.destroy()
+
+        # 5. Mutation: bypassing _try_native_encode in encode() leaves encode_records empty and forces Python encoder load
+        lib_mut, vae_mut = self._load_encode_pair(encode_value=0.25)
+        m_mut = vae_mut.first_stage_model
+        try:
+            cls = self.qfh3._QuantFuncNativeVaeModel
+            enc_src = textwrap.dedent(inspect.getsource(cls.encode))
+            anchor = "ok, out = self._try_native_encode(x, device=device)"
+            self.assertIn(anchor, enc_src)
+            ns_mut = {}
+            exec(compile(enc_src.replace(anchor, "ok, out = False, None", 1), "<mut_bypass_native_enc>", "exec"), self.qfh3.__dict__, ns_mut)
+            with mock.patch.object(cls, "encode", ns_mut["encode"]):
+                lat_m = m_mut.encode(torch.zeros((1, 3, 1, 32, 32), dtype=torch.float32))
+            self.assertEqual(tuple(lat_m.shape), (1, 24, 1, 2, 2))
+            self.assertEqual(lib_mut.encode_records, [])
+            self.assertIsNotNone(m_mut.encoder)
+        finally:
+            m_mut._qf.destroy()
 
 
 class TestBannedTermsInNativeVaeDiff(unittest.TestCase):

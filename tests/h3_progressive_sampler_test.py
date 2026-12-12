@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+"""Unit, audio_scale=4.0 round-trip parity, negative, legacy-engine, and mutation tests
+for QuantFuncH3ProgressiveSampler (qf_h3_progressive_sampler.py).
+
+Covers Design Rev 1.4 matrix:
+  C04 (53-symbol legacy fail-closed), C08 (no api_key),
+  C10 (audio_scale=4.0 H3 process_latent_in parity, video-only mode, invalid input guards),
+  M-C6 (hardcoded audio_scale=1.0 mutation caught).
+
+Run:
+  CUDA_VISIBLE_DEVICES="" python3 tests/h3_progressive_sampler_test.py -v
+"""
+
+import ctypes
+import importlib.util
+from pathlib import Path
+import sys
+import types
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+import numpy as np
+import torch
+
+PLUGIN_ROOT = Path(__file__).resolve().parents[1]
+SAMPLER_PATH = PLUGIN_ROOT / "qf_h3_progressive_sampler.py"
+ENGINE_PATH = PLUGIN_ROOT / "qf_engine.py"
+
+
+def _load_module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+REAL_SAMPLER_MOD = _load_module("qf_h3_progressive_sampler_under_test", SAMPLER_PATH)
+sampler_mod = REAL_SAMPLER_MOD
+
+
+class _TestNestedTensor:
+    def __init__(self, tensors):
+        self.tensors = list(tensors)
+        self.is_nested = True
+
+    def unbind(self):
+        return self.tensors
+
+    def to(self, *args, **kwargs):
+        return _TestNestedTensor([t.to(*args, **kwargs) for t in self.tensors])
+
+    @property
+    def shape(self):
+        return self.tensors[0].shape
+
+    @property
+    def device(self):
+        return self.tensors[0].device
+
+    @property
+    def dtype(self):
+        return self.tensors[0].dtype
+
+
+def _make_fake_comfy_modules():
+    """Minimal pure-CPU ComfyUI module stubs so tests run hermetically without COMFY_ROOT."""
+    def _prepare_noise(latent_image, seed):
+        g = torch.Generator(device="cpu").manual_seed(int(seed))
+        if getattr(latent_image, "is_nested", False):
+            return _TestNestedTensor([
+                torch.randn(t.shape, dtype=torch.float32, generator=g).to(dtype=t.dtype)
+                for t in latent_image.unbind()
+            ])
+        return torch.randn(latent_image.shape, dtype=torch.float32, generator=g).to(dtype=latent_image.dtype)
+
+    def _prepare_empty_noise(latent_image):
+        if getattr(latent_image, "is_nested", False):
+            return _TestNestedTensor([torch.zeros_like(t, device="cpu") for t in latent_image.unbind()])
+        return torch.zeros_like(latent_image, device="cpu")
+
+    def _common_upscale(samples, width, height, upscale_method, crop):
+        import torch.nn.functional as F  # noqa: PLC0415
+
+        b, c, t, h, w = samples.shape
+        flat = samples.permute(0, 2, 1, 3, 4).reshape(b * t, c, h, w)
+        up = F.interpolate(flat, size=(height, width), mode="bilinear", align_corners=False)
+        return up.reshape(b, t, c, height, width).permute(0, 2, 1, 3, 4)
+
+    comfy_mm = SimpleNamespace(intermediate_device=lambda: torch.device("cpu"))
+    comfy_sample = SimpleNamespace(prepare_noise=_prepare_noise, prepare_empty_noise=_prepare_empty_noise)
+    comfy_samplers = SimpleNamespace(ksampler=lambda name: SimpleNamespace(name=name))
+    comfy_utils = SimpleNamespace(PROGRESS_BAR_ENABLED=False, common_upscale=_common_upscale)
+    comfy_nested = SimpleNamespace(NestedTensor=_TestNestedTensor)
+    comfy_pkg = SimpleNamespace(
+        model_management=comfy_mm,
+        sample=comfy_sample,
+        samplers=comfy_samplers,
+        utils=comfy_utils,
+        nested_tensor=comfy_nested,
+    )
+    return {
+        "comfy": comfy_pkg,
+        "comfy.model_management": comfy_mm,
+        "comfy.sample": comfy_sample,
+        "comfy.samplers": comfy_samplers,
+        "comfy.utils": comfy_utils,
+        "comfy.nested_tensor": comfy_nested,
+    }
+
+
+def _make_fake_57_handoff_lib():
+    """Exact FP64-scalar reference implementation of qf_enhance_progressive_step(HANDOFF_AV)."""
+    calls = []
+
+    def _prog(params_ptr):
+        p = params_ptr.contents
+        mode = int(p.mode)
+        if mode != 1:
+            return 1
+        sigma_km1 = float(p.sigma_km1)
+        sigma_k = float(p.sigma_k)
+        noise_scale = float(p.noise_scale)
+        audio_scale = float(p.audio_scale)
+        if not (sigma_km1 > sigma_k > 0.0) or sigma_k > 1.0 - 1e-5:
+            return 1
+        if not (noise_scale > 0.0 and audio_scale > 0.0):
+            return 1
+        v_n = int(p.video_numel)
+        a_n = int(p.audio_numel)
+        calls.append({
+            "mode": mode,
+            "sigma_km1": sigma_km1,
+            "sigma_k": sigma_k,
+            "noise_scale": noise_scale,
+            "audio_scale": audio_scale,
+            "video_numel": v_n,
+            "audio_numel": a_n,
+            "audio_ptrs_null": (not bool(p.audio_x_km1)) and (not bool(p.audio_x0_km1)) and (not bool(p.out_audio_resume)),
+        })
+
+        vx0 = np.ctypeslib.as_array((ctypes.c_float * v_n).from_address(ctypes.addressof(p.video_x0_high.contents)))
+        vno = np.ctypeslib.as_array((ctypes.c_float * v_n).from_address(ctypes.addressof(p.video_noise_high.contents)))
+        vout = np.ctypeslib.as_array((ctypes.c_float * v_n).from_address(ctypes.addressof(p.out_video_resume.contents)))
+        one_minus = 1.0 - sigma_k
+        v_xk = sigma_k * noise_scale * vno.astype(np.float64) + one_minus * vx0.astype(np.float64)
+        vout[:] = (v_xk / one_minus).astype(np.float32)
+
+        if a_n > 0:
+            ax = np.ctypeslib.as_array((ctypes.c_float * a_n).from_address(ctypes.addressof(p.audio_x_km1.contents)))
+            ax0 = np.ctypeslib.as_array((ctypes.c_float * a_n).from_address(ctypes.addressof(p.audio_x0_km1.contents)))
+            aout = np.ctypeslib.as_array((ctypes.c_float * a_n).from_address(ctypes.addressof(p.out_audio_resume.contents)))
+            dt = sigma_k - sigma_km1
+            a_xk = ax.astype(np.float64) + dt * (ax.astype(np.float64) - ax0.astype(np.float64)) / sigma_km1
+            aout[:] = (a_xk / (one_minus * audio_scale)).astype(np.float32)
+        return 0
+
+    return SimpleNamespace(
+        qf_enhance_plan_regions=lambda _p: 0,
+        qf_enhance_crop_regions=lambda _p: 0,
+        qf_enhance_stitch_regions=lambda _p: 0,
+        qf_enhance_progressive_step=_prog,
+        qf_last_error=lambda: b"",
+        _calls=calls,
+    )
+
+
+class _H3ModelWithAudioScale:
+    """Mirrors real MiniMaxH3.process_latent_in / process_latent_out with audio_scale = shift / audio_shift = 4.0."""
+
+    def __init__(self, shift=12.0, audio_shift=3.0, noise_scale=1.0):
+        self.model_sampling = SimpleNamespace(
+            shift=shift,
+            audio_shift=audio_shift,
+            audio_scale=shift / audio_shift,
+            noise_scale=noise_scale,
+        )
+        self.latent_format = SimpleNamespace(
+            scale_factor=1.0,
+            process_in=lambda z: z,
+            process_out=lambda z: z,
+        )
+
+    def process_latent_in(self, latent):
+        if getattr(latent, "is_nested", False):
+            v, a = latent.unbind()
+            return _TestNestedTensor([self.latent_format.process_in(v), a * self.model_sampling.audio_scale])
+        return self.latent_format.process_in(latent)
+
+    def process_latent_out(self, latent):
+        if getattr(latent, "is_nested", False):
+            v, a = latent.unbind()
+            return _TestNestedTensor([self.latent_format.process_out(v), a / self.model_sampling.audio_scale])
+        return self.latent_format.process_out(latent)
+
+
+class _H3Patcher:
+    def __init__(self, inner):
+        self.model = inner
+
+    def get_model_object(self, name):
+        return getattr(self.model, name, None)
+
+
+class TestProgressiveSampler(unittest.TestCase):
+    # C10 (AV audio_scale=4.0 parity + audio zero-restart)
+    def test_handoff_av_parity_with_h3_process_latent_in_audio_scale_4(self):
+        fake_lib = _make_fake_57_handoff_lib()
+        inner = _H3ModelWithAudioScale(shift=12.0, audio_shift=3.0, noise_scale=1.0)
+        model = _H3Patcher(inner)
+
+        sigmas = torch.tensor([1.0, 0.968610, 0.880309, 0.620690, 0.0], dtype=torch.float32)
+        split_step = 1
+        sigma_km1 = float(sigmas[0])
+        sigma_k = float(sigmas[1])
+
+        # Stage 1 known model-input states (audio already scaled by audio_scale=4.0)
+        vid_x_km1 = torch.randn(1, 24, 2, 8, 8, dtype=torch.float32)
+        vid_x0_km1 = torch.randn(1, 24, 2, 8, 8, dtype=torch.float32)
+        aud_x_km1 = torch.randn(1, 32, 2, 16, dtype=torch.float32) * 4.0
+        aud_x0_km1 = torch.randn(1, 32, 2, 16, dtype=torch.float32) * 4.0
+
+        # Exact analytic Stage 1 Euler target at sigma_k in model-input space
+        expected_aud_xk = aud_x_km1 + (sigma_k - sigma_km1) * (aud_x_km1 - aud_x0_km1) / sigma_km1
+
+        stage2_observed = {}
+
+        class _GuiderLow:
+            model_patcher = model
+
+            def sample(self, noise, latent_image, sampler, sigs, denoise_mask=None, callback=None, disable_pbar=False, seed=None):
+                callback(0, _TestNestedTensor([vid_x0_km1, aud_x0_km1]), _TestNestedTensor([vid_x_km1, aud_x_km1]), len(sigs) - 1)
+                return _TestNestedTensor([vid_x0_km1, aud_x0_km1])
+
+        class _GuiderHigh:
+            model_patcher = model
+
+            def sample(self, noise, latent_image, sampler, sigs, denoise_mask=None, callback=None, disable_pbar=False, seed=None):
+                # Mirror real CFGGuider.inner_sample + KSampler.sample CONST.noise_scaling
+                n_v, n_a = noise.unbind()
+                stage2_observed["zero_noise_max"] = max(float(n_v.abs().max()), float(n_a.abs().max()))
+                lat_in = inner.process_latent_in(latent_image)
+                v_in, a_in = lat_in.unbind()
+                s0 = float(sigs[0])
+                # CONST.noise_scaling(s0, zeros, lat_in) = s0 * 0 + (1 - s0) * lat_in
+                stage2_observed["video_start"] = s0 * n_v + (1.0 - s0) * v_in
+                stage2_observed["audio_start"] = s0 * n_a + (1.0 - s0) * a_in
+                if callback is not None:
+                    callback(len(sigs) - 2, lat_in, lat_in, len(sigs) - 1)
+                return inner.process_latent_out(lat_in)
+
+        low_lat = {"samples": _TestNestedTensor([torch.zeros(1, 24, 2, 8, 8), torch.zeros(1, 32, 2, 16)])}
+        hi_tpl = {"samples": _TestNestedTensor([torch.zeros(1, 24, 2, 16, 16), torch.zeros(1, 32, 2, 16)])}
+
+        node = sampler_mod.QuantFuncH3ProgressiveSampler()
+        with (
+            mock.patch.dict(sys.modules, _make_fake_comfy_modules()),
+            mock.patch.object(sampler_mod, "_require_enhance_lib", return_value=fake_lib),
+        ):
+            out, out_den = node.sample(
+                model=model,
+                guider_low=_GuiderLow(),
+                guider_high=_GuiderHigh(),
+                sigmas=sigmas,
+                latent_low=low_lat,
+                latent_high_template=hi_tpl,
+                noise_seed=42,
+                split_step=split_step,
+                upscale_method="bilinear",
+                upscale_model="none",
+                sharpness=1,
+            )
+
+        self.assertEqual(fake_lib._calls[0]["audio_scale"], 4.0)
+        self.assertEqual(stage2_observed["zero_noise_max"], 0.0)
+        # Key invariant: after real H3 process_latent_in(*4.0) + CONST.noise_scaling(sigma_k, zeros, .),
+        # Stage 2 audio start reproduces exact Stage 1 Euler audio_x_k within < 1e-5 (ZERO double-scaling)!
+        aud_err = float((stage2_observed["audio_start"] - expected_aud_xk).abs().max().item())
+        self.assertLess(aud_err, 1e-5, f"audio_scale=4.0 roundtrip drift {aud_err} >= 1e-5")
+
+        # Changing Stage 2 seed changes video noise but leaves Stage 2 audio start bit-identical (zero audio restart)
+        aud_start_seed42 = stage2_observed["audio_start"].clone()
+        vid_start_seed42 = stage2_observed["video_start"].clone()
+        with (
+            mock.patch.dict(sys.modules, _make_fake_comfy_modules()),
+            mock.patch.object(sampler_mod, "_require_enhance_lib", return_value=fake_lib),
+        ):
+            node.sample(
+                model=model,
+                guider_low=_GuiderLow(),
+                guider_high=_GuiderHigh(),
+                sigmas=sigmas,
+                latent_low=low_lat,
+                latent_high_template=hi_tpl,
+                noise_seed=99,
+                split_step=split_step,
+                upscale_method="bilinear",
+                upscale_model="none",
+                sharpness=1,
+            )
+        self.assertTrue(torch.equal(stage2_observed["audio_start"], aud_start_seed42))
+        self.assertGreater(float((stage2_observed["video_start"] - vid_start_seed42).abs().max().item()), 1e-3)
+        self.assertIn("samples", out)
+        self.assertIn("samples", out_den)
+
+    # C10 (video-only audio=None / audio_numel=0)
+    def test_video_only_progressive_handoff(self):
+        fake_lib = _make_fake_57_handoff_lib()
+        inner = _H3ModelWithAudioScale(shift=12.0, audio_shift=3.0)
+        model = _H3Patcher(inner)
+        sigmas = torch.tensor([1.0, 0.8, 0.4, 0.0], dtype=torch.float32)
+
+        class _VidGuiderLow:
+            model_patcher = model
+
+            def sample(self, noise, latent_image, sampler, sigs, denoise_mask=None, callback=None, disable_pbar=False, seed=None):
+                x0 = torch.full_like(latent_image, 0.25)
+                callback(0, x0, latent_image, len(sigs) - 1)
+                return x0
+
+        class _VidGuiderHigh:
+            model_patcher = model
+
+            def sample(self, noise, latent_image, sampler, sigs, denoise_mask=None, callback=None, disable_pbar=False, seed=None):
+                return latent_image
+
+        low_lat = {"samples": torch.zeros(1, 24, 2, 8, 8)}
+        hi_tpl = {"samples": torch.zeros(1, 24, 2, 16, 16)}
+        node = sampler_mod.QuantFuncH3ProgressiveSampler()
+        with (
+            mock.patch.dict(sys.modules, _make_fake_comfy_modules()),
+            mock.patch.object(sampler_mod, "_require_enhance_lib", return_value=fake_lib),
+        ):
+            out, _ = node.sample(
+                model=model, guider_low=_VidGuiderLow(), guider_high=_VidGuiderHigh(),
+                sigmas=sigmas, latent_low=low_lat, latent_high_template=hi_tpl,
+                noise_seed=1, split_step=1, upscale_method="bilinear",
+            )
+        self.assertEqual(fake_lib._calls[0]["audio_numel"], 0)
+        self.assertTrue(fake_lib._calls[0]["audio_ptrs_null"])
+        self.assertEqual(tuple(out["samples"].shape), (1, 24, 2, 16, 16))
+
+    # C10 (negative validation guards)
+    def test_invalid_inputs_rejected(self):
+        inner = _H3ModelWithAudioScale()
+        model = _H3Patcher(inner)
+        dummy_guider = SimpleNamespace(model_patcher=model, sample=lambda *a, **k: None)
+        valid_sig = torch.tensor([1.0, 0.7, 0.3, 0.0], dtype=torch.float32)
+        low_v = {"samples": torch.zeros(1, 24, 2, 8, 8)}
+        hi_v = {"samples": torch.zeros(1, 24, 2, 16, 16)}
+        node = sampler_mod.QuantFuncH3ProgressiveSampler()
+
+        with mock.patch.dict(sys.modules, _make_fake_comfy_modules()):
+            # Bad split_step (0, >= total_steps, bool)
+            for bad_split in (0, 3, 4, True):
+                with self.assertRaises(ValueError):
+                    node.sample(model, dummy_guider, dummy_guider, valid_sig, low_v, hi_v, split_step=bad_split)
+
+            # Non-monotonic, non-zero terminal, too-short, NaN sigmas
+            for bad_sig in (
+                torch.tensor([1.0, 0.5, 0.6, 0.0]),
+                torch.tensor([1.0, 0.5, 0.1]),
+                torch.tensor([1.0, 0.0]),
+                torch.tensor([1.0, float("nan"), 0.0]),
+            ):
+                with self.assertRaises(ValueError):
+                    node.sample(model, dummy_guider, dummy_guider, bad_sig, low_v, hi_v, split_step=1)
+
+            # Channel mismatch, downscaling, noise_mask, AV vs video mismatch
+            bad_templates = (
+                {"samples": torch.zeros(1, 16, 2, 16, 16)},
+                {"samples": torch.zeros(1, 24, 3, 16, 16)},
+                {"samples": torch.zeros(1, 24, 2, 4, 16)},
+                {"samples": torch.zeros(1, 24, 2, 16, 16), "noise_mask": torch.ones(1, 1, 2, 16, 16)},
+                {"samples": _TestNestedTensor([torch.zeros(1, 24, 2, 16, 16), torch.zeros(1, 32, 2, 16)])},
+            )
+            for bt in bad_templates:
+                with self.assertRaises(ValueError):
+                    node.sample(model, dummy_guider, dummy_guider, valid_sig, low_v, bt, split_step=1)
+
+    # C04
+    def test_legacy_53_symbol_engine_fail_closed(self):
+        qfe = _load_module("qf_engine_for_prog_c04", ENGINE_PATH)
+        attrs = {sym: mock.MagicMock(name=sym) for sym, _, _ in qfe._CAPI_SIGNATURES}
+        attrs["qf_last_error"] = lambda: b"legacy"
+        lib53 = SimpleNamespace(**attrs)
+        qfe._bind(lib53)
+
+        inner = _H3ModelWithAudioScale()
+        model = _H3Patcher(inner)
+        dummy_guider = SimpleNamespace(model_patcher=model, sample=lambda *a, **k: (_ for _ in ()).throw(AssertionError("should fail before stage 1")))
+        sigmas = torch.tensor([1.0, 0.8, 0.4, 0.0], dtype=torch.float32)
+        low_v = {"samples": torch.zeros(1, 24, 2, 8, 8)}
+        hi_v = {"samples": torch.zeros(1, 24, 2, 16, 16)}
+
+        with (
+            mock.patch.dict(sys.modules, _make_fake_comfy_modules()),
+            mock.patch.object(sampler_mod, "_import_qf_modules", return_value=(None, SimpleNamespace(load_lib=lambda: lib53), None)),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                sampler_mod.QuantFuncH3ProgressiveSampler().sample(
+                    model, dummy_guider, dummy_guider, sigmas, low_v, hi_v, split_step=1
+                )
+        self.assertIn("update.py --engine-only", str(ctx.exception))
+
+    # C08
+    def test_no_api_key_hidden_input(self):
+        cls = sampler_mod.QuantFuncH3ProgressiveSampler
+        self.assertFalse(cls.__name__.endswith("Loader"))
+        spec = cls.INPUT_TYPES()
+        for bucket in ("required", "optional", "hidden"):
+            self.assertNotIn("api_key", spec.get(bucket, {}))
+
+
+class TestMutations(unittest.TestCase):
+    # M-C6
+    def test_mutation_hardcoded_audio_scale_one_caught(self):
+        orig = SAMPLER_PATH.read_text(encoding="utf-8")
+        target = 'raw_audio_scale = getattr(ms, "audio_scale", 1.0) if ms is not None else 1.0'
+        self.assertIn(target, orig)
+        mutated = orig.replace(target, "raw_audio_scale = 1.0", 1)
+        self.assertNotEqual(mutated, orig)
+
+        mut_mod = types.ModuleType("qf_h3_progressive_sampler_mutated")
+        mut_mod.__file__ = str(SAMPLER_PATH)
+        exec(compile(mutated, str(SAMPLER_PATH), "exec"), mut_mod.__dict__)
+        with mock.patch.object(sys.modules[__name__], "sampler_mod", mut_mod):
+            with self.assertRaises(AssertionError):
+                TestProgressiveSampler("test_handoff_av_parity_with_h3_process_latent_in_audio_scale_4").debug()
+
+
+if __name__ == "__main__":
+    unittest.main()

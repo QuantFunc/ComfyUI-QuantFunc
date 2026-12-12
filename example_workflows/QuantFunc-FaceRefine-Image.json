@@ -1,0 +1,588 @@
+{
+  "id": "quantfunc-facerefine-image-0001",
+  "revision": 0,
+  "last_node_id": 10,
+  "last_link_id": 10,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [
+        -520,
+        -40
+      ],
+      "size": [
+        460,
+        820
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "title": "QuantFunc Standalone Image Face Refine Guide",
+      "properties": {},
+      "widgets_values": [
+        "### Usage (English)\n\n- **Standalone Image Face / Region Post-Processing:** Decoupled from normal image generation workflows. Load any image (including RGBA transparent portraits) with `LoadImage` -> `QuantFuncFaceDetect` -> `QuantFuncRegionRefine` -> `SaveImage` with lossless alpha preservation.\n- **Model & Weights:** Defaults to `QuantFuncH3ImageLoader` (`minimax_h3_image_pruned_int8_convrot.safetensors`, `attention_backend` `auto`, `sparse_attn` `off`, `quality_enhance` off, `refs_speedup` off, `pinned_memory` off), `CLIPLoader` (`qwen3vl_32b_minimax_h3_int8_convrot.safetensors`, type `minimax`), and `QuantFunc Universal Fast VAE` (`QuantFuncFastVAE`, `minimax_h3_image_vae_fp16.safetensors`). You can freely swap in MOSS-Image, FLUX.2, FLUX.3, Qwen-Image, Qwen-Image-2.1, Z-Image, or FIBO 2.0 loaders and matching VAEs/text encoders.\n- **Detector Setup (Zero Auto-Downloads):** Download pure ONNX detector [`2.5g_bnkps.onnx`](https://huggingface.co/RuteNL/SCRFD-face-detection-ONNX/resolve/main/2.5g_bnkps.onnx) (~3.3 MB SCRFD-2.5G, recommended; fallback `det_2.5g.onnx` in [`buffalo_m.zip`](https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_m.zip); zero automatic downloads; legacy `.pt` files use local trusted pickle loading) and place it in `ComfyUI/models/facedetection/2.5g_bnkps.onnx`.\n- **Adaptive Refinement & Optional Reference Anchoring:** `adaptive_denoise` skips already-sharp close-up faces automatically; `identity_anchor` lets you optionally wire portrait reference images to `QuantFuncRegionRefine.ref_images` to anchor facial identity cleanly without swapping faces across people.\n- **Empty-Track Zero-Copy Pass-Through:** If no faces are detected, `QuantFuncRegionRefine` returns the original image untouched with zero diffusion cost.\n\n### Best Quality Tips (English)\n\n- **`attention_backend`**: leave `auto` (selects `int8` or `fp16` automatically for your GPU); pick `fp16` for maximum attention fidelity.\n- **`sparse_attn`**: keep `off` for single-image face crops.\n- **`quality_enhance`**: disabled (`OFF`) by default here because `QuantFuncRegionRefine` already forces dense full-quality sampling inside each face crop; keep `block_cache` and `step_cache` at `0.0`.\n- **Optional Reference Photos (`ref_images`)**: connect a `LoadImage` (or image batch) to `QuantFuncRegionRefine.ref_images` to anchor target facial features.\n\n---\n\n### 用法说明（中文）\n\n- **独立图像人脸 / 区域精修工作流**：与日常生图工作流彻底解耦。通过 `LoadImage` -> `QuantFuncFaceDetect` -> `QuantFuncRegionRefine` -> `SaveImage` 对任意图像（含 RGBA 透明人像）做后处理，透明通道逐比特无损保留。\n- **默认模型与权重**：默认使用 `QuantFuncH3ImageLoader`（`minimax_h3_image_pruned_int8_convrot.safetensors`，`attention_backend = auto`、`sparse_attn = off`、`quality_enhance = false`、`refs_speedup = false`、`pinned_memory = false`）、`CLIPLoader`（`qwen3vl_32b_minimax_h3_int8_convrot.safetensors`，类型 `minimax`）与 `QuantFunc Universal Fast VAE`（`QuantFuncFastVAE`，`minimax_h3_image_vae_fp16.safetensors`）。也可自由替换为 MOSS-Image、FLUX.2、FLUX.3、Qwen-Image、Qwen-Image-2.1、Z-Image 或 FIBO 2.0 加载器及对应 VAE/文本编码器。\n- **检测器放置（零自动下载）**：请下载纯 ONNX 人脸检测权重 [`2.5g_bnkps.onnx`](https://huggingface.co/RuteNL/SCRFD-face-detection-ONNX/resolve/main/2.5g_bnkps.onnx)（~3.3 MB 推荐 SCRFD-2.5G；备用官方包 [`buffalo_m.zip`](https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_m.zip) 内 `det_2.5g.onnx`；零自动下载；兼容 `.pt` 仅限本地可信权重）并放入 `ComfyUI/models/facedetection/2.5g_bnkps.onnx`。\n- **自适应精修与可选参考锚定**：`adaptive_denoise` 自动跳过已经清晰的高清大脸；`identity_anchor` 支持接入可选 `ref_images` 角色参考图锚定五官身份且防止多人串脸。\n- **无脸零拷贝直通**：当图像未检测到人脸时，`QuantFuncRegionRefine` 原样直通返回原图，零扩散开销。\n\n### 实现最佳画质建议（中文）\n\n- **`attention_backend`**：保持 **`auto`**（按显卡自动择优 `int8` 或 `fp16`），追求更高细节可手动切换 **`fp16`**。\n- **`sparse_attn`**：单图人脸裁切保持 **`off`**。\n- **`quality_enhance`**：本工作流默认关闭（`OFF`），精修节点内部已自动使用稠密高保真重绘；`block_cache` 与 `step_cache` 保持 `0.0`。\n- **可选角色参考图（`ref_images`）**：可将 `LoadImage`（单张或多张角色设定图）接入 `QuantFuncRegionRefine` 的 `ref_images` 端口。"
+      ],
+      "widgets_values_named": {
+        "text": "### Usage (English)\n\n- **Standalone Image Face / Region Post-Processing:** Decoupled from normal image generation workflows. Load any image (including RGBA transparent portraits) with `LoadImage` -> `QuantFuncFaceDetect` -> `QuantFuncRegionRefine` -> `SaveImage` with lossless alpha preservation.\n- **Model & Weights:** Defaults to `QuantFuncH3ImageLoader` (`minimax_h3_image_pruned_int8_convrot.safetensors`, `attention_backend` `auto`, `sparse_attn` `off`, `quality_enhance` off, `refs_speedup` off, `pinned_memory` off), `CLIPLoader` (`qwen3vl_32b_minimax_h3_int8_convrot.safetensors`, type `minimax`), and `QuantFunc Universal Fast VAE` (`QuantFuncFastVAE`, `minimax_h3_image_vae_fp16.safetensors`). You can freely swap in MOSS-Image, FLUX.2, FLUX.3, Qwen-Image, Qwen-Image-2.1, Z-Image, or FIBO 2.0 loaders and matching VAEs/text encoders.\n- **Detector Setup (Zero Auto-Downloads):** Download pure ONNX detector [`2.5g_bnkps.onnx`](https://huggingface.co/RuteNL/SCRFD-face-detection-ONNX/resolve/main/2.5g_bnkps.onnx) (~3.3 MB SCRFD-2.5G, recommended; fallback `det_2.5g.onnx` in [`buffalo_m.zip`](https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_m.zip); zero automatic downloads; legacy `.pt` files use local trusted pickle loading) and place it in `ComfyUI/models/facedetection/2.5g_bnkps.onnx`.\n- **Adaptive Refinement & Optional Reference Anchoring:** `adaptive_denoise` skips already-sharp close-up faces automatically; `identity_anchor` lets you optionally wire portrait reference images to `QuantFuncRegionRefine.ref_images` to anchor facial identity cleanly without swapping faces across people.\n- **Empty-Track Zero-Copy Pass-Through:** If no faces are detected, `QuantFuncRegionRefine` returns the original image untouched with zero diffusion cost.\n\n### Best Quality Tips (English)\n\n- **`attention_backend`**: leave `auto` (selects `int8` or `fp16` automatically for your GPU); pick `fp16` for maximum attention fidelity.\n- **`sparse_attn`**: keep `off` for single-image face crops.\n- **`quality_enhance`**: disabled (`OFF`) by default here because `QuantFuncRegionRefine` already forces dense full-quality sampling inside each face crop; keep `block_cache` and `step_cache` at `0.0`.\n- **Optional Reference Photos (`ref_images`)**: connect a `LoadImage` (or image batch) to `QuantFuncRegionRefine.ref_images` to anchor target facial features.\n\n---\n\n### 用法说明（中文）\n\n- **独立图像人脸 / 区域精修工作流**：与日常生图工作流彻底解耦。通过 `LoadImage` -> `QuantFuncFaceDetect` -> `QuantFuncRegionRefine` -> `SaveImage` 对任意图像（含 RGBA 透明人像）做后处理，透明通道逐比特无损保留。\n- **默认模型与权重**：默认使用 `QuantFuncH3ImageLoader`（`minimax_h3_image_pruned_int8_convrot.safetensors`，`attention_backend = auto`、`sparse_attn = off`、`quality_enhance = false`、`refs_speedup = false`、`pinned_memory = false`）、`CLIPLoader`（`qwen3vl_32b_minimax_h3_int8_convrot.safetensors`，类型 `minimax`）与 `QuantFunc Universal Fast VAE`（`QuantFuncFastVAE`，`minimax_h3_image_vae_fp16.safetensors`）。也可自由替换为 MOSS-Image、FLUX.2、FLUX.3、Qwen-Image、Qwen-Image-2.1、Z-Image 或 FIBO 2.0 加载器及对应 VAE/文本编码器。\n- **检测器放置（零自动下载）**：请下载纯 ONNX 人脸检测权重 [`2.5g_bnkps.onnx`](https://huggingface.co/RuteNL/SCRFD-face-detection-ONNX/resolve/main/2.5g_bnkps.onnx)（~3.3 MB 推荐 SCRFD-2.5G；备用官方包 [`buffalo_m.zip`](https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_m.zip) 内 `det_2.5g.onnx`；零自动下载；兼容 `.pt` 仅限本地可信权重）并放入 `ComfyUI/models/facedetection/2.5g_bnkps.onnx`。\n- **自适应精修与可选参考锚定**：`adaptive_denoise` 自动跳过已经清晰的高清大脸；`identity_anchor` 支持接入可选 `ref_images` 角色参考图锚定五官身份且防止多人串脸。\n- **无脸零拷贝直通**：当图像未检测到人脸时，`QuantFuncRegionRefine` 原样直通返回原图，零扩散开销。\n\n### 实现最佳画质建议（中文）\n\n- **`attention_backend`**：保持 **`auto`**（按显卡自动择优 `int8` 或 `fp16`），追求更高细节可手动切换 **`fp16`**。\n- **`sparse_attn`**：单图人脸裁切保持 **`off`**。\n- **`quality_enhance`**：本工作流默认关闭（`OFF`），精修节点内部已自动使用稠密高保真重绘；`block_cache` 与 `step_cache` 保持 `0.0`。\n- **可选角色参考图（`ref_images`）**：可将 `LoadImage`（单张或多张角色设定图）接入 `QuantFuncRegionRefine` 的 `ref_images` 端口。"
+      },
+      "color": "#432",
+      "bgcolor": "#653"
+    },
+    {
+      "id": 2,
+      "type": "QuantFuncH3ImageLoader",
+      "pos": [
+        0,
+        0
+      ],
+      "size": [
+        400,
+        290
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            1
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "qf_layout": 7,
+        "qf_sol_version": 3,
+        "Node name for S&R": "QuantFuncH3ImageLoader",
+        "models": [
+          {
+            "name": "minimax_h3_image_pruned_int8_convrot.safetensors",
+            "url": "https://huggingface.co/Comfy-Org/MiniMax-H3-Image/resolve/main/diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors",
+            "directory": "diffusion_models"
+          }
+        ]
+      },
+      "widgets_values": [
+        "minimax_h3_image_pruned_int8_convrot.safetensors",
+        "minimax-h3-image",
+        "auto",
+        "off",
+        0.0,
+        0.0,
+        false,
+        false,
+        false
+      ],
+      "widgets_values_named": {
+        "transformer": "minimax_h3_image_pruned_int8_convrot.safetensors",
+        "model_config": "minimax-h3-image",
+        "attention_backend": "auto",
+        "sparse_attn": "off",
+        "step_cache": 0.0,
+        "block_cache": 0.0,
+        "quality_enhance": false,
+        "refs_speedup": false,
+        "pinned_memory": false
+      }
+    },
+    {
+      "id": 3,
+      "type": "CLIPLoader",
+      "pos": [
+        0,
+        340
+      ],
+      "size": [
+        400,
+        110
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [
+            2,
+            3
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPLoader",
+        "models": [
+          {
+            "name": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+            "url": "https://huggingface.co/Comfy-Org/MiniMax-H3-Image/resolve/main/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+            "directory": "text_encoders"
+          }
+        ]
+      },
+      "widgets_values": [
+        "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "minimax",
+        "default"
+      ],
+      "widgets_values_named": {
+        "clip_name": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "type": "minimax",
+        "device": "default"
+      }
+    },
+    {
+      "id": 4,
+      "type": "QuantFuncFastVAE",
+      "pos": [
+        0,
+        500
+      ],
+      "size": [
+        400,
+        58
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            4
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "QuantFuncFastVAE",
+        "models": [
+          {
+            "name": "minimax_h3_image_vae_fp16.safetensors",
+            "url": "https://huggingface.co/Comfy-Org/MiniMax-H3-Image/resolve/main/vae/minimax_h3_image_vae_fp16.safetensors",
+            "directory": "vae"
+          }
+        ]
+      },
+      "widgets_values": [
+        "minimax_h3_image_vae_fp16.safetensors"
+      ],
+      "widgets_values_named": {
+        "vae_name": "minimax_h3_image_vae_fp16.safetensors"
+      }
+    },
+    {
+      "id": 5,
+      "type": "CLIPTextEncode",
+      "pos": [
+        460,
+        340
+      ],
+      "size": [
+        360,
+        130
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 2
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            5
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "CLIP Text Encode (Positive)",
+      "properties": {
+        "Node name for S&R": "CLIPTextEncode"
+      },
+      "widgets_values": [
+        "natural realistic face detail, sharp eyes, authentic skin texture, consistent identity"
+      ]
+    },
+    {
+      "id": 6,
+      "type": "CLIPTextEncode",
+      "pos": [
+        460,
+        520
+      ],
+      "size": [
+        360,
+        110
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 3
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            6
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "CLIP Text Encode (Negative)",
+      "properties": {
+        "Node name for S&R": "CLIPTextEncode"
+      },
+      "widgets_values": [
+        ""
+      ]
+    },
+    {
+      "id": 7,
+      "type": "LoadImage",
+      "pos": [
+        460,
+        -40
+      ],
+      "size": [
+        340,
+        320
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            7,
+            8
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": [],
+          "slot_index": 1
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage"
+      },
+      "widgets_values": [
+        "example.png",
+        "image"
+      ]
+    },
+    {
+      "id": 8,
+      "type": "QuantFuncFaceDetect",
+      "pos": [
+        860,
+        -40
+      ],
+      "size": [
+        340,
+        290
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 7
+        }
+      ],
+      "outputs": [
+        {
+          "name": "region_track",
+          "type": "QF_REGION_TRACK",
+          "links": [
+            9
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "QuantFunc Face Detect (Region Track)",
+      "properties": {
+        "Node name for S&R": "QuantFuncFaceDetect",
+        "models": [
+          {
+            "name": "2.5g_bnkps.onnx",
+            "url": "https://huggingface.co/RuteNL/SCRFD-face-detection-ONNX/resolve/main/2.5g_bnkps.onnx",
+            "directory": "facedetection"
+          }
+        ]
+      },
+      "widgets_values": [
+        "2.5g_bnkps.onnx",
+        4,
+        1,
+        0.35,
+        2.0,
+        true,
+        24,
+        1.0,
+        true
+      ],
+      "widgets_values_named": {
+        "detector": "2.5g_bnkps.onnx",
+        "max_faces": 4,
+        "detect_stride": 1,
+        "confidence": 0.35,
+        "crop_factor": 2.0,
+        "align_face": true,
+        "min_face_px": 24,
+        "max_face_ratio": 1.0,
+        "shot_cut_detect": true
+      }
+    },
+    {
+      "id": 9,
+      "type": "QuantFuncRegionRefine",
+      "pos": [
+        1260,
+        40
+      ],
+      "size": [
+        360,
+        440
+      ],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 8
+        },
+        {
+          "name": "region_track",
+          "type": "QF_REGION_TRACK",
+          "link": 9
+        },
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 1
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 4
+        },
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "link": 5
+        },
+        {
+          "name": "negative",
+          "type": "CONDITIONING",
+          "shape": 7,
+          "link": 6
+        },
+        {
+          "name": "ref_images",
+          "type": "IMAGE",
+          "shape": 7,
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "links": [
+            10
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "QuantFunc Region Refine (Face / Region)",
+      "properties": {
+        "Node name for S&R": "QuantFuncRegionRefine"
+      },
+      "widgets_values": [
+        512,
+        2,
+        0.35,
+        0.0,
+        0.85,
+        "face_ellipse",
+        1.0,
+        0,
+        "randomize",
+        true,
+        true,
+        260,
+        9
+      ],
+      "widgets_values_named": {
+        "canvas_size": 512,
+        "steps": 2,
+        "denoise": 0.35,
+        "de_shine": 0.0,
+        "color_match": 0.85,
+        "mask_mode": "face_ellipse",
+        "cfg": 1.0,
+        "seed": 0,
+        "control_after_generate": "randomize",
+        "adaptive_denoise": true,
+        "identity_anchor": true,
+        "chunk_frames": 260,
+        "overlap_frames": 9
+      }
+    },
+    {
+      "id": 10,
+      "type": "SaveImage",
+      "pos": [
+        1680,
+        40
+      ],
+      "size": [
+        460,
+        480
+      ],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 10
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveImage"
+      },
+      "widgets_values": [
+        "QuantFunc_FaceRefine_Image"
+      ]
+    }
+  ],
+  "links": [
+    [
+      1,
+      2,
+      0,
+      9,
+      2,
+      "MODEL"
+    ],
+    [
+      2,
+      3,
+      0,
+      5,
+      0,
+      "CLIP"
+    ],
+    [
+      3,
+      3,
+      0,
+      6,
+      0,
+      "CLIP"
+    ],
+    [
+      4,
+      4,
+      0,
+      9,
+      3,
+      "VAE"
+    ],
+    [
+      5,
+      5,
+      0,
+      9,
+      4,
+      "CONDITIONING"
+    ],
+    [
+      6,
+      6,
+      0,
+      9,
+      5,
+      "CONDITIONING"
+    ],
+    [
+      7,
+      7,
+      0,
+      8,
+      0,
+      "IMAGE"
+    ],
+    [
+      8,
+      7,
+      0,
+      9,
+      0,
+      "IMAGE"
+    ],
+    [
+      9,
+      8,
+      0,
+      9,
+      1,
+      "QF_REGION_TRACK"
+    ],
+    [
+      10,
+      9,
+      0,
+      10,
+      0,
+      "IMAGE"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.75,
+      "offset": [
+        560,
+        120
+      ]
+    }
+  },
+  "version": 0.4
+}

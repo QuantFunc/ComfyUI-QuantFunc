@@ -652,15 +652,34 @@ def test_node_schema_clone_rebuild_lora_chain_and_unsupported_refusal(monkeypatc
         assert chained_p.model._cond_select_options is att
         assert chained_p.model_options["transformer_options"]["qf_cond_select"] is att
 
-    # Unsupported architectures (LTX-2.5, LTXAV, Krea-2) fail closed immediately
+    # Unsupported architectures (LTX-2.5, LTXAV, Krea-2, Wan 2.2) fail closed immediately and list all 10 supported families
+    supported_names = (
+        "MiniMax-H3",
+        "MiniMax-H3-Image",
+        "Qwen-Image-2.1",
+        "MOSS-Image",
+        "Qwen-Image",
+        "FLUX.2",
+        "FLUX.3",
+        "Ideogram 4.6 dev",
+        "Z-Image",
+        "FIBO 2.0",
+    )
+    for fam_name in supported_names:
+        assert fam_name in node_cls.DESCRIPTION
     ltx_cls = pkg.qf_ltx_modelpatcher.QFLTXModel
     ltxav_cls = pkg.qf_ltx_modelpatcher.QFLTXAVModel
     krea_cls = pkg.qf_krea2_modelpatcher.QFKrea2Model
-    for bad_cls in (ltx_cls, ltxav_cls, krea_cls):
+    wan_a14b_cls = pkg.qf_wan_modelpatcher.QFWan22A14BModel
+    wan_ti2v_cls = pkg.qf_wan_modelpatcher.QFWan22TI2VModel
+    for bad_cls in (ltx_cls, ltxav_cls, krea_cls, wan_a14b_cls, wan_ti2v_cls):
         assert bad_cls._SUPPORTS_COND_SELECT is False
         bad_inner = bad_cls.__new__(bad_cls)
-        with pytest.raises(RuntimeError, match="does not support"):
+        with pytest.raises(RuntimeError, match="does not support") as exc_info:
             node.apply(_DummyPatcher(bad_inner), enabled=True, reference_pixels=px)
+        err_msg = str(exc_info.value)
+        for fam_name in supported_names:
+            assert fam_name in err_msg, f"missing {fam_name!r} in unsupported error: {err_msg}"
 
 
 def test_node_multi_slot_reference_pixels_and_custom_masks():
@@ -673,11 +692,27 @@ def test_node_multi_slot_reference_pixels_and_custom_masks():
     json.dumps(it)
     expected_px_keys = ["reference_pixels"] + [f"reference_pixels_{i}" for i in range(2, qfcs.MAX_REF_SLOTS + 1)]
     expected_msk_keys = ["custom_keep_mask"] + [f"custom_keep_mask_{i}" for i in range(2, qfcs.MAX_REF_SLOTS + 1)]
+    expected_aud_keys = ["reference_audio"] + [f"reference_audio_{i}" for i in range(2, qfcs.MAX_REF_SLOTS + 1)]
+    expected_amsk_keys = ["custom_audio_keep_mask"] + [
+        f"custom_audio_keep_mask_{i}" for i in range(2, qfcs.MAX_REF_SLOTS + 1)
+    ]
     opt_keys = list(it["optional"].keys())
-    assert opt_keys == ["provider", "reference_pixels", "custom_keep_mask"] + expected_px_keys[1:] + expected_msk_keys[1:]
+    assert opt_keys[0] == "provider"
+    assert opt_keys == (
+        ["provider", "reference_pixels", "custom_keep_mask", "reference_audio", "custom_audio_keep_mask"]
+        + expected_px_keys[1:]
+        + expected_msk_keys[1:]
+        + expected_aud_keys[1:]
+        + expected_amsk_keys[1:]
+        + ["audio_mode", "audio_residual_threshold", "audio_max_drop_ratio"]
+    )
     for k in expected_px_keys:
         assert it["optional"][k][0] == "IMAGE"
     for k in expected_msk_keys:
+        assert it["optional"][k][0] == "MASK"
+    for k in expected_aud_keys:
+        assert it["optional"][k][0] == "AUDIO"
+    for k in expected_amsk_keys:
         assert it["optional"][k][0] == "MASK"
 
     lib = _RecordingLib(version=b"0.0.26")
@@ -1017,9 +1052,9 @@ def test_mutation_multi_slot_and_empty_native_guards_killed():
     mutations = (
         (
             "drop_apply_custom_mask_guard",
-            '        if enabled and provider == "custom_mask" and merged_msk is None:\n'
+            '        if enabled and provider == "custom_mask" and merged_msk is None and merged_amsk is None:\n'
             '            raise ValueError(\n'
-            '                "QuantFuncConditionSelect: provider=\'custom_mask\' requires custom_keep_mask (MASK); "\n'
+            '                "QuantFuncConditionSelect: provider=\'custom_mask\' requires custom_keep_mask or custom_audio_keep_mask (MASK); "\n'
             '                "latent fallback is not allowed."\n'
             '            )',
             "        pass",
@@ -1028,7 +1063,7 @@ def test_mutation_multi_slot_and_empty_native_guards_killed():
         ),
         (
             "restore_av_empty_px_block",
-            '    elif cfg.provider == "custom_mask" and attachment.custom_keep_mask is None:',
+            '    elif cfg.provider == "custom_mask" and attachment.custom_keep_mask is None and attachment.custom_audio_keep_mask is None:',
             "    elif attachment.reference_pixels is None and attachment.custom_keep_mask is None:",
             _oracle_av_empty_px_noop,
             ValueError,
@@ -1064,7 +1099,8 @@ def test_mutation_multi_slot_and_empty_native_guards_killed():
             "        if unknown_kwargs:\n"
             "            raise ValueError(\n"
             "                f\"QuantFuncConditionSelect: unexpected input slot(s) {unknown_kwargs!r} \"\n"
-            "                f\"(allowed extra slots: reference_pixels_2..{MAX_REF_SLOTS}, custom_keep_mask_2..{MAX_REF_SLOTS}).\"\n"
+            "                f\"(allowed extra slots: reference_pixels_2..{MAX_REF_SLOTS}, custom_keep_mask_2..{MAX_REF_SLOTS}, \"\n"
+            "                f\"reference_audio_2..{MAX_REF_SLOTS}, custom_audio_keep_mask_2..{MAX_REF_SLOTS}).\"\n"
             "            )",
             "        pass",
             _oracle_unknown_slot_guard,
@@ -1231,12 +1267,20 @@ function makeFullSlotSpecs() {
     { name: "model", type: "MODEL" },
     { name: "reference_pixels", type: "IMAGE", shape: 7 },
     { name: "custom_keep_mask", type: "MASK", shape: 7 },
+    { name: "reference_audio", type: "AUDIO", shape: 7 },
+    { name: "custom_audio_keep_mask", type: "MASK", shape: 7 },
   ];
   for (let i = 2; i <= 16; i += 1) {
     specs.push({ name: `reference_pixels_${i}`, type: "IMAGE", shape: 7 });
   }
   for (let i = 2; i <= 16; i += 1) {
     specs.push({ name: `custom_keep_mask_${i}`, type: "MASK", shape: 7 });
+  }
+  for (let i = 2; i <= 16; i += 1) {
+    specs.push({ name: `reference_audio_${i}`, type: "AUDIO", shape: 7 });
+  }
+  for (let i = 2; i <= 16; i += 1) {
+    specs.push({ name: `custom_audio_keep_mask_${i}`, type: "MASK", shape: 7 });
   }
   return specs;
 }
@@ -1356,16 +1400,19 @@ const origOtherCreated = OtherClass.prototype.onNodeCreated;
 registeredExt.beforeRegisterNodeDef(OtherClass, { name: "QuantFuncH3Loader" });
 assert.equal(OtherClass.prototype.onNodeCreated, origOtherCreated);
 
-// 2. Fresh QuantFuncConditionSelect collapses to [model, reference_pixels, custom_keep_mask]
+// 2. Fresh QuantFuncConditionSelect collapses to 5 base inputs (1 IMAGE + 1 MASK + 1 AUDIO + 1 audio MASK)
 const CSClass = makeNodeClass("QuantFuncConditionSelect");
 registeredExt.beforeRegisterNodeDef(CSClass, { name: "QuantFuncConditionSelect" });
+assert.equal(mod.SLOT_GROUPS.length, 4);
 
 const g1 = new FakeGraph();
 const node = new CSClass(g1);
 const origInputsRef = node.inputs;
 node.onNodeCreated();
 assert.equal(node.inputs, origInputsRef, "inputs array identity must be preserved for Vue proxy");
-assert.deepEqual(node.inputs.map((s) => s.name), ["model", "reference_pixels", "custom_keep_mask"]);
+assert.deepEqual(node.inputs.map((s) => s.name), [
+  "model", "reference_pixels", "custom_keep_mask", "reference_audio", "custom_audio_keep_mask",
+]);
 assert.equal(node.size[0], 320, "user width preserved");
 assert.ok(node.dirtyCount >= 1);
 
@@ -1375,7 +1422,9 @@ const fakeMissingMask = node.inputs.findIndex((s) => s.name === "custom_keep_mas
 g1.attachLink(node, fakeMissingMask, "MASK", 777);
 // Firing type=2 (OUTPUT) must NOT grow custom_keep_mask_2!
 node.onConnectionsChange(2, 0, true, null, null);
-assert.deepEqual(node.inputs.map((s) => s.name), ["model", "reference_pixels", "custom_keep_mask"]);
+assert.deepEqual(node.inputs.map((s) => s.name), [
+  "model", "reference_pixels", "custom_keep_mask", "reference_audio", "custom_audio_keep_mask",
+]);
 assert.equal(node.dirtyCount, dirtyBeforeOut);
 g1.detachLinkAt(node, fakeMissingMask);
 
@@ -1385,7 +1434,7 @@ const mskLk0 = connectByName(node, "custom_keep_mask");
 assert.equal(linkedSlotLink(node, "custom_keep_mask")?.id, mskLk0.id);
 assert.equal(linkedSlotLink(node, "custom_keep_mask")?.type, "MASK");
 assert.deepEqual(node.inputs.map((s) => s.name), [
-  "model", "reference_pixels", "custom_keep_mask", "custom_keep_mask_2",
+  "model", "reference_pixels", "custom_keep_mask", "reference_audio", "custom_audio_keep_mask", "custom_keep_mask_2",
 ]);
 
 const pxLk0 = connectByName(node, "reference_pixels");
@@ -1417,6 +1466,29 @@ assert.equal(node.inputs.filter((s) => s.name.startsWith("custom_keep_mask")).le
 assert.equal(linkedSlotLink(node, "custom_keep_mask")?.id, mskLk0.id);
 assert.equal(linkedSlotLink(node, "reference_pixels_2")?.id, pxLk1.id);
 
+// 5b. Independent reference_audio and custom_audio_keep_mask 1..16 growth & collapse
+const audLk0 = connectByName(node, "reference_audio");
+assert.equal(linkedSlotLink(node, "reference_audio")?.id, audLk0.id);
+assert.equal(linkedSlotLink(node, "reference_audio")?.type, "AUDIO");
+assert.ok(node.inputs.some((s) => s.name === "reference_audio_2"));
+for (let i = 2; i <= 16; i += 1) {
+  const lk = connectByName(node, `reference_audio_${i}`);
+  assert.equal(linkedSlotLink(node, `reference_audio_${i}`)?.id, lk.id);
+}
+assert.equal(node.inputs.filter((s) => s.name.startsWith("reference_audio")).length, 16);
+for (let i = 16; i >= 1; i -= 1) {
+  disconnectByName(node, i === 1 ? "reference_audio" : `reference_audio_${i}`);
+}
+await flush();
+assert.equal(node.inputs.filter((s) => s.name.startsWith("reference_audio")).length, 1);
+
+const amskLk0 = connectByName(node, "custom_audio_keep_mask");
+assert.equal(linkedSlotLink(node, "custom_audio_keep_mask")?.id, amskLk0.id);
+assert.ok(node.inputs.some((s) => s.name === "custom_audio_keep_mask_2"));
+disconnectByName(node, "custom_audio_keep_mask");
+await flush();
+assert.equal(node.inputs.filter((s) => s.name.startsWith("custom_audio_keep_mask")).length, 1);
+
 // 6. Grow reference_pixels up to 16 (stopping cleanly at 16, no _17), then collapse back to 3 connected + 1 empty
 for (let i = 3; i <= 16; i += 1) {
   connectByName(node, `reference_pixels_${i}`);
@@ -1441,11 +1513,9 @@ await flush();
 assert.equal(linkedSlotLink(node, "reference_pixels_3")?.id, swappedLk.id);
 assert.ok(node.inputs.some((s) => s.name === "reference_pixels_4"));
 
-// 8. Scenario A: Real 8-workflow multi-ref saved JSON restore (configure + afterConfigureGraph)
-//    [model(0,13), reference_pixels(1,14), custom_keep_mask(2,null), reference_pixels_2(3,15),
-//     reference_pixels_3(4,null), reference_pixels_4(5,null), custom_keep_mask_2..4(6..8,null),
-//     widget-converted residual_threshold(9,99)]
-//    -> 0 broken links, 0 hijacking, reference_pixels_2 stays at index 3, widget input remapped cleanly!
+// 8. Scenario A: Legacy multi-ref saved JSON restore (configure + afterConfigureGraph)
+//    Old saved JSON has no audio slots; after sync, 6 surviving inputs stay in-place with
+//    residual_threshold.target_slot === 5, and reference_audio + custom_audio_keep_mask append at [6, 7] (8 total).
 const gSaved = new FakeGraph();
 const nSaved = new CSClass(gSaved);
 nSaved.onNodeCreated();
@@ -1470,6 +1540,7 @@ await flush();
 assert.deepEqual(nSaved.inputs.map((s) => s.name), [
   "model", "reference_pixels", "custom_keep_mask",
   "reference_pixels_2", "reference_pixels_3", "residual_threshold",
+  "reference_audio", "custom_audio_keep_mask",
 ]);
 assert.equal(linkedSlotLink(nSaved, "model")?.id, 13);
 assert.equal(linkedSlotLink(nSaved, "reference_pixels")?.id, 14);
@@ -1494,9 +1565,12 @@ gSub2._subgraphs.set("cycle_self", gSub2);
 appObj.graph = gSaved;
 appObj.canvas.graph = gCanvas;
 registeredExt.afterConfigureGraph();
-assert.deepEqual(nCanvas.inputs.map((s) => s.name), ["model", "reference_pixels", "custom_keep_mask"]);
-assert.deepEqual(nSub1.inputs.map((s) => s.name), ["model", "reference_pixels", "custom_keep_mask"]);
-assert.deepEqual(nSub2.inputs.map((s) => s.name), ["model", "reference_pixels", "custom_keep_mask"]);
+const expectedIdleSlots = [
+  "model", "reference_pixels", "custom_keep_mask", "reference_audio", "custom_audio_keep_mask",
+];
+assert.deepEqual(nCanvas.inputs.map((s) => s.name), expectedIdleSlots);
+assert.deepEqual(nSub1.inputs.map((s) => s.name), expectedIdleSlots);
+assert.deepEqual(nSub2.inputs.map((s) => s.name), expectedIdleSlots);
 
 // 10. Prototype pollution negative test on minimal classic stub (no isInputConnected, plain links={})
 const plainGraph = { links: {}, setDirtyCanvas() {} };
@@ -1515,7 +1589,7 @@ const protoNode = {
 mod.syncDynamicSlots(protoNode);
 assert.equal(({}).target_slot, undefined, "Object.prototype must never be polluted");
 assert.equal(Object.prototype.target_slot, undefined);
-assert.deepEqual(protoNode.inputs.map((s) => s.name), ["model", "reference_pixels", "custom_keep_mask"]);
+assert.deepEqual(protoNode.inputs.map((s) => s.name), expectedIdleSlots);
 
 // 11. queueMicrotask absent fallback branch still collapses cleanly synchronously
 const savedQM = globalThis.queueMicrotask;
@@ -1527,7 +1601,7 @@ try {
   connectByName(nSync, "reference_pixels");
   assert.ok(nSync.inputs.some((s) => s.name === "reference_pixels_2"));
   disconnectByName(nSync, "reference_pixels");
-  assert.deepEqual(nSync.inputs.map((s) => s.name), ["model", "reference_pixels", "custom_keep_mask"]);
+  assert.deepEqual(nSync.inputs.map((s) => s.name), expectedIdleSlots);
 } finally {
   globalThis.queueMicrotask = savedQM;
 }
@@ -1566,6 +1640,11 @@ console.log(JSON.stringify({ ok: true }));
         ("drop_configuring_guard", "CONFIGURING.add(this);", "// removed"),
         ("drop_output_type_filter", "(type === undefined || type === INPUT_SLOT_TYPE)", "true"),
         ("drop_subgraph_recursion", "for (const sub of iterCollection(graph._subgraphs)) {", "if (false) for (const sub of iterCollection(graph._subgraphs)) {"),
+        (
+            "drop_audio_slot_group",
+            '  { key: "reference_audio", type: "AUDIO", slots: AUDIO_SLOTS, index: new Map(AUDIO_SLOTS.map((name, idx) => [name, idx])) },\n',
+            "",
+        ),
     )
     for label, old, new in js_mutations:
         assert old in src, f"JS mutation {label}: anchor missing"
@@ -1842,7 +1921,7 @@ def test_native_lora_scope_node_and_engine_version_gate(monkeypatch):
     pkg = _load_plugin_pkg()
     lora_cls = pkg.NODE_CLASS_MAPPINGS["QuantFuncNativeLoRA"]
     it = lora_cls.INPUT_TYPES()
-    assert it["optional"]["scope"][0] == ["auto", "all", "ref_visual_only"]
+    assert it["optional"]["scope"][0] == ["auto", "all", "ref_visual_only", "ref_audio_only"]
     assert it["optional"]["scope"][1]["default"] == "auto"
 
     with tempfile.TemporaryDirectory() as td:
@@ -1877,6 +1956,9 @@ def test_native_lora_scope_node_and_engine_version_gate(monkeypatch):
         node.apply(model, "demo.safetensors", 0.8, scope="ref_visual_only")
         assert stacks_seen[-1] == [{"path": str(lora_file), "scale": 0.8, "scope": "ref_visual_only"}]
 
+        node.apply(model, "demo.safetensors", 0.8, scope="ref_audio_only")
+        assert stacks_seen[-1] == [{"path": str(lora_file), "scale": 0.8, "scope": "ref_audio_only"}]
+
         node.apply(model, "demo.safetensors", 0.8, scope="all")
         assert stacks_seen[-1] == [{"path": str(lora_file), "scale": 0.8, "scope": "all"}]
 
@@ -1892,6 +1974,20 @@ def test_native_lora_scope_node_and_engine_version_gate(monkeypatch):
     assert lib26.lora_calls[-1] == [
         {"path": "/a.safetensors", "scale": 1.0},
         {"path": "/b.safetensors", "scale": 0.7, "scope": "ref_visual_only"},
+    ]
+    # ref_audio_only requires >= 0.0.27; 0.0.26 fails CLOSED
+    with pytest.raises(RuntimeError, match="0.0.27"):
+        h26.set_loras([{"path": "/a.safetensors", "scale": 0.5, "scope": "ref_audio_only"}])
+
+    lib27 = _RecordingLib(version=b"quantfunc 0.0.27")
+    h27 = qfe.QFEngineHandle(lib27, ctypes.c_void_p(0x1112))
+    h27.set_loras([
+        {"path": "/a.safetensors", "scale": 1.0, "scope": "ref_visual_only"},
+        {"path": "/b.safetensors", "scale": 0.6, "scope": "ref_audio_only"},
+    ])
+    assert lib27.lora_calls[-1] == [
+        {"path": "/a.safetensors", "scale": 1.0, "scope": "ref_visual_only"},
+        {"path": "/b.safetensors", "scale": 0.6, "scope": "ref_audio_only"},
     ]
 
     # 0.0.25 (including historical "1.0.0-pc" placeholder) and missing/unparseable versions:

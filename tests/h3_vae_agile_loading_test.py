@@ -502,7 +502,10 @@ class TestComfyColdNoOp(_AgileBaseTestCase):
             patcher.detach(unpatch_all=True)
 
             # Leading I2V VAEEncode exercises deferred encoder on CPU without touching native decoder
-            with mock.patch.object(vae, "device", torch.device("cpu")):
+            with (
+                mock.patch.object(vae, "device", torch.device("cpu")),
+                mock.patch.object(vae.patcher, "load_device", torch.device("cpu")),
+            ):
                 z = vae.encode(torch.zeros((1, 32, 32, 3), dtype=torch.float32))
             self.assertEqual(tuple(z.shape), (1, 24, 1, 2, 2))
             self.assertEqual(lib.created_configs, [])
@@ -825,6 +828,30 @@ class TestComfyLazyDecodeAndFallback(_AgileBaseTestCase):
                 freed_stub = vae_stub.patcher.partially_unload(torch.device("cpu"), math.inf)
             self.assertGreaterEqual(freed_stub, stub_bytes)
             self.assertEqual(vae_stub.patcher.loaded_size(), 0)
+            for t in (*vae_stub.first_stage_model.parameters(), *vae_stub.first_stage_model.buffers()):
+                self.assertEqual(t.device, torch.device("cpu"))
+            vae_stub.patcher.detach(unpatch_all=True)
+        else:
+            # CPU-only host parity for CM12: exercise residual offload when 0 < freed_torch < want
+            # and modules lack comfy_patched_weights=True (using target device='meta' with zero CUDA).
+            with (
+                mock.patch.object(self.qfe, "has_ready_so", return_value=True),
+                mock.patch.object(self.qfe, "load_lib", return_value=lib_unsup),
+                mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "auto"}),
+            ):
+                vae_stub = self.qfh3.load_h3_comfy_vae(ckpt_biasfree, device=torch.device("cuda", 0), dtype="fp16")
+            mp_mod = sys.modules[vae_stub.patcher.__class__.__mro__[1].__module__]
+            with mock.patch.object(self.qfh3, "_is_physical_cuda_device", return_value=False):
+                vae_stub.first_stage_model._ensure_native_handle_or_fallback(torch.device("cpu"))
+            fb_stub = vae_stub.first_stage_model._python_fallback
+            stub_bytes = self.qfh3._module_weight_bytes(fb_stub)
+            self.assertGreater(stub_bytes, 1024)
+            for mod in fb_stub.modules():
+                if hasattr(mod, "comfy_patched_weights"):
+                    delattr(mod, "comfy_patched_weights")
+            with mock.patch.object(mp_mod.ModelPatcher, "partially_unload", return_value=1):
+                freed_stub = vae_stub.patcher.partially_unload(torch.device("cpu", 0), math.inf)
+            self.assertGreaterEqual(freed_stub, stub_bytes)
             for t in (*vae_stub.first_stage_model.parameters(), *vae_stub.first_stage_model.buffers()):
                 self.assertEqual(t.device, torch.device("cpu"))
             vae_stub.patcher.detach(unpatch_all=True)
@@ -1909,6 +1936,153 @@ class TestComfyAgileMutations(_AgileBaseTestCase):
             self._assert_test_fails(
                 TestComfyLazyDecodeAndFallback, "test_lazy_unsupported_fallback_tiling_vram_accounting_and_unload"
             )
+
+
+class TestCrossStageVramEviction(_AgileBaseTestCase):
+    def test_h3_vae_memory_used_caps_and_evicts_idle_dit_before_decode(self):
+        """Pillar 1: H3 VAE reports real weights+work+reserve (85% cap on 6G/8G), preserves 0B lazy, evicts idle DiT before decode."""
+        state = {"phys_free": 1 * _GIB, "torch_cache": 0, "free_at_decode": None, "soft_empty": 0}
+        total_48g = int(45.5 * _GIB)
+        dit_bytes = int(22.6 * _GIB)
+        clip_bytes = int(21.6 * _GIB)
+
+        class _DecodeSpyLib(_AgileMockEngineLibrary):
+            def _impl_decode(self, handle, params_ptr):
+                state["free_at_decode"] = state["phys_free"]
+                return super()._impl_decode(handle, params_ptr)
+
+        lib = _DecodeSpyLib(
+            self.qfe,
+            include_oom_cb=True,
+            include_vae=True,
+            estimate_weights=700 * _MIB,
+            estimate_min_offload=128 * _MIB,
+            estimate_floor=256 * _MIB,
+            resident_bytes=700 * _MIB,
+        )
+        self.qfe._bind(lib)
+        ckpt = self._write_ckpt("p1_h3_evict.safetensors", arch="sol", num_layers=2, include_encoder=False)
+        mm = self.env["mm"]
+        cuda0 = torch.device("cuda", 0)
+
+        with (
+            mock.patch.object(self.qfe, "has_ready_so", return_value=True),
+            mock.patch.object(self.qfe, "load_lib", return_value=lib),
+            mock.patch.object(mm, "get_total_memory", return_value=total_48g),
+            mock.patch.object(mm, "extra_reserved_memory", return_value=400 * _MIB),
+            mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "auto"}),
+        ):
+            vae = self.qfh3.load_h3_comfy_vae(ckpt, device=cuda0, dtype="fp16")
+            try:
+                # 1. Lazy 0 B VRAM invariant before decode
+                self.assertEqual(lib.created_configs, [])
+                self.assertEqual(vae.patcher.loaded_size(), 0)
+                est_720p = vae.memory_used_decode((1, 24, 21, 45, 80), torch.float16)
+                self.assertGreaterEqual(est_720p, 5 * _GIB)
+                self.assertEqual(lib.created_configs, [])
+                self.assertEqual(len(lib.estimate_calls), 1)
+
+                # 2. 6 GB / 8 GB GPU cap <= 85% of total VRAM (zero OOM)
+                for tier_gb in (6, 8):
+                    tier_b = tier_gb * _GIB
+                    with mock.patch.object(mm, "get_total_memory", return_value=tier_b):
+                        dec_cap = vae.memory_used_decode((1, 24, 21, 90, 160), torch.float16)
+                        enc_cap = vae.memory_used_encode((1, 3, 81, 1080, 1920), torch.float16)
+                    self.assertLessEqual(dec_cap, (tier_b * 85) // 100)
+                    self.assertLessEqual(enc_cap, (tier_b * 85) // 100)
+                self.assertEqual(lib.created_configs, [])
+
+                # 3. 48 GB co-residency bug: DiT 22.6G + CLIP 21.6G with 1G free -> evicted before qf_vae_decode
+                class _IdleLM:
+                    def __init__(self, name, size_b):
+                        self.model = type(
+                            "_P",
+                            (),
+                            {
+                                "model": type("_M", (), {"name": name})(),
+                                "load_device": cuda0,
+                                "model_size": lambda _s: size_b,
+                                "loaded_size": lambda _s: self._loaded,
+                                "is_clone": lambda _s, _o: False,
+                            },
+                        )()
+                        self.device = cuda0
+                        self.currently_used = False
+                        self._total = size_b
+                        self._loaded = size_b
+                        self.full_unloads = 0
+
+                    def is_dead(self):
+                        return False
+
+                    def model_loaded_memory(self):
+                        return self._loaded
+
+                    def model_offloaded_memory(self):
+                        return max(0, self._total - self._loaded)
+
+                    def model_unload(self, memory_to_free=None, unpatch_weights=True):
+                        _ = unpatch_weights
+                        if memory_to_free is not None and memory_to_free < self._loaded:
+                            freed = min(self._loaded, int(memory_to_free))
+                            self._loaded -= freed
+                            state["torch_cache"] += freed
+                            return False
+                        state["torch_cache"] += self._loaded
+                        self._loaded = 0
+                        self.full_unloads += 1
+                        return True
+
+                dit_lm = _IdleLM("idle_dit", dit_bytes)
+                clip_lm = _IdleLM("idle_clip", clip_bytes)
+                vae_lm = type(
+                    "_VaeLM",
+                    (),
+                    {
+                        "model": vae.patcher,
+                        "device": cuda0,
+                        "currently_used": True,
+                        "is_dead": lambda _s: False,
+                        "model_loaded_memory": lambda _s: vae.patcher.loaded_size(),
+                        "model_offloaded_memory": lambda _s: 0,
+                        "model_unload": lambda _s, *a, **k: (_ for _ in ()).throw(AssertionError("VAE must not self-evict")),
+                    },
+                )()
+                loaded_list = [vae_lm, dit_lm, clip_lm]
+
+                def _sim_soft_empty():
+                    state["soft_empty"] += 1
+                    state["phys_free"] += state["torch_cache"]
+                    state["torch_cache"] = 0
+
+                with (
+                    mock.patch.object(torch.cuda, "is_available", return_value=True),
+                    mock.patch.object(torch.cuda, "mem_get_info", side_effect=lambda _d=None: (state["phys_free"], total_48g)),
+                    mock.patch.object(mm, "current_loaded_models", loaded_list),
+                    mock.patch.object(mm, "free_memory", return_value=[]),
+                    mock.patch.object(mm, "soft_empty_cache", side_effect=_sim_soft_empty),
+                ):
+                    z = torch.zeros((1, 24, 2, 4, 4), dtype=torch.float16)
+                    vae.first_stage_model.decode(z)
+
+                self.assertGreaterEqual(state["free_at_decode"], 22 * _GIB)
+                self.assertIn(vae_lm, loaded_list)
+                self.assertGreaterEqual(dit_lm.full_unloads + clip_lm.full_unloads, 1)
+                self.assertGreaterEqual(state["soft_empty"], 1)
+
+                # 4. Mutation kill: disabling _reclaim_vram_for_op leaves phys_free stuck at 1 GiB at decode
+                state["phys_free"] = 1 * _GIB
+                state["torch_cache"] = 0
+                state["free_at_decode"] = None
+                with (
+                    mock.patch.object(torch.cuda, "is_available", return_value=True),
+                    mock.patch.object(torch.cuda, "mem_get_info", side_effect=lambda _d=None: (state["phys_free"], total_48g)),
+                    mock.patch.object(vae.first_stage_model, "_reclaim_vram_for_op", return_value=0),
+                ):
+                    vae.first_stage_model.decode(z)
+                self.assertEqual(state["free_at_decode"], 1 * _GIB)
+            finally:
+                vae.first_stage_model._qf.destroy()
 
 
 if __name__ == "__main__":

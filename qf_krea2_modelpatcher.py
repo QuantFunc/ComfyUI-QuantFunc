@@ -19,6 +19,7 @@ def matches(pipeline_class, transformer_class=""):
 @qfe.console_safe_methods
 class QFKrea2Model(qfmp.QFImageSessionModel, comfy.model_base.Krea2):
     _TAG = "krea2"
+    _CAT_KEEP_VALUE = qfmp._CAT_KEEP_DEFAULT
     _NO_COND_HINT = "wire a krea2 CLIPTextEncode"
     _REFUSED_HINT = " (reference/edit conditioning is not part of the krea2 t2i seam)"
     _ENGINE_IGNORED_COND_KEYS = (

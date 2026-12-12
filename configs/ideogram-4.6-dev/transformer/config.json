@@ -1,0 +1,20 @@
+{
+  "_class_name": "Ideogram46Transformer2DModel",
+  "image_model": "ideogram46",
+  "in_channels": 128,
+  "ref_in_channels": 512,
+  "num_layers": 34,
+  "num_attention_heads": 18,
+  "attention_head_dim": 256,
+  "intermediate_size": 12288,
+  "adaln_dim": 512,
+  "llm_features_dim": 53248,
+  "rope_theta": 5000000,
+  "mrope_section": [
+    24,
+    20,
+    20
+  ],
+  "norm_eps": 1e-05,
+  "assistant_prompt_tokens": 3
+}

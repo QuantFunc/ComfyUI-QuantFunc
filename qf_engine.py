@@ -12,7 +12,9 @@ from contextvars import ContextVar
 import ctypes
 import functools
 import glob
+import http.client
 import inspect
+import ipaddress
 import json
 import logging
 import math
@@ -23,12 +25,15 @@ import platform
 import re
 import secrets
 import shutil
+import socket
+import ssl
 import struct
 import sys
 import threading
 import time
 import traceback
 import types
+import urllib.error
 import urllib.parse
 import urllib.request
 import weakref
@@ -45,6 +50,23 @@ if __package__:
         QFAuthConfig, QFDeviceCaps, QFXfmCreateParams, QFVramEstimate,
         QFSessionBeginParams, QFStepParams, QFStepAvParams, QFStepRefsParams,
         ColdNeed, _CAPI_SIGNATURES,
+        QF_ENHANCE_PLAN_FLAG_ALIGN_ROLL,
+        QF_ENHANCE_STITCH_FLAG_ELLIPSE_MASK,
+        QF_ENHANCE_STITCH_FLAG_FULL_CROP_MASK,
+        QF_ENHANCE_STITCH_FLAG_ENABLE_DESHINE,
+        QF_ENHANCE_STITCH_FLAGS_KNOWN_MASK,
+        QF_ENHANCE_PROGRESSIVE_MODE_SOLVE_SIGMAS,
+        QF_ENHANCE_PROGRESSIVE_MODE_HANDOFF_AV,
+        QF_ENHANCE_CURVE_SIMPLE,
+        QF_ENHANCE_CURVE_CURVED_4STEP,
+        QF_ENHANCE_CURVE_FLEX_STD,
+        QF_ENHANCE_CURVE_FLEX_SHARP,
+        QFRegionDet,
+        QFEnhancePlanRegionsParams,
+        QFEnhanceCropRegionsParams,
+        QFEnhanceStitchRegionsParams,
+        QFEnhanceProgressiveStepParams,
+        _OPTIONAL_ENHANCE_CAPI_SIGNATURES,
     )
 else:
     import importlib.util as _ilu
@@ -63,6 +85,23 @@ else:
         "QFAuthConfig", "QFDeviceCaps", "QFXfmCreateParams", "QFVramEstimate",
         "QFSessionBeginParams", "QFStepParams", "QFStepAvParams", "QFStepRefsParams",
         "ColdNeed", "_CAPI_SIGNATURES",
+        "QF_ENHANCE_PLAN_FLAG_ALIGN_ROLL",
+        "QF_ENHANCE_STITCH_FLAG_ELLIPSE_MASK",
+        "QF_ENHANCE_STITCH_FLAG_FULL_CROP_MASK",
+        "QF_ENHANCE_STITCH_FLAG_ENABLE_DESHINE",
+        "QF_ENHANCE_STITCH_FLAGS_KNOWN_MASK",
+        "QF_ENHANCE_PROGRESSIVE_MODE_SOLVE_SIGMAS",
+        "QF_ENHANCE_PROGRESSIVE_MODE_HANDOFF_AV",
+        "QF_ENHANCE_CURVE_SIMPLE",
+        "QF_ENHANCE_CURVE_CURVED_4STEP",
+        "QF_ENHANCE_CURVE_FLEX_STD",
+        "QF_ENHANCE_CURVE_FLEX_SHARP",
+        "QFRegionDet",
+        "QFEnhancePlanRegionsParams",
+        "QFEnhanceCropRegionsParams",
+        "QFEnhanceStitchRegionsParams",
+        "QFEnhanceProgressiveStepParams",
+        "_OPTIONAL_ENHANCE_CAPI_SIGNATURES",
     ):
         globals()[_sym] = getattr(_capi, _sym)
     del _ilu, _capi_spec, _capi, _sym
@@ -143,6 +182,8 @@ _ENV_KEYFILE_OVERRIDE = "QF_NATIVE_KEYFILE"
 _ENV_KERNEL_PLUGIN_DIR = "QF_KERNEL_PLUGIN_DIR"
 _ENV_ALLOW_UNVERIFIED_TOOLCHAIN = "QF_NATIVE_ALLOW_UNVERIFIED_TOOLCHAIN"
 _ENV_AUTO_UPDATE = "QF_AUTO_UPDATE"
+_ENV_ENGINE_BASE_URL = "QF_ENGINE_BASE_URL"
+_ENV_ALLOW_PRIVATE_MIRROR = "QF_ALLOW_PRIVATE_MIRROR"
 
 # System V ELF constants for pure-stdlib DT_NEEDED parsing.
 _SHT_DYNAMIC = 6
@@ -151,15 +192,19 @@ _DT_NEEDED = 1
 
 # Consumer 4-SM scope (Turing 75, Ampere 86, Ada 89, Blackwell 120).
 _CONSUMER_SMS = (75, 86, 89, 120)
+_MIN_NATIVE_BF16_SM = 80
 
-# Minimum QuantFunc PC Engine version supporting condition selection and LoRA scope filtering.
+# Minimum QuantFunc PC Engine versions for optional capabilities.
 _MIN_ENGINE_VERSION_COND_SELECT = (0, 0, 26)
+_MIN_ENGINE_VERSION_AUDIO_COND_SELECT = (0, 0, 27)
+_MIN_ENGINE_VERSION_FAST_VAE = (0, 0, 27)
+_MIN_ENGINE_VERSION_DUAL_XFM = (0, 0, 27)
 _LEGACY_PLACEHOLDER_VERSION = (0, 0, 0)
 _STRICT_RUNTIME_VERSION_RE = re.compile(
     r"^(?:quantfunc\s+)?v?(\d+)\.(\d+)\.(\d+)(?:\+[A-Za-z0-9._-]+)?$"
 )
 _COND_SELECT_SESSION_KEYS = ("text_keep_plan", "step_ref_keep_masks", "cond_select_schedule")
-_VALID_LORA_SCOPES = frozenset(("auto", "all", "ref_only", "ref_visual_only"))
+_VALID_LORA_SCOPES = frozenset(("auto", "all", "ref_only", "ref_visual_only", "ref_audio_only"))
 
 
 def library_identity(lib):
@@ -180,6 +225,7 @@ _QF_VAE_LAYOUT_BTHWC = 1
 _QF_VAE_COLOR_RAW = 0
 _QF_VAE_COLOR_RGB_01 = 1
 _QF_VAE_COLOR_RGB_U8 = 2
+_QF_VAE_COLOR_RGB_NEG1_1 = 3
 _QF_VAE_TEMPORAL_AUTO = 0
 _QF_VAE_TEMPORAL_SOL_ALIGNED = 1
 _QF_VAE_TEMPORAL_CAUSAL_CONTINUOUS = 2
@@ -190,6 +236,12 @@ _QF_VAE_FLAG_OUTPUT_IS_HOST = 1 << 2
 _QF_VAE_FLAG_STILL_FRAME_SINGLE = 1 << 3
 _QF_VAE_FLAG_FIRST_FRAME_DWD = 1 << 4
 _QF_VAE_FLAGS_KNOWN_MASK = 0x1F
+
+_QF_VAE_ENC_FLAG_APPLY_LATENT_NORM = 1 << 0
+_QF_VAE_ENC_FLAG_PIXELS_IS_HOST = 1 << 1
+_QF_VAE_ENC_FLAG_OUTPUT_IS_HOST = 1 << 2
+_QF_VAE_ENC_FLAG_RETURN_MOMENTS = 1 << 3
+_QF_VAE_ENC_FLAGS_KNOWN_MASK = 0x0F
 
 
 class _QFVaeCreateParams(ctypes.Structure):
@@ -235,6 +287,29 @@ class _QFVaeDecodeBatchParams(ctypes.Structure):
     ]
 
 
+class _QFVaeEncodeParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("pixels_in", ctypes.c_void_p),
+        ("latent_out", ctypes.c_void_p),
+        ("latent_out_capacity", ctypes.c_uint64),
+        ("dims", ctypes.c_int32 * 5),
+        ("pixels_dtype", ctypes.c_int32),
+        ("out_dtype", ctypes.c_int32),
+        ("in_layout", ctypes.c_int32),
+        ("color_space", ctypes.c_int32),
+        ("flags", ctypes.c_uint32),
+        ("tile_h", ctypes.c_int32),
+        ("tile_w", ctypes.c_int32),
+        ("tile_overlap", ctypes.c_int32),
+        ("producer_stream", ctypes.c_size_t),
+        ("options_json", ctypes.c_char_p),
+    ]
+
+
+QFVaeEncodeParams = _QFVaeEncodeParams
+
+
 _V_OPT = ctypes.c_void_p
 _OPTIONAL_VAE_CAPI_SIGNATURES = (
     ("qf_default_vae_create_params", _QFVaeCreateParams, []),
@@ -251,12 +326,721 @@ _OPTIONAL_VAE_CAPI_SIGNATURES = (
     ("qf_vae_resident_vram_bytes", ctypes.c_int, [_V_OPT, ctypes.POINTER(ctypes.c_uint64)]),
 )
 
+_OPTIONAL_VAE_ENCODE_CAPI_SIGNATURES = (
+    ("qf_default_vae_encode_params", _QFVaeEncodeParams, []),
+    ("qf_vae_has_encoder", ctypes.c_int, [_V_OPT, ctypes.POINTER(ctypes.c_int32)]),
+    ("qf_vae_query_encode_output_shape", ctypes.c_int,
+     [_V_OPT, ctypes.POINTER(_QFVaeEncodeParams), ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_uint64)]),
+    ("qf_vae_encode", ctypes.c_int, [_V_OPT, ctypes.POINTER(_QFVaeEncodeParams)]),
+)
+
 
 _HOST_OOM_CB_TYPE = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
 _HOST_OOM_CB_LOCK = threading.Lock()
 _HOST_OOM_CB_REF = None
 _HOST_OOM_CB_FN = None
 _HOST_OOM_CB_ATEXIT_REGISTERED = False
+
+_STAGE_DIT_VRAM_CAP_PCT = 90
+_STAGE_VAE_VRAM_CAP_PCT = 85
+_STAGE_SAFETY_MARGIN_MIN_BYTES = 512 << 20
+_STAGE_SAFETY_MARGIN_MAX_BYTES = 1536 << 20
+_STAGE_SAFETY_MARGIN_PCT = 5
+_STAGE_COMFY_RESERVE_CAP_DIV = 4
+
+_STAGE_RECLAIM_TLS = threading.local()
+_ACTIVE_STAGE_PATCHERS_LOCK = threading.RLock()
+_ACTIVE_STAGE_PATCHERS = {}
+
+
+def _get_comfy_model_management():
+    _sys = sys
+    if _sys is None or _sys.is_finalizing():
+        return None
+    cmm = _sys.modules.get("comfy.model_management")
+    if cmm is None:
+        comfy_pkg = _sys.modules.get("comfy")
+        cmm = getattr(comfy_pkg, "model_management", None) if comfy_pkg is not None else None
+    return cmm
+
+
+@contextlib.contextmanager
+def active_stage_patchers(*objs):
+    """Mark patchers/models/engines as actively executing so stage or OOM reclaim never evicts them."""
+    keys = []
+    seen = set()
+    for obj in objs:
+        if obj is None:
+            continue
+        oid = id(obj)
+        if oid in seen:
+            continue
+        seen.add(oid)
+        keys.append((oid, obj))
+    if not keys:
+        yield
+        return
+    with _ACTIVE_STAGE_PATCHERS_LOCK:
+        for oid, obj in keys:
+            entry = _ACTIVE_STAGE_PATCHERS.get(oid)
+            if entry is None:
+                _ACTIVE_STAGE_PATCHERS[oid] = [obj, 1]
+            else:
+                entry[1] += 1
+    try:
+        yield
+    finally:
+        with _ACTIVE_STAGE_PATCHERS_LOCK:
+            for oid, _obj in keys:
+                entry = _ACTIVE_STAGE_PATCHERS.get(oid)
+                if entry is not None:
+                    entry[1] -= 1
+                    if entry[1] <= 0:
+                        _ACTIVE_STAGE_PATCHERS.pop(oid, None)
+
+
+def _snapshot_active_stage_patchers():
+    with _ACTIVE_STAGE_PATCHERS_LOCK:
+        return tuple(entry[0] for entry in _ACTIVE_STAGE_PATCHERS.values())
+
+
+def _normalize_cuda_device_for_reclaim(torch_mod, device):
+    if device is None:
+        try:
+            idx = int(torch_mod.cuda.current_device())
+            return torch_mod.device("cuda", idx)
+        except Exception:  # noqa: BLE001
+            return torch_mod.device("cuda", 0)
+    if isinstance(device, bool):
+        return None
+    if isinstance(device, int):
+        return torch_mod.device("cuda", device) if device >= 0 else None
+    if getattr(device, "type", None) != "cuda":
+        return None
+    idx = getattr(device, "index", None)
+    if idx is None:
+        try:
+            idx = int(torch_mod.cuda.current_device())
+        except Exception:  # noqa: BLE001
+            idx = 0
+        return torch_mod.device("cuda", idx)
+    return device
+
+
+def _cuda_device_index(dev):
+    if dev is None or isinstance(dev, bool):
+        return None
+    if isinstance(dev, int):
+        return dev if dev >= 0 else None
+    if getattr(dev, "type", None) != "cuda":
+        return None
+    idx = getattr(dev, "index", None)
+    return 0 if idx is None else int(idx)
+
+
+def _same_cuda_device(dev_a, dev_b):
+    idx_a = _cuda_device_index(dev_a)
+    idx_b = _cuda_device_index(dev_b)
+    return idx_a is not None and idx_b is not None and idx_a == idx_b
+
+
+def _cuda_mem_get_info(torch_mod, cuda_dev):
+    try:
+        free_b, total_b = torch_mod.cuda.mem_get_info(cuda_dev)
+        return int(free_b), int(total_b)
+    except Exception:  # noqa: BLE001
+        return None, None
+
+
+def cuda_total_vram_bytes(device):
+    """Return total CUDA VRAM bytes for device using documented ComfyUI/PyTorch APIs, or 0 if unavailable."""
+    if device is None or isinstance(device, bool):
+        return 0
+    if isinstance(device, int):
+        if device < 0:
+            return 0
+        try:
+            import torch as _torch  # noqa: PLC0415
+            cuda_dev = _torch.device("cuda", device)
+        except Exception:  # noqa: BLE001
+            return 0
+    elif getattr(device, "type", None) == "cuda":
+        cuda_dev = device
+    else:
+        return 0
+    cmm = _get_comfy_model_management()
+    if cmm is not None:
+        get_total = getattr(cmm, "get_total_memory", None)
+        if callable(get_total):
+            try:
+                total = int(get_total(cuda_dev) or 0)
+                if total > 0:
+                    return total
+            except Exception:  # noqa: BLE001
+                pass
+    try:
+        import torch as _torch  # noqa: PLC0415
+        if _torch.cuda.is_available():
+            _free, total = _torch.cuda.mem_get_info(cuda_dev)
+            if total and int(total) > 0:
+                return int(total)
+    except Exception:  # noqa: BLE001
+        pass
+    return 0
+
+
+def stage_vram_safety_margin_bytes(device, *, total_vram_bytes=0, vram_budget_bytes=0):
+    """Compute cross-stage VRAM safety margin from GPU capacity, WDDM policy, and ComfyUI reserve."""
+    total = int(total_vram_bytes or 0)
+    if total <= 0:
+        total = cuda_total_vram_bytes(device)
+    budget = int(vram_budget_bytes or 0)
+    eff_total = min(total, budget) if (total > 0 and budget > 0) else (total or budget)
+    if eff_total <= 0:
+        return _STAGE_SAFETY_MARGIN_MIN_BYTES
+    pct_margin = (eff_total * _STAGE_SAFETY_MARGIN_PCT) // 100
+    margin = max(_STAGE_SAFETY_MARGIN_MIN_BYTES, min(_STAGE_SAFETY_MARGIN_MAX_BYTES, pct_margin))
+    if _IS_WINDOWS or os.environ.get(_ENV_WDDM_SIMULATE) == "1":
+        margin = max(margin, _engine_wddm_safety_margin_bytes(eff_total, eff_total))
+    cmm = _get_comfy_model_management()
+    if cmm is not None:
+        extra_fn = getattr(cmm, "extra_reserved_memory", None)
+        if callable(extra_fn):
+            try:
+                raw_res = extra_fn()
+                if (not isinstance(raw_res, bool) and isinstance(raw_res, (int, float))
+                        and math.isfinite(raw_res) and raw_res > 0):
+                    margin = max(margin, min(int(raw_res), eff_total // _STAGE_COMFY_RESERVE_CAP_DIV))
+            except Exception:  # noqa: BLE001
+                pass
+    return min(margin, eff_total // 2)
+
+
+def compute_stage_vram_target_bytes(raw_needed_bytes, total_vram_bytes, *, is_vae=False):
+    """Cap a cross-stage VRAM eviction target at 90% (DiT) or 85% (VAE) of total GPU VRAM."""
+    raw = max(0, int(raw_needed_bytes or 0))
+    total = int(total_vram_bytes or 0)
+    if raw <= 0 or total <= 0:
+        return raw
+    cap_pct = _STAGE_VAE_VRAM_CAP_PCT if is_vae else _STAGE_DIT_VRAM_CAP_PCT
+    cap_bytes = (total * cap_pct) // 100
+    return min(raw, cap_bytes)
+
+
+def _extract_stage_engine_identity(obj, _depth=0):
+    if obj is None or _depth > 3:
+        return None
+    for attr in ("_engine_identity", "_vae_identity"):
+        fn = getattr(obj, attr, None)
+        if callable(fn):
+            try:
+                val = fn()
+                if val is not None:
+                    return val
+            except Exception:  # noqa: BLE001
+                pass
+    eng = None
+    eng_fn = getattr(obj, "_engine", None)
+    if callable(eng_fn):
+        try:
+            eng = eng_fn()
+        except Exception:  # noqa: BLE001
+            eng = None
+    if eng is None:
+        eng = getattr(obj, "_qf", None)
+    if eng is None:
+        inner = getattr(obj, "model", None)
+        if inner is not None and inner is not obj:
+            eng = getattr(inner, "_qf", None)
+    if eng is not None and eng is not obj:
+        sub = _extract_stage_engine_identity(eng, _depth + 1)
+        if sub is not None:
+            return sub
+    for ptr_attr, kind in (("xfm", "xfm"), ("vae", "vae")):
+        ptr = getattr(obj, ptr_attr, None)
+        if ptr is not None:
+            val = getattr(ptr, "value", ptr)
+            if val is not None:
+                lib = getattr(obj, "lib", None)
+                lib_id = library_identity(lib) if lib is not None else ("id", id(lib))
+                return (kind, lib_id, int(val))
+    return None
+
+
+def _is_kept_loaded_model(lm, keep_objs):
+    if not keep_objs:
+        return False
+    lm_patcher = getattr(lm, "model", None)
+    lm_inner = getattr(lm_patcher, "model", None) if lm_patcher is not None else None
+    lm_eng = None
+    if lm_patcher is not None:
+        eng_fn = getattr(lm_patcher, "_engine", None)
+        if callable(eng_fn):
+            try:
+                lm_eng = eng_fn()
+            except Exception:  # noqa: BLE001
+                lm_eng = None
+    if lm_eng is None and lm_inner is not None:
+        lm_eng = getattr(lm_inner, "_qf", None)
+    lm_eng_real = getattr(lm_eng, "_real", None) if lm_eng is not None else None
+    lm_eng_id = _extract_stage_engine_identity(lm_patcher) if lm_patcher is not None else None
+
+    for kp in keep_objs:
+        if kp is None:
+            continue
+        if kp is lm or (lm_patcher is not None and kp is lm_patcher):
+            return True
+        if lm_inner is not None and kp is lm_inner:
+            return True
+        if lm_eng is not None and (kp is lm_eng or (lm_eng_real is not None and kp is lm_eng_real)):
+            return True
+        kp_inner = getattr(kp, "model", None)
+        if kp_inner is not None and lm_inner is not None and kp_inner is lm_inner:
+            return True
+        kp_eng = getattr(kp, "_qf", None)
+        if kp_eng is not None and lm_eng is not None:
+            kp_real = getattr(kp_eng, "_real", kp_eng)
+            if kp_eng is lm_eng or kp_real is lm_eng or (lm_eng_real is not None and kp_real is lm_eng_real):
+                return True
+        if lm_patcher is not None:
+            is_clone = getattr(lm_patcher, "is_clone", None)
+            if callable(is_clone):
+                try:
+                    if is_clone(kp):
+                        return True
+                except Exception:  # noqa: BLE001
+                    pass
+            kp_is_clone = getattr(kp, "is_clone", None)
+            if callable(kp_is_clone):
+                try:
+                    if kp_is_clone(lm_patcher):
+                        return True
+                except Exception:  # noqa: BLE001
+                    pass
+        if lm_eng_id is not None:
+            kp_eng_id = _extract_stage_engine_identity(kp)
+            if kp_eng_id is not None and kp_eng_id == lm_eng_id:
+                return True
+    return False
+
+
+def _is_dead_loaded_model(lm):
+    is_dead_fn = getattr(lm, "is_dead", None)
+    if callable(is_dead_fn):
+        try:
+            if is_dead_fn():
+                return True
+        except Exception:  # noqa: BLE001
+            return False
+    return getattr(lm, "model", None) is None
+
+
+def _is_partially_unloaded_model(lm):
+    try:
+        mp = getattr(lm, "model", None)
+        inner = getattr(mp, "model", None) if mp is not None else None
+        if inner is not None and getattr(inner, "_qf", None) is not None:
+            # A QuantFunc native model (e.g. QuantFunc INT4 whose conservative cold_bytes upper
+            # bound exceeds actual GPU resident_vram_bytes) is NOT a partially-unloaded zombie
+            # unless it was actually evicted/partially-unloaded since its last session.
+            if not bool(getattr(inner, "_qf_evicted_since_last_session", False)):
+                return False
+        off_fn = getattr(lm, "model_offloaded_memory", None)
+        loaded_fn = getattr(lm, "model_loaded_memory", None)
+        if callable(off_fn) and callable(loaded_fn):
+            return int(off_fn()) > 0 and int(loaded_fn()) > 0
+        if mp is not None:
+            ms = getattr(mp, "model_size", None)
+            ls = getattr(mp, "loaded_size", None)
+            if callable(ms) and callable(ls):
+                loaded = int(ls())
+                return loaded > 0 and int(ms()) > loaded
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
+def _remove_loaded_model_by_identity(loaded_models, target_lm):
+    for idx, cur in enumerate(loaded_models):
+        if cur is target_lm:
+            loaded_models.pop(idx)
+            return True
+    return False
+
+
+def _unload_loaded_model_full(lm, loaded_models):
+    """Fully unload a ComfyUI LoadedModel via documented model_unload() and pop if unloaded."""
+    unload_fn = getattr(lm, "model_unload", None)
+    if not callable(unload_fn):
+        return False
+    try:
+        unloaded = bool(unload_fn())
+    except Exception:  # noqa: BLE001
+        return False
+    if unloaded:
+        _remove_loaded_model_by_identity(loaded_models, lm)
+        return True
+    try:
+        mp = getattr(lm, "model", None)
+        ls = getattr(mp, "loaded_size", None) if mp is not None else None
+        if callable(ls) and int(ls()) == 0:
+            _remove_loaded_model_by_identity(loaded_models, lm)
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def _is_aimdo_enabled(cmm=None):
+    try:
+        import comfy.memory_management as cmem  # noqa: PLC0415
+
+        if bool(getattr(cmem, "aimdo_enabled", False)):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    if cmm is not None:
+        try:
+            if bool(getattr(cmm, "aimdo_enabled", False)):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+    return False
+
+
+def _has_own_or_callable_attr(obj, attr):
+    if obj is None:
+        return False
+    try:
+        obj_dict = object.__getattribute__(obj, "__dict__")
+    except Exception:  # noqa: BLE001
+        obj_dict = None
+    if isinstance(obj_dict, dict) and attr in obj_dict:
+        return obj_dict[attr] is not None
+    try:
+        val = getattr(obj, attr, None)
+    except Exception:  # noqa: BLE001
+        return False
+    return callable(val)
+
+
+def _classify_loaded_model_evict_kind(lm, cmm=None):
+    """Classify LoadedModel eviction path: 'quantfunc', 'aimdo_dynamic', or 'legacy'."""
+    mp = getattr(lm, "model", None)
+    inner = getattr(mp, "model", None) if mp is not None else None
+    for obj in (mp, inner):
+        if obj is None:
+            continue
+        if getattr(obj, "_qf_is_quantfunc", False) is True:
+            return "quantfunc"
+        if getattr(obj, "_qf_is_native_vae", False) is True:
+            return "quantfunc"
+        if _has_own_or_callable_attr(obj, "_qf_release_vram"):
+            return "quantfunc"
+    if inner is not None:
+        try:
+            inner_dict = object.__getattribute__(inner, "__dict__")
+        except Exception:  # noqa: BLE001
+            inner_dict = None
+        if isinstance(inner_dict, dict) and (
+            inner_dict.get("_qf") is not None or inner_dict.get("_qf_load_device") is not None
+        ):
+            return "quantfunc"
+    for obj in (mp, inner):
+        if obj is None:
+            continue
+        try:
+            if getattr(obj, "vbar", None) is not None:
+                return "aimdo_dynamic"
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if bool(getattr(obj, "dynamic_vbars", None)):
+                return "aimdo_dynamic"
+        except Exception:  # noqa: BLE001
+            pass
+    if mp is not None:
+        is_dyn_fn = getattr(mp, "is_dynamic", None)
+        if callable(is_dyn_fn):
+            try:
+                if bool(is_dyn_fn()):
+                    return "aimdo_dynamic"
+            except Exception:  # noqa: BLE001
+                pass
+        if _is_aimdo_enabled(cmm):
+            try:
+                import comfy.model_patcher as cmp  # noqa: PLC0415
+
+                dyn_cls = getattr(cmp, "ModelPatcherDynamic", None)
+                if isinstance(dyn_cls, type) and isinstance(mp, dyn_cls):
+                    return "aimdo_dynamic"
+            except Exception:  # noqa: BLE001
+                pass
+    return "legacy"
+
+
+def _safe_cmm_free_memory(cmm, cuda_dev):
+    if cmm is None:
+        return None
+    get_free_fn = getattr(cmm, "get_free_memory", None)
+    if not callable(get_free_fn):
+        return None
+    try:
+        raw = get_free_fn(cuda_dev)
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
+            return max(0, int(raw))
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def _idle_eviction_candidates(loaded_models, cuda_dev, keep_objs, *, require_not_currently_used=False, cmm=None):
+    """Return non-kept CUDA LoadedModels ordered: idle+partial-zombie first, fast/AIMDO before legacy."""
+    candidates = []
+    for pos, lm in enumerate(list(loaded_models)):
+        if _is_dead_loaded_model(lm):
+            continue
+        lm_dev = getattr(lm, "device", None)
+        if lm_dev is None:
+            mp = getattr(lm, "model", None)
+            lm_dev = getattr(mp, "load_device", None) if mp is not None else None
+        if cuda_dev is not None and not _same_cuda_device(lm_dev, cuda_dev):
+            continue
+        if cuda_dev is None and _cuda_device_index(lm_dev) is None:
+            continue
+        if _is_kept_loaded_model(lm, keep_objs):
+            continue
+        cur_used = bool(getattr(lm, "currently_used", False))
+        if require_not_currently_used and cur_used:
+            continue
+        partial = _is_partially_unloaded_model(lm)
+        legacy_rank = 1 if _classify_loaded_model_evict_kind(lm, cmm) == "legacy" else 0
+        # Priority: not currently_used first, partially-unloaded zombies first,
+        # instant AIMDO/QuantFunc evictions before slow legacy pageable DtoH, then reverse recency.
+        candidates.append((1 if cur_used else 0, 0 if partial else 1, legacy_rank, -pos, lm))
+    candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    return [item[4] for item in candidates]
+
+
+def _normalize_keep_patchers(keep_patchers):
+    if keep_patchers is None:
+        return ()
+    if isinstance(keep_patchers, (tuple, list, set, frozenset)):
+        return tuple(p for p in keep_patchers if p is not None)
+    return (keep_patchers,)
+
+
+def reclaim_comfy_vram_for_stage(
+    needed_free_bytes,
+    device,
+    keep_patchers=(),
+    force_full_evict_idle_non_kept=True,
+):
+    """Reclaim idle ComfyUI GPU models cleanly before a native DiT/VAE stage via documented ComfyUI APIs.
+
+    When force_full_evict_idle_non_kept is True:
+      - First evicts any partially-unloaded non-kept zombie models on the target CUDA device (even if
+        physical free VRAM already meets needed_free_bytes) and flushes the allocator cache, keeping the
+        zombie-free check O(len(current_loaded_models)) with zero CUDA sync.
+      - When physical free VRAM is below needed_free_bytes, flushes excess PyTorch allocator cache first
+        if that alone can cover the shortfall, otherwise directly full-unloads eligible idle non-kept
+        models via LoadedModel.model_unload() (skipping ComfyUI partially_unload host-pin churn) and
+        flushes the allocator cache before falling back to comfy.model_management.free_memory() only if
+        physical free VRAM is still short.
+    When force_full_evict_idle_non_kept is False, returns immediately once physical free VRAM meets
+    needed_free_bytes, or calls comfy.model_management.free_memory() + soft_empty_cache().
+    """
+    _sys = sys
+    if _sys is None or _sys.is_finalizing():
+        return 0
+    needed = int(needed_free_bytes or 0)
+    if needed <= 0:
+        return 0
+    if getattr(_STAGE_RECLAIM_TLS, "in_reclaim", False):
+        return 0
+    try:
+        import torch  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        return 0
+    if not torch.cuda.is_available():
+        return 0
+    cuda_dev = _normalize_cuda_device_for_reclaim(torch, device)
+    if cuda_dev is None:
+        return 0
+    cmm = _get_comfy_model_management()
+    phys_free, _phys_total = _cuda_mem_get_info(torch, cuda_dev)
+    if phys_free is None:
+        phys_free = _safe_cmm_free_memory(cmm, cuda_dev)
+        if phys_free is None:
+            return 0
+    loaded_models = getattr(cmm, "current_loaded_models", None) if cmm is not None else None
+    keep_objs = None
+    zombies = []
+    if force_full_evict_idle_non_kept and isinstance(loaded_models, list) and loaded_models:
+        keep_objs = _normalize_keep_patchers(keep_patchers) + _snapshot_active_stage_patchers()
+        zombies = [
+            lm
+            for lm in _idle_eviction_candidates(loaded_models, cuda_dev, keep_objs, cmm=cmm)
+            if _is_partially_unloaded_model(lm)
+        ]
+    if phys_free >= needed and not zombies:
+        return phys_free
+
+    _STAGE_RECLAIM_TLS.in_reclaim = True
+    try:
+        def _flush_cache():
+            if cmm is not None:
+                soft_fn = getattr(cmm, "soft_empty_cache", None)
+                if callable(soft_fn):
+                    try:
+                        soft_fn()
+                        return
+                    except Exception:  # noqa: BLE001
+                        pass
+            try:
+                torch.cuda.empty_cache()
+            except Exception:  # noqa: BLE001
+                pass
+
+        # Pre-step: Cleanly full-unload any partially-unloaded non-kept zombies first so residual
+        # weights never stay pinned across stages when phys_free >= needed.
+        if zombies and isinstance(loaded_models, list):
+            evicted_zombie = False
+            for lm in zombies:
+                if not any(cur is lm for cur in loaded_models) or _is_dead_loaded_model(lm):
+                    continue
+                if _unload_loaded_model_full(lm, loaded_models):
+                    evicted_zombie = True
+            if evicted_zombie:
+                _flush_cache()
+                updated, _ = _cuda_mem_get_info(torch, cuda_dev)
+                if updated is not None:
+                    phys_free = updated
+            if phys_free >= needed:
+                return phys_free
+
+        if cmm is None:
+            _flush_cache()
+            updated, _ = _cuda_mem_get_info(torch, cuda_dev)
+            return phys_free if updated is None else updated
+
+        if keep_objs is None:
+            keep_objs = _normalize_keep_patchers(keep_patchers) + _snapshot_active_stage_patchers()
+
+        # Fast cache-only flush when excess PyTorch caching-allocator reserve alone can satisfy needed,
+        # avoiding unnecessary eviction of small co-resident models.
+        if phys_free < needed:
+            try:
+                cache_free = max(
+                    0,
+                    int(torch.cuda.memory_reserved(cuda_dev)) - int(torch.cuda.memory_allocated(cuda_dev)),
+                )
+            except Exception:  # noqa: BLE001
+                cache_free = 0
+            if cache_free > 0 and (phys_free + cache_free) >= needed:
+                _flush_cache()
+                updated, _ = _cuda_mem_get_info(torch, cuda_dev)
+                if updated is not None:
+                    phys_free = updated
+                if phys_free >= needed:
+                    return phys_free
+
+        # Step 1 (when force_full_evict_idle_non_kept): cleanly full-unload eligible idle non-kept
+        # models via LoadedModel.model_unload() BEFORE calling cmm.free_memory(), skipping ComfyUI's
+        # partial-unload host-pin/unpin storm. Instant AIMDO dynamic & QuantFunc evictions run ahead
+        # of legacy non-AIMDO third-party ModelPatcher pageable CPU DtoH transfers, and non-zombie
+        # legacy models are evicted only when free VRAM actually remains below needed.
+        if force_full_evict_idle_non_kept and isinstance(loaded_models, list):
+            candidates = _idle_eviction_candidates(loaded_models, cuda_dev, keep_objs, cmm=cmm)
+            cmm_free_sufficient = None
+            for lm in candidates:
+                need_more = phys_free < needed
+                is_zombie = _is_partially_unloaded_model(lm)
+                if not need_more and not is_zombie:
+                    continue
+                if not is_zombie and _classify_loaded_model_evict_kind(lm, cmm) == "legacy":
+                    eff_free = _safe_cmm_free_memory(cmm, cuda_dev)
+                    if eff_free is not None and eff_free >= needed:
+                        cmm_free_sufficient = max(phys_free, eff_free)
+                        continue
+                if not any(cur is lm for cur in loaded_models) or _is_dead_loaded_model(lm):
+                    continue
+                if _unload_loaded_model_full(lm, loaded_models):
+                    _flush_cache()
+                    updated, _ = _cuda_mem_get_info(torch, cuda_dev)
+                    if updated is None:
+                        updated = _safe_cmm_free_memory(cmm, cuda_dev)
+                    if updated is not None:
+                        phys_free = updated
+            if phys_free >= needed:
+                return phys_free
+            if cmm_free_sufficient is not None and cmm_free_sufficient >= needed:
+                return cmm_free_sufficient
+
+        keep_lms = (
+            [lm for lm in list(loaded_models) if _is_kept_loaded_model(lm, keep_objs)]
+            if isinstance(loaded_models, list)
+            else []
+        )
+
+        # Step 2: Fallback to ComfyUI free_memory() and ALWAYS follow with soft_empty_cache(), fixing
+        # ComfyUI's partial-unload path where len(unloaded_model) == 0 skips soft_empty_cache().
+        free_fn = getattr(cmm, "free_memory", None)
+        if callable(free_fn):
+            try:
+                free_fn(needed, cuda_dev, keep_loaded=keep_lms)
+            except TypeError:
+                if not keep_lms:
+                    try:
+                        free_fn(needed, cuda_dev)
+                    except Exception:  # noqa: BLE001
+                        pass
+            except Exception:  # noqa: BLE001
+                pass
+        _flush_cache()
+
+        updated, _ = _cuda_mem_get_info(torch, cuda_dev)
+        if updated is not None:
+            phys_free = updated
+        return phys_free
+    finally:
+        _STAGE_RECLAIM_TLS.in_reclaim = False
+
+
+def _evict_idle_comfy_models_for_oom(torch_mod):
+    """Best-effort idle ComfyUI model eviction inside C++ OOM reclaim (never calls soft_empty_cache)."""
+    if getattr(_STAGE_RECLAIM_TLS, "in_reclaim", False):
+        return False
+    cmm = _get_comfy_model_management()
+    if cmm is None:
+        return False
+    loaded_models = getattr(cmm, "current_loaded_models", None)
+    if not isinstance(loaded_models, list) or not loaded_models:
+        return False
+    active_objs = _snapshot_active_stage_patchers()
+    try:
+        cuda_dev = torch_mod.device("cuda", int(torch_mod.cuda.current_device()))
+    except Exception:  # noqa: BLE001
+        cuda_dev = None
+    candidates = _idle_eviction_candidates(
+        loaded_models,
+        cuda_dev,
+        active_objs,
+        require_not_currently_used=(len(active_objs) == 0),
+    )
+    if not candidates:
+        return False
+    _STAGE_RECLAIM_TLS.in_reclaim = True
+    evicted_any = False
+    try:
+        for lm in candidates:
+            if not any(cur is lm for cur in loaded_models) or _is_dead_loaded_model(lm):
+                continue
+            if _unload_loaded_model_full(lm, loaded_models):
+                evicted_any = True
+    finally:
+        _STAGE_RECLAIM_TLS.in_reclaim = False
+    return evicted_any
 
 
 def _host_oom_reclaim_trampoline(_user_data):
@@ -267,6 +1051,7 @@ def _host_oom_reclaim_trampoline(_user_data):
             return
         import torch  # noqa: PLC0415
         if torch.cuda.is_available():
+            _evict_idle_comfy_models_for_oom(torch)
             torch.cuda.empty_cache()
     except BaseException:  # noqa: BLE001
         pass
@@ -693,11 +1478,105 @@ def has_native_vae_api(lib=None):
     return all(callable(getattr(target, name, None)) for name, _, _ in _OPTIONAL_VAE_CAPI_SIGNATURES)
 
 
+def _bind_optional_vae_encode(lib):
+    """Non-intrusively probe and bind all 4 optional qf_vae_encode* symbols; sets lib._qf_has_vae_encode_api."""
+    fns = []
+    for name, restype, argtypes in _OPTIONAL_VAE_ENCODE_CAPI_SIGNATURES:
+        fn = getattr(lib, name, None)
+        if fn is None or not callable(fn):
+            try:
+                lib._qf_has_vae_encode_api = False
+            except (AttributeError, TypeError):
+                pass
+            return False
+        fns.append((fn, restype, argtypes))
+    for fn, restype, argtypes in fns:
+        try:
+            fn.restype = restype
+            fn.argtypes = argtypes
+        except (AttributeError, TypeError):
+            pass
+    try:
+        lib._qf_has_vae_encode_api = True
+    except (AttributeError, TypeError):
+        pass
+    return True
+
+
+def has_native_vae_encode_api(lib=None):
+    """Return True iff lib (or the process-wide loaded _LIB) exposes all 4 qf_vae_encode* symbols."""
+    target = _LIB if lib is None else lib
+    if target is None:
+        return False
+    cached = getattr(target, "_qf_has_vae_encode_api", None)
+    if isinstance(cached, bool):
+        return cached
+    return all(callable(getattr(target, name, None)) for name, _, _ in _OPTIONAL_VAE_ENCODE_CAPI_SIGNATURES)
+
+
+def _bind_optional_enhance(lib):
+    """Non-intrusively probe and bind all 4 optional qf_enhance_* symbols; sets lib._qf_has_enhance_api."""
+    fns = []
+    for name, restype, argtypes in _OPTIONAL_ENHANCE_CAPI_SIGNATURES:
+        fn = getattr(lib, name, None)
+        if fn is None or not callable(fn):
+            try:
+                lib._qf_has_enhance_api = False
+            except (AttributeError, TypeError):
+                pass
+            return False
+        fns.append((fn, restype, argtypes))
+    for fn, restype, argtypes in fns:
+        try:
+            fn.restype = restype
+            fn.argtypes = argtypes
+        except (AttributeError, TypeError):
+            pass
+    try:
+        lib._qf_has_enhance_api = True
+    except (AttributeError, TypeError):
+        pass
+    return True
+
+
+def has_native_enhance_api(lib=None):
+    """Return True iff lib (or the process-wide loaded _LIB) exposes all 4 qf_enhance_* symbols."""
+    target = _LIB if lib is None else lib
+    if target is None:
+        return False
+    cached = getattr(target, "_qf_has_enhance_api", None)
+    if isinstance(cached, bool):
+        return cached
+    return all(callable(getattr(target, name, None)) for name, _, _ in _OPTIONAL_ENHANCE_CAPI_SIGNATURES)
+
+
+def require_native_enhance_api(lib=None):
+    """Return lib (or load_lib() if None) guaranteed to expose all 4 qf_enhance_* symbols, or fail closed."""
+    target = load_lib() if lib is None else lib
+    if target is None:
+        raise RuntimeError(
+            "QuantFunc PC Engine library is unavailable; "
+            "install or update QuantFunc PC Engine (run 'python update.py --engine-only')."
+        )
+    if not has_native_enhance_api(target) and not _bind_optional_enhance(target):
+        missing = [
+            name for name, _, _ in _OPTIONAL_ENHANCE_CAPI_SIGNATURES
+            if not callable(getattr(target, name, None))
+        ]
+        detail = f" (missing: {', '.join(missing)})" if missing else ""
+        raise RuntimeError(
+            f"Loaded QuantFunc PC Engine does not expose the native enhancement API "
+            f"(qf_enhance_*){detail}; upgrade QuantFunc PC Engine "
+            f"(run 'python update.py --engine-only')."
+        )
+    return target
+
+
 def _bind(lib):
     missing = [name for name, _, _ in _CAPI_SIGNATURES if not hasattr(lib, name)]
     if missing:
         installed = _markers() and not _engine_local_choice()
-        hint = "; restart ComfyUI to re-check for the engine" if installed else ""
+        hint = "; run 'python update.py --engine-only' to update the engine" if installed else ""
         raise RuntimeError(
             f"QuantFunc engine/plugin mismatch: library lacks PC Engine C-API symbol(s) "
             f"{', '.join(missing[:5])}{hint}")
@@ -709,6 +1588,8 @@ def _bind(lib):
     _register_cancel_cb(lib)
     _register_load_progress_cb(lib)
     _bind_optional_vae(lib)
+    _bind_optional_vae_encode(lib)
+    _bind_optional_enhance(lib)
     return lib
 
 
@@ -926,6 +1807,11 @@ def console_safe_nodes(mapping):
 # ── Engine installer & resolver (consumer 4-SM single-arch plugins) ──────────
 
 _ENGINE_BASE_URL = "https://www.modelscope.cn/models/QuantFunc/Plugin/resolve/master"
+_ENGINE_SOURCES = {
+    "modelscope": _ENGINE_BASE_URL,
+    "github": "https://github.com/QuantFunc/ComfyUI-QuantFunc/releases/download/engine-artifacts",
+}
+_VALID_ENGINE_SOURCES = ("auto", "modelscope", "github")
 _ENGINE_PLATFORMS = {
     "linux": {"key": "linux", "arches": ("x86_64",), "kernel": True,
               "hosts": {13: "libquantfunc.so", 12: "libquantfunc-12.so"}},
@@ -936,6 +1822,11 @@ _ENGINE_KERNEL_RE = re.compile(r"libquantfunc_kernels(?:-12)?\.so")
 _ENGINE_KERNEL_WIN_RE = re.compile(r"libquantfunc_kernels(?:-12)?\.dll", re.IGNORECASE)
 _ENGINE_ADDON_RE = re.compile(r"[A-Za-z0-9][-A-Za-z0-9_.]{0,63}\.(?:so|dll|dylib)")
 _ENGINE_VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
+_CUDA_ARG_RE = re.compile(r"^(?:cu(12|13)\d{0,2}|(12|13)(?:\.\d+){0,2})$", re.ASCII)
+_NUMERIC_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]+|\d+)$", re.ASCII)
+_CLOUD_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog"})
+_PRIVATE_HOST_SUFFIXES = (".localhost", ".local", ".internal")
+_TRUTHY_ENV = frozenset({"1", "true", "yes"})
 _ENGINE_SET_RE = re.compile(r"[a-z][a-z0-9_]{0,31}")
 _ENGINE_SETS_SCHEMA = 2
 _ENGINE_SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -945,7 +1836,6 @@ _ENGINE_PAIR_RE = re.compile(r"(\d+\.\d+\.\d+)-([a-z][a-z0-9_]{0,31})-cu(\d+)")
 _ENGINE_STALE_RE = re.compile(r"\..+\.stale-\d+-[0-9a-f]+")
 _ENGINE_LOCAL_BUILD_LOCK = ".dev_lib_lock"
 _ENGINE_INSTALL_LOCKFILE = ".engine-install.lock"
-_ENGINE_REINSTALLED = ".reinstalled"
 _ENGINE_VERIFY_SCHEMA_MAX = 1
 _ENGINE_HTTP_TIMEOUT_S = 120
 _ENGINE_PLUGIN_VERSION_FILE = "version.json"
@@ -953,10 +1843,49 @@ _ENGINE_PLUGIN_VERSION_FILE = "version.json"
 _ENGINE_STATUS = {"state": "idle", "detail": ""}
 _ENGINE_STATUS_LOCK = threading.Lock()
 _ENGINE_DEVICE = 0
+_ALLOW_PRIVATE_MIRROR_CTX = ContextVar("qf_allow_private_mirror", default=False)
 
 
 class EngineNotInstallable(RuntimeError):
     """This machine cannot take a published PC Engine build."""
+
+
+@contextlib.contextmanager
+def _private_mirror_scope(allow):
+    token = _ALLOW_PRIVATE_MIRROR_CTX.set(bool(allow))
+    try:
+        yield
+    finally:
+        _ALLOW_PRIVATE_MIRROR_CTX.reset(token)
+
+
+def _normalize_cuda_major(raw):
+    """Normalize supported CUDA major strings (12/13, cu12*, cu13*, 12.*, 13.*) to 12 or 13."""
+    if isinstance(raw, bool) or raw is None:
+        raise ValueError(f"Unsupported CUDA version: {raw!r}; expected 12 or 13")
+    text = str(raw).strip().lower()
+    m = _CUDA_ARG_RE.fullmatch(text)
+    if m is None:
+        raise ValueError(f"Unsupported CUDA version {raw!r}; supported CUDA major versions: 12, 13")
+    return int(m.group(1) or m.group(2))
+
+
+def _normalize_sm(raw):
+    """Normalize consumer GPU SM targets (75, 86, 89, 120) and reject all other values."""
+    if isinstance(raw, bool) or raw is None:
+        raise ValueError(f"Unsupported GPU SM: {raw!r}")
+    text = str(raw).strip().lower()
+    dotted = {"7.5": 75, "8.6": 86, "8.9": 89, "12.0": 120}
+    if text in dotted:
+        return dotted[text]
+    if text.startswith("sm_"):
+        text = text[3:]
+    elif text.startswith("sm"):
+        text = text[2:]
+    digits = {"75": 75, "86": 86, "89": 89, "120": 120, "120a": 120}
+    if text in digits:
+        return digits[text]
+    raise ValueError(f"Unsupported GPU architecture {raw!r}; supported consumer SM targets: 75, 86, 89, 120")
 
 
 def _engine_status(state, detail=""):
@@ -1006,24 +1935,296 @@ def _gpu_sm(device_idx=0):
         return None
 
 
+def device_supports_native_bf16(device=None, lib=None):
+    """Return True iff target device natively supports BF16 tensor compute (False on SM75/Turing)."""
+    dev_idx = 0
+    is_cuda = False
+    if isinstance(device, int) and not isinstance(device, bool):
+        is_cuda = True
+        dev_idx = int(device)
+    elif isinstance(device, str):
+        s = device.strip().lower()
+        if s == "cuda" or s.startswith("cuda:"):
+            is_cuda = True
+            if ":" in s:
+                try:
+                    dev_idx = int(s.split(":", 1)[1])
+                except ValueError:
+                    dev_idx = 0
+    elif device is not None:
+        if getattr(device, "type", None) == "cuda":
+            is_cuda = True
+            dev_idx = int(getattr(device, "index", 0) or 0)
+
+    if lib is not None and callable(getattr(lib, "qf_device_query_caps", None)):
+        try:
+            caps = query_device_caps(lib, dev_idx)
+            arch_code = int(getattr(caps, "arch_code", 0) or 0)
+            if arch_code > 0:
+                return arch_code >= _MIN_NATIVE_BF16_SM
+        except Exception:  # noqa: BLE001
+            pass
+
+    if not is_cuda:
+        return True
+
+    try:
+        import torch
+        is_bf16 = getattr(torch.cuda, "is_bf16_supported", None)
+        if callable(is_bf16):
+            try:
+                return bool(is_bf16(including_emulation=False))
+            except TypeError:
+                pass
+    except Exception:  # noqa: BLE001
+        pass
+
+    sm = _gpu_sm(dev_idx)
+    return bool(sm is not None and int(sm) >= _MIN_NATIVE_BF16_SM)
+
+
+def _assert_allowed_ip(ip, *, allow_private_mirror=False):
+    """Enforce IP-level Anti-SSRF with mapped/tunnelled IPv4 unpacking and unconditional IMDS block."""
+    alibaba_imds = ipaddress.ip_address("100.100.100.200")
+    aws_v6_imds = ipaddress.ip_address("fd00:ec2::254")
+    candidates = [ip]
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            candidates.append(ip.ipv4_mapped)
+        if ip.sixtofour is not None:
+            candidates.append(ip.sixtofour)
+        if ip.teredo is not None:
+            candidates.extend(ip.teredo)
+
+    for eff in candidates:
+        if (
+            eff.is_link_local
+            or eff == alibaba_imds
+            or eff == aws_v6_imds
+            or eff.is_multicast
+            or eff.is_unspecified
+        ):
+            raise ValueError(f"refusing blocked metadata/link-local/unspecified IP address: {ip}")
+        if not allow_private_mirror:
+            if not eff.is_global or eff.is_private or eff.is_loopback or eff.is_reserved:
+                raise ValueError(
+                    f"refusing non-global IP address {ip}; pass allow_private_mirror=True with "
+                    f"an explicit HTTPS mirror base_url"
+                )
+        elif not (eff.is_global or eff.is_private or eff.is_loopback):
+            raise ValueError(f"refusing non-routable IP address for private mirror: {ip}")
+
+
+def _validate_host_for_ssrf(raw_host, *, allow_private_mirror=False):
+    """Validate hostname or IP literal against Anti-SSRF policy; returns (host, ip_obj_or_None)."""
+    if not isinstance(raw_host, str) or not raw_host:
+        raise ValueError(f"missing hostname: {raw_host!r}")
+    hl = raw_host.strip().lower()
+    if "%" in hl:
+        raise ValueError(f"refusing IPv6 zone identifier in host: {raw_host!r}")
+    host = hl.rstrip(".")
+    if not host:
+        raise ValueError(f"missing hostname: {raw_host!r}")
+    if host in _CLOUD_METADATA_HOSTS:
+        raise ValueError(f"refusing cloud metadata hostname: {host!r}")
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None:
+        _assert_allowed_ip(ip_obj, allow_private_mirror=allow_private_mirror)
+        return host, ip_obj
+    labels = host.split(".")
+    if labels and all(_NUMERIC_LABEL_RE.fullmatch(lbl) for lbl in labels):
+        raise ValueError(f"refusing non-canonical numeric IP hostname: {host!r}")
+    if not allow_private_mirror:
+        if host == "localhost" or host.endswith(_PRIVATE_HOST_SUFFIXES):
+            raise ValueError(
+                f"refusing local/private hostname {host!r}; pass allow_private_mirror=True with "
+                f"an explicit HTTPS mirror base_url"
+            )
+    return host, None
+
+
+def validate_https_url(url, *, allow_private_mirror=False, allow_private=None, _allow_query=False):
+    """Validate an HTTPS engine URL with Anti-SSRF host/IP rules."""
+    eff_allow_private = bool(allow_private_mirror if allow_private is None else allow_private)
+    if (
+        not isinstance(url, str)
+        or not url
+        or url != url.strip()
+        or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url)
+    ):
+        raise ValueError(f"invalid engine URL: {url!r}")
+    if "#" in url or (not _allow_query and "?" in url):
+        raise ValueError(f"refusing engine URL with forbidden query or fragment: {url!r}")
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme.lower() != "https":
+        raise ValueError(f"refusing a non-HTTPS engine URL: {url}")
+    if not parts.hostname:
+        raise ValueError(f"HTTPS engine URL missing hostname: {url!r}")
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        raise ValueError(f"refusing HTTPS engine URL containing userinfo: {url!r}")
+    if parts.fragment or (not _allow_query and parts.query):
+        raise ValueError(f"refusing engine URL with forbidden query or fragment: {url!r}")
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError(f"invalid port in HTTPS engine URL: {url!r}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"invalid port in HTTPS engine URL: {url!r}")
+    _validate_host_for_ssrf(parts.hostname, allow_private_mirror=eff_allow_private)
+    return url if _allow_query else url.rstrip("/")
+
+
+def _validate_redirect_url(url, *, allow_private_mirror=False):
+    """Validate a request or redirect target URL (allows signed CDN query strings, forbids #/HTTP/SSRF)."""
+    try:
+        return validate_https_url(url, allow_private_mirror=allow_private_mirror, _allow_query=True)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
+
+
+def _resolve_and_validate_host_ips(host, port, *, allow_private_mirror=False):
+    """Resolve host via getaddrinfo and validate ALL returned IPs before any TCP connect."""
+    clean_host, ip_obj = _validate_host_for_ssrf(host, allow_private_mirror=allow_private_mirror)
+    try:
+        infos = socket.getaddrinfo(clean_host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        raise
+    if not infos:
+        raise OSError(f"getaddrinfo returned no addresses for {clean_host!r}")
+    for _fam, _stype, _proto, _canon, sockaddr in infos:
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            addr = ipaddress.ip_address(raw_ip)
+            _assert_allowed_ip(addr, allow_private_mirror=allow_private_mirror)
+        except ValueError as exc:
+            raise RuntimeError(f"DNS resolved {clean_host!r} to blocked IP {raw_ip}: {exc}") from exc
+    return infos
+
+
+class _SafeHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection pinning DNS-validated IPs with dual-stack fallback and HTTPS_PROXY tunnel checks."""
+
+    def __init__(self, host, port=None, *args, allow_private_mirror=None, **kwargs):
+        self._allow_private_mirror = (
+            _ALLOW_PRIVATE_MIRROR_CTX.get()
+            if allow_private_mirror is None
+            else bool(allow_private_mirror)
+        )
+        super().__init__(host, port=port, *args, **kwargs)
+
+    def connect(self):
+        if self._tunnel_host:
+            try:
+                tunnel_host, ip_obj = _validate_host_for_ssrf(
+                    self._tunnel_host, allow_private_mirror=self._allow_private_mirror
+                )
+            except ValueError as exc:
+                raise RuntimeError(f"refusing HTTPS_PROXY tunnel target {self._tunnel_host!r}: {exc}") from exc
+            if ip_obj is None:
+                try:
+                    _resolve_and_validate_host_ips(
+                        tunnel_host,
+                        self._tunnel_port or 443,
+                        allow_private_mirror=self._allow_private_mirror,
+                    )
+                except socket.gaierror:
+                    # Enterprise proxy environments may isolate local DNS; allow proxy to resolve valid public host.
+                    pass
+            http.client.HTTPConnection.connect(self)
+            self.sock = self._context.wrap_socket(self.sock, server_hostname=self._tunnel_host)
+            return
+
+        infos = _resolve_and_validate_host_ips(
+            self.host, self.port, allow_private_mirror=self._allow_private_mirror
+        )
+        last_err = None
+        sock = None
+        for family, socktype, proto, _canon, sockaddr in infos:
+            cand = None
+            try:
+                cand = socket.socket(family, socktype, proto)
+                if self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                    cand.settimeout(self.timeout)
+                if self.source_address:
+                    cand.bind(self.source_address)
+                cand.connect(sockaddr)
+                sock = cand
+                break
+            except OSError as exc:
+                last_err = exc
+                if cand is not None:
+                    try:
+                        cand.close()
+                    except OSError:
+                        pass
+        if sock is None:
+            if last_err is not None:
+                raise last_err
+            raise OSError(f"unable to connect to {self.host}:{self.port}")
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        try:
+            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        except BaseException:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise
+
+
+class _SafeHTTPSHandler(urllib.request.HTTPSHandler):
+    """HTTPSHandler building _SafeHTTPSConnection instances with pinned Anti-SSRF validation."""
+
+    def __init__(self, *, allow_private_mirror=None, context=None, check_hostname=None):
+        self._allow_private_mirror = allow_private_mirror
+        if context is None:
+            context = ssl.create_default_context()
+        super().__init__(context=context, check_hostname=check_hostname)
+
+    def https_open(self, req):
+        allow_pm = (
+            _ALLOW_PRIVATE_MIRROR_CTX.get()
+            if self._allow_private_mirror is None
+            else bool(self._allow_private_mirror)
+        )
+        return self.do_open(
+            lambda host, **kw: _SafeHTTPSConnection(host, allow_private_mirror=allow_pm, **kw),
+            req,
+            context=self._context,
+            check_hostname=self._check_hostname,
+        )
+
+
 class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Refuse every non-HTTPS redirect hop before any plaintext request is sent."""
+    """Refuse every non-HTTPS or Anti-SSRF-violating redirect hop before any request is sent."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         resolved = urllib.parse.urljoin(req.full_url, newurl)
-        if not resolved.startswith("https://"):
-            raise RuntimeError(f"refusing a redirect to a non-HTTPS engine URL: {resolved}")
+        _validate_redirect_url(resolved, allow_private_mirror=_ALLOW_PRIVATE_MIRROR_CTX.get())
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def _engine_http_open(url):
-    if not url.startswith("https://"):
-        raise RuntimeError(f"refusing a non-HTTPS engine URL: {url}")
-    opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler)
+    allow_private = bool(_ALLOW_PRIVATE_MIRROR_CTX.get())
+    _validate_redirect_url(url, allow_private_mirror=allow_private)
+    handlers = []
+    if allow_private:
+        handlers.append(urllib.request.ProxyHandler({}))
+    handlers.append(_HttpsOnlyRedirectHandler)
+    handlers.append(_SafeHTTPSHandler(allow_private_mirror=allow_private))
+    opener = urllib.request.build_opener(*handlers)
     resp = opener.open(url, timeout=_ENGINE_HTTP_TIMEOUT_S)
-    if not resp.geturl().startswith("https://"):
+    try:
+        _validate_redirect_url(resp.geturl(), allow_private_mirror=allow_private)
+    except BaseException:
         resp.close()
-        raise RuntimeError(f"refusing a redirect to a non-HTTPS engine URL: {resp.geturl()}")
+        raise
     return resp
 
 
@@ -1054,19 +2255,70 @@ def _refuse_symlink_dir(path, label):
         raise RuntimeError(f"qf_native: refusing symlinked {label} directory: {path}")
 
 
+def _refuse_symlink_bin_tree(bin_dir):
+    parent = os.path.dirname(os.path.abspath(bin_dir))
+    _refuse_symlink_dir(parent, "engine bin parent")
+    _refuse_symlink_dir(bin_dir, "engine bin")
+
+
+def _atomic_open_flags():
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    flags |= getattr(os, "O_BINARY", 0)
+    return flags
+
+
+def _make_part_path(directory, name):
+    return os.path.join(directory, f".{name}.part-{os.getpid()}-{secrets.token_hex(8)}")
+
+
+def _assert_contained(parent_dir, target_path):
+    if os.path.islink(target_path):
+        raise RuntimeError(f"qf_native: refusing symlinked engine target: {target_path}")
+    real_parent = os.path.realpath(parent_dir)
+    abs_target = os.path.abspath(target_path)
+    real_target_dir = os.path.realpath(os.path.dirname(abs_target))
+    real_target = os.path.join(real_target_dir, os.path.basename(abs_target))
+    try:
+        common = os.path.commonpath([real_parent, real_target])
+    except ValueError as exc:
+        raise RuntimeError(f"qf_native: engine target escapes directory {parent_dir}: {target_path}") from exc
+    if common != real_parent or real_target == real_parent:
+        raise RuntimeError(f"qf_native: engine target escapes directory {parent_dir}: {target_path}")
+
+
 def _engine_fetch_to(url, dest, label):
     import hashlib
     h, done = hashlib.sha256(), 0
-    with _engine_http_open(url) as resp, open(dest, "wb") as f:
-        total = int(resp.headers.get("Content-Length") or 0)
-        for chunk in iter(lambda: resp.read(1 << 20), b""):
-            f.write(chunk)
-            h.update(chunk)
-            done += len(chunk)
-            _engine_status("downloading", f"{label}: {done >> 20} of {total >> 20 if total else '?'} MB")
-        f.flush()
-        os.fsync(f.fileno())
-    _harden_posix_mode(dest, 0o755)
+    fd = os.open(dest, _atomic_open_flags(), 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            fd = None
+            with _engine_http_open(url) as resp:
+                total = int(resp.headers.get("Content-Length") or 0)
+                for chunk in iter(lambda: resp.read(1 << 20), b""):
+                    f.write(chunk)
+                    h.update(chunk)
+                    done += len(chunk)
+                    _engine_status("downloading", f"{label}: {done >> 20} of {total >> 20 if total else '?'} MB")
+            f.flush()
+            os.fsync(f.fileno())
+            if os.name == "posix":
+                try:
+                    os.fchmod(f.fileno(), 0o755)
+                except OSError:
+                    pass
+    except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.remove(dest)
+        except OSError:
+            pass
+        raise
     return h.hexdigest()
 
 
@@ -1165,6 +2417,18 @@ def engine_version_tuple(lib):
     return runtime_ver
 
 
+def options_use_audio_cond_select(opts):
+    """Return True when session options carry any audio condition-selection wire field."""
+    if not isinstance(opts, dict):
+        return False
+    av_conds = opts.get("av_conds")
+    if isinstance(av_conds, (list, tuple)):
+        for cond in av_conds:
+            if isinstance(cond, dict) and cond.get("audio_keep_mask_b64") is not None:
+                return True
+    return False
+
+
 def options_use_cond_select(opts):
     """Return True when session options carry any condition-selection wire field."""
     if not isinstance(opts, dict):
@@ -1174,15 +2438,47 @@ def options_use_cond_select(opts):
     av_conds = opts.get("av_conds")
     if isinstance(av_conds, (list, tuple)):
         for cond in av_conds:
-            if isinstance(cond, dict) and cond.get("keep_mask_b64") is not None:
+            if isinstance(cond, dict) and (
+                cond.get("keep_mask_b64") is not None or cond.get("audio_keep_mask_b64") is not None
+            ):
                 return True
     return False
 
 
-def assert_engine_supports_cond_select(lib, feature="condition selection"):
-    """Fail closed when loaded engine library reports missing/unparseable, legacy *-pc, or < (0, 0, 26) version."""
+def engine_supports_audio_cond_select(lib=None):
+    """Return True iff loaded engine version is >= _MIN_ENGINE_VERSION_AUDIO_COND_SELECT (0.0.27)."""
+    target = _LIB if lib is None else lib
+    ver = engine_version_tuple(target)
+    return bool(
+        ver is not None
+        and ver != _LEGACY_PLACEHOLDER_VERSION
+        and ver >= _MIN_ENGINE_VERSION_AUDIO_COND_SELECT
+    )
+
+
+def engine_supports_dual_xfm(lib=None):
+    """Return True iff loaded engine version is >= _MIN_ENGINE_VERSION_DUAL_XFM (0.0.27)."""
+    target = _LIB if lib is None else lib
+    ver = engine_version_tuple(target)
+    return bool(ver is not None and ver >= _MIN_ENGINE_VERSION_DUAL_XFM)
+
+
+def assert_engine_supports_dual_xfm(lib, feature="dual-transformer weight handoff"):
+    """Fail closed when loaded engine library is older than _MIN_ENGINE_VERSION_DUAL_XFM."""
     ver = engine_version_tuple(lib)
-    min_ver = _MIN_ENGINE_VERSION_COND_SELECT
+    min_ver = _MIN_ENGINE_VERSION_DUAL_XFM
+    min_str = ".".join(str(x) for x in min_ver)
+    if ver is None or ver == _LEGACY_PLACEHOLDER_VERSION or ver < min_ver:
+        ver_str = "unknown" if ver is None else ".".join(str(x) for x in ver)
+        raise RuntimeError(
+            f"QuantFunc PC Engine {ver_str} does not support {feature}; "
+            f"run 'python update.py --engine-only' to upgrade QuantFunc PC Engine to >= {min_str}."
+        )
+
+
+def _assert_min_engine_version(lib, min_ver, feature):
+    """Fail closed when loaded engine library reports missing/unparseable, legacy *-pc, or < min_ver version."""
+    ver = engine_version_tuple(lib)
     min_str = ".".join(str(x) for x in min_ver)
     raw_s = _raw_engine_version_str(lib)
     marker_ver = _normalize_version_tuple(getattr(lib, "_qf_marker_version", None))
@@ -1190,48 +2486,74 @@ def assert_engine_supports_cond_select(lib, feature="condition selection"):
         detail = f"unparseable qf_version={raw_s!r}" if raw_s else "missing or empty qf_version"
         raise RuntimeError(
             f"QuantFunc PC Engine version could not be determined ({detail}) "
-            f"and cannot safely enable {feature}; upgrade QuantFunc PC Engine to >= {min_str}."
+            f"and cannot safely enable {feature}; run 'python update.py --engine-only' to upgrade QuantFunc PC Engine to >= {min_str}."
         )
     if ver == _LEGACY_PLACEHOLDER_VERSION:
         raw_label = repr(raw_s) if raw_s else "'0.0.0'"
         marker_note = f", marker={'.'.join(str(x) for x in marker_ver)}" if marker_ver is not None else ""
         raise RuntimeError(
             f"QuantFunc PC Engine legacy build (qf_version={raw_label}{marker_note}) "
-            f"does not support {feature}; upgrade QuantFunc PC Engine to >= {min_str}."
+            f"does not support {feature}; run 'python update.py --engine-only' to upgrade QuantFunc PC Engine to >= {min_str}."
         )
     if ver < min_ver:
         ver_str = ".".join(str(x) for x in ver)
         raise RuntimeError(
             f"QuantFunc PC Engine {ver_str} does not support {feature}; "
-            f"upgrade QuantFunc PC Engine to >= {min_str}."
+            f"run 'python update.py --engine-only' to upgrade QuantFunc PC Engine to >= {min_str}."
         )
 
 
-def engine_choice(device_idx=0):
-    """(cuda_major, sm) for this machine; raises EngineNotInstallable if unsupported."""
-    torch_major, driver_major = _torch_cuda_major(), _driver_cuda_major()
-    if torch_major is None:
+def assert_engine_supports_cond_select(lib, feature="condition selection"):
+    """Fail closed when loaded engine library reports missing/unparseable, legacy *-pc, or < (0, 0, 26) version."""
+    _assert_min_engine_version(lib, _MIN_ENGINE_VERSION_COND_SELECT, feature)
+
+
+def assert_engine_supports_audio_cond_select(lib, feature="audio condition selection"):
+    """Fail closed when loaded engine library reports missing/unparseable, legacy *-pc, or < (0, 0, 27) version."""
+    _assert_min_engine_version(lib, _MIN_ENGINE_VERSION_AUDIO_COND_SELECT, feature)
+
+
+def engine_choice(device_idx=0, *, cuda_major=None, sm=None):
+    """(cuda_major, sm) for this machine (or explicit overrides); raises EngineNotInstallable if unsupported."""
+    plat = _engine_platform()
+    if plat is None:
         raise EngineNotInstallable(
-            "PyTorch reports no CUDA version (a CPU-only PyTorch?); the QuantFunc engine needs a "
-            "CUDA build of PyTorch; no engine was installed")
-    hosts = _engine_platform()["hosts"]
-    if torch_major not in hosts:
-        raise EngineNotInstallable(
-            f"no QuantFunc engine is published for CUDA {torch_major} "
-            f"(torch CUDA {torch_major}, driver CUDA {driver_major}); published: CUDA {sorted(hosts)}")
-    if driver_major is not None and driver_major < torch_major:
-        raise EngineNotInstallable(
-            f"your NVIDIA driver runs up to CUDA {driver_major}, but torch uses CUDA {torch_major}: "
-            f"update the driver; no engine was installed")
-    sm = _gpu_sm(device_idx)
-    if sm is None:
-        raise EngineNotInstallable("no CUDA GPU is visible to torch; no engine was installed")
-    if sm not in _CONSUMER_SMS:
+            f"QuantFunc engines are published for Linux and Windows only; put the engine library "
+            f"in bin/{_BIN_SUBDIR}/")
+    hosts = plat["hosts"]
+    if cuda_major is not None:
+        major = _normalize_cuda_major(cuda_major)
+        if major not in hosts:
+            raise EngineNotInstallable(
+                f"no QuantFunc engine is published for CUDA {major}; published: CUDA {sorted(hosts)}")
+    else:
+        torch_major, driver_major = _torch_cuda_major(), _driver_cuda_major()
+        if torch_major is None:
+            raise EngineNotInstallable(
+                "PyTorch reports no CUDA version (a CPU-only PyTorch?); the QuantFunc engine needs a "
+                "CUDA build of PyTorch; no engine was installed")
+        if torch_major not in hosts:
+            raise EngineNotInstallable(
+                f"no QuantFunc engine is published for CUDA {torch_major} "
+                f"(torch CUDA {torch_major}, driver CUDA {driver_major}); published: CUDA {sorted(hosts)}")
+        if driver_major is not None and driver_major < torch_major:
+            raise EngineNotInstallable(
+                f"your NVIDIA driver runs up to CUDA {driver_major}, but torch uses CUDA {torch_major}: "
+                f"update the driver; no engine was installed")
+        major = torch_major
+
+    if sm is not None:
+        chosen_sm = _normalize_sm(sm)
+    else:
+        chosen_sm = _gpu_sm(device_idx)
+        if chosen_sm is None:
+            raise EngineNotInstallable("no CUDA GPU is visible to torch; no engine was installed")
+    if chosen_sm not in _CONSUMER_SMS:
         supported = ", ".join(f"{s // 10}.{s % 10}" for s in _CONSUMER_SMS)
         raise EngineNotInstallable(
-            f"no QuantFunc PC Engine is published for this GPU's architecture (SM {sm // 10}.{sm % 10}); "
+            f"no QuantFunc PC Engine is published for this GPU's architecture (SM {chosen_sm // 10}.{chosen_sm % 10}); "
             f"supported consumer GPUs: SM {supported}; no engine was installed")
-    return torch_major, sm
+    return major, chosen_sm
 
 
 def _engine_pick_version(versions, plugin_version, major):
@@ -1251,8 +2573,46 @@ def _engine_pick_version(versions, plugin_version, major):
     return best
 
 
-def _auto_update_enabled():
-    return os.environ.get(_ENV_AUTO_UPDATE, "1").strip().lower() not in ("0", "false", "no", "off")
+def _resolve_engine_sources(*, source="auto", base_url=None, allow_private_mirror=False):
+    """Validate and resolve ordered [(source_name, base_url, use_private)] download sources."""
+    if not isinstance(source, str) or source not in _VALID_ENGINE_SOURCES:
+        raise ValueError(f"unsupported engine source {source!r}; expected one of {_VALID_ENGINE_SOURCES}")
+    env_allow = os.environ.get(_ENV_ALLOW_PRIVATE_MIRROR, "").strip().lower() in _TRUTHY_ENV
+    eff_allow_private = bool(allow_private_mirror or env_allow)
+    raw_base = base_url if base_url is not None else os.environ.get(_ENV_ENGINE_BASE_URL, "").strip() or None
+    if raw_base is not None:
+        clean = validate_https_url(raw_base, allow_private_mirror=eff_allow_private)
+        return [("custom", clean, eff_allow_private)]
+    if _ENGINE_BASE_URL != _ENGINE_SOURCES["modelscope"] and source in ("auto", "modelscope"):
+        clean = validate_https_url(_ENGINE_BASE_URL, allow_private_mirror=eff_allow_private)
+        return [("custom", clean, eff_allow_private)]
+    if source == "auto":
+        return [
+            ("modelscope", _ENGINE_SOURCES["modelscope"], False),
+            ("github", _ENGINE_SOURCES["github"], False),
+        ]
+    return [(source, _ENGINE_SOURCES[source], False)]
+
+
+def _validate_install_args(*, device_idx=None, cuda_major=None, sm=None, version=None,
+                           source="auto", base_url=None, allow_private_mirror=False):
+    """Zero-side-effect preflight validation of all installer/checker arguments before any FS/lock/network call."""
+    if device_idx is not None:
+        if isinstance(device_idx, bool) or not isinstance(device_idx, int):
+            raise ValueError(f"device_idx must be a non-negative integer, got {device_idx!r}")
+        if device_idx < 0:
+            raise ValueError(f"device_idx must be >= 0, got {device_idx!r}")
+    norm_cuda = _normalize_cuda_major(cuda_major) if cuda_major is not None else None
+    norm_sm = _normalize_sm(sm) if sm is not None else None
+    norm_ver = None
+    if version is not None:
+        if not isinstance(version, str) or not _ENGINE_VERSION_RE.fullmatch(version.strip()):
+            raise ValueError(f"invalid engine version {version!r}; expected X.Y.Z")
+        norm_ver = version.strip()
+    sources = _resolve_engine_sources(
+        source=source, base_url=base_url, allow_private_mirror=allow_private_mirror
+    )
+    return norm_cuda, norm_sm, norm_ver, sources
 
 
 def _engine_local_choice():
@@ -1310,10 +2670,11 @@ def _markers():
     return [(os.path.join(d, n), m) for n in names for m in (_read_marker(os.path.join(d, n)),) if m]
 
 
-def _installed_pair(device_id=None):
+def _installed_pair(device_id=None, *, cuda_major=None, sm=None):
     dev = _ENGINE_DEVICE if device_id is None else int(device_id)
-    major, sm = _torch_cuda_major(), _gpu_sm(dev)
-    mine = [(p, m) for p, m in _markers() if m["cuda"] == major and sm in m["sms"]]
+    major = _normalize_cuda_major(cuda_major) if cuda_major is not None else _torch_cuda_major()
+    chosen_sm = _normalize_sm(sm) if sm is not None else _gpu_sm(dev)
+    mine = [(p, m) for p, m in _markers() if m["cuda"] == major and chosen_sm in m["sms"]]
     return max(mine, key=lambda pm: _version_key(pm[1]["version"])) if mine else (None, None)
 
 
@@ -1375,11 +2736,12 @@ def _resolve_kernel_for_set(version, gpu_set, sm, major, hashes):
         f"the {version} manifest has no per-SM CUDA kernel plugin for {gpu_set} (SM {sm}, CUDA {major})")
 
 
-def _engine_sets(version, hashes):
+def _engine_sets(version, hashes, *, base_url=None):
     if "sets.json" not in hashes:
         raise RuntimeError(f"the {version} release publishes no sets.json, so its GPU classes are unknown; no engine "
                            f"was installed")
-    raw = _engine_http_get(f"{_ENGINE_BASE_URL}/{version}/{_BIN_SUBDIR}/sets.json")
+    eff_base = base_url or _ENGINE_BASE_URL
+    raw = _engine_http_get(f"{eff_base}/{version}/{_BIN_SUBDIR}/sets.json")
     import hashlib
     if hashlib.sha256(raw).hexdigest() != hashes["sets.json"]:
         raise RuntimeError(f"the {version} sets.json does not match its published SHA-256")
@@ -1400,7 +2762,8 @@ def _engine_sets(version, hashes):
     return consumer
 
 
-def _install_addons(pair, version, info_entry, gpu_set, major, hashes):
+def _install_addons(pair, version, info_entry, gpu_set, major, hashes, *, base_url=None):
+    eff_base = base_url or _ENGINE_BASE_URL
     names = info_entry.get("addons-12" if major == 12 else "addons")
     plat = _engine_platform()
     reserved = set(plat["hosts"].values()) if plat else set()
@@ -1409,14 +2772,17 @@ def _install_addons(pair, version, info_entry, gpu_set, major, hashes):
         if not (isinstance(name, str) and _ENGINE_ADDON_RE.fullmatch(name)) or name in reserved or kpat.fullmatch(name):
             continue
         key = _manifest_key(gpu_set, name)
-        want, dest, part = hashes.get(key), os.path.join(pair, name), os.path.join(pair, f".{name}.part")
+        want = hashes.get(key)
+        dest = os.path.join(pair, name)
         if want is None:
             continue
+        part = _make_part_path(pair, name)
         try:
+            _assert_contained(pair, dest)
             if not os.path.islink(dest) and os.path.isfile(dest) and _sha256_of(dest) == want:
                 _harden_posix_mode(dest, 0o755)
                 continue
-            if _engine_fetch_to(f"{_ENGINE_BASE_URL}/{version}/{_BIN_SUBDIR}/{key}", part,
+            if _engine_fetch_to(f"{eff_base}/{version}/{_BIN_SUBDIR}/{key}", part,
                                 f"engine {version}: {name}") != want:
                 raise RuntimeError(f"{key} does not match its published SHA-256")
             _harden_posix_mode(part, 0o755)
@@ -1431,50 +2797,209 @@ def _install_addons(pair, version, info_entry, gpu_set, major, hashes):
 
 
 def _engine_write_file(path, data):
-    tmp = f"{path}.part-{os.getpid()}"
-    with open(tmp, "wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    _harden_posix_mode(tmp, 0o644)
-    os.replace(tmp, path)
+    parent = os.path.dirname(os.path.abspath(path))
+    _assert_contained(parent, path)
+    tmp = _make_part_path(parent, os.path.basename(path))
+    fd = os.open(tmp, _atomic_open_flags(), 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            fd = None
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+            if os.name == "posix":
+                try:
+                    os.fchmod(f.fileno(), 0o644)
+                except OSError:
+                    pass
+        os.replace(tmp, path)
+    except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
-def install_engine(device_idx=None):
+def _read_plugin_version(bin_dir):
+    try:
+        with open(os.path.join(bin_dir, _ENGINE_PLUGIN_VERSION_FILE), encoding="utf-8") as f:
+            plugin_version = str(json.load(f)["comfy"])
+    except (OSError, ValueError, KeyError) as e:
+        raise RuntimeError(f"cannot read this plugin's version from bin/{_BIN_SUBDIR}/{_ENGINE_PLUGIN_VERSION_FILE}: {e}")
+    if not _ENGINE_VERSION_RE.fullmatch(plugin_version):
+        raise RuntimeError(f"malformed plugin version {plugin_version!r}")
+    return plugin_version
+
+
+def _select_release_version(versions, plugin_version, major, requested_version=None):
+    if requested_version is not None:
+        if not isinstance(versions, dict):
+            raise EngineNotInstallable(f"release index is missing version {requested_version!r}")
+        entry = versions.get(requested_version)
+        if not (isinstance(entry, dict) and entry.get("kernel_so")):
+            raise EngineNotInstallable(
+                f"requested QuantFunc engine version {requested_version!r} is not published for this platform"
+            )
+        suffix = "-12" if major == 12 else ""
+        req = entry.get("comfy" + suffix, entry.get("comfy"))
+        if not (isinstance(req, str) and _ENGINE_VERSION_RE.fullmatch(req)):
+            raise EngineNotInstallable(
+                f"requested QuantFunc engine version {requested_version!r} has malformed plugin requirement"
+            )
+        if _version_key(req) > _version_key(plugin_version):
+            raise EngineNotInstallable(
+                f"requested QuantFunc engine version {requested_version} requires plugin >= {req} "
+                f"(installed plugin: {plugin_version})"
+            )
+        return requested_version
+    version = _engine_pick_version(versions, plugin_version, major)
+    if version is None:
+        raise EngineNotInstallable(
+            f"no published engine with the per-architecture layout is compatible with this plugin "
+            f"({plugin_version}, CUDA {major})")
+    return version
+
+
+def _is_transport_error(exc):
+    return isinstance(exc, (OSError, TimeoutError, urllib.error.URLError, urllib.error.HTTPError))
+
+
+def check_engine_update(
+    device_idx=None,
+    *,
+    version=None,
+    source="auto",
+    base_url=None,
+    allow_private_mirror=False,
+    cuda_major=None,
+    sm=None,
+):
+    """Read-only check comparing installed engine version against published metadata (zero disk writes)."""
+    norm_cuda, norm_sm, norm_ver, sources = _validate_install_args(
+        device_idx=device_idx,
+        cuda_major=cuda_major,
+        sm=sm,
+        version=version,
+        source=source,
+        base_url=base_url,
+        allow_private_mirror=allow_private_mirror,
+    )
+    why = _engine_local_choice()
+    if why:
+        return {
+            "status": "local",
+            "installed_version": None,
+            "latest_version": None,
+            "update_available": False,
+            "gpu_set": None,
+            "cuda_major": norm_cuda,
+            "detail": why,
+        }
+    plat = _engine_platform()
+    if plat is None:
+        raise EngineNotInstallable(
+            f"QuantFunc engines are published for Linux and Windows only; put the engine library "
+            f"in bin/{_BIN_SUBDIR}/")
+    if platform.machine() not in plat["arches"]:
+        raise EngineNotInstallable(
+            f"QuantFunc engines are published for {'/'.join(plat['arches'])} only, and this "
+            f"machine is {platform.machine() or 'unknown'}")
+    bin_dir = _engine_bin_dir()
+    _refuse_symlink_bin_tree(bin_dir)
+    dev = _ENGINE_DEVICE if device_idx is None else int(device_idx)
+    major, chosen_sm = engine_choice(dev, cuda_major=norm_cuda, sm=norm_sm)
+    plugin_version = _read_plugin_version(bin_dir)
+    _, installed_marker = _installed_pair(dev, cuda_major=major, sm=chosen_sm)
+    installed_ver = installed_marker["version"] if isinstance(installed_marker, dict) else None
+    installed_intact = bool(installed_marker and _pair_intact(installed_marker))
+
+    last_transport = None
+    for idx, (src_name, src_url, use_private) in enumerate(sources):
+        try:
+            with _private_mirror_scope(use_private):
+                versions = json.loads(_engine_http_get(f"{src_url}/version.json")).get(plat["key"])
+                target_ver = _select_release_version(versions, plugin_version, major, requested_version=norm_ver)
+                manifest = json.loads(_engine_http_get(f"{src_url}/{target_ver}/verify.json"))
+                if not (isinstance(manifest, dict) and isinstance(manifest.get("schema"), int)
+                        and 1 <= manifest["schema"] <= _ENGINE_VERIFY_SCHEMA_MAX
+                        and isinstance(manifest.get(plat["key"]), dict)):
+                    raise RuntimeError(f"the {target_ver} verify.json is not a manifest this plugin understands")
+                hashes = manifest[plat["key"]]
+                sets = _engine_sets(target_ver, hashes, base_url=src_url)
+        except Exception as exc:  # noqa: BLE001
+            if _is_transport_error(exc) and idx + 1 < len(sources):
+                last_transport = exc
+                continue
+            raise
+        gpu_set = next((k for k, sms in sets.items() if chosen_sm in sms), None)
+        if gpu_set is None:
+            published = ", ".join(f"{s // 10}.{s % 10}" for s in sorted({s for v in sets.values() for s in v}))
+            raise EngineNotInstallable(
+                f"no QuantFunc engine is published for this GPU's architecture (SM {chosen_sm // 10}.{chosen_sm % 10}); "
+                f"the {target_ver} release has kernels for SM {published}")
+        if installed_ver is None or not installed_intact:
+            update_avail = True
+            status = "update_available"
+            detail = (
+                f"Engine {target_ver} available for {gpu_set} (CUDA {major}); "
+                f"{'installed build is corrupted' if installed_ver else 'no engine currently installed'}"
+            )
+        elif _version_key(installed_ver) != _version_key(target_ver):
+            update_avail = True
+            status = "update_available"
+            detail = f"Update available: {installed_ver} -> {target_ver} ({gpu_set}, CUDA {major})"
+        else:
+            update_avail = False
+            status = "up_to_date"
+            detail = f"Engine {installed_ver} is up to date ({gpu_set}, CUDA {major})"
+        return {
+            "status": status,
+            "installed_version": installed_ver,
+            "latest_version": target_ver,
+            "update_available": update_avail,
+            "gpu_set": gpu_set,
+            "cuda_major": major,
+            "sm": chosen_sm,
+            "source": src_name,
+            "plugin_version": plugin_version,
+            "detail": detail,
+        }
+    if last_transport is not None:
+        raise last_transport
+    raise RuntimeError("no engine sources configured")
+
+
+def install_engine(
+    device_idx=None,
+    *,
+    force=False,
+    version=None,
+    source="auto",
+    base_url=None,
+    allow_private_mirror=False,
+    cuda_major=None,
+    sm=None,
+):
     """Fetch, SHA-256 verify, and atomically install the consumer per-SM engine pair."""
+    norm_cuda, norm_sm, norm_ver, sources = _validate_install_args(
+        device_idx=device_idx,
+        cuda_major=cuda_major,
+        sm=sm,
+        version=version,
+        source=source,
+        base_url=base_url,
+        allow_private_mirror=allow_private_mirror,
+    )
     why = _engine_local_choice()
     if why:
         _engine_status("local", why)
         say(f"[qf_native] QuantFunc engine install skipped: {why}", flush=True)
-        return None
-    if not _auto_update_enabled():
-        bin_dir = _engine_bin_dir()
-        if os.path.islink(bin_dir):
-            detail = f"refusing symlinked engine bin directory while {_ENV_AUTO_UPDATE} disabled updates"
-            _engine_status("offline_corrupt", detail)
-            say(f"[qf_native] QuantFunc engine auto-update skipped: {detail}", flush=True)
-            return None
-        kept = _installed_pair(device_id=device_idx)[1]
-        if kept is None:
-            detail = f"{_ENV_AUTO_UPDATE} disabled automatic engine install/update (no engine installed)"
-            _engine_status("offline_missing", detail)
-            say(f"[qf_native] QuantFunc engine auto-update skipped: {detail}", flush=True)
-            return None
-        pair = os.path.join(bin_dir, _pair_dir(kept))
-        if os.path.islink(pair) or not _pair_intact(kept):
-            detail = (
-                f"installed engine {kept['version']} failed integrity/symlink check "
-                f"while {_ENV_AUTO_UPDATE} disabled updates"
-            )
-            _engine_status("offline_corrupt", detail)
-            say(f"[qf_native] QuantFunc engine auto-update skipped: {detail}", flush=True)
-            return None
-        detail = (
-            f"{_ENV_AUTO_UPDATE} disabled automatic engine updates "
-            f"(using installed engine {kept['version']})"
-        )
-        _engine_status("offline", detail)
-        say(f"[qf_native] QuantFunc engine auto-update skipped: {detail}", flush=True)
         return None
     plat = _engine_platform()
     if plat is None:
@@ -1490,11 +3015,32 @@ def install_engine(device_idx=None):
             f"QuantFunc engines are published for {'/'.join(plat['arches'])} only, and this "
             f"machine is {platform.machine() or 'unknown'}; no engine was installed")
     bin_dir = _engine_bin_dir()
-    _refuse_symlink_dir(bin_dir, "engine bin")
+    _refuse_symlink_bin_tree(bin_dir)
     os.makedirs(bin_dir, exist_ok=True)
     _harden_posix_mode(bin_dir, 0o755)
+    dev = _ENGINE_DEVICE if device_idx is None else int(device_idx)
     with _install_lock(os.path.join(bin_dir, _ENGINE_INSTALL_LOCKFILE)):
-        return _install_pair(bin_dir, _ENGINE_DEVICE if device_idx is None else int(device_idx))
+        last_transport = None
+        for idx, (_src_name, src_url, use_private) in enumerate(sources):
+            try:
+                with _private_mirror_scope(use_private):
+                    return _install_pair(
+                        bin_dir,
+                        dev,
+                        force=bool(force),
+                        requested_version=norm_ver,
+                        base_url=src_url,
+                        cuda_major=norm_cuda,
+                        sm=norm_sm,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                if _is_transport_error(exc) and not isinstance(exc, PermissionError) and idx + 1 < len(sources):
+                    last_transport = exc
+                    continue
+                raise
+        if last_transport is not None:
+            raise last_transport
+        return None
 
 
 @contextlib.contextmanager
@@ -1523,40 +3069,40 @@ def _install_lock(path):
             yield
 
 
-def _install_pair(bin_dir, device_idx):
+def _install_pair(
+    bin_dir,
+    device_idx,
+    *,
+    force=False,
+    requested_version=None,
+    base_url=None,
+    cuda_major=None,
+    sm=None,
+):
     _engine_status("checking")
-    major, sm = engine_choice(device_idx)
-    try:
-        with open(os.path.join(bin_dir, _ENGINE_PLUGIN_VERSION_FILE), encoding="utf-8") as f:
-            plugin_version = str(json.load(f)["comfy"])
-    except (OSError, ValueError, KeyError) as e:
-        raise RuntimeError(f"cannot read this plugin's version from bin/{_BIN_SUBDIR}/{_ENGINE_PLUGIN_VERSION_FILE}: {e}")
-    if not _ENGINE_VERSION_RE.fullmatch(plugin_version):
-        raise RuntimeError(f"malformed plugin version {plugin_version!r}")
+    eff_base = base_url or _ENGINE_BASE_URL
+    major, chosen_sm = engine_choice(device_idx, cuda_major=cuda_major, sm=sm)
+    plugin_version = _read_plugin_version(bin_dir)
     plat = _engine_platform()
-    versions = json.loads(_engine_http_get(f"{_ENGINE_BASE_URL}/version.json")).get(plat["key"])
-    version = _engine_pick_version(versions, plugin_version, major)
-    if version is None:
-        raise EngineNotInstallable(
-            f"no published engine with the per-architecture layout is compatible with this plugin "
-            f"({plugin_version}, CUDA {major})")
-    manifest = json.loads(_engine_http_get(f"{_ENGINE_BASE_URL}/{version}/verify.json"))
+    versions = json.loads(_engine_http_get(f"{eff_base}/version.json")).get(plat["key"])
+    version = _select_release_version(versions, plugin_version, major, requested_version=requested_version)
+    manifest = json.loads(_engine_http_get(f"{eff_base}/{version}/verify.json"))
     if not (isinstance(manifest, dict) and isinstance(manifest.get("schema"), int)
             and 1 <= manifest["schema"] <= _ENGINE_VERIFY_SCHEMA_MAX and isinstance(manifest.get(plat["key"]), dict)):
         raise RuntimeError(f"the {version} verify.json is not a manifest this plugin understands")
     hashes = manifest[plat["key"]]
-    sets = _engine_sets(version, hashes)
-    gpu_set = next((k for k, sms in sets.items() if sm in sms), None)
+    sets = _engine_sets(version, hashes, base_url=eff_base)
+    gpu_set = next((k for k, sms in sets.items() if chosen_sm in sms), None)
     if gpu_set is None:
         published = ", ".join(f"{s // 10}.{s % 10}" for s in sorted({s for v in sets.values() for s in v}))
         raise EngineNotInstallable(
-            f"no QuantFunc engine is published for this GPU's architecture (SM {sm // 10}.{sm % 10}); "
+            f"no QuantFunc engine is published for this GPU's architecture (SM {chosen_sm // 10}.{chosen_sm % 10}); "
             f"the {version} release has kernels for SM {published}; no engine was installed")
     host = plat["hosts"][major]
     marker = os.path.join(bin_dir, f".engine-{gpu_set}-cu{major}.json")
     have = _read_marker(marker)
     known_bad = None
-    if have and have["version"] == version:
+    if have and have["version"] == version and not force:
         if all(hashes.get(_manifest_key(gpu_set, n, major, hashes)) == h for n, h in have["sha256"].items()):
             pair_have = os.path.join(bin_dir, _pair_dir(have))
             _refuse_symlink_dir(pair_have, "engine pair")
@@ -1566,19 +3112,19 @@ def _install_pair(bin_dir, device_idx):
                     _harden_posix_mode(os.path.join(pair_have, n), 0o755)
                 _harden_posix_mode(marker, 0o644)
                 _claim(bin_dir, marker, sets[gpu_set])
-                _install_addons(pair_have, version, versions[version], gpu_set, major, hashes)
+                _install_addons(pair_have, version, versions[version], gpu_set, major, hashes, base_url=eff_base)
                 _cleanup_stale(pair_have)
                 _engine_status("installed", f"engine {version} ({gpu_set}, CUDA {major})")
                 return have
         known_bad, have = version, None
-    kernel = _resolve_kernel_for_set(version, gpu_set, sm, major, hashes) if plat["kernel"] else None
+    kernel = _resolve_kernel_for_set(version, gpu_set, chosen_sm, major, hashes) if plat["kernel"] else None
     pair = os.path.join(bin_dir, f"{version}-{gpu_set}-cu{major}")
     _refuse_symlink_dir(pair, "engine pair")
     os.makedirs(pair, exist_ok=True)
     _harden_posix_mode(pair, 0o755)
     _cleanup_stale(pair)
     order = ([kernel] if kernel else []) + [host]
-    got, parts, backups, stales, replaced = {}, [], {}, {}, []
+    got, parts, part_map, backups, stales, replaced = {}, [], {}, {}, {}, []
     m = {"version": version, "set": gpu_set, "cuda": major, "sms": sets[gpu_set], "host": host, "kernel": kernel,
          "sha256": got}
     rollback_failed = False
@@ -1587,10 +3133,11 @@ def _install_pair(bin_dir, device_idx):
             key = _manifest_key(gpu_set, name, major, hashes)
             if not _ENGINE_SHA256_RE.fullmatch(str(hashes.get(key, ""))):
                 raise RuntimeError(f"the {version} manifest has no SHA-256 for {key}")
-            part_path = os.path.join(pair, f".{name}.part")
+            part_path = _make_part_path(pair, name)
             parts.append(part_path)
+            part_map[name] = part_path
             got[name] = _engine_fetch_to(
-                f"{_ENGINE_BASE_URL}/{version}/{_BIN_SUBDIR}/{key}", part_path, f"engine {version}: {name}")
+                f"{eff_base}/{version}/{_BIN_SUBDIR}/{key}", part_path, f"engine {version}: {name}")
             if got[name] != hashes[key]:
                 raise RuntimeError(f"{key} does not match its published SHA-256 (download corrupt or tampered)")
             _harden_posix_mode(part_path, 0o755)
@@ -1614,14 +3161,16 @@ def _install_pair(bin_dir, device_idx):
                         f"{ids[1]}); nothing was installed")
         for n in order:
             dst = os.path.join(pair, n)
+            _assert_contained(pair, dst)
             if os.path.exists(dst):
-                bak = os.path.join(pair, f".{n}.bak-{os.getpid()}")
+                bak = os.path.join(pair, f".{n}.bak-{os.getpid()}-{secrets.token_hex(8)}")
                 shutil.copy2(dst, bak)
                 _harden_posix_mode(bak, 0o755)
                 backups[n] = bak
         for n in order:
-            part_path = os.path.join(pair, f".{n}.part")
+            part_path = part_map[n]
             dst = os.path.join(pair, n)
+            _assert_contained(pair, dst)
             _harden_posix_mode(part_path, 0o755)
             try:
                 os.replace(part_path, dst)
@@ -1634,7 +3183,7 @@ def _install_pair(bin_dir, device_idx):
                 stales[n] = stale
                 replaced.append(n)
                 os.replace(part_path, dst)
-        _install_addons(pair, version, versions[version], gpu_set, major, hashes)
+        _install_addons(pair, version, versions[version], gpu_set, major, hashes, base_url=eff_base)
         _claim(bin_dir, marker, sets[gpu_set], chosen=m)
     except Exception as e:
         for n in reversed(replaced):
@@ -1662,6 +3211,11 @@ def _install_pair(bin_dir, device_idx):
             raise RuntimeError(
                 f"the installed engine {version} update failed ({type(e).__name__}: {e}) and "
                 f"rollback failed; stale marker removed so mismatched libraries will not load") from e
+        if isinstance(e, PermissionError):
+            raise PermissionError(
+                f"engine files are locked by another process ({e}); "
+                f"Close ComfyUI completely and re-run: python update.py --engine-only"
+            ) from e
         if known_bad:
             raise RuntimeError(
                 f"the installed engine {known_bad} no longer matches its published SHA-256 and the "
@@ -1697,58 +3251,19 @@ def _cleanup_stale(pair_dir):
 
 def _engine_load_failed(so_path, err):
     detail = str(err)[:400]
-    mpath, m = _marker_of(so_path)
+    _mpath, m = _marker_of(so_path)
     if not m:
         return f"the engine library failed to load: {detail}"
-    if not _auto_update_enabled():
-        _engine_status("failed", f"engine {m['version']} failed to load while {_ENV_AUTO_UPDATE} disabled updates")
-        return (f"the engine library {m['version']} failed to load: {detail}. "
-                f"Automatic re-download is disabled by {_ENV_AUTO_UPDATE}.")
-    flag = os.path.join(os.path.dirname(mpath), _pair_dir(m), _ENGINE_REINSTALLED)
-    if os.path.exists(flag):
-        return (f"the engine library {m['version']} failed to load again after one re-download: {detail}. "
-                f"It is not re-downloaded again for this release: check the NVIDIA driver and the GPU.")
-    _engine_write_file(flag, m["version"].encode("utf-8"))
-    try:
-        os.remove(mpath)
-    except OSError:
-        pass
-    start_engine_install()
-    return (f"the engine library {m['version']} failed to load: {detail}. It is being re-downloaded once; "
-            f"queue the prompt again when the console says the engine is installed.")
+    _engine_status("failed", f"engine {m['version']} failed to load")
+    return (
+        f"the engine library {m['version']} failed to load: {detail}. "
+        f"Check the NVIDIA driver and GPU, or run 'python update.py --engine-only --force' to reinstall the engine."
+    )
 
 
 def _engine_load_ok(so_path):
-    mpath, m = _marker_of(so_path)
-    if m:
-        try:
-            os.remove(os.path.join(os.path.dirname(mpath), _pair_dir(m), _ENGINE_REINSTALLED))
-        except OSError:
-            pass
-
-
-def start_engine_install(device_idx=None):
-    """Run install_engine() on a daemon thread at plugin import."""
-    global _ENGINE_DEVICE
-    if device_idx is not None:
-        _ENGINE_DEVICE = int(device_idx)
-
-    def _run():
-        try:
-            install_engine()
-        except EngineNotInstallable as e:
-            _engine_status("unavailable", str(e))
-            say(f"[qf_native] QuantFunc engine not installed: {e}", flush=True)
-        except Exception as e:  # noqa: BLE001
-            kept = _installed_pair()[1]
-            _engine_status("offline" if kept else "failed", f"{type(e).__name__}: {e}")
-            say(f"[qf_native] QuantFunc engine update failed ({type(e).__name__}: {e}); "
-                f"{'the installed engine ' + kept['version'] + ' stays in use' if kept else 'no engine is installed'}",
-                flush=True)
-
-    t = threading.Thread(target=_run, name="qf-engine-install", daemon=True)
-    t.start()
-    return t
+    """Compatibility no-op retained for load_lib() callers after removing automatic reinstall."""
+    _ = so_path
 
 
 def _local_host_names(plat):
@@ -1777,7 +3292,7 @@ def has_ready_so(device_id=None):
         if local or plat is None:
             names = _local_host_names(plat)
             return any(os.path.isfile(os.path.join(d, name)) for name in names for d in (bin_dir, pkg))
-        if os.path.islink(bin_dir):
+        if os.path.islink(os.path.dirname(os.path.abspath(bin_dir))) or os.path.islink(bin_dir):
             return False
         _, m = _installed_pair(device_id=device_id)
         if not m:
@@ -1791,7 +3306,7 @@ def has_ready_so(device_id=None):
 
 
 def resolve_so_path():
-    """Resolve the engine library path without any workflow-serializable input."""
+    """Resolve the engine library path offline without any automatic network downloads."""
     pkg = os.path.dirname(os.path.abspath(__file__))
     bin_dir = _engine_bin_dir()
     override = os.environ.get(_ENV_SO_OVERRIDE, "").strip()
@@ -1814,7 +3329,7 @@ def resolve_so_path():
             + (f"bin/{_BIN_SUBDIR}/{_ENGINE_LOCAL_BUILD_LOCK} marks a local build, but "
                f"{missing} is not there" if local else
                f"put {_LIB_BASENAME} in the package bin/{_BIN_SUBDIR}/, or set {_ENV_SO_OVERRIDE}=<abs path>"))
-    _refuse_symlink_dir(bin_dir, "engine bin")
+    _refuse_symlink_bin_tree(bin_dir)
     mpath, m = _installed_pair()
     if m:
         pair = os.path.join(bin_dir, _pair_dir(m))
@@ -1829,29 +3344,23 @@ def resolve_so_path():
             os.remove(mpath)
         except OSError:
             pass
-        if _auto_update_enabled():
-            start_engine_install()
-            raise RuntimeError(
-                f"qf_native: the installed QuantFunc engine {m['version']} does not match the SHA-256 "
-                f"recorded when it was installed (a file changed on disk), so it is NOT loaded. It is being "
-                f"re-downloaded: queue the prompt again when the console says the engine is installed.")
         _engine_status(
             "offline_corrupt",
-            f"installed engine {m['version']} integrity check failed while {_ENV_AUTO_UPDATE}=0",
+            f"installed engine {m['version']} integrity check failed",
         )
         raise RuntimeError(
             f"qf_native: the installed QuantFunc engine {m['version']} does not match the SHA-256 "
             f"recorded when it was installed (a file changed on disk), so it is NOT loaded. "
-            f"Automatic re-download is disabled by {_ENV_AUTO_UPDATE}.")
+            f"Run 'python update.py --engine-only --force' to reinstall it.")
     state, detail = engine_install_status()
     if state in ("checking", "downloading"):
         raise RuntimeError(
             f"qf_native: the QuantFunc engine library is still downloading ({detail}). Queue the prompt "
             f"again when the console says the engine is installed.")
     raise RuntimeError(
-        f"qf_native: no QuantFunc engine is installed for this GPU ({state}: {detail or 'no install attempted'}). "
-        f"The plugin installs it automatically at ComfyUI start unless disabled via {_ENV_AUTO_UPDATE}=0; "
-        f"check the console log for details, or set {_ENV_SO_OVERRIDE}=<abs path> to use a local engine library.")
+        f"qf_native: no QuantFunc engine is installed for this GPU ({state}: {detail or 'not installed'}). "
+        f"Run 'python update.py --engine-only' from the ComfyUI-QuantFunc directory to install it, "
+        f"or set {_ENV_SO_OVERRIDE}=<abs path> to use a local engine library.")
 
 
 # ── Pure-stdlib ELF / PE readers & zero-CUDA-host toolchain guard ────────────
@@ -2077,7 +3586,7 @@ def assert_toolchain_compatible(so_path):
             f"qf_native: REFUSING to load - missing consumer CUDA kernel plugin "
             f"({want_name}) beside {so_path}. Place the plugin for your "
             f"GPU architecture (SM 7.5/8.6/8.9/12.0) and torch CUDA {torch_major or 'none / CPU-only'} in "
-            f"that folder, restart ComfyUI to auto-install, or set {_ENV_ALLOW_UNVERIFIED_TOOLCHAIN}=1.")
+            f"that folder, run 'python update.py --engine-only' to install, or set {_ENV_ALLOW_UNVERIFIED_TOOLCHAIN}=1.")
     so_major = _so_cuda_major(target_bin)
     if torch_major is None or so_major is None:
         raise RuntimeError(
@@ -2496,7 +4005,10 @@ class QFEngineHandle:
                         f"QuantFunc set_loras: invalid LoRA scope {scope!r} "
                         f"(expected one of {sorted(_VALID_LORA_SCOPES)})"
                     )
-                if eng_ver is None or eng_ver < _MIN_ENGINE_VERSION_COND_SELECT:
+                if scope == "ref_audio_only":
+                    assert_engine_supports_audio_cond_select(self.lib, f"LoRA scope={scope!r}")
+                    item["scope"] = scope
+                elif eng_ver is None or eng_ver < _MIN_ENGINE_VERSION_COND_SELECT:
                     if scope not in ("auto", "all"):
                         assert_engine_supports_cond_select(self.lib, f"LoRA scope={scope!r}")
                 else:
@@ -2983,6 +4495,82 @@ class QFVaeEngineHandle:
                 raise oom_cls(msg)
             raise RuntimeError(msg)
         raise RuntimeError(f"qf_vae_decode failed (status {st}): {detail}")
+
+    def decode_batch(self, params):
+        if self.vae is None:
+            raise RuntimeError("qf_native VAE: no live qf_vae_t handle")
+        fn = getattr(self.lib, "qf_vae_decode_batch", None)
+        if not callable(fn):
+            raise QFVaeUnsupportedError("Loaded QuantFunc engine library lacks qf_vae_decode_batch")
+        st = fn(self.vae, ctypes.byref(params))
+        if st == QF_OK:
+            return
+        detail = last_err(self.lib)
+        if st == QF_ERR_UNSUPPORTED:
+            raise QFVaeUnsupportedError(f"qf_vae_decode_batch unsupported: {detail}")
+        if st == QF_ERR_OOM:
+            try:
+                import torch  # noqa: PLC0415
+                oom_cls = getattr(torch.cuda, "OutOfMemoryError", None) or getattr(torch, "OutOfMemoryError", None)
+            except Exception:  # noqa: BLE001
+                oom_cls = None
+            msg = f"QuantFunc native VAE batch decode out of memory (QF_ERR_OOM): {detail}"
+            if oom_cls is not None:
+                raise oom_cls(msg)
+            raise RuntimeError(msg)
+        raise RuntimeError(f"qf_vae_decode_batch failed (status {st}): {detail}")
+
+    def has_encoder(self):
+        if self.vae is None or not has_native_vae_encode_api(self.lib):
+            return False
+        out = ctypes.c_int32(0)
+        st = self.lib.qf_vae_has_encoder(self.vae, ctypes.byref(out))
+        if st != QF_OK:
+            raise RuntimeError(f"qf_vae_has_encoder failed (status {st}): {last_err(self.lib)}")
+        return bool(out.value)
+
+    def query_encode_output_shape(self, params):
+        if self.vae is None:
+            raise RuntimeError("qf_native VAE: no live qf_vae_t handle")
+        if not has_native_vae_encode_api(self.lib):
+            raise QFVaeUnsupportedError(
+                "Loaded QuantFunc engine library does not expose qf_vae_encode* C-API symbols"
+            )
+        out_dims = (ctypes.c_int32 * 5)()
+        out_bytes = ctypes.c_uint64(0)
+        st = self.lib.qf_vae_query_encode_output_shape(
+            self.vae, ctypes.byref(params), out_dims, ctypes.byref(out_bytes)
+        )
+        if st == QF_ERR_UNSUPPORTED:
+            raise QFVaeUnsupportedError(f"qf_vae_query_encode_output_shape unsupported: {last_err(self.lib)}")
+        if st != QF_OK:
+            raise RuntimeError(f"qf_vae_query_encode_output_shape failed (status {st}): {last_err(self.lib)}")
+        return tuple(int(d) for d in out_dims), int(out_bytes.value)
+
+    def encode(self, params):
+        if self.vae is None:
+            raise RuntimeError("qf_native VAE: no live qf_vae_t handle")
+        if not has_native_vae_encode_api(self.lib):
+            raise QFVaeUnsupportedError(
+                "Loaded QuantFunc engine library does not expose qf_vae_encode* C-API symbols"
+            )
+        st = self.lib.qf_vae_encode(self.vae, ctypes.byref(params))
+        if st == QF_OK:
+            return
+        detail = last_err(self.lib)
+        if st == QF_ERR_UNSUPPORTED:
+            raise QFVaeUnsupportedError(f"qf_vae_encode unsupported: {detail}")
+        if st == QF_ERR_OOM:
+            try:
+                import torch  # noqa: PLC0415
+                oom_cls = getattr(torch.cuda, "OutOfMemoryError", None) or getattr(torch, "OutOfMemoryError", None)
+            except Exception:  # noqa: BLE001
+                oom_cls = None
+            msg = f"QuantFunc native VAE encode out of memory (QF_ERR_OOM): {detail}"
+            if oom_cls is not None:
+                raise oom_cls(msg)
+            raise RuntimeError(msg)
+        raise RuntimeError(f"qf_vae_encode failed (status {st}): {detail}")
 
     def _destroy_native_unlocked(self):
         vae = getattr(self, "vae", None)

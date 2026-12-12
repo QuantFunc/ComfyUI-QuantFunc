@@ -1,0 +1,502 @@
+{
+  "last_node_id": 12,
+  "last_link_id": 17,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [
+        -440,
+        0
+      ],
+      "size": [
+        500,
+        440
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {},
+      "widgets_values": [
+        "## QuantFunc Z-Image Turbo (Text-to-Image / 8 步极速文生图)\n\n### Usage (English)\n- **QuantFunc Z-Image Loader** (`QuantFuncZImageLoader`) runs Z-Image Turbo or Base (`models/diffusion_models/z_image_turbo_int8_convrot.safetensors`); **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`, `models/vae/ae.safetensors`) accelerates the 16-channel Flux-style VAE.\n- `CLIPLoader` (type `lumina2`, `models/text_encoders/qwen_3_4b.safetensors`), `CLIPTextEncode`, `ConditioningZeroOut`, `EmptySD3LatentImage`, and `KSampler` stay stock ComfyUI.\n- Default settings (Z-Image Turbo): `1024x1024`, `8` steps, `CFG 1.0`, `res_multistep` / `simple` (for Z-Image Base, use `28` steps & `CFG 4.0`).\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`). Switch to `int8` for sharper fine details or `fp16` for full-fidelity attention.\n- **`quality_enhance`**: ON (default) keeps highest rendering fidelity without reloading.\n- **`sparse_attn`**: keep `off` at 1K resolution; switch to `balanced` only for higher resolutions.\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n- **Optional Face / Region Post-Processing:** For dedicated face refinement with optional reference identity anchoring and lossless RGBA alpha pass-through, run the standalone `QuantFunc-FaceRefine-Image.json` workflow on the saved image.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc Z-Image Loader**（`QuantFuncZImageLoader`）运行 Z-Image Turbo 或 Base 主干（`z_image_turbo_int8_convrot.safetensors` 放入 `models/diffusion_models`）；**QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`，`ae.safetensors` 放入 `models/vae`）加速 16 通道 VAE 解码。\n- `CLIPLoader`（类型 `lumina2`，`qwen_3_4b.safetensors`）、`EmptySD3LatentImage` 与 `KSampler` 保持原生节点。\n- 默认参数（Turbo 版）：`1024x1024`、`8` 步、`CFG 1.0`、`res_multistep` / `simple`（Base 版请改 `28` 步与 `CFG 4.0`）。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`）；如需更锐利细节可切换 **`int8`** 或 **`fp16`**。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以获得最佳画质，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**；更高分辨率可按需切换 **`balanced`** 加速。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。\n- **可选人脸 / 区域精修后处理**：如需对生成图像做独立人脸精修（支持可选参考图身份锚定与 RGBA 透明通道无损保留），请直接使用独立后处理工作流 `QuantFunc-FaceRefine-Image.json`。"
+      ],
+      "widgets_values_named": {
+        "text": "## QuantFunc Z-Image Turbo (Text-to-Image / 8 步极速文生图)\n\n### Usage (English)\n- **QuantFunc Z-Image Loader** (`QuantFuncZImageLoader`) runs Z-Image Turbo or Base (`models/diffusion_models/z_image_turbo_int8_convrot.safetensors`); **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`, `models/vae/ae.safetensors`) accelerates the 16-channel Flux-style VAE.\n- `CLIPLoader` (type `lumina2`, `models/text_encoders/qwen_3_4b.safetensors`), `CLIPTextEncode`, `ConditioningZeroOut`, `EmptySD3LatentImage`, and `KSampler` stay stock ComfyUI.\n- Default settings (Z-Image Turbo): `1024x1024`, `8` steps, `CFG 1.0`, `res_multistep` / `simple` (for Z-Image Base, use `28` steps & `CFG 4.0`).\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`). Switch to `int8` for sharper fine details or `fp16` for full-fidelity attention.\n- **`quality_enhance`**: ON (default) keeps highest rendering fidelity without reloading.\n- **`sparse_attn`**: keep `off` at 1K resolution; switch to `balanced` only for higher resolutions.\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n- **Optional Face / Region Post-Processing:** For dedicated face refinement with optional reference identity anchoring and lossless RGBA alpha pass-through, run the standalone `QuantFunc-FaceRefine-Image.json` workflow on the saved image.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc Z-Image Loader**（`QuantFuncZImageLoader`）运行 Z-Image Turbo 或 Base 主干（`z_image_turbo_int8_convrot.safetensors` 放入 `models/diffusion_models`）；**QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`，`ae.safetensors` 放入 `models/vae`）加速 16 通道 VAE 解码。\n- `CLIPLoader`（类型 `lumina2`，`qwen_3_4b.safetensors`）、`EmptySD3LatentImage` 与 `KSampler` 保持原生节点。\n- 默认参数（Turbo 版）：`1024x1024`、`8` 步、`CFG 1.0`、`res_multistep` / `simple`（Base 版请改 `28` 步与 `CFG 4.0`）。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`）；如需更锐利细节可切换 **`int8`** 或 **`fp16`**。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以获得最佳画质，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**；更高分辨率可按需切换 **`balanced`** 加速。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。\n- **可选人脸 / 区域精修后处理**：如需对生成图像做独立人脸精修（支持可选参考图身份锚定与 RGBA 透明通道无损保留），请直接使用独立后处理工作流 `QuantFunc-FaceRefine-Image.json`。"
+      }
+    },
+    {
+      "id": 2,
+      "type": "QuantFuncZImageLoader",
+      "pos": [
+        120,
+        0
+      ],
+      "size": [
+        400,
+        290
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            1
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "qf_layout": 7,
+        "qf_sol_version": 3,
+        "Node name for S&R": "QuantFuncZImageLoader"
+      },
+      "widgets_values": [
+        "z_image_turbo_int8_convrot.safetensors",
+        "z-image",
+        "auto",
+        "off",
+        0.0,
+        0.0,
+        true,
+        false,
+        false
+      ],
+      "widgets_values_named": {
+        "transformer": "z_image_turbo_int8_convrot.safetensors",
+        "model_config": "z-image",
+        "attention_backend": "auto",
+        "sparse_attn": "off",
+        "step_cache": 0.0,
+        "block_cache": 0.0,
+        "quality_enhance": true,
+        "refs_speedup": false,
+        "pinned_memory": false
+      }
+    },
+    {
+      "id": 3,
+      "type": "CLIPLoader",
+      "pos": [
+        120,
+        350
+      ],
+      "size": [
+        400,
+        110
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [
+            2
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPLoader"
+      },
+      "widgets_values": [
+        "qwen_3_4b.safetensors",
+        "lumina2",
+        "default"
+      ],
+      "widgets_values_named": {
+        "clip_name": "qwen_3_4b.safetensors",
+        "type": "lumina2",
+        "device": "default"
+      }
+    },
+    {
+      "id": 4,
+      "type": "QuantFuncFastVAE",
+      "pos": [
+        120,
+        520
+      ],
+      "size": [
+        400,
+        58
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            8
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "QuantFuncFastVAE"
+      },
+      "widgets_values": [
+        "ae.safetensors"
+      ],
+      "widgets_values_named": {
+        "vae_name": "ae.safetensors"
+      }
+    },
+    {
+      "id": 5,
+      "type": "CLIPTextEncode",
+      "pos": [
+        580,
+        0
+      ],
+      "size": [
+        420,
+        170
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 2
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            3,
+            4
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPTextEncode"
+      },
+      "title": "Positive",
+      "widgets_values": [
+        "Close-up portrait of a craftsman shaping wet stoneware clay on a potter wheel in a sunlit studio, rich natural texture, 50mm lens"
+      ],
+      "widgets_values_named": {
+        "text": "Close-up portrait of a craftsman shaping wet stoneware clay on a potter wheel in a sunlit studio, rich natural texture, 50mm lens"
+      }
+    },
+    {
+      "id": 6,
+      "type": "ConditioningZeroOut",
+      "pos": [
+        580,
+        230
+      ],
+      "size": [
+        260,
+        60
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "conditioning",
+          "type": "CONDITIONING",
+          "link": 3
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            5
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "ConditioningZeroOut"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 7,
+      "type": "EmptySD3LatentImage",
+      "pos": [
+        580,
+        350
+      ],
+      "size": [
+        320,
+        120
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            6
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "EmptySD3LatentImage"
+      },
+      "widgets_values": [
+        1024,
+        1024,
+        1
+      ],
+      "widgets_values_named": {
+        "width": 1024,
+        "height": 1024,
+        "batch_size": 1
+      }
+    },
+    {
+      "id": 8,
+      "type": "KSampler",
+      "pos": [
+        1060,
+        0
+      ],
+      "size": [
+        320,
+        270
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 1
+        },
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "link": 4
+        },
+        {
+          "name": "negative",
+          "type": "CONDITIONING",
+          "link": 5
+        },
+        {
+          "name": "latent_image",
+          "type": "LATENT",
+          "link": 6
+        }
+      ],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            7
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "KSampler"
+      },
+      "widgets_values": [
+        0,
+        "randomize",
+        8,
+        1.0,
+        "res_multistep",
+        "simple",
+        1.0
+      ],
+      "widgets_values_named": {
+        "seed": 0,
+        "control_after_generate": "randomize",
+        "steps": 8,
+        "cfg": 1.0,
+        "sampler_name": "res_multistep",
+        "scheduler": "simple",
+        "denoise": 1.0
+      }
+    },
+    {
+      "id": 9,
+      "type": "VAEDecode",
+      "pos": [
+        1430,
+        0
+      ],
+      "size": [
+        220,
+        60
+      ],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 7
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 8
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            17
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAEDecode"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 10,
+      "type": "SaveImage",
+      "pos": [
+        2490,
+        0
+      ],
+      "size": [
+        480,
+        520
+      ],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 17
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveImage"
+      },
+      "widgets_values": [
+        "QuantFunc_ZImage_Turbo_t2i"
+      ],
+      "widgets_values_named": {
+        "filename_prefix": "QuantFunc_ZImage_Turbo_t2i"
+      }
+    }
+  ],
+  "links": [
+    [
+      1,
+      2,
+      0,
+      8,
+      0,
+      "MODEL"
+    ],
+    [
+      2,
+      3,
+      0,
+      5,
+      0,
+      "CLIP"
+    ],
+    [
+      3,
+      5,
+      0,
+      6,
+      0,
+      "CONDITIONING"
+    ],
+    [
+      4,
+      5,
+      0,
+      8,
+      1,
+      "CONDITIONING"
+    ],
+    [
+      5,
+      6,
+      0,
+      8,
+      2,
+      "CONDITIONING"
+    ],
+    [
+      6,
+      7,
+      0,
+      8,
+      3,
+      "LATENT"
+    ],
+    [
+      7,
+      8,
+      0,
+      9,
+      0,
+      "LATENT"
+    ],
+    [
+      8,
+      4,
+      0,
+      9,
+      1,
+      "VAE"
+    ],
+    [
+      17,
+      9,
+      0,
+      10,
+      0,
+      "IMAGE"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.75,
+      "offset": [
+        0,
+        0
+      ]
+    }
+  },
+  "version": 0.4
+}

@@ -38,11 +38,17 @@ from qf_sol import from_loader
 LOADERS = (
     "QuantFuncLTXLoader", "QuantFuncH3Loader", "QuantFuncH3ImageLoader",
     "QuantFuncMOSSImageLoader", "QuantFuncKrea2Loader", "QuantFuncQwenImage21Loader",
+    "QuantFuncFlux2Loader", "QuantFuncFlux3Loader", "QuantFuncQwenImageLoader",
+    "QuantFuncWan22Loader", "QuantFuncIdeogram46Loader", "QuantFuncZImageLoader",
+    "QuantFuncFibo2Loader",
 )
 _LEGACY_SOL_LOADERS = set(LOADERS)
 _REFS_SPEEDUP_LOADERS = {
     "QuantFuncH3Loader", "QuantFuncH3ImageLoader",
     "QuantFuncMOSSImageLoader", "QuantFuncQwenImage21Loader",
+    "QuantFuncFlux2Loader", "QuantFuncFlux3Loader",
+    "QuantFuncQwenImageLoader", "QuantFuncIdeogram46Loader",
+    "QuantFuncZImageLoader", "QuantFuncFibo2Loader",
 }
 
 
@@ -111,6 +117,26 @@ SAVED = {
                       ["h3i.safetensors", "minimax-h3-image", "auto", "off", True, True]),
     "moss_layout5": ("QuantFuncMOSSImageLoader",
                      ["moss.safetensors", "moss-image", "i4xi8", "off", False, True]),
+    "krea2_layout6": ("QuantFuncKrea2Loader",
+                      ["k.safetensors", "krea2", "fp16", "fast", True, False]),
+    "qi21_layout6": ("QuantFuncQwenImage21Loader",
+                     ["q.safetensors", "qwenimage21", "i4xi8", "off", True, True, False]),
+    "h3img_layout6": ("QuantFuncH3ImageLoader",
+                      ["h3i.safetensors", "minimax-h3-image", "auto", "off", True, True, False]),
+    "moss_layout6": ("QuantFuncMOSSImageLoader",
+                     ["moss.safetensors", "moss-image", "i4xi8", "off", False, True, True]),
+    "flux2_layout6": ("QuantFuncFlux2Loader",
+                      ["f2.safetensors", "flux2", "auto", "off", True, True, False]),
+    "flux3_layout6": ("QuantFuncFlux3Loader",
+                      ["f3.safetensors", "flux3", "int8", "balanced", True, False, False]),
+    "qwenimg_layout6": ("QuantFuncQwenImageLoader",
+                        ["qi.safetensors", "qwen-image", "auto", "off", True, True, False]),
+    "ideo46_layout6": ("QuantFuncIdeogram46Loader",
+                       ["id46.safetensors", "ideogram46", "auto", "off", True, True, False]),
+    "zimg_layout6": ("QuantFuncZImageLoader",
+                     ["zi.safetensors", "zimage", "auto", "off", False, True, False]),
+    "fibo2_layout6": ("QuantFuncFibo2Loader",
+                      ["fb2.safetensors", "fibo2", "auto", "off", True, True, False]),
 }
 DEFAULTS = {"pinned_memory": "DEFAULT_PINNED", "refs_speedup": False}
 WANT = {
@@ -176,6 +202,26 @@ WANT = {
                       "sparse_attn": "off", "quality_enhance": True, "refs_speedup": False, "pinned_memory": True},
     "moss_layout5": {"transformer": "moss.safetensors", "model_config": "moss-image", "attention_backend": "i4xi8",
                      "sparse_attn": "off", "quality_enhance": False, "refs_speedup": False, "pinned_memory": True},
+    "krea2_layout6": {"transformer": "k.safetensors", "model_config": "krea2", "attention_backend": "fp16",
+                      "sparse_attn": "fast", "quality_enhance": True, "pinned_memory": False},
+    "qi21_layout6": {"transformer": "q.safetensors", "model_config": "qwenimage21", "attention_backend": "i4xi8",
+                     "sparse_attn": "off", "quality_enhance": True, "refs_speedup": True, "pinned_memory": False},
+    "h3img_layout6": {"transformer": "h3i.safetensors", "model_config": "minimax-h3-image", "attention_backend": "auto",
+                      "sparse_attn": "off", "quality_enhance": True, "refs_speedup": True, "pinned_memory": False},
+    "moss_layout6": {"transformer": "moss.safetensors", "model_config": "moss-image", "attention_backend": "i4xi8",
+                     "sparse_attn": "off", "quality_enhance": False, "refs_speedup": True, "pinned_memory": True},
+    "flux2_layout6": {"transformer": "f2.safetensors", "model_config": "flux2", "attention_backend": "auto",
+                      "sparse_attn": "off", "quality_enhance": True, "refs_speedup": True, "pinned_memory": False},
+    "flux3_layout6": {"transformer": "f3.safetensors", "model_config": "flux3", "attention_backend": "int8",
+                      "sparse_attn": "balanced", "quality_enhance": True, "refs_speedup": False, "pinned_memory": False},
+    "qwenimg_layout6": {"transformer": "qi.safetensors", "model_config": "qwen-image", "attention_backend": "auto",
+                        "sparse_attn": "off", "quality_enhance": True, "refs_speedup": True, "pinned_memory": False},
+    "ideo46_layout6": {"transformer": "id46.safetensors", "model_config": "ideogram46", "attention_backend": "auto",
+                       "sparse_attn": "off", "quality_enhance": True, "refs_speedup": True, "pinned_memory": False},
+    "zimg_layout6": {"transformer": "zi.safetensors", "model_config": "zimage", "attention_backend": "auto",
+                     "sparse_attn": "off", "quality_enhance": False, "refs_speedup": True, "pinned_memory": False},
+    "fibo2_layout6": {"transformer": "fb2.safetensors", "model_config": "fibo2", "attention_backend": "auto",
+                      "sparse_attn": "off", "quality_enhance": True, "refs_speedup": True, "pinned_memory": False},
 }
 
 for label, (cls, saved) in list(SAVED.items()):
@@ -188,9 +234,11 @@ for cls, label in [("QuantFuncKrea2Loader", "krea2"), ("QuantFuncQwenImage21Load
     SAVED[label + "_layout2"] = (cls, ["m.safetensors", "model", "sage", True, False])
     WANT[label + "_layout2"] = dict(zip(["transformer", "model_config", "attention_backend", "quality_enhance", "pinned_memory"], SAVED[label + "_layout2"][1]))
 for label, want in WANT.items():
+    want.setdefault("step_cache", "DEFAULT_step_cache")
+    want.setdefault("block_cache", "DEFAULT_block_cache")
     if SAVED[label][0] in _REFS_SPEEDUP_LOADERS:
         want.setdefault("refs_speedup", False)
-    if any(tok in label for tok in ("_layout3", "_layout4", "_layout5")):
+    if any(tok in label for tok in ("_layout3", "_layout4", "_layout5", "_layout6")):
         continue
     raw_tau = want.pop("sol_tau", None)
     opt = from_loader(sol_tau=raw_tau)
@@ -228,7 +276,8 @@ for (const [label, [cls, saved]] of Object.entries(SAVED)) {
   const props = label.endsWith("layout2") ? { qf_layout: 2 }
     : (label.endsWith("_layout3") || label.includes("_layout3_")) ? { qf_layout: 3, qf_sol_version: 2 }
     : (label.endsWith("_layout4") || label.includes("_layout4_high")) ? { qf_layout: 4, qf_sol_version: 3 }
-    : label.endsWith("_layout5") ? { qf_layout: 5, qf_sol_version: 3 } : {};
+    : label.endsWith("_layout5") ? { qf_layout: 5, qf_sol_version: 3 }
+    : label.endsWith("_layout6") ? { qf_layout: 6, qf_sol_version: 3 } : {};
   const original = { widgets_values: saved, properties: props };
   const before = JSON.stringify(original);
   types[cls].prototype.configure.call(node, original);
@@ -252,13 +301,32 @@ const namedL4 = {
 };
 out.namedL4 = values("QuantFuncLTXLoader", widgets("QuantFuncLTXLoader"),
   remappedValues("QuantFuncLTXLoader", widgets("QuantFuncLTXLoader"), namedL4));
-// L3: Layout 6 marked + unmarked currentShape + v3 quality/fast idempotency + H3 len-10 disambiguation
+// L3: Layout 7 marked + unmarked currentShape + v3 quality/fast idempotency + H3 len-10 & Krea2 Layout 7 disambiguation
 const current = ORDERS.QuantFuncLTXLoader.map(n => (%s.includes(n) ? false : %s.includes(n) ? 0.5 : "x"));
 current[ORDERS.QuantFuncLTXLoader.indexOf("sparse_attn")] = "quality";
 out.untouched.marked = remappedValues("QuantFuncLTXLoader", widgets("QuantFuncLTXLoader"),
-                                      { widgets_values: current, properties: { qf_layout: 6, qf_sol_version: 3 } });
+                                      { widgets_values: current, properties: { qf_layout: 7, qf_sol_version: 3 } });
 out.untouched.currentShape = remappedValues("QuantFuncLTXLoader", widgets("QuantFuncLTXLoader"),
                                             { widgets_values: current, properties: {} });
+// Krea2 Layout 7 shares 8-slot [str,str,str,str,num,num,bool,bool] shape with Layout 4; qf_layout>=7 guard must win!
+{
+  const kreaL7 = ["k.safetensors", "krea2", "fp16", "fast", 0.05, 0.03, true, false];
+  out.krea2Layout7 = {};
+  for (const [tag, props] of [["withSolVer", { qf_layout: 7, qf_sol_version: 3 }], ["layoutOnly", { qf_layout: 7 }]]) {
+    const ws = widgets("QuantFuncKrea2Loader");
+    const n = { comfyClass: "QuantFuncKrea2Loader", widgets: ws, properties: {} };
+    types.QuantFuncKrea2Loader.prototype.configure.call(n, { widgets_values: kreaL7, properties: props });
+    const i1 = types.QuantFuncKrea2Loader.got.at(-1);
+    types.QuantFuncKrea2Loader.prototype.configure.call(n, i1);
+    const i2 = types.QuantFuncKrea2Loader.got.at(-1);
+    out.krea2Layout7[tag] = {
+      values: values("QuantFuncKrea2Loader", ws, i1.widgets_values),
+      stamp: n.properties.qf_layout,
+      solVersion: i1.properties.qf_sol_version,
+      idempotent: JSON.stringify(i1) === JSON.stringify(i2),
+    };
+  }
+}
 const h3Current = ["h3.safetensors", "minimax-h3", "int8", "fast", 0.05, 0.02, true, false, true, false];
 {
   const ws = widgets("QuantFuncH3Loader");
@@ -277,7 +345,7 @@ out.layout6 = {};
 for (const [k, vals] of [["quality", current], ["fast", fastValues]]) {
   const ws = widgets("QuantFuncLTXLoader");
   const n = { comfyClass: "QuantFuncLTXLoader", widgets: ws, properties: {} };
-  types.QuantFuncLTXLoader.prototype.configure.call(n, { widgets_values: vals, properties: { qf_layout: 6, qf_sol_version: 3 } });
+  types.QuantFuncLTXLoader.prototype.configure.call(n, { widgets_values: vals, properties: { qf_layout: 7, qf_sol_version: 3 } });
   const i1 = types.QuantFuncLTXLoader.got.at(-1);
   types.QuantFuncLTXLoader.prototype.configure.call(n, i1);
   const i2 = types.QuantFuncLTXLoader.got.at(-1);
@@ -512,7 +580,7 @@ class LoaderLayout(unittest.TestCase):
                 got = self.out["loaded"][label]
                 self.assertEqual(got["values"], want)
                 self.assertEqual(got["length"], len(ORDERS[cls]))
-                self.assertEqual(got.get("stamp"), 6)
+                self.assertEqual(got.get("stamp"), 7)
                 self.assertEqual(got.get("propSolVersion"), 3)
                 self.assertEqual(got["named"], want)
                 self.assertEqual(got["version"], 3)
@@ -543,12 +611,22 @@ class LoaderLayout(unittest.TestCase):
         for profile in ("quality", "fast"):
             entry = self.out["layout6"][profile]
             self.assertEqual(entry["sparse_attn"], profile)
-            self.assertEqual(entry["stamp"], 6)
+            self.assertEqual(entry["stamp"], 7)
             self.assertEqual(entry["propSolVersion"], 3)
             self.assertEqual(entry["infoSolVersion"], 3)
             self.assertTrue(entry["idempotent"])
+        for tag in ("withSolVer", "layoutOnly"):
+            krea_l7 = self.out["krea2Layout7"][tag]
+            self.assertEqual(krea_l7["stamp"], 7)
+            self.assertEqual(krea_l7["solVersion"], 3)
+            self.assertTrue(krea_l7["idempotent"])
+            self.assertEqual(krea_l7["values"], {
+                "transformer": "k.safetensors", "model_config": "krea2", "attention_backend": "fp16",
+                "step_cache": 0.05, "block_cache": 0.03, "sparse_attn": "fast",
+                "quality_enhance": True, "pinned_memory": False,
+            })
         h3_unmarked = self.out["h3UnmarkedLayout6"]
-        self.assertEqual(h3_unmarked["stamp"], 6)
+        self.assertEqual(h3_unmarked["stamp"], 7)
         self.assertEqual(h3_unmarked["solVersion"], 3)
         self.assertEqual(h3_unmarked["values"], {
             "transformer": "h3.safetensors", "model_config": "minimax-h3", "attention_backend": "int8",
@@ -557,7 +635,7 @@ class LoaderLayout(unittest.TestCase):
         })
 
     def test_l4_loader_nodes_are_stamped_when_created(self):
-        self.assertEqual(self.out["stamped"], {**{cls: 6 for cls in LOADERS}, "KSampler": None})
+        self.assertEqual(self.out["stamped"], {**{cls: 7 for cls in LOADERS}, "KSampler": None})
         self.assertEqual(
             self.out["stampedSol"],
             {**{cls: (3 if cls in _LEGACY_SOL_LOADERS else None) for cls in LOADERS}, "KSampler": None},
@@ -584,7 +662,7 @@ class LoaderLayout(unittest.TestCase):
 
     def test_l5_anomalous_layout2_tail_coercion_and_block_cache_reset(self):
         ltx = self.out["anomalous"]["ltx_shifted"]
-        self.assertEqual(ltx["stamp"], 6)
+        self.assertEqual(ltx["stamp"], 7)
         self.assertEqual(ltx["solVersion"], 3)
         self.assertEqual(ltx["values"]["sparse_attn"], "balanced")
         self.assertIs(ltx["values"]["quality_enhance"], False)
@@ -595,7 +673,7 @@ class LoaderLayout(unittest.TestCase):
         self.assertIs(ltx_no_def["values"]["pinned_memory"], False)
 
         h3 = self.out["anomalous"]["h3_shifted"]
-        self.assertEqual(h3["stamp"], 6)
+        self.assertEqual(h3["stamp"], 7)
         self.assertEqual(h3["solVersion"], 3)
         self.assertEqual(h3["values"]["sparse_attn"], "balanced")
         self.assertIs(h3["values"]["quality_enhance"], False)
@@ -605,46 +683,48 @@ class LoaderLayout(unittest.TestCase):
         self.assertAlmostEqual(h3["values"]["block_cache"], 0.03, places=6)
 
         unshifted = self.out["anomalous"]["h3_unshifted_high_bc"]
-        self.assertEqual(unshifted["stamp"], 6)
+        self.assertEqual(unshifted["stamp"], 7)
         self.assertEqual(unshifted["solVersion"], 3)
         self.assertEqual(unshifted["values"]["sparse_attn"], "balanced")
         self.assertAlmostEqual(unshifted["values"]["block_cache"], 0.8, places=6)
         self.assertIs(unshifted["values"]["refs_speedup"], False)
         self.assertIs(unshifted["values"]["pinned_memory"], True)
 
-    def test_l6_all_20_shipped_example_workflows_migrate_cleanly(self):
+    def test_l6_all_shipped_example_workflows_migrate_cleanly(self):
         workflows = self.out["workflows"]
-        self.assertEqual(len(workflows), 20)
+        self.assertEqual(len(workflows), 38)
         shifted_files = {
             "QuantFunc-LTX25-t2v.json",
         }
         expected_video_sol = {
             "QuantFunc-LTX25-t2v.json": "fast",
             "QuantFunc-MiniMaxH3-fl2va-4step.json": "fast",
-            "QuantFunc-MiniMaxH3-ref2va-4step.json": "fast",
             "QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json": "fast",
+            "QuantFunc-MiniMaxH3-ref2va-4step.json": "fast",
             "QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json": "fast",
-            "QuantFunc-MiniMaxH3-fl2va-flex-6step.json": "fast",
-            "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json": "fast",
-            "QuantFunc-MiniMaxH3-ref2va-flex-6step.json": "fast",
-            "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json": "fast",
+            "QuantFunc-MiniMaxH3-fl2va-flex-6step.json": "balanced",
+            "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json": "balanced",
+            "QuantFunc-MiniMaxH3-ref2va-flex-6step.json": "balanced",
+            "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json": "balanced",
+            "QuantFunc-FaceRefine-Video.json": "fast",
         }
         zero_bc_h3 = {
             "QuantFunc-MiniMaxH3-fl2va-4step.json",
-            "QuantFunc-MiniMaxH3-ref2va-4step.json",
             "QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json",
+            "QuantFunc-MiniMaxH3-ref2va-4step.json",
             "QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json",
             "QuantFunc-MiniMaxH3-fl2va-flex-6step.json",
             "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json",
             "QuantFunc-MiniMaxH3-ref2va-flex-6step.json",
             "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json",
+            "QuantFunc-FaceRefine-Video.json",
         }
         for wf_name, nodes in workflows.items():
             self.assertTrue(nodes, f"{wf_name} has no QuantFunc loader node")
             for entry in nodes:
                 with self.subTest(workflow=wf_name, node_id=entry["id"]):
                     vals = entry["values"]
-                    self.assertEqual(entry["stamp"], 6)
+                    self.assertEqual(entry["stamp"], 7)
                     self.assertEqual(entry["solVersion"], 3)
                     self.assertTrue(entry["idempotent"])
                     for sw in ("quality_enhance", "audio_enhance", "refs_speedup", "pinned_memory"):
@@ -664,24 +744,27 @@ class LoaderLayout(unittest.TestCase):
                     if wf_name in zero_bc_h3:
                         self.assertAlmostEqual(vals["block_cache"], 0.0, places=6)
 
-    def test_l7_all_20_shipped_example_workflows_use_expected_samplers(self):
+    def test_l7_all_shipped_example_workflows_use_expected_samplers(self):
         wf_files = sorted((PLUGIN / "example_workflows").glob("*.json"))
-        self.assertEqual(len(wf_files), 20)
-        lcm_wfs = {
+        self.assertEqual(len(wf_files), 38)
+        standalone_face_refine_wfs = {
+            "QuantFunc-FaceRefine-Video.json",
+            "QuantFunc-FaceRefine-Image.json",
+        }
+        euler_wfs = {
+            "QuantFunc-MiniMaxH3-fl2va-4step.json",
+            "QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json",
+            "QuantFunc-MiniMaxH3-ref2va-4step.json",
+            "QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json",
             "QuantFunc-MiniMaxH3-fl2va-flex-6step.json",
             "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json",
             "QuantFunc-MiniMaxH3-ref2va-flex-6step.json",
             "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json",
-        }
-        euler_wfs = {
             "QuantFunc-MiniMaxH3-Image-t2i.json",
             "QuantFunc-MiniMaxH3-Image-edit.json",
-        }
+        } | standalone_face_refine_wfs
         for wf_path in wf_files:
-            expected_sampler = (
-                "euler" if wf_path.name in euler_wfs
-                else ("lcm" if wf_path.name in lcm_wfs else "res_multistep")
-            )
+            expected_sampler = "euler" if wf_path.name in euler_wfs else "res_multistep"
             data = json.loads(wf_path.read_text(encoding="utf-8"))
             sampler_hits = 0
             for node in data.get("nodes", []):
@@ -696,6 +779,14 @@ class LoaderLayout(unittest.TestCase):
                     self.assertEqual(wv[4], expected_sampler, f"{wf_path.name} node {node.get('id')}")
                     if isinstance(wvn, dict) and "sampler_name" in wvn:
                         self.assertEqual(wvn["sampler_name"], expected_sampler, f"{wf_path.name} node {node.get('id')}")
+                elif ntype == "KSamplerAdvanced":
+                    sampler_hits += 1
+                    self.assertEqual(node.get("mode", 0), 0, f"{wf_path.name} node {node.get('id')} bypassed")
+                    self.assertIsInstance(wv, list, f"{wf_path.name} node {node.get('id')}")
+                    self.assertGreaterEqual(len(wv), 6, f"{wf_path.name} node {node.get('id')} truncated widgets_values")
+                    self.assertEqual(wv[5], expected_sampler, f"{wf_path.name} node {node.get('id')}")
+                    if isinstance(wvn, dict) and "sampler_name" in wvn:
+                        self.assertEqual(wvn["sampler_name"], expected_sampler, f"{wf_path.name} node {node.get('id')}")
                 elif ntype == "KSamplerSelect":
                     sampler_hits += 1
                     self.assertEqual(node.get("mode", 0), 0, f"{wf_path.name} node {node.get('id')} bypassed")
@@ -704,10 +795,15 @@ class LoaderLayout(unittest.TestCase):
                     self.assertEqual(wv[0], expected_sampler, f"{wf_path.name} node {node.get('id')}")
                     if isinstance(wvn, dict) and "sampler_name" in wvn:
                         self.assertEqual(wvn["sampler_name"], expected_sampler, f"{wf_path.name} node {node.get('id')}")
+                elif ntype == "QuantFuncH3ProgressiveSampler":
+                    sampler_hits += 1
+                    self.assertEqual(node.get("mode", 0), 0, f"{wf_path.name} node {node.get('id')} bypassed")
+                    self.assertEqual(expected_sampler, "euler", f"{wf_path.name} unexpected progressive sampler")
                 elif ntype == "MarkdownNote" and wf_path.name not in euler_wfs:
                     note_text = json.dumps(wv) + json.dumps(wvn)
                     self.assertNotIn("euler", note_text.lower(), f"{wf_path.name} MarkdownNote still mentions euler")
-            self.assertGreaterEqual(sampler_hits, 1, f"{wf_path.name} missing sampler node")
+            if wf_path.name not in standalone_face_refine_wfs:
+                self.assertGreaterEqual(sampler_hits, 1, f"{wf_path.name} missing sampler node")
 
 
     def test_l8_legacy_unlinked_input_slots_stripped_and_linked_preserved(self):
@@ -739,9 +835,8 @@ class LoaderLayout(unittest.TestCase):
                 "drop_h3_image_layout5",
                 '  QuantFuncH3ImageLoader: [\n'
                 '    [V("transformer"), V("model_config"), V("attention_backend"), V("sparse_attn", "string"),\n'
-                '     V("quality_enhance", "boolean"), V("pinned_memory", "boolean")],\n'
-                '  ],\n',
-                "",
+                '     V("quality_enhance", "boolean"), V("pinned_memory", "boolean")],\n',
+                '  QuantFuncH3ImageLoader: [\n',
                 "QuantFuncH3ImageLoader",
                 SAVED["h3img_layout5"][1],
             ),
@@ -789,6 +884,40 @@ class LoaderLayout(unittest.TestCase):
                         )
                 finally:
                     shutil.rmtree(d, ignore_errors=True)
+
+    def test_m9b_mutation_dropping_layout7_guard_breaks_krea2_roundtrip(self):
+        node = shutil.which("node")
+        src = (PLUGIN / "web" / "quantfunc_loader_layout.js").read_text(encoding="utf-8")
+        anchor = "if ((info.properties?.qf_layout ?? 0) >= LAYOUT && Array.isArray(values) && values.length === serialized.length) {"
+        self.assertIn(anchor, src, "M9b mutation anchor missing in web/quantfunc_loader_layout.js")
+        mutated = src.replace(anchor, "if (false) {", 1)
+        krea_l7 = ["k.safetensors", "krea2", "fp16", "fast", 0.05, 0.03, True, False]
+        probe_js = (
+            'const { remappedValues } = await import("./extensions/ComfyUI-QuantFunc/quantfunc_loader_layout.js");\n'
+            'const ORDERS = %s, saved = %s;\n'
+            'const ws = ORDERS.QuantFuncKrea2Loader.map(name => ({ name, value: name === "step_cache" || name === "block_cache" ? 0.0 : "DEF_" + name }));\n'
+            'const res = remappedValues("QuantFuncKrea2Loader", ws, { widgets_values: saved, properties: { qf_layout: 7, qf_sol_version: 3 } });\n'
+            'console.log(JSON.stringify(Object.fromEntries(ORDERS.QuantFuncKrea2Loader.map((n, i) => [n, res[i]]))));\n'
+        )
+        d = tempfile.mkdtemp(prefix="qf_layout_m9b_")
+        try:
+            (Path(d) / "package.json").write_text('{"type": "module"}', encoding="utf-8")
+            (Path(d) / "scripts").mkdir()
+            (Path(d) / "scripts" / "app.js").write_text(_APP_STUB, encoding="utf-8")
+            ext = Path(d) / "extensions" / "ComfyUI-QuantFunc"
+            ext.mkdir(parents=True)
+            (ext / "quantfunc_loader_layout.js").write_text(mutated, encoding="utf-8")
+            (Path(d) / "probe.mjs").write_text(
+                probe_js % (json.dumps(ORDERS), json.dumps(krea_l7)),
+                encoding="utf-8",
+            )
+            r = subprocess.run([node, "probe.mjs"], cwd=d, capture_output=True, encoding="utf-8", timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            got = json.loads(r.stdout.strip().splitlines()[-1])
+            # Without the qf_layout >= LAYOUT short-circuit guard, Krea2 Layout 7 collides with Layout 4 and loses caches!
+            self.assertNotEqual((got.get("step_cache"), got.get("block_cache")), (0.05, 0.03))
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
 
 
 if __name__ == "__main__":

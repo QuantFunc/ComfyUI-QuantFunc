@@ -1,0 +1,1382 @@
+"""Pure-CPU unit, contract, boundary, and mutation tests for Track D7 ComfyUI Fast VAE:
+  - qf_fast_vae.py (`QuantFuncFastVAE`, universal 2D/3D detection, native decode/encode,
+    4-SM BF16 guard, zero-residue VRAM patcher, refs_speedup provenance, Diffusers Wan remap).
+
+Uses local fake v0.0.27 engine fixtures without modifying any tracked repository files.
+"""
+
+import ast
+import ctypes
+import importlib
+import io
+import json
+import os
+from pathlib import Path
+import struct
+import sys
+import tokenize
+import types
+from unittest import mock
+
+import pytest
+import torch
+
+_TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+_PLUGIN_DIR = os.path.dirname(_TESTS_DIR)
+
+
+def _ensure_comfy_on_path():
+    env_root = os.environ.get("COMFY_ROOT", "").strip()
+    if env_root and os.path.isfile(os.path.join(env_root, "comfy", "model_base.py")):
+        if env_root not in sys.path:
+            sys.path.insert(0, env_root)
+        return env_root
+    cur = _PLUGIN_DIR
+    for _ in range(6):
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+        if os.path.isfile(os.path.join(cur, "comfy", "model_base.py")):
+            if cur not in sys.path:
+                sys.path.insert(0, cur)
+            return cur
+    return None
+
+
+_COMFY_ROOT = _ensure_comfy_on_path()
+if _COMFY_ROOT is None:
+    pytest.skip("COMFY_ROOT not available; set COMFY_ROOT to run ComfyUI unit tests", allow_module_level=True)
+
+_saved_argv = list(sys.argv)
+sys.argv = [sys.argv[0], "--cpu"]
+import comfy.options  # noqa: E402
+comfy.options.enable_args_parsing()
+import comfy.cli_args  # noqa: E402
+comfy.cli_args.args.cpu = True
+import comfy.model_management as cmm  # noqa: E402
+sys.argv = _saved_argv
+
+
+def _import_plugin_pkg():
+    pkg_name = "qf_native_d7_testpkg"
+    if pkg_name in sys.modules:
+        return sys.modules[pkg_name]
+    pkg = types.ModuleType(pkg_name)
+    pkg.__path__ = [_PLUGIN_DIR]
+    pkg.__package__ = pkg_name
+    sys.modules[pkg_name] = pkg
+    return pkg
+
+
+_PKG = _import_plugin_pkg()
+qfe = importlib.import_module(f"{_PKG.__name__}.qf_engine")
+qfh3 = importlib.import_module(f"{_PKG.__name__}.qf_h3_vae")
+qfcs = importlib.import_module(f"{_PKG.__name__}.qf_cond_select")
+qfv = importlib.import_module(f"{_PKG.__name__}.qf_fast_vae")
+
+
+# -- Synthetic safetensors builders (exact payload spans for trust-boundary parser) --
+
+_DTYPE_NBYTES = {
+    "BOOL": 1, "U8": 1, "I8": 1, "F8_E4M3": 1, "F8_E5M2": 1,
+    "I16": 2, "U16": 2, "F16": 2, "BF16": 2,
+    "I32": 4, "U32": 4, "F32": 4, "I64": 8, "U64": 8, "F64": 8,
+}
+
+
+def _write_safetensors(path, tensors, metadata=None, raw_payloads=None):
+    """Write a valid safetensors file with exact data_offsets matching declared dtypes/shapes."""
+    raw_payloads = raw_payloads or {}
+    header = {}
+    if metadata is not None:
+        header["__metadata__"] = metadata
+    blob = bytearray()
+    for name, (dt, shape) in tensors.items():
+        if name in raw_payloads:
+            data = raw_payloads[name]
+        else:
+            numel = 1
+            for d in shape:
+                numel *= d
+            data = b"\x00" * (numel * _DTYPE_NBYTES[dt])
+        start = len(blob)
+        blob.extend(data)
+        header[name] = {"dtype": dt, "shape": list(shape), "data_offsets": [start, len(blob)]}
+    raw_hdr = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    p = Path(path)
+    p.write_bytes(struct.pack("<Q", len(raw_hdr)) + raw_hdr + bytes(blob))
+    return p
+
+
+def _flux2_diffusers_tensors(*, with_quant=False, bad_quant_fmt=None, convrot=False):
+    t = {
+        "bn.running_mean": ("F32", [128]),
+        "bn.running_var": ("F32", [128]),
+        "post_quant_conv.weight": ("F32", [32, 32, 1, 1]),
+        "quant_conv.weight": ("F32", [64, 64, 1, 1]),
+        "decoder.conv_in.weight": ("F32", [8, 32, 3, 3]),
+        "decoder.conv_out.weight": ("F32", [3, 4, 3, 3]),
+        "decoder.up_blocks.0.resnets.0.norm1.weight": ("F32", [8]),
+        "decoder.up_blocks.0.resnets.0.conv1.weight": ("F32", [8, 8, 3, 3]),
+        "decoder.up_blocks.0.upsamplers.0.conv.weight": ("F32", [8, 8, 3, 3]),
+        "decoder.up_blocks.1.upsamplers.0.conv.weight": ("F32", [8, 8, 3, 3]),
+        "decoder.up_blocks.2.upsamplers.0.conv.weight": ("F32", [4, 8, 3, 3]),
+        "decoder.up_blocks.3.resnets.0.conv1.weight": ("F32", [4, 4, 3, 3]),
+        "encoder.conv_in.weight": ("F32", [4, 3, 3, 3]),
+    }
+    raw = {}
+    if with_quant or bad_quant_fmt is not None:
+        fmt = bad_quant_fmt if bad_quant_fmt is not None else "int8_tensorwise"
+        cq_bytes = json.dumps({"format": fmt, "convrot": convrot}).encode("utf-8")
+        t["decoder.up_blocks.0.resnets.0.conv1.weight"] = ("I8", [8, 8, 3, 3])
+        t["decoder.up_blocks.0.resnets.0.conv1.weight_scale"] = ("F32", [8])
+        t["decoder.up_blocks.0.resnets.0.conv1.comfy_quant"] = ("U8", [len(cq_bytes)])
+        raw["decoder.up_blocks.0.resnets.0.conv1.comfy_quant"] = cq_bytes
+    return t, raw
+
+
+def _flux1_bfl_tensors():
+    return {
+        "decoder.conv_in.weight": ("F32", [8, 16, 3, 3]),
+        "decoder.conv_out.weight": ("F32", [3, 4, 3, 3]),
+        "decoder.up.0.block.0.conv1.weight": ("F32", [4, 4, 3, 3]),
+        "decoder.up.1.upsample.conv.weight": ("F32", [4, 8, 3, 3]),
+        "decoder.up.2.upsample.conv.weight": ("F32", [8, 8, 3, 3]),
+        "decoder.up.3.upsample.conv.weight": ("F32", [8, 8, 3, 3]),
+        "encoder.conv_in.weight": ("F32", [4, 3, 3, 3]),
+    }
+
+
+def _sdxl_tensors(*, num_upsamples=3, diffusers=False):
+    t = {
+        "post_quant_conv.weight": ("F32", [4, 4, 1, 1]),
+        "quant_conv.weight": ("F32", [8, 8, 1, 1]),
+        "decoder.conv_in.weight": ("F32", [8, 4, 3, 3]),
+        "decoder.conv_out.weight": ("F32", [3, 4, 3, 3]),
+        "encoder.conv_in.weight": ("F32", [4, 3, 3, 3]),
+    }
+    if diffusers:
+        t["decoder.up_blocks.0.resnets.0.norm1.weight"] = ("F32", [8])
+        t["decoder.up_blocks.0.resnets.0.conv1.weight"] = ("F32", [8, 8, 3, 3])
+        for i in range(num_upsamples):
+            t[f"decoder.up_blocks.{i}.upsamplers.0.conv.weight"] = ("F32", [8, 8, 3, 3])
+    else:
+        t["decoder.up.0.block.0.conv1.weight"] = ("F32", [4, 4, 3, 3])
+        for i in range(1, num_upsamples + 1):
+            t[f"decoder.up.{i}.upsample.conv.weight"] = ("F32", [8, 8, 3, 3])
+    return t
+
+
+def _wan21_flat_tensors(*, out_ch=3):
+    return {
+        "conv1.weight": ("BF16", [32, 32, 1, 1, 1]),
+        "conv2.weight": ("BF16", [16, 16, 1, 1, 1]),
+        "decoder.conv1.weight": ("BF16", [8, 16, 3, 3, 3]),
+        "decoder.middle.0.residual.0.gamma": ("BF16", [8, 1, 1, 1]),
+        "decoder.upsamples.3.resample.1.weight": ("BF16", [4, 8, 3, 3]),
+        "decoder.upsamples.3.time_conv.weight": ("BF16", [8, 8, 3, 1, 1]),
+        "decoder.upsamples.7.resample.1.weight": ("BF16", [4, 4, 3, 3]),
+        "decoder.upsamples.7.time_conv.weight": ("BF16", [8, 4, 3, 1, 1]),
+        "decoder.upsamples.11.resample.1.weight": ("BF16", [4, 4, 3, 3]),
+        "decoder.head.0.gamma": ("BF16", [4, 1, 1, 1]),
+        "decoder.head.2.weight": ("BF16", [out_ch, 4, 3, 3, 3]),
+        "encoder.conv1.weight": ("BF16", [4, out_ch, 3, 3, 3]),
+    }
+
+
+def _diffusers_wan_rgba_tensors():
+    return {
+        "quant_conv.weight": ("BF16", [32, 32, 1, 1, 1]),
+        "post_quant_conv.weight": ("BF16", [16, 16, 1, 1, 1]),
+        "decoder.conv_in.weight": ("BF16", [8, 16, 3, 3, 3]),
+        "decoder.conv_out.weight": ("BF16", [4, 4, 3, 3, 3]),
+        "decoder.norm_out.gamma": ("BF16", [4, 1, 1, 1]),
+        "decoder.mid_block.resnets.0.norm1.gamma": ("BF16", [8, 1, 1, 1]),
+        "decoder.mid_block.resnets.0.conv1.weight": ("BF16", [8, 8, 3, 3, 3]),
+        "decoder.mid_block.resnets.1.norm1.gamma": ("BF16", [8, 1, 1, 1]),
+        "decoder.mid_block.attentions.0.norm.gamma": ("BF16", [8, 1, 1]),
+        "decoder.up_blocks.0.resnets.0.norm1.gamma": ("BF16", [8, 1, 1, 1]),
+        "decoder.up_blocks.0.resnets.0.conv1.weight": ("BF16", [8, 8, 3, 3, 3]),
+        "decoder.up_blocks.0.upsamplers.0.resample.1.weight": ("BF16", [4, 8, 3, 3]),
+        "decoder.up_blocks.0.upsamplers.0.time_conv.weight": ("BF16", [8, 8, 3, 1, 1]),
+        "decoder.up_blocks.1.resnets.0.norm1.gamma": ("BF16", [4, 1, 1, 1]),
+        "decoder.up_blocks.1.resnets.0.conv_shortcut.weight": ("BF16", [8, 4, 1, 1, 1]),
+        "decoder.up_blocks.1.upsamplers.0.resample.1.weight": ("BF16", [4, 8, 3, 3]),
+        "decoder.up_blocks.1.upsamplers.0.time_conv.weight": ("BF16", [8, 8, 3, 1, 1]),
+        "decoder.up_blocks.2.resnets.0.norm1.gamma": ("BF16", [4, 1, 1, 1]),
+        "decoder.up_blocks.2.upsamplers.0.resample.1.weight": ("BF16", [4, 4, 3, 3]),
+        "decoder.up_blocks.3.resnets.0.norm1.gamma": ("BF16", [4, 1, 1, 1]),
+        "encoder.conv_in.weight": ("BF16", [4, 4, 3, 3, 3]),
+        "encoder.conv_out.weight": ("BF16", [32, 8, 3, 3, 3]),
+        "encoder.norm_out.gamma": ("BF16", [8, 1, 1, 1]),
+        "encoder.down_blocks.0.norm1.gamma": ("BF16", [4, 1, 1, 1]),
+        "encoder.down_blocks.0.conv1.weight": ("BF16", [4, 4, 3, 3, 3]),
+        "encoder.down_blocks.2.resample.1.weight": ("BF16", [4, 4, 3, 3]),
+    }
+
+
+def _wan22_ti2v_tensors():
+    return {
+        "conv1.weight": ("F16", [96, 96, 1, 1, 1]),
+        "conv2.weight": ("F16", [48, 48, 1, 1, 1]),
+        "decoder.conv1.weight": ("F16", [16, 48, 3, 3, 3]),
+        "decoder.middle.0.residual.0.gamma": ("F16", [16, 1, 1, 1]),
+        "decoder.upsamples.0.upsamples.0.residual.2.weight": ("F16", [16, 16, 3, 3, 3]),
+        "decoder.upsamples.0.upsamples.3.resample.1.weight": ("F16", [8, 16, 3, 3]),
+        "decoder.upsamples.0.upsamples.3.time_conv.weight": ("F16", [16, 16, 3, 1, 1]),
+        "decoder.upsamples.1.upsamples.3.resample.1.weight": ("F16", [8, 8, 3, 3]),
+        "decoder.upsamples.1.upsamples.3.time_conv.weight": ("F16", [16, 8, 3, 1, 1]),
+        "decoder.upsamples.2.upsamples.3.resample.1.weight": ("F16", [4, 8, 3, 3]),
+        "decoder.head.0.gamma": ("F16", [4, 1, 1, 1]),
+        "decoder.head.2.weight": ("F16", [12, 4, 3, 3, 3]),
+        "encoder.conv1.weight": ("F16", [4, 12, 3, 3, 3]),
+    }
+
+
+def _qwen_image21_tensors():
+    t = {
+        "conv1.weight": ("BF16", [128, 128, 1, 1, 1]),
+        "conv2.weight": ("BF16", [64, 64, 1, 1, 1]),
+        "decoder.conv1.weight": ("BF16", [16, 64, 1, 3, 3]),
+        "decoder.middle.0.residual.0.gamma": ("BF16", [16, 1, 1, 1]),
+        "decoder.upsamples.0.upsamples.0.residual.2.weight": ("BF16", [16, 16, 1, 3, 3]),
+        "decoder.head.0.gamma": ("BF16", [4, 1, 1, 1]),
+        "decoder.head.2.weight": ("BF16", [4, 4, 1, 3, 3]),
+        "encoder.conv1.weight": ("BF16", [4, 4, 1, 3, 3]),
+    }
+    for st in range(4):
+        t[f"decoder.upsamples.{st}.upsamples.2.resample.1.weight"] = ("BF16", [4, 4, 3, 3])
+    t["decoder.upsamples.4.upsamples.0.residual.2.weight"] = ("BF16", [4, 4, 1, 3, 3])
+    return t
+
+
+# -- Strict local fake v0.0.27 engine library (no conftest/tracked edits) -----
+
+class _FakeFunc:
+    def __init__(self, impl):
+        self._impl = impl
+        self.restype = None
+        self.argtypes = None
+        self.calls = []
+
+    def __call__(self, *args):
+        self.calls.append(args)
+        return self._impl(*args)
+
+
+def _deref(arg):
+    return arg._obj if hasattr(arg, "_obj") else arg
+
+
+class _FakeV027VaeLib:
+    """Strict mock C-API library supporting v0.0.27 53-sym and legacy 37-sym / <0.0.27 modes."""
+
+    def __init__(
+        self,
+        *,
+        version=b"0.0.27",
+        arch_code=89,
+        include_vae=True,
+        include_vae_encode=True,
+        omit_encode_symbol=None,
+        create_rc=0,
+        decode_rc=0,
+        encode_rc=0,
+        oom_once_decode=False,
+        oom_once_encode=False,
+        has_encoder_val=1,
+        resident_bytes=256 * 1024 * 1024,
+    ):
+        self.version = version
+        self.arch_code = int(arch_code)
+        self.create_rc = int(create_rc)
+        self.decode_rc = int(decode_rc)
+        self.encode_rc = int(encode_rc)
+        self.oom_once_decode = bool(oom_once_decode)
+        self.oom_once_encode = bool(oom_once_encode)
+        self.has_encoder_val = int(has_encoder_val)
+        self.initial_resident_bytes = int(resident_bytes)
+        self.last_error_text = "mock v0.0.27 diagnostic"
+        self._next_handle = 0x70001
+        self.handles = {}
+        self.created_configs = []
+        self.decode_records = []
+        self.encode_records = []
+        self.unload_requests = []
+        self.destroyed_handles = []
+
+        self.qf_version = _FakeFunc(lambda: self.version)
+        self.qf_last_error = _FakeFunc(lambda: self.last_error_text.encode("utf-8"))
+        self.qf_device_query_caps = _FakeFunc(self._impl_query_caps)
+
+        if include_vae:
+            for name, _rt, _at in qfe._OPTIONAL_VAE_CAPI_SIGNATURES:
+                setattr(self, name, _FakeFunc(self._make_vae_impl(name)))
+
+        if include_vae_encode:
+            for name, _rt, _at in qfv._optional_vae_encode_signatures():
+                if name == omit_encode_symbol:
+                    continue
+                setattr(self, name, _FakeFunc(self._make_enc_impl(name)))
+
+    def _impl_query_caps(self, dev_id, caps_ptr):
+        caps = _deref(caps_ptr)
+        caps.device_id = int(dev_id)
+        caps.arch_code = self.arch_code
+        return qfe.QF_OK
+
+    def _make_vae_impl(self, name):
+        if name == "qf_default_vae_create_params":
+            return lambda: qfe._QFVaeCreateParams(struct_size=ctypes.sizeof(qfe._QFVaeCreateParams))
+        if name == "qf_default_vae_decode_params":
+            return lambda: qfe._QFVaeDecodeParams(struct_size=ctypes.sizeof(qfe._QFVaeDecodeParams))
+        if name == "qf_default_vae_decode_batch_params":
+            return lambda: qfe._QFVaeDecodeBatchParams(struct_size=ctypes.sizeof(qfe._QFVaeDecodeBatchParams))
+        if name == "qf_vae_estimate_vram":
+            return self._impl_estimate_vram
+        if name == "qf_vae_create":
+            return self._impl_create
+        if name == "qf_vae_destroy":
+            return self._impl_destroy
+        if name == "qf_vae_query_output_shape":
+            return self._impl_query_output_shape
+        if name == "qf_vae_decode":
+            return self._impl_decode
+        if name == "qf_vae_decode_batch":
+            return lambda _h, _p: qfe.QF_OK
+        if name == "qf_vae_unload_vram":
+            return self._impl_unload_vram
+        if name == "qf_vae_resident_vram_bytes":
+            return self._impl_resident_vram_bytes
+        raise AssertionError(f"Unknown VAE symbol {name}")
+
+    def _make_enc_impl(self, name):
+        enc_cls = qfv.get_vae_encode_params_cls()
+        if name == "qf_default_vae_encode_params":
+            return lambda: enc_cls(struct_size=ctypes.sizeof(enc_cls))
+        if name == "qf_vae_has_encoder":
+            return self._impl_has_encoder
+        if name == "qf_vae_query_encode_output_shape":
+            return self._impl_query_encode_output_shape
+        if name == "qf_vae_encode":
+            return self._impl_encode
+        raise AssertionError(f"Unknown encode symbol {name}")
+
+    def _impl_estimate_vram(self, _params_ptr, est_ptr):
+        est = _deref(est_ptr)
+        est.resident_weight_bytes = self.initial_resident_bytes
+        est.min_offload_bytes = self.initial_resident_bytes // 4
+        est.working_set_floor_bytes = 64 * 1024 * 1024
+        est.recommended_offload_mode = 0
+        return qfe.QF_OK
+
+    def _impl_create(self, params_ptr, out_ptr):
+        params = _deref(params_ptr)
+        cfg = json.loads(params.config_json.decode("utf-8")) if params.config_json else {}
+        wpath = params.weights_path.decode("utf-8") if params.weights_path else ""
+        self.created_configs.append({"weights_path": wpath, "device_id": int(params.device_id), "cfg": cfg})
+        if self.create_rc != qfe.QF_OK:
+            return self.create_rc
+        spec = qfv.detect_fast_vae_checkpoint(wpath)
+        hid = self._next_handle
+        self._next_handle += 1
+        self.handles[hid] = {"spec": spec, "cfg": cfg, "resident": self.initial_resident_bytes}
+        _deref(out_ptr).value = hid
+        return qfe.QF_OK
+
+    def _impl_destroy(self, handle):
+        hid = int(getattr(handle, "value", handle))
+        self.destroyed_handles.append(hid)
+        self.handles.pop(hid, None)
+
+    def _impl_resident_vram_bytes(self, handle, out_ptr):
+        hid = int(getattr(handle, "value", handle))
+        st = self.handles.get(hid)
+        _deref(out_ptr).value = 0 if st is None else int(st["resident"])
+        return qfe.QF_OK
+
+    def _impl_unload_vram(self, handle, req_bytes, freed_ptr):
+        hid = int(getattr(handle, "value", handle))
+        self.unload_requests.append((hid, int(req_bytes)))
+        st = self.handles.get(hid)
+        if st is None:
+            _deref(freed_ptr).value = 0
+            return qfe.QF_OK
+        freed = min(int(st["resident"]), int(req_bytes))
+        st["resident"] -= freed
+        _deref(freed_ptr).value = freed
+        return qfe.QF_OK
+
+    def _impl_query_output_shape(self, handle, params_ptr, out_dims, out_bytes_ptr):
+        hid = int(getattr(handle, "value", handle))
+        p = _deref(params_ptr)
+        if int(p.color_space) == 3:
+            self.last_error_text = "CA_VD_CLR: decode rejects RGB_NEG1_1"
+            return qfe.QF_ERR_INVALID_ARG
+        spec = self.handles[hid]["spec"]
+        b, _c, t, h, w = (int(p.dims[i]) for i in range(5))
+        r_s = spec.spatial_downscale_ratio
+        r_t = spec.temporal_downscale_ratio
+        f_out = 1 if r_t == 1 else max(1, (t - 1) * r_t + 1)
+        if int(p.out_layout) == qfe._QF_VAE_LAYOUT_BTHWC:
+            dims = (b, f_out, h * r_s, w * r_s, spec.out_channels)
+        else:
+            dims = (b, spec.out_channels, f_out, h * r_s, w * r_s)
+        for i, d in enumerate(dims):
+            out_dims[i] = d
+        elem_b = {0: 4, 1: 2, 2: 2, 9: 1}.get(int(p.out_dtype), 4)
+        _deref(out_bytes_ptr).value = dims[0] * dims[1] * dims[2] * dims[3] * dims[4] * elem_b
+        return qfe.QF_OK
+
+    def _impl_decode(self, handle, params_ptr):
+        hid = int(getattr(handle, "value", handle))
+        p = _deref(params_ptr)
+        # Enforce Test 39 / M7: decode rejects QF_VAE_COLOR_RGB_NEG1_1 (3)
+        if int(p.color_space) == 3:
+            self.last_error_text = "CA_VD_CLR: decode rejects RGB_NEG1_1"
+            return qfe.QF_ERR_INVALID_ARG
+        dec_opts = json.loads(p.options_json.decode("utf-8")) if p.options_json else None
+        self.decode_records.append(
+            {
+                "handle": hid,
+                "dims": tuple(int(p.dims[i]) for i in range(5)),
+                "out_layout": int(p.out_layout),
+                "color_space": int(p.color_space),
+                "flags": int(p.flags),
+                "tile_h": int(p.tile_h),
+                "tile_w": int(p.tile_w),
+                "tile_overlap": int(p.tile_overlap),
+                "tile_t": int(p.tile_t),
+                "options_json": dec_opts,
+            }
+        )
+        if self.oom_once_decode:
+            self.oom_once_decode = False
+            self.last_error_text = "simulated decode OOM"
+            return qfe.QF_ERR_OOM
+        return self.decode_rc
+
+    def _impl_has_encoder(self, _handle, out_ptr):
+        _deref(out_ptr).value = self.has_encoder_val
+        return qfe.QF_OK
+
+    def _impl_query_encode_output_shape(self, handle, params_ptr, out_dims, out_bytes_ptr):
+        hid = int(getattr(handle, "value", handle))
+        p = _deref(params_ptr)
+        spec = self.handles[hid]["spec"]
+        r_s = spec.spatial_downscale_ratio
+        r_t = spec.temporal_downscale_ratio
+        if int(p.in_layout) == qfe._QF_VAE_LAYOUT_BTHWC:
+            b, f_in, h_in, w_in, _c = (int(p.dims[i]) for i in range(5))
+        else:
+            b, _c, f_in, h_in, w_in = (int(p.dims[i]) for i in range(5))
+        t_lat = 1 if r_t == 1 else (1 + max(0, f_in - 1) // r_t)
+        dims = (b, spec.latent_channels, t_lat, h_in // r_s, w_in // r_s)
+        for i, d in enumerate(dims):
+            out_dims[i] = d
+        elem_b = {0: 4, 1: 2, 2: 2}.get(int(p.out_dtype), 4)
+        _deref(out_bytes_ptr).value = dims[0] * dims[1] * dims[2] * dims[3] * dims[4] * elem_b
+        return qfe.QF_OK
+
+    def _impl_encode(self, handle, params_ptr):
+        hid = int(getattr(handle, "value", handle))
+        p = _deref(params_ptr)
+        enc_opts = json.loads(p.options_json.decode("utf-8")) if p.options_json else None
+        self.encode_records.append(
+            {
+                "handle": hid,
+                "dims": tuple(int(p.dims[i]) for i in range(5)),
+                "in_layout": int(p.in_layout),
+                "color_space": int(p.color_space),
+                "flags": int(p.flags),
+                "tile_h": int(p.tile_h),
+                "tile_w": int(p.tile_w),
+                "tile_overlap": int(p.tile_overlap),
+                "options_json": enc_opts,
+            }
+        )
+        if self.oom_once_encode:
+            self.oom_once_encode = False
+            self.last_error_text = "simulated encode OOM"
+            return qfe.QF_ERR_OOM
+        return self.encode_rc
+
+
+@pytest.fixture(autouse=True)
+def _clean_vae_cache_and_provenance():
+    qfh3._drain_vae_cache_for_shutdown()
+    qfcs._clear_latent_provenance()
+    yield
+    qfh3._drain_vae_cache_for_shutdown()
+    qfcs._clear_latent_provenance()
+
+
+# -- U15: 4-symbol qf_vae_encode* bindings & legacy compatibility -------------
+
+def test_capi_encode_bindings_and_legacy_compat():
+    lib_v27 = _FakeV027VaeLib(version=b"0.0.27", include_vae=True, include_vae_encode=True)
+    assert qfe.has_native_vae_api(lib_v27) is True
+    assert qfv.has_native_vae_encode_api(lib_v27) is True
+    qfv.assert_engine_supports_fast_vae(lib_v27)
+
+    # Struct layout fields match frozen public C-API verbatim
+    enc_cls = qfv.get_vae_encode_params_cls()
+    field_names = [f[0] for f in enc_cls._fields_]
+    assert field_names == [
+        "struct_size", "pixels_in", "latent_out", "latent_out_capacity", "dims",
+        "pixels_dtype", "out_dtype", "in_layout", "color_space", "flags",
+        "tile_h", "tile_w", "tile_overlap", "producer_stream", "options_json",
+    ]
+
+    # Legacy 37-symbol DSO (missing all 4 encode symbols) keeps has_native_vae_api()==True
+    lib_37 = _FakeV027VaeLib(version=b"0.0.26", include_vae=True, include_vae_encode=False)
+    assert qfe.has_native_vae_api(lib_37) is True
+    assert qfv.has_native_vae_encode_api(lib_37) is False
+
+    # Partial missing-1 encode symbol also cleanly reports False
+    lib_40 = _FakeV027VaeLib(version=b"0.0.27", omit_encode_symbol="qf_vae_encode")
+    assert qfe.has_native_vae_api(lib_40) is True
+    assert qfv.has_native_vae_encode_api(lib_40) is False
+
+    # Version gate rejects < 0.0.27, legacy -pc, and unparseable
+    for bad_ver in (b"0.0.26", b"0.0.25", b"0.0.27-pc", b"invalid", b""):
+        bad_lib = _FakeV027VaeLib(version=bad_ver)
+        with pytest.raises(qfe.QFVaeUnsupportedError):
+            qfv.assert_engine_supports_fast_vae(bad_lib)
+
+
+# -- Detection & rejection matrix across all families + Tier 1 int8_tensorwise -
+
+def test_detect_all_supported_families_and_rejections(tmp_path):
+    # Family A: FLUX.2 Diffusers + BN
+    t_f2, r_f2 = _flux2_diffusers_tensors()
+    p_f2 = _write_safetensors(tmp_path / "flux2.safetensors", t_f2, raw_payloads=r_f2)
+    s_f2 = qfv.detect_fast_vae_checkpoint(p_f2)
+    assert (s_f2.family, s_f2.vae_arch, s_f2.key_style) == ("autoencoder_kl_2d", "flux2_kl2d", "diffusers")
+    assert (s_f2.latent_channels, s_f2.spatial_downscale_ratio, s_f2.patch_size) == (128, 16, 2)
+    assert (s_f2.has_bn, s_f2.latent_dim, s_f2.truncates_unaligned_video_frames, s_f2.quant) == (True, 2, False, "dense")
+
+    # Family A: FLUX.2 Tier 1 int8_tensorwise (convrot=false)
+    t_f2q, r_f2q = _flux2_diffusers_tensors(with_quant=True)
+    p_f2q = _write_safetensors(tmp_path / "flux2_int8.safetensors", t_f2q, raw_payloads=r_f2q)
+    s_f2q = qfv.detect_fast_vae_checkpoint(p_f2q)
+    assert s_f2q.quant == "int8_tensorwise"
+
+    # Family A: reject unsupported format label & convrot=True on Conv-ResNet
+    t_badq, r_badq = _flux2_diffusers_tensors(bad_quant_fmt="int8_per_channel_conv")
+    p_badq = _write_safetensors(tmp_path / "flux2_badfmt.safetensors", t_badq, raw_payloads=r_badq)
+    with pytest.raises(ValueError, match="unsupported quantization format"):
+        qfv.detect_fast_vae_checkpoint(p_badq)
+
+    t_badcr, r_badcr = _flux2_diffusers_tensors(with_quant=True, convrot=True)
+    p_badcr = _write_safetensors(tmp_path / "flux2_badcr.safetensors", t_badcr, raw_payloads=r_badcr)
+    with pytest.raises(ValueError, match="convrot must be false"):
+        qfv.detect_fast_vae_checkpoint(p_badcr)
+
+    # Family A: FLUX.1 / Z-Image BFL (16ch, no post_quant_conv)
+    p_f1 = _write_safetensors(tmp_path / "z_ae.safetensors", _flux1_bfl_tensors())
+    s_f1 = qfv.detect_fast_vae_checkpoint(p_f1)
+    assert (s_f1.vae_arch, s_f1.key_style, s_f1.latent_channels, s_f1.spatial_downscale_ratio) == (
+        "flux1_kl2d", "comfy", 16, 8
+    )
+
+    # Family A: SDXL 8x & SD 4x upscaler
+    p_sdxl = _write_safetensors(tmp_path / "sdxl.safetensors", _sdxl_tensors(num_upsamples=3, diffusers=True))
+    s_sdxl = qfv.detect_fast_vae_checkpoint(p_sdxl)
+    assert (s_sdxl.vae_arch, s_sdxl.latent_channels, s_sdxl.spatial_downscale_ratio) == ("sdxl_kl2d", 4, 8)
+    p_sd4 = _write_safetensors(tmp_path / "sd4x.safetensors", _sdxl_tensors(num_upsamples=2, diffusers=False))
+    assert qfv.detect_fast_vae_checkpoint(p_sd4).spatial_downscale_ratio == 4
+
+    # Family B: Wan 2.1 flat (RGB 3ch)
+    p_w21 = _write_safetensors(tmp_path / "wan21.safetensors", _wan21_flat_tensors(out_ch=3))
+    s_w21 = qfv.detect_fast_vae_checkpoint(p_w21)
+    assert (s_w21.family, s_w21.vae_arch, s_w21.key_style) == ("wan_causal_3d", "wan21_causal3d", "wan21")
+    assert (s_w21.latent_channels, s_w21.out_channels, s_w21.spatial_downscale_ratio, s_w21.temporal_downscale_ratio) == (
+        16, 3, 8, 4
+    )
+    assert s_w21.latent_dim == 3 and s_w21.truncates_unaligned_video_frames is True
+
+    # Family B: Diffusers AutoencoderKLWan Qwen-Image Layered RGBA (4ch)
+    p_ql = _write_safetensors(tmp_path / "qwen_layer.safetensors", _diffusers_wan_rgba_tensors())
+    s_ql = qfv.detect_fast_vae_checkpoint(p_ql)
+    assert (s_ql.vae_arch, s_ql.key_style, s_ql.out_channels, s_ql.pad_channel_value) == (
+        "wan21_causal3d", "diffusers_wan", 4, 1.0
+    )
+    assert s_ql.truncates_unaligned_video_frames is True
+
+    # Family B: Wan 2.2 TI2V 5B (48ch, patch_size=2, 4x16x16)
+    p_w22 = _write_safetensors(tmp_path / "wan22.safetensors", _wan22_ti2v_tensors())
+    s_w22 = qfv.detect_fast_vae_checkpoint(p_w22)
+    assert (s_w22.vae_arch, s_w22.latent_channels, s_w22.out_channels, s_w22.patch_size) == (
+        "wan22_ti2v_causal3d", 48, 3, 2
+    )
+    assert (s_w22.spatial_downscale_ratio, s_w22.temporal_downscale_ratio, s_w22.truncates_unaligned_video_frames) == (
+        16, 4, True
+    )
+
+    # Family B: Qwen-Image 2.1 (64ch 5-stage tk=1 RGBA)
+    p_q21 = _write_safetensors(tmp_path / "qwen21.safetensors", _qwen_image21_tensors())
+    s_q21 = qfv.detect_fast_vae_checkpoint(p_q21)
+    assert (s_q21.vae_arch, s_q21.latent_channels, s_q21.out_channels, s_q21.temporal_kernel) == (
+        "qwen_image21_causal3d", 64, 4, 1
+    )
+    assert (s_q21.spatial_downscale_ratio, s_q21.temporal_downscale_ratio, s_q21.pad_channel_value) == (16, 1, 1.0)
+    assert s_q21.latent_dim == 2 and s_q21.not_video is True and s_q21.truncates_unaligned_video_frames is False
+
+    # Fail-closed rejection matrix
+    reject_cases = [
+        ("fp8.safetensors", {"decoder.conv1.weight": ("F8_E4M3", [8, 16, 3, 3, 3])}, "VF_REJ_FP8"),
+        ("aud.safetensors", {"pre_block.attn.zero_k_bias": ("F32", [8])}, "VF_REJ_AUD"),
+        ("ltx.safetensors", {"decoder.conv_in_x_t.weight": ("BF16", [8, 4])}, "VF_REJ_LTX"),
+        ("seedvr2.safetensors", {"decoder.up_blocks.2.upsamplers.0.upscale_conv.weight": ("F32", [4, 4, 3, 3])}, "VF_REJ_SEEDVR2"),
+        ("svd.safetensors", {"decoder.mid.block_1.mix_factor": ("F32", [1])}, "VF_REJ_SVD"),
+        ("hv64.safetensors", {"decoder.conv_in.weight": ("BF16", [8, 64, 3, 3])}, "VF_REJ_HUNYUAN"),
+        ("hv32_5d.safetensors", {"decoder.conv_in.weight": ("BF16", [8, 32, 3, 3, 3])}, "VF_REJ_HUNYUAN"),
+        ("mage.safetensors", {"student.dconv_encoder.0.weight": ("F32", [4, 4])}, "VF_REJ_MAGE"),
+        ("tae.safetensors", {"decoder.22.bias": ("F16", [12]), "decoder.1.weight": ("F16", [8, 16, 3, 3])}, "VF_REJ_TAE"),
+    ]
+    for fname, tmap, expected_code in reject_cases:
+        p_rej = _write_safetensors(tmp_path / fname, tmap)
+        spec_soft = qfv.detect_fast_vae_checkpoint(p_rej, raise_on_unsupported=False)
+        assert spec_soft.family == "unsupported"
+        assert spec_soft.unsupported_reason == expected_code
+        with pytest.raises(ValueError, match=expected_code):
+            qfv.detect_fast_vae_checkpoint(p_rej, raise_on_unsupported=True)
+
+
+# -- Diffusers AutoencoderKLWan -> Wan 2.1 remapper ---------------------------
+
+def test_remap_diffusers_wan_state_dict_bijection():
+    raw_keys = _diffusers_wan_rgba_tensors()
+    fake_sd = {k: torch.zeros(1) for k in raw_keys}
+    mapped = qfv.remap_diffusers_wan_state_dict(fake_sd)
+    assert "conv1.weight" in mapped
+    assert "conv2.weight" in mapped
+    assert "decoder.conv1.weight" in mapped
+    assert "decoder.head.0.gamma" in mapped
+    assert "decoder.head.2.weight" in mapped
+    assert "decoder.middle.0.residual.0.gamma" in mapped
+    assert "decoder.middle.0.residual.2.weight" in mapped
+    assert "decoder.middle.1.norm.gamma" in mapped
+    assert "decoder.middle.2.residual.0.gamma" in mapped
+    assert "decoder.upsamples.0.residual.0.gamma" in mapped
+    assert "decoder.upsamples.1.resample.1.weight" in mapped
+    assert "decoder.upsamples.1.time_conv.weight" in mapped
+    assert "decoder.upsamples.2.shortcut.weight" in mapped
+    assert "encoder.conv1.weight" in mapped
+    assert "encoder.head.0.gamma" in mapped
+    assert "encoder.head.2.weight" in mapped
+    assert "encoder.downsamples.0.residual.0.gamma" in mapped
+    assert "encoder.downsamples.2.resample.1.weight" in mapped
+    assert len(mapped) == len(fake_sd)
+
+
+# -- 4-SM Turing FP16 guard ---------------------------------------------------
+
+def test_sm75_bf16_guard_and_precision_resolution():
+    lib_sm75 = _FakeV027VaeLib(arch_code=75)
+    lib_sm89 = _FakeV027VaeLib(arch_code=89)
+    lib_sm86 = _FakeV027VaeLib(arch_code=86)
+    lib_sm120 = _FakeV027VaeLib(arch_code=120)
+
+    assert qfv.device_supports_native_bf16("cuda:0", lib=lib_sm75) is False
+    assert qfv.device_supports_native_bf16("cuda:0", lib=lib_sm86) is True
+    assert qfv.device_supports_native_bf16("cuda:0", lib=lib_sm89) is True
+    assert qfv.device_supports_native_bf16("cuda:0", lib=lib_sm120) is True
+
+    # Pre-Ampere (arch_code=75): auto & bf16 both stay on FP16
+    assert qfv.resolve_fast_vae_dtype("auto", "cuda:0", lib=lib_sm75) == torch.float16
+    assert qfv.resolve_fast_vae_dtype("bf16", "cuda:0", lib=lib_sm75) == torch.float16
+    assert qfv.resolve_fast_vae_dtype("fp32", "cuda:0", lib=lib_sm75) == torch.float32
+
+    # Ampere/Ada/Blackwell: auto selects BF16 (or FP16 for F16 checkpoints)
+    assert qfv.resolve_fast_vae_dtype("auto", "cuda:0", lib=lib_sm89, checkpoint_dtype="BF16") == torch.bfloat16
+    assert qfv.resolve_fast_vae_dtype("auto", "cuda:0", lib=lib_sm89, checkpoint_dtype="F16") == torch.float16
+    assert qfv.resolve_fast_vae_dtype("bf16", "cuda:0", lib=lib_sm120) == torch.bfloat16
+
+    # CPU guard
+    with pytest.raises(ValueError, match="not supported on CPU"):
+        qfv.resolve_fast_vae_dtype("fp16", "cpu")
+    assert qfv.resolve_fast_vae_dtype("auto", "cpu") == torch.float32
+
+
+# -- U16 + M15: Node contract, display name, @console_safe_methods, lifecycle -
+
+def test_loader_lifecycle_node_contract_and_m15(tmp_path):
+    # Node naming & display name contract (no 'Loader' suffix -> zero api_key injection)
+    assert qfv.QuantFuncFastVAE.__name__ == "QuantFuncFastVAE"
+    assert not qfv.QuantFuncFastVAE.__name__.endswith("Loader")
+    assert qfv.NODE_DISPLAY_NAME == "QuantFunc Universal Fast VAE"
+    assert qfv.NODE_DISPLAY_NAME != "QuantFunc Fast VAE"
+
+    # M15: confirm a Loader-suffixed name WOULD match api_key_test's selector
+    assert "QuantFuncFastVAELoader".startswith("QuantFunc") and "QuantFuncFastVAELoader".endswith("Loader")
+
+    spec_in = qfv.QuantFuncFastVAE.INPUT_TYPES()
+    assert list(spec_in.keys()) == ["required"]
+    assert list(spec_in["required"].keys()) == ["vae_name"]
+    assert "optional" not in spec_in
+    for bucket in ("required", "optional", "hidden"):
+        bucket_map = spec_in.get(bucket, {})
+        for forbidden_key in ("api_key", "backend", "precision", "attention_mode"):
+            assert forbidden_key not in bucket_map
+
+    # Verify @qfe.console_safe_methods decorates all ComfyUI-facing classes
+    src = Path(_PLUGIN_DIR, "qf_fast_vae.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    cls_decs = {
+        n.name: [ast.unparse(d) for d in n.decorator_list]
+        for n in ast.walk(tree)
+        if isinstance(n, ast.ClassDef)
+    }
+    for cls_name in (
+        "_QuantFuncFastVaeModel",
+        "_QuantFuncFastVaePatcher",
+        "_QuantFuncFastComfyVAE",
+        "QuantFuncFastVAE",
+    ):
+        assert any(d.endswith("console_safe_methods") for d in cls_decs[cls_name]), (
+            f"{cls_name} missing @qfe.console_safe_methods: {cls_decs[cls_name]}"
+        )
+
+    # Trust-boundary validation accepts valid modes and rejects bad backend/precision/attention_mode/traversal path
+    for valid_attn in ("auto", "fp16", "sparse"):
+        assert qfv.QuantFuncFastVAE.VALIDATE_INPUTS(attention_mode=valid_attn) is True
+    assert isinstance(qfv.QuantFuncFastVAE.VALIDATE_INPUTS(backend="invalid"), str)
+    assert isinstance(qfv.QuantFuncFastVAE.VALIDATE_INPUTS(precision="int4"), str)
+    assert isinstance(qfv.QuantFuncFastVAE.VALIDATE_INPUTS(attention_mode="invalid"), str)
+    assert isinstance(qfv.QuantFuncFastVAE.VALIDATE_INPUTS(vae_name="../escape.safetensors"), str)
+
+    # Lifecycle: lazy load -> zero create until decode -> detach unloads VRAM to 0
+    t_f2, r_f2 = _flux2_diffusers_tensors()
+    p_f2 = _write_safetensors(tmp_path / "flux2_life.safetensors", t_f2, raw_payloads=r_f2)
+    lib = _FakeV027VaeLib(version=b"0.0.27", arch_code=89)
+
+    with (
+        mock.patch.object(qfe, "has_ready_so", return_value=True),
+        mock.patch.object(qfe, "load_lib", return_value=lib),
+        mock.patch.object(cmm, "load_models_gpu", lambda *a, **k: None),
+    ):
+        vae = qfv.load_fast_comfy_vae(p_f2, device=torch.device("cuda:0"), backend="native", precision="auto", lazy=True)
+        assert len(lib.created_configs) == 0  # lazy: zero eager create
+        assert vae.patcher.loaded_size() == 0
+        assert vae.model_size() > 0
+
+        z = torch.zeros((1, 128, 2, 2), dtype=torch.float32)
+        out = vae.decode(z)
+        assert tuple(out.shape) == (1, 32, 32, 3)
+        assert len(lib.created_configs) == 1
+        assert vae.patcher.loaded_size() == lib.initial_resident_bytes
+
+        # Partial unload & full detach release VRAM to 0
+        freed = vae.patcher.partially_unload(torch.device("cpu"), 64 * 1024 * 1024)
+        assert freed == 64 * 1024 * 1024
+        vae.patcher.detach(unpatch_all=True)
+        assert vae.first_stage_model._qf.resident_vram_bytes() == 0
+
+    # Fallback tests: FP8 & <0.0.27 engine fall back in auto mode, fail closed in native mode
+    p_fp8 = _write_safetensors(tmp_path / "fp8_fb.safetensors", {"decoder.conv1.weight": ("F8_E4M3", [8, 16, 3, 3, 3])})
+    sentinel_stock = object()
+    with mock.patch.object(qfv, "_load_stock_comfy_vae", return_value=sentinel_stock) as mock_fb:
+        assert qfv.load_fast_comfy_vae(p_fp8, device=torch.device("cpu"), backend="auto") is sentinel_stock
+        assert mock_fb.call_count == 1
+    with pytest.raises(ValueError, match="VF_REJ_FP8"):
+        qfv.load_fast_comfy_vae(p_fp8, device=torch.device("cuda:0"), backend="native")
+
+    lib_old = _FakeV027VaeLib(version=b"0.0.26")
+    with (
+        mock.patch.object(qfe, "has_ready_so", return_value=True),
+        mock.patch.object(qfe, "load_lib", return_value=lib_old),
+        mock.patch.object(qfv, "_load_stock_comfy_vae", return_value=sentinel_stock) as mock_fb2,
+    ):
+        assert qfv.load_fast_comfy_vae(p_f2, device=torch.device("cuda:0"), backend="auto") is sentinel_stock
+        assert mock_fb2.call_count == 1
+        with pytest.raises(qfe.QFVaeUnsupportedError):
+            qfv.load_fast_comfy_vae(p_f2, device=torch.device("cuda:0"), backend="native")
+
+
+# -- Native decode/encode, 4ch RGBA, OOM tiled retry & M18 no-double-scale ----
+
+def test_native_decode_encode_rgba_and_m18_no_double_scale(tmp_path):
+    lib = _FakeV027VaeLib(version=b"0.0.27", arch_code=89, oom_once_decode=True, oom_once_encode=True)
+
+    # 1. Qwen-Image 2.1 64ch 4ch RGBA (decode + encode + 3ch->4ch pad_channel_value=1.0)
+    p_q21 = _write_safetensors(tmp_path / "qwen21_rt.safetensors", _qwen_image21_tensors())
+    with (
+        mock.patch.object(qfe, "has_ready_so", return_value=True),
+        mock.patch.object(qfe, "load_lib", return_value=lib),
+        mock.patch.object(cmm, "load_models_gpu", lambda *a, **k: None),
+        mock.patch.object(cmm, "soft_empty_cache", lambda: None),
+    ):
+        vae = qfv.load_fast_comfy_vae(p_q21, device=torch.device("cuda:0"), backend="native", lazy=True)
+        assert vae.output_channels == 4
+        assert vae.pad_channel_value == 1.0
+        assert vae.truncates_unaligned_video_frames is False
+
+        # Decode triggers OOM once, then retries with tile >= 32
+        img = vae.decode(torch.zeros((1, 64, 2, 2), dtype=torch.float32))
+        assert tuple(img.shape) == (1, 32, 32, 4)
+        assert len(lib.decode_records) == 2
+        assert lib.decode_records[1]["tile_h"] >= 32
+        for rec in lib.decode_records:
+            assert rec["out_layout"] == qfe._QF_VAE_LAYOUT_BTHWC
+            assert rec["color_space"] == qfe._QF_VAE_COLOR_RGB_01
+            assert (rec["flags"] & qfe._QF_VAE_FLAG_APPLY_LATENT_DENORM) == 0
+
+        # Encode 3ch RGB -> auto-padded to 4ch RGBA with alpha=1.0 by vae_encode_crop_pixels!
+        rgb3 = torch.full((1, 32, 32, 3), 0.5, dtype=torch.float32)
+        lat = vae.encode(rgb3)
+        assert tuple(lat.shape) == (1, 64, 2, 2)
+        assert len(lib.encode_records) == 2  # OOM once -> tiled retry
+        for rec in lib.encode_records:
+            assert rec["in_layout"] == qfe._QF_VAE_LAYOUT_BTHWC
+            assert rec["color_space"] == qfe._QF_VAE_COLOR_RGB_01
+            assert rec["dims"][-1] == 4  # padded 3ch -> 4ch RGBA
+            assert (rec["flags"] & qfv._capi_spec().enc_flag_apply_norm) == 0
+
+    # M18 mutation check: forcing APPLY_LATENT_DENORM on decode MUST fail the zero-double-scale check
+    src = Path(_PLUGIN_DIR, "qf_fast_vae.py").read_text(encoding="utf-8")
+    target_line = "        flags = 0\n        if z_in.device.type == \"cpu\":"
+    assert target_line in src
+    mut_src = src.replace(
+        target_line,
+        "        flags = spec_c.dec_flag_apply_denorm\n        if z_in.device.type == \"cpu\":",
+        1,
+    )
+    mut_mod = types.ModuleType(f"{_PKG.__name__}.qf_fast_vae_m18")
+    mut_mod.__package__ = _PKG.__name__
+    exec(compile(mut_src, "qf_fast_vae_m18.py", "exec"), mut_mod.__dict__)
+    lib_m18 = _FakeV027VaeLib(version=b"0.0.27", arch_code=89)
+    with (
+        mock.patch.object(qfe, "has_ready_so", return_value=True),
+        mock.patch.object(qfe, "load_lib", return_value=lib_m18),
+        mock.patch.object(cmm, "load_models_gpu", lambda *a, **k: None),
+    ):
+        vae_m18 = mut_mod.load_fast_comfy_vae(p_q21, device=torch.device("cuda:0"), backend="native")
+        vae_m18.decode(torch.zeros((1, 64, 2, 2), dtype=torch.float32))
+        assert (lib_m18.decode_records[-1]["flags"] & qfe._QF_VAE_FLAG_APPLY_LATENT_DENORM) != 0
+
+
+# -- U17 + M16 + M17: refs_speedup provenance & 4k+1 Wan video truncation -----
+
+def test_refs_speedup_provenance_4k1_and_mutations(tmp_path):
+    lib = _FakeV027VaeLib(version=b"0.0.27", arch_code=89)
+    t_f2, r_f2 = _flux2_diffusers_tensors()
+    p_f2 = _write_safetensors(tmp_path / "flux2_prov.safetensors", t_f2, raw_payloads=r_f2)
+    p_q21 = _write_safetensors(tmp_path / "qwen21_prov.safetensors", _qwen_image21_tensors())
+    p_w21 = _write_safetensors(tmp_path / "wan21_prov.safetensors", _wan21_flat_tensors(out_ch=3))
+
+    with (
+        mock.patch.object(qfe, "has_ready_so", return_value=True),
+        mock.patch.object(qfe, "load_lib", return_value=lib),
+        mock.patch.object(cmm, "load_models_gpu", lambda *a, **k: None),
+    ):
+        # 1. 2D RGB (FLUX.2) & 4ch RGBA (Qwen-Image 2.1): provenance captured on encode & encode_tiled
+        vae_f2 = qfv.load_fast_comfy_vae(p_f2, device=torch.device("cuda:0"), backend="native")
+        px_rgb = torch.rand((1, 64, 64, 3), dtype=torch.float32)
+        lat_f2 = vae_f2.encode(px_rgb)
+        luma_f2 = qfcs.lookup_latent_provenance(lat_f2)
+        assert luma_f2 is not None and tuple(luma_f2.shape) == (1, 64, 64, 1)
+
+        lat_f2_t = vae_f2.encode_tiled(px_rgb, tile_x=32, tile_y=32, overlap=16)
+        luma_f2_t = qfcs.lookup_latent_provenance(lat_f2_t)
+        assert luma_f2_t is not None and tuple(luma_f2_t.shape) == (1, 64, 64, 1)
+
+        vae_q21 = qfv.load_fast_comfy_vae(p_q21, device=torch.device("cuda:0"), backend="native")
+        px_rgba = torch.rand((1, 64, 64, 4), dtype=torch.float32)
+        lat_q21 = vae_q21.encode(px_rgba)
+        luma_q21 = qfcs.lookup_latent_provenance(lat_q21)
+        assert luma_q21 is not None and tuple(luma_q21.shape) == (1, 64, 64, 1)
+
+        # 2. Wan 3D Fast VAE: handles_tiling=True AND truncates_unaligned_video_frames=True
+        vae_w21 = qfv.load_fast_comfy_vae(p_w21, device=torch.device("cuda:0"), backend="native")
+        assert vae_w21.handles_tiling is True
+        assert vae_w21.truncates_unaligned_video_frames is True
+        assert vae_w21.upscale_ratio[0](vae_w21.downscale_ratio[0](7)) == 5
+
+        px7 = torch.rand((7, 32, 32, 3), dtype=torch.float32)
+        lat_w21 = vae_w21.encode(px7)
+        # Native encode truncated F=7 -> F_eff=5 -> T_lat=2
+        assert tuple(lat_w21.shape) == (1, 16, 2, 4, 4)
+        assert lib.encode_records[-1]["dims"][1] == 5
+
+        # Simulate Phase 2B qf_cond_select.py:2859 elif contract (or run live if already wired)
+        cs_src = Path(_PLUGIN_DIR, "qf_cond_select.py").read_text(encoding="utf-8")
+        anchor = '        if tiled and is_video_vae and not bool(getattr(vae, "handles_tiling", False)):'
+        assert anchor in cs_src
+        if "truncates_unaligned_video_frames" in cs_src:
+            cs_phase2 = qfcs
+        else:
+            patched_cs_src = cs_src.replace(
+                anchor,
+                '        if (\n'
+                '            (tiled and is_video_vae and not bool(getattr(vae, "handles_tiling", False)))\n'
+                '            or (is_video_vae and bool(getattr(vae, "truncates_unaligned_video_frames", False)))\n'
+                '        ):',
+                1,
+            )
+            cs_phase2 = types.ModuleType(f"{_PKG.__name__}.qf_cond_select_p2_sim")
+            cs_phase2.__package__ = _PKG.__name__
+            sys.modules[cs_phase2.__name__] = cs_phase2
+            try:
+                exec(compile(patched_cs_src, "qf_cond_select_p2_sim.py", "exec"), cs_phase2.__dict__)
+            finally:
+                sys.modules.pop(cs_phase2.__name__, None)
+
+        # Wan 3D (handles_tiling=True, truncates_unaligned_video_frames=True): F=7 -> provenance T=5
+        lat_probe_wan = torch.zeros((1, 16, 2, 4, 4), dtype=torch.float32)
+        cs_phase2._record_vae_encode_provenance(vae_w21, px7, lat_probe_wan, tiled=False)
+        assert int(cs_phase2.lookup_latent_provenance(lat_probe_wan).shape[0]) == 5
+
+        lat_probe_wan_t = torch.zeros((1, 16, 2, 4, 4), dtype=torch.float32)
+        cs_phase2._record_vae_encode_provenance(vae_w21, px7, lat_probe_wan_t, tiled=True)
+        assert int(cs_phase2.lookup_latent_provenance(lat_probe_wan_t).shape[0]) == 5
+
+        # H3 VAE semantics (handles_tiling=True, truncates_unaligned_video_frames=False): F=11 preserved!
+        class _FakeH3VAE:
+            latent_dim = 3
+            not_video = False
+            handles_tiling = True
+            upscale_ratio = (lambda self, a: max(1, 4 * a - 3), 16, 16)
+            downscale_ratio = (lambda self, a: max(1, (a + 3) // 4), 16, 16)
+
+        h3_dummy = _FakeH3VAE()
+        h3_dummy.upscale_ratio = (lambda a: max(1, 4 * a - 3), 16, 16)
+        h3_dummy.downscale_ratio = (lambda a: max(1, (a + 3) // 4), 16, 16)
+        px11 = torch.rand((11, 32, 32, 3), dtype=torch.float32)
+        lat_h3 = torch.zeros((1, 24, 3, 2, 2), dtype=torch.float32)
+        cs_phase2._record_vae_encode_provenance(h3_dummy, px11, lat_h3, tiled=True)
+        assert int(cs_phase2.lookup_latent_provenance(lat_h3).shape[0]) == 11
+
+        # M17 mutation kill: clearing truncates_unaligned_video_frames breaks F=7 -> 5 truncation
+        vae_w21.truncates_unaligned_video_frames = False
+        lat_m17 = torch.zeros((1, 16, 2, 4, 4), dtype=torch.float32)
+        cs_phase2._record_vae_encode_provenance(vae_w21, px7, lat_m17, tiled=True)
+        assert int(cs_phase2.lookup_latent_provenance(lat_m17).shape[0]) == 7  # mutant misses truncation
+
+    # M16 mutation kill: commenting out install_vae_provenance_hook loses provenance on Fast VAE
+    fv_src = Path(_PLUGIN_DIR, "qf_fast_vae.py").read_text(encoding="utf-8")
+    hook_stmt = "qfcs.install_vae_provenance_hook(_QuantFuncFastComfyVAE)"
+    assert hook_stmt in fv_src
+    mut_fv_src = fv_src.replace(hook_stmt, "pass", 1)
+    mut_fv = types.ModuleType(f"{_PKG.__name__}.qf_fast_vae_m16")
+    mut_fv.__package__ = _PKG.__name__
+    sys.modules[mut_fv.__name__] = mut_fv
+    try:
+        exec(compile(mut_fv_src, "qf_fast_vae_m16.py", "exec"), mut_fv.__dict__)
+    finally:
+        sys.modules.pop(mut_fv.__name__, None)
+    with (
+        mock.patch.object(qfe, "has_ready_so", return_value=True),
+        mock.patch.object(qfe, "load_lib", return_value=lib),
+        mock.patch.object(cmm, "load_models_gpu", lambda *a, **k: None),
+    ):
+        qfcs._clear_latent_provenance()
+        vae_m16 = mut_fv.load_fast_comfy_vae(p_f2, device=torch.device("cuda:0"), backend="native")
+        lat_m16 = vae_m16.encode(torch.rand((1, 64, 64, 3), dtype=torch.float32))
+        assert qfcs.lookup_latent_provenance(lat_m16) is None
+
+
+# -- Attention mode escape valve: passthrough, fail-closed & workflow compat --
+
+def test_attention_mode_passthrough_validation_and_workflow_compat(tmp_path):
+    t_f2, r_f2 = _flux2_diffusers_tensors()
+    p_f2 = _write_safetensors(tmp_path / "flux2_attn.safetensors", t_f2, raw_payloads=r_f2)
+
+    # 1. Negative controls: fail-closed on every entry point
+    for bad_mode in ("bogus", "sdpa", "AUTO", "", None, 123, True):
+        assert isinstance(qfv.QuantFuncFastVAE.VALIDATE_INPUTS(attention_mode=bad_mode), str)
+        with pytest.raises(ValueError, match="attention_mode"):
+            qfv.validate_attention_mode(bad_mode)
+        with pytest.raises(ValueError, match="attention_mode"):
+            qfv.load_fast_comfy_vae(p_f2, device=torch.device("cpu"), backend="python", attention_mode=bad_mode)
+        with pytest.raises(ValueError, match="attention_mode"):
+            qfv._QuantFuncFastVaeModel(
+                qfv.detect_fast_vae_checkpoint(p_f2),
+                torch.float16,
+                object(),
+                attention_mode=bad_mode,
+            )
+        with (
+            mock.patch.object(qfv._folder_paths, "get_folder_paths", return_value=[str(tmp_path)]),
+            pytest.raises(ValueError, match="attention_mode"),
+        ):
+            qfv.QuantFuncFastVAE().load_vae("flux2_attn.safetensors", backend="auto", precision="auto", attention_mode=bad_mode)
+
+    # 2. Example workflows compatibility: all 37 shipped QuantFuncFastVAE nodes expose only
+    #    the single vae_name dropdown (isomorphic with QuantFuncH3VAE / stock VAELoader: 1-slot
+    #    [vae_name], widgets_values_named={"vae_name": vae_name}, inputs=[], height=58).
+    wf_dir = Path(_PLUGIN_DIR, "example_workflows")
+    fast_vae_nodes_seen = 0
+    for wf_path in sorted(wf_dir.glob("*.json")):
+        wf = json.loads(wf_path.read_text(encoding="utf-8"))
+        for node in wf.get("nodes", []):
+            if node.get("type") == "QuantFuncFastVAE":
+                fast_vae_nodes_seen += 1
+                wv = node.get("widgets_values", [])
+                assert len(wv) == 1 and isinstance(wv[0], str) and wv[0], (
+                    f"{wf_path.name}: QuantFuncFastVAE must have single [vae_name] widget, got {wv!r}"
+                )
+                assert node.get("widgets_values_named") == {"vae_name": wv[0]}, (
+                    f"{wf_path.name}: QuantFuncFastVAE widgets_values_named={node.get('widgets_values_named')!r}"
+                )
+                assert (node.get("inputs") or []) == [], (
+                    f"{wf_path.name}: QuantFuncFastVAE must have empty inputs, got {node.get('inputs')!r}"
+                )
+                assert node.get("size", [0, 0])[1] == 58, (
+                    f"{wf_path.name}: QuantFuncFastVAE single-dropdown height must be 58, got {node.get('size')!r}"
+                )
+    assert fast_vae_nodes_seen == 37
+
+    # 3. Legacy 3-argument invocation defaults attention_mode to "auto" and forwards through create + decode
+    lib = _FakeV027VaeLib(version=b"0.0.27", arch_code=89)
+    with (
+        mock.patch.object(qfv._folder_paths, "get_folder_paths", return_value=[str(tmp_path)]),
+        mock.patch.object(qfe, "has_ready_so", return_value=True),
+        mock.patch.object(qfe, "load_lib", return_value=lib),
+        mock.patch.object(cmm, "vae_device", lambda: torch.device("cuda:0")),
+        mock.patch.object(cmm, "load_models_gpu", lambda *a, **k: None),
+        mock.patch.object(qfv, "resolve_fast_vae_dtype", return_value=torch.float16),
+    ):
+        (vae_legacy,) = qfv.QuantFuncFastVAE().load_vae("flux2_attn.safetensors", "native", "auto")
+        assert vae_legacy.first_stage_model.attention_mode == "auto"
+        z = torch.zeros((1, 128, 2, 2), dtype=torch.float32)
+        vae_legacy.decode(z)
+        assert lib.created_configs[-1]["cfg"]["attention_mode"] == "auto"
+        assert lib.decode_records[-1]["options_json"] == {"attention_mode": "auto"}
+
+        # 4. Positive passthrough for all supported modes, decode, decode_tiled, encode, and cache separation
+        seen_handles = set()
+        loaded_vaes = {}
+        for expected_idx, mode in enumerate(("auto", "fp16", "sparse"), start=1):
+            (vae_node,) = qfv.QuantFuncFastVAE().load_vae(
+                "flux2_attn.safetensors",
+                backend="native",
+                precision="auto",
+                attention_mode=mode,
+            )
+            loaded_vaes[mode] = vae_node
+            assert vae_node.first_stage_model.attention_mode == mode
+            out = vae_node.decode(z)
+            assert tuple(out.shape) == (1, 32, 32, 3)
+            assert lib.created_configs[-1]["cfg"]["attention_mode"] == mode
+            assert lib.decode_records[-1]["options_json"] == {"attention_mode": mode}
+
+            out_tiled = vae_node.decode_tiled(z, tile_x=1, tile_y=1, overlap=0)
+            assert tuple(out_tiled.shape) == (1, 32, 32, 3)
+            assert lib.decode_records[-1]["options_json"] == {"attention_mode": mode}
+
+            lat = vae_node.encode(torch.rand((1, 32, 32, 3), dtype=torch.float32))
+            assert tuple(lat.shape) == (1, 128, 2, 2)
+            assert lib.encode_records[-1]["options_json"] is None
+            seen_handles.add(lib.decode_records[-1]["handle"])
+            assert len(lib.created_configs) == expected_idx
+
+        assert len(seen_handles) == 3
+        assert len(loaded_vaes) == 3
+
+        # Re-loading with an already cached attention_mode reuses existing handle without recreating
+        (vae_reused,) = qfv.QuantFuncFastVAE().load_vae(
+            "flux2_attn.safetensors",
+            backend="native",
+            precision="auto",
+            attention_mode="fp16",
+        )
+        vae_reused.decode(z)
+        assert len(lib.created_configs) == 3
+        assert lib.decode_records[-1]["options_json"] == {"attention_mode": "fp16"}
+
+    # 5. Mutation kill: dropping options_json passthrough on decode breaks attention_mode propagation
+    fv_src = Path(_PLUGIN_DIR, "qf_fast_vae.py").read_text(encoding="utf-8")
+    opts_stmt = "options_json=opts_bytes,"
+    assert opts_stmt in fv_src
+    mut_src = fv_src.replace(opts_stmt, "options_json=None,", 1)
+    mut_mod = types.ModuleType(f"{_PKG.__name__}.qf_fast_vae_attn_mut")
+    mut_mod.__package__ = _PKG.__name__
+    sys.modules[mut_mod.__name__] = mut_mod
+    try:
+        exec(compile(mut_src, "qf_fast_vae_attn_mut.py", "exec"), mut_mod.__dict__)
+    finally:
+        sys.modules.pop(mut_mod.__name__, None)
+
+    lib_mut = _FakeV027VaeLib(version=b"0.0.27", arch_code=89)
+    with (
+        mock.patch.object(qfe, "has_ready_so", return_value=True),
+        mock.patch.object(qfe, "load_lib", return_value=lib_mut),
+        mock.patch.object(cmm, "load_models_gpu", lambda *a, **k: None),
+    ):
+        vae_mut = mut_mod.load_fast_comfy_vae(
+            p_f2,
+            device=torch.device("cuda:0"),
+            backend="native",
+            attention_mode="fp16",
+        )
+        vae_mut.decode(torch.zeros((1, 128, 2, 2), dtype=torch.float32))
+        assert lib_mut.decode_records[-1]["options_json"] != {"attention_mode": "fp16"}
+
+
+# -- Pillar 1: Universal cross-stage VRAM eviction & accurate memory_used -----
+
+def test_cross_stage_vram_eviction_and_memory_estimates(tmp_path):
+    GIB = 1 << 30
+    MIB = 1 << 20
+    total_48g = int(45.5 * GIB)
+    dit_bytes = int(22.6 * GIB)
+    cuda0 = torch.device("cuda:0")
+
+    state = {"phys_free": 1 * GIB, "torch_cache": 0, "free_at_decode": None, "free_at_encode": None, "soft_empty": 0}
+
+    class _SpyFastVaeLib(_FakeV027VaeLib):
+        def _impl_decode(self, handle, params_ptr):
+            state["free_at_decode"] = state["phys_free"]
+            return super()._impl_decode(handle, params_ptr)
+
+        def _impl_encode(self, handle, params_ptr):
+            state["free_at_encode"] = state["phys_free"]
+            return super()._impl_encode(handle, params_ptr)
+
+    p_w21 = _write_safetensors(tmp_path / "wan21_p1.safetensors", _wan21_flat_tensors(out_ch=3))
+    lib = _SpyFastVaeLib(version=b"0.0.27", arch_code=89, resident_bytes=512 * MIB)
+
+    with (
+        mock.patch.object(qfe, "has_ready_so", return_value=True),
+        mock.patch.object(qfe, "load_lib", return_value=lib),
+        mock.patch.object(cmm, "get_total_memory", return_value=total_48g),
+        mock.patch.object(cmm, "extra_reserved_memory", return_value=400 * MIB),
+        mock.patch.object(cmm, "load_models_gpu", lambda *a, **k: None),
+    ):
+        vae = qfv.load_fast_comfy_vae(p_w21, device=cuda0, backend="native", lazy=True)
+        # 1. Lazy zero-create invariant & accurate 3D decode/encode estimates (BTHWC supported)
+        assert len(lib.created_configs) == 0
+        dec_720p = vae.memory_used_decode((1, 16, 21, 90, 160), torch.float16)
+        enc_720p = vae.memory_used_encode((1, 17, 720, 1280, 3), torch.float16)
+        assert dec_720p >= 4 * GIB, f"expected >=4 GiB for 3D 720p decode, got {dec_720p}"
+        assert enc_720p >= 3 * GIB, f"expected >=3 GiB for 3D 720p BTHWC encode, got {enc_720p}"
+        assert len(lib.created_configs) == 0
+
+        # 2. 6 GB / 8 GB GPU cap <= 85% of total VRAM (zero OOM)
+        for tier_gb in (6, 8):
+            tier_b = tier_gb * GIB
+            with mock.patch.object(cmm, "get_total_memory", return_value=tier_b):
+                assert vae.memory_used_decode((1, 16, 21, 135, 240), torch.float16) <= (tier_b * 85) // 100
+                assert vae.memory_used_encode((1, 17, 1080, 1920, 3), torch.float16) <= (tier_b * 85) // 100
+
+        # 3. 48 GB co-residency bug: idle DiT (22.6 GiB) with 1 GiB free -> evicted before decode & encode
+        class _IdleDitLM:
+            def __init__(self):
+                self.model = types.SimpleNamespace(
+                    model=types.SimpleNamespace(name="idle_dit"),
+                    load_device=cuda0,
+                    model_size=lambda: dit_bytes,
+                    loaded_size=lambda: self._loaded,
+                    is_clone=lambda _o: False,
+                )
+                self.device = cuda0
+                self.currently_used = False
+                self._total = dit_bytes
+                self._loaded = dit_bytes
+                self.full_unloads = 0
+
+            def is_dead(self):
+                return False
+
+            def model_loaded_memory(self):
+                return self._loaded
+
+            def model_offloaded_memory(self):
+                return max(0, self._total - self._loaded)
+
+            def model_unload(self, memory_to_free=None, unpatch_weights=True):
+                _ = unpatch_weights
+                if memory_to_free is not None and memory_to_free < self._loaded:
+                    freed = min(self._loaded, int(memory_to_free))
+                    self._loaded -= freed
+                    state["torch_cache"] += freed
+                    return False
+                state["torch_cache"] += self._loaded
+                self._loaded = 0
+                self.full_unloads += 1
+                return True
+
+        dit_lm = _IdleDitLM()
+        vae_lm = types.SimpleNamespace(
+            model=vae.patcher,
+            device=cuda0,
+            currently_used=True,
+            is_dead=lambda: False,
+            model_loaded_memory=lambda: vae.patcher.loaded_size(),
+            model_offloaded_memory=lambda: 0,
+            model_unload=lambda *a, **k: (_ for _ in ()).throw(AssertionError("FastVAE must not self-evict")),
+        )
+        loaded_list = [vae_lm, dit_lm]
+
+        def _sim_soft_empty():
+            state["soft_empty"] += 1
+            state["phys_free"] += state["torch_cache"]
+            state["torch_cache"] = 0
+
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "mem_get_info", side_effect=lambda _d=None: (state["phys_free"], total_48g)),
+            mock.patch.object(cmm, "current_loaded_models", loaded_list),
+            mock.patch.object(cmm, "free_memory", return_value=[]),
+            mock.patch.object(cmm, "soft_empty_cache", side_effect=_sim_soft_empty),
+        ):
+            vae.decode(torch.zeros((1, 16, 2, 4, 4), dtype=torch.float32))
+            assert state["free_at_decode"] == 1 * GIB + dit_bytes
+            assert dit_lm.full_unloads == 1
+            assert dit_lm not in loaded_list and vae_lm in loaded_list
+
+            # Re-stage idle DiT before encode -> evicted cleanly before qf_vae_encode
+            dit_lm._loaded = dit_bytes
+            loaded_list.append(dit_lm)
+            state["phys_free"] = 1 * GIB
+            vae.encode(torch.rand((5, 32, 32, 3), dtype=torch.float32))
+            assert state["free_at_encode"] == 1 * GIB + dit_bytes
+            assert dit_lm.full_unloads == 2
+            assert dit_lm not in loaded_list and vae_lm in loaded_list
+
+        # 4. Mutation kill: disabling reclaim_comfy_vram_for_stage leaves phys_free stuck at 1 GiB at decode
+        state["phys_free"] = 1 * GIB
+        state["free_at_decode"] = None
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "mem_get_info", side_effect=lambda _d=None: (state["phys_free"], total_48g)),
+            mock.patch.object(qfe, "reclaim_comfy_vram_for_stage", return_value=0),
+        ):
+            vae.decode(torch.zeros((1, 16, 2, 4, 4), dtype=torch.float32))
+        assert state["free_at_decode"] == 1 * GIB
+
+
+# -- OpSec, banned-terms, and encoding hygiene self-audit on new files --------
+
+def test_new_files_opsec_and_hygiene_clean():
+    if _TESTS_DIR not in sys.path:
+        sys.path.insert(0, _TESTS_DIR)
+    import _banned_terms as bt  # noqa: PLC0415
+    import public_opsec_ip_hygiene_test as opsec  # noqa: PLC0415
+
+    for rel in ("qf_fast_vae.py", "tests/fast_vae_test.py"):
+        text = Path(_PLUGIN_DIR, rel).read_text(encoding="utf-8")
+        assert bt.term_hits(text) == [], f"banned terms in {rel}"
+        assert bt.mode_id_hits(text) == [], f"banned mode_ids in {rel}"
+        assert opsec.PERSONAL_PATH_RE.search(text) is None, f"personal path in {rel}"
+        assert opsec.PRIVATE_SRC_EXT_RE.search(text) is None, f"private src ext in {rel}"
+        assert opsec.DRAFT_PLACEHOLDER_RE.search(text) is None, f"draft placeholder in {rel}"
+        assert opsec.PRIVATE_GH_URL_RE.search(text) is None, f"private gh url in {rel}"
+        t1_hits = opsec.scan_five_channels(
+            text,
+            idents=opsec.T1_IDENTS,
+            ngrams=opsec.T1_NGRAMS,
+            cjk=opsec.T1_CJK,
+            check_substr=False,
+        )
+        assert t1_hits == [], f"Tier 1 hits in {rel}: {t1_hits}"
+
+        # Tier 3 scan on comments, docstrings, raise messages
+        tree = ast.parse(text)
+        segs = []
+        for n in ast.walk(tree):
+            if isinstance(n, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                doc = ast.get_docstring(n, clean=False)
+                if doc:
+                    segs.append((getattr(n, "lineno", 1), doc))
+            if isinstance(n, ast.Raise) and n.exc is not None:
+                segs.append((n.lineno, ast.unparse(n.exc)))
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tok.type == tokenize.COMMENT:
+                segs.append((tok.start[0], tok.string))
+        for ln, seg in segs:
+            t3_hits = opsec.scan_five_channels(
+                seg,
+                idents=opsec.T3_IDENTS,
+                ngrams=opsec.T3_NGRAMS,
+                cjk=opsec.T3_CJK,
+                allow_underscore=opsec.T3_ALLOW_UNDERSCORE_TOKENS,
+                substr_by_len=opsec.T3_SUBSTR_BY_LEN,
+                check_non_cpp=True,
+                check_cas_default_doc=True,
+            )
+            assert t3_hits == [], f"Tier 3 hit in {rel}:{ln}: {t3_hits}"
+
+    # UI strings of QuantFuncFastVAE pass desc_hits with zero hits
+    ui_texts = [
+        qfv.NODE_DISPLAY_NAME,
+        qfv.QuantFuncFastVAE.DESCRIPTION,
+        *qfv.QuantFuncFastVAE.OUTPUT_TOOLTIPS,
+    ]
+    for section in qfv.QuantFuncFastVAE.INPUT_TYPES().values():
+        for _wname, wspec in section.items():
+            if len(wspec) > 1 and isinstance(wspec[1], dict) and "tooltip" in wspec[1]:
+                ui_texts.append(wspec[1]["tooltip"])
+    for ut in ui_texts:
+        assert bt.desc_hits(ut) == [], f"UI desc_hits in {ut!r}"
+        t2_hits = opsec.scan_five_channels(
+            ut,
+            idents=opsec.T2_IDENTS,
+            ngrams=opsec.T2_NGRAMS,
+            cjk=opsec.T2_CJK,
+            check_substr=False,
+        )
+        assert t2_hits == [], f"UI Tier 2 hits in {ut!r}: {t2_hits}"
+
+
+def test_h3_delegation_forwards_attention_mode_and_backend_without_env_mutation(tmp_path):
+    if _TESTS_DIR not in sys.path:
+        sys.path.insert(0, _TESTS_DIR)
+    import h3_vae_test  # noqa: PLC0415
+
+    p_h3 = tmp_path / "h3_sol_deleg.safetensors"
+    h3_vae_test._write_synthetic_h3_vae(p_h3, arch="sol", num_layers=2, quant="int8_convrot", include_encoder=False)
+
+    lib = _FakeV027VaeLib(version=b"0.0.27", arch_code=89)
+    env_seen_inside = []
+    orig_resolve = qfv.qfh3._resolve_vae_backend
+
+    def _spy_resolve(backend=None):
+        env_seen_inside.append((backend, os.environ.get("QF_VAE_BACKEND")))
+        return orig_resolve(backend)
+
+    # Positive: QuantFuncFastVAE forwards attention_mode='fp16' and 'sparse' + explicit backend='native'
+    # to qf_h3_vae while os.environ['QF_VAE_BACKEND']=='python' remains completely untouched!
+    with (
+        mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "python"}),
+        mock.patch.object(qfe, "has_ready_so", return_value=True),
+        mock.patch.object(qfe, "load_lib", return_value=lib),
+        mock.patch.object(qfv.qfh3, "_resolve_vae_backend", side_effect=_spy_resolve),
+    ):
+        for mode in ("fp16", "sparse"):
+            vae = qfv.load_fast_comfy_vae(
+                p_h3,
+                device=torch.device("cuda:0"),
+                backend="native",
+                precision="fp16",
+                attention_mode=mode,
+                lazy=False,
+            )
+            assert getattr(vae.first_stage_model, "_qf_is_native_vae", False) is True
+            assert lib.created_configs[-1]["cfg"]["attention_mode"] == mode
+            assert os.environ.get("QF_VAE_BACKEND") == "python"
+            vae.first_stage_model._qf.destroy()
+
+    assert env_seen_inside
+    assert all(b == "native" and env_val == "python" for b, env_val in env_seen_inside)
+
+    # Negative: invalid attention_mode / invalid backend / native+sdpa still fail closed
+    with pytest.raises(ValueError, match="attention_mode"):
+        qfv.load_fast_comfy_vae(p_h3, attention_mode="bogus")
+    with pytest.raises(ValueError, match="backend"):
+        qfv.qfh3.load_h3_comfy_vae(p_h3, backend="invalid")
+    with pytest.raises(RuntimeError, match="sdpa"):
+        qfv.qfh3.load_h3_comfy_vae(
+            p_h3,
+            device=torch.device("cuda:0"),
+            dtype="fp16",
+            attention_mode="sdpa",
+            backend="native",
+        )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main(["-p", "no:cacheprovider", __file__]))

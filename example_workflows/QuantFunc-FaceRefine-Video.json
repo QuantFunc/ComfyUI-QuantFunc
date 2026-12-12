@@ -1,0 +1,762 @@
+{
+  "id": "quantfunc-facerefine-video-0001",
+  "revision": 0,
+  "last_node_id": 12,
+  "last_link_id": 16,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [
+        -520,
+        -40
+      ],
+      "size": [
+        460,
+        880
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "title": "QuantFunc Standalone Video Face Refine Guide",
+      "properties": {},
+      "widgets_values": [
+        "### Usage (English)\n\n- **Standalone Video Face / Region Post-Processing:** Decoupled from normal video generation workflows. Load any saved video with `LoadVideo` -> `GetVideoComponents` -> `QuantFuncFaceDetect` -> `QuantFuncRegionRefine` -> `CreateVideo` -> `SaveVideo`, preserving the original `audio`, `fps`, `bit_depth`, and `color_space` losslessly.\n- **Model & Weights:** Defaults to QuantFunc pre-fused `INT8 ConvRot` `minimax_h3_ref2va_4step_quantfunc_int8convRot.safetensors` (`QuantFuncH3Loader`, `attention_backend` `int8`, `sparse_attn` `fast`, `quality_enhance` off, `refs_speedup` off, `pinned_memory` off), cross-platform `qwen3vl_32b_minimax_h3_int8_convrot.safetensors` (`CLIPLoader`, type `minimax`), and `QuantFunc Universal Fast VAE (video)` (`QuantFuncFastVAE`, `minimax_h3_video_vae_int8_convrot.safetensors`, built-in default acceleration recipe). You can freely swap in 6-step Flex, FL2VA, Wan 2.2, or LTX-2.5 loaders and matching VAEs/text encoders.\n- **Detector Setup (Zero Auto-Downloads):** Download pure ONNX detector [`2.5g_bnkps.onnx`](https://huggingface.co/RuteNL/SCRFD-face-detection-ONNX/resolve/main/2.5g_bnkps.onnx) (~3.3 MB SCRFD-2.5G, recommended; fallback `det_2.5g.onnx` in [`buffalo_m.zip`](https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_m.zip); zero automatic downloads; legacy `.pt` files use local trusted pickle loading) and place it in `ComfyUI/models/facedetection/2.5g_bnkps.onnx`.\n- **Far-to-Close Consistency:** `shot_cut_detect` isolates each hard-cut shot so distant faces keep their full quota without cross-cut smear; `adaptive_denoise` skips already-sharp close-up faces automatically; `identity_anchor` matches distant faces to sharp close-up shots in the same video or optional `ref_images` connected to `QuantFuncRegionRefine` (portrait reference photos). `chunk_frames` and `overlap_frames` split long shots smoothly (automatically aligned to the active model's temporal grid and VRAM headroom).\n- **Empty-Track Zero-Copy Pass-Through:** If no faces are detected, `QuantFuncRegionRefine` returns the original frames untouched with zero diffusion cost.\n\n### Best Quality Tips (English)\n\n- **`attention_backend`**: saved as `int8` here for fast 4-step refinement; switch to `fp16` for maximum attention fidelity.\n- **`sparse_attn`**: saved as `fast` for rapid post-processing; switch to `balanced`, `quality`, or `off` for maximum fine facial texture.\n- **`quality_enhance`**: disabled (`OFF`) by default here because `QuantFuncRegionRefine` already forces dense full-quality sampling inside each face crop; keep `block_cache` and `step_cache` at `0.0`.\n- **Optional Reference Photos (`ref_images`)**: connect a `LoadImage` (or image batch) to `QuantFuncRegionRefine.ref_images` to lock multi-shot character identity without swapping faces across people.\n\n---\n\n### 用法说明（中文）\n\n- **独立视频人脸 / 区域精修工作流**：与日常生成工作流彻底解耦。通过 `LoadVideo` -> `GetVideoComponents` -> `QuantFuncFaceDetect` -> `QuantFuncRegionRefine` -> `CreateVideo` -> `SaveVideo` 对任意已生成视频做后处理，无损保留原片 `audio` 音轨、`fps` 帧率、`bit_depth` 位深与 `color_space` 色彩空间。\n- **默认模型与权重**：默认使用 QuantFunc 预融合未加密 `minimax_h3_ref2va_4step_quantfunc_int8convRot.safetensors`（`QuantFuncH3Loader`，预置 `attention_backend = int8`、`sparse_attn = fast`、`quality_enhance = false`、`refs_speedup = false`、`pinned_memory = false`）、四平台通用文本编码器 `qwen3vl_32b_minimax_h3_int8_convrot.safetensors`（`CLIPLoader`）与 `QuantFunc Universal Fast VAE (video)`（`QuantFuncFastVAE`，`minimax_h3_video_vae_int8_convrot.safetensors`，内置默认最优加速配方）。也可按需自由替换为 6 步 Flex、FL2VA、Wan 2.2 或 LTX-2.5 加载器及对应 VAE/文本编码器。\n- **检测器放置（零自动下载）**：请下载纯 ONNX 人脸检测权重 [`2.5g_bnkps.onnx`](https://huggingface.co/RuteNL/SCRFD-face-detection-ONNX/resolve/main/2.5g_bnkps.onnx)（~3.3 MB 推荐 SCRFD-2.5G；备用官方包 [`buffalo_m.zip`](https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_m.zip) 内 `det_2.5g.onnx`；零自动下载；兼容 `.pt` 仅限本地可信权重）并放入 `ComfyUI/models/facedetection/2.5g_bnkps.onnx`。\n- **远景切近景五官一致性**：`shot_cut_detect` 按硬切自动分镜，避免跨镜拖影与远景配额被近景大脸挤掉；`adaptive_denoise` 自动跳过已经清晰的高清近景人脸；`identity_anchor` 自动复用同视频内高清近景帧或可选接入的 `ref_images` 角色参考图锚定身份且防止多人串脸；`chunk_frames` 与 `overlap_frames` 按模型时域网格与显存自动分块无痕拼接。\n- **无脸零拷贝直通**：当视频未检测到人脸时，`QuantFuncRegionRefine` 直接原样返回原帧，零扩散开销。\n\n### 实现最佳画质建议（中文）\n\n- **`attention_backend`**：本工作流预置 **`int8`**；如追求更高细节可切换为 **`fp16`**。\n- **`sparse_attn`**：本工作流预置 **`fast`**；追求极致五官质感可切为 **`balanced`**、**`quality`** 或 **`off`**。\n- **`quality_enhance`**：本工作流默认关闭（`OFF`），精修节点内部已自动使用稠密高保真重绘；`block_cache` 与 `step_cache` 保持 `0.0`。\n- **可选角色参考图（`ref_images`）**：如需进一步锁定远景人物五官，可将 `LoadImage`（单张或多张角色设定图）接入 `QuantFuncRegionRefine` 的 `ref_images` 端口。"
+      ],
+      "widgets_values_named": {
+        "text": "### Usage (English)\n\n- **Standalone Video Face / Region Post-Processing:** Decoupled from normal video generation workflows. Load any saved video with `LoadVideo` -> `GetVideoComponents` -> `QuantFuncFaceDetect` -> `QuantFuncRegionRefine` -> `CreateVideo` -> `SaveVideo`, preserving the original `audio`, `fps`, `bit_depth`, and `color_space` losslessly.\n- **Model & Weights:** Defaults to QuantFunc pre-fused `INT8 ConvRot` `minimax_h3_ref2va_4step_quantfunc_int8convRot.safetensors` (`QuantFuncH3Loader`, `attention_backend` `int8`, `sparse_attn` `fast`, `quality_enhance` off, `refs_speedup` off, `pinned_memory` off), cross-platform `qwen3vl_32b_minimax_h3_int8_convrot.safetensors` (`CLIPLoader`, type `minimax`), and `QuantFunc Universal Fast VAE (video)` (`QuantFuncFastVAE`, `minimax_h3_video_vae_int8_convrot.safetensors`, built-in default acceleration recipe). You can freely swap in 6-step Flex, FL2VA, Wan 2.2, or LTX-2.5 loaders and matching VAEs/text encoders.\n- **Detector Setup (Zero Auto-Downloads):** Download pure ONNX detector [`2.5g_bnkps.onnx`](https://huggingface.co/RuteNL/SCRFD-face-detection-ONNX/resolve/main/2.5g_bnkps.onnx) (~3.3 MB SCRFD-2.5G, recommended; fallback `det_2.5g.onnx` in [`buffalo_m.zip`](https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_m.zip); zero automatic downloads; legacy `.pt` files use local trusted pickle loading) and place it in `ComfyUI/models/facedetection/2.5g_bnkps.onnx`.\n- **Far-to-Close Consistency:** `shot_cut_detect` isolates each hard-cut shot so distant faces keep their full quota without cross-cut smear; `adaptive_denoise` skips already-sharp close-up faces automatically; `identity_anchor` matches distant faces to sharp close-up shots in the same video or optional `ref_images` connected to `QuantFuncRegionRefine` (portrait reference photos). `chunk_frames` and `overlap_frames` split long shots smoothly (automatically aligned to the active model's temporal grid and VRAM headroom).\n- **Empty-Track Zero-Copy Pass-Through:** If no faces are detected, `QuantFuncRegionRefine` returns the original frames untouched with zero diffusion cost.\n\n### Best Quality Tips (English)\n\n- **`attention_backend`**: saved as `int8` here for fast 4-step refinement; switch to `fp16` for maximum attention fidelity.\n- **`sparse_attn`**: saved as `fast` for rapid post-processing; switch to `balanced`, `quality`, or `off` for maximum fine facial texture.\n- **`quality_enhance`**: disabled (`OFF`) by default here because `QuantFuncRegionRefine` already forces dense full-quality sampling inside each face crop; keep `block_cache` and `step_cache` at `0.0`.\n- **Optional Reference Photos (`ref_images`)**: connect a `LoadImage` (or image batch) to `QuantFuncRegionRefine.ref_images` to lock multi-shot character identity without swapping faces across people.\n\n---\n\n### 用法说明（中文）\n\n- **独立视频人脸 / 区域精修工作流**：与日常生成工作流彻底解耦。通过 `LoadVideo` -> `GetVideoComponents` -> `QuantFuncFaceDetect` -> `QuantFuncRegionRefine` -> `CreateVideo` -> `SaveVideo` 对任意已生成视频做后处理，无损保留原片 `audio` 音轨、`fps` 帧率、`bit_depth` 位深与 `color_space` 色彩空间。\n- **默认模型与权重**：默认使用 QuantFunc 预融合未加密 `minimax_h3_ref2va_4step_quantfunc_int8convRot.safetensors`（`QuantFuncH3Loader`，预置 `attention_backend = int8`、`sparse_attn = fast`、`quality_enhance = false`、`refs_speedup = false`、`pinned_memory = false`）、四平台通用文本编码器 `qwen3vl_32b_minimax_h3_int8_convrot.safetensors`（`CLIPLoader`）与 `QuantFunc Universal Fast VAE (video)`（`QuantFuncFastVAE`，`minimax_h3_video_vae_int8_convrot.safetensors`，内置默认最优加速配方）。也可按需自由替换为 6 步 Flex、FL2VA、Wan 2.2 或 LTX-2.5 加载器及对应 VAE/文本编码器。\n- **检测器放置（零自动下载）**：请下载纯 ONNX 人脸检测权重 [`2.5g_bnkps.onnx`](https://huggingface.co/RuteNL/SCRFD-face-detection-ONNX/resolve/main/2.5g_bnkps.onnx)（~3.3 MB 推荐 SCRFD-2.5G；备用官方包 [`buffalo_m.zip`](https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_m.zip) 内 `det_2.5g.onnx`；零自动下载；兼容 `.pt` 仅限本地可信权重）并放入 `ComfyUI/models/facedetection/2.5g_bnkps.onnx`。\n- **远景切近景五官一致性**：`shot_cut_detect` 按硬切自动分镜，避免跨镜拖影与远景配额被近景大脸挤掉；`adaptive_denoise` 自动跳过已经清晰的高清近景人脸；`identity_anchor` 自动复用同视频内高清近景帧或可选接入的 `ref_images` 角色参考图锚定身份且防止多人串脸；`chunk_frames` 与 `overlap_frames` 按模型时域网格与显存自动分块无痕拼接。\n- **无脸零拷贝直通**：当视频未检测到人脸时，`QuantFuncRegionRefine` 直接原样返回原帧，零扩散开销。\n\n### 实现最佳画质建议（中文）\n\n- **`attention_backend`**：本工作流预置 **`int8`**；如追求更高细节可切换为 **`fp16`**。\n- **`sparse_attn`**：本工作流预置 **`fast`**；追求极致五官质感可切为 **`balanced`**、**`quality`** 或 **`off`**。\n- **`quality_enhance`**：本工作流默认关闭（`OFF`），精修节点内部已自动使用稠密高保真重绘；`block_cache` 与 `step_cache` 保持 `0.0`。\n- **可选角色参考图（`ref_images`）**：如需进一步锁定远景人物五官，可将 `LoadImage`（单张或多张角色设定图）接入 `QuantFuncRegionRefine` 的 `ref_images` 端口。"
+      },
+      "color": "#432",
+      "bgcolor": "#653"
+    },
+    {
+      "id": 2,
+      "type": "QuantFuncH3Loader",
+      "pos": [
+        0,
+        0
+      ],
+      "size": [
+        340,
+        290
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            1
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "qf_layout": 7,
+        "qf_sol_version": 3,
+        "Node name for S&R": "QuantFuncH3Loader"
+      },
+      "widgets_values": [
+        "minimax_h3_ref2va_4step_quantfunc_int8convRot.safetensors",
+        "minimax-h3-fl2va",
+        "int8",
+        "fast",
+        0.0,
+        0.0,
+        false,
+        false,
+        false,
+        false
+      ]
+    },
+    {
+      "id": 3,
+      "type": "CLIPLoader",
+      "pos": [
+        0,
+        340
+      ],
+      "size": [
+        340,
+        110
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [
+            2,
+            3
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPLoader"
+      },
+      "widgets_values": [
+        "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "minimax",
+        "default"
+      ],
+      "widgets_values_named": {
+        "clip_name": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "type": "minimax",
+        "device": "default"
+      }
+    },
+    {
+      "id": 4,
+      "type": "QuantFuncFastVAE",
+      "pos": [
+        0,
+        500
+      ],
+      "size": [
+        340,
+        58
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            4
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "QuantFunc Universal Fast VAE (video)",
+      "properties": {
+        "Node name for S&R": "QuantFuncFastVAE"
+      },
+      "widgets_values": [
+        "minimax_h3_video_vae_int8_convrot.safetensors"
+      ],
+      "widgets_values_named": {
+        "vae_name": "minimax_h3_video_vae_int8_convrot.safetensors"
+      }
+    },
+    {
+      "id": 5,
+      "type": "CLIPTextEncode",
+      "pos": [
+        400,
+        340
+      ],
+      "size": [
+        360,
+        130
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 2
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            5
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "CLIP Text Encode (Positive)",
+      "properties": {
+        "Node name for S&R": "CLIPTextEncode"
+      },
+      "widgets_values": [
+        "natural realistic face detail, sharp eyes, authentic skin texture, consistent identity"
+      ]
+    },
+    {
+      "id": 6,
+      "type": "CLIPTextEncode",
+      "pos": [
+        400,
+        520
+      ],
+      "size": [
+        360,
+        110
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 3
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            6
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "CLIP Text Encode (Negative)",
+      "properties": {
+        "Node name for S&R": "CLIPTextEncode"
+      },
+      "widgets_values": [
+        ""
+      ]
+    },
+    {
+      "id": 7,
+      "type": "LoadVideo",
+      "pos": [
+        400,
+        -40
+      ],
+      "size": [
+        340,
+        140
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [
+            7
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadVideo"
+      },
+      "widgets_values": [
+        "input_video.mp4"
+      ],
+      "widgets_values_named": {
+        "file": "input_video.mp4"
+      }
+    },
+    {
+      "id": 8,
+      "type": "GetVideoComponents",
+      "pos": [
+        800,
+        -40
+      ],
+      "size": [
+        280,
+        150
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 7
+        }
+      ],
+      "outputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "links": [
+            8,
+            9
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "links": [
+            10
+          ],
+          "slot_index": 1
+        },
+        {
+          "name": "fps",
+          "type": "FLOAT",
+          "links": [
+            11
+          ],
+          "slot_index": 2
+        },
+        {
+          "name": "bit_depth",
+          "type": "COMBO",
+          "links": [
+            12
+          ],
+          "slot_index": 3
+        },
+        {
+          "name": "color_space",
+          "type": "COMBO",
+          "links": [
+            13
+          ],
+          "slot_index": 4
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "GetVideoComponents"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 9,
+      "type": "QuantFuncFaceDetect",
+      "pos": [
+        800,
+        180
+      ],
+      "size": [
+        340,
+        290
+      ],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 8
+        }
+      ],
+      "outputs": [
+        {
+          "name": "region_track",
+          "type": "QF_REGION_TRACK",
+          "links": [
+            14
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "QuantFunc Face Detect (Region Track)",
+      "properties": {
+        "Node name for S&R": "QuantFuncFaceDetect",
+        "models": [
+          {
+            "name": "2.5g_bnkps.onnx",
+            "url": "https://huggingface.co/RuteNL/SCRFD-face-detection-ONNX/resolve/main/2.5g_bnkps.onnx",
+            "directory": "facedetection"
+          }
+        ]
+      },
+      "widgets_values": [
+        "2.5g_bnkps.onnx",
+        4,
+        4,
+        0.35,
+        2.0,
+        true,
+        24,
+        1.0,
+        true
+      ],
+      "widgets_values_named": {
+        "detector": "2.5g_bnkps.onnx",
+        "max_faces": 4,
+        "detect_stride": 4,
+        "confidence": 0.35,
+        "crop_factor": 2.0,
+        "align_face": true,
+        "min_face_px": 24,
+        "max_face_ratio": 1.0,
+        "shot_cut_detect": true
+      }
+    },
+    {
+      "id": 10,
+      "type": "QuantFuncRegionRefine",
+      "pos": [
+        1220,
+        80
+      ],
+      "size": [
+        360,
+        440
+      ],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 9
+        },
+        {
+          "name": "region_track",
+          "type": "QF_REGION_TRACK",
+          "link": 14
+        },
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 1
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 4
+        },
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "link": 5
+        },
+        {
+          "name": "negative",
+          "type": "CONDITIONING",
+          "shape": 7,
+          "link": 6
+        },
+        {
+          "name": "ref_images",
+          "type": "IMAGE",
+          "shape": 7,
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "links": [
+            15
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "QuantFunc Region Refine (Face / Region)",
+      "properties": {
+        "Node name for S&R": "QuantFuncRegionRefine"
+      },
+      "widgets_values": [
+        512,
+        2,
+        0.35,
+        0.0,
+        0.85,
+        "face_ellipse",
+        1.0,
+        0,
+        "randomize",
+        true,
+        true,
+        260,
+        9
+      ],
+      "widgets_values_named": {
+        "canvas_size": 512,
+        "steps": 2,
+        "denoise": 0.35,
+        "de_shine": 0.0,
+        "color_match": 0.85,
+        "mask_mode": "face_ellipse",
+        "cfg": 1.0,
+        "seed": 0,
+        "control_after_generate": "randomize",
+        "adaptive_denoise": true,
+        "identity_anchor": true,
+        "chunk_frames": 260,
+        "overlap_frames": 9
+      }
+    },
+    {
+      "id": 11,
+      "type": "CreateVideo",
+      "pos": [
+        1660,
+        -40
+      ],
+      "size": [
+        280,
+        170
+      ],
+      "flags": {},
+      "order": 10,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 15
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "shape": 7,
+          "link": 10
+        },
+        {
+          "name": "fps",
+          "type": "FLOAT",
+          "widget": {
+            "name": "fps"
+          },
+          "link": 11
+        },
+        {
+          "name": "bit_depth",
+          "type": "COMBO",
+          "shape": 7,
+          "widget": {
+            "name": "bit_depth"
+          },
+          "link": 12
+        },
+        {
+          "name": "color_space",
+          "type": "COMBO",
+          "shape": 7,
+          "widget": {
+            "name": "color_space"
+          },
+          "link": 13
+        }
+      ],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [
+            16
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CreateVideo"
+      },
+      "widgets_values": [
+        24,
+        "auto",
+        "sRGB"
+      ],
+      "widgets_values_named": {
+        "fps": 24,
+        "bit_depth": "auto",
+        "color_space": "sRGB"
+      }
+    },
+    {
+      "id": 12,
+      "type": "SaveVideo",
+      "pos": [
+        1660,
+        190
+      ],
+      "size": [
+        420,
+        380
+      ],
+      "flags": {},
+      "order": 11,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 16
+        }
+      ],
+      "outputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "SaveVideo"
+      },
+      "widgets_values": [
+        "video/QuantFunc_FaceRefine_Video",
+        "auto",
+        "auto",
+        "auto"
+      ],
+      "widgets_values_named": {
+        "filename_prefix": "video/QuantFunc_FaceRefine_Video",
+        "format": "auto",
+        "format.codec": "auto",
+        "codec": "auto"
+      }
+    }
+  ],
+  "links": [
+    [
+      1,
+      2,
+      0,
+      10,
+      2,
+      "MODEL"
+    ],
+    [
+      2,
+      3,
+      0,
+      5,
+      0,
+      "CLIP"
+    ],
+    [
+      3,
+      3,
+      0,
+      6,
+      0,
+      "CLIP"
+    ],
+    [
+      4,
+      4,
+      0,
+      10,
+      3,
+      "VAE"
+    ],
+    [
+      5,
+      5,
+      0,
+      10,
+      4,
+      "CONDITIONING"
+    ],
+    [
+      6,
+      6,
+      0,
+      10,
+      5,
+      "CONDITIONING"
+    ],
+    [
+      7,
+      7,
+      0,
+      8,
+      0,
+      "VIDEO"
+    ],
+    [
+      8,
+      8,
+      0,
+      9,
+      0,
+      "IMAGE"
+    ],
+    [
+      9,
+      8,
+      0,
+      10,
+      0,
+      "IMAGE"
+    ],
+    [
+      10,
+      8,
+      1,
+      11,
+      1,
+      "AUDIO"
+    ],
+    [
+      11,
+      8,
+      2,
+      11,
+      2,
+      "FLOAT"
+    ],
+    [
+      12,
+      8,
+      3,
+      11,
+      3,
+      "COMBO"
+    ],
+    [
+      13,
+      8,
+      4,
+      11,
+      4,
+      "COMBO"
+    ],
+    [
+      14,
+      9,
+      0,
+      10,
+      1,
+      "QF_REGION_TRACK"
+    ],
+    [
+      15,
+      10,
+      0,
+      11,
+      0,
+      "IMAGE"
+    ],
+    [
+      16,
+      11,
+      0,
+      12,
+      0,
+      "VIDEO"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.75,
+      "offset": [
+        560,
+        120
+      ]
+    }
+  },
+  "version": 0.4
+}

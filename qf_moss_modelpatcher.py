@@ -5,7 +5,6 @@ Binds frozen 25-symbol qf_* C-API:
   - step: qf_xfm_step or qf_xfm_step_refs with validated 4-D reference latents
   - Control adapter widening (video_embedder.weight [dim, in_channels]) with 128-ch output
 """
-import hashlib
 import json
 import math
 import os
@@ -29,7 +28,6 @@ FAMILY = "moss-image"
 _MAX_CONTROL_IN_CHANNELS = 512
 _MOSS_WEIGHT_MAT_RANK = 2
 _MOSS_STEP_LATENT_RANK = 4
-_MOSS_BIAS_RANK = 2
 _MOSS_CONTEXT_RANK = 3
 _MAX_CONTEXT_ATTN_BIASES = 16
 _MAX_CONTEXT_ATTN_BIAS_LEN = 4096
@@ -134,14 +132,9 @@ def _read_moss_header_channels(weights_path, latent_channels):
 
 
 def _validate_ref_latents_method(method):
-    if method is None:
-        return _DEFAULT_REF_LATENTS_METHOD
-    m = str(method)
-    if m not in _VALID_REF_LATENTS_METHODS:
-        raise RuntimeError(
-            f"qf_native moss_image: unsupported reference_latents_method={method!r}; "
-            f"expected one of {_VALID_REF_LATENTS_METHODS}")
-    return m
+    return qfmp.validate_ref_latents_method(
+        method, _VALID_REF_LATENTS_METHODS, "moss_image", default=_DEFAULT_REF_LATENTS_METHOD
+    )
 
 
 def _validate_rope_options(raw_opts):
@@ -168,43 +161,10 @@ def _validate_rope_options(raw_opts):
 
 
 def _bias_row_to_f32_list_and_digest(bias_tensor, row_idx, expected_text_len):
-    if not torch.is_tensor(bias_tensor):
-        raise RuntimeError("qf_native moss_image: context_attention_bias must be a Tensor")
-    if bias_tensor.dtype == torch.bool:
-        raise RuntimeError("qf_native moss_image: context_attention_bias tensor must not have bool dtype")
-    if bias_tensor.ndim == 1:
-        row = bias_tensor
-    elif bias_tensor.ndim == _MOSS_BIAS_RANK:
-        n_rows = int(bias_tensor.shape[0])
-        if n_rows < 1:
-            raise RuntimeError(
-                f"qf_native moss_image: context_attention_bias batch dim must be >= 1 (got {tuple(bias_tensor.shape)})")
-        if n_rows > 1:
-            if row_idx < 0 or row_idx >= n_rows:
-                raise RuntimeError(
-                    f"qf_native moss_image: context_attention_bias row_idx={row_idx} out of bounds for "
-                    f"shape={tuple(bias_tensor.shape)}")
-            row = bias_tensor[row_idx]
-        else:
-            row = bias_tensor[0]
-    else:
-        raise RuntimeError(
-            f"qf_native moss_image: context_attention_bias must be 1-D or 2-D (got {tuple(bias_tensor.shape)})")
-    seq_len = int(row.shape[0])
-    if seq_len < 1 or seq_len > _MAX_CONTEXT_ATTN_BIAS_LEN:
-        raise RuntimeError(
-            f"qf_native moss_image: context_attention_bias length {seq_len} out of range "
-            f"[1, {_MAX_CONTEXT_ATTN_BIAS_LEN}]")
-    if expected_text_len is not None and seq_len != int(expected_text_len):
-        raise RuntimeError(
-            f"qf_native moss_image: context_attention_bias length {seq_len} != cross_attn length "
-            f"{int(expected_text_len)}")
-    f32_cpu = row.detach().to(device="cpu", dtype=torch.float32).contiguous()
-    if not bool(torch.isfinite(f32_cpu).all()):
-        raise RuntimeError("qf_native moss_image: context_attention_bias contains non-finite float32 values")
-    raw_bytes = f32_cpu.numpy().tobytes()
-    digest = hashlib.sha256(raw_bytes).digest()
-    return [float(v) for v in f32_cpu.tolist()], digest
+    return qfmp.bias_row_to_f32_list_and_digest(
+        bias_tensor, row_idx, expected_text_len, _MAX_CONTEXT_ATTN_BIAS_LEN, "moss_image",
+        require_float=False, skip_all_zero=False,
+    )
 
 
 @qfe.console_safe_methods
@@ -284,6 +244,7 @@ class QFMossImageModel(qfmp.QFImageSessionModel, _MOSS_IMAGE_BASE):
             canon_method = _validate_ref_latents_method(raw_method)
             ref_latents = kwargs.get("reference_latents", None)
             if ref_latents:
+                self._run_has_refs = True
                 if len(ref_latents) > qfe.QF_MAX_STEP_REFS:
                     raise RuntimeError(
                         f"qf_native moss_image: at most {qfe.QF_MAX_STEP_REFS} reference_latents supported "
@@ -359,6 +320,7 @@ class QFMossImageModel(qfmp.QFImageSessionModel, _MOSS_IMAGE_BASE):
         return assigned, changed
 
     def _prepare_begin_context(self, xin, ctx, transformer_options, kwargs):
+        super()._prepare_begin_context(xin, ctx, transformer_options, kwargs)
         self._capture_cond_select_options(transformer_options)
         incoming_refs = kwargs.get("ref_latents")
         if incoming_refs is not None:
@@ -373,7 +335,7 @@ class QFMossImageModel(qfmp.QFImageSessionModel, _MOSS_IMAGE_BASE):
     def _begin(self, x_group, ctx_group):
         scale = int(self.latent_format.spacial_downscale_ratio)
         max_seq = max(self._max_ctx_seq, int(ctx_group.shape[1]))
-        opts = dict(self.dial_opts())
+        opts = dict(self.residency_opts())
         if self._run_ref_latents_method is not None:
             opts["ref_latents_method"] = self._run_ref_latents_method
         if self._run_rope_options is not None:

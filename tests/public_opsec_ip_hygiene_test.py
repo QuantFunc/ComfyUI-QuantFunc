@@ -516,11 +516,16 @@ BACKTICK_PY_RE = re.compile(r"`([A-Za-z0-9_./-]+\.py)`")
 UI_SOURCE_FILES = (
     "__init__.py",
     "qf_cond_select.py",
+    "qf_face_detect.py",
+    "qf_region_refine.py",
+    "qf_h3_progressive_sampler.py",
     "qf_h3_vae.py",
+    "qf_fast_vae.py",
     "qf_h3_flex_scheduler.py",
     "qf_h3_latent_upscaler.py",
     "qf_video_resolution.py",
     "qf_h3_conditioning.py",
+    "qf_ideogram46_modelpatcher.py",
 )
 DEFAULT_RAISE_EXC_NAMES = frozenset({
     "ValueError",

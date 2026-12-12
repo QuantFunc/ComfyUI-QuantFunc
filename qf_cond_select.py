@@ -105,7 +105,18 @@ _REF_PIXEL_SLOT_NAMES = ("reference_pixels",) + tuple(
 _CUSTOM_MASK_SLOT_NAMES = ("custom_keep_mask",) + tuple(
     f"custom_keep_mask_{i}" for i in range(2, MAX_REF_SLOTS + 1)
 )
-_ALLOWED_EXTRA_SLOT_KWARGS = frozenset(_REF_PIXEL_SLOT_NAMES[1:] + _CUSTOM_MASK_SLOT_NAMES[1:])
+_REF_AUDIO_SLOT_NAMES = ("reference_audio",) + tuple(
+    f"reference_audio_{i}" for i in range(2, MAX_REF_SLOTS + 1)
+)
+_CUSTOM_AUDIO_MASK_SLOT_NAMES = ("custom_audio_keep_mask",) + tuple(
+    f"custom_audio_keep_mask_{i}" for i in range(2, MAX_REF_SLOTS + 1)
+)
+_ALLOWED_EXTRA_SLOT_KWARGS = frozenset(
+    _REF_PIXEL_SLOT_NAMES[1:]
+    + _CUSTOM_MASK_SLOT_NAMES[1:]
+    + _REF_AUDIO_SLOT_NAMES[1:]
+    + _CUSTOM_AUDIO_MASK_SLOT_NAMES[1:]
+)
 
 _COND_SELECT_CACHE_MAX_ENTRIES = 16
 _SLICE_BUDGET_BYTES = 32 * 1024 * 1024
@@ -124,6 +135,7 @@ _PROVENANCE_MAX_ENTRIES = 128
 _TERMINAL_SIGMA_EPS = 1e-6
 _H3_LOADER_TAIL2_MIN_STEPS = 6
 _H3_LOADER_TAIL1_MIN_STEPS = 2
+_AUTO_BIND_MIN_DROP_FRAC = 0.10
 
 _ENV_COND_SELECT_DEVICE = "QF_COND_SELECT_DEVICE"
 _VALID_DEVICE_MODES = ("auto", "cuda", "cpu")
@@ -133,6 +145,27 @@ _DCT_8X8_TORCH_CPU = None
 _DCT_8X8_LOCK = threading.Lock()
 _COND_SELECT_MASK_CACHE: OrderedDict[tuple[Any, ...], tuple[Any, Any]] = OrderedDict()
 _COND_SELECT_CACHE_LOCK = threading.Lock()
+_AUDIO_UNSUPPORTED_ENGINE_WARNED = False
+
+
+def _audio_mod():
+    if __package__:
+        from . import qf_cond_select_audio as mod  # noqa: PLC0415
+
+        return mod
+    import qf_cond_select_audio as mod  # noqa: PLC0415
+
+    return mod
+
+
+def _warn_audio_cond_select_unsupported_once() -> None:
+    global _AUDIO_UNSUPPORTED_ENGINE_WARNED
+    if not _AUDIO_UNSUPPORTED_ENGINE_WARNED:
+        _AUDIO_UNSUPPORTED_ENGINE_WARNED = True
+        _log.warning(
+            "qf_cond_select: QuantFunc PC Engine < 0.0.27 does not support audio reference condition selection; "
+            "skipping audio reference selection while keeping visual reference speedup active."
+        )
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -319,6 +352,7 @@ class ConditionSelectConfig:
     select_vlm_vision: bool = False
     vlm_image_tau_scale: float = DEFAULT_VLM_IMAGE_TAU_SCALE
     max_workers: int = DEFAULT_MAX_WORKERS
+    audio: Any = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.enabled, bool):
@@ -365,6 +399,12 @@ class ConditionSelectConfig:
             )
         if not _is_strict_int(self.max_workers) or self.max_workers < 1:
             raise ValueError(f"ConditionSelectConfig.max_workers must be >= 1, got {self.max_workers!r}")
+        if self.audio is not None:
+            audio_cls = _audio_mod().AudioSelectConfig
+            if not isinstance(self.audio, audio_cls):
+                raise ValueError(
+                    f"ConditionSelectConfig.audio must be AudioSelectConfig or None, got {type(self.audio).__name__}"
+                )
 
 
 @dataclass(frozen=True)
@@ -375,6 +415,8 @@ class CondSelectAttachment:
     reference_pixels: Any = None
     custom_keep_mask: Any = None
     auto_bind: bool = False
+    reference_audio: Any = None
+    custom_audio_keep_mask: Any = None
 
 
 def token_tags_to_vision_ranges(tags: Any) -> list[list[int]]:
@@ -2456,6 +2498,39 @@ def _split_per_cond_sources(raw_src: Any, num_conds: int, is_video_flags: list[b
     )
 
 
+def _is_single_audio_tuple(obj: Any) -> bool:
+    return (
+        isinstance(obj, tuple)
+        and len(obj) == 2
+        and not isinstance(obj[1], bool)
+        and isinstance(obj[1], (int, float))
+        and (hasattr(obj[0], "shape") or isinstance(obj[0], (list, tuple)))
+    )
+
+
+def _split_per_audio_cond_sources(raw_src: Any, num_conds: int, kind_label: str) -> list[Any]:
+    """Match user-supplied AUDIO / audio MASK input to num_conds audio conditions (fail-closed on ambiguity)."""
+    if raw_src is None:
+        return [None] * num_conds
+    if kind_label == "reference_audio" and _is_single_audio_tuple(raw_src):
+        if num_conds == 1:
+            return [raw_src]
+        raise ValueError(
+            f"qf_cond_select: {num_conds} audio conditions require a per-condition list/tuple of {kind_label}"
+        )
+    if isinstance(raw_src, (list, tuple)):
+        if len(raw_src) == num_conds:
+            return list(raw_src)
+        raise ValueError(
+            f"qf_cond_select: {kind_label} sequence length {len(raw_src)} != audio condition count {num_conds}"
+        )
+    if num_conds == 1:
+        return [raw_src]
+    raise ValueError(
+        f"qf_cond_select: {num_conds} audio conditions require a per-condition list/tuple of {kind_label}"
+    )
+
+
 def _derive_text_keep_plan(
     text_token_tags: Any,
     vlm_masks: list[Any],
@@ -2620,13 +2695,31 @@ class _ProvenanceEntry:
 
 
 class _LatentProvenanceRegistry:
-    """Thread-safe bounded LRU mapping encoded latent tensor identity -> compact uint8 luma payload."""
+    """Thread-safe bounded LRU mapping encoded latent tensor identity -> compact provenance payload."""
 
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        max_entries: int | None = None,
+        max_entry_bytes: int | None = None,
+        max_total_bytes: int | None = None,
+    ):
         self._lock = threading.RLock()
         self._entries: OrderedDict[int, _ProvenanceEntry] = OrderedDict()
         self._total_bytes = 0
         self._token_seq = 0
+        self._max_entries = max_entries
+        self._max_entry_bytes = max_entry_bytes
+        self._max_total_bytes = max_total_bytes
+
+    def max_entries(self) -> int:
+        return int(_PROVENANCE_MAX_ENTRIES if self._max_entries is None else self._max_entries)
+
+    def max_entry_bytes(self) -> int:
+        return int(_PROVENANCE_MAX_ENTRY_BYTES if self._max_entry_bytes is None else self._max_entry_bytes)
+
+    def max_total_bytes(self) -> int:
+        return int(_PROVENANCE_MAX_TOTAL_BYTES if self._max_total_bytes is None else self._max_total_bytes)
 
     def _remove_entry_locked(self, tid: int, *, detach_finalizer: bool) -> None:
         ent = self._entries.pop(tid, None)
@@ -2645,19 +2738,21 @@ class _LatentProvenanceRegistry:
                 self._remove_entry_locked(tid, detach_finalizer=False)
 
     def _enforce_limits_locked(self, protect_tid: int) -> None:
+        max_ent = self.max_entries()
+        max_tot = self.max_total_bytes()
         while (
-            len(self._entries) > _PROVENANCE_MAX_ENTRIES
-            or self._total_bytes > _PROVENANCE_MAX_TOTAL_BYTES
+            len(self._entries) > max_ent
+            or self._total_bytes > max_tot
         ):
             oldest_tid = next(iter(self._entries))
             if oldest_tid == protect_tid:
                 break
             self._remove_entry_locked(oldest_tid, detach_finalizer=True)
 
-    def bind_payload(self, tensor: Any, payload: _ProvenancePayload) -> bool:
+    def bind_payload(self, tensor: Any, payload: Any) -> bool:
         if tensor is None or payload is None:
             return False
-        if payload.nbytes <= 0 or payload.nbytes > _PROVENANCE_MAX_ENTRY_BYTES:
+        if payload.nbytes <= 0 or payload.nbytes > self.max_entry_bytes():
             return False
         tid = id(tensor)
         with self._lock:
@@ -2843,6 +2938,20 @@ def _record_vae_encode_provenance(vae: Any, pixel_samples: Any, out: Any, *, til
             return
         if not torch.is_tensor(pixel_samples) or not torch.is_tensor(out):
             return
+        if int(pixel_samples.ndim) == 3 and int(pixel_samples.shape[0]) == 1 and int(out.ndim) == 4:
+            audio_sr = getattr(vae, "audio_sample_rate", None)
+            if (
+                getattr(vae, "latent_dim", 2) == 2
+                and int(out.shape[0]) == 1
+                and int(out.shape[2]) == 2
+                and audio_sr is not None
+            ):
+                crop_fn = getattr(vae, "vae_encode_crop_pixels", None)
+                cropped_audio = crop_fn(pixel_samples) if callable(crop_fn) else pixel_samples
+                if torch.is_tensor(cropped_audio) and int(cropped_audio.ndim) == 3 and int(cropped_audio.shape[0]) == 1:
+                    waveform_cl = cropped_audio.movedim(-1, 1)[0]
+                    _audio_mod().register_audio_latent_provenance(out, waveform_cl, audio_sr)
+            return
         if int(pixel_samples.ndim) != 4 or int(pixel_samples.shape[-1]) not in (1, 3, 4):
             return
         if int(out.ndim) not in (4, 5):
@@ -2856,7 +2965,12 @@ def _record_vae_encode_provenance(vae: Any, pixel_samples: Any, out: Any, *, til
         if not torch.is_tensor(cropped) or int(cropped.ndim) != 4:
             return
 
+        should_trunc = False
         if tiled and is_video_vae and not bool(getattr(vae, "handles_tiling", False)):
+            should_trunc = True
+        elif is_video_vae and bool(getattr(vae, "truncates_unaligned_video_frames", False)):
+            should_trunc = True
+        if should_trunc:
             up_r = getattr(vae, "upscale_ratio", None)
             dn_r = getattr(vae, "downscale_ratio", None)
             if isinstance(up_r, (tuple, list)) and isinstance(dn_r, (tuple, list)) and up_r and dn_r:
@@ -3035,11 +3149,14 @@ def build_loader_default_attachment(
     is_video_model: bool,
     num_steps: int | None = None,
     last_sigma: float | None = None,
+    supports_audio: bool | None = None,
 ) -> CondSelectAttachment:
     """Synthesize Loader refs_speedup=True default attachment using VAE provenance auto-binding."""
     sched_mode, dts = (
         resolve_loader_h3_schedule(num_steps, last_sigma) if is_video_model else ("static", 0)
     )
+    enable_audio = bool(is_video_model) if supports_audio is None else bool(supports_audio)
+    audio_cfg = _audio_mod().AudioSelectConfig(enabled=True) if enable_audio else None
     cfg = ConditionSelectConfig(
         enabled=True,
         provider="native_mb",
@@ -3051,6 +3168,7 @@ def build_loader_default_attachment(
         schedule_mode=sched_mode,
         dense_tail_steps=dts,
         select_vlm_vision=False,
+        audio=audio_cfg,
     )
     return CondSelectAttachment(config=cfg, auto_bind=True)
 
@@ -3075,8 +3193,10 @@ def build_av_cond_select_plan(
     allow_text_select: bool = True,
     expected_text_len: int | None = None,
     visual_orig_latents: list[Any] | tuple[Any, ...] | None = None,
+    audio_orig_latents: list[Any] | tuple[Any, ...] | None = None,
+    engine_supports_audio: bool = True,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """Populate keep_mask_b64 onto visual av_conds items and return (text_keep_plan, cond_select_schedule)."""
+    """Populate keep_mask_b64 / audio_keep_mask_b64 onto av_conds and return (text_keep_plan, cond_select_schedule)."""
     if attachment is None or not attachment.config.enabled:
         return None, None
     cfg = attachment.config
@@ -3084,53 +3204,135 @@ def build_av_cond_select_plan(
         idx for idx, c in enumerate(conds)
         if isinstance(c, dict) and c.get("kind") != "audio" and "latent_dims" in c
     ]
+    audio_indices = [
+        idx for idx, c in enumerate(conds)
+        if isinstance(c, dict) and c.get("kind") in ("audio", "video_audio") and "audio_latent_dims" in c
+    ]
+    has_visual_inputs = (attachment.reference_pixels is not None) or (attachment.custom_keep_mask is not None)
+    has_audio_inputs = (attachment.reference_audio is not None) or (attachment.custom_audio_keep_mask is not None)
+
     vlm_masks: list[Any] = []
     any_visual_masked = False
+    visual_masked_indices: list[int] = []
+    total_ref_tokens = 0
+    total_kept_tokens = 0
     if visual_indices:
-        ph, pw = int(patch_hw[0]), int(patch_hw[1])
-        if attachment.auto_bind:
-            orig_list = list(visual_orig_latents or ())
-            px_sources = [
-                lookup_latent_provenance(orig_list[pos]) if pos < len(orig_list) else None
-                for pos in range(len(visual_indices))
-            ]
-            msk_sources = [None] * len(visual_indices)
-        else:
-            is_videos = [int(conds[idx]["latent_dims"][2]) > 1 for idx in visual_indices]
-            px_sources = _split_per_cond_sources(attachment.reference_pixels, len(visual_indices), is_videos, "reference_pixels")
-            msk_sources = _split_per_cond_sources(attachment.custom_keep_mask, len(visual_indices), is_videos, "custom_keep_mask")
-        for pos, cond_idx in enumerate(visual_indices):
-            if attachment.auto_bind and px_sources[pos] is None:
-                _log.warning(
-                    "qf_cond_select: refs_speedup could not find VAE pixel provenance for av_conds[%d]; "
-                    "keeping full reference tokens for this item.",
-                    cond_idx,
+        if attachment.auto_bind or has_visual_inputs or not has_audio_inputs:
+            ph, pw = int(patch_hw[0]), int(patch_hw[1])
+            if attachment.auto_bind:
+                orig_list = list(visual_orig_latents or ())
+                px_sources = [
+                    lookup_latent_provenance(orig_list[pos]) if pos < len(orig_list) else None
+                    for pos in range(len(visual_indices))
+                ]
+                msk_sources = [None] * len(visual_indices)
+            else:
+                is_videos = [int(conds[idx]["latent_dims"][2]) > 1 for idx in visual_indices]
+                px_sources = _split_per_cond_sources(attachment.reference_pixels, len(visual_indices), is_videos, "reference_pixels")
+                msk_sources = _split_per_cond_sources(attachment.custom_keep_mask, len(visual_indices), is_videos, "custom_keep_mask")
+            for pos, cond_idx in enumerate(visual_indices):
+                if attachment.auto_bind and px_sources[pos] is None:
+                    _log.warning(
+                        "qf_cond_select: refs_speedup could not find VAE pixel provenance for av_conds[%d]; "
+                        "keeping full reference tokens for this item.",
+                        cond_idx,
+                    )
+                    continue
+                dims = conds[cond_idx]["latent_dims"]
+                t_tok = int(dims[2])
+                h_tok = int(dims[3]) // ph
+                w_tok = int(dims[4]) // pw
+                orig_grid = (t_tok, h_tok, w_tok)
+                orig_count = t_tok * h_tok * w_tok
+                if orig_count <= 0 or orig_count > MAX_COND_KEEP_TOKENS:
+                    raise ValueError(f"av_conds[{cond_idx}] token count {orig_count} out of bounds")
+                t_grid = IMAGE_TEMPORAL_GRID if t_tok == 1 else temporal_grid
+                keep_mask, vlm_mask = _compute_entry_mask(
+                    attachment, orig_grid, px_sources[pos], msk_sources[pos], temporal_grid=t_grid
                 )
-                continue
-            dims = conds[cond_idx]["latent_dims"]
-            t_tok = int(dims[2])
-            h_tok = int(dims[3]) // ph
-            w_tok = int(dims[4]) // pw
-            orig_grid = (t_tok, h_tok, w_tok)
-            orig_count = t_tok * h_tok * w_tok
-            if orig_count <= 0 or orig_count > MAX_COND_KEEP_TOKENS:
-                raise ValueError(f"av_conds[{cond_idx}] token count {orig_count} out of bounds")
-            t_grid = IMAGE_TEMPORAL_GRID if t_tok == 1 else temporal_grid
-            keep_mask, vlm_mask = _compute_entry_mask(
-                attachment, orig_grid, px_sources[pos], msk_sources[pos], temporal_grid=t_grid
+                conds[cond_idx]["keep_mask_b64"] = encode_keep_mask_b64(keep_mask)
+                any_visual_masked = True
+                visual_masked_indices.append(cond_idx)
+                total_ref_tokens += orig_count
+                total_kept_tokens += int(keep_mask.sum().item())
+                if vlm_mask is not None:
+                    vlm_masks.append(vlm_mask)
+    elif cfg.provider == "custom_mask" and attachment.custom_keep_mask is None and attachment.custom_audio_keep_mask is None:
+        raise ValueError("qf_cond_select: custom_mask provider requires custom_keep_mask or custom_audio_keep_mask (MASK); latent fallback is forbidden")
+
+    any_audio_masked = False
+    audio_masked_indices: list[int] = []
+    audio_cfg = cfg.audio
+    if audio_indices and audio_cfg is not None and audio_cfg.enabled:
+        if attachment.auto_bind:
+            if not engine_supports_audio:
+                _warn_audio_cond_select_unsupported_once()
+            else:
+                audio_mod = _audio_mod()
+                aorig_list = list(audio_orig_latents or ())
+                for pos, cond_idx in enumerate(audio_indices):
+                    orig_alat = aorig_list[pos] if pos < len(aorig_list) else None
+                    prov_pair = (
+                        audio_mod.lookup_audio_latent_provenance(orig_alat)
+                        if orig_alat is not None
+                        else None
+                    )
+                    if prov_pair is None:
+                        _log.warning(
+                            "qf_cond_select: refs_speedup could not find audio VAE provenance for av_conds[%d]; "
+                            "keeping full reference audio for this item.",
+                            cond_idx,
+                        )
+                        continue
+                    adims = conds[cond_idx]["audio_latent_dims"]
+                    if len(adims) != 4:
+                        continue
+                    ta = int(adims[3])
+                    if ta <= 0 or ta > MAX_COND_KEEP_TOKENS:
+                        raise ValueError(f"av_conds[{cond_idx}] audio frame count {ta} out of bounds")
+                    keep_audio = audio_mod.compute_audio_entry_mask(attachment, ta, prov_pair, None)
+                    conds[cond_idx]["audio_keep_mask_b64"] = encode_keep_mask_b64(keep_audio)
+                    any_audio_masked = True
+                    audio_masked_indices.append(cond_idx)
+                    total_ref_tokens += ta
+                    total_kept_tokens += int(keep_audio.sum().item())
+        elif has_audio_inputs:
+            audio_mod = _audio_mod()
+            aud_sources = _split_per_audio_cond_sources(
+                attachment.reference_audio, len(audio_indices), "reference_audio"
             )
-            conds[cond_idx]["keep_mask_b64"] = encode_keep_mask_b64(keep_mask)
-            any_visual_masked = True
-            if vlm_mask is not None:
-                vlm_masks.append(vlm_mask)
-    elif cfg.provider == "custom_mask" and attachment.custom_keep_mask is None:
-        raise ValueError("qf_cond_select: custom_mask provider requires custom_keep_mask (MASK); latent fallback is forbidden")
+            amsk_sources = _split_per_audio_cond_sources(
+                attachment.custom_audio_keep_mask, len(audio_indices), "custom_audio_keep_mask"
+            )
+            for pos, cond_idx in enumerate(audio_indices):
+                adims = conds[cond_idx]["audio_latent_dims"]
+                if len(adims) != 4:
+                    raise ValueError(f"av_conds[{cond_idx}] audio_latent_dims must be 4-D, got {adims!r}")
+                ta = int(adims[3])
+                if ta <= 0 or ta > MAX_COND_KEEP_TOKENS:
+                    raise ValueError(f"av_conds[{cond_idx}] audio frame count {ta} out of bounds")
+                keep_audio = audio_mod.compute_audio_entry_mask(
+                    attachment, ta, aud_sources[pos], amsk_sources[pos]
+                )
+                conds[cond_idx]["audio_keep_mask_b64"] = encode_keep_mask_b64(keep_audio)
+                any_audio_masked = True
+                audio_masked_indices.append(cond_idx)
+                total_ref_tokens += ta
+                total_kept_tokens += int(keep_audio.sum().item())
 
     text_plan = None
     if cfg.select_vlm_vision and allow_text_select and text_token_tags is not None and vlm_masks:
         text_plan = _derive_text_keep_plan(text_token_tags, vlm_masks, expected_text_len)
-    if not any_visual_masked and text_plan is None:
+    if not any_visual_masked and not any_audio_masked and text_plan is None:
         return None, None
+    if attachment.auto_bind and text_plan is None and total_ref_tokens > 0:
+        dropped_tokens = total_ref_tokens - total_kept_tokens
+        if dropped_tokens <= 0 or (dropped_tokens / float(total_ref_tokens)) < _AUTO_BIND_MIN_DROP_FRAC:
+            for cond_idx in visual_masked_indices:
+                conds[cond_idx].pop("keep_mask_b64", None)
+            for cond_idx in audio_masked_indices:
+                conds[cond_idx].pop("audio_keep_mask_b64", None)
+            return None, None
     sched = build_cond_select_schedule_dict(cfg)
     return text_plan, sched
 
@@ -3147,8 +3349,10 @@ def apply_h3_av_cond_select(
     max_ctx_seq: int,
     warn_mismatch_fn: Any = None,
     visual_orig_latents: list[Any] | tuple[Any, ...] | None = None,
+    audio_orig_latents: list[Any] | tuple[Any, ...] | None = None,
+    engine_supports_audio: bool = True,
 ) -> None:
-    """Shared session-begin wiring populating keep_mask_b64, text_keep_plan, and cond_select_schedule."""
+    """Shared session-begin wiring populating keep_mask_b64, audio_keep_mask_b64, text_keep_plan, and cond_select_schedule."""
     if attachment is None or not attachment.config.enabled:
         return
     allow_text_select = min_ctx_seq is None or int(min_ctx_seq) == int(max_ctx_seq)
@@ -3163,6 +3367,8 @@ def apply_h3_av_cond_select(
         allow_text_select=allow_text_select,
         expected_text_len=max_ctx_seq,
         visual_orig_latents=visual_orig_latents,
+        audio_orig_latents=audio_orig_latents,
+        engine_supports_audio=engine_supports_audio,
     )
     if text_plan is not None:
         opts["text_keep_plan"] = text_plan
@@ -3173,8 +3379,11 @@ def apply_h3_av_cond_select(
 def build_step_ref_select_plan(
     attachment: CondSelectAttachment | None,
     ref_latents: list[Any] | tuple[Any, ...],
+    *,
+    ref_patch_size: int = 1,
+    patch_hw: tuple[int, int] | None = None,
 ) -> tuple[list[dict[str, Any] | None] | None, dict[str, Any] | None]:
-    """Build step_ref_keep_masks and cond_select_schedule for step-ref models (QI21 / MOSS-Image)."""
+    """Build step_ref_keep_masks and cond_select_schedule for step-ref models."""
     if attachment is None or not attachment.config.enabled:
         return None, None
     cfg = attachment.config
@@ -3182,6 +3391,13 @@ def build_step_ref_select_plan(
         raise ValueError(
             "qf_cond_select: custom_mask provider requires custom_keep_mask (MASK); latent fallback is forbidden"
         )
+    if patch_hw is not None:
+        ph, pw = int(patch_hw[0]), int(patch_hw[1])
+    else:
+        ps = int(ref_patch_size)
+        ph, pw = ps, ps
+    if ph <= 0 or pw <= 0:
+        raise ValueError(f"qf_cond_select: ref_patch_size/patch_hw must be positive, got ({ph}, {pw})")
     refs = list(ref_latents or ())
     if not refs:
         return None, None
@@ -3205,14 +3421,16 @@ def build_step_ref_select_plan(
             )
             out_masks.append(None)
             continue
-        rh, rw = int(ref.shape[2]), int(ref.shape[3])
-        orig_tokens = rh * rw
+        rh, rw = int(ref.shape[-2]), int(ref.shape[-1])
+        th = (rh + ph - 1) // ph
+        tw = (rw + pw - 1) // pw
+        orig_tokens = th * tw
         if orig_tokens <= 0 or orig_tokens > MAX_STEP_REF_MASK_TOKENS:
             raise ValueError(
                 f"step_ref_keep_masks[{idx}] token count {orig_tokens} exceeds cap {MAX_STEP_REF_MASK_TOKENS}"
             )
         keep_mask, _ = _compute_entry_mask(
-            attachment, (1, rh, rw), px_sources[idx], msk_sources[idx], temporal_grid=IMAGE_TEMPORAL_GRID
+            attachment, (1, th, tw), px_sources[idx], msk_sources[idx], temporal_grid=IMAGE_TEMPORAL_GRID
         )
         out_masks.append({"orig_tokens": orig_tokens, "keep_mask_b64": encode_keep_mask_b64(keep_mask)})
         any_masked = True
@@ -3224,11 +3442,16 @@ def build_step_ref_select_plan(
 def build_step_ref_session_opts(
     attachment: CondSelectAttachment | None,
     ref_latents: list[Any] | tuple[Any, ...] | None,
+    *,
+    ref_patch_size: int = 1,
+    patch_hw: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
-    """Build session-options dict fragment for step-ref models (QI21 / MOSS-Image)."""
+    """Build session-options dict fragment for step-ref models."""
     if attachment is None or not attachment.config.enabled:
         return {}
-    masks, sched = build_step_ref_select_plan(attachment, ref_latents or ())
+    masks, sched = build_step_ref_select_plan(
+        attachment, ref_latents or (), ref_patch_size=ref_patch_size, patch_hw=patch_hw
+    )
     extra: dict[str, Any] = {}
     if masks is not None:
         extra["step_ref_keep_masks"] = masks
@@ -3242,12 +3465,13 @@ class QuantFuncConditionSelect:
 
     @classmethod
     def INPUT_TYPES(cls):
+        audio_mod = _audio_mod()
         optional: dict[str, Any] = {
             "provider": (
                 list(VALID_PROVIDERS),
                 {
                     "default": "native_mb",
-                    "tooltip": "Source used to choose kept reference entries: native_mb analyzes pixels; custom_mask uses an explicit MASK.",
+                    "tooltip": "Source used to choose kept reference entries: native_mb analyzes pixels and audio; custom_mask uses explicit MASK inputs.",
                 },
             ),
             "reference_pixels": (
@@ -3260,6 +3484,18 @@ class QuantFuncConditionSelect:
                 "MASK",
                 {
                     "tooltip": "Explicit binary keep mask choosing which reference regions to keep.",
+                },
+            ),
+            "reference_audio": (
+                "AUDIO",
+                {
+                    "tooltip": "Reference audio waveform used to score active speech and sound segments on MiniMax-H3.",
+                },
+            ),
+            "custom_audio_keep_mask": (
+                "MASK",
+                {
+                    "tooltip": "Explicit 1-D audio keep mask choosing which reference audio frames to keep on MiniMax-H3.",
                 },
             ),
         }
@@ -3277,6 +3513,47 @@ class QuantFuncConditionSelect:
                     "tooltip": f"Optional explicit binary keep mask #{slot_idx} for multi-reference conditions.",
                 },
             )
+        for slot_idx in range(2, MAX_REF_SLOTS + 1):
+            optional[f"reference_audio_{slot_idx}"] = (
+                "AUDIO",
+                {
+                    "tooltip": f"Optional reference audio #{slot_idx} when multiple audio conditions are wired on MiniMax-H3.",
+                },
+            )
+        for slot_idx in range(2, MAX_REF_SLOTS + 1):
+            optional[f"custom_audio_keep_mask_{slot_idx}"] = (
+                "MASK",
+                {
+                    "tooltip": f"Optional explicit audio keep mask #{slot_idx} for multi-reference audio conditions on MiniMax-H3.",
+                },
+            )
+        optional["audio_mode"] = (
+            list(VALID_MODES),
+            {
+                "default": audio_mod.DEFAULT_AUDIO_MODE,
+                "tooltip": "Audio frame selection strategy: threshold, priority (conservative cap), or hybrid.",
+            },
+        )
+        optional["audio_residual_threshold"] = (
+            "FLOAT",
+            {
+                "default": audio_mod.DEFAULT_AUDIO_TAU_R,
+                "min": audio_mod.AUDIO_TAU_R_MIN,
+                "max": audio_mod.AUDIO_TAU_R_MAX,
+                "step": 0.05,
+                "tooltip": "Spectral change threshold above which reference audio frames are preserved.",
+            },
+        )
+        optional["audio_max_drop_ratio"] = (
+            "FLOAT",
+            {
+                "default": audio_mod.DEFAULT_AUDIO_MAX_DROP_RATIO,
+                "min": 0.0,
+                "max": audio_mod.MAX_AUDIO_DROP_RATIO,
+                "step": 0.01,
+                "tooltip": "Conservative upper cap on dropped reference audio frames (default 0.35 preserves at least 65%).",
+            },
+        )
         return {
             "required": {
                 "model": ("MODEL",),
@@ -3357,7 +3634,8 @@ class QuantFuncConditionSelect:
     CATEGORY = "QuantFunc/Acceleration"
     DESCRIPTION = (
         "Selects high-salience reference condition entries before generation on MiniMax-H3, "
-        "MiniMax-H3-Image, Qwen-Image-2.1, and MOSS-Image models using reference pixels or an explicit mask."
+        "MiniMax-H3-Image, Qwen-Image-2.1, MOSS-Image, Qwen-Image, FLUX.2, FLUX.3, "
+        "Ideogram 4.6 dev, Z-Image, and FIBO 2.0 models using reference pixels or an explicit mask."
     )
 
     def apply(
@@ -3374,20 +3652,27 @@ class QuantFuncConditionSelect:
         provider="native_mb",
         reference_pixels=None,
         custom_keep_mask=None,
+        reference_audio=None,
+        custom_audio_keep_mask=None,
+        audio_mode="threshold",
+        audio_residual_threshold=0.65,
+        audio_max_drop_ratio=0.35,
         **kwargs,
     ):
         unknown_kwargs = sorted(k for k in kwargs if k not in _ALLOWED_EXTRA_SLOT_KWARGS)
         if unknown_kwargs:
             raise ValueError(
                 f"QuantFuncConditionSelect: unexpected input slot(s) {unknown_kwargs!r} "
-                f"(allowed extra slots: reference_pixels_2..{MAX_REF_SLOTS}, custom_keep_mask_2..{MAX_REF_SLOTS})."
+                f"(allowed extra slots: reference_pixels_2..{MAX_REF_SLOTS}, custom_keep_mask_2..{MAX_REF_SLOTS}, "
+                f"reference_audio_2..{MAX_REF_SLOTS}, custom_audio_keep_mask_2..{MAX_REF_SLOTS})."
             )
         inner = getattr(model, "model", None)
         if inner is None or not getattr(inner, "_SUPPORTS_COND_SELECT", False):
             tag = getattr(inner, "_TAG", type(inner).__name__ if inner is not None else type(model).__name__)
             raise RuntimeError(
                 f"QuantFuncConditionSelect: model '{tag}' does not support reference condition selection "
-                "(supported: MiniMax-H3, MiniMax-H3-Image, Qwen-Image-2.1, MOSS-Image)."
+                "(supported: MiniMax-H3, MiniMax-H3-Image, Qwen-Image-2.1, MOSS-Image, Qwen-Image, "
+                "FLUX.2, FLUX.3, Ideogram 4.6 dev, Z-Image, FIBO 2.0)."
             )
         if not isinstance(enabled, bool):
             raise ValueError(f"QuantFuncConditionSelect: enabled must be a boolean, got {enabled!r}")
@@ -3399,12 +3684,42 @@ class QuantFuncConditionSelect:
             m for m in (custom_keep_mask, *(kwargs.get(name) for name in _CUSTOM_MASK_SLOT_NAMES[1:]))
             if m is not None
         ]
+        aud_list = [
+            a for a in (reference_audio, *(kwargs.get(name) for name in _REF_AUDIO_SLOT_NAMES[1:]))
+            if a is not None
+        ]
+        amsk_list = [
+            m for m in (custom_audio_keep_mask, *(kwargs.get(name) for name in _CUSTOM_AUDIO_MASK_SLOT_NAMES[1:]))
+            if m is not None
+        ]
         merged_px = None if not px_list else (px_list[0] if len(px_list) == 1 else px_list)
         merged_msk = None if not msk_list else (msk_list[0] if len(msk_list) == 1 else msk_list)
-        if enabled and provider == "custom_mask" and merged_msk is None:
+        merged_aud = None if not aud_list else (aud_list[0] if len(aud_list) == 1 else aud_list)
+        merged_amsk = None if not amsk_list else (amsk_list[0] if len(amsk_list) == 1 else amsk_list)
+        supports_audio = bool(getattr(inner, "_SUPPORTS_AUDIO_COND_SELECT", False))
+        has_audio_inputs = (merged_aud is not None) or (merged_amsk is not None)
+        if enabled and has_audio_inputs and not supports_audio:
+            tag = getattr(inner, "_TAG", type(inner).__name__)
+            raise RuntimeError(
+                f"QuantFuncConditionSelect: model '{tag}' does not support audio reference condition selection "
+                "(remove reference_audio / custom_audio_keep_mask inputs)."
+            )
+        if enabled and provider == "custom_mask" and merged_msk is None and merged_amsk is None:
             raise ValueError(
-                "QuantFuncConditionSelect: provider='custom_mask' requires custom_keep_mask (MASK); "
+                "QuantFuncConditionSelect: provider='custom_mask' requires custom_keep_mask or custom_audio_keep_mask (MASK); "
                 "latent fallback is not allowed."
+            )
+
+        audio_cfg = None
+        if enabled and supports_audio and not (provider == "custom_mask" and merged_amsk is None):
+            audio_mod = _audio_mod()
+            audio_eff_drop = None if audio_mode == "threshold" else float(audio_max_drop_ratio)
+            audio_cfg = audio_mod.AudioSelectConfig(
+                enabled=True,
+                mode=audio_mode,
+                tau_r=float(audio_residual_threshold),
+                max_drop_ratio=float(audio_max_drop_ratio),
+                target_drop_ratio=audio_eff_drop,
             )
 
         eff_drop = None if mode == "threshold" else float(target_drop_ratio)
@@ -3419,11 +3734,14 @@ class QuantFuncConditionSelect:
             schedule_mode=schedule,
             dense_tail_steps=int(dense_tail_steps),
             select_vlm_vision=bool(select_vlm_vision),
+            audio=audio_cfg,
         )
         attachment = CondSelectAttachment(
             config=cfg,
             reference_pixels=merged_px if enabled else None,
             custom_keep_mask=merged_msk if enabled else None,
+            reference_audio=merged_aud if enabled else None,
+            custom_audio_keep_mask=merged_amsk if enabled else None,
         )
 
         from . import qf_modelpatcher as qfmp  # noqa: PLC0415

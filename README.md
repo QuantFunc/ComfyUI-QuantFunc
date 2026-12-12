@@ -23,6 +23,7 @@
 
 <p align="center">
   <a href="#highlights">Highlights</a> &nbsp;·&nbsp;
+  <a href="#supported-model-families">Models (13)</a> &nbsp;·&nbsp;
   <a href="#benchmarks">Benchmarks</a> &nbsp;·&nbsp;
   <a href="#visual-quality">Visual Quality</a> &nbsp;·&nbsp;
   <a href="#supported-formats--models">Formats</a> &nbsp;·&nbsp;
@@ -37,20 +38,190 @@
 
 ## Highlights
 
-Native C++/CUDA ComfyUI plugin for **QuantFunc** — **the fastest diffusion model inference engine** for **MiniMax-H3**, **LTX-2.5**, **Krea-2**, **Qwen-Image-2.1**, **MOSS-Image**, and **MiniMax-H3-Image** across **Turing (SM75), Ampere (SM86), Ada (SM89), and Blackwell (SM120)** with **zero Python model dependencies**.
+Native C++/CUDA diffusion inference engine for ComfyUI — **zero Python model dependencies**, full **SM75 / SM86 / SM89 / SM120** coverage (Linux & Windows, CUDA 12/13), **swap 1 loader node to accelerate 13 model families with 38 ready-to-run workflows**.
 
-- **Drop-in 1-node swap for a `1.5×` speedup:** Just replace one loader in your existing ComfyUI workflow to get a **`1.5×` acceleration** — native loaders for all 6 families (incl. LTX-2.5 quantized connectors, `QuantFuncVideoResolution`, and official-style **QuantFunc Fast VAE** / `QuantFuncH3VAE`) plug straight into ComfyUI's own text encoders, LoRAs, and samplers with zero workflow rework.
-- **Flagship `QuantFunc INT4` + 6 GB+ VRAM support:** Runs smoothly on **6 GB+ GPUs** (`11/11` full models including 20 GB H3 INT8 + `1.87 GiB` LoRA verified zero-OOM at `5.5 GiB` free VRAM), fits 33B MiniMax-H3 **100% GPU-resident in `13.8–14.6 GiB`**, runs **`1.44×–14.5×` faster** than Stock ComfyUI, and **matches native `NVFP4` performance on RTX 50-series / Blackwell** (`1,008` vs `1,003 TFLOPS` Stock `NVFP4` GEMM; faster E2E on MiniMax-H3 `3.13 s` vs `4.06 s`), sweeping **36/36 GEMM** & **48/48 attention** wins (`i8`/`i4xi8`/`i4` up to **`1.75×`** vs ComfyUI `INT8`, **`1,065 TFLOPS`**).
-- **Faster end-to-end even on official ComfyUI checkpoints (`INT8 ConvRot` / `A8W4` / `NVFP4`):** Drop in official quantized weights with **zero conversion** — QuantFunc covers **all 6 model families** (including 100% offline **MOSS-Image** and **MiniMax-H3-Image** `INT8 ConvRot` / `A8W4`), beating Stock ComfyUI (**`1.09×–1.78×`** on `INT8 ConvRot` & `A8W4`, **`1.32×–4.26×`** on SM120 `NVFP4`) while saving up to **`11.0 GiB`** peak VRAM.
-- **Offline-first & zero telemetry:** Official `INT8 ConvRot`, `A8W4 ConvRot`, and `SM120 NVFP4` checkpoints run **100% offline with no API key**; `QuantFunc INT4` downloads and caches model metadata once on first load and runs offline thereafter (zero heartbeats).
+- **Flagship Speed Across Every Format:** Up to **`14.5×`** end-to-end speedup (**`1.10×–11.30×`** across 13 families × 4 GPUs); `QuantFunc INT4` matches or beats native `NVFP4` on RTX 50-series / Blackwell (`1,008` vs `1,003 TFLOPS` GEMM; MiniMax-H3 `3.13 s` vs `4.06 s`) and sweeps **36/36 GEMM** & **48/48 attention** wins (up to **`1.75×`**, **`1,065 TFLOPS`**); official `INT8 ConvRot`, `A8W4`, and `NVFP4` checkpoints also run **`1.09×–4.26×`** faster with zero conversion.
+- **6 GB+ Low-VRAM Zero-OOM:** Runs smoothly on **`6 GB+`** GPUs (`11/11` models verified zero-OOM at **`5.5 GiB`** free VRAM), cuts peak VRAM by up to **`13.5 GiB`**, and keeps 33B MiniMax-H3 **100% GPU-resident in `13.8–14.6 GiB`**.
+- **1-Node Swap + Universal Fast VAE:** Covers all 13 native model families and loaders, plugging straight into stock ComfyUI text encoders, LoRAs, and samplers; single-dropdown **`QuantFuncFastVAE`** applies the built-in optimal recipe (zero tuning) across 12/13 families' 2D & 3D VAEs with transparent PyTorch fallback (legacy `QuantFuncH3VAE` stays registered for compatibility).
+- **38 Ready-to-Run Workflows:** Ships 36 generation workflows (8 MiniMax-H3 video workflows include an optional muted FaceRefine group; 28 other generation workflows stay clean) plus 2 standalone FaceRefine post-processing workflows.
+- **Zero Silent Auto-Pull & Offline-First:** **0 background network calls and 0 telemetry** on ComfyUI startup; update explicitly anytime via `python update.py`; official formats run **100% offline with no API key**.
 
 **Instant model reuse:** Changing `quality_enhance`, attention, caches, or LoRAs reuses loaded weights in place — only switching the model file or toggling `pinned_memory` reloads.
 
 ---
 
+## Supported Model Families
+
+All **13 model families** ship with dedicated native loaders (`QuantFunc*Loader`), automatic safetensors header verification, and ready-to-run workflows in [`example_workflows/`](example_workflows/):
+
+| Model Family | ComfyUI Loader Node | Scope / Notes | Recommended Fast VAE Node |
+|---|---|---|---|
+| **MiniMax-H3** *(Video + Audio)* | `QuantFuncH3Loader` | FL2VA & Ref2VA (4-step & 6-step Flex, single & progressive double-sampling) | `QuantFuncFastVAE` *(minimax_h3_video_vae)* |
+| **MiniMax-H3-Image** | `QuantFuncH3ImageLoader` | T2I & image editing | `QuantFuncFastVAE` *(minimax_h3_image_vae)* |
+| **LTX-2.5** *(22B AV)* | `QuantFuncLTXLoader` | Audio-video + 96-layer quantized connectors | Stock `VAELoader` |
+| **Krea-2** | `QuantFuncKrea2Loader` | Turbo T2I (single & double-sampling) | `QuantFuncFastVAE` *(qwen_image_vae)* |
+| **Qwen-Image-2.1** | `QuantFuncQwenImage21Loader` | T2I, RGBA transparent, single & multi-ref edit | `QuantFuncFastVAE` *(qwen_image_2.1_vae · RGBA)* |
+| **MOSS-Image** | `QuantFuncMOSSImageLoader` | T2I, Edit, Control adapter | `QuantFuncFastVAE` *(flux2-vae)* |
+| **FLUX.2** *(New in v0.0.27)* | `QuantFuncFlux2Loader` | Klein 4B / 9B (Base & Distilled) & Dev 32B (T2I + Multi-Ref Edit) | `QuantFuncFastVAE` *(flux2-vae)* |
+| **FLUX.3 Image** *(New in v0.0.27)* | `QuantFuncFlux3Loader` | 5.6B Base & Distilled (T2I + Multi-Ref Edit) | `QuantFuncFastVAE` *(flux2-vae)* |
+| **Qwen-Image / Qwen-Image-Edit 2511 (60L)** *(New in v0.0.27)* | `QuantFuncQwenImageLoader` | 2512 T2I, Edit 2509 / 2511, Layered *(distinct from Qwen-Image-2.1; benchmarked on `Qwen-Image-Edit 2511`, natively compatible with Qwen-Image 60L & Edit)* | `QuantFuncFastVAE` *(qwen_image_vae)* |
+| **Wan 2.2 ONLY** *(New in v0.0.27)* | `QuantFuncWan22Loader` | **Wan 2.2 ONLY**: A14B dual High+Low experts with automatic zero-stall handoff & TI2V-5B 48ch *(rejects Wan 2.1 / CLIP-I2V / VACE)* | `QuantFuncFastVAE` *(wan_2.1_vae / wan2.2_vae)* |
+| **Ideogram 4.6 dev** *(New in v0.0.27)* | `QuantFuncIdeogram46Loader` | **4.6 dev ONLY**: 12-step CFG-free T2I + Multi-Ref Edit + `QuantFuncIdeogram46Scheduler` *(rejects legacy 4.0)* | `QuantFuncFastVAE` *(flux2-vae)* |
+| **Z-Image** *(New in v0.0.27)* | `QuantFuncZImageLoader` | Turbo, Base, and Omni Multi-Ref Edit *(rejects Lumina-2.0 / PixelSpace)* | `QuantFuncFastVAE` *(ae.safetensors)* |
+| **FIBO 2.0** *(New in v0.0.27)* | `QuantFuncFibo2Loader` | `dev` (50-step T2I + `text_render` + Multi-Ref Edit) & `edit-turbo` (4-step) | `QuantFuncFastVAE` *(flux2-vae)* |
+
+> **Fast VAE & Benchmark Scope:** **`QuantFuncFastVAE`** exposes only the `vae_name` picker (matching stock `VAELoader`) and automatically accelerates the 12 VAE families above with transparent PyTorch fallback for unsupported VAEs (native LTX-2.5 FastVAE support is planned for the next release); all 10 reference-conditioning families include one-switch `refs_speedup`. Below is the full **13-family × 4-GPU** real-hardware matrix (`LTX-2.5` retains verified 4-SM DiT numbers; `Ideogram 4.6 dev` 4-SM timings will be added in a follow-up update).
+
+---
+
 ## Benchmarks
 
-### 1. All 4 Models End-to-End: `QuantFunc INT4` & Official Checkpoints (`INT8 ConvRot` / `A8W4` / `NVFP4`) vs Stock ComfyUI
+### 1. All 13 Model Families × 4-SM End-to-End Speedup vs Stock ComfyUI (DiT + Fast VAE)
+
+> **Takeaway — 4-Generation GPU Benchmark Matrix Across All 13 Supported Model Families:**
+> - **4 Published `QuantFunc INT4` Families** (**MiniMax-H3 FL2VA**, **LTX-2.5**, **Qwen-Image-2.1**, **Krea-2 Turbo**) paired with **`QuantFuncFastVAE`** beat Stock ComfyUI across all verified platforms: **`1.26×–1.81×`** end-to-end on SM120 / SM89 / SM86 and up to **`5.20×`** on **SM75 T4 (16 GB)** (`55.09 s` vs `286.30 s` on MiniMax-H3) while cutting up to **`6.9 GiB`** E2E VRAM (and up to **`13.5 GiB`** DiT VRAM on LTX-2.5, which preserves verified v0.0.26 4-SM DiT measurements).
+> - **7 Newly Added v0.0.27 Families & 2 Existing Non-INT4 Families** (*`QuantFunc INT4`: Coming Soon where eligible; `Ideogram 4.6 dev`: Official BYO Non-Commercial*): **7 of 8 benchmarked families** (`MOSS-Image`, `FLUX.2`, `FLUX.3`, `Qwen-Image / Qwen-Image-Edit 2511 (60L)`, `Wan 2.2`, `Z-Image`, `FIBO 2.0`) deliver **`1.10×–2.34×`** end-to-end acceleration on SM120 / SM89 / SM86 and **`1.76×–11.30×`** on **SM75 T4 (16 GB)** via native quantized kernels + `QuantFuncFastVAE` + `refs_speedup` — turning Stock ComfyUI's slow CPU-offloaded T4 runs (`Qwen-Image / Qwen-Image-Edit 2511 (60L)` `768.59 s`, `FIBO 2.0` `165.86 s`, `Wan 2.2` `407.30 s`) into smooth GPU execution (`96.78 s`, `14.68 s`, `230.42 s`). **`MiniMax-H3-Image`** delivers **`1.49×`** (SM120) / **`1.36×`** (SM89), **`0.80×`** on SM86 (`4.89 s` vs `3.93 s`), and **`0.99×`** on SM75 (`19.47 s` vs `19.33 s`); **`Ideogram 4.6 dev`** 4-SM timings will be added in a follow-up update.
+
+Warm end-to-end latency (**DiT + VAE decode**, QuantFunc vs Stock ComfyUI) & peak VRAM across **SM120 (RTX PRO 6000) / SM89 (L40S) / SM86 (A10G) / SM75 (T4 16 GB)**:
+
+<table width="100%">
+  <thead>
+    <tr>
+      <th align="left" width="165">Model Family</th>
+      <th align="center" width="105"><code>QF INT4</code></th>
+      <th align="center" width="100">Fast VAE</th>
+      <th align="right" width="155">SM120 · RTX PRO 6000</th>
+      <th align="right" width="155">SM89 · L40S</th>
+      <th align="right" width="155">SM86 · A10G</th>
+      <th align="right" width="165">SM75 · T4 (16 GB)³</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td align="left"><b>MiniMax-H3 FL2VA</b><br><i>(640²×73f · 4-step)</i></td>
+      <td align="center"><b>✅ Published</b></td>
+      <td align="center"><code>FastVAE</code></td>
+      <td align="right">$\color{#D92D20}{\mathbf{3.32\textsf{ s} \cdot 1.48\times}}$<br><i>(vs 4.92 s · 21.8 G)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{5.75\textsf{ s} \cdot 1.56\times}}$<br><i>(vs 8.97 s · 21.1 G)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{16.52\textsf{ s} \cdot 1.81\times}}$<br><i>(vs 29.91 s · 14.8 G)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{55.09\textsf{ s} \cdot 5.20\times}}$<br><i>(vs 286.30 s · 14.1 G)</i></td>
+    </tr>
+    <tr>
+      <td align="left"><b>LTX-2.5 (22B AV)¹</b><br><i>(768×512×49f · 4-step)</i></td>
+      <td align="center"><b>✅ Published</b></td>
+      <td align="center">Stock VAE</td>
+      <td align="right">$\color{#D92D20}{\mathbf{0.83\textsf{ s} \cdot 1.43\times}}$<br><i>(vs 1.18 s · 16.6 G)¹</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{1.44\textsf{ s} \cdot 1.78\times}}$<br><i>(vs 2.56 s · INT8)¹</i></td>
+      <td align="right"><b>4.71 s</b><br><i>(3.5 G stream)¹</i></td>
+      <td align="right"><b>13.30 s</b><br><i>(3.6 G stream)¹</i></td>
+    </tr>
+    <tr>
+      <td align="left"><b>Qwen-Image-2.1</b><br><i>(1024² · 6-step)</i></td>
+      <td align="center"><b>✅ Published</b></td>
+      <td align="center"><code>FastVAE</code></td>
+      <td align="right">$\color{#D92D20}{\mathbf{0.69\textsf{ s} \cdot 1.26\times}}$<br><i>(vs 0.88 s · 10.0 G)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{1.10\textsf{ s} \cdot 1.29\times}}$<br><i>(vs 1.42 s · 9.6 G)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{3.37\textsf{ s} \cdot 1.32\times}}$<br><i>(vs 4.44 s · 9.2 G)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{13.11\textsf{ s} \cdot 2.50\times}}$<br><i>(vs 32.74 s · 10.1 G)</i></td>
+    </tr>
+    <tr>
+      <td align="left"><b>Krea-2 Turbo</b><br><i>(1024² · 8-step)</i></td>
+      <td align="center"><b>✅ Published</b></td>
+      <td align="center"><code>FastVAE</code></td>
+      <td align="right">$\color{#D92D20}{\mathbf{1.19\textsf{ s} \cdot 1.75\times}}$<br><i>(vs 2.07 s · 12.5 G)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{1.97\textsf{ s} \cdot 1.80\times}}$<br><i>(vs 3.54 s · 11.8 G)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{6.22\textsf{ s} \cdot 1.62\times}}$<br><i>(vs 10.10 s · 11.4 G)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{20.68\textsf{ s} \cdot 1.79\times}}$<br><i>(vs 36.95 s · 11.4 G)</i></td>
+    </tr>
+    <tr>
+      <td align="left"><b>MiniMax-H3-Image</b><br><i>(1024² · 6-step INT8)</i></td>
+      <td align="center"><i>Coming Soon</i></td>
+      <td align="center"><code>FastVAE</code></td>
+      <td align="right"><b>0.48 s · 1.49×</b><br><i>(vs 0.71 s · 22.6 G)</i></td>
+      <td align="right"><b>0.72 s · 1.36×</b><br><i>(vs 0.98 s · 22.4 G)</i></td>
+      <td align="right">4.89 s · 0.80×<br><i>(vs 3.93 s · 20.7 G)</i></td>
+      <td align="right">19.47 s · 0.99×<br><i>(vs 19.33 s · 14.5 G)</i></td>
+    </tr>
+    <tr>
+      <td align="left"><b>MOSS-Image</b><br><i>(1024² · 20-step INT8)</i></td>
+      <td align="center"><i>Coming Soon</i></td>
+      <td align="center"><code>FastVAE</code></td>
+      <td align="right"><b>3.40 s · 1.10×</b><br><i>(vs 3.75 s · 8.5 G)</i></td>
+      <td align="right"><b>4.97 s · 1.18×</b><br><i>(vs 5.86 s · 8.3 G)</i></td>
+      <td align="right"><b>16.94 s · 1.19×</b><br><i>(vs 20.11 s · 7.9 G)</i></td>
+      <td align="right"><b>48.89 s · 1.76×</b><br><i>(vs 86.17 s · 8.8 G)</i></td>
+    </tr>
+    <tr>
+      <td align="left"><b>FLUX.2 (Klein 4B)</b><br><i>(INT8 + <code>refs_speedup</code>)</i></td>
+      <td align="center"><i>Coming Soon</i></td>
+      <td align="center"><code>FastVAE</code></td>
+      <td align="right"><b>0.49 s · 1.96×</b><br><i>(vs 0.96 s · 9.8 G)</i></td>
+      <td align="right"><b>0.76 s · 1.94×</b><br><i>(vs 1.47 s · 9.6 G)</i></td>
+      <td align="right"><b>2.43 s · 1.88×</b><br><i>(vs 4.56 s · 9.3 G)</i></td>
+      <td align="right"><b>6.58 s · 2.58×</b><br><i>(vs 16.97 s · 9.5 G)</i></td>
+    </tr>
+    <tr>
+      <td align="left"><b>FLUX.3 (Image 5.6B)</b><br><i>(INT8 + <code>refs_speedup</code>)</i></td>
+      <td align="center"><i>Coming Soon</i></td>
+      <td align="center"><code>FastVAE</code></td>
+      <td align="right"><b>0.56 s · 1.51×</b><br><i>(vs 0.85 s · 10.4 G)</i></td>
+      <td align="right"><b>0.86 s · 1.54×</b><br><i>(vs 1.32 s · 10.1 G)</i></td>
+      <td align="right"><b>2.80 s · 1.55×</b><br><i>(vs 4.33 s · 9.9 G)</i></td>
+      <td align="right"><b>7.88 s · 2.27×</b><br><i>(vs 17.86 s · 10.6 G)</i></td>
+    </tr>
+    <tr>
+      <td align="left"><b>Qwen-Image / Qwen-Image-Edit 2511 (60L)</b><br><i>(INT8 + <code>refs_speedup</code>)</i></td>
+      <td align="center"><i>Coming Soon</i></td>
+      <td align="center"><code>FastVAE</code></td>
+      <td align="right">$\color{#D92D20}{\mathbf{6.78\textsf{ s} \cdot 2.33\times}}$<br><i>(vs 15.76 s · 22.5 G)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{11.37\textsf{ s} \cdot 2.34\times}}$<br><i>(vs 26.64 s · 22.3 G)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{34.65\textsf{ s} \cdot 2.27\times}}$<br><i>(vs 78.67 s · 21.3 G)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{96.78\textsf{ s} \cdot 7.94\times}}$<br><i>(vs 768.59 s · 15.0 G)</i></td>
+    </tr>
+    <tr>
+      <td align="left"><b>Wan 2.2 (A14B Dual)</b><br><i>(Dual-Xfm Handoff)</i></td>
+      <td align="center"><i>Coming Soon</i></td>
+      <td align="center"><code>FastVAE</code></td>
+      <td align="right"><b>15.24 s · 1.58×</b><br><i>(vs 24.03 s · 23.0 G)</i></td>
+      <td align="right"><b>27.22 s · 1.58×</b><br><i>(vs 43.06 s · 22.8 G)</i></td>
+      <td align="right"><b>84.28 s · 1.41×</b><br><i>(vs 118.91 s · 21.2 G)</i></td>
+      <td align="right"><b>230.42 s · 1.77×</b><br><i>(vs 407.30 s · 14.5 G)</i></td>
+    </tr>
+    <tr>
+      <td align="left"><b>Z-Image (Turbo/Omni)</b><br><i>(INT8 + <code>refs_speedup</code>)</i></td>
+      <td align="center"><i>Coming Soon</i></td>
+      <td align="center"><code>FastVAE</code></td>
+      <td align="right"><b>0.98 s · 1.85×</b><br><i>(vs 1.81 s · 10.1 G)</i></td>
+      <td align="right"><b>1.54 s · 1.84×</b><br><i>(vs 2.83 s · 9.9 G)</i></td>
+      <td align="right"><b>5.10 s · 1.74×</b><br><i>(vs 8.85 s · 9.7 G)</i></td>
+      <td align="right"><b>15.63 s · 2.24×</b><br><i>(vs 34.95 s · 10.3 G)</i></td>
+    </tr>
+    <tr>
+      <td align="left"><b>FIBO 2.0 (dev/turbo)</b><br><i>(A8W4 + <code>refs_speedup</code>)</i></td>
+      <td align="center"><i>Coming Soon</i></td>
+      <td align="center"><code>FastVAE</code></td>
+      <td align="right"><b>0.99 s · 1.83×</b><br><i>(vs 1.81 s · 10.5 G)</i></td>
+      <td align="right"><b>1.66 s · 1.88×</b><br><i>(vs 3.13 s · 10.3 G)</i></td>
+      <td align="right"><b>5.23 s · 1.80×</b><br><i>(vs 9.44 s · 10.1 G)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{14.68\textsf{ s} \cdot 11.30\times}}$<br><i>(vs 165.86 s · 10.1 G)</i></td>
+    </tr>
+    <tr>
+      <td align="left"><b>Ideogram 4.6 dev²</b><br><i>(12-step CFG-free)</i></td>
+      <td align="center"><i>Official BYO (Non-Commercial)</i></td>
+      <td align="center"><code>FastVAE</code></td>
+      <td align="right"><i>Coming Soon</i></td>
+      <td align="right"><i>Coming Soon</i></td>
+      <td align="right"><i>Coming Soon</i></td>
+      <td align="right"><i>Coming Soon</i></td>
+    </tr>
+  </tbody>
+</table>
+
+- *¹ **LTX-2.5 (22B AV)** currently uses Stock ComfyUI `VAELoader` (native LTX-2.5 FastVAE support is planned for the next release); cells retain verified v0.0.26 4-SM DiT measurements (SM120 `QF INT4` `0.83 s` vs Stock `INT8` `1.18 s`, `−13.5 G`; SM89 `QF INT8` `1.44 s` vs `2.56 s`; SM86 A10 & SM75 T4 6 GB+ `pinned_memory` streaming `4.71 s` & `13.30 s` in `3.49–3.61 G`) and will be refreshed in a follow-up update.*
+- *² **Ideogram 4.6 dev** weights are governed by the Ideogram 4.6 Non-Commercial License (**Official BYO only** — this plugin provides local inference/loader code and does not distribute commercialized Ideogram 4.6 weights). Full 4-SM timings will be added in a follow-up update (`QuantFuncIdeogram46Loader`, `QuantFuncIdeogram46Scheduler`, and `QuantFuncFastVAE` are shipped and verified).*
+- *³ **SM75 (T4 16 GB), Qwen-Image-Edit 2511 Benchmark & Same-Format INT8 Wins:** The `Qwen-Image / Qwen-Image-Edit 2511 (60L)` row is benchmarked on `qwen_image_edit_2511_int8_convrot.safetensors` with `refs_speedup` and is natively compatible with both Qwen-Image 60L and Qwen-Image-Edit architectures. On 16 GB T4, Stock ComfyUI falls back to CPU offloading / FP32 on large checkpoints (`MiniMax-H3` `286.30 s`, `Qwen-Image / Qwen-Image-Edit 2511 (60L)` `768.59 s`, `FIBO 2.0` `165.86 s`, `Wan 2.2` `407.30 s`), while QuantFunc executes native SM75 FP16 + INT4/INT8 Tensor Cores directly (`5.20×`, `7.94×`, `11.30×`, `1.77×`). Even on identical official `INT8` checkpoints with `QuantFuncFastVAE`, QuantFunc beats Stock ComfyUI across all 4 GPUs: **MiniMax-H3** `1.41× / 1.48× / 1.32× / 4.34×`, **Qwen-Image-2.1** `1.28× / 1.28× / 1.23× / 2.23×`, and **Krea-2 Turbo** `1.68× / 1.76× / 1.52× / 1.51×` (SM120 / SM89 / SM86 / SM75).*
+
+### 2. Four Published `QuantFunc INT4` Models: Multi-Format (`INT4` / `INT8` / `A8W4` / `NVFP4`) on SM120
 
 > **Takeaway — Faster Speed & Massive VRAM Savings on Every Model & Every Format:**
 > **QuantFunc INT4** runs **`1.09×–1.74×` faster** than Stock ComfyUI `INT8 ConvRot` while slashing up to **`13.5 GiB` VRAM** (`LTX-2.5` `16.6` vs `30.1 GiB`, `Krea-2` `10.4` vs `19.4 GiB`, `MiniMax-H3` `15.8` vs `23.0 GiB`). Even on the exact same official ComfyUI **`INT8 ConvRot`**, **`A8W4`**, and **`NVFP4`** checkpoints, QuantFunc beats Stock ComfyUI 4/4 (**`1.09×–1.66×`** on `INT8`/`A8W4`, **`1.32×–4.26×`** on `NVFP4`, up to **`−11.0 GiB`** VRAM) — 100% offline with no API key.
@@ -102,7 +273,7 @@ Native C++/CUDA ComfyUI plugin for **QuantFunc** — **the fastest diffusion mod
 - **Cross-generation official-format wins (SM89 · L40S, 4/4):** **LTX-2.5 22B AV** `INT8` **1.44 s vs 2.56 s (`1.78×`)** · **Qwen-Image-2.1** `INT8` **0.80 s vs 1.13 s (`1.42×`)**, `A8W4` **0.85 s vs 0.88 s (`1.03×`)** · **Krea-2 Turbo** `INT8` **1.31 s vs 1.75 s (`1.33×`)**.
 - **6 GB+ low-VRAM streaming (`pinned_memory`, verified on SM75 T4 & SM86 A10):** **Qwen-Image-2.1 `A8W4`** in **`2.19–2.29 GiB`** (`2.80 s` A10 / `7.40 s` T4) · **Krea-2 `INT8`** in **`2.97–3.03 GiB`** (`4.46 s` A10 / `12.16 s` T4) · **LTX-2.5 22B AV (+ 96 Connectors) `INT8`** in **`3.49–3.61 GiB`** (`4.71 s` A10 / `13.30 s` T4).
 
-### 2. MiniMax-H3 FL2VA 4-Platform End-to-End DiT Latency & Peak VRAM
+### 3. MiniMax-H3 FL2VA 4-Platform End-to-End DiT Latency & Peak VRAM
 
 > **Takeaway — Lowest Latency & VRAM Across All 4 GPU Generations:**
 > **QuantFunc INT4** runs **`1.44×–14.5×` faster** than Stock ComfyUI `INT8` while staying **100% GPU-resident in `13.8–14.6 GiB`**; official `INT8`, `A8W4`, and `NVFP4` checkpoints also outperform Stock ComfyUI on every platform.
@@ -162,7 +333,7 @@ Same `640×640`, 73-frame, 4-step DiT warm steady-state latency & `cudaMemGetInf
 
 *\*On SM75 (T4), Stock ComfyUI excludes FP16 on MiniMax-H3 and falls back to FP32 + 128 CPU-offloaded layers (`637.6 s`); QuantFunc executes native SM75 FP16 + INT4/INT8 Tensor Cores directly (`44.0 s` resident / `67.0 s` streaming).*
 
-### 3. 4-Platform Quantized GEMM (`17 / 17` Wins vs Stock ComfyUI)
+### 4. 4-Platform Quantized GEMM (`17 / 17` Wins vs Stock ComfyUI)
 
 > **Takeaway — Native Kernels Win Every GPU & Precision:**
 > **QuantFunc INT4** sweeps **36/36 shapes (`1.30×–1.43×`, up to `1,008 TFLOPS`)**; official `INT8`, `A8W4`, and native SM120 `NVFP4` (`1.36×` / **`1,421 TFLOPS`**) also beat `comfy-kitchen 0.2.40` across all 4 GPUs.
@@ -220,7 +391,7 @@ Same `640×640`, 73-frame, 4-step DiT warm steady-state latency & `cudaMemGetInf
   </tbody>
 </table>
 
-### 4. 4-Platform Quantized Attention (`48 / 48` Wins · Speed & Accuracy)
+### 5. 4-Platform Quantized Attention (`48 / 48` Wins · Speed & Accuracy)
 
 > **Takeaway — Up to `1.75×` vs ComfyUI `INT8` (`5.33×` vs SDPA) at `0.9999+` Cosine:**
 > **QF `i4`** peaks at **`1,065 TFLOPS`** (`1.10%` Rel-L2), **`i4xi8`** delivers **`1.35×–1.55×`** at **`<= 0.98%` Rel-L2** across all 4 GPUs, and **`i8`** beats ComfyUI `INT8` everywhere (`1.05×–1.24×`) at **`0.25%–0.71%` Rel-L2**.
@@ -310,7 +481,7 @@ Format detection is **100% automatic** from `.safetensors` metadata — drop any
       <td align="center">✅</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
-      <td align="left">MiniMax-H3, LTX-2.5, Krea-2, Qwen-Image-2.1</td>
+      <td align="left">MiniMax-H3, LTX-2.5, Krea-2, Qwen-Image-2.1 <i>(8 other families: Coming Soon; Ideogram 4.6 dev: Official BYO Non-Commercial)</i></td>
     </tr>
     <tr>
       <td align="left"><b>Official <code>INT8 ConvRot</code></b></td>
@@ -318,7 +489,7 @@ Format detection is **100% automatic** from `.safetensors` metadata — drop any
       <td align="center">✅</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
-      <td align="left">MiniMax-H3, LTX-2.5 (+ Connectors), Krea-2, Qwen-Image-2.1, MOSS-Image, MiniMax-H3-Image</td>
+      <td align="left">All 13 families (MiniMax-H3, MiniMax-H3-Image, LTX-2.5 + Connectors, Krea-2, Qwen-Image-2.1, MOSS-Image, FLUX.2, FLUX.3, Qwen-Image / Qwen-Image-Edit 2511 (60L), Wan 2.2, Ideogram 4.6 dev, Z-Image, FIBO 2.0)</td>
     </tr>
     <tr>
       <td align="left"><b>Official <code>A8W4 ConvRot</code></b> <i>(Mix & Asym)</i></td>
@@ -326,7 +497,7 @@ Format detection is **100% automatic** from `.safetensors` metadata — drop any
       <td align="center">✅</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
-      <td align="left">MiniMax-H3, LTX-2.5, Krea-2, Qwen-Image-2.1, MOSS-Image, MiniMax-H3-Image</td>
+      <td align="left">All 13 families (automatic per-layer format detection)</td>
     </tr>
     <tr>
       <td align="left"><b>Official <code>NVFP4</code></b></td>
@@ -334,12 +505,12 @@ Format detection is **100% automatic** from `.safetensors` metadata — drop any
       <td align="center">—</td>
       <td align="center">—</td>
       <td align="center">✅ Native</td>
-      <td align="left">MiniMax-H3, LTX-2.5, Krea-2, Qwen-Image-2.1</td>
+      <td align="left">All 13 families (Blackwell SM120 native FP4 execution)</td>
     </tr>
   </tbody>
 </table>
 
-> **Need canonical `INT8 ConvRot` from BF16/FP16/FP32, FP8, or community INT8?** Use the standalone converter [`scripts/qf_checkpoint_convert.py`](scripts/qf_checkpoint_convert.py) ([Guide →](docs/checkpoint-convert.md)) — supports zero-`torch` `--inspect`, all 8 QuantFunc families, lossless dialect normalization, and `--verify`.
+> **Need canonical `INT8 ConvRot` (or 4D/5D VAE `int8_tensorwise`) from BF16/FP16/FP32, FP8, or community INT8?** Use the standalone converter [`scripts/qf_checkpoint_convert.py`](scripts/qf_checkpoint_convert.py) ([Guide →](docs/checkpoint-convert.md)) — supports zero-`torch` `--inspect`, all 13 Transformer families + LTX connectors + Conv-ResNet & H3 VAEs, lossless dialect normalization, and `--verify`.
 
 ---
 
@@ -349,11 +520,20 @@ Format detection is **100% automatic** from `.safetensors` metadata — drop any
    ```bash
    cd ComfyUI/custom_nodes
    git clone https://github.com/QuantFunc/ComfyUI-QuantFunc.git
+   cd ComfyUI-QuantFunc
    ```
-2. Restart ComfyUI — the plugin auto-installs the SHA-256-verified native engine for your OS, CUDA version, and GPU.
-3. Place checkpoints in `ComfyUI/models/diffusion_models/` and import an [example workflow](example_workflows/) (copy [reference images](example_workflows/assets/README.md) to `ComfyUI/input` if used).
+2. Install or update the SHA-256-verified native engine explicitly with one command (**ComfyUI startup never downloads binaries or contacts the network**):
+   ```bash
+   # Linux / macOS / standard Python
+   python3 update.py --engine-only
 
-**Requirements:** NVIDIA GPU with **6 GB+ VRAM** (SM75 / SM86 / SM89 / SM120), Linux or Windows, CUDA 12/13. See [User Guide](docs/USER_GUIDE.md) for manual install & troubleshooting.
+   # Windows ComfyUI portable (run inside ComfyUI\custom_nodes\ComfyUI-QuantFunc)
+   ..\..\..\python_embeded\python.exe update.py --engine-only
+   ```
+   To update **both** the plugin repo (`git pull --ff-only`) and the native engine later, run `python3 update.py` (or `..\..\..\python_embeded\python.exe update.py` on Windows) — add `--check` or `--dry-run` to preview without changing disk state.
+3. Restart ComfyUI, place checkpoints in `ComfyUI/models/diffusion_models/`, and drag in any of the **38 [example workflows](example_workflows/)** (copy [reference images](example_workflows/assets/README.md) to `ComfyUI/input` if used).
+
+**Requirements:** NVIDIA GPU with **6 GB+ VRAM** (SM75 / SM86 / SM89 / SM120), Linux or Windows, CUDA 12/13. See [User Guide](docs/USER_GUIDE.md) for custom mirrors, offline deployment & troubleshooting.
 
 ---
 
@@ -368,35 +548,52 @@ Format detection is **100% automatic** from `.safetensors` metadata — drop any
 
 | Workflow | Use |
 |---|---|
-| [FL2VA · 4-step](example_workflows/QuantFunc-MiniMaxH3-fl2va-4step.json) | First/last-frame video with audio (official `INT8 ConvRot` + LightX2V 4-step LoRA, 4 steps, `res_multistep` + `BasicScheduler`, `attention_backend` int8, `sparse_attn` fast, `quality_enhance` on; recommended for `<= 480p` or smaller square / `4:3` / `3:2` ratios; `QuantFunc Video Resolution` default `480p 1:1` = `640x640`) |
-| [FL2VA · 4-step · double sampling](example_workflows/QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json) | Two-stage 1+3 generation (`4` steps, official `INT8 ConvRot` + LightX2V 4-step LoRA, `res_multistep` + `BasicScheduler`, `QuantFunc Video Resolution` `768p 16:9` = `672x384 -> 1344x768`: 1 step at 672x384, pure-latent `2.0x` neural `QuantFuncH3LatentUpscale` with `nearest-exact` fallback, and 3 steps at 1344x768, `attention_backend` int8, `sparse_attn` fast, `quality_enhance` on; recommended for `768p`/`1080p` widescreen or `1080p 1:1`); image inputs are bypassed by default |
-| [Ref2VA · 4-step](example_workflows/QuantFunc-MiniMaxH3-ref2va-4step.json) | Reference-image video with audio (official `INT8 ConvRot` + LightX2V 4-step LoRA, 4 steps, `res_multistep` + `BasicScheduler`, `attention_backend` int8, `sparse_attn` fast, `quality_enhance` on; recommended for `<= 480p` or smaller square / `4:3` / `3:2` ratios; `QuantFunc Video Resolution` default `480p 1:1` = `640x640`) |
-| [Ref2VA · 4-step · double sampling](example_workflows/QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json) | Reference-image two-stage 1+3 generation (`4` steps, official `INT8 ConvRot` + LightX2V 4-step LoRA, `res_multistep` + `BasicScheduler`, `QuantFunc Video Resolution` `768p 16:9` = `896x512 -> 1344x768`: 1 step at 896x512, pure-latent `1.5x` neural `QuantFuncH3LatentUpscale` with `nearest-exact` fallback, and 3 steps at 1344x768, `attention_backend` int8, `sparse_attn` fast, `quality_enhance` on; recommended for `768p`/`1080p` widescreen or `1080p 1:1`) |
-| [FL2VA · Flex 6-step](example_workflows/QuantFunc-MiniMaxH3-fl2va-flex-6step.json) | First/last-frame video with audio (official `INT8 ConvRot` + `flex_bf16` LoRA, 6 steps default, `lcm` + `QuantFuncH3FlexScheduler` 6/7/8/9/10 dropdown, `attention_backend` int8, `sparse_attn` fast, `quality_enhance` on; recommended for `<= 480p` or smaller square / `4:3` / `3:2` ratios; `QuantFunc Video Resolution` default `480p 1:1` = `640x640`) |
-| [FL2VA · Flex 6-step · double sampling](example_workflows/QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json) | Two-stage 3+3 generation with `QuantFunc Video Resolution` (`768p 16:9` = `672x384 -> 1344x768`: 3 steps at 672x384, pure-latent `2.0x` neural `QuantFuncH3LatentUpscale` with `nearest-exact` fallback, and 3 steps at 1344x768, official `INT8 ConvRot` + `flex_bf16` LoRA, `lcm` + `QuantFuncH3FlexScheduler` 6/7/8/9/10 dropdown + `two_stage_sharp`, `attention_backend` int8, `sparse_attn` fast, `quality_enhance` on; recommended for `768p`/`1080p` widescreen or `1080p 1:1`); image inputs are bypassed by default |
-| [Ref2VA · Flex 6-step](example_workflows/QuantFunc-MiniMaxH3-ref2va-flex-6step.json) | Reference-image video with audio (official `INT8 ConvRot` + `flex_bf16` LoRA, 6 steps default, `lcm` + `QuantFuncH3FlexScheduler` 6/7/8/9/10 dropdown, `attention_backend` int8, `sparse_attn` fast, `quality_enhance` on; recommended for `<= 480p` or smaller square / `4:3` / `3:2` ratios; `QuantFunc Video Resolution` default `480p 1:1` = `640x640`) |
-| [Ref2VA · Flex 6-step · double sampling](example_workflows/QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json) | Reference-image two-stage 3+3 generation with `QuantFunc Video Resolution` (`768p 16:9` = `896x512 -> 1344x768`: 3 steps at 896x512, pure-latent `1.5x` neural `QuantFuncH3LatentUpscale` with `nearest-exact` fallback, and 3 steps at 1344x768, official `INT8 ConvRot` + `flex_bf16` LoRA, `lcm` + `QuantFuncH3FlexScheduler` 6/7/8/9/10 dropdown + `two_stage_sharp`, `attention_backend` int8, `sparse_attn` fast, `quality_enhance` on; recommended for `768p`/`1080p` widescreen or `1080p 1:1`) |
+| [FL2VA · 4-step](example_workflows/QuantFunc-MiniMaxH3-fl2va-4step.json) | First/last-frame video with audio (QuantFunc pre-fused `INT8 ConvRot` `minimax_h3_fl2va_4step_quantfunc_int8convRot.safetensors` + bypassed `QuantFuncNativeLoRA` demo slot, 4 steps, `euler` + `QuantFuncH3FlexScheduler` `curved_4step`, `QuantFuncFastVAE`, `attention_backend` int8, `sparse_attn` fast, `quality_enhance` off, `refs_speedup` on; recommended for `<= 480p` or smaller square / `4:3` / `3:2` ratios; `QuantFunc Video Resolution` default `480p 1:1` = `640x640`) |
+| [FL2VA · 4-step · double sampling](example_workflows/QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json) | Two-stage 2+2 progressive generation via `QuantFuncH3ProgressiveSampler` (zero-restart single-stream audio) with `QuantFunc Video Resolution` (`768p 16:9` = `672x384 -> 1344x768`: 2 steps at 672x384, pure-latent `2.0x` FP32 neural upscaling via `QuantFuncH3ProgressiveSampler` / `QuantFuncH3LatentUpscale` at `sharpness = 1` with `nearest-exact` fallback, and 2 steps at 1344x768, QuantFunc pre-fused `INT8 ConvRot` `minimax_h3_fl2va_4step_quantfunc_int8convRot.safetensors` + bypassed `QuantFuncNativeLoRA` demo slot, `euler` + `QuantFuncH3FlexScheduler` `curved_4step`, `QuantFuncFastVAE`, `attention_backend` int8, `sparse_attn` fast, `quality_enhance` off, `refs_speedup` on; recommended for `768p`/`1080p` widescreen or `1080p 1:1`); image inputs are bypassed by default |
+| [FL2VA · Flex 6-step](example_workflows/QuantFunc-MiniMaxH3-fl2va-flex-6step.json) | First/last-frame video with audio (QuantFunc pre-fused `INT8 ConvRot` `minimax_h3_fl2va_6step_quantfunc_int8convRot.safetensors` + bypassed `QuantFuncNativeLoRA` demo slot, 6 steps default, `euler` + `QuantFuncH3FlexScheduler` 4/6/7/8/9/10 dropdown, `QuantFuncFastVAE`, `attention_backend` int8, `sparse_attn` balanced, `quality_enhance` off, `refs_speedup` on; recommended for `<= 480p` or smaller square / `4:3` / `3:2` ratios; `QuantFunc Video Resolution` default `480p 1:1` = `640x640`) |
+| [FL2VA · Flex 6-step · double sampling](example_workflows/QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json) | Two-stage 3+3 progressive generation via `QuantFuncH3ProgressiveSampler` (zero-restart single-stream audio) with `QuantFunc Video Resolution` (`768p 16:9` = `672x384 -> 1344x768`: 3 steps at 672x384, pure-latent `2.0x` FP32 neural upscaling via `QuantFuncH3ProgressiveSampler` / `QuantFuncH3LatentUpscale` at `sharpness = 1` with `nearest-exact` fallback, and 3 steps at 1344x768, QuantFunc pre-fused `INT8 ConvRot` `minimax_h3_fl2va_6step_quantfunc_int8convRot.safetensors` + bypassed `QuantFuncNativeLoRA` demo slot, `euler` + `QuantFuncH3FlexScheduler` 4/6/7/8/9/10 dropdown + `two_stage_sharp`, `QuantFuncFastVAE`, `attention_backend` int8, `sparse_attn` balanced, `quality_enhance` off, `refs_speedup` on; recommended for `768p`/`1080p` widescreen or `1080p 1:1`); image inputs are bypassed by default |
+| [Ref2VA · 4-step](example_workflows/QuantFunc-MiniMaxH3-ref2va-4step.json) | Reference-image video with audio (QuantFunc pre-fused `INT8 ConvRot` `minimax_h3_ref2va_4step_quantfunc_int8convRot.safetensors` + bypassed `QuantFuncNativeLoRA` demo slot, 4 steps, `euler` + `QuantFuncH3FlexScheduler` `curved_4step`, `QuantFuncFastVAE`, `attention_backend` int8, `sparse_attn` fast, `quality_enhance` off, `refs_speedup` on; recommended for `<= 480p` or smaller square / `4:3` / `3:2` ratios; `QuantFunc Video Resolution` default `480p 1:1` = `640x640`) |
+| [Ref2VA · 4-step · double sampling](example_workflows/QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json) | Reference-image two-stage 2+2 progressive generation via `QuantFuncH3ProgressiveSampler` (zero-restart single-stream audio) with `QuantFunc Video Resolution` (`768p 16:9` = `896x512 -> 1344x768`: 2 steps at 896x512, pure-latent `1.5x` FP32 neural upscaling via `QuantFuncH3ProgressiveSampler` / `QuantFuncH3LatentUpscale` at `sharpness = 1` with `nearest-exact` fallback, and 2 steps at 1344x768, QuantFunc pre-fused `INT8 ConvRot` `minimax_h3_ref2va_4step_quantfunc_int8convRot.safetensors` + bypassed `QuantFuncNativeLoRA` demo slot, `euler` + `QuantFuncH3FlexScheduler` `curved_4step`, `QuantFuncFastVAE`, `attention_backend` int8, `sparse_attn` fast, `quality_enhance` off, `refs_speedup` on; recommended for `768p`/`1080p` widescreen or `1080p 1:1`) |
+| [Ref2VA · Flex 6-step](example_workflows/QuantFunc-MiniMaxH3-ref2va-flex-6step.json) | Reference-image video with audio (QuantFunc pre-fused `INT8 ConvRot` `minimax_h3_ref2va_6step_quantfunc_int8convRot.safetensors` + bypassed `QuantFuncNativeLoRA` demo slot, 6 steps default, `euler` + `QuantFuncH3FlexScheduler` 4/6/7/8/9/10 dropdown, `QuantFuncFastVAE`, `attention_backend` int8, `sparse_attn` balanced, `quality_enhance` off, `refs_speedup` on; recommended for `<= 480p` or smaller square / `4:3` / `3:2` ratios; `QuantFunc Video Resolution` default `480p 1:1` = `640x640`) |
+| [Ref2VA · Flex 6-step · double sampling](example_workflows/QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json) | Reference-image two-stage 3+3 progressive generation via `QuantFuncH3ProgressiveSampler` (zero-restart single-stream audio) with `QuantFunc Video Resolution` (`768p 16:9` = `896x512 -> 1344x768`: 3 steps at 896x512, pure-latent `1.5x` FP32 neural upscaling via `QuantFuncH3ProgressiveSampler` / `QuantFuncH3LatentUpscale` at `sharpness = 1` with `nearest-exact` fallback, and 3 steps at 1344x768, QuantFunc pre-fused `INT8 ConvRot` `minimax_h3_ref2va_6step_quantfunc_int8convRot.safetensors` + bypassed `QuantFuncNativeLoRA` demo slot, `euler` + `QuantFuncH3FlexScheduler` 4/6/7/8/9/10 dropdown + `two_stage_sharp`, `QuantFuncFastVAE`, `attention_backend` int8, `sparse_attn` balanced, `quality_enhance` off, `refs_speedup` on; recommended for `768p`/`1080p` widescreen or `1080p 1:1`) |
 
-**Double-Sampling Neural Upscaler:** Download [`minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors`](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler/resolve/main/minimax_h3_latent_upscaler_2d_conv_v1/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors) (Apache-2.0, [repo](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler)) into `ComfyUI/models/latent_upscale_models/` (`sharpness = 3`, pure latent space, zero VAE decode/encode; post-decode clarity restoration runs automatically), or set `upscale_model` to `none` for `nearest-exact`. [All example workflows →](example_workflows/)
+**Double-Sampling FP32 2D/3D Neural Upscaler:** Download [`minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors`](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler/resolve/main/minimax_h3_latent_upscaler_2d_conv_v1/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors) (Apache-2.0, [repo](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler)) into `ComfyUI/models/latent_upscale_models/`. Both `QuantFuncH3ProgressiveSampler` (used in all 4 MiniMax-H3 double-sampling workflows — 4-step `2+2` and Flex 6-step `3+3` — for zero-restart single-stream audio) and standalone `QuantFuncH3LatentUpscale` execute in full **FP32**, auto-detect both **2D** and **3D** safetensors checkpoints, default to `sharpness = 1` (zero VAE decode/encode; post-decode clarity restoration runs automatically), and fall back to `nearest-exact` when `upscale_model` is `none`. [All example workflows →](example_workflows/)
 
-**Fast MiniMax-H3 Video & Image VAE:** All 10 MiniMax workflows wire **QuantFunc Fast VAE** (`QuantFuncH3VAE`, clean single-dropdown node aligned with official `VAELoader`, with automatic acceleration across MiniMax-H3 video and image VAEs); the audio VAE remains on stock `VAELoader`.
+**In-Workflow Muted & Standalone Face / Region Refinement (`QuantFuncFaceDetect` -> `QuantFuncRegionRefine`):** All **8 MiniMax-H3 video generation workflows** include a blue **`Optional Face Refine`** group muted by default (`mode: 2` — zero extra cost on normal runs) that directly reuses the workflow's already-loaded model, `QuantFuncFastVAE`, conditioning, and audio (zero duplicate loaders); right-click the group -> **Set Group Nodes to Always** (or press `Ctrl+M`) to produce a side-by-side `_face_refined` video (fix the upstream seed to reuse the cached generation without re-running diffusion). All other 28 generation workflows stay untouched, and two standalone post-processing workflows remain available for files already on disk: [`QuantFunc-FaceRefine-Video.json`](example_workflows/QuantFunc-FaceRefine-Video.json) (`LoadVideo -> GetVideoComponents -> QuantFuncFaceDetect -> QuantFuncRegionRefine -> CreateVideo -> SaveVideo`, preserving original `audio`/`fps`/`bit_depth`/`color_space` losslessly; default `QuantFuncH3Loader` Ref2VA 4-step, swappable to 6-step Flex / Wan 2.2 / LTX-2.5) and [`QuantFunc-FaceRefine-Image.json`](example_workflows/QuantFunc-FaceRefine-Image.json) (`LoadImage -> QuantFuncFaceDetect -> QuantFuncRegionRefine -> SaveImage`, lossless RGBA alpha; default `QuantFuncH3ImageLoader`, swappable to MOSS / FLUX / Qwen-Image / Z-Image / FIBO 2.0). Download pure ONNX detector [`2.5g_bnkps.onnx`](https://huggingface.co/RuteNL/SCRFD-face-detection-ONNX/resolve/main/2.5g_bnkps.onnx) (~3.3 MB SCRFD-2.5G; fallback `det_2.5g.onnx` in [`buffalo_m.zip`](https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_m.zip); zero automatic downloads; legacy `.pt` files use local trusted pickle loading) and place it in `ComfyUI/models/facedetection/2.5g_bnkps.onnx`. Includes hard-cut per-shot isolation (`shot_cut_detect`), adaptive sharpness-aware denoise (`adaptive_denoise`), same-video close-up & optional `ref_images` identity anchoring (`identity_anchor`), and temporal chunking (`chunk_frames`/`overlap_frames`).
+
+**Universal Fast VAE Across All 37 Supported Workflows:** All 10 MiniMax-H3 workflows (8 video + 2 image), both standalone FaceRefine workflows, MOSS-Image, Krea-2, Qwen-Image-2.1, and all 16 v0.0.27 workflows wire **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`) — a single `vae_name` dropdown just like stock `VAELoader` with the built-in default optimal acceleration recipe matching `QuantFuncH3VAE` (zero manual tuning); only the MiniMax-H3 audio VAE and LTX-2.5 remain on stock `VAELoader`. All 8 MiniMax-H3 video workflows also standardize `CLIPLoader` to cross-platform `qwen3vl_32b_minimax_h3_int8_convrot.safetensors` (SM75 / SM86 / SM89 / SM120) and keep `QuantFuncNativeLoRA` wired in **Bypass (`mode: 4`)** as a ready-to-use demo slot since the default QuantFunc checkpoints pre-fuse the acceleration LoRA.
 
 <details>
 <summary><strong>MiniMax-H3 &amp; Video Quality Tips (EN / 中文)</strong></summary>
 
-- **English:** All `LTX-2.5` and `MiniMax-H3` video workflows wire **QuantFunc Video Resolution** (`QuantFuncVideoResolution`), converging `resolution` (`320p` / `480p` / `720p` / `768p` / `1080p`), `aspect_ratio`, `upscale_ratio`, and `upscale_method` directly in one node (no longer collapsed in Advanced) with live Stage 1 and Output preview and bottom outputs (`stage1_width`, `stage1_height`, `output_width`, `output_height`, `upscale_method`). For MiniMax-H3, use **double-sampling** (`QuantFuncH3LatentUpscale` pure-latent neural upscaling with `nearest-exact` fallback, zero VAE decode/encode; `2.0x` for FL2VA and `1.5x` for Ref2VA) for `768p`/`1080p` widescreen (`16:9` / `9:16`) or `1080p 1:1`, and **single-stage** workflows for `<= 480p` (`320p` / `480p`) or smaller square/`4:3`/`3:2` ratios. All MiniMax-H3 workflows enable `quality_enhance` by default: turning it `OFF` speeds up generation with some fine-detail loss (recommended `OFF` for calm dialogue / low-motion scenes, and `ON` for action / high-motion scenes). For highest quality across all workflows, switch `attention_backend` to `int8` or `fp16`, keep `quality_enhance` ON, set `sparse_attn` to `quality` or `off`, and on video loaders (`LTX-2.5` / `MiniMax-H3`) disable `block_cache` and `step_cache` (`0`). Every shipped workflow embeds a bilingual (EN/中文) usage and best-quality note.
-- **中文：** 所有 `LTX-2.5` 与 `MiniMax-H3` 视频工作流均已接入 **QuantFunc Video Resolution**（`QuantFuncVideoResolution`），将 `resolution`（`320p` / `480p` / `720p` / `768p` / `1080p`）、`aspect_ratio`、`upscale_ratio` 与 `upscale_method` 四个参数全部直接收敛于同一节点（不再折叠于 Advanced），并实时预览、在节点底部输出 `stage1_width`、`stage1_height`、`output_width`、`output_height`、`upscale_method`。MiniMax-H3 推荐在 `768p`/`1080p` 宽屏（`16:9` / `9:16`）或 `1080p 1:1` 场景下使用纯潜空间**双采**工作流（`QuantFuncH3LatentUpscale` 神经超分 + `nearest-exact` 回退，无解码放大；FL2VA 预置 `2.0x`，Ref2VA 保持 `1.5x`）；`<= 480p`（`320p` / `480p`）及较小的方形/`4:3`/`3:2` 画面推荐使用**单采**工作流。所有 MiniMax-H3 工作流默认开启 `quality_enhance`：关闭可加速但细节会有损失（**建议文戏关闭、武戏开启**）。各工作流追求最佳画质时，可将 `attention_backend` 手动调整为 `int8` 或 `fp16`，保持 `quality_enhance` 开启，将 `sparse_attn` 调为 `quality` 或 `off`，并在视频加载器（`LTX-2.5` / `MiniMax-H3`）上将 `block_cache` / `step_cache` 设为 `0` 关闭。所有内置工作流均自带中英文用法与最佳画质调优说明。
+- **English:** All `LTX-2.5` and `MiniMax-H3` video workflows wire **QuantFunc Video Resolution** (`QuantFuncVideoResolution`), converging `resolution` (`320p` / `480p` / `720p` / `768p` / `1080p`), `aspect_ratio`, `upscale_ratio`, and `upscale_method` directly in one node (no longer collapsed in Advanced) with live Stage 1 and Output preview and bottom outputs (`stage1_width`, `stage1_height`, `output_width`, `output_height`, `upscale_method`). For MiniMax-H3, use **double-sampling** (`QuantFuncH3ProgressiveSampler` with FP32 `QuantFuncH3LatentUpscale` pure-latent neural upscaling at `sharpness = 1`, zero-restart single-stream audio, and `nearest-exact` fallback, zero VAE decode/encode; `2.0x` for FL2VA and `1.5x` for Ref2VA) for `768p`/`1080p` widescreen (`16:9` / `9:16`) or `1080p 1:1`, and **single-stage** workflows for `<= 480p` (`320p` / `480p`) or smaller square/`4:3`/`3:2` ratios. MiniMax-H3 4-step and 6-step workflows disable `quality_enhance` by default (recommended `OFF` for calm dialogue / low-motion scenes and faster runs, and `ON` for action / high-motion scenes to improve fine detail; image workflows keep `quality_enhance` ON by default). For highest quality across all workflows, switch `attention_backend` to `int8` or `fp16`, enable `quality_enhance`, set `sparse_attn` to `quality` or `off`, and across all 13 loaders (including `LTX-2.5`, `MiniMax-H3`, and all image loaders) keep `block_cache` and `step_cache` disabled (`0.0`). Every shipped workflow embeds a bilingual (EN/中文) usage and best-quality note.
+- **中文：** 所有 `LTX-2.5` 与 `MiniMax-H3` 视频工作流均已接入 **QuantFunc Video Resolution**（`QuantFuncVideoResolution`），将 `resolution`（`320p` / `480p` / `720p` / `768p` / `1080p`）、`aspect_ratio`、`upscale_ratio` 与 `upscale_method` 四个参数全部直接收敛于同一节点（不再折叠于 Advanced），并实时预览、在节点底部输出 `stage1_width`、`stage1_height`、`output_width`、`output_height`、`upscale_method`。MiniMax-H3 推荐在 `768p`/`1080p` 宽屏（`16:9` / `9:16`）或 `1080p 1:1` 场景下使用纯潜空间**双采**工作流（`QuantFuncH3ProgressiveSampler` 单流无重启音频衔接 + FP32 `QuantFuncH3LatentUpscale` 神经超分 `sharpness = 1` 与 `nearest-exact` 回退，无解码放大；FL2VA 预置 `2.0x`，Ref2VA 保持 `1.5x`）；`<= 480p`（`320p` / `480p`）及较小的方形/`4:3`/`3:2` 画面推荐使用**单采**工作流。MiniMax-H3 4 步与 6 步工作流默认关闭 `quality_enhance`（**建议文戏关闭提速、武戏开启保细节**；图像工作流默认开启）。各工作流追求最佳画质时，可将 `attention_backend` 手动调整为 `int8` 或 `fp16`，开启 `quality_enhance`，将 `sparse_attn` 调为 `quality` 或 `off`，并在全部 13 款加载器（含 `LTX-2.5`、`MiniMax-H3` 与全部图像加载器）上将 `block_cache` / `step_cache` 设为 `0.0` 关闭。所有内置工作流均自带中英文用法与最佳画质调优说明。
 
 </details>
 
-**Reference Conditioning Speedup (`refs_speedup`):** Supported loaders (`MiniMax-H3`, `MiniMax-H3-Image`, `Qwen-Image-2.1`, `MOSS-Image`) default `refs_speedup = False`, while all 13 shipped reference-conditioned workflows enable `refs_speedup = True` to accelerate runs automatically in exact wiring order (restoring full references on the final pass for MiniMax-H3 4-step and the final two passes for Flex 6-step). Connect an optional standalone `QuantFuncConditionSelect` node downstream if you want custom masks or manual threshold tuning (it overrides `refs_speedup` completely).
+**Reference Conditioning Speedup (`refs_speedup`):** All **10** reference-capable loaders (`MiniMax-H3`, `MiniMax-H3-Image`, `Qwen-Image-2.1`, `MOSS-Image`, `FLUX.2`, `FLUX.3`, `Qwen-Image 60L`, `Ideogram 4.6 dev`, `Z-Image`, `FIBO 2.0`) default `refs_speedup = False`, while all **20** shipped reference-conditioned workflows enable `refs_speedup = True` to accelerate runs automatically in exact wiring order (restoring full references on the final passes for MiniMax-H3 4-step and Flex 6-step). Connect an optional standalone `QuantFuncConditionSelect` node downstream if you want custom masks or manual threshold tuning (it overrides `refs_speedup` completely).
+
+### v0.0.27 New Model & Standalone FaceRefine Workflows (38 Total)
+
+All 16 new generation workflows and both standalone FaceRefine post-processing workflows wire **`QuantFunc Universal Fast VAE`** (`QuantFuncFastVAE`, single `vae_name` selector with built-in default optimal recipe) out of the box and enable `refs_speedup = True` on every multi-reference editing workflow:
+
+| Model Family / Post-Processing | Ready-to-Run Workflows (`example_workflows/`) |
+|---|---|
+| **Standalone FaceRefine** | [Video FaceRefine (Lossless Audio)](example_workflows/QuantFunc-FaceRefine-Video.json) · [Image FaceRefine (Lossless RGBA)](example_workflows/QuantFunc-FaceRefine-Image.json) |
+| **Qwen-Image / Qwen-Image-Edit 2511 (60L)** | [T2I (2512)](example_workflows/QuantFunc-QwenImage-t2i.json) · [Multi-Ref Edit (2511)](example_workflows/QuantFunc-QwenImage-edit.json) |
+| **Wan 2.2 ONLY** | [T2V 14B (High+Low Dual Xfm)](example_workflows/QuantFunc-Wan22-t2v-14B.json) · [I2V 14B (High+Low Dual Xfm)](example_workflows/QuantFunc-Wan22-i2v-14B.json) · [TI2V 5B (48ch)](example_workflows/QuantFunc-Wan22-ti2v-5B.json) |
+| **FLUX.2 Klein / Dev** | [Klein T2I](example_workflows/QuantFunc-Flux2-Klein-t2i.json) · [Klein Multi-Ref Edit](example_workflows/QuantFunc-Flux2-Klein-edit.json) |
+| **FLUX.3 Image** | [FLUX.3 T2I](example_workflows/QuantFunc-Flux3-t2i.json) · [FLUX.3 Multi-Ref Edit](example_workflows/QuantFunc-Flux3-edit.json) |
+| **Ideogram 4.6 dev** | [Ideogram 4.6 T2I](example_workflows/QuantFunc-Ideogram46-t2i.json) · [Ideogram 4.6 Multi-Ref Edit](example_workflows/QuantFunc-Ideogram46-edit.json) |
+| **Z-Image** | [Z-Image Turbo T2I](example_workflows/QuantFunc-ZImage-Turbo-t2i.json) · [Z-Image Omni Multi-Ref Edit](example_workflows/QuantFunc-ZImage-Omni-edit.json) |
+| **FIBO 2.0** | [FIBO 2.0 Dev T2I](example_workflows/QuantFunc-Fibo2-t2i.json) · [FIBO 2.0 Edit-Turbo (4-step)](example_workflows/QuantFunc-Fibo2-edit-turbo.json) · [FIBO 2.0 Multi-Ref Edit](example_workflows/QuantFunc-Fibo2-edit-multi-reference.json) |
 
 ---
 
 ## Network, Offline Mode & Terms
 
-> **Takeaway — Offline-First, Zero Telemetry, Zero Heartbeats:**
-> QuantFunc never uploads prompts, media, or workflows. Official formats run **100% offline with no API key**; `QuantFunc INT4` caches metadata once on first load and runs offline thereafter.
+> **Takeaway — Zero Background Auto-Pull, Offline-First, Zero Telemetry:**
+> ComfyUI startup makes **zero network requests** — binaries are only downloaded when you explicitly run `python update.py`. Official formats run **100% offline with no API key**; `QuantFunc INT4` caches metadata once on first load and runs offline thereafter.
 
 <table width="100%">
   <thead>
@@ -408,6 +605,16 @@ Format detection is **100% automatic** from `.safetensors` metadata — drop any
   </thead>
   <tbody>
     <tr>
+      <td align="left"><b>ComfyUI startup / plugin import</b></td>
+      <td align="left"><b>Never (0 requests)</b></td>
+      <td align="left">Zero background engine downloads, zero startup <code>version.json</code> checks, zero heartbeats. <code>QF_AUTO_UPDATE=0</code> is retained only as a deprecated no-op.</td>
+    </tr>
+    <tr>
+      <td align="left"><b>Manual install / update (<code>python update.py</code>)</b></td>
+      <td align="left"><b>Explicit CLI only</b></td>
+      <td align="left">Two-phase auditable Python updater: <code>git pull --ff-only</code> + SHA-256-verified HTTPS download from ModelScope/GitHub (or custom <code>--base-url</code>), with SSRF protection and <code>--check</code> / <code>--dry-run</code> / <code>--engine-only</code>.</td>
+    </tr>
+    <tr>
       <td align="left"><b>Official <code>INT8 ConvRot</code> / <code>A8W4</code> / <code>NVFP4</code> models</b></td>
       <td align="left"><b>100% Offline</b></td>
       <td align="left">Zero runtime requests, no API key, no metadata download.</td>
@@ -416,11 +623,6 @@ Format detection is **100% automatic** from `.safetensors` metadata — drop any
       <td align="left"><b>QuantFunc <code>INT4</code> models</b></td>
       <td align="left"><b>First load only</b></td>
       <td align="left">One-time HTTPS metadata cache on first load; 100% offline thereafter, zero heartbeats.</td>
-    </tr>
-    <tr>
-      <td align="left"><b>Engine auto-install / startup check</b></td>
-      <td align="left">Background check <i>(falls back offline)</i></td>
-      <td align="left">Auditable Python check against static <code>version.json</code> (no API key/telemetry). Silently uses installed local engine when offline; disable via <code>QF_AUTO_UPDATE=0</code> or <code>QF_NATIVE_SO_PATH</code>.</td>
     </tr>
   </tbody>
 </table>
@@ -431,15 +633,19 @@ Full policy: [`docs/NETWORK.md`](docs/NETWORK.md) · Changelog: [`CHANGELOG.md`]
 
 ## Recent Updates
 
-### Engine 0.0.26 · Plugin 0.0.20
+### Engine 0.0.27 · Plugin 0.0.21
 
-- **Engine `0.0.26` Unified Upgrade:** Faster multi-SM kernels, parallel cold loading with ComfyUI progress bar and HDD rotational prefetch guard, universal `>=90%` VRAM utilization across 6–24 GB cards with zero OOM, Windows warm-start WDDM margin & `POST /free` orphan VRAM reclaim, and native support for high-rank `>512` LoRAs (such as Pika 4-step fused `rank=768` LoRAs).
-- **Loader `refs_speedup` & `QuantFuncConditionSelect`:** Added one-switch `refs_speedup` across `MiniMax-H3`, `MiniMax-H3-Image`, `Qwen-Image-2.1`, and `MOSS-Image` (exact wiring-order auto-binding, stage/step-aware adaptive dense tail, GPU-accelerated `native_mb` with bounded LRU cache), plus standalone `QuantFuncConditionSelect` (1–16 dynamic auto-growing reference slots overriding the loader switch when connected).
-- **4-Step MiniMax-H3 Workflows (`1+3`) & `qf_layout=6` Migration:** Renamed the 4-step MiniMax-H3 workflows (`QuantFunc-MiniMaxH3-{fl2va,ref2va}-4step{,-double-sampling}.json`) with `1+3` low-res 1-step double sampling and enabled `refs_speedup=True` across all 13 reference workflows (`qf_layout=6` seamless migration).
-- **Backward compatibility:** Engine `0.0.26` ships hardened Linux (Ubuntu 22.04+ `cu12`/`cu13`) and Windows (`cu12`/`cu13`) binaries for SM75/SM86/SM89/SM120 (SM120 built with NVCC 13.2.86 for native 4-bit execution on R615+/R620+ drivers); compatible with Plugin `0.0.08`–`0.0.20` & SDK `0.0.08`+.
+- **7 New Diffusion Model Families (13 Total):** Added full native support across SM75/SM86/SM89/SM120 for **FLUX.2** (Klein 4B/9B & Dev 32B), **FLUX.3 Image** (5.6B Base & Distilled), **Qwen-Image / Qwen-Image-Edit 60L** (`2512`/`2511`/`2509`/Layered), **Wan 2.2 ONLY** (A14B T2V/I2V dual experts & TI2V-5B 48ch), **Ideogram 4.6 dev** (12-step CFG-free + `QuantFuncIdeogram46Scheduler`), **Z-Image** (Turbo/Base/Omni with `refs_speedup`), and **FIBO 2.0** (`dev` + `edit-turbo`), shipped with **16 new generation + 2 standalone FaceRefine workflows (38 total)**.
+- **Standalone & In-Workflow FaceRefine Post-Processing, Far-to-Close Consistency, FP32 2D/3D Upscaler & Zero-Restart Progressive H3 Sampling:** Added decoupled **`QuantFuncFaceDetect`** (`2.5g_bnkps.onnx` SCRFD-2.5G ONNX recommended, hard-cut `shot_cut_detect`, 5-point geometry gate, zero auto-download) -> **`QuantFuncRegionRefine`** (no redundant `enabled` switch, zero-copy empty-track pass-through, `adaptive_denoise`, same-video & optional `ref_images` `identity_anchor`, temporal chunking) shipped both as two standalone post-processing workflows (`QuantFunc-FaceRefine-Video.json` & `QuantFunc-FaceRefine-Image.json`) and as an optional default-muted (`mode: 2`) single-chain group inside the 8 MiniMax-H3 video workflows (reusing all existing loaders/VAEs/audio, leaving the other 28 generation workflows untouched); upgraded **`QuantFuncH3LatentUpscale`** to full **FP32** with automatic **2D/3D** checkpoint support and `sharpness = 1`; added **`QuantFuncH3ProgressiveSampler`** for single-stream zero-restart audio double-sampling across all 4 MiniMax-H3 double-sampling workflows (`2+2` 4-step and `3+3` Flex 6-step); and upgraded the 4-step workflows to `euler` + `QuantFuncH3FlexScheduler` (`curved_4step`).
+- **Unified 5-Control Runtime Acceleration Across All 13 Loaders (`qf_layout=7`):** Every video and image loader now exposes the full set of per-run acceleration controls (`attention_backend`, `sparse_attn`, `step_cache`, `block_cache`, and `quality_enhance`, with `step_cache` and `block_cache` defaulting to `0.0` for lossless fidelity and adjustable on demand without reloading weights), paired with automatic `qf_layout=6 -> 7` migration across all 38 shipped workflows.
+- **Universal Fast VAE (`QuantFuncFastVAE`):** Added **`QuantFunc Universal Fast VAE`** (`QuantFuncFastVAE`) with a single `vae_name` picker and built-in default optimal acceleration recipe across 37/38 workflows (accelerating MiniMax-H3 video & image VAEs plus 2D & 3D Conv-ResNet VAEs: `flux2-vae`, `ae.safetensors`, `qwen_image_vae`, `wan_2.1_vae`, `wan2.2_vae` for decode and encode with automatic format detection and transparent fallback), while preserving legacy **`QuantFunc Fast VAE`** (`QuantFuncH3VAE`) for backward compatibility.
+- **Dual-Transformer Zero-Stall Weight Handoff:** Automatic warm-cache coordination and last-step VRAM handoff for multi-transformer pipelines (such as Wan 2.2 14B High+Low experts), eliminating redundant disk reloads when switching transformers within one run.
+- **Zero Background Auto-Pull & One-Command `update.py`:** Removed all startup/background engine download threads; added standalone cross-platform `update.py` (`--check`, `--dry-run`, `--engine-only`, `--git-only`, `--source`, `--base-url`, `--allow-private-mirror`, `--cuda`, `--sm`, `--force`, `--json`) with strict HTTPS/SSRF hardening, dual-stack IPv4 fallback, and atomic writes.
+- **Expanded Checkpoint & LoRA Converters:** Extended `scripts/qf_checkpoint_convert.py` (all 13 Transformer families + 4D/5D Conv-ResNet VAE `int8_tensorwise` + `--verify`) and `scripts/qf_lora_convert.py` across all new model families.
 
 <details><summary>Earlier releases &amp; third-party attribution (see CHANGELOG.md)</summary>
   <ul>
+    <li><strong>Engine 0.0.26 · Plugin 0.0.20:</strong> Faster multi-SM kernels, parallel cold loading with ComfyUI progress bar and HDD rotational prefetch guard, universal <code>&gt;=90%</code> VRAM utilization across 6–24 GB cards, Windows warm-start WDDM margin &amp; <code>POST /free</code> reclaim, high-rank <code>&gt;512</code> LoRA support, one-switch <code>refs_speedup</code> &amp; standalone <code>QuantFuncConditionSelect</code>, and 4-step MiniMax-H3 (<code>1+3</code>) workflows with <code>qf_layout=6</code> migration.</li>
     <li><strong>Engine 0.0.25 · Plugin 0.0.14–0.0.19:</strong> Switched all 8 MiniMax-H3 video workflows to official <code>Comfy-Org/MiniMax-H3</code> <code>INT8 ConvRot</code> + LightX2V 4-step LoRAs (<code>0.0.19</code>); unified <code>pinned_memory=False</code> default across all 6 loaders &amp; 20 workflows plus <code>QF_AUTO_UPDATE=0</code> offline control (<code>0.0.18</code>); added standalone <code>scripts/qf_checkpoint_convert.py</code> (<code>0.0.17</code>); instant on-demand <code>QuantFunc Fast VAE</code> (<code>QuantFuncH3VAE</code>, <code>0.0.15</code>–<code>0.0.16</code>); added <strong>MOSS-Image</strong> &amp; <strong>MiniMax-H3-Image</strong>, <code>11/11</code> zero-OOM <code>5.5 GiB</code> runs, Windows RTX 5060 Ti speedups (up to <strong>1.83×</strong>), and cleaner LTX-2.5 audio (<code>0.0.14</code>).</li>
     <li><strong>Engine 0.0.24 · Plugin 0.0.13:</strong> Native 4-SM support for official ComfyUI <code>INT8 ConvRot</code>, <code>A8W4</code> (Mixed &amp; Asymmetric), and SM120 <code>NVFP4</code> across 4 model families (<strong>1.09×–4.26×</strong> E2E, up to <strong>−11.0 GiB</strong> VRAM, <strong>17/17 GEMM</strong>, <strong>48/48 attention</strong>), <strong>100% offline with zero API key</strong>; verified <strong>6 GB+ low-VRAM streaming</strong> (<code>2.19–3.61 GiB</code> across Qwen-Image-2.1 / Krea-2 / LTX-2.5 22B AV); backward compatible with Plugin <code>0.0.08</code>–<code>0.0.12</code> &amp; SDK <code>0.0.08</code>.</li>
     <li><strong>Engine 0.0.23 · Plugin 0.0.12:</strong> Integrated native <code>QuantFuncH3LatentUpscale</code> (<code>LBH 2D v1</code> pure-latent upscaler + <code>two_stage_sharp</code>), transparent post-decode clarity restoration, and improved timestep conditioning precision.</li>
@@ -448,6 +654,12 @@ Full policy: [`docs/NETWORK.md`](docs/NETWORK.md) · Changelog: [`CHANGELOG.md`]
     <li><strong>Third-Party Attribution:</strong> <code>qf_h3_latent_upscaler.py</code> adapted from <a href="https://github.com/LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler">LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler</a> (MIT License, Copyright (c) 2026 LBH-123-AI); weights Apache-2.0.</li>
   </ul>
 </details>
+
+## Third-Party Model Licenses & Non-Affiliation Notice
+
+- **Code Only — No Bundled Third-Party Weights:** `ComfyUI-QuantFunc` provides local inference, loader, and acceleration code only; it does not bundle, host, or redistribute restricted third-party model weights.
+- **Upstream Model Licenses (Including Ideogram 4.6 Non-Commercial License):** Third-party model weights — including, without limitation, **Ideogram 4.6 dev**, **FLUX.2**, **FLUX.3**, **Qwen-Image / Qwen-Image-Edit**, **Wan 2.2**, **MiniMax-H3**, **FIBO 2.0**, **Z-Image**, and **LTX-2.5** — must be obtained directly by users under each upstream provider's official license and terms. In particular, **Ideogram 4.6 dev** weights are governed by the **Ideogram 4.6 Non-Commercial License**; any commercial use requires separate authorization directly from **Ideogram AI, Inc.**
+- **Non-Affiliation:** `ComfyUI-QuantFunc` and QuantFunc are not affiliated with, endorsed by, or sponsored by any of the above third-party model providers (including **Ideogram AI, Inc.**). All third-party product names, model names, and trademarks belong to their respective owners.
 
 ## Community
 

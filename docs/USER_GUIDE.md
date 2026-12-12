@@ -9,10 +9,13 @@
 ```bash
 cd ComfyUI/custom_nodes
 git clone https://github.com/QuantFunc/ComfyUI-QuantFunc.git
+cd ComfyUI-QuantFunc
+python3 update.py --engine-only
 ```
 
-On Linux and Windows the plugin **installs its engine by itself** when ComfyUI starts (see
-[2.5](#25-engine-install-linux-and-windows)); no manual download is needed.
+On Windows ComfyUI portable, run `..\..\..\python_embeded\python.exe update.py --engine-only` inside
+`ComfyUI\custom_nodes\ComfyUI-QuantFunc`. ComfyUI startup **never** auto-downloads binaries or makes
+background network requests (see [2.5](#25-engine-install-linux-and-windows)).
 
 ### 2.2 Method B: Manual Installation
 
@@ -22,30 +25,35 @@ On Linux and Windows the plugin **installs its engine by itself** when ComfyUI s
 ComfyUI/
 └── custom_nodes/
     └── ComfyUI-QuantFunc/
-        ├── __init__.py                the loaders (MiniMax-H3, LTX-2, Krea-2, Qwen-Image-2.1), QuantFunc Native LoRA, QuantFunc MiniMax-H3 Latent Upscale and QuantFunc Video Resolution
-        ├── qf_h3_latent_upscaler.py   built-in 2D neural latent upscaler for MiniMax-H3 double-sampling workflows (MIT-attributed architecture; loads safetensors from models/latent_upscale_models/)
-        ├── qf_h3_flex_scheduler.py    MiniMax-H3 Flex sigma scheduler (6-10 steps; standard and two_stage_sharp presets)
-        ├── qf_video_resolution.py     unified 320p / 480p / 720p / 768p / 1080p video resolution selector + upscale_ratio + upscale_method (MiniMax-H3 and LTX-2.5)
-        ├── qf_engine.py               the engine bridge and the engine installer
-        ├── qf_*_modelpatcher.py       one per model family
-        ├── configs/                   one folder per model preset
-        ├── docs/                      user guide, LoRA & checkpoint conversion docs, network policy
-        ├── example_workflows/
+        ├── __init__.py                  all 13 model loaders, QuantFuncFastVAE, QuantFuncH3VAE, QuantFuncIdeogram46Scheduler, QuantFunc Native LoRA, QuantFunc MiniMax-H3 Latent Upscale, QuantFunc MiniMax-H3 Progressive Sampler, QuantFunc Face Detect, QuantFunc Region Refine, and QuantFunc Video Resolution
+        ├── update.py                    standalone cross-platform manual updater (git pull --ff-only + SHA-256 engine install)
+        ├── qf_fast_vae.py               QuantFunc Universal Fast VAE (2D/3D Conv-ResNet VAEs with automatic fallback)
+        ├── qf_face_detect.py            decoupled model-agnostic face detector node with shot-cut detection and 5-point geometry gating (pure ONNX prioritized: 2.5g_bnkps.onnx SCRFD-2.5G, YuNet, YOLO-face; legacy .pt local trusted pickle)
+        ├── qf_region_refine.py          cross-model region refinement node consuming QF_REGION_TRACK (zero-copy pass-through on empty tracks, adaptive_denoise, identity_anchor / ref_images, temporal chunking)
+        ├── qf_h3_latent_upscaler.py     FP32 2D/3D neural latent upscaler for MiniMax-H3 double-sampling (MIT-attributed architecture; loads safetensors from models/latent_upscale_models/, sharpness=1)
+        ├── qf_h3_progressive_sampler.py single-pass progressive Euler sampler for MiniMax-H3 with zero-restart single-stream audio handoff
+        ├── qf_h3_flex_scheduler.py      MiniMax-H3 Flex sigma scheduler (4/6/7/8/9/10 steps; standard, two_stage_sharp, and curved_4step presets)
+        ├── qf_video_resolution.py       unified 320p / 480p / 720p / 768p / 1080p video resolution selector + upscale_ratio + upscale_method (MiniMax-H3 and LTX-2.5)
+        ├── qf_engine.py                 the engine bridge and manual engine installer
+        ├── qf_*_modelpatcher.py         one per model family (13 families)
+        ├── configs/                     one folder per model preset (13 presets)
+        ├── docs/                        user guide, LoRA & checkpoint conversion docs, network policy
+        ├── example_workflows/           38 ready-to-run ComfyUI workflows (36 generation across all 13 model families + 2 standalone FaceRefine post-processing)
         ├── scripts/                   standalone conversion tools (qf_lora_convert.py, qf_checkpoint_convert.py)
         ├── web/                       frontend extensions (API key, loader migration, note readability, resolution preview)
         └── bin/
             ├── linux/
             │   ├── version.json       this plugin's version: it picks the compatible engine
-            │   └── <version>-<class>-cu<major>/   the installed engine (created by the plugin, see 2.5)
+            │   └── <version>-<class>-cu<major>/   the installed engine (created by update.py, see 2.5)
             └── windows/
                 └── version.json
 ```
 
-2. Start ComfyUI. The plugin installs the engine on the first start (see 2.5).
+2. Run `python3 update.py --engine-only` (or `..\..\..\python_embeded\python.exe update.py --engine-only` on Windows) to install the verified native engine, then start ComfyUI (see 2.5).
 
-3. To run an engine you built or downloaded yourself (or disable startup update checks):
-   - **Linux:** point `QF_NATIVE_SO_PATH` to your `libquantfunc.so` (or set `QF_AUTO_UPDATE=0` to keep an already-installed engine offline; see 2.5).
-   - **Windows:** point `QF_NATIVE_SO_PATH` to your `quantfunc.dll` (or set `QF_AUTO_UPDATE=0` to keep an already-installed engine offline; see 2.5).
+3. To run an engine you built or staged yourself:
+   - **Linux:** point `QF_NATIVE_SO_PATH` to your `libquantfunc.so` (see 2.5).
+   - **Windows:** point `QF_NATIVE_SO_PATH` to your `quantfunc.dll` (see 2.5).
 
 ### 2.3 System Requirements
 
@@ -58,7 +66,7 @@ ComfyUI/
 | **cuDNN** | 9.x |
 | **OS** | Linux (glibc 2.31+) or Windows 10/11 |
 | **Python** | 3.9+ (ComfyUI's embedded Python) |
-| **Engine build** (0.0.26, Linux & Windows) | CUDA 13.0 / 13.2.86 (CUDA 13 engine; SM120 built with NVCC 13.2.86) and CUDA 12.9 (CUDA 12 engine); OpenSSL / curl linked statically |
+| **Engine build** (0.0.27, Linux & Windows) | CUDA 13.0 / 13.2.86 (CUDA 13 engine; SM120 built with NVCC 13.2.86) and CUDA 12.9 (CUDA 12 engine); OpenSSL / curl linked statically |
 
 ### 2.4 Runtime Dependencies
 
@@ -86,75 +94,63 @@ sudo apt install libcudnn9-cuda-13
 - **Visual C++ Redistributable** 2015-2022 ([download](https://aka.ms/vs/17/release/vc_redist.x64.exe))
 - **cuDNN 9.x** ([download](https://developer.nvidia.com/cudnn))
 
-### 2.5 Engine Install (Linux and Windows)
+### 2.5 Engine Install & Manual Update (Linux and Windows)
 
-No extra Python package is needed: the installer uses Python's standard library. At every ComfyUI start, in the
-background, it:
+ComfyUI startup makes **zero network requests** and never auto-downloads binaries in the background. To install or update the plugin and native engine, run the bundled two-phase `update.py` script (uses Python's standard library only):
 
-1. reads the release list on [ModelScope `QuantFunc/Plugin`](https://www.modelscope.cn/models/QuantFunc/Plugin) (HTTPS
-   only) and picks the newest engine compatible with this plugin;
-2. picks the engine for your setup, for torch's CUDA version (12 or 13) and your GPU's architecture (the GPU ComfyUI runs
-   on), from the release's `sets.json`. An engine holds exactly one consumer architecture (`sm_75`/`sm_86`/`sm_89`/`sm_120`); an architecture the release does not
-   publish is refused with its SM number, never given another's. On both Linux and Windows that is the platform host library (`libquantfunc.so` / `quantfunc.dll`, or `-12` for CUDA 12) plus the matching per-architecture CUDA kernel package (`libquantfunc_kernels.{so,dll}`, or `-12` for CUDA 12);
-3. downloads it, checks each file's SHA-256 against the release's `verify.json` (on Linux also that host and kernel come
-   from one build), and installs it into `bin/<linux|windows>/<version>-<architecture>-cu<major>/` — all or nothing.
-   A new version goes into a new folder. A version republished under the same number is downloaded again into
-   the same folder and replaces the files there; on Windows, while a second running ComfyUI still has that DLL
-   loaded, the replacement has to wait until that instance exits.
+```bash
+# Update plugin (git pull --ff-only) + install/update native engine
+python3 update.py
 
-Before every load the plugin hashes the installed files again: a file that changed on disk is not loaded, and it is
-downloaded again. Offline, the installed engine stays in use. Several ComfyUI instances with different GPUs can share one
-plugin folder; each uses the engine for its own GPU. One ComfyUI serves one GPU architecture: a pipeline on a GPU of
-another architecture is refused. To use both, run one ComfyUI per GPU architecture, each started with
-`CUDA_VISIBLE_DEVICES` set to its GPU.
+# Install or update only the native engine binary (no git pull)
+python3 update.py --engine-only
 
-`verify.json` proves the files are the ones published in that same ModelScope repository. It is an integrity check, not a
-signature: it does not protect against the repository itself being changed.
+# Check if a newer engine is available without modifying disk
+python3 update.py --check
 
-**Offline mode and local engine builds:** set `QF_AUTO_UPDATE=0` to disable startup update checks completely and keep
-using the already-installed local engine offline (zero network requests). To load your own engine build directly, point
-`QF_NATIVE_SO_PATH` at the absolute path of `libquantfunc.so` (Windows: `quantfunc.dll`); the installer then skips all
-downloads and checks.
+# Preview actions without downloading or writing
+python3 update.py --dry-run
+
+# Windows ComfyUI portable (run inside ComfyUI\custom_nodes\ComfyUI-QuantFunc)
+..\..\..\python_embeded\python.exe update.py
+```
+
+Key flags: `--check`, `--dry-run`, `--engine-only`, `--git-only`, `--source auto|modelscope|github`, `--base-url <https://...>`, `--allow-private-mirror`, `--cuda 12|13`, `--sm 75|86|89|120`, `--force`, and `--json`.
+
+When invoked, `update.py`:
+
+1. optionally fast-forwards the standalone plugin repository (`git pull --ff-only`, `shell=False`) and re-execs Phase 2 so updated manifests take effect;
+2. queries [ModelScope `QuantFunc/Plugin`](https://www.modelscope.cn/models/QuantFunc/Plugin) and/or GitHub Releases (HTTPS-only with SSRF & `HTTPS_PROXY` tunnel verification, plus dual-stack IPv4 fallback) and picks the newest engine compatible with `bin/<os>/version.json`;
+3. selects the exact package for your CUDA major (12 or 13) and consumer GPU architecture (`sm_75`/`sm_86`/`sm_89`/`sm_120`) from `sets.json` — unsupported architectures are refused with their SM number, never given another's;
+4. downloads and verifies each file's SHA-256 against `verify.json` (and build identity on Linux) before atomically installing into `bin/<linux|windows>/<version>-<architecture>-cu<major>/` (refusing symlinked `bin/` trees).
+
+Before every load the plugin hashes the installed files again: a corrupted or tampered file is refused fail-closed with instructions to re-run `python update.py --engine-only --force`. Several ComfyUI instances with different GPUs can share one plugin folder; each uses the engine for its own GPU. One ComfyUI serves one GPU architecture: to use two GPU architectures on one host, run one ComfyUI per architecture with `CUDA_VISIBLE_DEVICES`.
+
+`verify.json` proves the files are the ones published in that release source. It is an integrity check, not a signature.
+
+**Offline mode and local engine builds:** Zero background network access is already the default (`QF_AUTO_UPDATE=0` is kept only as a deprecated no-op). To load your own engine build directly, point `QF_NATIVE_SO_PATH` at the absolute path of `libquantfunc.so` (Windows: `quantfunc.dll`), or pre-stage `bin/<os>/` using `python3 update.py --engine-only --cuda <12|13> --sm <75|86|89|120>` on a connected host.
 
 ### 2.6 Verify Installation
 
-After ComfyUI starts, the console shows one of these lines when the installer installs, cannot install, fails or keeps
-out; a start whose engine is already current prints nothing:
-
-```
-[qf_native] installed QuantFunc engine <version> for <class> GPUs, CUDA <major>
-[qf_native] QuantFunc engine not installed: <why this machine cannot take one>
-[qf_native] QuantFunc engine update failed (<reason>); the installed engine <version> stays in use
-[qf_native] QuantFunc engine update failed (<reason>); no engine is installed
-[qf_native] QuantFunc engine auto-update skipped: QF_AUTO_UPDATE disabled automatic engine updates (using installed engine <version>)
-```
-
-A loader run during the first download stops with "still downloading": queue the prompt again after the `installed` line.
+Run `python3 update.py --check` (or `--json` for machine-readable output) to confirm the installed engine version, CUDA major, and GPU architecture match your hardware. If ComfyUI starts without an installed engine, the loader fails cleanly with a message directing you to run `python update.py --engine-only`.
 
 ### 2.7 Upgrading from 0.0.05 / 0.0.06
 
-- The old node set is retired: `QuantFuncGenerate`, `QuantFuncModelLoader`, `QuantFuncBuildPipeline` and the
-  format-adapter nodes. Each model family now has its own loader (**QuantFunc MiniMax-H3**, **LTX-2**, **Krea-2** and
-  **Qwen-Image-2.1 Loader**), which feeds ComfyUI's stock **KSampler** and ComfyUI's own text encoder and VAE nodes.
-- A workflow saved with the old nodes opens with those nodes missing: replace them with the loader for its model and a
-  stock KSampler. The workflows in [`example_workflows/`](../example_workflows/) show the wiring.
-- The first ComfyUI start after the automatic update can show no QuantFunc nodes at all. Restart ComfyUI once more.
+- The old node set is retired: `QuantFuncGenerate`, `QuantFuncModelLoader`, `QuantFuncBuildPipeline` and the format-adapter nodes. Each of the 13 model families now has its own loader (`QuantFunc*Loader`), which feeds ComfyUI's stock samplers, text encoders, and either `QuantFuncFastVAE` (`QuantFunc Universal Fast VAE`), `QuantFuncH3VAE` (`QuantFunc Fast VAE`), or stock `VAELoader`.
+- A workflow saved with the old nodes opens with those nodes missing: replace them with the loader for its model and a stock sampler. The 38 workflows in [`example_workflows/`](../example_workflows/) show the exact wiring.
 
 ### 2.8 Network, Offline Mode & User Terms
 
+- **ComfyUI Startup:** Makes **zero network requests** (no background engine downloads or update checks; `QF_AUTO_UPDATE=0` is a deprecated no-op).
 - **Official / Standard Quantized Models (`INT8 ConvRot`, `A8W4 ConvRot`, `SM120 NVFP4`, dense `BF16/FP16`):** Run **100% offline** with **zero network requests** and **no API key required**.
 - **QuantFunc INT4 Series Models:** Only perform a **one-time HTTPS metadata download on the first load** of a model and cache it locally; all subsequent loads and inference runs execute **100% offline** with zero background heartbeats and zero telemetry.
-- **Engine Auto-Update Opt-Out (Air-Gapped Machines):** Set `QF_AUTO_UPDATE=0` or `QF_NATIVE_SO_PATH` (see [2.5](#25-engine-install-linux-and-windows)) to disable startup update checks completely.
 - Full details: [`docs/NETWORK.md`](NETWORK.md) · [`LICENSE`](../LICENSE) · [`SECURITY.md`](../SECURITY.md).
 
 ## 3. Usage
 
 ### Quick Start
 
-Put a QuantFunc model file in ComfyUI's `models/diffusion_models/`, add the QuantFunc loader for it (**QuantFunc
-MiniMax-H3**, **LTX-2**, **Krea-2** or **Qwen-Image-2.1 Loader**) where ComfyUI's diffusion-model loader would go, pick
-the file, and keep ComfyUI's own text encoder, VAE and sampler nodes. The Qwen-Image-2.1 workflows in
-[`example_workflows/`](../example_workflows/) show the wiring.
+Put a QuantFunc or official quantized model file in ComfyUI's `models/diffusion_models/`, add the corresponding QuantFunc loader (**MiniMax-H3**, **MiniMax-H3-Image**, **LTX-2**, **Krea-2**, **Qwen-Image-2.1**, **MOSS-Image**, **FLUX.2**, **FLUX.3**, **Qwen-Image 60L**, **Wan 2.2**, **Ideogram 4.6**, **Z-Image**, or **FIBO 2.0**) where ComfyUI's diffusion-model loader would go, pick the file, and pair with `QuantFuncFastVAE` / `QuantFuncH3VAE` (or stock `VAELoader`) and stock text encoders and samplers. All 38 workflows in [`example_workflows/`](../example_workflows/) show the wiring.
 
 ### 3.1 QuantFunc Models
 
@@ -163,9 +159,7 @@ QuantFunc's 4-bit models are on [ModelScope](https://www.modelscope.cn/models/Qu
 
 ### 3.2 LoRA Format Conversion (Native Loaders)
 
-The native loaders (Krea-2 / Qwen-Image-2.1 / LTX-2 / MiniMax-H3) adapt ONE LoRA format — diffusers/PEFT
-canonical. Convert kohya / ai-toolkit LoRAs once with the bundled pure-Python tool (no
-torch, no GPU, lossless byte-copy):
+The native loaders adapt ONE LoRA format — diffusers/PEFT canonical — across all 13 model families. Convert kohya / ai-toolkit LoRAs once with the bundled pure-Python tool (no torch, no GPU, lossless byte-copy):
 
 ```bash
 python3 scripts/qf_lora_convert.py --in my_kohya_lora.safetensors --out my_lora-diff.safetensors
@@ -175,7 +169,7 @@ python3 scripts/qf_lora_convert.py --in my_kohya_lora.safetensors --out my_lora-
 
 ### 3.3 INT8 ConvRot Checkpoint Conversion
 
-Convert BF16 / FP16 / FP32 floating-point, FP8, or community non-canonical INT8 checkpoints across all 8 QuantFunc families into canonical `INT8 ConvRot` (`groupsize=256`) using the standalone tool (zero repo imports; `--inspect` uses Python stdlib only with zero `torch`, conversion uses `torch` only):
+Convert BF16 / FP16 / FP32 floating-point, FP8, or community non-canonical INT8 checkpoints across all 13 Transformer families, LTX connectors, H3 video VAE, and 4D/5D Conv-ResNet VAEs (`flux2-vae`, `flux1-vae`, `wan-vae` → `int8_tensorwise`) using the standalone tool (zero repo imports; `--inspect` uses Python stdlib only with zero `torch`, conversion uses `torch` only):
 
 ```bash
 python3 scripts/qf_checkpoint_convert.py --in model.safetensors --inspect
@@ -186,24 +180,13 @@ python3 scripts/qf_checkpoint_convert.py --in model.safetensors --out model_int8
 
 ### 3.4 Example Workflows
 
-Qwen-Image-2.1 native-loader workflows are in [`example_workflows/`](../example_workflows/) — ComfyUI lists them under
-**Templates → ComfyUI-QuantFunc**. They use the stock `CLIPLoader` (type `qwen_image`), `TextEncodeQwenImage21`, VAE and
-`KSampler`; only the transformer loader is QuantFunc's. The VAE is RGBA, so `VAE Decode` + `Save Image` keep transparency.
-The loaders' `quality_enhance` switch (MiniMax-H3, LTX-2, Krea-2 and Qwen-Image-2.1; default OFF): OFF is faster; the
-subject and scene stay the same, but details such as poses, faces or small objects can differ. ON gives the highest
-quality. Changing it never reloads the model.
-The loaders' `pinned_memory` switch (default OFF across all 6 loaders): ON is faster on graphics cards with little VRAM.
-When enough RAM is free, the model is kept in locked system memory, which the rest of the PC cannot use while
-the model is loaded; on a PC with little RAM this can make the system unstable. Changing it reloads the model. It applies
-to the whole ComfyUI session: once any loader turns it on, it stays on for every model until ComfyUI restarts.
-The MiniMax-H3 and LTX-2.5 loaders accept two-stage (double-sampling) workflows as they are. The MiniMax-H3
-`audio_enhance` switch is deprecated and ignored by the PC Engine (retained only so older saved workflows continue to load cleanly).
-Several loaders that name the same transformer file share one copy of the model in memory. `quality_enhance`,
-`attention_backend`, `sparse_attn`, `step_cache`, and `block_cache` apply per loader, at each run, so a
-two-pass workflow can use a fast loader for the first pass and a quality loader for the second without loading the model
-twice. A different transformer file or `pinned_memory` setting loads a second copy.
+All **38** shipped native-loader workflows live in [`example_workflows/`](../example_workflows/) — ComfyUI lists them under **Templates → ComfyUI-QuantFunc**.
+The loaders' `quality_enhance` switch (default OFF on loaders and MiniMax-H3 4-step / 6-step workflows, ON in image workflows): OFF is faster; the subject and scene stay the same, while details such as poses, faces or small objects can differ. ON gives the highest quality. Changing it never reloads the model.
+The loaders' `pinned_memory` switch (default OFF across all 13 loaders): ON is faster on graphics cards with little VRAM. When enough RAM is free, the model is kept in locked system memory, which the rest of the PC cannot use while the model is loaded; on a PC with little RAM this can make the system unstable. Changing it reloads the model. It applies to the whole ComfyUI session: once any loader turns it on, it stays on for every model until ComfyUI restarts.
+The MiniMax-H3, LTX-2.5, and dual-expert Wan 2.2 14B loaders accept multi-stage workflows seamlessly (with automatic dual-transformer zero-stall weight handoff for Wan 2.2 High+Low 14B experts). The MiniMax-H3 `audio_enhance` switch is deprecated and ignored by the PC Engine (retained only so older saved workflows continue to load cleanly).
+Several loaders that name the same transformer file share one copy of the model in memory. All **13** video and image loaders expose the same 5 runtime controls — `attention_backend`, `sparse_attn`, `step_cache` (default `0.0`), `block_cache` (default `0.0`), and `quality_enhance` — which apply per loader, at each run, so a two-pass workflow can use a fast loader for the first pass and a quality loader for the second without loading the model twice. A different transformer file or `pinned_memory` setting loads a second copy.
 
-**Reference conditioning speedup (`refs_speedup`):** On `QuantFuncH3Loader`, `QuantFuncH3ImageLoader`, `QuantFuncQwenImage21Loader`, and `QuantFuncMOSSImageLoader`, `refs_speedup` defaults to `False` (disabled for custom or text-only workflows) and is pre-enabled (`True`) across all 13 shipped reference-conditioned workflows to speed up runs automatically in exact reference wiring order (restoring full references on the final pass for MiniMax-H3 4-step and the final two passes for Flex 6-step). To supply custom masks or manual thresholds, insert an optional standalone `QuantFuncConditionSelect` node downstream (it overrides the loader switch completely).
+**Reference conditioning speedup (`refs_speedup`):** On all **10** reference-capable loaders (`QuantFuncH3Loader`, `QuantFuncH3ImageLoader`, `QuantFuncQwenImage21Loader`, `QuantFuncMOSSImageLoader`, `QuantFuncFlux2Loader`, `QuantFuncFlux3Loader`, `QuantFuncQwenImageLoader`, `QuantFuncIdeogram46Loader`, `QuantFuncZImageLoader`, and `QuantFuncFibo2Loader`), `refs_speedup` defaults to `False` (disabled for custom or text-only workflows) and is pre-enabled (`True`) across all **20** shipped reference-conditioned workflows to speed up runs automatically in exact reference wiring order (restoring full references on the final passes for MiniMax-H3 4-step and Flex 6-step). To supply custom masks or manual thresholds, insert an optional standalone `QuantFuncConditionSelect` node downstream (it overrides the loader switch completely).
 
 | File | Use Case |
 |------|----------|
@@ -215,21 +198,46 @@ twice. A different transformer file or `pinned_memory` setting loads a second co
 | `QuantFunc-Krea2-t2i.json` | Krea-2 text-to-image |
 | `QuantFunc-Krea2-t2i-double-sampling.json` | Krea-2 text-to-image in two passes: a fast loader at 1024x1024, then 1.5x latent upscale and a quality loader at 1536x1536 (one shared model) |
 | `QuantFunc-LTX25-t2v.json` | LTX-2.5 text-to-video with audio, the official two-stage pipeline (`QuantFunc Video Resolution` `720p` `16:9` -> `640x352` Stage 1, then 2x latent upsampler and refine at `1280x704`; `attention_backend` int8, `sparse_attn` fast) |
-| `QuantFunc-MiniMaxH3-fl2va-4step.json` | MiniMax-H3 first/last frame to video with audio (official `INT8 ConvRot` + LightX2V 4-step LoRA, 4-step single sampling, `res_multistep` + `BasicScheduler`, `QuantFunc Video Resolution` default `480p 1:1` = `640x640`, `attention_backend` int8, `sparse_attn` fast, `quality_enhance` on; recommended for `<= 480p` or smaller square / `4:3` / `3:2` ratios) |
-| `QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json` | video with audio in two stages on one 4-step (`1+3`) schedule (official `INT8 ConvRot` + LightX2V 4-step LoRA, `res_multistep` + `BasicScheduler`, `QuantFunc Video Resolution` default `768p 16:9` = `672x384 -> 1344x768`, `attention_backend` int8, `sparse_attn` fast, `quality_enhance` on; recommended for `768p`/`1080p` widescreen or `1080p 1:1`): 1 step at 672x384, then pure-latent `2.0x` neural `QuantFuncH3LatentUpscale` (with `nearest-exact` fallback, no decode / encode), and remaining 3 steps at 1344x768; first/last reference image nodes are bypassed by default |
-| `QuantFunc-MiniMaxH3-ref2va-4step.json` | MiniMax-H3 reference images to video with audio (official `INT8 ConvRot` + LightX2V 4-step LoRA, 4-step single sampling, `res_multistep` + `BasicScheduler`, `QuantFunc Video Resolution` default `480p 1:1` = `640x640`, `attention_backend` int8, `sparse_attn` fast, `quality_enhance` on; recommended for `<= 480p` or smaller square / `4:3` / `3:2` ratios) |
-| `QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json` | reference-image video with audio in two stages on one 4-step (`1+3`) schedule (official `INT8 ConvRot` + LightX2V 4-step LoRA, `res_multistep` + `BasicScheduler`, `QuantFunc Video Resolution` default `768p 16:9` = `896x512 -> 1344x768`, `attention_backend` int8, `sparse_attn` fast, `quality_enhance` on; recommended for `768p`/`1080p` widescreen or `1080p 1:1`): 1 step at 896x512, then pure-latent `1.5x` neural `QuantFuncH3LatentUpscale` (with `nearest-exact` fallback, no decode / encode), and 3 steps at 1344x768 |
-| `QuantFunc-MiniMaxH3-fl2va-flex-6step.json` | MiniMax-H3 first/last frame to video with audio (official `INT8 ConvRot` + `flex_bf16` LoRA, 6-step single sampling, `lcm` + `QuantFuncH3FlexScheduler` 6/7/8/9/10 dropdown, `QuantFunc Video Resolution` default `480p 1:1` = `640x640`, `attention_backend` int8, `sparse_attn` fast, `quality_enhance` on; recommended for `<= 480p` or smaller square / `4:3` / `3:2` ratios) |
-| `QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json` | MiniMax-H3 official `INT8 ConvRot` + `flex_bf16` LoRA in two stages on one 6-step (`3+3`) schedule (`lcm` + `QuantFuncH3FlexScheduler` 6/7/8/9/10 dropdown + `two_stage_sharp`, `QuantFunc Video Resolution` default `768p 16:9` = `672x384 -> 1344x768`, `attention_backend` int8, `sparse_attn` fast, `quality_enhance` on; recommended for `768p`/`1080p` widescreen or `1080p 1:1`): 3 steps at 672x384, then pure-latent `2.0x` neural `QuantFuncH3LatentUpscale` (with `nearest-exact` fallback, no decode / encode), and 3 steps at 1344x768; first/last reference image nodes are bypassed by default |
-| `QuantFunc-MiniMaxH3-ref2va-flex-6step.json` | MiniMax-H3 reference images to video with audio (official `INT8 ConvRot` + `flex_bf16` LoRA, 6-step single sampling, `lcm` + `QuantFuncH3FlexScheduler` 6/7/8/9/10 dropdown, `QuantFunc Video Resolution` default `480p 1:1` = `640x640`, `attention_backend` int8, `sparse_attn` fast, `quality_enhance` on; recommended for `<= 480p` or smaller square / `4:3` / `3:2` ratios) |
-| `QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json` | MiniMax-H3 reference-image official `INT8 ConvRot` + `flex_bf16` LoRA in two stages on one 6-step (`3+3`) schedule (`lcm` + `QuantFuncH3FlexScheduler` 6/7/8/9/10 dropdown + `two_stage_sharp`, `QuantFunc Video Resolution` default `768p 16:9` = `896x512 -> 1344x768`, `attention_backend` int8, `sparse_attn` fast, `quality_enhance` on; recommended for `768p`/`1080p` widescreen or `1080p 1:1`): 3 steps at 896x512, then pure-latent `1.5x` neural `QuantFuncH3LatentUpscale` (with `nearest-exact` fallback, no decode / encode), and 3 steps at 1344x768 |
+| `QuantFunc-MiniMaxH3-fl2va-4step.json` | MiniMax-H3 first/last frame to video with audio (QuantFunc pre-fused `INT8 ConvRot` `minimax_h3_fl2va_4step_quantfunc_int8convRot.safetensors` + bypassed `QuantFuncNativeLoRA` demo slot, 4-step single sampling, `euler` + `QuantFuncH3FlexScheduler` `curved_4step`, `QuantFuncFastVAE`, `QuantFunc Video Resolution` default `480p 1:1` = `640x640`, `attention_backend` int8, `sparse_attn` fast, `quality_enhance` off, `refs_speedup` on; recommended for `<= 480p` or smaller square / `4:3` / `3:2` ratios) |
+| `QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json` | MiniMax-H3 QuantFunc pre-fused `INT8 ConvRot` `minimax_h3_fl2va_4step_quantfunc_int8convRot.safetensors` + bypassed `QuantFuncNativeLoRA` demo slot in two progressive stages on one 4-step (`2+2`) schedule (`euler` via `QuantFuncH3ProgressiveSampler` zero-restart single-stream audio + `QuantFuncH3FlexScheduler` `curved_4step`, `QuantFuncFastVAE`, `QuantFunc Video Resolution` default `768p 16:9` = `672x384 -> 1344x768`, `attention_backend` int8, `sparse_attn` fast, `quality_enhance` off, `refs_speedup` on; recommended for `768p`/`1080p` widescreen or `1080p 1:1`): 2 steps at 672x384, then pure-latent `2.0x` FP32 neural upscaling via `QuantFuncH3ProgressiveSampler` / `QuantFuncH3LatentUpscale` (`sharpness = 1`, `nearest-exact` fallback, no decode / encode), and 2 steps at 1344x768; first/last reference image nodes are bypassed by default |
+| `QuantFunc-MiniMaxH3-fl2va-flex-6step.json` | MiniMax-H3 first/last frame to video with audio (QuantFunc pre-fused `INT8 ConvRot` `minimax_h3_fl2va_6step_quantfunc_int8convRot.safetensors` + bypassed `QuantFuncNativeLoRA` demo slot, 6-step single sampling, `euler` + `QuantFuncH3FlexScheduler` 4/6/7/8/9/10 dropdown, `QuantFuncFastVAE`, `QuantFunc Video Resolution` default `480p 1:1` = `640x640`, `attention_backend` int8, `sparse_attn` balanced, `quality_enhance` off, `refs_speedup` on; recommended for `<= 480p` or smaller square / `4:3` / `3:2` ratios) |
+| `QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json` | MiniMax-H3 QuantFunc pre-fused `INT8 ConvRot` `minimax_h3_fl2va_6step_quantfunc_int8convRot.safetensors` + bypassed `QuantFuncNativeLoRA` demo slot in two progressive stages on one 6-step (`3+3`) schedule (`euler` via `QuantFuncH3ProgressiveSampler` zero-restart single-stream audio + `QuantFuncH3FlexScheduler` 4/6/7/8/9/10 dropdown + `two_stage_sharp`, `QuantFuncFastVAE`, `QuantFunc Video Resolution` default `768p 16:9` = `672x384 -> 1344x768`, `attention_backend` int8, `sparse_attn` balanced, `quality_enhance` off, `refs_speedup` on; recommended for `768p`/`1080p` widescreen or `1080p 1:1`): 3 steps at 672x384, then pure-latent `2.0x` FP32 neural upscaling via `QuantFuncH3ProgressiveSampler` / `QuantFuncH3LatentUpscale` (`sharpness = 1`, `nearest-exact` fallback, no decode / encode), and 3 steps at 1344x768; first/last reference image nodes are bypassed by default |
+| `QuantFunc-MiniMaxH3-ref2va-4step.json` | MiniMax-H3 reference images to video with audio (QuantFunc pre-fused `INT8 ConvRot` `minimax_h3_ref2va_4step_quantfunc_int8convRot.safetensors` + bypassed `QuantFuncNativeLoRA` demo slot, 4-step single sampling, `euler` + `QuantFuncH3FlexScheduler` `curved_4step`, `QuantFuncFastVAE`, `QuantFunc Video Resolution` default `480p 1:1` = `640x640`, `attention_backend` int8, `sparse_attn` fast, `quality_enhance` off, `refs_speedup` on; recommended for `<= 480p` or smaller square / `4:3` / `3:2` ratios) |
+| `QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json` | MiniMax-H3 reference-image QuantFunc pre-fused `INT8 ConvRot` `minimax_h3_ref2va_4step_quantfunc_int8convRot.safetensors` + bypassed `QuantFuncNativeLoRA` demo slot in two progressive stages on one 4-step (`2+2`) schedule (`euler` via `QuantFuncH3ProgressiveSampler` zero-restart single-stream audio + `QuantFuncH3FlexScheduler` `curved_4step`, `QuantFuncFastVAE`, `QuantFunc Video Resolution` default `768p 16:9` = `896x512 -> 1344x768`, `attention_backend` int8, `sparse_attn` fast, `quality_enhance` off, `refs_speedup` on; recommended for `768p`/`1080p` widescreen or `1080p 1:1`): 2 steps at 896x512, then pure-latent `1.5x` FP32 neural upscaling via `QuantFuncH3ProgressiveSampler` / `QuantFuncH3LatentUpscale` (`sharpness = 1`, `nearest-exact` fallback, no decode / encode), and 2 steps at 1344x768 |
+| `QuantFunc-MiniMaxH3-ref2va-flex-6step.json` | MiniMax-H3 reference images to video with audio (QuantFunc pre-fused `INT8 ConvRot` `minimax_h3_ref2va_6step_quantfunc_int8convRot.safetensors` + bypassed `QuantFuncNativeLoRA` demo slot, 6-step single sampling, `euler` + `QuantFuncH3FlexScheduler` 4/6/7/8/9/10 dropdown, `QuantFuncFastVAE`, `QuantFunc Video Resolution` default `480p 1:1` = `640x640`, `attention_backend` int8, `sparse_attn` balanced, `quality_enhance` off, `refs_speedup` on; recommended for `<= 480p` or smaller square / `4:3` / `3:2` ratios) |
+| `QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json` | MiniMax-H3 reference-image QuantFunc pre-fused `INT8 ConvRot` `minimax_h3_ref2va_6step_quantfunc_int8convRot.safetensors` + bypassed `QuantFuncNativeLoRA` demo slot in two progressive stages on one 6-step (`3+3`) schedule (`euler` via `QuantFuncH3ProgressiveSampler` zero-restart single-stream audio + `QuantFuncH3FlexScheduler` 4/6/7/8/9/10 dropdown + `two_stage_sharp`, `QuantFuncFastVAE`, `QuantFunc Video Resolution` default `768p 16:9` = `896x512 -> 1344x768`, `attention_backend` int8, `sparse_attn` balanced, `quality_enhance` off, `refs_speedup` on; recommended for `768p`/`1080p` widescreen or `1080p 1:1`): 3 steps at 896x512, then pure-latent `1.5x` FP32 neural upscaling via `QuantFuncH3ProgressiveSampler` / `QuantFuncH3LatentUpscale` (`sharpness = 1`, `nearest-exact` fallback, no decode / encode), and 3 steps at 1344x768 |
+| `QuantFunc-MiniMaxH3-Image-t2i.json` | MiniMax-H3-Image text-to-image (`QuantFuncH3ImageLoader` + `QuantFuncFastVAE`) |
+| `QuantFunc-MiniMaxH3-Image-edit.json` | MiniMax-H3-Image reference editing (`QuantFuncH3ImageLoader` `refs_speedup=True` + `QuantFuncFastVAE`) |
+| `QuantFunc-MOSS-Image-t2i.json` | MOSS-Image text-to-image (`QuantFuncMOSSImageLoader` + `QuantFuncFastVAE`) |
+| `QuantFunc-MOSS-Image-edit.json` | MOSS-Image reference editing (`QuantFuncMOSSImageLoader` `refs_speedup=True` + `QuantFuncFastVAE`) |
+| `QuantFunc-QwenImage-t2i.json` | Qwen-Image 60L (`2512`) text-to-image (`QuantFuncQwenImageLoader` + `QuantFuncFastVAE`) |
+| `QuantFunc-QwenImage-edit.json` | Qwen-Image-Edit 60L (`2511`) multi-reference edit (`QuantFuncQwenImageLoader` `refs_speedup=True` + `QuantFuncFastVAE`) |
+| `QuantFunc-Wan22-t2v-14B.json` | Wan 2.2 ONLY 14B T2V with dual High+Low noise `QuantFuncWan22Loader` experts + `QuantFuncFastVAE` |
+| `QuantFunc-Wan22-i2v-14B.json` | Wan 2.2 ONLY 14B I2V with dual High+Low noise `QuantFuncWan22Loader` experts + `QuantFuncFastVAE` |
+| `QuantFunc-Wan22-ti2v-5B.json` | Wan 2.2 ONLY 5B 48ch TI2V (`QuantFuncWan22Loader` + `QuantFuncFastVAE`) |
+| `QuantFunc-Flux2-Klein-t2i.json` | FLUX.2 Klein text-to-image (`QuantFuncFlux2Loader` + `QuantFuncFastVAE`) |
+| `QuantFunc-Flux2-Klein-edit.json` | FLUX.2 Klein multi-reference edit (`QuantFuncFlux2Loader` `refs_speedup=True` + `QuantFuncFastVAE`) |
+| `QuantFunc-Flux3-t2i.json` | FLUX.3 Image text-to-image (`QuantFuncFlux3Loader` + `QuantFuncFastVAE`) |
+| `QuantFunc-Flux3-edit.json` | FLUX.3 Image multi-reference edit (`QuantFuncFlux3Loader` `refs_speedup=True` + `QuantFuncFastVAE`) |
+| `QuantFunc-Ideogram46-t2i.json` | Ideogram 4.6 dev ONLY 12-step CFG-free T2I (`QuantFuncIdeogram46Loader` + `QuantFuncIdeogram46Scheduler` + `QuantFuncFastVAE`) |
+| `QuantFunc-Ideogram46-edit.json` | Ideogram 4.6 dev ONLY 12-step CFG-free multi-reference edit (`QuantFuncIdeogram46Loader` `refs_speedup=True` + `QuantFuncIdeogram46Scheduler` + `QuantFuncFastVAE`) |
+| `QuantFunc-ZImage-Turbo-t2i.json` | Z-Image Turbo 8-step T2I (`QuantFuncZImageLoader` + `QuantFuncFastVAE`) |
+| `QuantFunc-ZImage-Omni-edit.json` | Z-Image Omni multi-reference edit (`QuantFuncZImageLoader` `refs_speedup=True` + `QuantFuncFastVAE`) |
+| `QuantFunc-Fibo2-t2i.json` | FIBO 2.0 Dev 50-step T2I with `text_render` support (`QuantFuncFibo2Loader` + `QuantFuncFastVAE`) |
+| `QuantFunc-Fibo2-edit-turbo.json` | FIBO 2.0 Edit-Turbo 4-step image edit (`QuantFuncFibo2Loader` `refs_speedup=True` + `QuantFuncFastVAE`) |
+| `QuantFunc-Fibo2-edit-multi-reference.json` | FIBO 2.0 Dev multi-reference edit (`QuantFuncFibo2Loader` `refs_speedup=True` + `QuantFuncFastVAE`) |
+| `QuantFunc-FaceRefine-Video.json` | Standalone video face/region post-processing (`LoadVideo -> GetVideoComponents -> QuantFuncFaceDetect -> QuantFuncRegionRefine -> CreateVideo -> SaveVideo`, lossless `audio`/`fps`/`bit_depth`/`color_space`; default `QuantFuncH3Loader` Ref2VA 4-step + `QuantFuncFastVAE`, swappable to 6-step Flex / Wan 2.2 / LTX-2.5) |
+| `QuantFunc-FaceRefine-Image.json` | Standalone image face/region post-processing (`LoadImage -> QuantFuncFaceDetect -> QuantFuncRegionRefine -> SaveImage`, lossless RGBA alpha; default `QuantFuncH3ImageLoader` + `QuantFuncFastVAE`, swappable to MOSS / FLUX / Qwen-Image / Z-Image / FIBO 2.0) |
 
-**MiniMax-H3 Neural Latent Upscaler:**
-Download [`minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors`](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler/resolve/main/minimax_h3_latent_upscaler_2d_conv_v1/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors) (Apache-2.0 weights, [repo](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler)) into `ComfyUI/models/latent_upscale_models/`. All four MiniMax-H3 double-sampling workflows select this checkpoint in the `QuantFunc MiniMax-H3 Latent Upscale` (`QuantFuncH3LatentUpscale`) node's `upscale_model` dropdown (`sharpness = 3`; set `upscale_model` to `none` for classic `nearest-exact` interpolation), and MiniMax-H3 video decoding automatically applies transparent post-decode clarity restoration with no extra workflow node required.
+**MiniMax-H3 FP32 2D/3D Neural Latent Upscaler & Progressive Sampler:**
+Download [`minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors`](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler/resolve/main/minimax_h3_latent_upscaler_2d_conv_v1/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors) (Apache-2.0 weights, [repo](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler)) into `ComfyUI/models/latent_upscale_models/`. All 4 MiniMax-H3 double-sampling workflows (4-step `2+2` and Flex 6-step `3+3`) wire **`QuantFuncH3ProgressiveSampler`** (single-stream zero-restart audio handoff) selecting this checkpoint in `upscale_model` at `sharpness = 1` (also supported by standalone `QuantFunc MiniMax-H3 Latent Upscale` / `QuantFuncH3LatentUpscale`; runs in full FP32, auto-detects both 2D and 3D safetensors checkpoints, and falls back to `nearest-exact` when `upscale_model` is `none`). MiniMax-H3 video decoding automatically applies transparent post-decode clarity restoration with no extra workflow node required.
+
+**In-Workflow Muted & Standalone Face / Region Refinement (`QuantFuncFaceDetect` -> `QuantFuncRegionRefine`):**
+All 8 MiniMax-H3 video workflows include a default-muted (`mode: 2`) blue `Optional Face Refine` group reusing the workflow's already-loaded model, `QuantFuncFastVAE`, conditioning, and audio (right-click the group -> **Set Group Nodes to Always** or press `Ctrl+M` to produce a side-by-side `_face_refined` video). All other 28 generation workflows stay cleanly decoupled. For files already on disk, run `QuantFunc-FaceRefine-Video.json` (lossless audio/fps/bit_depth/color_space via `LoadVideo -> GetVideoComponents -> CreateVideo`) or `QuantFunc-FaceRefine-Image.json` (lossless RGBA alpha via `LoadImage -> SaveImage`). Download pure ONNX detector [`2.5g_bnkps.onnx`](https://huggingface.co/RuteNL/SCRFD-face-detection-ONNX/resolve/main/2.5g_bnkps.onnx) (~3.3 MB SCRFD-2.5G; fallback `det_2.5g.onnx` in [`buffalo_m.zip`](https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_m.zip); zero automatic downloads; legacy `.pt` files use local trusted pickle loading) into `ComfyUI/models/facedetection/2.5g_bnkps.onnx`. Supports hard-cut per-shot isolation (`shot_cut_detect`), adaptive sharpness-aware denoise (`adaptive_denoise`), same-video close-up & optional `ref_images` identity anchoring (`identity_anchor`), and temporal chunking (`chunk_frames`/`overlap_frames`).
 
 **MiniMax-H3 single-stage vs. double-sampling & best-quality tips / 使用与最佳画质建议:**
-- **English:** All `LTX-2.5` and `MiniMax-H3` video workflows wire **QuantFunc Video Resolution** (`QuantFuncVideoResolution`), converging all 4 controls directly in one node (`resolution` `320p` / `480p` / `720p` / `768p` / `1080p`, `aspect_ratio`, `upscale_ratio`, and `upscale_method` — no longer collapsed in Advanced) with live Stage 1 / Output preview and bottom outputs (`stage1_width`, `stage1_height`, `output_width`, `output_height`, `upscale_method`). In double-sampling MiniMax-H3 workflows, `QuantFuncH3LatentUpscale` connects `target_width`, `target_height`, and `upscale_method` directly from `QuantFunc Video Resolution` (with fallback `scale_by` tucked in Advanced) for pure-latent neural upscaling with `nearest-exact` fallback (zero VAE decode/encode; `2.0x` for FL2VA and `1.5x` for Ref2VA) and zero rounding drift across every resolution tier and aspect ratio. Recommend pure-latent **double-sampling** at `768p`/`1080p` widescreen (`16:9` / `9:16`) or `1080p 1:1`, and **single-stage** workflows for `<= 480p` (`320p` / `480p`) or smaller square/`4:3`/`3:2` ratios. All MiniMax-H3 workflows enable `quality_enhance` by default: turning it `OFF` speeds up generation with some fine-detail loss (recommended `OFF` for calm dialogue / low-motion scenes, and `ON` for action / high-motion scenes). Loader default is `attention_backend = auto` (`i4xi8`) (all video workflows — LTX-2.5 and MiniMax-H3 — ship pre-set to `int8` + `sparse_attn = fast`); for maximum quality, switch `attention_backend` to `int8` or `fp16`, enable `quality_enhance`, set `sparse_attn` to `quality` or `off`, and on video loaders (`LTX-2.5` and `MiniMax-H3`) disable `block_cache` / `step_cache` (`0`). Every example workflow embeds a bilingual (English + 中文) `MarkdownNote` with workflow-specific instructions.
-- **中文：** 所有 `LTX-2.5` 与 `MiniMax-H3` 视频工作流均已接入 **QuantFunc Video Resolution**（`QuantFuncVideoResolution`）：将 `resolution`（`320p` / `480p` / `720p` / `768p` / `1080p`）、`aspect_ratio`、`upscale_ratio` 与 `upscale_method` 四个控件全部直接收敛在同一个节点中（不再折叠于 Advanced），节点内实时预览并在底部输出 `stage1_width`、`stage1_height`、`output_width`、`output_height` 与 `upscale_method`。双采 MiniMax-H3 工作流将 `output_width`、`output_height` 与 `upscale_method` 直接连入 `QuantFuncH3LatentUpscale`（`scale_by` 回退参数收于 Advanced），以纯潜空间神经超分（可回退 `nearest-exact`，无 VAE 解码/重编码；FL2VA 预置 `2.0x`，Ref2VA 保持 `1.5x`）消除任何取整偏差。MiniMax-H3 推荐在 `768p`/`1080p` 宽屏（`16:9` / `9:16`）或 `1080p 1:1` 时使用**双采**工作流；`<= 480p`（`320p` / `480p`）及较小的方形/`4:3`/`3:2` 比例建议使用**单采**工作流。所有 MiniMax-H3 工作流默认开启 `quality_enhance`：关闭可加速但细节会有损失（**建议文戏关闭、武戏开启**）。加载器默认 `attention_backend = auto`（`i4xi8`；所有视频工作流 LTX-2.5 与 MiniMax-H3 均预置 `int8` + `sparse_attn = fast`）；追求最佳画质时可手动改为 `int8` 或 `fp16`，开启 `quality_enhance`，将 `sparse_attn` 设为 `quality` 或 `off`，并在视频加载器（`LTX-2.5`、`MiniMax-H3`）上关闭 `block_cache` / `step_cache`（设为 `0`）。每个示例工作流均内置中英文 `MarkdownNote` 详细说明。
+- **English:** All `LTX-2.5` and `MiniMax-H3` video workflows wire **QuantFunc Video Resolution** (`QuantFuncVideoResolution`), converging all 4 controls directly in one node (`resolution` `320p` / `480p` / `720p` / `768p` / `1080p`, `aspect_ratio`, `upscale_ratio`, and `upscale_method` — no longer collapsed in Advanced) with live Stage 1 / Output preview and bottom outputs (`stage1_width`, `stage1_height`, `output_width`, `output_height`, `upscale_method`). In double-sampling MiniMax-H3 workflows, `QuantFunc Video Resolution` feeds Stage 1 size, Stage 2 `output_width`/`output_height`, and `upscale_method` directly into `QuantFuncH3ProgressiveSampler` (powered by FP32 `QuantFuncH3LatentUpscale` at `sharpness = 1` with `nearest-exact` fallback, zero VAE decode/encode, and zero-restart single-stream audio; `2.0x` for FL2VA and `1.5x` for Ref2VA). Recommend pure-latent **double-sampling** at `768p`/`1080p` widescreen (`16:9` / `9:16`) or `1080p 1:1`, and **single-stage** workflows for `<= 480p` (`320p` / `480p`) or smaller square/`4:3`/`3:2` ratios. MiniMax-H3 4-step and 6-step workflows disable `quality_enhance` by default (recommended `OFF` for calm dialogue / low-motion scenes and faster runs, and `ON` for action / high-motion scenes to improve fine detail; image workflows keep `quality_enhance` ON by default). Loader default is `attention_backend = auto` (`i4xi8`; LTX-2.5 and MiniMax-H3 video workflows ship pre-set to `int8`, with `sparse_attn = fast` on LTX-2.5 and MiniMax-H3 4-step workflows, and `sparse_attn = balanced` on MiniMax-H3 6-step workflows); for maximum quality, switch `attention_backend` to `int8` or `fp16`, enable `quality_enhance`, set `sparse_attn` to `quality` or `off`, and across all 13 loaders (including `LTX-2.5` and `MiniMax-H3` video loaders and all image loaders) keep `block_cache` / `step_cache` disabled (`0.0`). All 37 Fast-VAE-capable workflows wire `QuantFuncFastVAE` (single `vae_name` dropdown with the built-in default optimal acceleration recipe matching `QuantFuncH3VAE`, zero manual tuning), and all 8 MiniMax-H3 video workflows standardize `CLIPLoader` to cross-platform `qwen3vl_32b_minimax_h3_int8_convrot.safetensors` with `QuantFuncNativeLoRA` kept in Bypass (`mode: 4`) as a demo slot for the pre-fused QuantFunc checkpoints. Every example workflow embeds a bilingual (English + 中文) `MarkdownNote` with workflow-specific instructions.
+- **中文：** 所有 `LTX-2.5` 与 `MiniMax-H3` 视频工作流均已接入 **QuantFunc Video Resolution**（`QuantFuncVideoResolution`）：将 `resolution`（`320p` / `480p` / `720p` / `768p` / `1080p`）、`aspect_ratio`、`upscale_ratio` 与 `upscale_method` 四个控件全部直接收敛在同一个节点中（不再折叠于 Advanced），节点内实时预览并在底部输出 `stage1_width`、`stage1_height`、`output_width`、`output_height` 与 `upscale_method`。双采 MiniMax-H3 工作流将 Stage 1 分辨率、Stage 2 `output_width` / `output_height` 与 `upscale_method` 直接接入 `QuantFuncH3ProgressiveSampler`（内置全 FP32 `QuantFuncH3LatentUpscale` 神经超分 `sharpness = 1`，可回退 `nearest-exact`，零 VAE 解码/重编码，音频单流无重启；FL2VA 预置 `2.0x`，Ref2VA 保持 `1.5x`）。MiniMax-H3 推荐在 `768p`/`1080p` 宽屏（`16:9` / `9:16`）或 `1080p 1:1` 时使用**双采**工作流；`<= 480p`（`320p` / `480p`）及较小的方形/`4:3`/`3:2` 比例建议使用**单采**工作流。MiniMax-H3 4 步与 6 步工作流默认关闭 `quality_enhance`（**建议文戏关闭提速、武戏开启保细节**；图像工作流默认开启）。加载器默认 `attention_backend = auto`（`i4xi8`；LTX-2.5 与 MiniMax-H3 视频工作流均预置 `int8`，LTX-2.5 与 MiniMax-H3 4 步预置 `sparse_attn = fast`、MiniMax-H3 6 步预置 `sparse_attn = balanced`）；追求最佳画质时可手动改为 `int8` 或 `fp16`，开启 `quality_enhance`，将 `sparse_attn` 设为 `quality` 或 `off`，并在全部 13 款加载器（含 `LTX-2.5` 与 `MiniMax-H3` 视频加载器及全部图像加载器）上关闭 `block_cache` / `step_cache`（设为 `0.0`）。全部 37 份支持高速 VAE 的工作流均已统一切换 `QuantFuncFastVAE`（与原生 `VAELoader` 同样只需选择 VAE 文件，内置与 `QuantFuncH3VAE` 一致的默认最优加速配方、无需手动调参）；全部 8 份 MiniMax-H3 视频工作流统一加载跨四平台 `qwen3vl_32b_minimax_h3_int8_convrot.safetensors`，并默认加载预融合 QuantFunc 模型、保留 `QuantFuncNativeLoRA` 处于 Bypass（`mode: 4`）演示态。每个示例工作流均内置中英文 `MarkdownNote` 详细说明。
 
 ### 3.5 VRAM
 
@@ -244,8 +252,8 @@ step's working set does not fit on the card.
 
 | Issue | Solution |
 |-------|----------|
-| "no QuantFunc engine is installed" / "still downloading" | The console's `[qf_native]` line from the start says why (still downloading, not installable here, update failed); see 2.5 and 2.6 |
-| Engine library not found | Check the console's `[qf_native]` install line (2.6); the engine installs on the next start |
+| "no QuantFunc engine is installed" | Run `python3 update.py --engine-only` (or `..\..\..\python_embeded\python.exe update.py --engine-only` on Windows); ComfyUI startup never downloads binaries automatically (see 2.5) |
+| Engine library not found / checksum mismatch | Re-run `python3 update.py --engine-only --force` or set `QF_NATIVE_SO_PATH` to a verified local engine library (2.5) |
 | Console shows only warnings | That is the default: the engine prints only warnings and errors |
 | cuDNN BAD_PARAM | Delete cuDNN algo cache and retry |
-| The engine cannot be downloaded (offline) | Pre-install the engine once or point `QF_NATIVE_SO_PATH` at your local engine binary, and set `QF_AUTO_UPDATE=0` (2.5) |
+| The engine cannot be downloaded (offline) | Pre-stage `bin/<os>/` from a connected host, point `QF_NATIVE_SO_PATH` at your local engine binary, or use `--base-url ... --allow-private-mirror` (2.5) |

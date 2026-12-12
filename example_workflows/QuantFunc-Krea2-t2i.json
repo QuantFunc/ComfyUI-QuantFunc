@@ -22,10 +22,10 @@
       "outputs": [],
       "properties": {},
       "widgets_values": [
-        "## QuantFunc Krea-2 (Text-to-Image / 文生图)\n\n### Usage (English)\n- **QuantFunc Krea-2 Loader** replaces the official `Load Diffusion Model` (UNETLoader): the QuantFunc engine runs the Krea-2 Turbo transformer while the text encoder (`CLIPLoader`, type `krea2`), VAE and sampler stay stock ComfyUI.\n- `transformer`: `krea2-turbo-quantfunc-int4-r128.safetensors` (recommended; or smaller `krea2-turbo-quantfunc-int4-r32.safetensors`) from ModelScope [QuantFunc/Krea-2-QuantFunc-4bit](https://modelscope.cn/models/QuantFunc/Krea-2-QuantFunc-4bit), in `models/diffusion_models`.\n- Text encoder `qwen3vl_4b_fp8_scaled.safetensors` and VAE `qwen_image_vae.safetensors`: Hugging Face [Comfy-Org/Krea-2](https://huggingface.co/Comfy-Org/Krea-2).\n- Default sampling: 1024x1024, 8 steps, CFG 1, `res_multistep` / `simple`, zeroed negative prompt (`ConditioningZero Out`). Change the prompt or `Empty Latent Image` size to customize.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, best speed/quality balance). Manually switch to `int8` for sharper fine details, or `fp16` for full-fidelity attention (slower, higher VRAM).\n- **`quality_enhance`**: `OFF` (default) is faster; turn `ON` for highest image quality and detail fidelity (no model reload).\n- **`sparse_attn`**: keep `off` (default) at 1K resolution; if generating 2K/4K images, switch `sparse_attn` to `balanced` for speedup (use `quality` or `off` for best detail).\n- **Checkpoint selection**: use `krea2-turbo-quantfunc-int4-r128.safetensors` (default) rather than `krea2-turbo-quantfunc-int4-r32.safetensors` for best fidelity.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc Krea-2 Loader** 替换原生模型加载器，引擎负责 Krea-2 Turbo 主干推理；文本编码器（`CLIPLoader`，类型 `krea2`）、VAE 与采样器保持 ComfyUI 原生节点。\n- 权重放置：`krea2-turbo-quantfunc-int4-r128.safetensors` 放入 `models/diffusion_models`；文本编码器与 VAE 来自 Hugging Face `Comfy-Org/Krea-2`。\n- 默认配置：1024×1024、8 步、CFG 1、`res_multistep` / `simple`。修改提示词或 `Empty Latent Image` 尺寸即可出图。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（自动 `i4xi8`，速度与画质均衡）；追求更高细节可手动改为 **`int8`**，追求最高无损画质可改为 **`fp16`**（速度较慢、显存略增）。\n- **`quality_enhance`**：默认关闭（速度更快）；**打开 `quality_enhance`（ON）** 可获得最佳人物/细节保真度，切换不会重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`** 即可；放大到 **2K/4K** 生图时可改为 **`balanced`** 加速，追求极致画质保持 **`off`** 或 **`quality`**。\n- **权重选择**：优先使用默认 `krea2-turbo-quantfunc-int4-r128.safetensors`（画质高于 `krea2-turbo-quantfunc-int4-r32.safetensors`）。"
+        "## QuantFunc Krea-2 (Text-to-Image / 文生图)\n\n### Usage (English)\n- **QuantFunc Krea-2 Loader** replaces the official `Load Diffusion Model` (UNETLoader): the QuantFunc engine runs the Krea-2 Turbo transformer while the text encoder (`CLIPLoader`, type `krea2`) and sampler stay stock ComfyUI, while **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`) accelerates `qwen_image_vae.safetensors`.\n- `transformer`: `krea2-turbo-quantfunc-int4-r128.safetensors` (recommended; or smaller `krea2-turbo-quantfunc-int4-r32.safetensors`) from ModelScope [QuantFunc/Krea-2-QuantFunc-4bit](https://modelscope.cn/models/QuantFunc/Krea-2-QuantFunc-4bit), in `models/diffusion_models`.\n- Text encoder `qwen3vl_4b_fp8_scaled.safetensors` and VAE `qwen_image_vae.safetensors` (`QuantFuncFastVAE`): Hugging Face [Comfy-Org/Krea-2](https://huggingface.co/Comfy-Org/Krea-2).\n- Default sampling: 1024x1024, 8 steps, CFG 1, `res_multistep` / `simple`, zeroed negative prompt (`ConditioningZero Out`). Change the prompt or `Empty Latent Image` size to customize.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, best speed/quality balance). Manually switch to `int8` for sharper fine details, or `fp16` for full-fidelity attention (slower, higher VRAM).\n- **`quality_enhance`**: `OFF` (default) is faster; turn `ON` for highest image quality and detail fidelity (no model reload).\n- **`sparse_attn`**: keep `off` (default) at 1K resolution; if generating 2K/4K images, switch `sparse_attn` to `balanced` for speedup (use `quality` or `off` for best detail).\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n- **Checkpoint selection**: use `krea2-turbo-quantfunc-int4-r128.safetensors` (default) rather than `krea2-turbo-quantfunc-int4-r32.safetensors` for best fidelity.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc Krea-2 Loader** 替换原生模型加载器，引擎负责 Krea-2 Turbo 主干推理；文本编码器（`CLIPLoader`，类型 `krea2`）与采样器保持 ComfyUI 原生节点，VAE 使用 **QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`）加速。\n- 权重放置：`krea2-turbo-quantfunc-int4-r128.safetensors` 放入 `models/diffusion_models`；文本编码器与 VAE（`QuantFuncFastVAE`）来自 Hugging Face `Comfy-Org/Krea-2`。\n- 默认配置：1024×1024、8 步、CFG 1、`res_multistep` / `simple`。修改提示词或 `Empty Latent Image` 尺寸即可出图。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（自动 `i4xi8`，速度与画质均衡）；追求更高细节可手动改为 **`int8`**，追求最高无损画质可改为 **`fp16`**（速度较慢、显存略增）。\n- **`quality_enhance`**：默认关闭（速度更快）；**打开 `quality_enhance`（ON）** 可获得最佳人物/细节保真度，切换不会重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`** 即可；放大到 **2K/4K** 生图时可改为 **`balanced`** 加速，追求极致画质保持 **`off`** 或 **`quality`**。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。\n- **权重选择**：优先使用默认 `krea2-turbo-quantfunc-int4-r128.safetensors`（画质高于 `krea2-turbo-quantfunc-int4-r32.safetensors`）。"
       ],
       "widgets_values_named": {
-        "text": "## QuantFunc Krea-2 (Text-to-Image / 文生图)\n\n### Usage (English)\n- **QuantFunc Krea-2 Loader** replaces the official `Load Diffusion Model` (UNETLoader): the QuantFunc engine runs the Krea-2 Turbo transformer while the text encoder (`CLIPLoader`, type `krea2`), VAE and sampler stay stock ComfyUI.\n- `transformer`: `krea2-turbo-quantfunc-int4-r128.safetensors` (recommended; or smaller `krea2-turbo-quantfunc-int4-r32.safetensors`) from ModelScope [QuantFunc/Krea-2-QuantFunc-4bit](https://modelscope.cn/models/QuantFunc/Krea-2-QuantFunc-4bit), in `models/diffusion_models`.\n- Text encoder `qwen3vl_4b_fp8_scaled.safetensors` and VAE `qwen_image_vae.safetensors`: Hugging Face [Comfy-Org/Krea-2](https://huggingface.co/Comfy-Org/Krea-2).\n- Default sampling: 1024x1024, 8 steps, CFG 1, `res_multistep` / `simple`, zeroed negative prompt (`ConditioningZero Out`). Change the prompt or `Empty Latent Image` size to customize.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, best speed/quality balance). Manually switch to `int8` for sharper fine details, or `fp16` for full-fidelity attention (slower, higher VRAM).\n- **`quality_enhance`**: `OFF` (default) is faster; turn `ON` for highest image quality and detail fidelity (no model reload).\n- **`sparse_attn`**: keep `off` (default) at 1K resolution; if generating 2K/4K images, switch `sparse_attn` to `balanced` for speedup (use `quality` or `off` for best detail).\n- **Checkpoint selection**: use `krea2-turbo-quantfunc-int4-r128.safetensors` (default) rather than `krea2-turbo-quantfunc-int4-r32.safetensors` for best fidelity.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc Krea-2 Loader** 替换原生模型加载器，引擎负责 Krea-2 Turbo 主干推理；文本编码器（`CLIPLoader`，类型 `krea2`）、VAE 与采样器保持 ComfyUI 原生节点。\n- 权重放置：`krea2-turbo-quantfunc-int4-r128.safetensors` 放入 `models/diffusion_models`；文本编码器与 VAE 来自 Hugging Face `Comfy-Org/Krea-2`。\n- 默认配置：1024×1024、8 步、CFG 1、`res_multistep` / `simple`。修改提示词或 `Empty Latent Image` 尺寸即可出图。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（自动 `i4xi8`，速度与画质均衡）；追求更高细节可手动改为 **`int8`**，追求最高无损画质可改为 **`fp16`**（速度较慢、显存略增）。\n- **`quality_enhance`**：默认关闭（速度更快）；**打开 `quality_enhance`（ON）** 可获得最佳人物/细节保真度，切换不会重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`** 即可；放大到 **2K/4K** 生图时可改为 **`balanced`** 加速，追求极致画质保持 **`off`** 或 **`quality`**。\n- **权重选择**：优先使用默认 `krea2-turbo-quantfunc-int4-r128.safetensors`（画质高于 `krea2-turbo-quantfunc-int4-r32.safetensors`）。"
+        "text": "## QuantFunc Krea-2 (Text-to-Image / 文生图)\n\n### Usage (English)\n- **QuantFunc Krea-2 Loader** replaces the official `Load Diffusion Model` (UNETLoader): the QuantFunc engine runs the Krea-2 Turbo transformer while the text encoder (`CLIPLoader`, type `krea2`) and sampler stay stock ComfyUI, while **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`) accelerates `qwen_image_vae.safetensors`.\n- `transformer`: `krea2-turbo-quantfunc-int4-r128.safetensors` (recommended; or smaller `krea2-turbo-quantfunc-int4-r32.safetensors`) from ModelScope [QuantFunc/Krea-2-QuantFunc-4bit](https://modelscope.cn/models/QuantFunc/Krea-2-QuantFunc-4bit), in `models/diffusion_models`.\n- Text encoder `qwen3vl_4b_fp8_scaled.safetensors` and VAE `qwen_image_vae.safetensors` (`QuantFuncFastVAE`): Hugging Face [Comfy-Org/Krea-2](https://huggingface.co/Comfy-Org/Krea-2).\n- Default sampling: 1024x1024, 8 steps, CFG 1, `res_multistep` / `simple`, zeroed negative prompt (`ConditioningZero Out`). Change the prompt or `Empty Latent Image` size to customize.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, best speed/quality balance). Manually switch to `int8` for sharper fine details, or `fp16` for full-fidelity attention (slower, higher VRAM).\n- **`quality_enhance`**: `OFF` (default) is faster; turn `ON` for highest image quality and detail fidelity (no model reload).\n- **`sparse_attn`**: keep `off` (default) at 1K resolution; if generating 2K/4K images, switch `sparse_attn` to `balanced` for speedup (use `quality` or `off` for best detail).\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n- **Checkpoint selection**: use `krea2-turbo-quantfunc-int4-r128.safetensors` (default) rather than `krea2-turbo-quantfunc-int4-r32.safetensors` for best fidelity.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc Krea-2 Loader** 替换原生模型加载器，引擎负责 Krea-2 Turbo 主干推理；文本编码器（`CLIPLoader`，类型 `krea2`）与采样器保持 ComfyUI 原生节点，VAE 使用 **QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`）加速。\n- 权重放置：`krea2-turbo-quantfunc-int4-r128.safetensors` 放入 `models/diffusion_models`；文本编码器与 VAE（`QuantFuncFastVAE`）来自 Hugging Face `Comfy-Org/Krea-2`。\n- 默认配置：1024×1024、8 步、CFG 1、`res_multistep` / `simple`。修改提示词或 `Empty Latent Image` 尺寸即可出图。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（自动 `i4xi8`，速度与画质均衡）；追求更高细节可手动改为 **`int8`**，追求最高无损画质可改为 **`fp16`**（速度较慢、显存略增）。\n- **`quality_enhance`**：默认关闭（速度更快）；**打开 `quality_enhance`（ON）** 可获得最佳人物/细节保真度，切换不会重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`** 即可；放大到 **2K/4K** 生图时可改为 **`balanced`** 加速，追求极致画质保持 **`off`** 或 **`quality`**。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。\n- **权重选择**：优先使用默认 `krea2-turbo-quantfunc-int4-r128.safetensors`（画质高于 `krea2-turbo-quantfunc-int4-r32.safetensors`）。"
       },
       "color": "#432",
       "bgcolor": "#653"
@@ -106,7 +106,7 @@
         }
       ],
       "properties": {
-        "qf_layout": 6,
+        "qf_layout": 7,
         "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncKrea2Loader"
       },
@@ -115,6 +115,8 @@
         "krea2-turbo-int4",
         "auto",
         "off",
+        0.0,
+        0.0,
         false,
         false
       ]
@@ -189,29 +191,19 @@
     },
     {
       "id": 4,
-      "type": "VAELoader",
+      "type": "QuantFuncFastVAE",
       "pos": [
         0,
         930
       ],
       "size": [
-        270,
+        315,
         58
       ],
       "flags": {},
       "order": 3,
       "mode": 0,
-      "inputs": [
-        {
-          "localized_name": "vae_name",
-          "name": "vae_name",
-          "type": "COMBO",
-          "widget": {
-            "name": "vae_name"
-          },
-          "link": null
-        }
-      ],
+      "inputs": [],
       "outputs": [
         {
           "localized_name": "VAE",
@@ -223,7 +215,7 @@
         }
       ],
       "properties": {
-        "Node name for S&R": "VAELoader"
+        "Node name for S&R": "QuantFuncFastVAE"
       },
       "widgets_values": [
         "qwen_image_vae.safetensors"

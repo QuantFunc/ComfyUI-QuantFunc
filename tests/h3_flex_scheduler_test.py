@@ -382,7 +382,7 @@ class TestSchedules(unittest.TestCase):
             live_model = _wrap_model(h3_ms)
             live_node = comfy_env["plugin"].NODE_CLASS_MAPPINGS["QuantFuncH3FlexScheduler"]()
 
-        for choice in ("6", "7", "8", "9", "10"):
+        for choice in ("4", "6", "7", "8", "9", "10"):
             k = int(choice)
             (sig,) = self.node.get_sigmas(self.h3_model, choice)
             self.assertEqual(sig.ndim, 1)
@@ -396,6 +396,79 @@ class TestSchedules(unittest.TestCase):
             if live_node is not None:
                 (live_sig,) = live_node.get_sigmas(live_model, choice)
                 self.assertTrue(torch.equal(live_sig, sig))
+
+    def test_4step_and_curved_4step_native_solver(self):
+        # Pure-Python 4-step standard and two_stage_sharp remain strictly decreasing length-5 schedules
+        for sched_name in ("standard", "two_stage_sharp"):
+            (sig4,) = self.node.get_sigmas(self.h3_model, "4", sched_name)
+            self.assertEqual(sig4.shape, (5,))
+            self.assertEqual(sig4[0].item(), 1.0)
+            self.assertEqual(sig4[-1].item(), 0.0)
+            self.assertTrue(bool(torch.all(sig4[:-1] > sig4[1:])))
+
+        # Native qf_enhance_progressive_step(SOLVE_SIGMAS) path for curved_4step
+        seen_calls = []
+        curved_anchors = (1.0, 0.72, 0.38, 0.12, 0.0)
+
+        def _fake_prog_step(params_ptr):
+            p = params_ptr.contents
+            seen_calls.append({
+                "mode": int(p.mode),
+                "curve_preset": int(p.curve_preset),
+                "num_steps": int(p.num_steps),
+                "shift_video": float(p.shift_video),
+                "shift_audio": float(p.shift_audio),
+                "sigmas_capacity": int(p.sigmas_capacity),
+            })
+            if int(p.mode) != 0 or int(p.curve_preset) != 1:
+                return 1
+            n = int(p.num_steps)
+            if int(p.sigmas_capacity) < n + 1:
+                return 1
+            sv = float(p.shift_video)
+            sa = float(p.shift_audio)
+            knots = sched_mod.flex_interp_knots(n, anchors=curved_anchors)
+            for i, q in enumerate(knots):
+                p.out_video_sigmas[i] = float(_time_snr_shift(sv, q))
+                if p.out_audio_sigmas:
+                    p.out_audio_sigmas[i] = float(_time_snr_shift(sa, q))
+            return 0
+
+        fake_lib = SimpleNamespace(
+            qf_enhance_plan_regions=lambda _p: 0,
+            qf_enhance_crop_regions=lambda _p: 0,
+            qf_enhance_stitch_regions=lambda _p: 0,
+            qf_enhance_progressive_step=_fake_prog_step,
+            qf_last_error=lambda: b"",
+        )
+
+        with mock.patch.object(sched_mod, "_require_enhance_lib", return_value=fake_lib):
+            (sig4_curved,) = self.node.get_sigmas(self.h3_model, "4", "curved_4step")
+        expected_v = torch.tensor([1.0, 0.968610, 0.880309, 0.620690, 0.0], dtype=torch.float32)
+        self.assertEqual(sig4_curved.shape, (5,))
+        self.assertLess(float((sig4_curved - expected_v).abs().max().item()), 1e-5)
+        self.assertEqual(len(seen_calls), 1)
+        self.assertEqual(seen_calls[0]["mode"], 0)
+        self.assertEqual(seen_calls[0]["curve_preset"], 1)
+        self.assertEqual(seen_calls[0]["num_steps"], 4)
+        self.assertEqual(seen_calls[0]["shift_video"], 12.0)
+        self.assertEqual(seen_calls[0]["shift_audio"], 3.0)
+
+        # Follows live shift on non-12.0 model_sampling and supports 6-step curved schedule too
+        m5 = _wrap_model(_FakeModelSamplingAV(shift=5.0, audio_shift=2.0))
+        with mock.patch.object(sched_mod, "_require_enhance_lib", return_value=fake_lib):
+            (sig4_m5,) = self.node.get_sigmas(m5, "4", "curved_4step")
+            (sig6_curved,) = self.node.get_sigmas(self.h3_model, "6", "curved_4step")
+        self.assertGreater(float((sig4_m5 - sig4_curved).abs().max().item()), 0.05)
+        self.assertEqual(sig6_curved.shape, (7,))
+        self.assertTrue(bool(torch.all(sig6_curved[:-1] > sig6_curved[1:])))
+        self.assertEqual(seen_calls[-2]["shift_video"], 5.0)
+        self.assertEqual(seen_calls[-2]["shift_audio"], 2.0)
+        self.assertEqual(seen_calls[-1]["num_steps"], 6)
+        # Generic math supports arbitrary steps >= 2
+        knots2 = sched_mod.flex_interp_knots(2)
+        self.assertEqual(len(knots2), 3)
+        self.assertTrue(knots2[0] > knots2[1] > knots2[2])
 
     def test_flex_interp_knots_exact_divmod_hits(self):
         anchors = [float(p.strip()) for p in sched_mod.DEFAULT_FLEX_ANCHORS.split(",")]
@@ -551,13 +624,13 @@ class TestNodeContract(unittest.TestCase):
         self.assertEqual(list(spec["required"]), ["model", "steps"])
         self.assertEqual(spec["required"]["model"], ("MODEL",))
         choices, opts = spec["required"]["steps"]
-        self.assertEqual(choices, ["6", "7", "8", "9", "10"])
+        self.assertEqual(choices, ["4", "6", "7", "8", "9", "10"])
         self.assertEqual(opts.get("default"), "6")
         self.assertIsInstance(opts.get("tooltip"), str)
         self.assertTrue(opts.get("tooltip"))
         self.assertEqual(list(spec["optional"]), ["schedule"])
         s_choices, s_opts = spec["optional"]["schedule"]
-        self.assertEqual(s_choices, ["standard", "two_stage_sharp"])
+        self.assertEqual(s_choices, ["standard", "two_stage_sharp", "curved_4step"])
         self.assertEqual(s_opts.get("default"), "standard")
         self.assertIsInstance(s_opts.get("tooltip"), str)
         self.assertTrue(s_opts.get("tooltip"))
@@ -638,7 +711,7 @@ class TestNodeContract(unittest.TestCase):
                 comfy_nodes.NODE_CLASS_MAPPINGS,
                 {"_MockModelSrc": _MockModelSrc, "QuantFuncH3FlexScheduler": live_cls},
             ):
-                for choice in ("6", "7", "8", "9", "10"):
+                for choice in ("4", "6", "7", "8", "9", "10"):
                     prompt["12"]["inputs"]["steps"] = choice
                     ok, errs, _ = asyncio.run(
                         comfy_env["execution"].validate_inputs("p", prompt, "12", {"1": (True, [], [])})
@@ -653,7 +726,7 @@ class TestNodeContract(unittest.TestCase):
                     self.assertFalse(ok, f"validate_inputs unexpectedly accepted {bad_choice!r}")
 
                 prompt["12"]["inputs"]["steps"] = "8"
-                for sched_choice in ("standard", "two_stage_sharp"):
+                for sched_choice in ("standard", "two_stage_sharp", "curved_4step"):
                     prompt["12"]["inputs"]["schedule"] = sched_choice
                     ok, errs, _ = asyncio.run(
                         comfy_env["execution"].validate_inputs("p", prompt, "12", {"1": (True, [], [])})
@@ -710,7 +783,7 @@ class TestNodeContract(unittest.TestCase):
         proc = subprocess.run([sys.executable, "-c", child_code], capture_output=True, encoding="utf-8")
         self.assertEqual(proc.returncode, 0, f"pure-python import failed: stdout={proc.stdout!r} stderr={proc.stderr!r}")
         data = json.loads(proc.stdout)
-        self.assertEqual(set(data), {"6", "7", "8", "9", "10"})
+        self.assertEqual(set(data), {"4", "6", "7", "8", "9", "10"})
 
 
 class TestNegative(unittest.TestCase):
@@ -811,6 +884,23 @@ class TestNegative(unittest.TestCase):
             ms = SimpleNamespace(sigma_max=1.0, percent_to_sigma=bad_pts)
             with self.assertRaises(ValueError):
                 self.node.get_sigmas(_wrap_model(ms), "6")
+
+    def test_curved_4step_legacy_53_symbol_engine_fail_closed(self):
+        qfe_spec = importlib.util.spec_from_file_location("qf_engine_for_sched_c04", PLUGIN_ROOT / "qf_engine.py")
+        qfe = importlib.util.module_from_spec(qfe_spec)
+        qfe_spec.loader.exec_module(qfe)
+        attrs = {sym: mock.MagicMock(name=sym) for sym, _, _ in qfe._CAPI_SIGNATURES}
+        attrs["qf_last_error"] = lambda: b"legacy"
+        lib53 = SimpleNamespace(**attrs)
+        qfe._bind(lib53)
+
+        with mock.patch.object(sched_mod, "_import_qf_modules", return_value=(None, SimpleNamespace(load_lib=lambda: lib53))):
+            with self.assertRaises(RuntimeError) as ctx1:
+                sched_mod.compute_sigmas_list(self.h3_model, "4", "curved_4step")
+            with self.assertRaises(RuntimeError) as ctx2:
+                self.node.get_sigmas(self.h3_model, "4", "curved_4step")
+        self.assertIn("update.py --engine-only", str(ctx1.exception))
+        self.assertIn("update.py --engine-only", str(ctx2.exception))
 
     def test_float32_quantization_collapse_rejected(self):
         # Strictly decreasing in float64 (1.0 > 1.0 - 1e-10 > ... > 0.0), collapses to duplicate 1.0 in float32.
@@ -984,6 +1074,23 @@ class TestMutations(unittest.TestCase):
             lambda src: self._replace_func_ast(src, "_validate_schedule_choice", mutated_validator),
             TestNegative,
             "test_invalid_schedule_rejected",
+        )
+
+    # M09: bypassing curved_4step native solver must fail
+    def test_mutation_curved_4step_routing_caught(self):
+        def mut_bypass_curved(src):
+            target = '    if sched_key == "curved_4step":\n        sigmas = _solve_native_curved_4step_sigmas(model_sampling, num_steps)'
+            self.assertIn(target, src)
+            return src.replace(
+                target,
+                '    if False:\n        sigmas = []\n    elif sched_key == "curved_4step":\n        sigmas = [_sigma_from_q(model_sampling, q) for q in flex_interp_knots(num_steps)]',
+                1,
+            )
+
+        self._run_with_mutated_module(
+            mut_bypass_curved,
+            TestSchedules,
+            "test_4step_and_curved_4step_native_solver",
         )
 
 

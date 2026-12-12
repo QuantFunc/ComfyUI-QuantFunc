@@ -20,10 +20,10 @@
       "outputs": [],
       "properties": {},
       "widgets_values": [
-        "## QuantFunc MOSS-Image (Reference Image Edit / 参考图编辑)\n\n### Usage (English)\n- **QuantFunc MOSS-Image Loader** replaces stock `Load Diffusion Model`: load `models/diffusion_models/moss_image_sft_int8_convrot.safetensors` (or `moss_image_sft_W4A8.safetensors`), `CLIPLoader` (`moss_image`, `models/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors`), and `VAELoader` (`models/vae/flux2-vae.safetensors`).\n- `LoadImage` feeds `TextEncodeMOSSImageEdit` (`images.image_1`); keep `edit_format` matched to your edit adapter (`ai-toolkit` or `Moss-Image-Edit`). Reference images are passed to both positive and negative conditioning.\n- Default settings: `1024x1024` via `EmptyFlux2LatentImage`, `20` steps, `CFG 3.0`, `res_multistep` / `simple`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, best speed/quality balance). Switch to `int8` or `fp16` when testing subtle detail or strong reference fidelity.\n- **`quality_enhance`**: OFF is faster; ON (enabled by default here) maintains full rendering quality across edit passes without reloading.\n- **`sparse_attn`**: keep `off` (default) at 1K resolution to preserve subject identity and edge sharpness; use `balanced` only for higher-resolution outputs.\n\n---\n- **Reference Speedup (`refs_speedup = true`):** Enabled by default on the loader to automatically speed up reference-conditioned edits using your wired references in exact wiring order. Set `refs_speedup = false` for full reference conditioning, or connect an optional standalone `QuantFuncConditionSelect` node downstream for custom masks or threshold tuning (which overrides the loader switch).\n\n### 用法说明（中文）\n- **QuantFunc MOSS-Image Loader** 替换原生扩散模型加载器：将 `moss_image_sft_int8_convrot.safetensors`（或 `moss_image_sft_W4A8.safetensors`）放入 `models/diffusion_models`，`qwen3.5_9b_w4a8_gptq.safetensors` 放入 `models/text_encoders`（类型 `moss_image`），`flux2-vae.safetensors` 放入 `models/vae`。\n- `LoadImage` 连接至正/负条件 `TextEncodeMOSSImageEdit` 的 `images.image_1`；`edit_format` 保持与编辑训练格式一致（`ai-toolkit` 或 `Moss-Image-Edit`）。\n- 默认参数：`EmptyFlux2LatentImage` 设 `1024x1024`、`20` 步、`CFG 3.0`、`res_multistep` / `simple`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`，速度与画质均衡）；需要更高细节与一致性时可切换 **`int8`** 或 **`fp16`**。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以保证参考编辑细节质量，关闭可提速，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`** 以保护参考主体一致性；仅在更高分辨率下可尝试 **`balanced`**。\n- **参考条件加速**（`refs_speedup = true`）：加载器默认已开启，自动按参考图/参考视频连线顺序对参考条件提速并保留主体细节；如需全量参考条件可将 `refs_speedup` 设为 `false`，或在下游串联可选的独立 `QuantFuncConditionSelect` 节点自定义蒙版或阈值（串联后会完全接管加载器开关）。"
+        "## QuantFunc MOSS-Image (Reference Image Edit / 参考图编辑)\n\n### Usage (English)\n- **QuantFunc MOSS-Image Loader** replaces stock `Load Diffusion Model`: load `models/diffusion_models/moss_image_sft_int8_convrot.safetensors` (or `moss_image_sft_W4A8.safetensors`), `CLIPLoader` (`moss_image`, `models/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors`), and **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`, `models/vae/flux2-vae.safetensors`).\n- `LoadImage` feeds `TextEncodeMOSSImageEdit` (`images.image_1`); keep `edit_format` matched to your edit adapter (`ai-toolkit` or `Moss-Image-Edit`). Reference images are passed to both positive and negative conditioning.\n- Default settings: `1024x1024` via `EmptyFlux2LatentImage`, `20` steps, `CFG 3.0`, `res_multistep` / `simple`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, best speed/quality balance). Switch to `int8` or `fp16` when testing subtle detail or strong reference fidelity.\n- **`quality_enhance`**: OFF is faster; ON (enabled by default here) maintains full rendering quality across edit passes without reloading.\n- **`sparse_attn`**: keep `off` (default) at 1K resolution to preserve subject identity and edge sharpness; use `balanced` only for higher-resolution outputs.\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n\n---\n- **Reference Speedup (`refs_speedup = true`):** Enabled by default on the loader to automatically speed up reference-conditioned edits using your wired references in exact wiring order. Set `refs_speedup = false` for full reference conditioning, or connect an optional standalone `QuantFuncConditionSelect` node downstream for custom masks or threshold tuning (which overrides the loader switch).\n\n### 用法说明（中文）\n- **QuantFunc MOSS-Image Loader** 替换原生扩散模型加载器：将 `moss_image_sft_int8_convrot.safetensors`（或 `moss_image_sft_W4A8.safetensors`）放入 `models/diffusion_models`，`qwen3.5_9b_w4a8_gptq.safetensors` 放入 `models/text_encoders`（类型 `moss_image`），`flux2-vae.safetensors` 放入 `models/vae` 并通过 **QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`）加载加速。\n- `LoadImage` 连接至正/负条件 `TextEncodeMOSSImageEdit` 的 `images.image_1`；`edit_format` 保持与编辑训练格式一致（`ai-toolkit` 或 `Moss-Image-Edit`）。\n- 默认参数：`EmptyFlux2LatentImage` 设 `1024x1024`、`20` 步、`CFG 3.0`、`res_multistep` / `simple`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`，速度与画质均衡）；需要更高细节与一致性时可切换 **`int8`** 或 **`fp16`**。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以保证参考编辑细节质量，关闭可提速，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`** 以保护参考主体一致性；仅在更高分辨率下可尝试 **`balanced`**。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。\n- **参考条件加速**（`refs_speedup = true`）：加载器默认已开启，自动按参考图/参考视频连线顺序对参考条件提速并保留主体细节；如需全量参考条件可将 `refs_speedup` 设为 `false`，或在下游串联可选的独立 `QuantFuncConditionSelect` 节点自定义蒙版或阈值（串联后会完全接管加载器开关）。"
       ],
       "widgets_values_named": {
-        "text": "## QuantFunc MOSS-Image (Reference Image Edit / 参考图编辑)\n\n### Usage (English)\n- **QuantFunc MOSS-Image Loader** replaces stock `Load Diffusion Model`: load `models/diffusion_models/moss_image_sft_int8_convrot.safetensors` (or `moss_image_sft_W4A8.safetensors`), `CLIPLoader` (`moss_image`, `models/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors`), and `VAELoader` (`models/vae/flux2-vae.safetensors`).\n- `LoadImage` feeds `TextEncodeMOSSImageEdit` (`images.image_1`); keep `edit_format` matched to your edit adapter (`ai-toolkit` or `Moss-Image-Edit`). Reference images are passed to both positive and negative conditioning.\n- Default settings: `1024x1024` via `EmptyFlux2LatentImage`, `20` steps, `CFG 3.0`, `res_multistep` / `simple`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, best speed/quality balance). Switch to `int8` or `fp16` when testing subtle detail or strong reference fidelity.\n- **`quality_enhance`**: OFF is faster; ON (enabled by default here) maintains full rendering quality across edit passes without reloading.\n- **`sparse_attn`**: keep `off` (default) at 1K resolution to preserve subject identity and edge sharpness; use `balanced` only for higher-resolution outputs.\n\n---\n- **Reference Speedup (`refs_speedup = true`):** Enabled by default on the loader to automatically speed up reference-conditioned edits using your wired references in exact wiring order. Set `refs_speedup = false` for full reference conditioning, or connect an optional standalone `QuantFuncConditionSelect` node downstream for custom masks or threshold tuning (which overrides the loader switch).\n\n### 用法说明（中文）\n- **QuantFunc MOSS-Image Loader** 替换原生扩散模型加载器：将 `moss_image_sft_int8_convrot.safetensors`（或 `moss_image_sft_W4A8.safetensors`）放入 `models/diffusion_models`，`qwen3.5_9b_w4a8_gptq.safetensors` 放入 `models/text_encoders`（类型 `moss_image`），`flux2-vae.safetensors` 放入 `models/vae`。\n- `LoadImage` 连接至正/负条件 `TextEncodeMOSSImageEdit` 的 `images.image_1`；`edit_format` 保持与编辑训练格式一致（`ai-toolkit` 或 `Moss-Image-Edit`）。\n- 默认参数：`EmptyFlux2LatentImage` 设 `1024x1024`、`20` 步、`CFG 3.0`、`res_multistep` / `simple`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`，速度与画质均衡）；需要更高细节与一致性时可切换 **`int8`** 或 **`fp16`**。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以保证参考编辑细节质量，关闭可提速，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`** 以保护参考主体一致性；仅在更高分辨率下可尝试 **`balanced`**。\n- **参考条件加速**（`refs_speedup = true`）：加载器默认已开启，自动按参考图/参考视频连线顺序对参考条件提速并保留主体细节；如需全量参考条件可将 `refs_speedup` 设为 `false`，或在下游串联可选的独立 `QuantFuncConditionSelect` 节点自定义蒙版或阈值（串联后会完全接管加载器开关）。"
+        "text": "## QuantFunc MOSS-Image (Reference Image Edit / 参考图编辑)\n\n### Usage (English)\n- **QuantFunc MOSS-Image Loader** replaces stock `Load Diffusion Model`: load `models/diffusion_models/moss_image_sft_int8_convrot.safetensors` (or `moss_image_sft_W4A8.safetensors`), `CLIPLoader` (`moss_image`, `models/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors`), and **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`, `models/vae/flux2-vae.safetensors`).\n- `LoadImage` feeds `TextEncodeMOSSImageEdit` (`images.image_1`); keep `edit_format` matched to your edit adapter (`ai-toolkit` or `Moss-Image-Edit`). Reference images are passed to both positive and negative conditioning.\n- Default settings: `1024x1024` via `EmptyFlux2LatentImage`, `20` steps, `CFG 3.0`, `res_multistep` / `simple`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, best speed/quality balance). Switch to `int8` or `fp16` when testing subtle detail or strong reference fidelity.\n- **`quality_enhance`**: OFF is faster; ON (enabled by default here) maintains full rendering quality across edit passes without reloading.\n- **`sparse_attn`**: keep `off` (default) at 1K resolution to preserve subject identity and edge sharpness; use `balanced` only for higher-resolution outputs.\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n\n---\n- **Reference Speedup (`refs_speedup = true`):** Enabled by default on the loader to automatically speed up reference-conditioned edits using your wired references in exact wiring order. Set `refs_speedup = false` for full reference conditioning, or connect an optional standalone `QuantFuncConditionSelect` node downstream for custom masks or threshold tuning (which overrides the loader switch).\n\n### 用法说明（中文）\n- **QuantFunc MOSS-Image Loader** 替换原生扩散模型加载器：将 `moss_image_sft_int8_convrot.safetensors`（或 `moss_image_sft_W4A8.safetensors`）放入 `models/diffusion_models`，`qwen3.5_9b_w4a8_gptq.safetensors` 放入 `models/text_encoders`（类型 `moss_image`），`flux2-vae.safetensors` 放入 `models/vae` 并通过 **QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`）加载加速。\n- `LoadImage` 连接至正/负条件 `TextEncodeMOSSImageEdit` 的 `images.image_1`；`edit_format` 保持与编辑训练格式一致（`ai-toolkit` 或 `Moss-Image-Edit`）。\n- 默认参数：`EmptyFlux2LatentImage` 设 `1024x1024`、`20` 步、`CFG 3.0`、`res_multistep` / `simple`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`，速度与画质均衡）；需要更高细节与一致性时可切换 **`int8`** 或 **`fp16`**。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以保证参考编辑细节质量，关闭可提速，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`** 以保护参考主体一致性；仅在更高分辨率下可尝试 **`balanced`**。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。\n- **参考条件加速**（`refs_speedup = true`）：加载器默认已开启，自动按参考图/参考视频连线顺序对参考条件提速并保留主体细节；如需全量参考条件可将 `refs_speedup` 设为 `false`，或在下游串联可选的独立 `QuantFuncConditionSelect` 节点自定义蒙版或阈值（串联后会完全接管加载器开关）。"
       }
     },
     {
@@ -52,7 +52,7 @@
         }
       ],
       "properties": {
-        "qf_layout": 6,
+        "qf_layout": 7,
         "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncMOSSImageLoader",
         "models": [
@@ -68,6 +68,8 @@
         "moss-image",
         "auto",
         "off",
+        0.0,
+        0.0,
         true,
         true,
         false
@@ -117,14 +119,14 @@
     },
     {
       "id": 4,
-      "type": "VAELoader",
+      "type": "QuantFuncFastVAE",
       "pos": [
         120,
         500
       ],
       "size": [
         400,
-        60
+        58
       ],
       "flags": {},
       "order": 3,
@@ -143,7 +145,7 @@
         }
       ],
       "properties": {
-        "Node name for S&R": "VAELoader",
+        "Node name for S&R": "QuantFuncFastVAE",
         "models": [
           {
             "name": "flux2-vae.safetensors",
@@ -154,14 +156,17 @@
       },
       "widgets_values": [
         "flux2-vae.safetensors"
-      ]
+      ],
+      "widgets_values_named": {
+        "vae_name": "flux2-vae.safetensors"
+      }
     },
     {
       "id": 5,
       "type": "LoadImage",
       "pos": [
         120,
-        620
+        680
       ],
       "size": [
         300,

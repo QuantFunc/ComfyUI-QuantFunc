@@ -1,0 +1,508 @@
+{
+  "last_node_id": 12,
+  "last_link_id": 17,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [
+        -440,
+        0
+      ],
+      "size": [
+        500,
+        440
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {},
+      "widgets_values": [
+        "## QuantFunc Qwen-Image (60L Text-to-Image / 60 层文生图)\n\n### Usage (English)\n- **QuantFunc Qwen-Image Loader** (`QuantFuncQwenImageLoader`) runs the 60-layer Qwen-Image transformer (`models/diffusion_models/qwen_image_2512_int8_convrot.safetensors`); **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`, `models/vae/qwen_image_vae.safetensors`) accelerates decoding with automatic fallback, while `CLIPLoader` (type `qwen_image`, `models/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors`), `EmptySD3LatentImage`, and `KSampler` stay stock ComfyUI.\n- Note: Qwen-Image (60-layer, `2512` / `2511` / `2509` / Layered) is distinct from Qwen-Image 2.1 (use `QuantFuncQwenImage21Loader` for 2.1).\n- Default settings: `1024x1024`, `40` steps, `CFG 4.0`, `res_multistep` / `simple`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, balanced speed and quality). Switch to `int8` for crisp text rendering and fine structure, or `fp16` for full-fidelity attention.\n- **`quality_enhance`**: ON (enabled by default here) preserves the highest rendering fidelity without reloading the model.\n- **`sparse_attn`**: keep `off` (default) at 1K resolution; switch to `balanced` only for higher resolutions.\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n- **Optional Face / Region Post-Processing:** For dedicated face refinement with optional reference identity anchoring and lossless RGBA alpha pass-through, run the standalone `QuantFunc-FaceRefine-Image.json` workflow on the saved image.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc Qwen-Image Loader**（`QuantFuncQwenImageLoader`）运行 60 层 Qwen-Image 主干（将 `qwen_image_2512_int8_convrot.safetensors` 放入 `models/diffusion_models`）；**QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`，将 `qwen_image_vae.safetensors` 放入 `models/vae`）自动加速解码并支持回退；`CLIPLoader`（类型 `qwen_image`，`qwen_2.5_vl_7b_fp8_scaled.safetensors` 放入 `models/text_encoders`）与采样器保持 ComfyUI 原生节点。\n- 注意：本加载器专用于 60 层 Qwen-Image（2512 / 2511 / 2509 / Layered），与 Qwen-Image 2.1（请用 `QuantFuncQwenImage21Loader`）不混用。\n- 默认参数：`1024x1024`、`40` 步、`CFG 4.0`、`res_multistep` / `simple`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`，速度与画质均衡）；需要更锐利的文字与细节可切换 **`int8`**，追求最高精度可切换 **`fp16`**。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以获得最佳画质，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**；更高分辨率可按需切换 **`balanced`** 加速。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。\n- **可选人脸 / 区域精修后处理**：如需对生成图像做独立人脸精修（支持可选参考图身份锚定与 RGBA 透明通道无损保留），请直接使用独立后处理工作流 `QuantFunc-FaceRefine-Image.json`。"
+      ],
+      "widgets_values_named": {
+        "text": "## QuantFunc Qwen-Image (60L Text-to-Image / 60 层文生图)\n\n### Usage (English)\n- **QuantFunc Qwen-Image Loader** (`QuantFuncQwenImageLoader`) runs the 60-layer Qwen-Image transformer (`models/diffusion_models/qwen_image_2512_int8_convrot.safetensors`); **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`, `models/vae/qwen_image_vae.safetensors`) accelerates decoding with automatic fallback, while `CLIPLoader` (type `qwen_image`, `models/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors`), `EmptySD3LatentImage`, and `KSampler` stay stock ComfyUI.\n- Note: Qwen-Image (60-layer, `2512` / `2511` / `2509` / Layered) is distinct from Qwen-Image 2.1 (use `QuantFuncQwenImage21Loader` for 2.1).\n- Default settings: `1024x1024`, `40` steps, `CFG 4.0`, `res_multistep` / `simple`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, balanced speed and quality). Switch to `int8` for crisp text rendering and fine structure, or `fp16` for full-fidelity attention.\n- **`quality_enhance`**: ON (enabled by default here) preserves the highest rendering fidelity without reloading the model.\n- **`sparse_attn`**: keep `off` (default) at 1K resolution; switch to `balanced` only for higher resolutions.\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n- **Optional Face / Region Post-Processing:** For dedicated face refinement with optional reference identity anchoring and lossless RGBA alpha pass-through, run the standalone `QuantFunc-FaceRefine-Image.json` workflow on the saved image.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc Qwen-Image Loader**（`QuantFuncQwenImageLoader`）运行 60 层 Qwen-Image 主干（将 `qwen_image_2512_int8_convrot.safetensors` 放入 `models/diffusion_models`）；**QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`，将 `qwen_image_vae.safetensors` 放入 `models/vae`）自动加速解码并支持回退；`CLIPLoader`（类型 `qwen_image`，`qwen_2.5_vl_7b_fp8_scaled.safetensors` 放入 `models/text_encoders`）与采样器保持 ComfyUI 原生节点。\n- 注意：本加载器专用于 60 层 Qwen-Image（2512 / 2511 / 2509 / Layered），与 Qwen-Image 2.1（请用 `QuantFuncQwenImage21Loader`）不混用。\n- 默认参数：`1024x1024`、`40` 步、`CFG 4.0`、`res_multistep` / `simple`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`，速度与画质均衡）；需要更锐利的文字与细节可切换 **`int8`**，追求最高精度可切换 **`fp16`**。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以获得最佳画质，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**；更高分辨率可按需切换 **`balanced`** 加速。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。\n- **可选人脸 / 区域精修后处理**：如需对生成图像做独立人脸精修（支持可选参考图身份锚定与 RGBA 透明通道无损保留），请直接使用独立后处理工作流 `QuantFunc-FaceRefine-Image.json`。"
+      }
+    },
+    {
+      "id": 2,
+      "type": "QuantFuncQwenImageLoader",
+      "pos": [
+        120,
+        0
+      ],
+      "size": [
+        400,
+        290
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            1
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "qf_layout": 7,
+        "qf_sol_version": 3,
+        "Node name for S&R": "QuantFuncQwenImageLoader"
+      },
+      "widgets_values": [
+        "qwen_image_2512_int8_convrot.safetensors",
+        "qwen-image",
+        "auto",
+        "off",
+        0.0,
+        0.0,
+        true,
+        false,
+        false
+      ],
+      "widgets_values_named": {
+        "transformer": "qwen_image_2512_int8_convrot.safetensors",
+        "model_config": "qwen-image",
+        "attention_backend": "auto",
+        "sparse_attn": "off",
+        "step_cache": 0.0,
+        "block_cache": 0.0,
+        "quality_enhance": true,
+        "refs_speedup": false,
+        "pinned_memory": false
+      }
+    },
+    {
+      "id": 3,
+      "type": "CLIPLoader",
+      "pos": [
+        120,
+        350
+      ],
+      "size": [
+        400,
+        110
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [
+            2,
+            3
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPLoader"
+      },
+      "widgets_values": [
+        "qwen_2.5_vl_7b_fp8_scaled.safetensors",
+        "qwen_image",
+        "default"
+      ],
+      "widgets_values_named": {
+        "clip_name": "qwen_2.5_vl_7b_fp8_scaled.safetensors",
+        "type": "qwen_image",
+        "device": "default"
+      }
+    },
+    {
+      "id": 4,
+      "type": "QuantFuncFastVAE",
+      "pos": [
+        120,
+        520
+      ],
+      "size": [
+        400,
+        58
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            8
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "QuantFuncFastVAE"
+      },
+      "widgets_values": [
+        "qwen_image_vae.safetensors"
+      ],
+      "widgets_values_named": {
+        "vae_name": "qwen_image_vae.safetensors"
+      }
+    },
+    {
+      "id": 5,
+      "type": "CLIPTextEncode",
+      "pos": [
+        580,
+        0
+      ],
+      "size": [
+        420,
+        170
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 2
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            4
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPTextEncode"
+      },
+      "title": "Positive",
+      "widgets_values": [
+        "A sunlit traditional tea house courtyard with hand-painted wooden sign reading QUIET TEA, warm afternoon shadows, editorial photography"
+      ],
+      "widgets_values_named": {
+        "text": "A sunlit traditional tea house courtyard with hand-painted wooden sign reading QUIET TEA, warm afternoon shadows, editorial photography"
+      }
+    },
+    {
+      "id": 6,
+      "type": "CLIPTextEncode",
+      "pos": [
+        580,
+        230
+      ],
+      "size": [
+        420,
+        140
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 3
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            5
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPTextEncode"
+      },
+      "title": "Negative",
+      "widgets_values": [
+        "blurry, low quality, distorted text, watermark"
+      ],
+      "widgets_values_named": {
+        "text": "blurry, low quality, distorted text, watermark"
+      }
+    },
+    {
+      "id": 7,
+      "type": "EmptySD3LatentImage",
+      "pos": [
+        580,
+        430
+      ],
+      "size": [
+        320,
+        120
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            6
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "EmptySD3LatentImage"
+      },
+      "widgets_values": [
+        1024,
+        1024,
+        1
+      ],
+      "widgets_values_named": {
+        "width": 1024,
+        "height": 1024,
+        "batch_size": 1
+      }
+    },
+    {
+      "id": 8,
+      "type": "KSampler",
+      "pos": [
+        1060,
+        0
+      ],
+      "size": [
+        320,
+        270
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 1
+        },
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "link": 4
+        },
+        {
+          "name": "negative",
+          "type": "CONDITIONING",
+          "link": 5
+        },
+        {
+          "name": "latent_image",
+          "type": "LATENT",
+          "link": 6
+        }
+      ],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            7
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "KSampler"
+      },
+      "widgets_values": [
+        0,
+        "randomize",
+        40,
+        4.0,
+        "res_multistep",
+        "simple",
+        1.0
+      ],
+      "widgets_values_named": {
+        "seed": 0,
+        "control_after_generate": "randomize",
+        "steps": 40,
+        "cfg": 4.0,
+        "sampler_name": "res_multistep",
+        "scheduler": "simple",
+        "denoise": 1.0
+      }
+    },
+    {
+      "id": 9,
+      "type": "VAEDecode",
+      "pos": [
+        1430,
+        0
+      ],
+      "size": [
+        220,
+        60
+      ],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 7
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 8
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            17
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAEDecode"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 10,
+      "type": "SaveImage",
+      "pos": [
+        2490,
+        0
+      ],
+      "size": [
+        480,
+        520
+      ],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 17
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveImage"
+      },
+      "widgets_values": [
+        "QuantFunc_QwenImage_t2i"
+      ],
+      "widgets_values_named": {
+        "filename_prefix": "QuantFunc_QwenImage_t2i"
+      }
+    }
+  ],
+  "links": [
+    [
+      1,
+      2,
+      0,
+      8,
+      0,
+      "MODEL"
+    ],
+    [
+      2,
+      3,
+      0,
+      5,
+      0,
+      "CLIP"
+    ],
+    [
+      3,
+      3,
+      0,
+      6,
+      0,
+      "CLIP"
+    ],
+    [
+      4,
+      5,
+      0,
+      8,
+      1,
+      "CONDITIONING"
+    ],
+    [
+      5,
+      6,
+      0,
+      8,
+      2,
+      "CONDITIONING"
+    ],
+    [
+      6,
+      7,
+      0,
+      8,
+      3,
+      "LATENT"
+    ],
+    [
+      7,
+      8,
+      0,
+      9,
+      0,
+      "LATENT"
+    ],
+    [
+      8,
+      4,
+      0,
+      9,
+      1,
+      "VAE"
+    ],
+    [
+      17,
+      9,
+      0,
+      10,
+      0,
+      "IMAGE"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.75,
+      "offset": [
+        0,
+        0
+      ]
+    }
+  },
+  "version": 0.4
+}

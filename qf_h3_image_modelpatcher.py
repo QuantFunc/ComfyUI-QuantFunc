@@ -312,6 +312,8 @@ class QFH3ImageModel(qfmp.QFImageSessionModel, _H3_IMAGE_BASE):
                     if ref.get("audio_latent") is not None:
                         raise RuntimeError("qf_native minimax_h3_image: audio_latent is forbidden on image refs")
                 payload["refs"] = refs
+                if refs:
+                    self._run_has_refs = True
 
             tags = kwargs.get("minimax_token_tags")
             if tags is not None:
@@ -337,6 +339,7 @@ class QFH3ImageModel(qfmp.QFImageSessionModel, _H3_IMAGE_BASE):
             raise
 
     def _prepare_begin_context(self, xin, ctx, transformer_options, kwargs):
+        super()._prepare_begin_context(xin, ctx, transformer_options, kwargs)
         if xin.ndim != _VIDEO_LATENT_NDIM or int(xin.shape[0]) != 1 or int(xin.shape[2]) != 1:
             raise RuntimeError(
                 f"qf_native minimax_h3_image: requires 5-D [1, C, 1, H, W] latent "
@@ -350,7 +353,7 @@ class QFH3ImageModel(qfmp.QFImageSessionModel, _H3_IMAGE_BASE):
         scale = int(self.latent_format.spacial_downscale_ratio)
         max_seq = max(self._max_ctx_seq, int(ctx_group.shape[1]))
         opts = {
-            **self.dial_opts(),
+            **self.residency_opts(),
             "sample_sigmas": list(self._sample_sigmas),
         }
         self._kf_keep = []

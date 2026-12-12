@@ -1,0 +1,633 @@
+{
+  "last_node_id": 15,
+  "last_link_id": 18,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [
+        -440,
+        0
+      ],
+      "size": [
+        500,
+        440
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {},
+      "widgets_values": [
+        "## QuantFunc Ideogram 4.6 dev (Text-to-Image / 12 步文生图)\n\n### Usage (English)\n- **Ideogram 4.6 dev ONLY** (rejects legacy Ideogram 4.0 checkpoints). **QuantFunc Ideogram 4.6 Loader** (`QuantFuncIdeogram46Loader`, `models/diffusion_models/ideogram_4.6_dev_int8_convrot.safetensors`) pairs with **QuantFunc Ideogram 4.6 Scheduler** (`QuantFuncIdeogram46Scheduler`) and **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`, `models/vae/flux2-vae.safetensors`).\n- `CLIPLoader` (type `ideogram4`, `models/text_encoders/qwen_3_vl_8b_fp8_scaled.safetensors`), `BasicGuider` (12-step CFG-free), `KSamplerSelect` (`res_multistep`), and `SamplerCustomAdvanced` stay stock ComfyUI.\n- Default settings: `1024x1024`, `12` steps, CFG-free (`BasicGuider`), `mu=1.25, std=2.25, alpha=0.25`, `res_multistep`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: Ideogram 4.6 uses 256-dim attention heads, so `auto` automatically selects **`fp16`** (switch to `int8` if desired; `i4xi8` is unsupported on 256-dim heads).\n- **`quality_enhance`**: ON (default) preserves crisp typography and composition without reloading.\n- **`sparse_attn`**: keep `off` at 1K resolution; switch to `balanced` only for higher resolutions.\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n- **Optional Face / Region Post-Processing:** For dedicated face refinement with optional reference identity anchoring and lossless RGBA alpha pass-through, run the standalone `QuantFunc-FaceRefine-Image.json` workflow on the saved image.\n\n---\n\n### 用法说明（中文）\n- **仅支持 Ideogram 4.6 dev**（不兼容旧版 Ideogram 4.0 权重）。**QuantFunc Ideogram 4.6 Loader**（`QuantFuncIdeogram46Loader`，`ideogram_4.6_dev_int8_convrot.safetensors` 放入 `models/diffusion_models`）配合 **QuantFunc Ideogram 4.6 Scheduler**（`QuantFuncIdeogram46Scheduler`）与 **QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`，`flux2-vae.safetensors`）。\n- `CLIPLoader`（类型 `ideogram4`，`qwen_3_vl_8b_fp8_scaled.safetensors`）、`BasicGuider`（12 步免 CFG）与 `SamplerCustomAdvanced` 保持原生节点。\n- 默认参数：`1024x1024`、`12` 步、免 CFG、`mu=1.25, std=2.25, alpha=0.25`、`res_multistep`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：Ideogram 4.6 为 256 维注意力头，`auto` 自动选择 **`fp16`**（可按需切换 **`int8`**；256 维头不支持 `i4xi8`）。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以获得最佳文字排版与细节，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**；更高分辨率可按需切换 **`balanced`** 加速。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。\n- **可选人脸 / 区域精修后处理**：如需对生成图像做独立人脸精修（支持可选参考图身份锚定与 RGBA 透明通道无损保留），请直接使用独立后处理工作流 `QuantFunc-FaceRefine-Image.json`。"
+      ],
+      "widgets_values_named": {
+        "text": "## QuantFunc Ideogram 4.6 dev (Text-to-Image / 12 步文生图)\n\n### Usage (English)\n- **Ideogram 4.6 dev ONLY** (rejects legacy Ideogram 4.0 checkpoints). **QuantFunc Ideogram 4.6 Loader** (`QuantFuncIdeogram46Loader`, `models/diffusion_models/ideogram_4.6_dev_int8_convrot.safetensors`) pairs with **QuantFunc Ideogram 4.6 Scheduler** (`QuantFuncIdeogram46Scheduler`) and **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`, `models/vae/flux2-vae.safetensors`).\n- `CLIPLoader` (type `ideogram4`, `models/text_encoders/qwen_3_vl_8b_fp8_scaled.safetensors`), `BasicGuider` (12-step CFG-free), `KSamplerSelect` (`res_multistep`), and `SamplerCustomAdvanced` stay stock ComfyUI.\n- Default settings: `1024x1024`, `12` steps, CFG-free (`BasicGuider`), `mu=1.25, std=2.25, alpha=0.25`, `res_multistep`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: Ideogram 4.6 uses 256-dim attention heads, so `auto` automatically selects **`fp16`** (switch to `int8` if desired; `i4xi8` is unsupported on 256-dim heads).\n- **`quality_enhance`**: ON (default) preserves crisp typography and composition without reloading.\n- **`sparse_attn`**: keep `off` at 1K resolution; switch to `balanced` only for higher resolutions.\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n- **Optional Face / Region Post-Processing:** For dedicated face refinement with optional reference identity anchoring and lossless RGBA alpha pass-through, run the standalone `QuantFunc-FaceRefine-Image.json` workflow on the saved image.\n\n---\n\n### 用法说明（中文）\n- **仅支持 Ideogram 4.6 dev**（不兼容旧版 Ideogram 4.0 权重）。**QuantFunc Ideogram 4.6 Loader**（`QuantFuncIdeogram46Loader`，`ideogram_4.6_dev_int8_convrot.safetensors` 放入 `models/diffusion_models`）配合 **QuantFunc Ideogram 4.6 Scheduler**（`QuantFuncIdeogram46Scheduler`）与 **QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`，`flux2-vae.safetensors`）。\n- `CLIPLoader`（类型 `ideogram4`，`qwen_3_vl_8b_fp8_scaled.safetensors`）、`BasicGuider`（12 步免 CFG）与 `SamplerCustomAdvanced` 保持原生节点。\n- 默认参数：`1024x1024`、`12` 步、免 CFG、`mu=1.25, std=2.25, alpha=0.25`、`res_multistep`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：Ideogram 4.6 为 256 维注意力头，`auto` 自动选择 **`fp16`**（可按需切换 **`int8`**；256 维头不支持 `i4xi8`）。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以获得最佳文字排版与细节，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**；更高分辨率可按需切换 **`balanced`** 加速。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。\n- **可选人脸 / 区域精修后处理**：如需对生成图像做独立人脸精修（支持可选参考图身份锚定与 RGBA 透明通道无损保留），请直接使用独立后处理工作流 `QuantFunc-FaceRefine-Image.json`。"
+      }
+    },
+    {
+      "id": 2,
+      "type": "QuantFuncIdeogram46Loader",
+      "pos": [
+        120,
+        0
+      ],
+      "size": [
+        400,
+        290
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            2
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "qf_layout": 7,
+        "qf_sol_version": 3,
+        "Node name for S&R": "QuantFuncIdeogram46Loader"
+      },
+      "widgets_values": [
+        "ideogram_4.6_dev_int8_convrot.safetensors",
+        "ideogram-4.6-dev",
+        "auto",
+        "off",
+        0.0,
+        0.0,
+        true,
+        false,
+        false
+      ],
+      "widgets_values_named": {
+        "transformer": "ideogram_4.6_dev_int8_convrot.safetensors",
+        "model_config": "ideogram-4.6-dev",
+        "attention_backend": "auto",
+        "sparse_attn": "off",
+        "step_cache": 0.0,
+        "block_cache": 0.0,
+        "quality_enhance": true,
+        "refs_speedup": false,
+        "pinned_memory": false
+      }
+    },
+    {
+      "id": 3,
+      "type": "CLIPLoader",
+      "pos": [
+        120,
+        350
+      ],
+      "size": [
+        400,
+        110
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [
+            1
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPLoader"
+      },
+      "widgets_values": [
+        "qwen_3_vl_8b_fp8_scaled.safetensors",
+        "ideogram4",
+        "default"
+      ],
+      "widgets_values_named": {
+        "clip_name": "qwen_3_vl_8b_fp8_scaled.safetensors",
+        "type": "ideogram4",
+        "device": "default"
+      }
+    },
+    {
+      "id": 4,
+      "type": "QuantFuncFastVAE",
+      "pos": [
+        120,
+        520
+      ],
+      "size": [
+        400,
+        58
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            10
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "QuantFuncFastVAE"
+      },
+      "widgets_values": [
+        "flux2-vae.safetensors"
+      ],
+      "widgets_values_named": {
+        "vae_name": "flux2-vae.safetensors"
+      }
+    },
+    {
+      "id": 5,
+      "type": "CLIPTextEncode",
+      "pos": [
+        580,
+        0
+      ],
+      "size": [
+        420,
+        170
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 1
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            3
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPTextEncode"
+      },
+      "title": "Positive",
+      "widgets_values": [
+        "Vintage screenprint poster for an autumn jazz festival reading AUTUMN JAZZ 2026 in bold retro serif typography, warm ochre and deep teal ink"
+      ],
+      "widgets_values_named": {
+        "text": "Vintage screenprint poster for an autumn jazz festival reading AUTUMN JAZZ 2026 in bold retro serif typography, warm ochre and deep teal ink"
+      }
+    },
+    {
+      "id": 6,
+      "type": "EmptyFlux2LatentImage",
+      "pos": [
+        580,
+        230
+      ],
+      "size": [
+        320,
+        120
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            8
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "EmptyFlux2LatentImage"
+      },
+      "widgets_values": [
+        1024,
+        1024,
+        1
+      ],
+      "widgets_values_named": {
+        "width": 1024,
+        "height": 1024,
+        "batch_size": 1
+      }
+    },
+    {
+      "id": 7,
+      "type": "QuantFuncIdeogram46Scheduler",
+      "pos": [
+        580,
+        410
+      ],
+      "size": [
+        340,
+        200
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "sigmas",
+          "type": "SIGMAS",
+          "links": [
+            7
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "QuantFuncIdeogram46Scheduler"
+      },
+      "widgets_values": [
+        12,
+        1024,
+        1024,
+        1.25,
+        2.25,
+        0.25
+      ],
+      "widgets_values_named": {
+        "steps": 12,
+        "width": 1024,
+        "height": 1024,
+        "mu": 1.25,
+        "std": 2.25,
+        "alpha": 0.25
+      }
+    },
+    {
+      "id": 8,
+      "type": "RandomNoise",
+      "pos": [
+        1060,
+        0
+      ],
+      "size": [
+        280,
+        90
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "NOISE",
+          "type": "NOISE",
+          "links": [
+            4
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "RandomNoise"
+      },
+      "widgets_values": [
+        0,
+        "randomize"
+      ],
+      "widgets_values_named": {
+        "noise_seed": 0,
+        "control_after_generate": "randomize"
+      }
+    },
+    {
+      "id": 9,
+      "type": "BasicGuider",
+      "pos": [
+        1060,
+        150
+      ],
+      "size": [
+        280,
+        80
+      ],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 2
+        },
+        {
+          "name": "conditioning",
+          "type": "CONDITIONING",
+          "link": 3
+        }
+      ],
+      "outputs": [
+        {
+          "name": "GUIDER",
+          "type": "GUIDER",
+          "links": [
+            5
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "BasicGuider"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 10,
+      "type": "KSamplerSelect",
+      "pos": [
+        1060,
+        290
+      ],
+      "size": [
+        280,
+        70
+      ],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "SAMPLER",
+          "type": "SAMPLER",
+          "links": [
+            6
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "KSamplerSelect"
+      },
+      "widgets_values": [
+        "res_multistep"
+      ],
+      "widgets_values_named": {
+        "sampler_name": "res_multistep"
+      }
+    },
+    {
+      "id": 11,
+      "type": "SamplerCustomAdvanced",
+      "pos": [
+        1400,
+        0
+      ],
+      "size": [
+        280,
+        180
+      ],
+      "flags": {},
+      "order": 10,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "noise",
+          "type": "NOISE",
+          "link": 4
+        },
+        {
+          "name": "guider",
+          "type": "GUIDER",
+          "link": 5
+        },
+        {
+          "name": "sampler",
+          "type": "SAMPLER",
+          "link": 6
+        },
+        {
+          "name": "sigmas",
+          "type": "SIGMAS",
+          "link": 7
+        },
+        {
+          "name": "latent_image",
+          "type": "LATENT",
+          "link": 8
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output",
+          "type": "LATENT",
+          "links": [
+            9
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "denoised_output",
+          "type": "LATENT",
+          "links": null,
+          "slot_index": 1
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "SamplerCustomAdvanced"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 12,
+      "type": "VAEDecode",
+      "pos": [
+        1740,
+        0
+      ],
+      "size": [
+        220,
+        60
+      ],
+      "flags": {},
+      "order": 11,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 9
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 10
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            18
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAEDecode"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 13,
+      "type": "SaveImage",
+      "pos": [
+        2800,
+        0
+      ],
+      "size": [
+        480,
+        520
+      ],
+      "flags": {},
+      "order": 12,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 18
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveImage"
+      },
+      "widgets_values": [
+        "QuantFunc_Ideogram46_t2i"
+      ],
+      "widgets_values_named": {
+        "filename_prefix": "QuantFunc_Ideogram46_t2i"
+      }
+    }
+  ],
+  "links": [
+    [
+      1,
+      3,
+      0,
+      5,
+      0,
+      "CLIP"
+    ],
+    [
+      2,
+      2,
+      0,
+      9,
+      0,
+      "MODEL"
+    ],
+    [
+      3,
+      5,
+      0,
+      9,
+      1,
+      "CONDITIONING"
+    ],
+    [
+      4,
+      8,
+      0,
+      11,
+      0,
+      "NOISE"
+    ],
+    [
+      5,
+      9,
+      0,
+      11,
+      1,
+      "GUIDER"
+    ],
+    [
+      6,
+      10,
+      0,
+      11,
+      2,
+      "SAMPLER"
+    ],
+    [
+      7,
+      7,
+      0,
+      11,
+      3,
+      "SIGMAS"
+    ],
+    [
+      8,
+      6,
+      0,
+      11,
+      4,
+      "LATENT"
+    ],
+    [
+      9,
+      11,
+      0,
+      12,
+      0,
+      "LATENT"
+    ],
+    [
+      10,
+      4,
+      0,
+      12,
+      1,
+      "VAE"
+    ],
+    [
+      18,
+      12,
+      0,
+      13,
+      0,
+      "IMAGE"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.75,
+      "offset": [
+        0,
+        0
+      ]
+    }
+  },
+  "version": 0.4
+}

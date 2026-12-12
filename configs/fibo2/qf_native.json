@@ -1,0 +1,68 @@
+{
+  "family": "fibo2",
+  "display": "FIBO 2.0 (Dev & Edit-Turbo)",
+  "notes": "FIBO 2.0 8B unified text-to-image and multi-reference image editing DiT (Dev 50-step & Edit-Turbo 4-step, 128-channel 16x Flux2 latent, Qwen3-VL-4B 6-bundle conditioning); ComfyUI owns text conditioning, Flux2 VAE decode, and sampling.",
+  "min_engine_version": "0.0.27",
+  "require_header_check": true,
+  "convrot_groupsize": 256,
+  "max_comfy_attention_config_bytes": 4096,
+  "min_native_bf16_cc_major": 8,
+  "rope_scale_min": 0.001,
+  "rope_scale_max": 1000.0,
+  "required_tensor_hints": [
+    "perceiver.latent_queries"
+  ],
+  "all_tensor_hints": [
+    [
+      "perceiver.latent_queries"
+    ],
+    [
+      "layers.0.attention.qkv.",
+      "layers.0.attention.to_q."
+    ],
+    [
+      "final_layer.linear."
+    ]
+  ],
+  "exclude_tensor_hints": [
+    "cap_embedder.",
+    "cap_pad_token",
+    "x_pad_token",
+    "context_refiner.",
+    "shared_block_modulation.",
+    "video_head_modulation."
+  ],
+  "sampling_settings": {
+    "shift": 1.15
+  },
+  "memory_usage_factor": 17.0,
+  "file_hints": {
+    "transformer1": [
+      "*fibo2*int8*",
+      "*fibo2*convrot*",
+      "*fibo2*a8w4*",
+      "*fibo2*mixed*",
+      "*fibo2*quantfunc*",
+      "*fibo2*nvfp4*",
+      "*fibo-2*int8*",
+      "*fibo-2*convrot*",
+      "*fibo-2*a8w4*",
+      "*fibo-2*mixed*",
+      "*fibo-2*quantfunc*",
+      "*fibo-2*nvfp4*",
+      "*fibo_2*int8*",
+      "*fibo_2*convrot*",
+      "*fibo_2*a8w4*",
+      "*fibo_2*mixed*",
+      "*fibo_2*quantfunc*",
+      "*fibo_2*nvfp4*"
+    ]
+  },
+  "exclude_file_hints": [
+    "*vae*",
+    "*text_encoder*",
+    "*clip*",
+    "*qwen3*",
+    "*lora*"
+  ]
+}

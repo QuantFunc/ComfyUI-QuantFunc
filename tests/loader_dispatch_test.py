@@ -92,6 +92,13 @@ def main():
     from qfn_test_pkg import qf_qwenimage21_modelpatcher as qq21
     from qfn_test_pkg import qf_h3_image_modelpatcher as qh3i
     from qfn_test_pkg import qf_moss_modelpatcher as qmoss
+    from qfn_test_pkg import qf_flux2_modelpatcher as qfl2
+    from qfn_test_pkg import qf_flux3_modelpatcher as qfl3
+    from qfn_test_pkg import qf_qwen_image_modelpatcher as qqim
+    from qfn_test_pkg import qf_wan_modelpatcher as qwan
+    from qfn_test_pkg import qf_ideogram46_modelpatcher as qid46
+    from qfn_test_pkg import qf_zimage_modelpatcher as qzim
+    from qfn_test_pkg import qf_fibo2_modelpatcher as qfib2
 
     sys.path.insert(0, _HERE)
     import _banned_terms as _bt
@@ -147,9 +154,80 @@ def main():
     shutil.copyfile(os.path.join(dm, _half1), os.path.join(dm2, "fx-iso-ltx-2.5-connonly-quantfunc-4bit.safetensors"))
     folder_paths.add_model_folder_path("diffusion_models", dm2)
 
+    def _mini_st_typed(path, specs):
+        hdr_dict = {}
+        off = 0
+        raw_chunks = []
+        for k, dtype, shape, payload in specs:
+            hdr_dict[k] = {"dtype": dtype, "shape": list(shape), "data_offsets": [off, off + len(payload)]}
+            off += len(payload)
+            raw_chunks.append(payload)
+        hdr = json.dumps(hdr_dict).encode()
+        hdr += b" " * ((8 - (len(hdr) % 8)) % 8)
+        with open(path, "wb") as fh:
+            fh.write(struct.pack("<Q", len(hdr)))
+            fh.write(hdr)
+            for c in raw_chunks:
+                fh.write(c)
+
+    _cq_i8 = json.dumps({"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 256}).encode()
+    _mini_st_typed(os.path.join(dm, "fx-flux2-convrot.safetensors"), [
+        ("double_stream_modulation_img.lin.weight", "F32", [1, 1], b"\0" * 4),
+        ("double_stream_modulation_txt.lin.weight", "F32", [1, 1], b"\0" * 4),
+        ("single_stream_modulation.lin.weight", "F32", [1, 1], b"\0" * 4),
+        ("double_blocks.0.img_attn.qkv.weight", "I8", [1, 1], b"\0"),
+        ("double_blocks.0.img_attn.qkv.comfy_quant", "U8", [len(_cq_i8)], _cq_i8),
+    ])
+    _mini_st_typed(os.path.join(dm, "fx-flux3-convrot.safetensors"), [
+        ("content_mode_blocks.image.0.linear1.weight", "I8", [1, 1], b"\0"),
+        ("content_mode_blocks.image.0.linear1.comfy_quant", "U8", [len(_cq_i8)], _cq_i8),
+        ("txt_mode_blocks.0.linear1.weight", "F32", [1, 1], b"\0" * 4),
+        ("single_stream_modulations.txt.lin.weight", "F32", [1, 1], b"\0" * 4),
+    ])
+    _mini_st_typed(os.path.join(dm, "fx-qwen-image-2512-convrot.safetensors"), [
+        ("img_in.weight", "F32", [1, 1], b"\0" * 4),
+        ("txt_norm.weight", "F32", [1], b"\0" * 4),
+        ("txt_in.weight", "F32", [1, 1], b"\0" * 4),
+        ("transformer_blocks.0.img_mod.1.weight", "F32", [1, 1], b"\0" * 4),
+        ("transformer_blocks.0.attn.to_q.weight", "I8", [1, 1], b"\0"),
+        ("transformer_blocks.0.attn.to_q.comfy_quant", "U8", [len(_cq_i8)], _cq_i8),
+    ])
+    _mini_st_typed(os.path.join(dm, "fx-wan2.2-t2v-convrot.safetensors"), [
+        ("head.modulation", "F32", [1, 2, 5120], b"\0" * 4),
+        ("head.head.weight", "F32", [64, 5120], b"\0" * 4),
+        ("patch_embedding.weight", "F32", [5120, 16, 1, 2, 2], b"\0" * 4),
+        ("blocks.0.self_attn.q.weight", "I8", [5120, 5120], b"\0"),
+        ("blocks.0.self_attn.q.comfy_quant", "U8", [len(_cq_i8)], _cq_i8),
+    ])
+    _mini_st_typed(os.path.join(dm, "fx-ideogram-4.6-convrot.safetensors"), [
+        ("ref_latent_proj.weight", "F32", [128, 128], b"\0" * 4),
+        ("reference_latent_indicator.weight", "F32", [1, 1], b"\0" * 4),
+        ("embed_image_indicator.weight", "F32", [1, 1], b"\0" * 4),
+        ("input_proj.weight", "F32", [128, 128], b"\0" * 4),
+        ("joint_blocks.0.x_block.attn.qkv.weight", "I8", [1, 1], b"\0"),
+        ("joint_blocks.0.x_block.attn.qkv.comfy_quant", "U8", [len(_cq_i8)], _cq_i8),
+    ])
+    _mini_st_typed(os.path.join(dm, "fx-z-image-convrot.safetensors"), [
+        ("cap_pad_token", "F32", [1, 3840], b"\0" * 4),
+        ("x_pad_token", "F32", [1, 3840], b"\0" * 4),
+        ("t_embedder.mlp.0.weight", "F32", [1024, 256], b"\0" * 4),
+        ("cap_embedder.0.weight", "F32", [3840, 2560], b"\0" * 4),
+        ("noise_refiner.0.attention.qkv.weight", "F32", [1, 1], b"\0" * 4),
+        ("context_refiner.0.attention.qkv.weight", "F32", [1, 1], b"\0" * 4),
+        ("layers.0.attention.qkv.weight", "I8", [1, 1], b"\0"),
+        ("layers.0.attention.qkv.comfy_quant", "U8", [len(_cq_i8)], _cq_i8),
+    ])
+    _mini_st_typed(os.path.join(dm, "fx-fibo2-convrot.safetensors"), [
+        ("perceiver.latent_queries", "F32", [1, 3840], b"\0" * 4),
+        ("final_layer.linear.weight", "F32", [128, 3840], b"\0" * 4),
+        ("layers.0.attention.qkv.weight", "I8", [1, 1], b"\0"),
+        ("layers.0.attention.qkv.comfy_quant", "U8", [len(_cq_i8)], _cq_i8),
+    ])
+
     cfgroot = os.path.join(tmp, "configs")
     for preset in ("ltx2-2.5-22b", "minimax-h3-fl2va", "minimax-h3-image", "moss-image",
-                   "krea2-turbo-int4", "qwen-image-2.1-int4"):
+                   "krea2-turbo-int4", "qwen-image-2.1-int4",
+                   "flux2", "flux3", "qwen-image", "wan-2.2", "ideogram-4.6-dev", "z-image", "fibo2"):
         shutil.copytree(os.path.join(_PLUGIN, "configs", preset), os.path.join(cfgroot, preset))
     for name, mf in (("fx-ltx", {"family": "ltx2"}), ("fx-h3", {"family": "minimax-h3"}),
                      ("fx-alien", {"family": "no-such-family"})):
@@ -248,16 +326,31 @@ def main():
     MossL = qfn.NODE_CLASS_MAPPINGS["QuantFuncMOSSImageLoader"]()
     KreaL = qfn.NODE_CLASS_MAPPINGS["QuantFuncKrea2Loader"]()
     QiL = qfn.NODE_CLASS_MAPPINGS["QuantFuncQwenImage21Loader"]()
-    _SIX = ("QuantFuncLTXLoader", "QuantFuncH3Loader", "QuantFuncH3ImageLoader",
-            "QuantFuncMOSSImageLoader", "QuantFuncKrea2Loader", "QuantFuncQwenImage21Loader")
+    Flux2L = qfn.NODE_CLASS_MAPPINGS["QuantFuncFlux2Loader"]()
+    Flux3L = qfn.NODE_CLASS_MAPPINGS["QuantFuncFlux3Loader"]()
+    QwenImgL = qfn.NODE_CLASS_MAPPINGS["QuantFuncQwenImageLoader"]()
+    Wan22L = qfn.NODE_CLASS_MAPPINGS["QuantFuncWan22Loader"]()
+    Ideo46L = qfn.NODE_CLASS_MAPPINGS["QuantFuncIdeogram46Loader"]()
+    ZImgL = qfn.NODE_CLASS_MAPPINGS["QuantFuncZImageLoader"]()
+    Fibo2L = qfn.NODE_CLASS_MAPPINGS["QuantFuncFibo2Loader"]()
+    _SIX = (
+        "QuantFuncLTXLoader", "QuantFuncH3Loader", "QuantFuncH3ImageLoader",
+        "QuantFuncMOSSImageLoader", "QuantFuncKrea2Loader", "QuantFuncQwenImage21Loader",
+        "QuantFuncFlux2Loader", "QuantFuncFlux3Loader", "QuantFuncQwenImageLoader",
+        "QuantFuncWan22Loader", "QuantFuncIdeogram46Loader", "QuantFuncZImageLoader",
+        "QuantFuncFibo2Loader",
+    )
 
-    # ── 1) UI surface: 6 loaders, hidden log_level & api_key, attention_backend, widget order ──
+    # ── 1) UI surface: 13 loaders, hidden log_level & api_key, attention_backend, widget order ──
     _nodes = sorted(qfn.NODE_CLASS_MAPPINGS)
-    check("10-node surface: 6 loaders + LoRA + H3 upscale, no Wan/CloudTE",
-          not any("Wan" in k or "CloudTE" in k for k in _nodes)
-          and set(_SIX) | {"QuantFuncNativeLoRA", "QuantFuncH3LatentUpscale"} <= set(_nodes), f"-> {_nodes}")
+    check("full node surface: 13 loaders + FastVAE + H3VAE + Ideogram46Scheduler + LoRA + H3 upscale, no CloudTE",
+          not any("CloudTE" in k for k in _nodes)
+          and set(_SIX) | {
+              "QuantFuncNativeLoRA", "QuantFuncH3LatentUpscale",
+              "QuantFuncFastVAE", "QuantFuncH3VAE", "QuantFuncIdeogram46Scheduler",
+          } <= set(_nodes), f"-> {_nodes}")
     _ll_bad = [n for n in _SIX if qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES().get("hidden", {}).get("log_level") != ("STRING", {})]
-    check("log_level is hidden on all 6 loaders", not _ll_bad, f"-> {_ll_bad}")
+    check("log_level is hidden on all 13 loaders", not _ll_bad, f"-> {_ll_bad}")
     check("ltx/h3 model_config lists only own-family presets",
           "fx-ltx" in LtxL.INPUT_TYPES()["optional"]["model_config"][0]
           and "krea2-turbo-int4" not in LtxL.INPUT_TYPES()["optional"]["model_config"][0]
@@ -269,35 +362,34 @@ def main():
         _real = {n: qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES() for n in _SIX}
     finally:
         qfn._CONFIGS_DIR = _saved_cfg
-    check("shipped configs hide single-preset model_config on all 6 loaders",
+    check("shipped configs hide single-preset model_config on all 13 loaders",
           all(len(v["optional"]["model_config"][0]) == 1 and v["optional"]["model_config"][1].get("hidden") is True
               for v in _real.values()))
 
     _sparse_common = ["model_config", "attention_backend", "sparse_attn"]
-    check("LTX node surface matches Layout 6 spec (no refs_speedup)",
-          list(LtxL.INPUT_TYPES()["required"]) == ["transformer"]
-          and list(LtxL.INPUT_TYPES()["optional"]) == _sparse_common + ["step_cache", "block_cache", "quality_enhance", "pinned_memory"]
-          and "refs_speedup" not in LtxL.INPUT_TYPES()["optional"])
-    check("Krea2 node surface matches Layout 6 spec (no refs_speedup)",
-          list(KreaL.INPUT_TYPES()["required"]) == ["transformer"]
-          and list(KreaL.INPUT_TYPES()["optional"]) == _sparse_common + ["quality_enhance", "pinned_memory"]
-          and "refs_speedup" not in KreaL.INPUT_TYPES()["optional"])
-    check("H3 node surface matches Layout 6 spec (refs_speedup before pinned_memory, default False)",
+    check("LTX, Krea2 & Wan22 node surfaces match Layout 7 spec (caches, no refs_speedup)",
+          all(list(cls.INPUT_TYPES()["required"]) == ["transformer"]
+              and list(cls.INPUT_TYPES()["optional"]) == _sparse_common + ["step_cache", "block_cache", "quality_enhance", "pinned_memory"]
+              and "refs_speedup" not in cls.INPUT_TYPES()["optional"]
+              for cls in (LtxL, KreaL, Wan22L)))
+    check("H3 node surface matches Layout 7 spec (refs_speedup before pinned_memory, default False)",
           list(H3L.INPUT_TYPES()["required"]) == ["transformer"]
           and list(H3L.INPUT_TYPES()["optional"]) == _sparse_common + ["step_cache", "block_cache", "quality_enhance", "audio_enhance", "refs_speedup", "pinned_memory"]
           and H3L.INPUT_TYPES()["optional"]["refs_speedup"][0] == "BOOLEAN"
           and H3L.INPUT_TYPES()["optional"]["refs_speedup"][1]["default"] is False)
-    check("QI21, H3Image & MOSSImage node surfaces match Layout 6 spec (refs_speedup before pinned_memory, default False)",
+    check("All 9 image ref-capable loaders match Layout 7 spec (caches + refs_speedup before pinned_memory, default False)",
           all(list(cls.INPUT_TYPES()["required"]) == ["transformer"]
-              and list(cls.INPUT_TYPES()["optional"]) == _sparse_common + ["quality_enhance", "refs_speedup", "pinned_memory"]
+              and list(cls.INPUT_TYPES()["optional"]) == _sparse_common + ["step_cache", "block_cache", "quality_enhance", "refs_speedup", "pinned_memory"]
+              and cls.INPUT_TYPES()["optional"]["step_cache"][1]["default"] == 0.0
+              and cls.INPUT_TYPES()["optional"]["block_cache"][1]["default"] == 0.0
               and cls.INPUT_TYPES()["optional"]["refs_speedup"][0] == "BOOLEAN"
               and cls.INPUT_TYPES()["optional"]["refs_speedup"][1]["default"] is False
-              for cls in (QiL, H3ImgL, MossL)))
+              for cls in (QiL, H3ImgL, MossL, Flux2L, Flux3L, QwenImgL, Ideo46L, ZImgL, Fibo2L)))
     _legacy_hidden_keys = {
         "quality", "sol_tau", "sol_version", "sol_enabled", "sol_window_enabled",
         "sol_start_percent", "sol_end_percent", "sol_min_tokens", "sol_sink_conditioning",
     }
-    check("all 6 loaders expose sparse_attn only (no sol_start/end in optional) and place 8 legacy sol_* keys in hidden",
+    check("all 13 loaders expose sparse_attn only (no sol_start/end in optional) and place 8 legacy sol_* keys in hidden",
           all(_legacy_hidden_keys <= set(qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES().get("hidden", {}))
               and "sol_start_percent" not in qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES()["optional"]
               and "sol_end_percent" not in qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES()["optional"]
@@ -305,10 +397,9 @@ def main():
           and LtxL.INPUT_TYPES()["optional"]["sparse_attn"][0] == ["off", "balanced", "quality", "fast"]
           and LtxL.INPUT_TYPES()["optional"]["sparse_attn"][1]["default"] == "balanced"
           and H3L.INPUT_TYPES()["optional"]["sparse_attn"][1]["default"] == "balanced"
-          and H3ImgL.INPUT_TYPES()["optional"]["sparse_attn"][1]["default"] == "off"
-          and MossL.INPUT_TYPES()["optional"]["sparse_attn"][1]["default"] == "off"
-          and KreaL.INPUT_TYPES()["optional"]["sparse_attn"][1]["default"] == "off"
-          and QiL.INPUT_TYPES()["optional"]["sparse_attn"][1]["default"] == "off")
+          and Wan22L.INPUT_TYPES()["optional"]["sparse_attn"][1]["default"] == "balanced"
+          and all(cls.INPUT_TYPES()["optional"]["sparse_attn"][1]["default"] == "off"
+                  for cls in (H3ImgL, MossL, KreaL, QiL, Flux2L, Flux3L, QwenImgL, Ideo46L, ZImgL, Fibo2L)))
 
     _sw = {n: qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES() for n in _SIX}
     _order = {n: [(k, v[0]) for k, v in list(it["required"].items()) + list(it.get("optional", {}).items())]
@@ -375,7 +466,7 @@ def main():
                 if len(_v) > 1 and isinstance(_v[1], dict) and _v[1].get("tooltip"):
                     _texts.append((f"{_n}.{_k}", _v[1]["tooltip"]))
     _hits = [(w, x) for w, t in _texts for x in _bt.desc_hits(t) + _bt.term_hits(t) + _bt.mode_id_hits(t)]
-    check("all 6 loaders + LoRA node user-visible text carries zero banned words",
+    check("all 13 loaders + LoRA node user-visible text carries zero banned words",
           not _hits and len(_texts) > 20, f"-> {len(_texts)} texts, hits={_hits[:4]}")
 
     # ── 2) qf_layout: 2 anomalous-tail workflow coercion in Python loaders ──
@@ -405,7 +496,7 @@ def main():
           and sum("migrated non-boolean" in m for m in _warn_msgs) >= 5,
           f"-> warns={len(_warn_msgs)} ltx={ltx_mig_cfg} h3={h3_mig_cfg}")
 
-    # ── 3) Zero-staging direct paths across ALL 6 families (no os.symlink/os.link, no stage_*) ──
+    # ── 3) Zero-staging direct paths across ALL 13 families (no os.symlink/os.link, no stage_*) ──
     check("retired staging & BF16/i8-convrot helpers are absent",
           not hasattr(qfmp, "stage_denoise_only_package") and not hasattr(qfmp, "stage_config_package")
           and not hasattr(qlm, "_ltx_source_create_options"))
@@ -419,6 +510,13 @@ def main():
             "moss-image": (MossL, "fx-moss-image-convrot.safetensors", "moss-image", "moss_image"),
             "krea2": (KreaL, "fx-krea2-turbo-quantfunc-int4.safetensors", "krea2-turbo-int4", "krea2"),
             "qwenimage21": (QiL, "fx-qwen-image-2.1-quantfunc-int4.safetensors", "qwen-image-2.1-int4", "qwenimage21"),
+            "flux2": (Flux2L, "fx-flux2-convrot.safetensors", "flux2", "flux2"),
+            "flux3": (Flux3L, "fx-flux3-convrot.safetensors", "flux3", "flux3"),
+            "qwen-image": (QwenImgL, "fx-qwen-image-2512-convrot.safetensors", "qwen-image", "qwen_image"),
+            "wan": (Wan22L, "fx-wan2.2-t2v-convrot.safetensors", "wan-2.2", "wan"),
+            "ideogram46": (Ideo46L, "fx-ideogram-4.6-convrot.safetensors", "ideogram-4.6-dev", "ideogram46"),
+            "zimage": (ZImgL, "fx-z-image-convrot.safetensors", "z-image", "zimage"),
+            "fibo2": (Fibo2L, "fx-fibo2-convrot.safetensors", "fibo2", "fibo2"),
         }
         _fam_cfgs = {}
         for fam, (node, xfm, preset, arch) in _pm_loads.items():
@@ -432,7 +530,7 @@ def main():
             _ = p_off.model._qf.lib
             c_off = json.loads(p_off.model._qf._ckey[-1])
             _fam_cfgs[fam] = (arch, p_def.model._qf._ckey[0], c_def, c_on, c_off)
-    check("all 6 families load link-free with model_arch + config_path + pinned_memory (never denoise_only/use_pinned_memory)",
+    check("all 13 families load link-free with model_arch + config_path + pinned_memory (never denoise_only/use_pinned_memory)",
           not _link_calls and all(
               c_def.get("model_arch") == arch and os.path.isfile(c_def.get("config_path", ""))
               and "denoise_only" not in c_def and "use_pinned_memory" not in c_def
@@ -635,6 +733,13 @@ def main():
         (MossL, "fx-moss-image-convrot.safetensors", "moss-image"),
         (H3L, "fx-minimax-h3-quantfunc-int4.safetensors", "minimax-h3-fl2va"),
         (LtxL, _allin_name, "ltx2-2.5-22b"),
+        (Flux2L, "fx-flux2-convrot.safetensors", "flux2"),
+        (Flux3L, "fx-flux3-convrot.safetensors", "flux3"),
+        (QwenImgL, "fx-qwen-image-2512-convrot.safetensors", "qwen-image"),
+        (Wan22L, "fx-wan2.2-t2v-convrot.safetensors", "wan-2.2"),
+        (Ideo46L, "fx-ideogram-4.6-convrot.safetensors", "ideogram-4.6-dev"),
+        (ZImgL, "fx-z-image-convrot.safetensors", "z-image"),
+        (Fibo2L, "fx-fibo2-convrot.safetensors", "fibo2"),
     ):
         for _prof in ("balanced", "quality", "fast"):
             _ps = _ldr.load(_xfm, _cfg, sparse_attn=_prof)[0]
@@ -667,6 +772,13 @@ def main():
             ("QuantFuncMOSSImageLoader", "fx-moss-image-convrot.safetensors"),
             ("QuantFuncKrea2Loader", "fx-krea2-turbo-quantfunc-int4.safetensors"),
             ("QuantFuncQwenImage21Loader", "fx-qwen-image-2.1-quantfunc-int4.safetensors"),
+            ("QuantFuncFlux2Loader", "fx-flux2-convrot.safetensors"),
+            ("QuantFuncFlux3Loader", "fx-flux3-convrot.safetensors"),
+            ("QuantFuncQwenImageLoader", "fx-qwen-image-2512-convrot.safetensors"),
+            ("QuantFuncWan22Loader", "fx-wan2.2-t2v-convrot.safetensors"),
+            ("QuantFuncIdeogram46Loader", "fx-ideogram-4.6-convrot.safetensors"),
+            ("QuantFuncZImageLoader", "fx-z-image-convrot.safetensors"),
+            ("QuantFuncFibo2Loader", "fx-fibo2-convrot.safetensors"),
         ):
             _good_p = {"1": {"class_type": _n, "inputs": {"transformer": _xfm_n, "sparse_attn": "balanced"}}}
             _leg_p = {"1": {"class_type": _n, "inputs": {
@@ -683,7 +795,7 @@ def main():
                 _bad_p = {"1": {"class_type": _n, "inputs": _bad_ins}}
                 if _asyncio.run(_cexec.validate_inputs("p", _bad_p, "1", {}))[0]:
                     _exec_val_ok = False
-    check("test_legacy_api_prompt_load_compat: all 6 loaders handle profiles (first=1,last=0 if fast else 1,window=None) + v1/v2/v4 API prompts & reject invalid sparse",
+    check("test_legacy_api_prompt_load_compat: all 13 loaders handle profiles (first=1,last=0 if fast else 1,window=None) + v1/v2/v4 API prompts & reject invalid sparse",
           "sparse" not in _h3_v2_off.model.dial_opts()
           and "sparse" not in _h3_v1_off.model.dial_opts()
           and "sparse" not in _h3_bare.model.dial_opts()
@@ -710,6 +822,12 @@ def main():
         (MossL, "fx-moss-image-convrot.safetensors", "moss-image"),
         (H3L, "fx-minimax-h3-quantfunc-int4.safetensors", "minimax-h3-fl2va"),
         (LtxL, _allin_name, "ltx2-2.5-22b"),
+        (Flux2L, "fx-flux2-convrot.safetensors", "flux2"),
+        (Flux3L, "fx-flux3-convrot.safetensors", "flux3"),
+        (QwenImgL, "fx-qwen-image-2512-convrot.safetensors", "qwen-image"),
+        (Wan22L, "fx-wan2.2-t2v-convrot.safetensors", "wan-2.2"),
+        (ZImgL, "fx-z-image-convrot.safetensors", "z-image"),
+        (Fibo2L, "fx-fibo2-convrot.safetensors", "fibo2"),
     ):
         _p_def = _ldr.load(_xfm, _cfg)[0]
         if (_p_def.model.dial_opts().get("attention_backend") != "i4xi8"
@@ -725,13 +843,23 @@ def main():
             if (_pe.model.dial_opts().get("attention_backend") != _explicit
                     or _pe.model.residency_opts().get("attention_backend") != _explicit):
                 _all_i4xi8_ok = False
+    # Ideogram 4.6 dev (D=256): auto -> fp16, explicit int8/fp16/i4xi8 pass through (so Engine CA_OPT_AB_D256 catches explicit i4xi8)
+    _ideo_auto = Ideo46L.load("fx-ideogram-4.6-convrot.safetensors", "ideogram-4.6-dev", attention_backend="auto")[0]
+    _ideo_fp16 = Ideo46L.load("fx-ideogram-4.6-convrot.safetensors", "ideogram-4.6-dev", attention_backend="fp16")[0]
+    _ideo_int8 = Ideo46L.load("fx-ideogram-4.6-convrot.safetensors", "ideogram-4.6-dev", attention_backend="int8")[0]
+    _ideo_i4 = Ideo46L.load("fx-ideogram-4.6-convrot.safetensors", "ideogram-4.6-dev", attention_backend="i4xi8")[0]
+    check("Ideogram 4.6 dev (D=256): auto->fp16, explicit int8/fp16/i4xi8 passed through cleanly",
+          _ideo_auto.model.dial_opts().get("attention_backend") == "fp16"
+          and _ideo_fp16.model.dial_opts().get("attention_backend") == "fp16"
+          and _ideo_int8.model.dial_opts().get("attention_backend") == "int8"
+          and _ideo_i4.model.dial_opts().get("attention_backend") == "i4xi8")
     _h3_i4xi8 = H3L.load("fx-minimax-h3-quantfunc-int4.safetensors", "minimax-h3-fl2va",
                          attention_backend="i4xi8")[0]
     _h3_i4xi8_lora = LoraNode.apply(_h3_i4xi8, "a.safetensors", 0.5)[0]
     _h3_auto = H3L.load("fx-minimax-h3-quantfunc-int4.safetensors", "minimax-h3-fl2va",
                         attention_backend="auto")[0]
     _h3_auto_lora = LoraNode.apply(_h3_auto, "a.safetensors", 0.5)[0]
-    check("all 6 loaders resolve default/auto/None/''/i4xi8/int4_pv8 -> 'i4xi8' and pass int8/int4/fp16 through, preserved across LoRA",
+    check("all 13 loaders (12 i4xi8-default + Ideogram 4.6 fp16-default) resolve default/auto/None/''/i4xi8/int4_pv8 and pass int8/int4/fp16 through, preserved across LoRA",
           _all_i4xi8_ok
           and _h3_i4xi8_lora.model.dial_opts().get("attention_backend") == "i4xi8"
           and _h3_i4xi8_lora.model.residency_opts().get("attention_backend") == "i4xi8"
@@ -851,8 +979,8 @@ def main():
     # ── 8) Shipped presets file_hints completeness + H3 latent upscale ──
     real_cfg = os.path.join(_PLUGIN, "configs")
     presets = [d for d in sorted(os.listdir(real_cfg)) if os.path.isfile(os.path.join(real_cfg, d, "qf_native.json"))]
-    check("exactly 6 shipped model presets with valid file_hints",
-          len(presets) == 6 and all(
+    check("exactly 13 shipped model presets with valid file_hints",
+          len(presets) == 13 and all(
               isinstance(json.load(open(os.path.join(real_cfg, d, "qf_native.json"), encoding="utf-8")).get("file_hints"), dict)
               for d in presets), f"-> {presets}")
     for d in presets:
@@ -889,15 +1017,24 @@ def main():
     _ltx_plain.extra_conds(frame_rate=24)
     _load_sigs_ok = all(
         list(inspect.signature(qfn.NODE_CLASS_MAPPINGS[n].load).parameters)[:3] == ["self", "transformer", "model_config"]
+        and inspect.signature(qfn.NODE_CLASS_MAPPINGS[n].load).parameters["step_cache"].default == 0.0
+        and inspect.signature(qfn.NODE_CLASS_MAPPINGS[n].load).parameters["block_cache"].default == 0.0
+        and qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES()["optional"]["step_cache"][1]["default"] == 0.0
+        and qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES()["optional"]["block_cache"][1]["default"] == 0.0
         and inspect.signature(qfn.NODE_CLASS_MAPPINGS[n].load).parameters["pinned_memory"].default is False
         and qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES()["optional"]["pinned_memory"][1]["default"] is False
         for n in _SIX
     )
     _refs_load_sigs_ok = (
         all(inspect.signature(qfn.NODE_CLASS_MAPPINGS[n].load).parameters["refs_speedup"].default is False
-            for n in ("QuantFuncH3Loader", "QuantFuncH3ImageLoader", "QuantFuncQwenImage21Loader", "QuantFuncMOSSImageLoader"))
+            for n in (
+                "QuantFuncH3Loader", "QuantFuncH3ImageLoader", "QuantFuncQwenImage21Loader",
+                "QuantFuncMOSSImageLoader", "QuantFuncFlux2Loader", "QuantFuncFlux3Loader",
+                "QuantFuncQwenImageLoader", "QuantFuncIdeogram46Loader", "QuantFuncZImageLoader",
+                "QuantFuncFibo2Loader",
+            ))
         and all("refs_speedup" not in inspect.signature(qfn.NODE_CLASS_MAPPINGS[n].load).parameters
-                for n in ("QuantFuncLTXLoader", "QuantFuncKrea2Loader"))
+                for n in ("QuantFuncLTXLoader", "QuantFuncKrea2Loader", "QuantFuncWan22Loader"))
     )
     check("T13/T19 polymorphism MRO, loader base inheritance & fresh QFLTXModel _pending_frame_t_scale is None",
           issubclass(qh3.QFH3Model, qfmp.QFAVSessionModel)
@@ -908,6 +1045,14 @@ def main():
           and issubclass(qq21.QFQwenImage21Model, qfmp.QFImageSessionModel)
           and issubclass(qh3i.QFH3ImageModel, qfmp.QFImageSessionModel)
           and issubclass(qmoss.QFMossImageModel, qfmp.QFImageSessionModel)
+          and issubclass(qfl2.QFFlux2Model, qfmp.QFImageSessionModel)
+          and issubclass(qfl3.QFFlux3Model, qfmp.QFImageSessionModel)
+          and issubclass(qqim.QFQwenImageModel, qfmp.QFImageSessionModel)
+          and issubclass(qid46.QFIdeogram46Model, qfmp.QFImageSessionModel)
+          and issubclass(qzim.QFZImageModel, qfmp.QFImageSessionModel)
+          and issubclass(qfib2.QFFibo2Model, qfmp.QFImageSessionModel)
+          and issubclass(qwan.QFWan22A14BModel, qfmp.QFSessionModelMixin)
+          and issubclass(qwan.QFWan22TI2VModel, qfmp.QFSessionModelMixin)
           and all(issubclass(qfn.NODE_CLASS_MAPPINGS[n], qfn._QuantFuncLoaderBase) for n in _SIX)
           and _load_sigs_ok
           and _refs_load_sigs_ok
@@ -981,6 +1126,51 @@ def main():
     check("P06 live session begin JSON captures plan_interval & 2-step cropped / 3..5-step dense tail across H3 2->3->5->8->3, LTXAV, Image",
           _h3_got == _h3_want and _ltx_got == [(2, 1, 0), (3, 1, 1), (8, None, 1)] and _krea_got == [(2, 1, 0), (3, 1, 1), (8, None, 1)],
           f"h3={_h3_got} ltx={_ltx_got} img={_krea_got}")
+
+    # ── 11) C01/C03: Universal step_cache & block_cache wiring + validation + Ideogram46 auto->fp16 parity ──
+    _krea_cached = KreaL.load(
+        "fx-krea2-turbo-quantfunc-int4.safetensors", "krea2-turbo-int4",
+        step_cache=0.05, block_cache=0.04,
+    )[0].model
+    _krea_ro = _krea_cached.residency_opts()
+    _qi21_cached = QiL.load(
+        "fx-qwen-image-2.1-quantfunc-int4.safetensors", "qwen-image-2.1-int4",
+        step_cache=0.06, block_cache=0.03,
+    )[0].model
+    _qi21_ro = _qi21_cached.residency_opts()
+    _ideo_stub = qid46.QFIdeogram46Model.__new__(qid46.QFIdeogram46Model)
+    _ideo_stub._qf = types.SimpleNamespace(current_session=None)
+    _ideo_stub._run_has_refs = False
+    _ideo_stub._run_batch = 1
+    _ideo_stub._run_single_cond_group = True
+    _ideo_mm = qfn._apply_common_loader_dials(
+        types.SimpleNamespace(model=_ideo_stub), "auto", False, None, "off",
+        None, None, None, None, None, None, None, None, refs_speedup=False,
+    )
+    qfn._arm_session_caches(_ideo_mm, 0.05, 0.04)
+    _ideo_ro = _ideo_stub.residency_opts()
+    _bad_cache_vals = (-0.1, 1.5, float("nan"), float("inf"), True)
+    _val_refused = all(
+        KreaL.VALIDATE_INPUTS(step_cache=bv) is not True and KreaL.VALIDATE_INPUTS(block_cache=bv) is not True
+        for bv in _bad_cache_vals
+    )
+    _load_refused = True
+    for bv in _bad_cache_vals:
+        for kw in ({"step_cache": bv}, {"block_cache": bv}):
+            try:
+                KreaL.load("fx-krea2-turbo-quantfunc-int4.safetensors", "krea2-turbo-int4", **kw)
+                _load_refused = False
+            except ValueError:
+                pass
+    check("C01/C03 image loaders wire step_cache & block_cache, preserve Ideogram46 auto->fp16, and reject invalid cache thresholds",
+          _krea_ro.get("step_cache_thresh") == 0.05 and _krea_ro.get("block_cache_thresh") == 0.04
+          and _qi21_ro.get("step_cache_thresh") == 0.06 and _qi21_ro.get("block_cache_thresh") == 0.03
+          and _ideo_ro.get("attention_backend") == "fp16"
+          and _ideo_ro.get("step_cache_thresh") == 0.05 and _ideo_ro.get("block_cache_thresh") == 0.04
+          and _ideo_ro.get("cat_keep_ratio") == 0.85
+          and KreaL.VALIDATE_INPUTS(step_cache=0.05, block_cache=0.04) is True
+          and _val_refused and _load_refused,
+          f"krea={_krea_ro} qi21={_qi21_ro} ideo={_ideo_ro} val={_val_refused} load={_load_refused}")
 
     shutil.rmtree(tmp, ignore_errors=True)
     print("LOADER_DISPATCH:", "PASS" if bad == 0 else f"FAIL ({bad} wrong)")

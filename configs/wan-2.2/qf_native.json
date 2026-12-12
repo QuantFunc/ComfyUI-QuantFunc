@@ -1,0 +1,90 @@
+{
+  "family": "wan",
+  "display": "Wan 2.2 (A14B T2V/I2V & TI2V-5B)",
+  "notes": "Wan 2.2 video diffusion transformer (A14B T2V/I2V High/Low experts and TI2V-5B); Wan 2.1 checkpoints are unsupported and rejected fail-closed.",
+  "require_header_check": true,
+  "allowed_geometries": [
+    {
+      "variant": "a14b_t2v",
+      "dim": 5120,
+      "in_dim": 16,
+      "out_dim": 16,
+      "ffn_dim": 13824,
+      "num_layers": 40
+    },
+    {
+      "variant": "a14b_i2v",
+      "dim": 5120,
+      "in_dim": 36,
+      "out_dim": 16,
+      "ffn_dim": 13824,
+      "num_layers": 40
+    },
+    {
+      "variant": "ti2v_5b",
+      "dim": 3072,
+      "in_dim": 48,
+      "out_dim": 48,
+      "ffn_dim": 14336,
+      "num_layers": 30
+    }
+  ],
+  "concat_mask_channels": 4,
+  "rope_scale_min": 0.001,
+  "rope_scale_max": 1000.0,
+  "exclude_tensor_hints": [
+    "img_emb.",
+    ".k_img.",
+    ".v_img.",
+    ".norm_k_img.",
+    "condition_embedder.image_embedder.",
+    ".attn2.add_k_proj.",
+    ".attn2.add_v_proj.",
+    ".attn2.norm_added_k.",
+    "vace_",
+    "control_adapter.",
+    "casual_audio_encoder.",
+    "audio_proj.",
+    "face_adapter.",
+    "patch_embedding_pose.",
+    "patch_embedding_mask.",
+    "patch_embedding_global.",
+    "lq_proj_in.",
+    "ref_conv.",
+    "double_blocks.",
+    "single_blocks.",
+    "input_blocks.",
+    "middle_block.",
+    "output_blocks."
+  ],
+  "sampling_settings": {
+    "shift": 8.0
+  },
+  "file_hints": {
+    "transformer1": [
+      "*wan*2.2*convrot*",
+      "*wan*2.2*a8w4*",
+      "*wan*2.2*mixed*",
+      "*wan*2.2*nvfp4*",
+      "*wan2.2*quantfunc*",
+      "*wan_2.2*quantfunc*",
+      "*wan-2.2*quantfunc*",
+      "*wan22*convrot*",
+      "*wan22*a8w4*",
+      "*wan22*mixed*",
+      "*wan22*nvfp4*",
+      "*wan22*quantfunc*"
+    ]
+  },
+  "exclude_file_hints": [
+    "*vae*",
+    "*text_encoder*",
+    "*umt5*",
+    "*t5*",
+    "*clip*",
+    "*lora*",
+    "*vace*",
+    "*wan*2.1*",
+    "*wan21*"
+  ]
+}

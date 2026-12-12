@@ -1,9 +1,9 @@
 // Dynamic multi-reference input slots (1..16) for QuantFuncConditionSelect.
-// Keeps the node compact when idle (1 IMAGE + 1 MASK slot) and auto-grows
-// reference_pixels_2..16 / custom_keep_mask_2..16 as links are attached,
-// collapsing trailing empty slots via native atomic removeInput/addInput
-// without reordering linked slots or disturbing widget serialization.
-// Compatible with classic LiteGraph and Nodes 2.0 (@comfyorg/litegraph).
+// Keeps the node compact when idle (1 IMAGE + 1 MASK + 1 AUDIO + 1 audio MASK)
+// and auto-grows *_2..16 slots via a single descriptor table SLOT_GROUPS as
+// links are attached, collapsing trailing empty slots via native atomic
+// removeInput/addInput without reordering linked slots or disturbing widget
+// serialization. Compatible with classic LiteGraph and Nodes 2.0 (@comfyorg/litegraph).
 import { app } from "../../scripts/app.js";
 
 export const TARGET_NODE = "QuantFuncConditionSelect";
@@ -11,17 +11,24 @@ export const MAX_REF_SLOTS = 16;
 const INPUT_SLOT_TYPE = 1;
 const OPTIONAL_SLOT_SHAPE = 7;
 
-export const PIXEL_SLOTS = Array.from(
-  { length: MAX_REF_SLOTS },
-  (_, i) => (i === 0 ? "reference_pixels" : `reference_pixels_${i + 1}`)
-);
-export const MASK_SLOTS = Array.from(
-  { length: MAX_REF_SLOTS },
-  (_, i) => (i === 0 ? "custom_keep_mask" : `custom_keep_mask_${i + 1}`)
-);
+function makeSlotNames(baseName) {
+  return Array.from(
+    { length: MAX_REF_SLOTS },
+    (_, i) => (i === 0 ? baseName : `${baseName}_${i + 1}`)
+  );
+}
 
-const PIXEL_INDEX = new Map(PIXEL_SLOTS.map((name, idx) => [name, idx]));
-const MASK_INDEX = new Map(MASK_SLOTS.map((name, idx) => [name, idx]));
+export const PIXEL_SLOTS = makeSlotNames("reference_pixels");
+export const MASK_SLOTS = makeSlotNames("custom_keep_mask");
+export const AUDIO_SLOTS = makeSlotNames("reference_audio");
+export const AUDIO_MASK_SLOTS = makeSlotNames("custom_audio_keep_mask");
+
+export const SLOT_GROUPS = [
+  { key: "reference_pixels", type: "IMAGE", slots: PIXEL_SLOTS, index: new Map(PIXEL_SLOTS.map((name, idx) => [name, idx])) },
+  { key: "custom_keep_mask", type: "MASK", slots: MASK_SLOTS, index: new Map(MASK_SLOTS.map((name, idx) => [name, idx])) },
+  { key: "reference_audio", type: "AUDIO", slots: AUDIO_SLOTS, index: new Map(AUDIO_SLOTS.map((name, idx) => [name, idx])) },
+  { key: "custom_audio_keep_mask", type: "MASK", slots: AUDIO_MASK_SLOTS, index: new Map(AUDIO_MASK_SLOTS.map((name, idx) => [name, idx])) },
+];
 
 const SYNCING = new WeakSet();
 const PENDING = new WeakSet();
@@ -64,29 +71,35 @@ export function syncDynamicSlots(node) {
   if (SYNCING.has(node)) return false;
   SYNCING.add(node);
   try {
-    const pxConnected = [];
-    const mskConnected = [];
+    const connectedByGroup = SLOT_GROUPS.map(() => []);
     for (let i = 0; i < node.inputs.length; i += 1) {
       const inp = node.inputs[i];
-      if (!inp || inp.widget != null) continue;
-      if (PIXEL_INDEX.has(inp.name) && isInputSlotConnected(node, i)) {
-        pxConnected.push(PIXEL_INDEX.get(inp.name));
-      } else if (MASK_INDEX.has(inp.name) && isInputSlotConnected(node, i)) {
-        mskConnected.push(MASK_INDEX.get(inp.name));
+      if (!inp || inp.widget != null || !isInputSlotConnected(node, i)) continue;
+      for (let g = 0; g < SLOT_GROUPS.length; g += 1) {
+        const idx = SLOT_GROUPS[g].index.get(inp.name);
+        if (idx !== undefined) {
+          connectedByGroup[g].push(idx);
+          break;
+        }
       }
     }
 
-    const pxDesired = computeVisibleCount(pxConnected, MAX_REF_SLOTS);
-    const mskDesired = computeVisibleCount(mskConnected, MAX_REF_SLOTS);
+    const desiredByGroup = connectedByGroup.map((idxs) => computeVisibleCount(idxs, MAX_REF_SLOTS));
     let changed = false;
 
     // Step 1: Atomically remove excess unlinked dynamic slots from highest index downward.
     for (let i = node.inputs.length - 1; i >= 0; i -= 1) {
       const inp = node.inputs[i];
       if (!inp || inp.widget != null || isInputSlotConnected(node, i)) continue;
-      const dropPixel = PIXEL_INDEX.has(inp.name) && PIXEL_INDEX.get(inp.name) >= pxDesired;
-      const dropMask = MASK_INDEX.has(inp.name) && MASK_INDEX.get(inp.name) >= mskDesired;
-      if (dropPixel || dropMask) {
+      let shouldDrop = false;
+      for (let g = 0; g < SLOT_GROUPS.length; g += 1) {
+        const idx = SLOT_GROUPS[g].index.get(inp.name);
+        if (idx !== undefined) {
+          shouldDrop = idx >= desiredByGroup[g];
+          break;
+        }
+      }
+      if (shouldDrop) {
         node.removeInput(i);
         changed = true;
       }
@@ -96,20 +109,16 @@ export function syncDynamicSlots(node) {
     const existingNames = new Set(
       node.inputs.filter((s) => s && s.widget == null).map((s) => s.name)
     );
-    for (let idx = 0; idx < pxDesired; idx += 1) {
-      const name = PIXEL_SLOTS[idx];
-      if (!existingNames.has(name)) {
-        addOptionalInput(node, name, "IMAGE");
-        existingNames.add(name);
-        changed = true;
-      }
-    }
-    for (let idx = 0; idx < mskDesired; idx += 1) {
-      const name = MASK_SLOTS[idx];
-      if (!existingNames.has(name)) {
-        addOptionalInput(node, name, "MASK");
-        existingNames.add(name);
-        changed = true;
+    for (let g = 0; g < SLOT_GROUPS.length; g += 1) {
+      const group = SLOT_GROUPS[g];
+      const desired = desiredByGroup[g];
+      for (let idx = 0; idx < desired; idx += 1) {
+        const name = group.slots[idx];
+        if (!existingNames.has(name)) {
+          addOptionalInput(node, name, group.type);
+          existingNames.add(name);
+          changed = true;
+        }
       }
     }
 

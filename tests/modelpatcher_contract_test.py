@@ -3475,6 +3475,128 @@ class ModelPatcherContract(unittest.TestCase):
             p_vae._VAE_CONSUMERS.clear()
             p_vae._VAE_CONSUMERS.update(saved_vae_cons)
 
+    def test_c01_all_10_image_patchers_emit_step_and_block_cache_thresh_and_m9a(self):
+        import importlib
+        import inspect
+        import textwrap
+
+        specs = (
+            ("qf_krea2_modelpatcher", "QFKrea2Model", 0.80),
+            ("qf_qwenimage21_modelpatcher", "QFQwenImage21Model", 0.85),
+            ("qf_h3_image_modelpatcher", "QFH3ImageModel", 0.85),
+            ("qf_moss_modelpatcher", "QFMossImageModel", 0.85),
+            ("qf_qwen_image_modelpatcher", "QFQwenImageModel", 0.85),
+            ("qf_flux2_modelpatcher", "QFFlux2Model", 0.85),
+            ("qf_flux3_modelpatcher", "QFFlux3Model", 0.85),
+            ("qf_zimage_modelpatcher", "QFZImageModel", 0.85),
+            ("qf_fibo2_modelpatcher", "QFFibo2Model", 0.85),
+            ("qf_ideogram46_modelpatcher", "QFIdeogram46Model", 0.85),
+        )
+
+        def _make_stub_img(mod, cls_name):
+            cls = getattr(mod, cls_name)
+            m = cls.__new__(cls)
+            m._qf = types.SimpleNamespace(current_session=None, lib=None)
+            m.latent_format = types.SimpleNamespace(spacial_downscale_ratio=8)
+            m._max_ctx_seq = 8
+            m._num_steps = 4
+            m._step_i = 0
+            m._sess_denoise = 0
+            m._ctx_key_assigner = types.SimpleNamespace(_uuid_to_key={})
+            m._run_has_refs = False
+            m._run_batch = 1
+            m._run_single_cond_group = True
+            m._run_ref_latents_method = None
+            m._run_additional_t_cond = None
+            m._run_guidance = None
+            m._run_rope_options = None
+            m._ctx_biases_by_key = {}
+            m._ctx_bias_digests = {}
+            m._bound_bias_digests = {}
+            m._bound_additional_t_cond = None
+            m._begin_ref_latents = None
+            m._sample_sigmas = [1.0, 0.5, 0.0]
+            m._flow_map = False
+            m._bound_payload = {}
+            m._bound_ref_count = 0
+            m._kf_keep = []
+            m._min_engine_version = None
+            m._sess_max_ctx_seq = 0
+            m.set_attn_backend("auto")
+            m.set_video_enhance(False)
+            return m
+
+        x = torch.zeros((1, 16, 4, 4), dtype=torch.bfloat16)
+        ctx = torch.zeros((1, 8, 16), dtype=torch.bfloat16)
+
+        for mod_name, cls_name, exp_ratio in specs:
+            with self.subTest(patcher=cls_name):
+                mod = importlib.import_module(f"qf_modelpatcher_contract.{mod_name}")
+                m = _make_stub_img(mod, cls_name)
+                captured = []
+
+                def _fake_open(_tag, _dims, _dtype, _w, _h, opts, **_kw):
+                    captured.append(dict(opts))
+                    return ctypes.c_void_p(0x5555)
+
+                m._open_native_session = _fake_open
+                m._cond_select_session_opts = lambda: {}
+                m._effective_cond_select_options = lambda: None
+                if cls_name == "QFFibo2Model":
+                    with mock.patch.object(mod, "_assert_fibo2_engine_version", lambda *_a, **_k: None):
+                        m.set_step_cache(0.05)
+                        m.set_block_cache(0.04)
+                        m._begin(x, ctx)
+                        m.set_step_cache(0.0)
+                        m.set_block_cache(0.0)
+                        m._begin(x, ctx)
+                else:
+                    m.set_step_cache(0.05)
+                    m.set_block_cache(0.04)
+                    m._begin(x, ctx)
+                    m.set_step_cache(0.0)
+                    m.set_block_cache(0.0)
+                    m._begin(x, ctx)
+
+                self.assertEqual(len(captured), 2)
+                self.assertEqual(captured[0].get("step_cache_thresh"), 0.05)
+                self.assertEqual(captured[0].get("block_cache_thresh"), 0.04)
+                ratio_keys = [
+                    k for k, v in captured[0].items()
+                    if isinstance(v, float) and k not in ("step_cache_thresh", "block_cache_thresh")
+                ]
+                self.assertEqual(len(ratio_keys), 1)
+                self.assertEqual(captured[0][ratio_keys[0]], exp_ratio)
+                if cls_name == "QFIdeogram46Model":
+                    self.assertEqual(captured[0].get("attention_backend"), "fp16")
+                self.assertNotIn("step_cache_thresh", captured[1])
+                self.assertNotIn("block_cache_thresh", captured[1])
+
+        # Trust-boundary validation on set_step_cache / set_block_cache
+        m_val = _make_stub_img(importlib.import_module(f"qf_modelpatcher_contract.qf_krea2_modelpatcher"), "QFKrea2Model")
+        for bad_val in (-0.01, 1.01, float("nan"), float("inf"), True, False, None, "abc"):
+            with self.subTest(bad_cache=repr(bad_val)):
+                with self.assertRaises(ValueError):
+                    m_val.set_step_cache(bad_val)
+                with self.assertRaises(ValueError):
+                    m_val.set_block_cache(bad_val)
+
+        # Mutation M9a: reverting QFImageSessionModel._begin to call self.dial_opts() drops step_cache_thresh/block_cache_thresh
+        begin_src = textwrap.dedent(inspect.getsource(qfm.QFImageSessionModel._begin))
+        self.assertIn("dict(self.residency_opts())", begin_src)
+        mut_src = begin_src.replace("dict(self.residency_opts())", "dict(self.dial_opts())", 1)
+        ns = {}
+        exec(compile(mut_src, "<mut_m9a>", "exec"), qfm.__dict__, ns)
+        m_mut = _make_stub_img(importlib.import_module(f"qf_modelpatcher_contract.qf_krea2_modelpatcher"), "QFKrea2Model")
+        m_mut.set_step_cache(0.05)
+        m_mut.set_block_cache(0.04)
+        mut_opts = []
+        m_mut._open_native_session = lambda _t, _d, _dt, _w, _h, opts, **_k: (mut_opts.append(dict(opts)) or ctypes.c_void_p(0x6666))
+        m_mut._cond_select_session_opts = lambda: {}
+        ns["_begin"](m_mut, x, ctx)
+        self.assertNotIn("step_cache_thresh", mut_opts[0])
+        self.assertNotIn("block_cache_thresh", mut_opts[0])
+
 
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0]])

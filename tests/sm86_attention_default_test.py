@@ -124,14 +124,20 @@ def main():
     hits = bt.desc_hits(strings) + bt.term_hits(strings) + bt.mode_id_hits(strings)
     check(f"tooltip clean of banned terms (hits={hits})", not hits)
 
-    # All 4 loaders call _attn_backend_input() and validate attention_backend
+    # All 13 loaders call _attn_backend_input() and validate attention_backend
     tree = ast.parse(src)
-    loaders = ("QuantFuncLTXLoader", "QuantFuncKrea2Loader", "QuantFuncQwenImage21Loader", "QuantFuncH3Loader")
+    loaders = (
+        "QuantFuncLTXLoader", "QuantFuncKrea2Loader", "QuantFuncQwenImage21Loader",
+        "QuantFuncH3Loader", "QuantFuncH3ImageLoader", "QuantFuncMOSSImageLoader",
+        "QuantFuncFlux2Loader", "QuantFuncFlux3Loader", "QuantFuncQwenImageLoader",
+        "QuantFuncWan22Loader", "QuantFuncIdeogram46Loader", "QuantFuncZImageLoader",
+        "QuantFuncFibo2Loader",
+    )
     per = {c: 0 for c in loaders}
     for cls in [n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name in per]:
         per[cls.name] = sum(1 for n in ast.walk(cls) if isinstance(n, ast.Call)
                             and isinstance(n.func, ast.Name) and n.func.id == "_attn_backend_input")
-    check(f"all 4 loaders use _attn_backend_input() ({per})", all(v == 1 for v in per.values()))
+    check(f"all 13 loaders use _attn_backend_input() ({per})", all(v == 1 for v in per.values()))
 
     plugin, reason = _load_plugin()
     if plugin is None:

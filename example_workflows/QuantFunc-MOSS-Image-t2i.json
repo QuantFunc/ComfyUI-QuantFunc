@@ -20,10 +20,10 @@
       "outputs": [],
       "properties": {},
       "widgets_values": [
-        "## QuantFunc MOSS-Image (Text-to-Image / 文生图)\n\n### Usage (English)\n- **QuantFunc MOSS-Image Loader** replaces stock `Load Diffusion Model`: the QuantFunc engine runs the 42-layer transformer (`models/diffusion_models/moss_image_sft_int8_convrot.safetensors` or `moss_image_sft_W4A8.safetensors`); `CLIPLoader` (type `moss_image`, `models/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors`), `VAELoader` (`models/vae/flux2-vae.safetensors`), `EmptyFlux2LatentImage`, sampler and CFG stay stock ComfyUI.\n- Default settings: `1024x1024`, `20` steps, `CFG 3.0`, `res_multistep` / `simple`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, best speed/quality balance). Switch to `int8` for sharper typography and fine structure, or `fp16` for full-fidelity attention.\n- **`quality_enhance`**: OFF is faster; ON (enabled by default here) preserves the highest rendering fidelity without reloading the model.\n- **`sparse_attn`**: keep `off` (default) at 1K resolution; at higher resolutions you can switch `sparse_attn` to `balanced` for speedup.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc MOSS-Image Loader** 替换原生扩散模型加载器，引擎运行 42 层主干（将 `moss_image_sft_int8_convrot.safetensors` 或 `moss_image_sft_W4A8.safetensors` 放入 `models/diffusion_models`）；`CLIPLoader`（类型 `moss_image`，`qwen3.5_9b_w4a8_gptq.safetensors` 放入 `models/text_encoders`）、`VAELoader`（`flux2-vae.safetensors` 放入 `models/vae`）、`EmptyFlux2LatentImage` 与采样器均保持 ComfyUI 原生节点。\n- 默认参数：`1024x1024`、`20` 步、`CFG 3.0`、`res_multistep` / `simple`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`，速度与画质均衡）；需要更锐利的文字与细节可切换为 **`int8`**，追求最高参考精度可切换为 **`fp16`**。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以获得最佳细节品质，关闭可提速，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**；生成更高分辨率图像时可按需切换至 **`balanced`** 加速。"
+        "## QuantFunc MOSS-Image (Text-to-Image / 文生图)\n\n### Usage (English)\n- **QuantFunc MOSS-Image Loader** replaces stock `Load Diffusion Model`: the QuantFunc engine runs the 42-layer transformer (`models/diffusion_models/moss_image_sft_int8_convrot.safetensors` or `moss_image_sft_W4A8.safetensors`); `CLIPLoader` (type `moss_image`, `models/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors`), **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`, `models/vae/flux2-vae.safetensors`), `EmptyFlux2LatentImage`, sampler and CFG stay stock ComfyUI.\n- Default settings: `1024x1024`, `20` steps, `CFG 3.0`, `res_multistep` / `simple`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, best speed/quality balance). Switch to `int8` for sharper typography and fine structure, or `fp16` for full-fidelity attention.\n- **`quality_enhance`**: OFF is faster; ON (enabled by default here) preserves the highest rendering fidelity without reloading the model.\n- **`sparse_attn`**: keep `off` (default) at 1K resolution; at higher resolutions you can switch `sparse_attn` to `balanced` for speedup.\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n\n---\n\n### 用法说明（中文）\n- **QuantFunc MOSS-Image Loader** 替换原生扩散模型加载器，引擎运行 42 层主干（将 `moss_image_sft_int8_convrot.safetensors` 或 `moss_image_sft_W4A8.safetensors` 放入 `models/diffusion_models`）；`CLIPLoader`（类型 `moss_image`，`qwen3.5_9b_w4a8_gptq.safetensors` 放入 `models/text_encoders`）、**QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`，`flux2-vae.safetensors` 放入 `models/vae`）、`EmptyFlux2LatentImage` 与采样器均保持 ComfyUI 原生节点。\n- 默认参数：`1024x1024`、`20` 步、`CFG 3.0`、`res_multistep` / `simple`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`，速度与画质均衡）；需要更锐利的文字与细节可切换为 **`int8`**，追求最高参考精度可切换为 **`fp16`**。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以获得最佳细节品质，关闭可提速，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**；生成更高分辨率图像时可按需切换至 **`balanced`** 加速。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。"
       ],
       "widgets_values_named": {
-        "text": "## QuantFunc MOSS-Image (Text-to-Image / 文生图)\n\n### Usage (English)\n- **QuantFunc MOSS-Image Loader** replaces stock `Load Diffusion Model`: the QuantFunc engine runs the 42-layer transformer (`models/diffusion_models/moss_image_sft_int8_convrot.safetensors` or `moss_image_sft_W4A8.safetensors`); `CLIPLoader` (type `moss_image`, `models/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors`), `VAELoader` (`models/vae/flux2-vae.safetensors`), `EmptyFlux2LatentImage`, sampler and CFG stay stock ComfyUI.\n- Default settings: `1024x1024`, `20` steps, `CFG 3.0`, `res_multistep` / `simple`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, best speed/quality balance). Switch to `int8` for sharper typography and fine structure, or `fp16` for full-fidelity attention.\n- **`quality_enhance`**: OFF is faster; ON (enabled by default here) preserves the highest rendering fidelity without reloading the model.\n- **`sparse_attn`**: keep `off` (default) at 1K resolution; at higher resolutions you can switch `sparse_attn` to `balanced` for speedup.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc MOSS-Image Loader** 替换原生扩散模型加载器，引擎运行 42 层主干（将 `moss_image_sft_int8_convrot.safetensors` 或 `moss_image_sft_W4A8.safetensors` 放入 `models/diffusion_models`）；`CLIPLoader`（类型 `moss_image`，`qwen3.5_9b_w4a8_gptq.safetensors` 放入 `models/text_encoders`）、`VAELoader`（`flux2-vae.safetensors` 放入 `models/vae`）、`EmptyFlux2LatentImage` 与采样器均保持 ComfyUI 原生节点。\n- 默认参数：`1024x1024`、`20` 步、`CFG 3.0`、`res_multistep` / `simple`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`，速度与画质均衡）；需要更锐利的文字与细节可切换为 **`int8`**，追求最高参考精度可切换为 **`fp16`**。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以获得最佳细节品质，关闭可提速，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**；生成更高分辨率图像时可按需切换至 **`balanced`** 加速。"
+        "text": "## QuantFunc MOSS-Image (Text-to-Image / 文生图)\n\n### Usage (English)\n- **QuantFunc MOSS-Image Loader** replaces stock `Load Diffusion Model`: the QuantFunc engine runs the 42-layer transformer (`models/diffusion_models/moss_image_sft_int8_convrot.safetensors` or `moss_image_sft_W4A8.safetensors`); `CLIPLoader` (type `moss_image`, `models/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors`), **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`, `models/vae/flux2-vae.safetensors`), `EmptyFlux2LatentImage`, sampler and CFG stay stock ComfyUI.\n- Default settings: `1024x1024`, `20` steps, `CFG 3.0`, `res_multistep` / `simple`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, best speed/quality balance). Switch to `int8` for sharper typography and fine structure, or `fp16` for full-fidelity attention.\n- **`quality_enhance`**: OFF is faster; ON (enabled by default here) preserves the highest rendering fidelity without reloading the model.\n- **`sparse_attn`**: keep `off` (default) at 1K resolution; at higher resolutions you can switch `sparse_attn` to `balanced` for speedup.\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n\n---\n\n### 用法说明（中文）\n- **QuantFunc MOSS-Image Loader** 替换原生扩散模型加载器，引擎运行 42 层主干（将 `moss_image_sft_int8_convrot.safetensors` 或 `moss_image_sft_W4A8.safetensors` 放入 `models/diffusion_models`）；`CLIPLoader`（类型 `moss_image`，`qwen3.5_9b_w4a8_gptq.safetensors` 放入 `models/text_encoders`）、**QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`，`flux2-vae.safetensors` 放入 `models/vae`）、`EmptyFlux2LatentImage` 与采样器均保持 ComfyUI 原生节点。\n- 默认参数：`1024x1024`、`20` 步、`CFG 3.0`、`res_multistep` / `simple`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`，速度与画质均衡）；需要更锐利的文字与细节可切换为 **`int8`**，追求最高参考精度可切换为 **`fp16`**。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以获得最佳细节品质，关闭可提速，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**；生成更高分辨率图像时可按需切换至 **`balanced`** 加速。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。"
       }
     },
     {
@@ -52,7 +52,7 @@
         }
       ],
       "properties": {
-        "qf_layout": 6,
+        "qf_layout": 7,
         "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncMOSSImageLoader",
         "models": [
@@ -68,6 +68,8 @@
         "moss-image",
         "auto",
         "off",
+        0.0,
+        0.0,
         true,
         false,
         false
@@ -117,14 +119,14 @@
     },
     {
       "id": 4,
-      "type": "VAELoader",
+      "type": "QuantFuncFastVAE",
       "pos": [
         120,
         500
       ],
       "size": [
         400,
-        60
+        58
       ],
       "flags": {},
       "order": 3,
@@ -141,7 +143,7 @@
         }
       ],
       "properties": {
-        "Node name for S&R": "VAELoader",
+        "Node name for S&R": "QuantFuncFastVAE",
         "models": [
           {
             "name": "flux2-vae.safetensors",
@@ -152,7 +154,10 @@
       },
       "widgets_values": [
         "flux2-vae.safetensors"
-      ]
+      ],
+      "widgets_values_named": {
+        "vae_name": "flux2-vae.safetensors"
+      }
     },
     {
       "id": 5,

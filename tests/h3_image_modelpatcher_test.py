@@ -574,6 +574,74 @@ class H3ImageModelPatcherTest(unittest.TestCase):
                 [{"cross_attn": torch.randn((1, 10, 5120), dtype=torch.bfloat16), "model_conds": {}, "uuid": "b2"}],
                 x_b2, torch.device("cpu"), "positive")
 
+    def test_u21_universal_accel_quality_guard_and_session_caches(self):
+        x = torch.ones((1, 24, 1, 64, 64), dtype=torch.float32)
+        ctx = torch.randn((1, 10, 5120), dtype=torch.bfloat16)
+        ref_img = torch.randn((1, 24, 1, 32, 32), dtype=torch.bfloat16)
+        sigmas = [1.0, 0.5, 0.0]
+
+        def _session_ratio(opts):
+            keys = [k for k, v in opts.items() if isinstance(v, float) and k not in ("step_cache_thresh", "block_cache_thresh")]
+            self.assertEqual(len(keys), 1)
+            return opts[keys[0]]
+
+        # 1) T2I B=1 single-cond with quality_enhance=False -> 0.85 + cache thresholds emitted
+        m_t2i, e_t2i = self._build_model()
+        m_t2i.diffusion_model = None
+        m_t2i.set_video_enhance(False)
+        m_t2i.set_step_cache(0.05)
+        m_t2i.set_block_cache(0.04)
+        c_t2i = m_t2i.extra_conds(noise=x, cross_attn=ctx)
+        m_t2i._apply_model(
+            x, torch.tensor([1.0]), c_crossattn=c_t2i["c_crossattn"].cond,
+            minimax_payload=c_t2i["minimax_payload"].cond,
+            transformer_options={"sample_sigmas": sigmas, "uuids": ["t1"]},
+        )
+        opts_t2i = [d for k, d in e_t2i.lib.events if k == "begin"][-1]["options"]
+        self.assertEqual(_session_ratio(opts_t2i), 0.85)
+        self.assertEqual(opts_t2i["step_cache_thresh"], 0.05)
+        self.assertEqual(opts_t2i["block_cache_thresh"], 0.04)
+
+        # 2) Edit via minimax_payload["refs"] with quality_enhance=False -> 1.0 + cache thresholds emitted
+        m_edit, e_edit = self._build_model()
+        m_edit.diffusion_model = None
+        m_edit.set_video_enhance(False)
+        m_edit.set_step_cache(0.05)
+        m_edit.set_block_cache(0.04)
+        m_edit._apply_model(
+            x, torch.tensor([1.0]), c_crossattn=ctx,
+            minimax_payload={"refs": [{"kind": "image", "latent": ref_img}]},
+            transformer_options={"sample_sigmas": sigmas, "uuids": ["e1"]},
+        )
+        opts_edit = [d for k, d in e_edit.lib.events if k == "begin"][-1]["options"]
+        self.assertEqual(_session_ratio(opts_edit), 1.0)
+        self.assertEqual(opts_edit["step_cache_thresh"], 0.05)
+        self.assertEqual(opts_edit["block_cache_thresh"], 0.04)
+
+        # 3) Multi-cond (cond_or_uncond=[0, 1]) with quality_enhance=False -> 1.0
+        m_cfg, e_cfg = self._build_model()
+        m_cfg.diffusion_model = None
+        m_cfg.set_video_enhance(False)
+        m_cfg._apply_model(
+            x, torch.tensor([1.0]), c_crossattn=ctx,
+            minimax_payload={},
+            transformer_options={"sample_sigmas": sigmas, "cond_or_uncond": [0, 1], "uuids": ["p", "n"]},
+        )
+        opts_cfg = [d for k, d in e_cfg.lib.events if k == "begin"][-1]["options"]
+        self.assertEqual(_session_ratio(opts_cfg), 1.0)
+
+        # 4) quality_enhance=True T2I -> 1.0
+        m_qe, e_qe = self._build_model()
+        m_qe.diffusion_model = None
+        m_qe.set_video_enhance(True)
+        m_qe._apply_model(
+            x, torch.tensor([1.0]), c_crossattn=ctx,
+            minimax_payload={},
+            transformer_options={"sample_sigmas": sigmas, "uuids": ["q1"]},
+        )
+        opts_qe = [d for k, d in e_qe.lib.events if k == "begin"][-1]["options"]
+        self.assertEqual(_session_ratio(opts_qe), 1.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

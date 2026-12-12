@@ -5,8 +5,8 @@ loader adapts to: diffusers / PEFT canonical (``<module>.lora_A.weight`` /
 
 Why one format: the QuantFunc engine binds a diffusers-form key to ANY
 1:1-named transformer module with zero per-family tables (its generic
-module-probe). So a converted LoRA loads directly into the Krea-2 / LTX-2 /
-MiniMax-H3 native loaders — one tool, every family, no engine change.
+module-probe). So a converted LoRA loads directly into all 13 QuantFunc
+native loaders — one tool, every family, no engine change.
 
 What it accepts (auto-detected):
   * diffusers / PEFT  — already canonical; normalized (down/up -> A/B) + copied
@@ -27,7 +27,7 @@ any OTHER key this tool cannot map is refused, never dropped.
 """
 import json, struct, sys, argparse, os, re
 
-# ---- multi-token diffusers MODULE names (union across Krea-2 / LTX-2 / H3) ----
+# ---- multi-token diffusers MODULE names (union across all 13 QuantFunc families) ----
 # ONLY names whose INTERNAL underscore must survive kohya's dot->underscore
 # flattening need listing. Single-token names (blocks, attn, ff, norm, proj,
 # gate, up, down, …) naturally become correct dotted segments and need nothing.
@@ -35,17 +35,29 @@ _PROTECTED = sorted({
     # block groups
     "single_transformer_blocks", "transformer_blocks", "layerwise_blocks",
     "refiner_blocks", "token_refiner", "text_fusion",
+    "double_blocks", "single_blocks", "content_mode_blocks", "txt_mode_blocks",
+    "noise_refiner", "context_refiner",
     # attention modules (incl. the LTX-2 AV towers — from REAL LoRA corpora)
     "self_attn", "cross_attn", "audio_attn1", "audio_attn2",
     "audio_to_video_attn", "video_to_audio_attn", "audio_ff",
-    "to_gate_logits", "to_gate", "to_out", "to_q", "to_k", "to_v",
+    "img_attn", "txt_attn",
+    "to_gate_logits", "to_gate", "to_out_0", "to_out", "to_qkv_mlp_proj",
+    "to_qkv", "to_q", "to_k", "to_v", "qkv_proj", "out_proj",
     "add_q_proj", "add_k_proj", "add_v_proj", "to_add_out",
     "add_q", "add_k", "add_v",
     # ffn / embeds / singles
-    "feed_forward", "time_mod_proj", "time_embed", "final_layer",
+    "feed_forward", "ff_context", "gate_up", "gate_proj", "up_proj", "down_proj",
+    "time_mod_proj", "time_embed", "time_embedding", "time_projection",
+    "text_embedding", "patch_embedding", "final_layer",
+    "double_stream_modulation_img", "double_stream_modulation_txt",
+    "single_stream_modulations", "single_stream_modulation", "adaLN_modulation",
     "audio_patch_proj", "audio_proj_in", "audio_time_embed",
     "norm_out", "proj_out", "proj_in", "img_mlp", "txt_mlp", "img_mod",
-    "txt_mod", "img_in", "txt_in", "linear_1", "linear_2",
+    "txt_mod", "img_in", "txt_in", "txt_norm", "linear_in", "linear_out",
+    "linear_1", "linear_2", "guidance_in", "time_guidance_embed", "guidance_embedder",
+    "ref_latent_proj", "reference_latent_indicator", "embed_image_indicator",
+    "input_proj", "llm_cond_proj", "cap_embedder", "t_embedder", "x_embedder",
+    "latent_queries",
     "norm_q", "norm_k", "norm1", "norm2",
     # LTX-2 model-level compounds (REAL 22b LoRA corpus)
     "av_ca_a2v_gate_adaln_single", "av_ca_v2a_gate_adaln_single",

@@ -14,6 +14,7 @@ import struct
 
 _MAX_SAFETENSORS_HEADER_BYTES = 128 * 1024 * 1024
 _MAX_COMFY_QUANT_PAYLOAD_BYTES = 16384
+_SUPPORTED_CONVROT_GROUPSIZE = 256
 
 _STRIP_CKPT_PREFIXES = (
     "model.diffusion_model.",
@@ -46,6 +47,32 @@ _LORA_KEY_PREFIXES = (
     "lora_up.",
 )
 _LORA_KEY_SUBSTRS = (".lora_a.", ".lora_b.", ".lora_down.", ".lora_up.", ".hada_", ".lokr_", ".oft_", ".boft_")
+_UNCONDITIONAL_LEGACY_PREFIXES = (
+    "input_blocks.",
+    "middle_block.",
+    "output_blocks.",
+)
+_WAN21_EXCLUDED_HINTS = (
+    "img_emb.",
+    ".k_img.",
+    ".v_img.",
+    ".norm_k_img.",
+    "condition_embedder.image_embedder.",
+    ".attn2.add_k_proj.",
+    ".attn2.add_v_proj.",
+    ".attn2.norm_added_k.",
+    "vace_blocks.",
+    "vace_",
+    "control_adapter.",
+    "casual_audio_encoder.",
+    "audio_proj.",
+    "face_adapter.",
+    "patch_embedding_pose.",
+    "patch_embedding_mask.",
+    "patch_embedding_global.",
+    "lq_proj_in.",
+    "ref_conv.",
+)
 _LEGACY_KEY_SUBSTRS = (".txt_mlp.", ".to_add_out.", ".img_mod.", ".txt_mod.")
 _LEGACY_KEY_PREFIXES = (
     "double_blocks.",
@@ -56,11 +83,33 @@ _LEGACY_KEY_PREFIXES = (
     "middle_block.",
     "output_blocks.",
 )
+_WAN22_DIMS_CACHE = None
 
 
-def name_matches_hints(path, patterns):
-    """True when basename(path) matches one of `patterns` (fnmatch, case-insensitive)."""
+def _wan22_allowed_dims():
+    global _WAN22_DIMS_CACHE
+    if _WAN22_DIMS_CACHE is not None:
+        return _WAN22_DIMS_CACHE
+    mf_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "configs", "wan-2.2", "qf_native.json")
+    try:
+        with open(mf_path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        dims = frozenset(
+            int(g["dim"])
+            for g in (doc.get("allowed_geometries") or ())
+            if isinstance(g, dict) and isinstance(g.get("dim"), int)
+        )
+    except (OSError, ValueError, TypeError, KeyError):
+        dims = frozenset()
+    _WAN22_DIMS_CACHE = dims
+    return dims
+
+
+def name_matches_hints(path, patterns, exclude=()):
+    """True when basename(path) matches one of `patterns` and none of `exclude` (fnmatch, case-insensitive)."""
     base = os.path.basename(path).lower()
+    if exclude and any(fnmatch.fnmatch(base, str(e).lower()) for e in exclude):
+        return False
     return any(fnmatch.fnmatch(base, str(p).lower()) for p in patterns)
 
 
@@ -141,9 +190,15 @@ def _validate_quant_entry(obj, source):
         ld = obj.get("linear_dtype")
         if ld is not None and ld != "" and ld not in _SUPPORTED_CONVROT_LINEAR_DTYPES:
             raise ValueError(f"unsupported linear_dtype {ld!r} in {source}")
+    if obj.get("convrot") is True and "convrot_groupsize" in obj:
+        gs = obj["convrot_groupsize"]
+        if type(gs) is not int or gs != _SUPPORTED_CONVROT_GROUPSIZE:
+            raise ValueError(
+                f"unsupported convrot_groupsize {gs!r} in {source} (expected {_SUPPORTED_CONVROT_GROUPSIZE})"
+            )
 
 
-def detect_family_from_keys(stripped_keys):
+def detect_family_from_keys(stripped_keys, *, tensor_shapes=None):
     """Identify target QuantFunc transformer family from stripped tensor keys, or None if foreign/unknown."""
     keys = set(stripped_keys)
     if not keys:
@@ -163,10 +218,154 @@ def detect_family_from_keys(stripped_keys):
     def has_substr(sub):
         return any(sub in k for k in keys)
 
-    if any(has_substr(s) for s in _LEGACY_KEY_SUBSTRS) or any(has_prefix(p) for p in _LEGACY_KEY_PREFIXES):
+    # Stage 0: Unconditional hard rejections (Legacy UNet, Wan 2.1 CLIP/VACE, Ideogram 4.0, Lumina-2.0, FLUX.1)
+    if any(has_prefix(p) for p in _UNCONDITIONAL_LEGACY_PREFIXES):
         raise ValueError("legacy or non-QuantFunc model architecture detected")
 
-    # 1. LTX-2.5 (audio+video DiT: requires LTX-2.5 audio keys alongside transformer blocks)
+    if any(has_substr(h) for h in _WAN21_EXCLUDED_HINTS):
+        raise ValueError("legacy or unsupported Wan 2.1 / extension checkpoint architecture detected")
+
+    if has_prefix("input_proj.") and has_prefix("llm_cond_proj.") and not (
+        has_prefix("ref_latent_proj.") and has_prefix("reference_latent_indicator.")
+    ):
+        raise ValueError("unsupported Ideogram 4.0 checkpoint architecture detected (only Ideogram 4.6 dev is supported)")
+
+    if (
+        has_exact("dec_net.cond_embed.weight")
+        or has_exact("clip_text_pooled_proj.0.weight")
+        or has_substr("__ming_image__")
+    ):
+        raise ValueError("unsupported Lumina/PixelSpace/NewBie/MingImage variant detected")
+
+    # Qwen-Image family MUST run BEFORE the Stage 0 FLUX.1 `time_text_embed.` probe because
+    # real Diffusers Qwen-Image (60L) and Qwen-Image-2.1 checkpoints legitimately carry
+    # `time_text_embed.timestep_embedder.*` and `time_text_embed.addition_t_embedding.*`.
+    # Guard strictly against FLUX-exclusive keys so FLUX.1/2/3 & mixed FLUX layouts still
+    # route deterministically to the FLUX.1 fail-closed rejection and FLUX.2/3 probes.
+    has_flux_exclusive_block = (
+        has_prefix("double_blocks.")
+        or has_prefix("single_blocks.")
+        or has_prefix("single_transformer_blocks.")
+        or has_prefix("double_stream_modulation_img.")
+        or has_prefix("double_stream_modulation_txt.")
+        or has_prefix("single_stream_modulation.")
+        or has_prefix("content_mode_blocks.")
+        or has_prefix("vector_in.")
+        or has_substr(".norm1.linear.")
+    )
+    if not has_flux_exclusive_block:
+        # Qwen-Image-2.1 (single-stream MMDiT)
+        if has_prefix("txt_in.text_norm.") and (
+            has_prefix("modulation.1.") or has_prefix("transformer_blocks.0.img_mlp.gate_up.")
+        ):
+            return "qwenimage21"
+        # Qwen-Image / Qwen-Image-Edit (60L dual-stream MMDiT; distinct from Qwen-Image-2.1)
+        if (
+            has_prefix("img_in.")
+            and has_prefix("txt_norm.")
+            and has_prefix("txt_in.")
+            and (
+                has_substr(".img_mod.")
+                or has_substr(".txt_mod.")
+                or has_substr(".attn.add_q_proj.")
+                or has_prefix("transformer_blocks.0.img_mod.")
+            )
+            and not (has_prefix("txt_in.text_norm.") or has_prefix("modulation.1."))
+        ):
+            return "qwen-image"
+
+    has_flux2_anchors = (
+        (has_prefix("double_stream_modulation_img.lin.") or has_prefix("double_stream_modulation_img.linear."))
+        and (has_prefix("double_stream_modulation_txt.lin.") or has_prefix("double_stream_modulation_txt.linear."))
+        and (has_prefix("single_stream_modulation.lin.") or has_prefix("single_stream_modulation.linear."))
+    )
+    if (
+        has_prefix("vector_in.")
+        or has_prefix("single_blocks.0.modulation.")
+        or (has_prefix("double_blocks.") and (has_substr(".img_mod.") or has_substr(".txt_mod.")))
+        or has_prefix("transformer_blocks.0.norm1.linear.")
+        or has_prefix("single_transformer_blocks.0.norm.linear.")
+        or has_prefix("time_text_embed.")
+    ) and not has_flux2_anchors:
+        raise ValueError("legacy FLUX.1 or non-QuantFunc model architecture detected")
+
+    # Stage 1: v0.0.27 7 new families in strict priority order
+    # 1a. FLUX.3 Image (3-anchor conjunction; checked before FLUX.2)
+    if (
+        has_prefix("content_mode_blocks.image.0.")
+        and has_prefix("txt_mode_blocks.0.")
+        and has_prefix("single_stream_modulations.txt.")
+        and not has_prefix("double_stream_modulation_img.")
+    ):
+        return "flux3"
+
+    # 1b. FLUX.2 (Klein 4B/9B & Dev 32B; 3-anchor conjunction; allows Diffusers .to_add_out.)
+    if has_flux2_anchors and not (
+        has_prefix("vector_in.")
+        or has_substr(".img_mod.")
+        or has_substr(".txt_mod.")
+        or has_prefix("single_blocks.0.modulation.")
+        or has_prefix("transformer_blocks.0.norm1.linear.")
+        or has_prefix("single_transformer_blocks.0.norm.linear.")
+        or has_prefix("time_text_embed.")
+    ):
+        return "flux2"
+
+    # 1c. FIBO 2.0 (Dev & Edit-Turbo)
+    if (
+        has_exact("perceiver.latent_queries")
+        and (has_prefix("layers.0.attention.qkv.") or has_prefix("layers.0.attention.to_q."))
+        and has_prefix("final_layer.linear.")
+        and not (
+            has_prefix("cap_embedder.")
+            or has_exact("cap_pad_token")
+            or has_exact("x_pad_token")
+            or has_prefix("context_refiner.")
+            or has_prefix("shared_block_modulation.")
+            or has_prefix("video_head_modulation.")
+        )
+    ):
+        return "fibo2"
+
+    # 1d. Ideogram 4.6 dev (4-key conjunction)
+    if (
+        has_exact("ref_latent_proj.weight")
+        and has_exact("reference_latent_indicator.weight")
+        and has_exact("embed_image_indicator.weight")
+        and has_exact("input_proj.weight")
+    ):
+        return "ideogram46"
+
+    # 1e. Z-Image (Turbo / Base / Omni; excludes Lumina-2.0 lacking refiners)
+    if has_exact("cap_pad_token") and has_exact("x_pad_token"):
+        if (
+            has_prefix("noise_refiner.0.")
+            and has_prefix("context_refiner.0.")
+            and (has_prefix("layers.0.attention.qkv.") or has_prefix("layers.0.attention.to_q."))
+        ):
+            return "zimage"
+        raise ValueError("unsupported Lumina-2.0 / non-Z-Image checkpoint architecture detected")
+
+    # 1f. Wan 2.2 (A14B T2V/I2V & TI2V-5B; excludes Wan 2.1; Qwen-Image handled before Stage 0 FLUX.1 probe)
+    if (has_exact("head.modulation") or has_exact("scale_shift_table")) and (
+        has_prefix("blocks.0.self_attn.") or has_prefix("blocks.0.attn1.")
+    ):
+        if isinstance(tensor_shapes, dict):
+            allowed_dims = _wan22_allowed_dims()
+            if allowed_dims:
+                for dim_key in ("patch_embedding.weight", "blocks.0.self_attn.q.weight", "blocks.0.attn1.to_q.weight"):
+                    dim_shape = tensor_shapes.get(dim_key)
+                    if isinstance(dim_shape, (list, tuple)) and dim_shape:
+                        if int(dim_shape[0]) not in allowed_dims:
+                            raise ValueError(
+                                f"legacy or unsupported Wan geometry dim={int(dim_shape[0])} "
+                                f"on {dim_key!r} (only Wan 2.2 is supported)"
+                            )
+                        break
+        return "wan"
+
+    # Stage 2: Existing 6 families in original priority order
+    # 2a. LTX-2.5 (audio+video DiT: requires LTX-2.5 audio keys alongside transformer blocks)
     has_ltx_audio = (
         has_substr(".audio_attn1.")
         or has_substr(".audio_to_video_attn.")
@@ -179,7 +378,7 @@ def detect_family_from_keys(stripped_keys):
     if has_prefix("transformer_blocks.0.") and has_ltx_audio:
         return "ltx2"
 
-    # 2. MiniMax-H3 (AV vs Image-only)
+    # 2b. MiniMax-H3 (AV vs Image-only)
     has_h3 = (
         has_exact("adaln_t_table")
         or has_prefix("token_refiner.")
@@ -201,13 +400,13 @@ def detect_family_from_keys(stripped_keys):
         )
         return "minimax-h3" if has_h3_audio else "minimax-h3-image"
 
-    # 3. MOSS-Image
+    # 2c. MOSS-Image
     if has_exact("shared_block_modulation.weight") and (
         has_exact("video_head_modulation.weight") or has_prefix("layers.0.proj.ffn_up_gate.")
     ):
         return "moss-image"
 
-    # 4. Krea-2
+    # 2d. Krea-2
     if (
         has_prefix("text_fusion.projector.")
         or has_prefix("text_fusion.layerwise_blocks.")
@@ -224,11 +423,9 @@ def detect_family_from_keys(stripped_keys):
     ):
         return "krea2"
 
-    # 5. Qwen-Image-2.1
-    if has_prefix("txt_in.text_norm.") and (
-        has_prefix("modulation.1.") or has_prefix("transformer_blocks.0.img_mlp.gate_up.")
-    ):
-        return "qwenimage21"
+    # Stage 3: Fallback legacy architecture rejection (protects bare FLUX.1 / bare Wan / old Qwen)
+    if any(has_substr(s) for s in _LEGACY_KEY_SUBSTRS) or any(has_prefix(p) for p in _LEGACY_KEY_PREFIXES):
+        raise ValueError("legacy or non-QuantFunc model architecture detected")
 
     return None
 
@@ -365,7 +562,12 @@ def verify_checkpoint_header_for_family(
             if not tensors:
                 raise ValueError("safetensors header contains no tensors")
             stripped = [_strip_ckpt_prefix(k) for k in tensors]
-            detected = detect_family_from_keys(stripped)
+            tensor_shapes = {
+                _strip_ckpt_prefix(k): v.get("shape")
+                for k, v in tensors.items()
+                if isinstance(v, dict) and isinstance(v.get("shape"), list)
+            }
+            detected = detect_family_from_keys(stripped, tensor_shapes=tensor_shapes)
             if detected is None:
                 raise ValueError(
                     f"tensor keys do not match target family '{expect_family}' "

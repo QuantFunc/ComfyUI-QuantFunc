@@ -1,8 +1,8 @@
 {
   "id": "a06b6d0c-5660-4d1e-8296-54e1961a1b1e",
   "revision": 0,
-  "last_node_id": 28,
-  "last_link_id": 36,
+  "last_node_id": 30,
+  "last_link_id": 44,
   "nodes": [
     {
       "id": 1,
@@ -22,10 +22,10 @@
       "outputs": [],
       "properties": {},
       "widgets_values": [
-        "## QuantFunc LTX-2.5 (Audio-Video Two-Stage / 音视频双阶段)\n\n### Usage (English)\n- **QuantFunc LTX-2 Loader** replaces the official `Load Diffusion Model` (UNETLoader): the QuantFunc engine runs the LTX-2.5 22B distilled transformer (video + audio), while Gemma (`CLIPLoader`, type `ltxv`), video/audio VAEs, latent upscaler and sampler stay stock ComfyUI.\n- `transformer`: `ltx-2.5-22b-distilled-quantfunc-int4-r128.safetensors` from ModelScope [QuantFunc/LTX-2.5-QuantFunc-4bit](https://modelscope.cn/models/QuantFunc/LTX-2.5-QuantFunc-4bit), in `models/diffusion_models`.\n- From Hugging Face [Lightricks/LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5) (accept its license first): `gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors`, `ltx-2.5-video-vae-bf16.safetensors`, `ltx-2.5-audio-vae-bf16.safetensors`, and `ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors`.\n- **Resolution preset (`QuantFunc Video Resolution`):** saved as `720p`, `16:9 (Widescreen)`, `upscale_ratio = 2.0` (Stage 1 `640x352` -> Output `1280x704`); pick `320p` / `480p` / `720p` / `768p` / `1080p` and aspect ratio directly without entering pixel sizes.\n- **Two-stage pipeline (official LTX-2.5):** Stage 1 samples at half size (640x352, 121 frames = 5 s at 24 fps, CFG 1, `res_multistep` + `ManualSigmas`); `LTXV Latent Upsampler` doubles video latent to 1280x704 for Stage 2 refinement while preserving Stage 1 audio. Frame count must be `8k+1` (97 = 4 s, 121 = 5 s); width/height multiples of 32. `pinned_memory` is OFF by default.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: saved as `int8` here for sharp video & audio fidelity. Manually switch to `fp16` for full-fidelity attention (slower, higher VRAM), or `auto` (`i4xi8`) for extra speed.\n- **`quality_enhance`**: `OFF` (default) is faster; turn `ON` for highest visual & detail fidelity (no model reload).\n- **`sparse_attn`**: saved as `fast` here to pair with `int8` for fast long-video generation. Switch `sparse_attn` to `balanced`, `quality`, or `off` for maximum quality.\n- **Caches (`block_cache` / `step_cache`)**: default `block_cache = 0.03`, `step_cache = 0.0`; set both to `0.0` for maximum quality with zero cache approximation.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc LTX-2 Loader** 替换原生模型加载器，由引擎运行 LTX-2.5 22B 音视频主干；Gemma 文本编码器、音视频 VAE、潜空间 2× 超分与采样器保持 ComfyUI 原生节点。\n- 权重放置：`ltx-2.5-22b-distilled-quantfunc-int4-r128.safetensors` 放至 `models/diffusion_models`；其余文本编码器、VAE 与 2× 超分模型来自 Hugging Face `Lightricks/LTX-2.5`。\n- **分辨率预设（`QuantFunc Video Resolution`）**：已预置 `720p`、`16:9 (Widescreen)`、`upscale_ratio = 2.0`（Stage 1 `640×352` → 输出 `1280×704`），直接支持 `320p` / `480p` / `720p` / `768p` / `1080p` 档位与宽高比自动换算。\n- **官方双阶段流程**：Stage 1 先以 640×352（121 帧 ≈ 5 秒 @ 24 fps）采样，经 `LTXV Latent Upsampler` 2× 放大至 1280×704 后进入 Stage 2 精修，同时无损保留一阶段音频。帧数需满足 `8k+1`（97=4s，121=5s），宽高需为 32 的倍数；`pinned_memory` 默认关闭。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：本工作流预置 **`int8`** 以兼顾画面细节、音频质量与速度；追求最高无损画质可手动改为 **`fp16`**（速度较慢、显存略增），追求更高速度可改为 `auto`（`i4xi8`）。\n- **`quality_enhance`**：默认关闭以提速；**打开 `quality_enhance`（ON）** 可获得最佳画面与细节保真度（不重载模型）。\n- **`sparse_attn`**：本工作流预置 **`fast`** 配合 `int8` 加速长视频推理；追求极致画质可调为 **`balanced`**、**`quality`** 或 **`off`**。\n- **缓存开关**：默认 `block_cache = 0.03`、`step_cache = 0.0`；追求最佳画质建议将两项缓存均设为 **`0.0`**。"
+        "## QuantFunc LTX-2.5 (Audio-Video Two-Stage / 音视频双阶段)\n\n### Usage (English)\n- **QuantFunc LTX-2 Loader** replaces the official `Load Diffusion Model` (UNETLoader): the QuantFunc engine runs the LTX-2.5 22B distilled transformer (video + audio), while Gemma (`CLIPLoader`, type `ltxv`), video/audio VAEs, latent upscaler and sampler stay stock ComfyUI.\n- `transformer`: `ltx-2.5-22b-distilled-quantfunc-int4-r128.safetensors` from ModelScope [QuantFunc/LTX-2.5-QuantFunc-4bit](https://modelscope.cn/models/QuantFunc/LTX-2.5-QuantFunc-4bit), in `models/diffusion_models`.\n- From Hugging Face [Lightricks/LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5) (accept its license first): `gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors`, `ltx-2.5-video-vae-bf16.safetensors`, `ltx-2.5-audio-vae-bf16.safetensors`, and `ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors`.\n- **Resolution preset (`QuantFunc Video Resolution`):** saved as `720p`, `16:9 (Widescreen)`, `upscale_ratio = 2.0` (Stage 1 `640x352` -> Output `1280x704`); pick `320p` / `480p` / `720p` / `768p` / `1080p` and aspect ratio directly without entering pixel sizes.\n- **Two-stage pipeline (official LTX-2.5):** Stage 1 samples at half size (640x352, 121 frames = 5 s at 24 fps, CFG 1, `res_multistep` + `ManualSigmas`); `LTXV Latent Upsampler` doubles video latent to 1280x704 for Stage 2 refinement while preserving Stage 1 audio. Frame count must be `8k+1` (97 = 4 s, 121 = 5 s); width/height multiples of 32. `pinned_memory` is OFF by default.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: saved as `int8` here for sharp video & audio fidelity. Manually switch to `fp16` for full-fidelity attention (slower, higher VRAM), or `auto` (`i4xi8`) for extra speed.\n- **`quality_enhance`**: `OFF` (default) is faster; turn `ON` for highest visual & detail fidelity (no model reload).\n- **`sparse_attn`**: saved as `fast` here to pair with `int8` for fast long-video generation. Switch `sparse_attn` to `balanced`, `quality`, or `off` for maximum quality.\n- **Caches (`block_cache` / `step_cache`)**: default `block_cache = 0.03`, `step_cache = 0.0`; set both to `0.0` for maximum quality with zero cache approximation.\n- **Optional Face / Region Post-Processing:** For dedicated shot-aware face refinement with optional reference identity anchoring and lossless audio pass-through, run the standalone `QuantFunc-FaceRefine-Video.json` workflow on the saved video.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc LTX-2 Loader** 替换原生模型加载器，由引擎运行 LTX-2.5 22B 音视频主干；Gemma 文本编码器、音视频 VAE、潜空间 2× 超分与采样器保持 ComfyUI 原生节点。\n- 权重放置：`ltx-2.5-22b-distilled-quantfunc-int4-r128.safetensors` 放至 `models/diffusion_models`；其余文本编码器、VAE 与 2× 超分模型来自 Hugging Face `Lightricks/LTX-2.5`。\n- **分辨率预设（`QuantFunc Video Resolution`）**：已预置 `720p`、`16:9 (Widescreen)`、`upscale_ratio = 2.0`（Stage 1 `640×352` → 输出 `1280×704`），直接支持 `320p` / `480p` / `720p` / `768p` / `1080p` 档位与宽高比自动换算。\n- **官方双阶段流程**：Stage 1 先以 640×352（121 帧 ≈ 5 秒 @ 24 fps）采样，经 `LTXV Latent Upsampler` 2× 放大至 1280×704 后进入 Stage 2 精修，同时无损保留一阶段音频。帧数需满足 `8k+1`（97=4s，121=5s），宽高需为 32 的倍数；`pinned_memory` 默认关闭。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：本工作流预置 **`int8`** 以兼顾画面细节、音频质量与速度；追求最高无损画质可手动改为 **`fp16`**（速度较慢、显存略增），追求更高速度可改为 `auto`（`i4xi8`）。\n- **`quality_enhance`**：默认关闭以提速；**打开 `quality_enhance`（ON）** 可获得最佳画面与细节保真度（不重载模型）。\n- **`sparse_attn`**：本工作流预置 **`fast`** 配合 `int8` 加速长视频推理；追求极致画质可调为 **`balanced`**、**`quality`** 或 **`off`**。\n- **缓存开关**：默认 `block_cache = 0.03`、`step_cache = 0.0`；追求最佳画质建议将两项缓存均设为 **`0.0`**。\n- **可选人脸 / 区域精修后处理**：如需对生成视频做分镜人脸精修（支持可选参考图身份锚定与无损保留原音轨），请直接使用独立后处理工作流 `QuantFunc-FaceRefine-Video.json`。"
       ],
       "widgets_values_named": {
-        "text": "## QuantFunc LTX-2.5 (Audio-Video Two-Stage / 音视频双阶段)\n\n### Usage (English)\n- **QuantFunc LTX-2 Loader** replaces the official `Load Diffusion Model` (UNETLoader): the QuantFunc engine runs the LTX-2.5 22B distilled transformer (video + audio), while Gemma (`CLIPLoader`, type `ltxv`), video/audio VAEs, latent upscaler and sampler stay stock ComfyUI.\n- `transformer`: `ltx-2.5-22b-distilled-quantfunc-int4-r128.safetensors` from ModelScope [QuantFunc/LTX-2.5-QuantFunc-4bit](https://modelscope.cn/models/QuantFunc/LTX-2.5-QuantFunc-4bit), in `models/diffusion_models`.\n- From Hugging Face [Lightricks/LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5) (accept its license first): `gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors`, `ltx-2.5-video-vae-bf16.safetensors`, `ltx-2.5-audio-vae-bf16.safetensors`, and `ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors`.\n- **Resolution preset (`QuantFunc Video Resolution`):** saved as `720p`, `16:9 (Widescreen)`, `upscale_ratio = 2.0` (Stage 1 `640x352` -> Output `1280x704`); pick `320p` / `480p` / `720p` / `768p` / `1080p` and aspect ratio directly without entering pixel sizes.\n- **Two-stage pipeline (official LTX-2.5):** Stage 1 samples at half size (640x352, 121 frames = 5 s at 24 fps, CFG 1, `res_multistep` + `ManualSigmas`); `LTXV Latent Upsampler` doubles video latent to 1280x704 for Stage 2 refinement while preserving Stage 1 audio. Frame count must be `8k+1` (97 = 4 s, 121 = 5 s); width/height multiples of 32. `pinned_memory` is OFF by default.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: saved as `int8` here for sharp video & audio fidelity. Manually switch to `fp16` for full-fidelity attention (slower, higher VRAM), or `auto` (`i4xi8`) for extra speed.\n- **`quality_enhance`**: `OFF` (default) is faster; turn `ON` for highest visual & detail fidelity (no model reload).\n- **`sparse_attn`**: saved as `fast` here to pair with `int8` for fast long-video generation. Switch `sparse_attn` to `balanced`, `quality`, or `off` for maximum quality.\n- **Caches (`block_cache` / `step_cache`)**: default `block_cache = 0.03`, `step_cache = 0.0`; set both to `0.0` for maximum quality with zero cache approximation.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc LTX-2 Loader** 替换原生模型加载器，由引擎运行 LTX-2.5 22B 音视频主干；Gemma 文本编码器、音视频 VAE、潜空间 2× 超分与采样器保持 ComfyUI 原生节点。\n- 权重放置：`ltx-2.5-22b-distilled-quantfunc-int4-r128.safetensors` 放至 `models/diffusion_models`；其余文本编码器、VAE 与 2× 超分模型来自 Hugging Face `Lightricks/LTX-2.5`。\n- **分辨率预设（`QuantFunc Video Resolution`）**：已预置 `720p`、`16:9 (Widescreen)`、`upscale_ratio = 2.0`（Stage 1 `640×352` → 输出 `1280×704`），直接支持 `320p` / `480p` / `720p` / `768p` / `1080p` 档位与宽高比自动换算。\n- **官方双阶段流程**：Stage 1 先以 640×352（121 帧 ≈ 5 秒 @ 24 fps）采样，经 `LTXV Latent Upsampler` 2× 放大至 1280×704 后进入 Stage 2 精修，同时无损保留一阶段音频。帧数需满足 `8k+1`（97=4s，121=5s），宽高需为 32 的倍数；`pinned_memory` 默认关闭。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：本工作流预置 **`int8`** 以兼顾画面细节、音频质量与速度；追求最高无损画质可手动改为 **`fp16`**（速度较慢、显存略增），追求更高速度可改为 `auto`（`i4xi8`）。\n- **`quality_enhance`**：默认关闭以提速；**打开 `quality_enhance`（ON）** 可获得最佳画面与细节保真度（不重载模型）。\n- **`sparse_attn`**：本工作流预置 **`fast`** 配合 `int8` 加速长视频推理；追求极致画质可调为 **`balanced`**、**`quality`** 或 **`off`**。\n- **缓存开关**：默认 `block_cache = 0.03`、`step_cache = 0.0`；追求最佳画质建议将两项缓存均设为 **`0.0`**。"
+        "text": "## QuantFunc LTX-2.5 (Audio-Video Two-Stage / 音视频双阶段)\n\n### Usage (English)\n- **QuantFunc LTX-2 Loader** replaces the official `Load Diffusion Model` (UNETLoader): the QuantFunc engine runs the LTX-2.5 22B distilled transformer (video + audio), while Gemma (`CLIPLoader`, type `ltxv`), video/audio VAEs, latent upscaler and sampler stay stock ComfyUI.\n- `transformer`: `ltx-2.5-22b-distilled-quantfunc-int4-r128.safetensors` from ModelScope [QuantFunc/LTX-2.5-QuantFunc-4bit](https://modelscope.cn/models/QuantFunc/LTX-2.5-QuantFunc-4bit), in `models/diffusion_models`.\n- From Hugging Face [Lightricks/LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5) (accept its license first): `gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors`, `ltx-2.5-video-vae-bf16.safetensors`, `ltx-2.5-audio-vae-bf16.safetensors`, and `ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors`.\n- **Resolution preset (`QuantFunc Video Resolution`):** saved as `720p`, `16:9 (Widescreen)`, `upscale_ratio = 2.0` (Stage 1 `640x352` -> Output `1280x704`); pick `320p` / `480p` / `720p` / `768p` / `1080p` and aspect ratio directly without entering pixel sizes.\n- **Two-stage pipeline (official LTX-2.5):** Stage 1 samples at half size (640x352, 121 frames = 5 s at 24 fps, CFG 1, `res_multistep` + `ManualSigmas`); `LTXV Latent Upsampler` doubles video latent to 1280x704 for Stage 2 refinement while preserving Stage 1 audio. Frame count must be `8k+1` (97 = 4 s, 121 = 5 s); width/height multiples of 32. `pinned_memory` is OFF by default.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: saved as `int8` here for sharp video & audio fidelity. Manually switch to `fp16` for full-fidelity attention (slower, higher VRAM), or `auto` (`i4xi8`) for extra speed.\n- **`quality_enhance`**: `OFF` (default) is faster; turn `ON` for highest visual & detail fidelity (no model reload).\n- **`sparse_attn`**: saved as `fast` here to pair with `int8` for fast long-video generation. Switch `sparse_attn` to `balanced`, `quality`, or `off` for maximum quality.\n- **Caches (`block_cache` / `step_cache`)**: default `block_cache = 0.03`, `step_cache = 0.0`; set both to `0.0` for maximum quality with zero cache approximation.\n- **Optional Face / Region Post-Processing:** For dedicated shot-aware face refinement with optional reference identity anchoring and lossless audio pass-through, run the standalone `QuantFunc-FaceRefine-Video.json` workflow on the saved video.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc LTX-2 Loader** 替换原生模型加载器，由引擎运行 LTX-2.5 22B 音视频主干；Gemma 文本编码器、音视频 VAE、潜空间 2× 超分与采样器保持 ComfyUI 原生节点。\n- 权重放置：`ltx-2.5-22b-distilled-quantfunc-int4-r128.safetensors` 放至 `models/diffusion_models`；其余文本编码器、VAE 与 2× 超分模型来自 Hugging Face `Lightricks/LTX-2.5`。\n- **分辨率预设（`QuantFunc Video Resolution`）**：已预置 `720p`、`16:9 (Widescreen)`、`upscale_ratio = 2.0`（Stage 1 `640×352` → 输出 `1280×704`），直接支持 `320p` / `480p` / `720p` / `768p` / `1080p` 档位与宽高比自动换算。\n- **官方双阶段流程**：Stage 1 先以 640×352（121 帧 ≈ 5 秒 @ 24 fps）采样，经 `LTXV Latent Upsampler` 2× 放大至 1280×704 后进入 Stage 2 精修，同时无损保留一阶段音频。帧数需满足 `8k+1`（97=4s，121=5s），宽高需为 32 的倍数；`pinned_memory` 默认关闭。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：本工作流预置 **`int8`** 以兼顾画面细节、音频质量与速度；追求最高无损画质可手动改为 **`fp16`**（速度较慢、显存略增），追求更高速度可改为 `auto`（`i4xi8`）。\n- **`quality_enhance`**：默认关闭以提速；**打开 `quality_enhance`（ON）** 可获得最佳画面与细节保真度（不重载模型）。\n- **`sparse_attn`**：本工作流预置 **`fast`** 配合 `int8` 加速长视频推理；追求极致画质可调为 **`balanced`**、**`quality`** 或 **`off`**。\n- **缓存开关**：默认 `block_cache = 0.03`、`step_cache = 0.0`；追求最佳画质建议将两项缓存均设为 **`0.0`**。\n- **可选人脸 / 区域精修后处理**：如需对生成视频做分镜人脸精修（支持可选参考图身份锚定与无损保留原音轨），请直接使用独立后处理工作流 `QuantFunc-FaceRefine-Video.json`。"
       },
       "color": "#432",
       "bgcolor": "#653"
@@ -136,7 +136,7 @@
         }
       ],
       "properties": {
-        "qf_layout": 6,
+        "qf_layout": 7,
         "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncLTXLoader"
       },
@@ -1364,7 +1364,7 @@
           "name": "IMAGE",
           "type": "IMAGE",
           "links": [
-            32
+            44
           ]
         }
       ],
@@ -1430,7 +1430,7 @@
       "id": 26,
       "type": "CreateVideo",
       "pos": [
-        2040.9224609375,
+        2821,
         0
       ],
       "size": [
@@ -1445,7 +1445,7 @@
           "localized_name": "images",
           "name": "images",
           "type": "IMAGE",
-          "link": 32
+          "link": 44
         },
         {
           "localized_name": "audio",
@@ -1524,7 +1524,7 @@
       "id": 27,
       "type": "SaveVideo",
       "pos": [
-        2040.9224609375,
+        2821,
         220
       ],
       "size": [
@@ -1919,14 +1919,6 @@
       "VAE"
     ],
     [
-      32,
-      24,
-      0,
-      26,
-      0,
-      "IMAGE"
-    ],
-    [
       33,
       25,
       0,
@@ -1957,6 +1949,14 @@
       9,
       1,
       "INT"
+    ],
+    [
+      44,
+      24,
+      0,
+      26,
+      0,
+      "IMAGE"
     ]
   ],
   "groups": [],

@@ -220,3 +220,153 @@ __all__ = [
     "QFSessionBeginParams", "QFStepParams", "QFStepAvParams", "QFStepRefsParams",
     "ColdNeed", "_CAPI_SIGNATURES",
 ]
+
+
+# -- Optional v0.0.27 4-symbol native enhancement C-API (symbols 54..57) ------
+# Intentionally kept outside frozen 25-symbol _CAPI_SIGNATURES and 35-symbol
+# __all__ so older host libraries (25..53 symbols) load cleanly without ABI drift.
+
+QF_ENHANCE_PLAN_FLAG_ALIGN_ROLL = 1 << 0
+QF_ENHANCE_STITCH_FLAG_ELLIPSE_MASK = 1 << 0
+QF_ENHANCE_STITCH_FLAG_FULL_CROP_MASK = 1 << 1
+QF_ENHANCE_STITCH_FLAG_ENABLE_DESHINE = 1 << 2
+QF_ENHANCE_STITCH_FLAGS_KNOWN_MASK = 0x07
+
+QF_ENHANCE_PROGRESSIVE_MODE_SOLVE_SIGMAS = 0
+QF_ENHANCE_PROGRESSIVE_MODE_HANDOFF_AV = 1
+
+QF_ENHANCE_CURVE_SIMPLE = 0
+QF_ENHANCE_CURVE_CURVED_4STEP = 1
+QF_ENHANCE_CURVE_FLEX_STD = 2
+QF_ENHANCE_CURVE_FLEX_SHARP = 3
+
+
+class QFRegionDet(ctypes.Structure):
+    _fields_ = [
+        ("x0", ctypes.c_float),
+        ("y0", ctypes.c_float),
+        ("x1", ctypes.c_float),
+        ("y1", ctypes.c_float),
+        ("confidence", ctypes.c_float),
+        ("frame_index", ctypes.c_int32),
+        ("has_kpts", ctypes.c_uint32),
+        ("kpts", ctypes.c_float * 10),
+    ]
+
+
+class QFEnhancePlanRegionsParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("num_frames", ctypes.c_int32),
+        ("frame_width", ctypes.c_int32),
+        ("frame_height", ctypes.c_int32),
+        ("detections", ctypes.POINTER(QFRegionDet)),
+        ("num_detections", ctypes.c_int32),
+        ("max_regions", ctypes.c_int32),
+        ("crop_factor", ctypes.c_float),
+        ("min_region_px", ctypes.c_float),
+        ("max_region_ratio", ctypes.c_float),
+        ("min_confidence", ctypes.c_float),
+        ("smooth_pos_window", ctypes.c_int32),
+        ("smooth_size_window", ctypes.c_int32),
+        ("smooth_weight_window", ctypes.c_int32),
+        ("flags", ctypes.c_uint32),
+        ("options_json", ctypes.c_char_p),
+        ("out_crop_boxes", ctypes.POINTER(ctypes.c_float)),
+        ("out_crop_boxes_capacity", ctypes.c_size_t),
+        ("out_region_rects_norm", ctypes.POINTER(ctypes.c_float)),
+        ("out_region_rects_capacity", ctypes.c_size_t),
+        ("out_frame_weights", ctypes.POINTER(ctypes.c_float)),
+        ("out_frame_weights_capacity", ctypes.c_size_t),
+        ("out_roll_angles", ctypes.POINTER(ctypes.c_float)),
+        ("out_roll_angles_capacity", ctypes.c_size_t),
+        ("out_track_areas", ctypes.POINTER(ctypes.c_float)),
+        ("out_track_areas_capacity", ctypes.c_size_t),
+        ("out_num_tracks", ctypes.POINTER(ctypes.c_int32)),
+    ]
+
+
+class QFEnhanceCropRegionsParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("src_frames", ctypes.c_void_p),
+        ("src_frames_bytes", ctypes.c_size_t),
+        ("num_frames", ctypes.c_int32),
+        ("src_height", ctypes.c_int32),
+        ("src_width", ctypes.c_int32),
+        ("dtype", ctypes.c_int32),
+        ("crop_boxes", ctypes.POINTER(ctypes.c_float)),
+        ("roll_angles", ctypes.POINTER(ctypes.c_float)),
+        ("canvas_height", ctypes.c_int32),
+        ("canvas_width", ctypes.c_int32),
+        ("pad_to_frames", ctypes.c_int32),
+        ("out_crops", ctypes.c_void_p),
+        ("out_crops_capacity", ctypes.c_size_t),
+        ("flags", ctypes.c_uint32),
+        ("options_json", ctypes.c_char_p),
+    ]
+
+
+class QFEnhanceStitchRegionsParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("base_frames", ctypes.c_void_p),
+        ("base_frames_bytes", ctypes.c_size_t),
+        ("refined_crops", ctypes.c_void_p),
+        ("refined_crops_bytes", ctypes.c_size_t),
+        ("out_frames", ctypes.c_void_p),
+        ("out_frames_capacity", ctypes.c_size_t),
+        ("num_frames", ctypes.c_int32),
+        ("frame_height", ctypes.c_int32),
+        ("frame_width", ctypes.c_int32),
+        ("canvas_height", ctypes.c_int32),
+        ("canvas_width", ctypes.c_int32),
+        ("dtype", ctypes.c_int32),
+        ("crop_boxes", ctypes.POINTER(ctypes.c_float)),
+        ("region_rects_norm", ctypes.POINTER(ctypes.c_float)),
+        ("frame_weights", ctypes.POINTER(ctypes.c_float)),
+        ("roll_angles", ctypes.POINTER(ctypes.c_float)),
+        ("mask_dilation_px", ctypes.c_int32),
+        ("feather_px", ctypes.c_int32),
+        ("color_match", ctypes.c_float),
+        ("blend", ctypes.c_float),
+        ("de_shine_strength", ctypes.c_float),
+        ("flags", ctypes.c_uint32),
+        ("options_json", ctypes.c_char_p),
+    ]
+
+
+class QFEnhanceProgressiveStepParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("mode", ctypes.c_int32),
+        ("curve_preset", ctypes.c_int32),
+        ("num_steps", ctypes.c_int32),
+        ("shift_video", ctypes.c_float),
+        ("shift_audio", ctypes.c_float),
+        ("sigma_km1", ctypes.c_float),
+        ("sigma_k", ctypes.c_float),
+        ("noise_scale", ctypes.c_float),
+        ("audio_scale", ctypes.c_float),
+        ("out_video_sigmas", ctypes.POINTER(ctypes.c_float)),
+        ("out_audio_sigmas", ctypes.POINTER(ctypes.c_float)),
+        ("sigmas_capacity", ctypes.c_size_t),
+        ("video_x0_high", ctypes.POINTER(ctypes.c_float)),
+        ("video_noise_high", ctypes.POINTER(ctypes.c_float)),
+        ("out_video_resume", ctypes.POINTER(ctypes.c_float)),
+        ("video_numel", ctypes.c_size_t),
+        ("audio_x_km1", ctypes.POINTER(ctypes.c_float)),
+        ("audio_x0_km1", ctypes.POINTER(ctypes.c_float)),
+        ("out_audio_resume", ctypes.POINTER(ctypes.c_float)),
+        ("audio_numel", ctypes.c_size_t),
+        ("flags", ctypes.c_uint32),
+        ("options_json", ctypes.c_char_p),
+    ]
+
+
+_OPTIONAL_ENHANCE_CAPI_SIGNATURES = (
+    ("qf_enhance_plan_regions", ctypes.c_int, [ctypes.POINTER(QFEnhancePlanRegionsParams)]),
+    ("qf_enhance_crop_regions", ctypes.c_int, [ctypes.POINTER(QFEnhanceCropRegionsParams)]),
+    ("qf_enhance_stitch_regions", ctypes.c_int, [ctypes.POINTER(QFEnhanceStitchRegionsParams)]),
+    ("qf_enhance_progressive_step", ctypes.c_int, [ctypes.POINTER(QFEnhanceProgressiveStepParams)]),
+)

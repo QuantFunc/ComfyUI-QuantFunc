@@ -1,0 +1,61 @@
+{
+  "family": "qwen-image",
+  "display": "Qwen-Image / Qwen-Image-Edit (60L)",
+  "notes": "Qwen-Image 60-layer dual-stream image generation, editing (2509/2511), and layered model; ComfyUI owns text conditioning, VAE decode, and sampling.",
+  "require_header_check": true,
+  "required_tensor_hints": [
+    "img_in.weight",
+    "txt_norm.weight",
+    "txt_in.weight"
+  ],
+  "exclude_tensor_hints": [
+    "txt_in.text_norm.weight",
+    "modulation.1.weight"
+  ],
+  "ref_patch_size": 2,
+  "max_context_attn_biases": 16,
+  "max_context_attn_bias_len": 4096,
+  "sampling_settings": {
+    "multiplier": 1.0,
+    "shift": 1.15
+  },
+  "memory_usage_factor": 1.8,
+  "file_hints": {
+    "transformer1": [
+      "*qwen*image*2512*convrot*",
+      "*qwen*image*2512*a8w4*",
+      "*qwen*image*2512*mixed*",
+      "*qwen*image*2512*nvfp4*",
+      "*qwen*image*2512*quantfunc*",
+      "*qwen*image*2511*convrot*",
+      "*qwen*image*2511*a8w4*",
+      "*qwen*image*2511*mixed*",
+      "*qwen*image*2511*nvfp4*",
+      "*qwen*image*2511*quantfunc*",
+      "*qwen*image*2509*convrot*",
+      "*qwen*image*2509*a8w4*",
+      "*qwen*image*2509*mixed*",
+      "*qwen*image*2509*nvfp4*",
+      "*qwen*image*2509*quantfunc*",
+      "*qwen*image*edit*convrot*",
+      "*qwen*image*edit*a8w4*",
+      "*qwen*image*edit*mixed*",
+      "*qwen*image*edit*nvfp4*",
+      "*qwen*image*edit*quantfunc*",
+      "*qwen*image*layered*convrot*",
+      "*qwen*image*layered*a8w4*",
+      "*qwen*image*layered*mixed*",
+      "*qwen*image*layered*nvfp4*",
+      "*qwen*image*layered*quantfunc*"
+    ]
+  },
+  "exclude_file_hints": [
+    "*vae*",
+    "*text_encoder*",
+    "*clip*",
+    "*lora*",
+    "*qwen*image*2.1*",
+    "*qwen*image*21*",
+    "*qwenimage21*"
+  ]
+}

@@ -146,6 +146,148 @@ def _make_tiny_state_dict(
     return sd
 
 
+def _make_tiny_3d_state_dict(
+    *,
+    in_channels=24,
+    channels=8,
+    in_blocks=1,
+    out_blocks=1,
+    embed_dim=8,
+    temporal_every=2,
+    temporal_kernel=5,
+    dtype=torch.float32,
+    prefix="",
+    seed=2345,
+):
+    gen = torch.Generator().manual_seed(seed)
+    cls = up_mod.LatentResizer3D
+    model = cls(
+        in_channels=in_channels,
+        in_blocks=in_blocks,
+        out_blocks=out_blocks,
+        channels=channels,
+        embed_dim=embed_dim,
+        temporal_every=temporal_every,
+        temporal_kernel=temporal_kernel,
+    )
+    sd = {}
+    with torch.no_grad():
+        for k, p in model.state_dict().items():
+            t = torch.randn(p.shape, generator=gen, dtype=torch.float32) * 0.08
+            if k.endswith(".weight") and p.ndim == 1:
+                t = 1.0 + t * 0.1
+            sd[prefix + k] = t.to(dtype=dtype)
+    return sd
+
+
+def _reference_forward_3d(sd, x, target_hw, *, scale=None):
+    """Independent reference implementation of 3D LatentResizer3D single-segment forward equations."""
+    b, _c, t, h_in, w_in = x.shape
+    h_out, w_out = target_hw
+    scale_val = float(scale) if scale is not None else max(h_out / float(h_in), w_out / float(w_in))
+    emb = torch.tensor([[scale_val - 1.0]], dtype=torch.float32, device=x.device)
+    emb = F.linear(emb, sd["embed.0.weight"], sd["embed.0.bias"])
+    emb = F.silu(emb)
+    emb = F.linear(emb, sd["embed.2.weight"], sd["embed.2.bias"])
+    emb_b = emb.expand(b, -1)
+
+    def gn(inp, w, bias):
+        ch = inp.shape[1]
+        g = 32 if (ch >= 32 and ch % 32 == 0) else ch
+        return F.group_norm(inp.float(), g, w.float(), bias.float()).to(dtype=inp.dtype)
+
+    def run_blocks(h_cur, prefix):
+        idx = 0
+        while True:
+            if f"{prefix}.{idx}.in_layers.0.weight" in sd:
+                h = gn(h_cur, sd[f"{prefix}.{idx}.in_layers.0.weight"], sd[f"{prefix}.{idx}.in_layers.0.bias"])
+                h = F.silu(h)
+                h = F.conv3d(
+                    h,
+                    sd[f"{prefix}.{idx}.in_layers.2.weight"],
+                    sd[f"{prefix}.{idx}.in_layers.2.bias"],
+                    padding=1,
+                )
+                eo = F.linear(
+                    F.silu(emb_b),
+                    sd[f"{prefix}.{idx}.emb_layers.1.weight"],
+                    sd[f"{prefix}.{idx}.emb_layers.1.bias"],
+                )
+                sc, shf = torch.chunk(eo[:, :, None, None, None], 2, dim=1)
+                h = gn(h, sd[f"{prefix}.{idx}.out_norm.weight"], sd[f"{prefix}.{idx}.out_norm.bias"]) * (1 + sc) + shf
+                h = F.silu(h)
+                h = F.conv3d(
+                    h,
+                    sd[f"{prefix}.{idx}.out_layers.2.weight"],
+                    sd[f"{prefix}.{idx}.out_layers.2.bias"],
+                    padding=1,
+                )
+                h_cur = h_cur + h
+                idx += 1
+            elif f"{prefix}.{idx}.dwconv.weight" in sd:
+                hn = F.silu(gn(h_cur, sd[f"{prefix}.{idx}.norm.weight"], sd[f"{prefix}.{idx}.norm.bias"]))
+                dw = sd[f"{prefix}.{idx}.dwconv.weight"]
+                db = sd[f"{prefix}.{idx}.dwconv.bias"]
+                tk = dw.shape[2]
+                hn = F.conv3d(hn, dw, db, padding=(tk // 2, 0, 0), groups=h_cur.shape[1])
+                hn = F.conv3d(hn, sd[f"{prefix}.{idx}.pwconv.weight"], sd[f"{prefix}.{idx}.pwconv.bias"])
+                h_cur = h_cur + hn
+                idx += 1
+            else:
+                break
+        return h_cur
+
+    h = F.conv3d(x, sd["conv_in.weight"], sd["conv_in.bias"], padding=1)
+    h = run_blocks(h, "in_blocks")
+    h = F.interpolate(h, size=(t, h_out, w_out), mode="trilinear", align_corners=False)
+    h = run_blocks(h, "out_blocks")
+    h = F.silu(gn(h, sd["norm_out.weight"], sd["norm_out.bias"]))
+    return F.conv3d(h, sd["conv_out.weight"], sd["conv_out.bias"], padding=1)
+
+
+def _reference_chunked_3d(model, x, target_hw, chunk_frames, *, linear_blend=True):
+    """Independent reference for 3D overlap linear-blend chunking (or hard overwrite when linear_blend=False)."""
+    b, c, t, h_in, w_in = x.shape
+    h_out, w_out = target_hw
+    scale_val = max(h_out / float(h_in), w_out / float(w_in))
+    overlap = model.temporal_overlap()
+    x_padded = F.pad(x, (0, 0, 0, 0, overlap, overlap), mode="replicate")
+    out_full = torch.zeros((b, c, t, h_out, w_out), device=x.device, dtype=torch.float32)
+    weight_full = torch.zeros((1, 1, t, 1, 1), device=x.device, dtype=torch.float32)
+
+    start = 0
+    while start < t:
+        seg_start = start
+        seg_end = min(t, start + chunk_frames)
+        if linear_blend:
+            out_start = max(0, seg_start - overlap)
+            out_end = min(t, seg_end + overlap)
+        else:
+            out_start = seg_start
+            out_end = seg_end
+        lo = out_start
+        hi = out_end + 2 * overlap
+        seg = x_padded[:, :, lo:hi].contiguous()
+        seg_out = model._forward_seg(seg, scale_val, (hi - lo, h_out, w_out))
+        n_valid = out_end - out_start
+        valid_out = seg_out[:, :, overlap : overlap + n_valid]
+
+        weight = torch.ones(n_valid, device=x.device, dtype=torch.float32)
+        if linear_blend:
+            if seg_start > out_start:
+                bl = seg_start - out_start
+                weight[:bl] = torch.arange(1, bl + 1, device=x.device, dtype=torch.float32) / (bl + 1)
+            if out_end > seg_end:
+                bl = out_end - seg_end
+                weight[-bl:] = torch.arange(bl, 0, -1, device=x.device, dtype=torch.float32) / (bl + 1)
+        w = weight.view(1, 1, n_valid, 1, 1)
+        out_full[:, :, out_start:out_end] += valid_out.float() * w
+        weight_full[:, :, out_start:out_end] += w
+        start += chunk_frames
+
+    return (out_full / weight_full.clamp(min=1e-8)).to(dtype=x.dtype)
+
+
 def _save_safetensors(path, tensors):
     from safetensors.torch import save_file
 
@@ -239,9 +381,13 @@ def _reference_forward(sd, x, target_hw, *, num_frequencies, tier_dim, temporal_
 class TestArchitectureAndMath(unittest.TestCase):
     def setUp(self):
         up_mod.clear_upscaler_cache()
+        if _COMFY_ENV_CACHE is not None:
+            _COMFY_ENV_CACHE["plugin"].qfh3up.clear_upscaler_cache()
 
     def tearDown(self):
         up_mod.clear_upscaler_cache()
+        if _COMFY_ENV_CACHE is not None:
+            _COMFY_ENV_CACHE["plugin"].qfh3up.clear_upscaler_cache()
 
     # U01
     def test_exact_262_keys_param_count_and_forward_parity(self):
@@ -454,13 +600,172 @@ class TestArchitectureAndMath(unittest.TestCase):
                 self.assertEqual(tuple(y_fp8.shape), (1, 24, 2, 8, 12))
                 self.assertTrue(bool(torch.isfinite(y_fp8).all()))
 
+    # C09 (3D architecture auto-detection, exact keys, parity, prefix, FP8, and node integration)
+    def test_3d_latent_resizer_autodetect_exact_keys_and_forward_parity(self):
+        env = _get_comfy_env()
+        plugin = env["plugin"]
+
+        # Full official 3D 512ch 12+12 k=5 shape passes structural anti-DoS limits and exact key validation
+        with torch.device("meta"):
+            full_3d = up_mod.LatentResizer3D(
+                in_channels=24,
+                in_blocks=12,
+                out_blocks=12,
+                channels=512,
+                embed_dim=64,
+                temporal_every=2,
+                temporal_kernel=5,
+            )
+        full_3d_sd = full_3d.state_dict()
+        self.assertEqual(len(full_3d_sd), 322)
+        self.assertEqual(full_3d.norm_out.num_groups, 32)
+        self.assertEqual(full_3d.temporal_overlap(), 5)
+
+        header_3d = {k: ("F16", tuple(v.shape)) for k, v in full_3d_sd.items()}
+        cfg_3d, strip_prefix, expected_3d = up_mod._detect_arch_from_header(header_3d, expected_in_channels=24)
+        self.assertEqual(strip_prefix, "")
+        self.assertEqual(cfg_3d["arch"], "3d")
+        self.assertEqual(
+            (
+                cfg_3d["in_channels"],
+                cfg_3d["channels"],
+                cfg_3d["in_blocks"],
+                cfg_3d["out_blocks"],
+                cfg_3d["embed_dim"],
+                cfg_3d["temporal_every"],
+                cfg_3d["temporal_kernel"],
+            ),
+            (24, 512, 12, 12, 64, 2, 5),
+        )
+        self.assertEqual(set(expected_3d), set(full_3d_sd))
+        for k, shape in expected_3d.items():
+            self.assertEqual(tuple(full_3d_sd[k].shape), shape)
+
+        # Tiny synthetic 3D checkpoints (temporal k=5, spatial-only temporal_every=0, upscaler.* prefix, FP8)
+        with tempfile.TemporaryDirectory() as tmp:
+            sd_3d = _make_tiny_3d_state_dict(
+                in_channels=24,
+                channels=8,
+                in_blocks=2,
+                out_blocks=2,
+                embed_dim=8,
+                temporal_every=2,
+                temporal_kernel=5,
+                seed=201,
+            )
+            sd_3d_sp = _make_tiny_3d_state_dict(
+                in_channels=24,
+                channels=8,
+                in_blocks=1,
+                out_blocks=1,
+                embed_dim=8,
+                temporal_every=0,
+                temporal_kernel=1,
+                seed=202,
+            )
+            p_3d = Path(tmp) / "tiny_3d.safetensors"
+            p_3d_pref = Path(tmp) / "tiny_3d_pref.safetensors"
+            p_3d_sp = Path(tmp) / "tiny_3d_spatial.safetensors"
+            _save_safetensors(p_3d, sd_3d)
+            _save_safetensors(p_3d_pref, {"upscaler." + k: v for k, v in sd_3d.items()})
+            _save_safetensors(p_3d_sp, sd_3d_sp)
+
+            model_3d = up_mod._load_cached_upscaler(str(p_3d), expected_in_channels=24, compute_dtype=torch.float32)
+            self.assertIsInstance(model_3d, up_mod.LatentResizer3D)
+            self.assertEqual(model_3d.temporal_overlap(), 5)
+
+            # Cache-hit channel mismatch guard on 3D model
+            with self.assertRaisesRegex(ValueError, "cached model expects 24 channels"):
+                up_mod._load_cached_upscaler(str(p_3d), expected_in_channels=16, compute_dtype=torch.float32)
+
+            # Forward parity vs independent _reference_forward_3d on B=1/T=1 and B=2/T=4 (isotropic & anisotropic)
+            for b, t, target_hw in ((1, 1, (6, 9)), (2, 4, (7, 11))):
+                with self.subTest(b=b, t=t, target_hw=target_hw):
+                    gen = torch.Generator().manual_seed(300 + b * 10 + t)
+                    x = torch.randn((b, 24, t, 4, 6), generator=gen, dtype=torch.float32)
+                    with torch.no_grad():
+                        got = model_3d(x, target_hw=target_hw, enable_chunking=False)
+                        ref = _reference_forward_3d(sd_3d, x, target_hw)
+                    self.assertEqual(tuple(got.shape), (b, 24, t, target_hw[0], target_hw[1]))
+                    self.assertTrue(bool(torch.isfinite(got).all()))
+                    self.assertLess(float((got - ref).abs().max().item()), 1e-5)
+
+            # Direct LatentResizer3D.forward branches: target_size, scale-only, no-args passthrough, identity
+            x_br = torch.randn(1, 24, 2, 4, 6, dtype=torch.float32)
+            with torch.no_grad():
+                y_hw = model_3d(x_br, target_hw=(6, 9), enable_chunking=False)
+                y_sz = model_3d(x_br, target_size=(2, 6, 9), enable_chunking=False)
+                y_sc = model_3d(x_br, scale=1.5, enable_chunking=False)
+                y_noop = model_3d(x_br)
+                y_id = model_3d(x_br, target_hw=(4, 6))
+            self.assertLess(float((y_sz - y_hw).abs().max().item()), 1e-6)
+            self.assertLess(float((y_sc - y_hw).abs().max().item()), 1e-6)
+            self.assertIs(y_noop, x_br)
+            self.assertIs(y_id, x_br)
+
+            # Spatial-only 3D parity
+            model_3d_sp = up_mod._load_cached_upscaler(str(p_3d_sp), expected_in_channels=24, compute_dtype=torch.float32)
+            with torch.no_grad():
+                got_sp = model_3d_sp(x_br, target_hw=(6, 9), enable_chunking=False)
+                ref_sp = _reference_forward_3d(sd_3d_sp, x_br, (6, 9))
+            self.assertLess(float((got_sp - ref_sp).abs().max().item()), 1e-5)
+
+            # End-to-end upscale_video_latent with 3D: sharpness=1 emits no warning; sharpness=3 logs tier_dim=0 and matches
+            x_e2e = torch.randn(1, 24, 3, 4, 6, dtype=torch.float32)
+            with self.assertNoLogs(up_mod._log, level="WARNING"):
+                y_3d_s1 = up_mod.upscale_video_latent(x_e2e, 6, 9, str(p_3d), sharpness=1)
+            with self.assertLogs(up_mod._log, level="WARNING") as cm:
+                y_3d_s3 = up_mod.upscale_video_latent(x_e2e, 6, 9, str(p_3d), sharpness=3)
+            self.assertEqual(len(cm.output), 1)
+            self.assertIn("tier_dim=0", cm.output[0])
+            self.assertTrue(torch.equal(y_3d_s1, y_3d_s3))
+
+            # upscaler.* prefix bit-exact parity for 3D
+            y_3d_pref = up_mod.upscale_video_latent(x_e2e, 6, 9, str(p_3d_pref), sharpness=1)
+            self.assertTrue(torch.equal(y_3d_s1, y_3d_pref))
+
+            # FP8 3D checkpoint loading into float32
+            fp8_dt = getattr(torch, "float8_e4m3fn", None)
+            self.assertIsNotNone(fp8_dt)
+            p_3d_fp8 = Path(tmp) / "tiny_3d_fp8.safetensors"
+            _save_safetensors(p_3d_fp8, {k: v.to(fp8_dt) for k, v in sd_3d.items()})
+            y_3d_fp8 = up_mod.upscale_video_latent(x_e2e, 6, 9, str(p_3d_fp8), sharpness=1)
+            self.assertEqual(tuple(y_3d_fp8.shape), (1, 24, 3, 6, 9))
+            self.assertTrue(bool(torch.isfinite(y_3d_fp8).all()))
+
+            # ComfyUI QuantFuncH3LatentUpscale node end-to-end with 3D checkpoint
+            node = plugin.NODE_CLASS_MAPPINGS["QuantFuncH3LatentUpscale"]()
+            px = env["latent_formats"].MiniMaxH3Video.spacial_downscale_ratio
+            video = torch.randn(1, 24, 2, 64 // px, 96 // px)
+            audio = torch.randn(1, 32, 2, 208)
+            samples = {"samples": env["nested_tensor"].NestedTensor((video, audio))}
+            fake_fp = types.SimpleNamespace(
+                get_folder_paths=lambda k: [str(tmp)] if k == up_mod.LATENT_UPSCALE_FOLDER else [],
+                get_filename_list=lambda k: ["tiny_3d.safetensors"] if k == up_mod.LATENT_UPSCALE_FOLDER else [],
+                get_full_path=lambda k, n: str(p_3d) if (k == up_mod.LATENT_UPSCALE_FOLDER and n == "tiny_3d.safetensors") else None,
+            )
+            with mock.patch.object(plugin, "_folder_paths", fake_fp):
+                out_node, wn, hn = node.upscale(
+                    samples, 1.5, "nearest-exact", target_width=160, target_height=96, upscale_model="tiny_3d.safetensors"
+                )
+            self.assertIs(out_node.get("qf_neural_upscaled"), True)
+            self.assertEqual((wn, hn), (160, 96))
+            v_node, a_node = out_node["samples"].unbind()
+            self.assertTrue(torch.equal(a_node, audio))
+            ref_node = up_mod.upscale_video_latent(video, 96 // px, 160 // px, str(p_3d), sharpness=1)
+            self.assertLess(float((v_node - ref_node).abs().max().item()), 1e-6)
+
 
 class TestChunkingAndMemory(unittest.TestCase):
     def setUp(self):
         up_mod.clear_upscaler_cache()
+        if _COMFY_ENV_CACHE is not None:
+            _COMFY_ENV_CACHE["plugin"].qfh3up.clear_upscaler_cache()
 
     def tearDown(self):
         up_mod.clear_upscaler_cache()
+        if _COMFY_ENV_CACHE is not None:
+            _COMFY_ENV_CACHE["plugin"].qfh3up.clear_upscaler_cache()
 
     # U04
     def test_temporal_chunking_exact_boundary_remainder_and_batch2(self):
@@ -551,11 +856,424 @@ class TestChunkingAndMemory(unittest.TestCase):
             self.assertEqual(tuple(y_nc.shape), (1, 24, 2, 9, 6))
             self.assertEqual(y_nc.dtype, x_nc.dtype)
 
-            # Mock non-CPU device with should_use_fp16=False -> executes in fp32
+            # Accelerator always runs in float32 even when ComfyUI reports should_use_fp16=True
             fake_mm = types.SimpleNamespace(should_use_fp16=lambda dev: False)
             self.assertEqual(up_mod._resolve_compute_dtype(types.SimpleNamespace(type="cuda"), fake_mm), torch.float32)
             fake_mm_fp16 = types.SimpleNamespace(should_use_fp16=lambda dev: True)
-            self.assertEqual(up_mod._resolve_compute_dtype(types.SimpleNamespace(type="cuda"), fake_mm_fp16), torch.float16)
+            self.assertEqual(up_mod._resolve_compute_dtype(types.SimpleNamespace(type="cuda"), fake_mm_fp16), torch.float32)
+
+    # C09 / M-C4
+    def test_resolve_compute_dtype_always_fp32(self):
+        env = _get_comfy_env()
+        fake_mm_fp16 = types.SimpleNamespace(should_use_fp16=lambda dev: True)
+        fake_mm_fp32 = types.SimpleNamespace(should_use_fp16=lambda dev: False)
+        for dev_type in ("cuda", "cpu", "mps", "xpu"):
+            dev = types.SimpleNamespace(type=dev_type)
+            self.assertEqual(up_mod._resolve_compute_dtype(dev, fake_mm_fp16), torch.float32)
+            self.assertEqual(up_mod._resolve_compute_dtype(dev, fake_mm_fp32), torch.float32)
+            self.assertEqual(up_mod._resolve_compute_dtype(dev, None), torch.float32)
+
+        # GroupNorm FP32 protection: variance of fp16 values near 400.0 exceeds fp16 max (65504)
+        # and would overflow/NaN in naive fp16 GroupNorm, but stays finite in _FP32GroupNorm.
+        with torch.no_grad():
+            m2d = up_mod.VideoLatentResizer(
+                in_channels=4, in_blocks=1, out_blocks=1, channels=8,
+                embed_dim=8, num_frequencies=3, tier_dim=6, temporal_every=0, temporal_kernel=1,
+            ).to(dtype=torch.float16)
+            gn = m2d.resizer.norm_out
+            x_hi = torch.linspace(-400.0, 400.0, 8 * 4 * 4, dtype=torch.float16).view(1, 8, 4, 4)
+            y_gn = gn(x_hi)
+            self.assertEqual(y_gn.dtype, torch.float16)
+            self.assertTrue(bool(torch.isfinite(y_gn).all()))
+            ref_gn = F.group_norm(
+                x_hi.float(), gn.num_groups, gn.weight.float(), gn.bias.float(), gn.eps
+            ).to(torch.float16)
+            self.assertLess(float((y_gn.float() - ref_gn.float()).abs().max().item()), 1e-2)
+
+        # End-to-end upscale_video_latent executes forward in float32 even when should_use_fp16=True
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "fp32_guard.safetensors"
+            _save_safetensors(p, _make_tiny_state_dict(seed=42, dtype=torch.float16))
+            m_cpu = up_mod._load_cached_upscaler(str(p), 24, torch.float32)
+            seen_dtypes = []
+            orig_fwd = m_cpu.forward
+
+            def spy_fwd(inp, *a, **kw):
+                seen_dtypes.append(inp.dtype)
+                return orig_fwd(inp, *a, **kw)
+
+            fake_dev = types.SimpleNamespace(type="cuda")
+            orig_to = m_cpu.to
+            orig_tensor_to = torch.Tensor.to
+
+            def patched_tensor_to(self_t, *a, **kw):
+                if kw.get("device") is fake_dev:
+                    kw = dict(kw, device="cpu")
+                if a and a[0] is fake_dev:
+                    a = ("cpu",) + a[1:]
+                return orig_tensor_to(self_t, *a, **kw)
+
+            with (
+                mock.patch.object(env["mm"], "get_torch_device", return_value=fake_dev),
+                mock.patch.object(env["mm"], "should_use_fp16", return_value=True),
+                mock.patch.object(env["mm"], "free_memory", return_value=None),
+                mock.patch.object(env["mm"], "soft_empty_cache", return_value=None),
+                mock.patch.object(
+                    up_mod,
+                    "_get_minimax_norm_stats",
+                    side_effect=lambda c, d, dt: (
+                        torch.zeros(1, c, 1, 1, 1, dtype=dt),
+                        torch.ones(1, c, 1, 1, 1, dtype=dt),
+                    ),
+                ),
+                mock.patch.object(m_cpu, "to", side_effect=lambda dest, *a, **kw: m_cpu if dest == fake_dev else orig_to("cpu")),
+                mock.patch.object(m_cpu, "forward", side_effect=spy_fwd),
+                mock.patch.object(torch.Tensor, "to", patched_tensor_to),
+            ):
+                x_fp16 = torch.randn(1, 24, 2, 4, 6, dtype=torch.float16)
+                y = up_mod.upscale_video_latent(x_fp16, 6, 9, str(p), sharpness=1)
+            self.assertEqual(seen_dtypes, [torch.float32])
+            self.assertEqual(y.dtype, torch.float16)
+            self.assertTrue(bool(torch.isfinite(y).all()))
+
+    # C09 / M-C7
+    def test_3d_chunked_overlap_blending_continuity(self):
+        sd = _make_tiny_3d_state_dict(
+            in_channels=24,
+            channels=8,
+            in_blocks=1,
+            out_blocks=1,
+            embed_dim=8,
+            temporal_every=2,
+            temporal_kernel=5,
+            seed=404,
+        )
+        with torch.device("meta"):
+            model = up_mod.LatentResizer3D(
+                in_channels=24,
+                in_blocks=1,
+                out_blocks=1,
+                channels=8,
+                embed_dim=8,
+                temporal_every=2,
+                temporal_kernel=5,
+            )
+        model.load_state_dict(sd, strict=True, assign=True)
+        model.eval()
+        self.assertEqual(model.temporal_overlap(), 5)
+
+        # Boundary 1: T < chunk_frames (4 < 6) and T == chunk_frames (6 == 6) -> single _forward_seg, bit-exact
+        for t_short in (4, 6):
+            with self.subTest(t_short=t_short):
+                x_short = torch.randn(1, 24, t_short, 4, 6)
+                with torch.no_grad():
+                    ref_short = model(x_short, target_hw=(6, 9), enable_chunking=False)
+                    with mock.patch.object(model, "_forward_seg", wraps=model._forward_seg) as spy_s:
+                        got_short = model(x_short, target_hw=(6, 9), enable_chunking=True, chunk_frames=6)
+                self.assertEqual(spy_s.call_count, 1)
+                self.assertTrue(torch.equal(got_short, ref_short))
+
+        # Boundary 2: T > chunk_frames (T=14, chunk_frames=6 -> 3 chunks) with smooth temporal ramp
+        # so inter-chunk GroupNorm stats differ cleanly across seam t=5->6.
+        for b in (1, 2):
+            with self.subTest(batch=b):
+                gen = torch.Generator().manual_seed(404 + b)
+                x0 = torch.randn((b, 24, 1, 4, 6), generator=gen, dtype=torch.float32)
+                amp = torch.linspace(0.2, 2.5, 14, dtype=torch.float32).view(1, 1, 14, 1, 1)
+                x = x0 * amp
+                with torch.no_grad():
+                    ref_full = model(x, target_hw=(6, 9), enable_chunking=False)
+                    ref_lin = _reference_chunked_3d(model, x, (6, 9), chunk_frames=6, linear_blend=True)
+                    ref_hard = _reference_chunked_3d(model, x, (6, 9), chunk_frames=6, linear_blend=False)
+                    with mock.patch.object(model, "_forward_seg", wraps=model._forward_seg) as spy_c:
+                        got_chunked = model(x, target_hw=(6, 9), enable_chunking=True, chunk_frames=6)
+
+                self.assertEqual(spy_c.call_count, 3)
+                self.assertEqual(tuple(got_chunked.shape), (b, 24, 14, 6, 9))
+                self.assertTrue(bool(torch.isfinite(got_chunked).all()))
+                self.assertLess(float((got_chunked - ref_lin).abs().max().item()), 1e-5)
+
+                # Seam continuity vs unchunked reference: linear cross-fade suppresses boundary jump vs hard overwrite
+                err_lin = got_chunked - ref_full
+                err_hard = ref_hard - ref_full
+                seam_jump_lin = float((err_lin[:, :, 6] - err_lin[:, :, 5]).pow(2).mean().sqrt().item())
+                seam_jump_hard = float((err_hard[:, :, 6] - err_hard[:, :, 5]).pow(2).mean().sqrt().item())
+                self.assertGreater(seam_jump_hard, 1e-4)
+                self.assertLess(
+                    seam_jump_lin,
+                    seam_jump_hard * 0.5,
+                    f"linear blend did not suppress seam jump: lin={seam_jump_lin} hard={seam_jump_hard}",
+                )
+
+    # C09 (adaptive 6 GB chunk sizing + finally CPU offload on 3D & 2D)
+    def test_adaptive_chunk_frames_low_vram_and_finally_offload(self):
+        env = _get_comfy_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            p3d = Path(tmp) / "tiny_3d_adapt.safetensors"
+            _save_safetensors(
+                p3d,
+                _make_tiny_3d_state_dict(
+                    in_channels=24,
+                    channels=8,
+                    in_blocks=1,
+                    out_blocks=1,
+                    embed_dim=8,
+                    temporal_every=2,
+                    temporal_kernel=3,
+                    seed=455,
+                ),
+            )
+            m3d = up_mod._load_cached_upscaler(str(p3d), 24, torch.float32)
+            weights_bytes = sum(p.numel() for p in m3d.parameters()) * 4
+            per_frame = 6 * 1 * 8 * 6 * 9 * 4  # B=1, ch=8, target_hw=(6,9), fp32
+            overhead = 4 * m3d.temporal_overlap()  # 12
+            free_high = 16 * 1024 * 1024 * 1024
+            free_mid = int((weights_bytes + (overhead + 7) * per_frame + per_frame // 2) / 0.75) + 1024
+            free_low = weights_bytes + per_frame  # forces floor eff_chunk == 4
+
+            fake_dev = types.SimpleNamespace(type="cuda")
+            cur_free = [free_high]
+            to_calls = []
+            soft_empty_calls = []
+            orig_to = m3d.to
+            orig_tensor_to = torch.Tensor.to
+
+            def spy_to(dest, *a, **kw):
+                to_calls.append(dest)
+                if dest == fake_dev:
+                    return m3d
+                return orig_to("cpu")
+
+            def patched_tensor_to(self_t, *a, **kw):
+                if kw.get("device") is fake_dev:
+                    kw = dict(kw, device="cpu")
+                if a and a[0] is fake_dev:
+                    a = ("cpu",) + a[1:]
+                return orig_tensor_to(self_t, *a, **kw)
+
+            def fake_norm_stats(c, dev, dtype):
+                return (
+                    torch.zeros(1, c, 1, 1, 1, dtype=dtype),
+                    torch.ones(1, c, 1, 1, 1, dtype=dtype),
+                )
+
+            x10 = torch.randn(1, 24, 10, 4, 6, dtype=torch.float32)
+            x3 = torch.randn(1, 24, 3, 4, 6, dtype=torch.float32)
+
+            with (
+                mock.patch.object(env["mm"], "get_torch_device", return_value=fake_dev),
+                mock.patch.object(env["mm"], "should_use_fp16", return_value=True),
+                mock.patch.object(env["mm"], "get_free_memory", side_effect=lambda dev: cur_free[0]),
+                mock.patch.object(env["mm"], "free_memory", return_value=None),
+                mock.patch.object(env["mm"], "soft_empty_cache", side_effect=lambda: soft_empty_calls.append(1)),
+                mock.patch.object(up_mod, "_get_minimax_norm_stats", side_effect=fake_norm_stats),
+                mock.patch.object(m3d, "to", side_effect=spy_to),
+                mock.patch.object(torch.Tensor, "to", patched_tensor_to),
+            ):
+                # Direct adaptive helper checks across high / mid / tight VRAM regimes
+                self.assertEqual(
+                    up_mod._resolve_adaptive_chunk_frames(m3d, x10, (6, 9), fake_dev, torch.float32, env["mm"]),
+                    up_mod.DEFAULT_CHUNK_FRAMES,
+                )
+                cur_free[0] = free_mid
+                mid_chunk = up_mod._resolve_adaptive_chunk_frames(m3d, x10, (6, 9), fake_dev, torch.float32, env["mm"])
+                self.assertGreater(mid_chunk, 4)
+                self.assertLess(mid_chunk, up_mod.DEFAULT_CHUNK_FRAMES)
+                self.assertEqual(mid_chunk, 7)
+
+                cur_free[0] = free_low
+                self.assertEqual(
+                    up_mod._resolve_adaptive_chunk_frames(m3d, x10, (6, 9), fake_dev, torch.float32, env["mm"]),
+                    4,
+                )
+                # Explicit caller chunk_frames overrides adaptive sizing
+                self.assertEqual(
+                    up_mod._resolve_adaptive_chunk_frames(
+                        m3d, x10, (6, 9), fake_dev, torch.float32, env["mm"], chunk_frames=6
+                    ),
+                    6,
+                )
+
+                # Effective behavior: high VRAM (eff_chunk=32) runs T=10 in 1 segment;
+                # low VRAM (eff_chunk=4) splits T=10 into 3 segments, while T=3 < 4 stays 1 segment!
+                cur_free[0] = free_high
+                with mock.patch.object(m3d, "_forward_seg", wraps=m3d._forward_seg) as spy_hi:
+                    y_hi = up_mod.upscale_video_latent(x10, 6, 9, str(p3d), sharpness=1)
+                self.assertEqual(spy_hi.call_count, 1)
+                self.assertEqual(tuple(y_hi.shape), (1, 24, 10, 6, 9))
+
+                cur_free[0] = free_low
+                to_calls.clear()
+                soft_empty_calls.clear()
+                with mock.patch.object(m3d, "_forward_seg", wraps=m3d._forward_seg) as spy_lo:
+                    y_lo = up_mod.upscale_video_latent(x10, 6, 9, str(p3d), sharpness=1)
+                self.assertEqual(spy_lo.call_count, 3)
+                self.assertTrue(bool(torch.isfinite(y_lo).all()))
+                self.assertEqual(to_calls, [fake_dev, "cpu"])
+                self.assertEqual(len(soft_empty_calls), 1)
+
+                # T=3 < eff_chunk=4 -> single segment with zero redundant chunk boundaries
+                with mock.patch.object(m3d, "_forward_seg", wraps=m3d._forward_seg) as spy_t3:
+                    y_t3 = up_mod.upscale_video_latent(x3, 6, 9, str(p3d), sharpness=1)
+                self.assertEqual(spy_t3.call_count, 1)
+                self.assertEqual(tuple(y_t3.shape), (1, 24, 3, 6, 9))
+
+                # Exception during 3D forward -> OOM halves chunk & finally STILL offloads to CPU & clears cache
+                to_calls.clear()
+                soft_empty_calls.clear()
+                with mock.patch.object(m3d, "forward", side_effect=RuntimeError("CUDA out of memory")):
+                    with self.assertRaisesRegex(RuntimeError, "out of memory"):
+                        up_mod.upscale_video_latent(x10, 6, 9, str(p3d), sharpness=1)
+                self.assertEqual(to_calls, [fake_dev, "cpu"])
+                self.assertGreaterEqual(len(soft_empty_calls), 2)
+
+    def test_oom_chunk_halving_retry_and_exhaustion(self):
+        env = _get_comfy_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            p3d = Path(tmp) / "m3d_oom.safetensors"
+            _save_safetensors(p3d, _make_tiny_3d_state_dict(seed=93, dtype=torch.float32))
+            m3d = up_mod._load_cached_upscaler(str(p3d), 24, torch.float32)
+
+            fake_dev = torch.device("meta")
+            orig_tensor_to = torch.Tensor.to
+            to_calls = []
+            soft_empty_calls = []
+
+            def spy_to(target, *a, **kw):
+                to_calls.append(target)
+                return m3d
+
+            def patched_tensor_to(self_t, *a, **kw):
+                if a and a[0] == fake_dev:
+                    a = (torch.device("cpu"),) + a[1:]
+                if kw.get("device") == fake_dev:
+                    kw = dict(kw, device=torch.device("cpu"))
+                return orig_tensor_to(self_t, *a, **kw)
+
+            def fake_norm_stats(c, dev, dtype):
+                return (
+                    torch.zeros(1, c, 1, 1, 1, dtype=dtype),
+                    torch.ones(1, c, 1, 1, 1, dtype=dtype),
+                )
+
+            x10 = torch.randn(1, 24, 10, 4, 6, dtype=torch.float32)
+            orig_fwd = m3d.forward
+
+            with (
+                mock.patch.object(env["mm"], "get_torch_device", return_value=fake_dev),
+                mock.patch.object(env["mm"], "should_use_fp16", return_value=True),
+                mock.patch.object(env["mm"], "get_free_memory", return_value=24 * 1024**3),
+                mock.patch.object(env["mm"], "free_memory", return_value=None),
+                mock.patch.object(env["mm"], "soft_empty_cache", side_effect=lambda: soft_empty_calls.append(1)),
+                mock.patch.object(up_mod, "_get_minimax_norm_stats", side_effect=fake_norm_stats),
+                mock.patch.object(m3d, "to", side_effect=spy_to),
+                mock.patch.object(torch.Tensor, "to", patched_tensor_to),
+            ):
+                # 1) OOM at chunk=8 and chunk=4 halves to chunk=2 and succeeds cleanly
+                seen_chunks = []
+                oom_cls = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", RuntimeError)
+
+                def _oom_until_2(x_in, *, target_hw, enable_chunking=True, chunk_frames=None, tier=None):
+                    seen_chunks.append(chunk_frames)
+                    if chunk_frames is None or chunk_frames > 2:
+                        if len(seen_chunks) == 1:
+                            raise oom_cls("CUDA out of memory (simulated)")
+                        raise RuntimeError("CUDA out of memory (simulated)")
+                    return orig_fwd(x_in, target_hw=target_hw, enable_chunking=enable_chunking, chunk_frames=chunk_frames, tier=tier)
+
+                soft_empty_calls.clear()
+                to_calls.clear()
+                with mock.patch.object(m3d, "forward", side_effect=_oom_until_2):
+                    y_ok = up_mod.upscale_video_latent(x10, 6, 9, str(p3d), sharpness=1, chunk_frames=8)
+                self.assertEqual(seen_chunks, [8, 4, 2])
+                self.assertEqual(tuple(y_ok.shape), (1, 24, 10, 6, 9))
+                self.assertTrue(bool(torch.isfinite(y_ok).all()))
+                self.assertEqual(to_calls, [fake_dev, "cpu"])
+                self.assertEqual(len(soft_empty_calls), 3)  # 2 OOM reclaims + 1 finally
+
+                # 2) OOM once at chunk=1 retries once after cache reclaim and succeeds
+                seen_1 = []
+
+                def _oom_once_at_1(x_in, *, target_hw, enable_chunking=True, chunk_frames=None, tier=None):
+                    seen_1.append(chunk_frames)
+                    if len(seen_1) == 1:
+                        raise RuntimeError("CUDA out of memory")
+                    return orig_fwd(x_in, target_hw=target_hw, enable_chunking=enable_chunking, chunk_frames=chunk_frames, tier=tier)
+
+                with mock.patch.object(m3d, "forward", side_effect=_oom_once_at_1):
+                    y_1 = up_mod.upscale_video_latent(x10, 6, 9, str(p3d), sharpness=1, chunk_frames=1)
+                self.assertEqual(seen_1, [1, 1])
+                self.assertEqual(tuple(y_1.shape), (1, 24, 10, 6, 9))
+
+                # 3) Persistent OOM halves 4->2->1->1(final) then raises clear RuntimeError
+                seen_exhaust = []
+
+                def _always_oom(x_in, *, target_hw, enable_chunking=True, chunk_frames=None, tier=None):
+                    seen_exhaust.append(chunk_frames)
+                    raise RuntimeError("CUDA out of memory")
+
+                with mock.patch.object(m3d, "forward", side_effect=_always_oom):
+                    with self.assertRaisesRegex(RuntimeError, "out of memory even after halving"):
+                        up_mod.upscale_video_latent(x10, 6, 9, str(p3d), sharpness=1, chunk_frames=4)
+                self.assertEqual(seen_exhaust, [4, 2, 1, 1])
+
+                # 4) Non-OOM RuntimeError must NOT retry
+                seen_non_oom = []
+
+                def _non_oom(x_in, *, target_hw, enable_chunking=True, chunk_frames=None, tier=None):
+                    seen_non_oom.append(chunk_frames)
+                    raise RuntimeError("simulated non-memory kernel failure")
+
+                soft_empty_calls.clear()
+                with mock.patch.object(m3d, "forward", side_effect=_non_oom):
+                    with self.assertRaisesRegex(RuntimeError, "non-memory kernel failure"):
+                        up_mod.upscale_video_latent(x10, 6, 9, str(p3d), sharpness=1, chunk_frames=8)
+                self.assertEqual(seen_non_oom, [8])
+                self.assertEqual(len(soft_empty_calls), 1)
+
+                # 5) enable_chunking=False & T=8 OOM -> auto-enables chunking at T//2=4 (and halves to 2 if OOM persists)
+                x8 = torch.randn(1, 24, 8, 4, 6, dtype=torch.float32)
+                y_ref_c4 = up_mod.upscale_video_latent(x8, 6, 9, str(p3d), sharpness=1, enable_chunking=True, chunk_frames=4)
+                seen_auto4 = []
+
+                def _oom_unchunked_then_4(x_in, *, target_hw, enable_chunking=True, chunk_frames=None, tier=None):
+                    seen_auto4.append((bool(enable_chunking), chunk_frames))
+                    if not enable_chunking:
+                        raise RuntimeError("CUDA out of memory (unchunked T=8)")
+                    return orig_fwd(x_in, target_hw=target_hw, enable_chunking=enable_chunking, chunk_frames=chunk_frames, tier=tier)
+
+                with mock.patch.object(m3d, "forward", side_effect=_oom_unchunked_then_4):
+                    y_auto4 = up_mod.upscale_video_latent(x8, 6, 9, str(p3d), sharpness=1, enable_chunking=False)
+                self.assertEqual(seen_auto4, [(False, None), (True, 4)])
+                self.assertTrue(bool(torch.allclose(y_auto4, y_ref_c4, atol=1e-6)))
+
+                seen_auto2 = []
+
+                def _oom_until_auto2(x_in, *, target_hw, enable_chunking=True, chunk_frames=None, tier=None):
+                    seen_auto2.append((bool(enable_chunking), chunk_frames))
+                    if (not enable_chunking) or (chunk_frames is not None and chunk_frames > 2):
+                        raise RuntimeError("CUDA out of memory")
+                    return orig_fwd(x_in, target_hw=target_hw, enable_chunking=enable_chunking, chunk_frames=chunk_frames, tier=tier)
+
+                with mock.patch.object(m3d, "forward", side_effect=_oom_until_auto2):
+                    y_auto2 = up_mod.upscale_video_latent(x8, 6, 9, str(p3d), sharpness=1, enable_chunking=False)
+                self.assertEqual(seen_auto2, [(False, None), (True, 4), (True, 2)])
+                self.assertEqual(tuple(y_auto2.shape), (1, 24, 8, 6, 9))
+
+                # 6) enable_chunking=False & T=1 OOM -> must NOT enable chunking; retries once unchunked
+                x1 = torch.randn(1, 24, 1, 4, 6, dtype=torch.float32)
+                seen_t1 = []
+
+                def _oom_once_t1(x_in, *, target_hw, enable_chunking=True, chunk_frames=None, tier=None):
+                    seen_t1.append((bool(enable_chunking), chunk_frames))
+                    if len(seen_t1) == 1:
+                        raise RuntimeError("CUDA out of memory (T=1)")
+                    return orig_fwd(x_in, target_hw=target_hw, enable_chunking=enable_chunking, chunk_frames=chunk_frames, tier=tier)
+
+                with mock.patch.object(m3d, "forward", side_effect=_oom_once_t1):
+                    y_t1 = up_mod.upscale_video_latent(x1, 6, 9, str(p3d), sharpness=1, enable_chunking=False)
+                self.assertEqual(seen_t1, [(False, None), (False, None)])
+                self.assertEqual(tuple(y_t1.shape), (1, 24, 1, 6, 9))
 
     # U06
     def test_cache_dtype_key_vram_estimate_and_finally_offload(self):
@@ -610,7 +1328,7 @@ class TestChunkingAndMemory(unittest.TestCase):
 
             # Activation-aware VRAM reservation + finally CPU offload on BOTH normal return & OOM error
             up_mod.clear_upscaler_cache()
-            m_cpu = up_mod._load_cached_upscaler(str(p1), 24, torch.float16)
+            m_cpu = up_mod._load_cached_upscaler(str(p1), 24, torch.float32)
             x = torch.randn(1, 24, 3, 4, 6, dtype=torch.float32)
             fake_dev = types.SimpleNamespace(type="cuda")
             free_calls = []
@@ -649,11 +1367,11 @@ class TestChunkingAndMemory(unittest.TestCase):
                 mock.patch.object(m_cpu, "to", side_effect=spy_to),
                 mock.patch.object(torch.Tensor, "to", patched_tensor_to),
             ):
-                # Normal path
+                # Normal path (runs in fp32 even when should_use_fp16=True)
                 y = up_mod.upscale_video_latent(x, 6, 9, str(p1), sharpness=3)
                 self.assertEqual(tuple(y.shape), (1, 24, 3, 6, 9))
                 self.assertEqual(len(free_calls), 1)
-                elem_size = 2
+                elem_size = 4
                 weights_bytes = sum(p.numel() for p in m_cpu.parameters()) * elem_size
                 expected_min = weights_bytes + 6 * 1 * 3 * 8 * 6 * 9 * elem_size
                 self.assertGreaterEqual(free_calls[0][0], expected_min)
@@ -661,14 +1379,14 @@ class TestChunkingAndMemory(unittest.TestCase):
                 self.assertEqual(to_calls, [fake_dev, "cpu"])
                 self.assertEqual(len(soft_empty_calls), 1)
 
-                # OOM path -> finally STILL offloads to CPU and calls soft_empty_cache
+                # OOM path -> OOM retry reclaims + finally STILL offloads to CPU and calls soft_empty_cache
                 to_calls.clear()
                 soft_empty_calls.clear()
                 with mock.patch.object(m_cpu, "forward", side_effect=RuntimeError("CUDA out of memory")):
                     with self.assertRaisesRegex(RuntimeError, "out of memory"):
                         up_mod.upscale_video_latent(x, 6, 9, str(p1), sharpness=3)
                 self.assertEqual(to_calls, [fake_dev, "cpu"])
-                self.assertEqual(len(soft_empty_calls), 1)
+                self.assertGreaterEqual(len(soft_empty_calls), 2)
 
 
 class TestH3LatentUpscaleNode(unittest.TestCase):
@@ -768,8 +1486,10 @@ class TestH3LatentUpscaleNode(unittest.TestCase):
                 self.assertTrue(torch.equal(an, audio))
                 self.assertGreater(float((v1 - vn).abs().max().item()), 1e-3)
 
-                # 4-widget INPUT_TYPES signature lock (no 5th widget added)
+                # 4-widget INPUT_TYPES signature lock (no 5th widget added) + SHARPNESS_DEFAULT == 1
+                self.assertEqual(up_mod.SHARPNESS_DEFAULT, 1)
                 it = plugin.NODE_CLASS_MAPPINGS["QuantFuncH3LatentUpscale"].INPUT_TYPES()
+                self.assertEqual(it["optional"]["sharpness"][1]["default"], 1)
                 widget_keys = [
                     k for sec in ("required", "optional")
                     for k, spec in it.get(sec, {}).items()
@@ -978,9 +1698,13 @@ class TestH3LatentUpscaleNode(unittest.TestCase):
 class TestNegativeSecurityAndFailClosed(unittest.TestCase):
     def setUp(self):
         up_mod.clear_upscaler_cache()
+        if _COMFY_ENV_CACHE is not None:
+            _COMFY_ENV_CACHE["plugin"].qfh3up.clear_upscaler_cache()
 
     def tearDown(self):
         up_mod.clear_upscaler_cache()
+        if _COMFY_ENV_CACHE is not None:
+            _COMFY_ENV_CACHE["plugin"].qfh3up.clear_upscaler_cache()
 
     # U09
     def test_all_security_header_arch_and_input_guards_fail_closed(self):
@@ -1213,13 +1937,13 @@ class TestNegativeSecurityAndFailClosed(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     up_mod._load_cached_upscaler(str(p_mixed), 24, torch.float32)
 
-                # Foreign LTX / 3D / missing 1 key / extra 1 key / wrong channel count (16ch)
+                # Foreign LTX / incomplete 3D / missing 1 key / extra 1 key / wrong channel count (16ch)
                 p_ltx = root / "ltx_foreign.safetensors"
                 _save_safetensors(p_ltx, {"conv_in.weight": torch.zeros(128, 128, 3, 3), "up.0.weight": torch.zeros(4)})
                 with self.assertRaises(ValueError):
                     up_mod._load_cached_upscaler(str(p_ltx), 24, torch.float32)
 
-                p_3d = root / "upscaler_3d.safetensors"
+                p_3d = root / "upscaler_3d_incomplete.safetensors"
                 _save_safetensors(p_3d, {"conv_in.weight": torch.zeros(64, 24, 3, 3, 3)})
                 with self.assertRaises(ValueError):
                     up_mod._load_cached_upscaler(str(p_3d), 24, torch.float32)
@@ -1384,6 +2108,112 @@ class TestNegativeSecurityAndFailClosed(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             up_mod.upscale_video_latent(x_ok, th, tw, "unused.safetensors", sharpness=bad_s)
 
+    # C09 (anti-DoS structural upper bounds + malformed 3D header fail-closed before safe_open)
+    def test_arch_dos_limits_and_3d_malformed_headers_rejected(self):
+        import safetensors
+
+        def _write_schema_header(path, expected_map):
+            hdr = {
+                k: {"dtype": "F16", "shape": list(shape), "data_offsets": [0, 0]}
+                for k, shape in expected_map.items()
+            }
+            _write_raw_safetensors_header(path, hdr, b"")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Anti-DoS upper-bound rejections (consistent headers so ONLY _validate_arch_bounds rejects!)
+            with mock.patch.object(safetensors, "safe_open", side_effect=AssertionError("safe_open must NOT be called")):
+                hostile_3d_cfgs = (
+                    ("3d_ch_2048", {"in_channels": 24, "channels": 2048, "in_blocks": 1, "out_blocks": 1, "embed_dim": 64, "temporal_every": 2, "temporal_kernel": 5}, 24),
+                    ("3d_inch_512", {"in_channels": 512, "channels": 64, "in_blocks": 1, "out_blocks": 1, "embed_dim": 64, "temporal_every": 2, "temporal_kernel": 5}, None),
+                    ("3d_emb_2048", {"in_channels": 24, "channels": 64, "in_blocks": 1, "out_blocks": 1, "embed_dim": 2048, "temporal_every": 2, "temporal_kernel": 5}, 24),
+                    ("3d_inblk_33", {"in_channels": 24, "channels": 64, "in_blocks": 33, "out_blocks": 1, "embed_dim": 64, "temporal_every": 2, "temporal_kernel": 5}, 24),
+                    ("3d_outblk_64", {"in_channels": 24, "channels": 64, "in_blocks": 1, "out_blocks": 64, "embed_dim": 64, "temporal_every": 2, "temporal_kernel": 5}, 24),
+                    ("3d_tk_9", {"in_channels": 24, "channels": 64, "in_blocks": 1, "out_blocks": 1, "embed_dim": 64, "temporal_every": 2, "temporal_kernel": 9}, 24),
+                    ("3d_tk_4", {"in_channels": 24, "channels": 64, "in_blocks": 1, "out_blocks": 1, "embed_dim": 64, "temporal_every": 2, "temporal_kernel": 4}, 24),
+                )
+                for tag, bad_cfg, exp_c in hostile_3d_cfgs:
+                    with self.subTest(hostile=tag):
+                        p = root / f"{tag}.safetensors"
+                        _write_schema_header(p, up_mod._build_expected_shapes_3d(bad_cfg))
+                        with self.assertRaises(ValueError):
+                            up_mod._load_cached_upscaler(str(p), exp_c, torch.float32)
+
+                hostile_2d_cfgs = (
+                    ("2d_ch_2048", {"in_channels": 24, "channels": 2048, "in_blocks": 1, "out_blocks": 1, "embed_dim": 128, "num_frequencies": 16, "tier_dim": 32, "temporal_every": 2, "temporal_kernel": 5}, 24),
+                    ("2d_inch_512", {"in_channels": 512, "channels": 64, "in_blocks": 1, "out_blocks": 1, "embed_dim": 128, "num_frequencies": 16, "tier_dim": 32, "temporal_every": 2, "temporal_kernel": 5}, None),
+                    ("2d_emb_2048", {"in_channels": 24, "channels": 64, "in_blocks": 1, "out_blocks": 1, "embed_dim": 2048, "num_frequencies": 16, "tier_dim": 32, "temporal_every": 2, "temporal_kernel": 5}, 24),
+                    ("2d_inblk_64", {"in_channels": 24, "channels": 64, "in_blocks": 64, "out_blocks": 1, "embed_dim": 128, "num_frequencies": 16, "tier_dim": 32, "temporal_every": 2, "temporal_kernel": 5}, 24),
+                    ("2d_tk_9", {"in_channels": 24, "channels": 64, "in_blocks": 1, "out_blocks": 1, "embed_dim": 128, "num_frequencies": 16, "tier_dim": 32, "temporal_every": 2, "temporal_kernel": 9}, 24),
+                )
+                for tag, bad_cfg, exp_c in hostile_2d_cfgs:
+                    with self.subTest(hostile=tag):
+                        p = root / f"{tag}.safetensors"
+                        _write_schema_header(p, up_mod._build_expected_shapes(bad_cfg))
+                        with self.assertRaises(ValueError):
+                            up_mod._load_cached_upscaler(str(p), exp_c, torch.float32)
+
+                # 2. Malformed 3D headers rejected BEFORE safe_open
+                valid_3d_sd = _make_tiny_3d_state_dict(
+                    in_channels=24, channels=8, in_blocks=2, out_blocks=2, embed_dim=8, temporal_every=2, temporal_kernel=5, seed=901
+                )
+                p_base = root / "valid_3d_tpl.safetensors"
+                _save_safetensors(p_base, valid_3d_sd)
+                base_hdr, base_payload = _read_raw_safetensors_parts(p_base)
+
+                def _remove_out_temporal_contiguous(h):
+                    for k in [k for k in h if k.startswith("out_blocks.1.")]:
+                        h.pop(k)
+                    for k in [k for k in h if k.startswith("out_blocks.2.")]:
+                        h[k.replace("out_blocks.2.", "out_blocks.1.", 1)] = h.pop(k)
+
+                for m_tag, mut_fn in (
+                    ("missing_embed_bias", lambda h: h.pop("embed.2.bias")),
+                    ("missing_block_key", lambda h: h.pop("in_blocks.0.out_norm.bias")),
+                    ("extra_garbage_key", lambda h: h.__setitem__("extra.junk.weight", {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]})),
+                    ("conv_in_4d", lambda h: h["conv_in.weight"].__setitem__("shape", [8, 24, 3, 3])),
+                    ("conv_in_k5", lambda h: h["conv_in.weight"].__setitem__("shape", [8, 24, 5, 5, 5])),
+                    ("conv_out_ch_mismatch", lambda h: h["conv_out.weight"].__setitem__("shape", [16, 8, 3, 3, 3])),
+                    ("embed_in_width_2", lambda h: h["embed.0.weight"].__setitem__("shape", [8, 2])),
+                    ("norm_out_bad_shape", lambda h: h["norm_out.bias"].__setitem__("shape", [9])),
+                    ("dwconv_mismatch", lambda h: h["out_blocks.1.dwconv.weight"].__setitem__("shape", [8, 1, 3, 1, 1])),
+                    ("in_blocks_gap", lambda h: h.update({k.replace("in_blocks.0.", "in_blocks.5."): copy.deepcopy(v) for k, v in list(h.items()) if k.startswith("in_blocks.0.")})),
+                    ("mixed_2d_and_3d", lambda h: h.__setitem__("resizer.conv_in.weight", {"dtype": "F32", "shape": [8, 24, 3, 3], "data_offsets": [0, 0]})),
+                    ("asymmetric_temporal_out_gap", lambda h: [h.pop(k) for k in list(h) if k.startswith("out_blocks.1.")]),
+                    ("asymmetric_temporal_out_contiguous", _remove_out_temporal_contiguous),
+                ):
+                    with self.subTest(malformed_3d=m_tag):
+                        hdr_bad = copy.deepcopy(base_hdr)
+                        mut_fn(hdr_bad)
+                        p_bad = root / f"mal3d_{m_tag}.safetensors"
+                        _write_raw_safetensors_header(p_bad, hdr_bad, base_payload)
+                        with self.assertRaises(ValueError):
+                            up_mod._load_cached_upscaler(str(p_bad), 24, torch.float32)
+
+                # Wrong in_channels (16ch vs expected 24ch)
+                p_3d_16 = root / "ch16_3d.safetensors"
+                _save_safetensors(p_3d_16, _make_tiny_3d_state_dict(in_channels=16, seed=902))
+                with self.assertRaises(ValueError):
+                    up_mod._load_cached_upscaler(str(p_3d_16), 24, torch.float32)
+
+        # 3. Direct constructor defense-in-depth rejects oversized specs
+        with torch.device("meta"):
+            for bad_kw in (
+                {"channels": 2048},
+                {"in_channels": 512},
+                {"embed_dim": 2048},
+                {"in_blocks": 33},
+                {"out_blocks": 33},
+                {"temporal_kernel": 9},
+                {"temporal_kernel": 4},
+            ):
+                with self.subTest(ctor_3d=bad_kw):
+                    with self.assertRaises(ValueError):
+                        up_mod.LatentResizer3D(**bad_kw)
+                with self.subTest(ctor_2d=bad_kw):
+                    with self.assertRaises(ValueError):
+                        up_mod.VideoLatentResizer(**bad_kw)
+
 
 class TestDegradedImport(unittest.TestCase):
     # U11 (upscaler & __init__ degraded import)
@@ -1395,6 +2225,7 @@ class TestDegradedImport(unittest.TestCase):
             f"spec_up = importlib.util.spec_from_file_location('qf_up_pure', {str(MODULE_PATH)!r})\n"
             "mod_up = importlib.util.module_from_spec(spec_up)\n"
             "spec_up.loader.exec_module(mod_up)\n"
+            "assert mod_up.SHARPNESS_DEFAULT == 1\n"
             "assert mod_up.validate_sharpness(3) == 3\n"
             "assert mod_up.validate_upscale_model_name('ok.safetensors') == ('ok.safetensors',)\n"
             "assert mod_up.latent_upscale_model_choices(None) == ['none']\n"
@@ -1684,6 +2515,65 @@ class TestMutations(unittest.TestCase):
                 TestH3LatentUpscaleNode("test_comfy_validate_prompt_multiroot_wildcard_choices_and_console_safe").debug()
         finally:
             cls.VALIDATE_INPUTS = orig_vi
+
+    # M-C4
+    def test_mutation_m_c4_fp32_compute_dtype_caught(self):
+        m_fp16 = self._exec_mutated(
+            lambda s: s.replace(
+                "    _ = (dev, mm_mod)\n    return torch.float32",
+                "    return torch.float16 if (getattr(dev, 'type', 'cpu') != 'cpu' and mm_mod is not None and mm_mod.should_use_fp16(dev)) else torch.float32",
+                1,
+            )
+        )
+        with mock.patch.object(sys.modules[__name__], "up_mod", m_fp16):
+            with self.assertRaises(AssertionError):
+                TestChunkingAndMemory("test_resolve_compute_dtype_always_fp32").debug()
+
+    # M-C7 + anti-DoS structural bound mutation
+    def test_mutation_m_c7_3d_overlap_linear_blend_and_dos_bounds_caught(self):
+        # (a) Deleting 3D overlap linear blending (direct boundary overwrite) -> MUST fail RED
+        m_hard = self._exec_mutated(
+            lambda s: s.replace(
+                "                    out_start = max(0, seg_start - overlap)\n"
+                "                    out_end = min(t, seg_end + overlap)",
+                "                    out_start = seg_start\n"
+                "                    out_end = seg_end",
+                1,
+            )
+        )
+        with mock.patch.object(sys.modules[__name__], "up_mod", m_hard):
+            with self.assertRaises(AssertionError):
+                TestChunkingAndMemory("test_3d_chunked_overlap_blending_continuity").debug()
+
+        # (b) Removing linear ramp weights (flat overlap average) -> MUST fail RED
+        m_flat = self._exec_mutated(
+            lambda s: s.replace("if seg_start > out_start:", "if False:", 1).replace(
+                "if out_end > seg_end:", "if False:", 1
+            )
+        )
+        with mock.patch.object(sys.modules[__name__], "up_mod", m_flat):
+            with self.assertRaises(AssertionError):
+                TestChunkingAndMemory("test_3d_chunked_overlap_blending_continuity").debug()
+
+        # (c) Loosening anti-DoS max_channels bound -> MUST fail RED
+        m_dos = self._exec_mutated(lambda s: s.replace("max_channels = 1024", "max_channels = 4096", 1))
+        with mock.patch.object(sys.modules[__name__], "up_mod", m_dos):
+            with self.assertRaises(AssertionError):
+                TestNegativeSecurityAndFailClosed("test_arch_dos_limits_and_3d_malformed_headers_rejected").debug()
+
+        # (d) Disabling OOM chunk halving retry -> MUST fail RED
+        m_no_oom = self._exec_mutated(lambda s: s.replace("if not _is_oom_exception(exc, torch):", "if True:", 1))
+        with mock.patch.object(sys.modules[__name__], "up_mod", m_no_oom):
+            with self.assertRaises((AssertionError, RuntimeError)):
+                TestChunkingAndMemory("test_oom_chunk_halving_retry_and_exhaustion").debug()
+
+        # (e) Disabling enable_chunking=False -> auto-chunk T//2 OOM recovery -> MUST fail RED
+        m_no_auto_chunk = self._exec_mutated(
+            lambda s: s.replace("elif (not cur_enable_chunking) and int(t) > 1:", "elif False:", 1)
+        )
+        with mock.patch.object(sys.modules[__name__], "up_mod", m_no_auto_chunk):
+            with self.assertRaises((AssertionError, RuntimeError)):
+                TestChunkingAndMemory("test_oom_chunk_halving_retry_and_exhaustion").debug()
 
 
 if __name__ == "__main__":

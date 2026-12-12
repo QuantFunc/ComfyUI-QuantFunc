@@ -100,6 +100,48 @@ def _family_tensor_keys(family, *, prefix=""):
             "modulation.1.weight",
             "transformer_blocks.0.img_mlp.gate_up.weight",
         ],
+        "flux2": [
+            "double_stream_modulation_img.lin.weight",
+            "double_stream_modulation_txt.lin.weight",
+            "single_stream_modulation.lin.weight",
+            "double_blocks.0.img_attn.qkv.weight",
+        ],
+        "flux3": [
+            "txt_mode_blocks.0.linear1.weight",
+            "single_stream_modulations.txt.lin.weight",
+            "content_mode_blocks.image.0.linear1.weight",
+        ],
+        "qwen-image": [
+            "img_in.weight",
+            "txt_norm.weight",
+            "txt_in.weight",
+            "transformer_blocks.0.img_mod.1.weight",
+            "transformer_blocks.0.attn.to_q.weight",
+        ],
+        "wan": [
+            "head.modulation",
+            "patch_embedding.weight",
+            "blocks.0.self_attn.q.weight",
+        ],
+        "ideogram46": [
+            "ref_latent_proj.weight",
+            "reference_latent_indicator.weight",
+            "embed_image_indicator.weight",
+            "input_proj.weight",
+            "joint_blocks.0.x_block.attn.qkv.weight",
+        ],
+        "zimage": [
+            "cap_pad_token",
+            "x_pad_token",
+            "noise_refiner.0.attention.qkv.weight",
+            "context_refiner.0.attention.qkv.weight",
+            "layers.0.attention.qkv.weight",
+        ],
+        "fibo2": [
+            "perceiver.latent_queries",
+            "final_layer.linear.weight",
+            "layers.0.attention.qkv.weight",
+        ],
     }[family]
     return [f"{prefix}{k}" for k in raw]
 
@@ -108,6 +150,8 @@ def _make_canonical_ckpt(path, family, *, quant_kind="comfy_quant_payload", pref
                          weight_dtype="I8", extra_meta=None, linear_dtype=None):
     keys = _family_tensor_keys(family, prefix=prefix)
     hdr = {k: _w(weight_dtype) for k in keys}
+    if family == "wan":
+        hdr[f"{prefix}patch_embedding.weight"] = {"dtype": "F32", "shape": [5120, 16, 1, 2, 2], "data_offsets": [0, 16]}
     payloads = {}
     target_prefix = keys[-1][:-len(".weight")] if keys[-1].endswith(".weight") else keys[0]
     cq_meta = {"format": fmt, "convrot": True, "convrot_groupsize": 256}
@@ -202,7 +246,7 @@ class CheckpointHeaderPreflightTests(unittest.TestCase):
                     p, "minimax-h3", model_config="minimax-h3-fl2va", transformer_name=fname, expected_patterns=h3_pats,
                 )
 
-    def test_all_six_families_and_wrapper_prefixes_pass_with_arbitrary_names(self):
+    def test_all_thirteen_families_and_wrapper_prefixes_pass_with_arbitrary_names(self):
         families = (
             ("minimax-h3", "minimax-h3-fl2va", "comfy_quant_payload", "int8_tensorwise"),
             ("minimax-h3-image", "minimax-h3-image-int4", "qweight", "nvfp4"),
@@ -210,6 +254,13 @@ class CheckpointHeaderPreflightTests(unittest.TestCase):
             ("ltx2", "ltx2-2.5-22b", "comfy_quant_payload", "int8_tensorwise"),
             ("krea2", "krea2-turbo-int4", "comfy_quant_header_only", "int8_tensorwise"),
             ("qwenimage21", "qwen-image-2.1-int4", "qmeta", "asym_w4a8_int8"),
+            ("flux2", "flux2", "comfy_quant_payload", "int8_tensorwise"),
+            ("flux3", "flux3", "comfy_quant_payload", "int8_tensorwise"),
+            ("qwen-image", "qwen-image", "comfy_quant_payload", "int8_tensorwise"),
+            ("wan", "wan-2.2", "comfy_quant_payload", "int8_tensorwise"),
+            ("ideogram46", "ideogram-4.6-dev", "comfy_quant_payload", "int8_tensorwise"),
+            ("zimage", "z-image", "comfy_quant_payload", "int8_tensorwise"),
+            ("fibo2", "fibo2", "comfy_quant_payload", "int8_tensorwise"),
         )
         for fam, cfg, qk, fmt in families:
             for pfx in ("", "model.diffusion_model.", "diffusion_model.", "transformer.", "model."):
@@ -626,6 +677,199 @@ class CheckpointHeaderPreflightTests(unittest.TestCase):
         finally:
             sys.modules.pop("_qf_preflight_pkg.qf_file_hints", None)
             sys.modules.pop("_qf_preflight_pkg", None)
+
+    def test_v027_new_family_discriminators_and_convrot_groupsize_rules(self):
+        # 1) Diffusers FLUX.2 carrying .to_add_out. MUST still detect as flux2 (not hijacked by qwen-image)
+        p_fl2_diff = _write_st(self.tmp / "flux2_diffusers.safetensors", {
+            "double_stream_modulation_img.linear.weight": _w("BF16"),
+            "double_stream_modulation_txt.linear.weight": _w("BF16"),
+            "single_stream_modulation.linear.weight": _w("BF16"),
+            "transformer_blocks.0.attn.to_add_out.weight": _w("I8"),
+            "transformer_blocks.0.attn.to_add_out.comfy_quant": _cq_stub(),
+        }, payloads={"transformer_blocks.0.attn.to_add_out.comfy_quant": b'{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256}'})
+        qf_file_hints.verify_checkpoint_header_for_family(p_fl2_diff, "flux2", model_config="flux2")
+
+        # 2) Wan 2.1 CLIP-I2V, Wan 2.1 VACE, Ideogram 4.0, Lumina-2.0 strictly rejected fail-closed
+        p_wan21_clip = _write_st(self.tmp / "wan21_clip.safetensors", {
+            "head.modulation": _w("BF16"),
+            "patch_embedding.weight": {"dtype": "F32", "shape": [5120, 36, 1, 2, 2], "data_offsets": [0, 16]},
+            "img_emb.proj.0.weight": _w("BF16"),
+            "blocks.0.self_attn.q.weight": _w("I8"),
+            "blocks.0.self_attn.q.comfy_quant": _cq_stub(),
+        }, payloads={"blocks.0.self_attn.q.comfy_quant": b'{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256}'})
+        with self.assertRaisesRegex(RuntimeError, "Wan 2.1|legacy|target family"):
+            qf_file_hints.verify_checkpoint_header_for_family(p_wan21_clip, "wan", model_config="wan-2.2")
+
+        p_wan21_vace = _write_st(self.tmp / "wan21_vace.safetensors", {
+            "head.modulation": _w("BF16"),
+            "patch_embedding.weight": {"dtype": "F32", "shape": [5120, 16, 1, 2, 2], "data_offsets": [0, 16]},
+            "vace_blocks.0.self_attn.q.weight": _w("I8"),
+            "vace_blocks.0.self_attn.q.comfy_quant": _cq_stub(),
+        }, payloads={"vace_blocks.0.self_attn.q.comfy_quant": b'{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256}'})
+        with self.assertRaisesRegex(RuntimeError, "Wan 2.1|legacy|target family"):
+            qf_file_hints.verify_checkpoint_header_for_family(p_wan21_vace, "wan", model_config="wan-2.2")
+
+        p_ideo40 = _write_st(self.tmp / "ideogram_40.safetensors", {
+            "joint_blocks.0.x_block.attn.qkv.weight": _w("I8"),
+            "joint_blocks.0.x_block.attn.qkv.comfy_quant": _cq_stub(),
+        }, payloads={"joint_blocks.0.x_block.attn.qkv.comfy_quant": b'{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256}'})
+        with self.assertRaisesRegex(RuntimeError, "Ideogram|legacy|target family"):
+            qf_file_hints.verify_checkpoint_header_for_family(p_ideo40, "ideogram46", model_config="ideogram-4.6-dev")
+
+        p_lumina2 = _write_st(self.tmp / "lumina2.safetensors", {
+            "cap_pad_token": _w("BF16"),
+            "x_pad_token": _w("BF16"),
+            "layers.0.attention.qkv.weight": _w("I8"),
+            "layers.0.attention.qkv.comfy_quant": _cq_stub(),
+        }, payloads={"layers.0.attention.qkv.comfy_quant": b'{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256}'})
+        with self.assertRaisesRegex(RuntimeError, "Lumina|legacy|target family"):
+            qf_file_hints.verify_checkpoint_header_for_family(p_lumina2, "zimage", model_config="z-image")
+
+        # 3) FIBO 2.0 omitted convrot_groupsize (defaults 256) passes; explicit 64 / bool / None rejected
+        p_fibo_omitted = _write_st(self.tmp / "fibo2_omitted_gs.safetensors", {
+            "perceiver.latent_queries": _w("BF16"),
+            "final_layer.linear.weight": _w("BF16"),
+            "layers.0.attention.qkv.weight": _w("I8"),
+            "layers.0.attention.qkv.comfy_quant": _cq_stub(),
+        }, payloads={"layers.0.attention.qkv.comfy_quant": b'{"format":"int8_tensorwise","convrot":true}'})
+        qf_file_hints.verify_checkpoint_header_for_family(p_fibo_omitted, "fibo2", model_config="fibo2")
+
+        for bad_name, bad_gs in (("gs64", 64), ("gs_bool", True), ("gs_none", None)):
+            pl = json.dumps({"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": bad_gs}).encode()
+            p_bad = _write_st(self.tmp / f"fibo2_{bad_name}.safetensors", {
+                "perceiver.latent_queries": _w("BF16"),
+                "final_layer.linear.weight": _w("BF16"),
+                "layers.0.attention.qkv.weight": _w("I8"),
+                "layers.0.attention.qkv.comfy_quant": _cq_stub(),
+            }, payloads={"layers.0.attention.qkv.comfy_quant": pl})
+            with self.assertRaisesRegex(RuntimeError, "convrot_groupsize"):
+                qf_file_hints.verify_checkpoint_header_for_family(p_bad, "fibo2", model_config="fibo2")
+
+    def test_diffusers_qwen_image_and_qwenimage21_with_time_text_embed_pass_while_flux1_fails_closed(self):
+        cq_pl = b'{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256}'
+        # 1) Realistic Diffusers Qwen-Image 60L / Layered header with time_text_embed.* MUST pass preflight
+        p_qi60 = _write_st(self.tmp / "qwen_image_diffusers_time_text_embed.safetensors", {
+            "img_in.weight": _w("BF16"),
+            "txt_norm.weight": _w("BF16"),
+            "txt_in.weight": _w("BF16"),
+            "time_text_embed.timestep_embedder.linear_1.weight": _w("BF16"),
+            "time_text_embed.addition_t_embedding.weight": _w("BF16"),
+            "transformer_blocks.0.img_mod.1.weight": _w("BF16"),
+            "transformer_blocks.0.txt_mod.1.weight": _w("BF16"),
+            "transformer_blocks.0.attn.add_q_proj.weight": _w("BF16"),
+            "transformer_blocks.0.attn.to_q.weight": _w("I8"),
+            "transformer_blocks.0.attn.to_q.comfy_quant": _cq_stub(),
+        }, payloads={"transformer_blocks.0.attn.to_q.comfy_quant": cq_pl})
+        qf_file_hints.verify_checkpoint_header_for_family(p_qi60, "qwen-image", model_config="qwen-image")
+
+        # 2) Realistic Diffusers Qwen-Image-2.1 header with time_text_embed.* MUST pass preflight
+        p_qi21 = _write_st(self.tmp / "qwen_image_21_diffusers_time_text_embed.safetensors", {
+            "txt_in.text_norm.weight": _w("BF16"),
+            "modulation.1.weight": _w("BF16"),
+            "time_text_embed.timestep_embedder.linear_1.weight": _w("BF16"),
+            "transformer_blocks.0.img_mlp.gate_up.weight": _w("I8"),
+            "transformer_blocks.0.img_mlp.gate_up.comfy_quant": _cq_stub(),
+        }, payloads={"transformer_blocks.0.img_mlp.gate_up.comfy_quant": cq_pl})
+        qf_file_hints.verify_checkpoint_header_for_family(p_qi21, "qwenimage21", model_config="qwen-image-2.1-int4")
+
+        # 3) Negative: Legacy FLUX.1 checkpoints (time_text_embed.* without Qwen-Image/FLUX.2 anchors,
+        #    Diffusers FLUX.1 norm1.linear, and poisoned FLUX.1+Qwen keys) MUST still fail closed
+        for bad_name, bad_hdr in (
+            ("flux1_time_text_embed_only.safetensors", {
+                "time_text_embed.timestep_embedder.linear_1.weight": _w("BF16"),
+                "transformer_blocks.0.attn.to_q.weight": _w("I8"),
+                "transformer_blocks.0.attn.to_q.comfy_quant": _cq_stub(),
+            }),
+            ("flux1_diffusers.safetensors", {
+                "time_text_embed.timestep_embedder.linear_1.weight": _w("BF16"),
+                "transformer_blocks.0.norm1.linear.weight": _w("BF16"),
+                "single_transformer_blocks.0.norm.linear.weight": _w("BF16"),
+                "transformer_blocks.0.attn.to_q.weight": _w("I8"),
+                "transformer_blocks.0.attn.to_q.comfy_quant": _cq_stub(),
+            }),
+            ("flux1_poisoned_with_qwen_keys.safetensors", {
+                "double_blocks.0.img_mod.lin.weight": _w("BF16"),
+                "vector_in.in_layer.weight": _w("BF16"),
+                "img_in.weight": _w("BF16"),
+                "txt_norm.weight": _w("BF16"),
+                "txt_in.weight": _w("BF16"),
+                "time_text_embed.timestep_embedder.linear_1.weight": _w("BF16"),
+                "transformer_blocks.0.attn.to_q.weight": _w("I8"),
+                "transformer_blocks.0.attn.to_q.comfy_quant": _cq_stub(),
+            }),
+        ):
+            with self.subTest(legacy_flux1=bad_name):
+                p_bad = _write_st(self.tmp / bad_name, bad_hdr, payloads={
+                    "transformer_blocks.0.attn.to_q.comfy_quant": cq_pl,
+                })
+                with self.assertRaisesRegex(RuntimeError, "legacy FLUX.1"):
+                    qf_file_hints.verify_checkpoint_header_for_family(p_bad, "qwen-image", model_config="qwen-image")
+
+    def test_wan21_extensions_dim1536_and_ming_image_strictly_rejected(self):
+        cq_pl = b'{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256}'
+        # 1) All 9 Wan 2.1 / unsupported extension prefixes MUST fail closed
+        for ext_pfx in (
+            "control_adapter.",
+            "casual_audio_encoder.",
+            "audio_proj.",
+            "face_adapter.",
+            "patch_embedding_pose.",
+            "patch_embedding_mask.",
+            "patch_embedding_global.",
+            "lq_proj_in.",
+            "ref_conv.",
+        ):
+            with self.subTest(wan_ext=ext_pfx):
+                p_ext = _write_st(self.tmp / f"wan_ext_{ext_pfx.strip('.')}.safetensors", {
+                    "head.modulation": _w("BF16"),
+                    "patch_embedding.weight": {"dtype": "F32", "shape": [5120, 16, 1, 2, 2], "data_offsets": [0, 16]},
+                    f"{ext_pfx}weight": _w("BF16"),
+                    "blocks.0.self_attn.q.weight": _w("I8"),
+                    "blocks.0.self_attn.q.comfy_quant": _cq_stub(),
+                }, payloads={"blocks.0.self_attn.q.comfy_quant": cq_pl})
+                with self.assertRaisesRegex(RuntimeError, "Wan 2.1|legacy|target family"):
+                    qf_file_hints.verify_checkpoint_header_for_family(p_ext, "wan", model_config="wan-2.2")
+
+        # 2) Wan 2.1 1.3B (dim=1536) rejected via patch_embedding.weight AND via blocks.0.self_attn.q.weight fallback
+        p_w13_pe = _write_st(self.tmp / "wan21_13b_pe.safetensors", {
+            "head.modulation": _w("BF16"),
+            "patch_embedding.weight": {"dtype": "F32", "shape": [1536, 16, 1, 2, 2], "data_offsets": [0, 16]},
+            "blocks.0.self_attn.q.weight": _w("I8"),
+            "blocks.0.self_attn.q.comfy_quant": _cq_stub(),
+        }, payloads={"blocks.0.self_attn.q.comfy_quant": cq_pl})
+        with self.assertRaisesRegex(RuntimeError, "dim=1536"):
+            qf_file_hints.verify_checkpoint_header_for_family(p_w13_pe, "wan", model_config="wan-2.2")
+
+        p_w13_blk = _write_st(self.tmp / "wan21_13b_blk.safetensors", {
+            "head.modulation": _w("BF16"),
+            "blocks.0.self_attn.q.weight": {"dtype": "I8", "shape": [1536, 1536], "data_offsets": [0, 16]},
+            "blocks.0.self_attn.q.comfy_quant": _cq_stub(),
+        }, payloads={"blocks.0.self_attn.q.comfy_quant": cq_pl})
+        with self.assertRaisesRegex(RuntimeError, "dim=1536"):
+            qf_file_hints.verify_checkpoint_header_for_family(p_w13_blk, "wan", model_config="wan-2.2")
+
+        # Positive: Wan 2.2 TI2V-5B (dim=3072) and A14B (dim=5120) pass preflight
+        for ok_dim in (3072, 5120):
+            p_w22 = _write_st(self.tmp / f"wan22_dim_{ok_dim}.safetensors", {
+                "head.modulation": _w("BF16"),
+                "patch_embedding.weight": {"dtype": "F32", "shape": [ok_dim, 16, 1, 2, 2], "data_offsets": [0, 16]},
+                "blocks.0.self_attn.q.weight": _w("I8"),
+                "blocks.0.self_attn.q.comfy_quant": _cq_stub(),
+            }, payloads={"blocks.0.self_attn.q.comfy_quant": cq_pl})
+            qf_file_hints.verify_checkpoint_header_for_family(p_w22, "wan", model_config="wan-2.2")
+
+        # 3) MingImage (__ming_image__.weight) rejected fail-closed even when Z-Image anchors are present
+        p_ming = _write_st(self.tmp / "ming_image.safetensors", {
+            "cap_pad_token": _w("BF16"),
+            "x_pad_token": _w("BF16"),
+            "noise_refiner.0.attention.qkv.weight": _w("BF16"),
+            "context_refiner.0.attention.qkv.weight": _w("BF16"),
+            "__ming_image__.weight": _w("BF16"),
+            "layers.0.attention.qkv.weight": _w("I8"),
+            "layers.0.attention.qkv.comfy_quant": _cq_stub(),
+        }, payloads={"layers.0.attention.qkv.comfy_quant": cq_pl})
+        with self.assertRaisesRegex(RuntimeError, "MingImage|Lumina|unsupported"):
+            qf_file_hints.verify_checkpoint_header_for_family(p_ming, "zimage", model_config="z-image")
 
 
 if __name__ == "__main__":

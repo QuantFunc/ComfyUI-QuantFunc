@@ -562,7 +562,7 @@ class AtexitCleanupTests(unittest.TestCase):
                     "comfy_root = os.environ.get('COMFY_ROOT')\n"
                     "if comfy_root and os.path.isfile(os.path.join(comfy_root, 'comfy', 'model_management.py')):\n"
                     "    sys.path.insert(0, comfy_root)\n"
-                    "    sys.argv = [sys.argv[0], '--cpu']\n"
+                    "    sys.argv = [sys.argv[0], '--cpu', '--disable-xformers']\n"
                     "    import comfy.options\n"
                     "    comfy.options.enable_args_parsing()\n"
                     "plugin_dir = os.environ['QF_PLUGIN_DIR']\n"
@@ -875,9 +875,9 @@ class AtexitCleanupTests(unittest.TestCase):
         section = readme.split("## Recent Updates", 1)[1].split("\n## ", 1)[0]
         headings = re.findall(r"^### Engine .+$", section, flags=re.M)
         self.assertLessEqual(len(headings), 3, f"Recent Updates headings={headings}")
-        self.assertTrue(headings and headings[0].startswith("### Engine 0.0.26 · Plugin 0.0.20"), headings)
+        self.assertTrue(headings and headings[0].startswith("### Engine 0.0.27 · Plugin 0.0.21"), headings)
         user_guide = (_PLUGIN_DIR / "docs" / "USER_GUIDE.md").read_text(encoding="utf-8")
-        self.assertIn("(0.0.26, Linux & Windows)", user_guide)
+        self.assertIn("(0.0.27, Linux & Windows)", user_guide)
         forbidden_gpu_pat = re.compile(
             r"\b(?:" + "|".join(p + n for p, n in (("A", "100"), ("H", "100"), ("H", "200"),
                                                    ("B", "100"), ("B", "200"), ("GB", "300"))) + r")\b"

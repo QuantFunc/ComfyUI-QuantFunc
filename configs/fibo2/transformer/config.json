@@ -1,0 +1,32 @@
+{
+  "_class_name": "BriaFibo2Transformer2DModel",
+  "image_model": "fibo2",
+  "in_channels": 128,
+  "out_channels": 128,
+  "latent_channels": 128,
+  "patch_size": 1,
+  "dim": 3584,
+  "n_heads": 28,
+  "head_dim": 128,
+  "n_layers": 44,
+  "n_refiner_layers": 2,
+  "perceiver_layers": 2,
+  "injection_layers": [
+    6,
+    14,
+    22,
+    30,
+    38
+  ],
+  "cap_feat_dim": 7680,
+  "max_gist_tokens": 512,
+  "ffn_dim": 9728,
+  "fused_ffn": true,
+  "norm_eps": 1e-05,
+  "rope_theta": 256.0,
+  "rope_axes_dim": [
+    32,
+    48,
+    48
+  ]
+}

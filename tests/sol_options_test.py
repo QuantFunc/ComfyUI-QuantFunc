@@ -352,18 +352,60 @@ class SolOptionsTest(unittest.TestCase):
                 }
                 if expect_short:
                     expected["plan_interval"] = 1
+                    expected["budget_edge_steps"] = 0
                 if sink is not None:
                     expected["sink_conditioning"] = sink
                 self.assertEqual(payload, expected, f"profile={prof} steps={steps} sink={sink}")
 
-        # Explicit 3-5 step Stage-2 restoration checks: balanced/quality -> 1 ([D, S, D]), fast -> 0; <=2 -> 0
-        for s in (3, 4, 5):
-            self.assertEqual(qf_sol.from_loader(sparse_attn="balanced").native(total_steps=s)["last_steps_dense"], 1)
-            self.assertEqual(qf_sol.from_loader(sparse_attn="quality").native(total_steps=s)["last_steps_dense"], 1)
-            self.assertEqual(qf_sol.from_loader(sparse_attn="fast").native(total_steps=s)["last_steps_dense"], 0)
+        # Explicit short-schedule checks (total <= 6): all three profiles emit budget_edge_steps=0;
+        # balanced/quality keep last_steps_dense=1 for 3..6 while the high-speed profile keeps 0; >= 7 omits budget_edge_steps.
+        for s in (3, 4, 5, 6):
+            bal_short = qf_sol.from_loader(sparse_attn="balanced").native(total_steps=s)
+            self.assertEqual(bal_short["last_steps_dense"], 1)
+            self.assertEqual(bal_short["plan_interval"], 1)
+            self.assertEqual(bal_short["budget_edge_steps"], 0)
+            qual_short = qf_sol.from_loader(sparse_attn="quality").native(total_steps=s)
+            self.assertEqual(qual_short["last_steps_dense"], 1)
+            self.assertEqual(qual_short["plan_interval"], 1)
+            self.assertEqual(qual_short["budget_edge_steps"], 0)
+            fast_short = qf_sol.from_loader(sparse_attn="fast").native(total_steps=s)
+            self.assertEqual(fast_short["last_steps_dense"], 0)
+            self.assertEqual(fast_short["plan_interval"], 1)
+            self.assertEqual(fast_short["budget_edge_steps"], 0)
+        for s in (None, 0, -1, 7, 8, 20):
+            for prof in ("fast", "balanced", "quality"):
+                self.assertNotIn("budget_edge_steps", qf_sol.from_loader(sparse_attn=prof).native(total_steps=s))
         for s in (1, 2):
             for prof in ("fast", "balanced", "quality"):
-                self.assertEqual(qf_sol.from_loader(sparse_attn=prof).native(total_steps=s)["last_steps_dense"], 0)
+                tiny = qf_sol.from_loader(sparse_attn=prof).native(total_steps=s)
+                self.assertEqual(tiny["last_steps_dense"], 0)
+                self.assertEqual(tiny["budget_edge_steps"], 0)
+
+    def test_mutation_m18_short_schedule_budget_edge_steps_caught(self):
+        """M18: restricting budget_edge_steps=0 back to fast-only must fail short-schedule balanced/quality assertions."""
+        import types
+        from unittest import mock
+
+        src = (ROOT / "qf_sol.py").read_text(encoding="utf-8")
+        target = (
+            '        if steps is not None and steps <= _SHORT_SCHEDULE_MAX_STEPS:\n'
+            '            out["plan_interval"] = 1\n'
+            '            out["budget_edge_steps"] = 0'
+        )
+        self.assertIn(target, src)
+        mut_src = src.replace(
+            target,
+            '        if steps is not None and steps <= _SHORT_SCHEDULE_MAX_STEPS:\n'
+            '            out["plan_interval"] = 1\n'
+            '            if self.profile == "fast":\n'
+            '                out["budget_edge_steps"] = 0',
+            1,
+        )
+        mut_mod = types.ModuleType("qf_sol_mut_m18")
+        exec(compile(mut_src, str(ROOT / "qf_sol.py"), "exec"), mut_mod.__dict__)
+        with mock.patch.object(sys.modules[__name__], "qf_sol", mut_mod):
+            with self.assertRaises(AssertionError):
+                SolOptionsTest("test_total_steps_short_schedule_matrix_and_tail_cropping").debug()
 
     def test_mutation_m13_short_schedule_tail_cropping_caught(self):
         """M13: reverting steps in (3, 4, 5) back to subtracting _MIN_SPARSE_STEPS_BEFORE_TAIL=4 must go RED."""

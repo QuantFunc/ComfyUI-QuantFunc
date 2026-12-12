@@ -5,7 +5,7 @@
 // layout it is saved with, so a remapped or new node is never remapped again.
 import { app } from "../../scripts/app.js";
 
-const LAYOUT = 6;                  // node.properties.qf_layout of a loader saved with the current order
+const LAYOUT = 7;                  // node.properties.qf_layout of a loader saved with the current order
 const SOL_VERSION = 3;             // node.properties.qf_sol_version of the unified sparse_attn widget schema
 // Earlier saved orders the loaders may meet, with the type each number / switch / dropdown value had: a saved workflow
 // is remapped only when its values have exactly one of these shapes. Layout 3 trailing switch slots leave type empty
@@ -61,6 +61,8 @@ const EARLIER = {
     [V("transformer"), V("model_config"), V("attention_backend"), V("sparse_attn", "string"),
      V("sol_start_percent", "number"), V("sol_end_percent", "number"), V("quality_enhance", "boolean"),
      V("pinned_memory", "boolean")],
+    [V("transformer"), V("model_config"), V("attention_backend"), V("sparse_attn", "string"),
+     V("quality_enhance", "boolean"), V("pinned_memory", "boolean")],
   ],
   QuantFuncQwenImage21Loader: [
     [V("transformer"), V("model_config"), V("attention_backend"), V("quality_enhance", "boolean"), V("pinned_memory", "boolean")],
@@ -74,14 +76,45 @@ const EARLIER = {
      V("pinned_memory", "boolean")],
     [V("transformer"), V("model_config"), V("attention_backend"), V("sparse_attn", "string"),
      V("quality_enhance", "boolean"), V("pinned_memory", "boolean")],
+    [V("transformer"), V("model_config"), V("attention_backend"), V("sparse_attn", "string"),
+     V("quality_enhance", "boolean"), V("refs_speedup", "boolean"), V("pinned_memory", "boolean")],
   ],
   QuantFuncH3ImageLoader: [
     [V("transformer"), V("model_config"), V("attention_backend"), V("sparse_attn", "string"),
      V("quality_enhance", "boolean"), V("pinned_memory", "boolean")],
+    [V("transformer"), V("model_config"), V("attention_backend"), V("sparse_attn", "string"),
+     V("quality_enhance", "boolean"), V("refs_speedup", "boolean"), V("pinned_memory", "boolean")],
   ],
   QuantFuncMOSSImageLoader: [
     [V("transformer"), V("model_config"), V("attention_backend"), V("sparse_attn", "string"),
      V("quality_enhance", "boolean"), V("pinned_memory", "boolean")],
+    [V("transformer"), V("model_config"), V("attention_backend"), V("sparse_attn", "string"),
+     V("quality_enhance", "boolean"), V("refs_speedup", "boolean"), V("pinned_memory", "boolean")],
+  ],
+  QuantFuncFlux2Loader: [
+    [V("transformer"), V("model_config"), V("attention_backend"), V("sparse_attn", "string"),
+     V("quality_enhance", "boolean"), V("refs_speedup", "boolean"), V("pinned_memory", "boolean")],
+  ],
+  QuantFuncFlux3Loader: [
+    [V("transformer"), V("model_config"), V("attention_backend"), V("sparse_attn", "string"),
+     V("quality_enhance", "boolean"), V("refs_speedup", "boolean"), V("pinned_memory", "boolean")],
+  ],
+  QuantFuncQwenImageLoader: [
+    [V("transformer"), V("model_config"), V("attention_backend"), V("sparse_attn", "string"),
+     V("quality_enhance", "boolean"), V("refs_speedup", "boolean"), V("pinned_memory", "boolean")],
+  ],
+  QuantFuncWan22Loader: [],
+  QuantFuncIdeogram46Loader: [
+    [V("transformer"), V("model_config"), V("attention_backend"), V("sparse_attn", "string"),
+     V("quality_enhance", "boolean"), V("refs_speedup", "boolean"), V("pinned_memory", "boolean")],
+  ],
+  QuantFuncZImageLoader: [
+    [V("transformer"), V("model_config"), V("attention_backend"), V("sparse_attn", "string"),
+     V("quality_enhance", "boolean"), V("refs_speedup", "boolean"), V("pinned_memory", "boolean")],
+  ],
+  QuantFuncFibo2Loader: [
+    [V("transformer"), V("model_config"), V("attention_backend"), V("sparse_attn", "string"),
+     V("quality_enhance", "boolean"), V("refs_speedup", "boolean"), V("pinned_memory", "boolean")],
   ],
 };
 
@@ -157,12 +190,16 @@ function migratedInfo(comfyClass, widgets, info) {
     byName = { ...byName };
   } else {
     if (values === undefined) return null;
-    const earlier = EARLIER[comfyClass].find((order) => Array.isArray(values) && values.length === order.length
-      && order.every(([, type], i) => !type || typeof values[i] === type));
-    if (earlier) byName = Object.fromEntries(earlier.map(([name], i) => [name, values[i]]));
-    else if (Array.isArray(values) && values.length === serialized.length)
+    if ((info.properties?.qf_layout ?? 0) >= LAYOUT && Array.isArray(values) && values.length === serialized.length) {
       byName = Object.fromEntries(serialized.map((w, i) => [w.name, values[i]]));
-    else throw new Error("Unknown QuantFunc loader layout; cannot safely migrate Sol settings");
+    } else {
+      const earlier = EARLIER[comfyClass].find((order) => Array.isArray(values) && values.length === order.length
+        && order.every(([, type], i) => !type || typeof values[i] === type));
+      if (earlier) byName = Object.fromEntries(earlier.map(([name], i) => [name, values[i]]));
+      else if (Array.isArray(values) && values.length === serialized.length)
+        byName = Object.fromEntries(serialized.map((w, i) => [w.name, values[i]]));
+      else throw new Error("Unknown QuantFunc loader layout; cannot safely migrate Sol settings");
+    }
   }
   if (typeof byName.quality === "string" && !own(byName, "quality_enhance")) {
     byName.quality_enhance = byName.quality === "best_quality";

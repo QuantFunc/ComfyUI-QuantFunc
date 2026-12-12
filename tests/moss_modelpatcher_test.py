@@ -585,6 +585,76 @@ class MossModelPatcherTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             qmoss.register({})(self.default_st, bundle_dir=os.path.join(self.tmp, "missing_bundle"))
 
+    def test_u22_universal_accel_quality_guard_and_session_caches(self):
+        x1 = torch.randn((1, 128, 32, 32), dtype=torch.float32)
+        ctx1 = torch.randn((1, 6, 4096), dtype=torch.bfloat16)
+        ref = torch.randn((1, 128, 16, 16), dtype=torch.float32)
+        sigmas = [1.0, 0.5, 0.0]
+
+        def _session_ratio(opts):
+            keys = [k for k, v in opts.items() if isinstance(v, float) and k not in ("step_cache_thresh", "block_cache_thresh")]
+            self.assertEqual(len(keys), 1)
+            return opts[keys[0]]
+
+        # 1) T2I B=1 single-cond with quality_enhance=False -> 0.85 + cache thresholds emitted
+        m_t2i, e_t2i = self._build_model()
+        m_t2i.diffusion_model = None
+        m_t2i.set_video_enhance(False)
+        m_t2i.set_step_cache(0.05)
+        m_t2i.set_block_cache(0.04)
+        c_t2i = m_t2i.extra_conds(noise=x1, cross_attn=ctx1, device=x1.device)
+        m_t2i._apply_model(
+            x1, torch.tensor([1.0]), c_crossattn=c_t2i["c_crossattn"].cond,
+            transformer_options={"sample_sigmas": sigmas, "uuids": ["t1"]},
+        )
+        opts_t2i = [d for k, d in e_t2i.lib.events if k == "begin"][-1]["options"]
+        self.assertEqual(_session_ratio(opts_t2i), 0.85)
+        self.assertEqual(opts_t2i["step_cache_thresh"], 0.05)
+        self.assertEqual(opts_t2i["block_cache_thresh"], 0.04)
+
+        # 2) Edit (ref_latents) with quality_enhance=False -> 1.0, caches still emitted
+        m_edit, e_edit = self._build_model()
+        m_edit.diffusion_model = None
+        m_edit.set_video_enhance(False)
+        m_edit.set_step_cache(0.05)
+        m_edit.set_block_cache(0.04)
+        with mock.patch.object(qfe, "load_lib", return_value=e_edit.lib):
+            c_edit = m_edit.extra_conds(noise=x1, cross_attn=ctx1, reference_latents=[ref], device=x1.device)
+        m_edit._apply_model(
+            x1, torch.tensor([1.0]), c_crossattn=c_edit["c_crossattn"].cond,
+            ref_latents=c_edit["ref_latents"].cond,
+            ref_latents_method=c_edit["ref_latents_method"].cond,
+            transformer_options={"sample_sigmas": sigmas, "uuids": ["e1"]},
+        )
+        opts_edit = [d for k, d in e_edit.lib.events if k == "begin"][-1]["options"]
+        self.assertEqual(_session_ratio(opts_edit), 1.0)
+        self.assertEqual(opts_edit["step_cache_thresh"], 0.05)
+        self.assertEqual(opts_edit["block_cache_thresh"], 0.04)
+
+        # 3) Batched B=2 CFG with quality_enhance=False -> 1.0
+        m_b2, e_b2 = self._build_model()
+        m_b2.diffusion_model = None
+        m_b2.set_video_enhance(False)
+        x2 = torch.randn((2, 128, 32, 32), dtype=torch.float32)
+        ctx2 = torch.randn((2, 6, 4096), dtype=torch.bfloat16)
+        m_b2._apply_model(
+            x2, torch.tensor([1.0, 1.0]), c_crossattn=ctx2,
+            transformer_options={"sample_sigmas": sigmas, "cond_or_uncond": [0, 1], "uuids": ["p", "n"]},
+        )
+        opts_b2 = [d for k, d in e_b2.lib.events if k == "begin"][-1]["options"]
+        self.assertEqual(_session_ratio(opts_b2), 1.0)
+
+        # 4) quality_enhance=True T2I -> 1.0
+        m_qe, e_qe = self._build_model()
+        m_qe.diffusion_model = None
+        m_qe.set_video_enhance(True)
+        m_qe._apply_model(
+            x1, torch.tensor([1.0]), c_crossattn=ctx1,
+            transformer_options={"sample_sigmas": sigmas, "uuids": ["q1"]},
+        )
+        opts_qe = [d for k, d in e_qe.lib.events if k == "begin"][-1]["options"]
+        self.assertEqual(_session_ratio(opts_qe), 1.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

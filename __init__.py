@@ -2,6 +2,7 @@
 import atexit
 import inspect
 import json
+import math
 import os
 import stat
 import sys
@@ -479,6 +480,15 @@ def _clear_upscaler_cache_safe():
         _log.warning("[qf_native] upscaler cache clear skipped: %s", ascii(exc))
 
 
+def _clear_detector_cache_safe():
+    try:
+        fd = globals().get("qf_face_detect") if _IMPORT_OK else None
+        if fd is not None and callable(getattr(fd, "clear_detector_cache", None)):
+            fd.clear_detector_cache()
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("[qf_native] detector cache clear skipped: %s", ascii(exc))
+
+
 def _install_host_ram_release():
     import torch
     import comfy.memory_management as cmm
@@ -565,6 +575,7 @@ def _install_vram_lifecycle_hooks():
                 except Exception as exc:  # noqa: BLE001
                     _log.warning("[qf_native] pre-unload VAE sweep skipped: %s", ascii(exc))
                 _clear_upscaler_cache_safe()
+                _clear_detector_cache_safe()
                 res = orig_unload_all_models(*args, **kwargs)
                 try:
                     _sweep_dead_pipelines(None, ignore_pending_sigs=True)
@@ -623,6 +634,16 @@ def _prepare_params(weights_path, create_cfg, device_id, api_key=None):
     if key:
         cfg["api_key"] = key
         cfg["server_url"] = surl
+    lib = getattr(qfe, "_LIB", None)
+    if "keep_host_backup" in cfg and cfg["keep_host_backup"] is not None:
+        assert_dual_fn = getattr(qfe, "assert_engine_supports_dual_xfm", None)
+        if lib is not None and callable(assert_dual_fn):
+            assert_dual_fn(lib, "keep_host_backup")
+    else:
+        env_khb = os.environ.get("QF_KEEP_HOST_BACKUP", "").strip().lower()
+        supports_dual_fn = getattr(qfe, "engine_supports_dual_xfm", None)
+        if env_khb and lib is not None and callable(supports_dual_fn) and supports_dual_fn(lib):
+            cfg["keep_host_backup"] = env_khb
     return qfe.make_create_params(weights_path=weights_path, device_id=int(device_id), config_json=cfg or None)
 
 
@@ -1133,8 +1154,13 @@ def _get_engine(weights_path, create_cfg=None, device_id=0, api_key=None):
 # ── Family registry & ComfyUI nodes ──────────────────────────────────────────
 
 if _IMPORT_OK:
-    _FAMILY_MODULES = ("qf_ltx_modelpatcher", "qf_h3_modelpatcher", "qf_krea2_modelpatcher",
-                       "qf_qwenimage21_modelpatcher", "qf_h3_image_modelpatcher", "qf_moss_modelpatcher")
+    _FAMILY_MODULES = (
+        "qf_ltx_modelpatcher", "qf_h3_modelpatcher", "qf_krea2_modelpatcher",
+        "qf_qwenimage21_modelpatcher", "qf_h3_image_modelpatcher", "qf_moss_modelpatcher",
+        "qf_flux2_modelpatcher", "qf_flux3_modelpatcher", "qf_qwen_image_modelpatcher",
+        "qf_wan_modelpatcher", "qf_ideogram46_modelpatcher", "qf_zimage_modelpatcher",
+        "qf_fibo2_modelpatcher",
+    )
     _FAMILY_BUILDERS = {}
     _FAMILY_MATCHERS = []
 
@@ -1186,7 +1212,11 @@ if _IMPORT_OK:
         xfm1 = _resolve_transformer(transformer1)
         from .qf_file_hints import name_matches_hints, verify_checkpoint_header_for_family
         pats = (manifest.get("file_hints") or {}).get("transformer1") or []
-        if pats and not name_matches_hints(transformer1, pats):
+        efh = manifest.get("exclude_file_hints")
+        excl = (efh.get("transformer1") or []) if isinstance(efh, dict) else (efh or [])
+        if (pats and not name_matches_hints(transformer1, pats, exclude=excl)) or bool(
+            manifest.get("require_header_check")
+        ):
             verify_checkpoint_header_for_family(
                 xfm1,
                 family,
@@ -1272,13 +1302,28 @@ if _IMPORT_OK:
                    "balanced is the recommended trade-off; fast maximizes speed.",
     })
 
+    def _validate_cache_thresh(name, val):
+        if val is None:
+            return 0.0
+        if isinstance(val, bool):
+            raise ValueError(f"qf_native: {name} must be a finite number in [0.0, 1.0] (got {val!r})")
+        try:
+            fval = float(val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"qf_native: {name} must be a finite number in [0.0, 1.0] (got {val!r})") from exc
+        if not math.isfinite(fval) or fval < 0.0 or fval > 1.0:
+            raise ValueError(f"qf_native: {name}={fval!r} must be finite and in [0.0, 1.0]")
+        return fval
+
     def _arm_session_caches(mm, step_cache, block_cache):
+        sc = _validate_cache_thresh("step_cache", step_cache)
+        bc = _validate_cache_thresh("block_cache", block_cache)
         if mm is None:
             return
         if hasattr(mm, "set_step_cache"):
-            mm.set_step_cache(float(step_cache or 0.0))
+            mm.set_step_cache(sc)
         if hasattr(mm, "set_block_cache"):
-            mm.set_block_cache(float(block_cache or 0.0))
+            mm.set_block_cache(bc)
 
     _COMMON_LIMITS = (
         "Notes: ControlNet is not supported. Interrupting stops at the next safe point of the run. The loader checks "
@@ -1345,7 +1390,14 @@ if _IMPORT_OK:
         if mm is None:
             return None
         if hasattr(mm, "set_attn_backend"):
-            mm.set_attn_backend(attn)
+            raw_attn = str(attention_backend or "auto").strip().lower()
+            if raw_attn in ("", "auto") and (
+                getattr(mm, "_PRESERVE_RAW_AUTO_ATTN_BACKEND", False)
+                or getattr(mm, "_TAG", None) == "ideogram46"
+            ):
+                mm.set_attn_backend("auto")
+            else:
+                mm.set_attn_backend(attn)
         if hasattr(mm, "set_sol_options"):
             mm.set_sol_options(sol)
         if hasattr(mm, "set_video_enhance"):
@@ -1365,12 +1417,15 @@ if _IMPORT_OK:
 
         @classmethod
         def VALIDATE_INPUTS(cls, attention_backend="auto", sparse_attn=None,
+                            step_cache=None, block_cache=None,
                             sol_start_percent=None, sol_end_percent=None,
                             sol_tau=None, sol_version=None, sol_enabled=None,
                             sol_window_enabled=None, sol_min_tokens=None,
                             sol_sink_conditioning=None):
             try:
                 _attn_backend_to_engine(attention_backend)
+                _validate_cache_thresh("step_cache", step_cache)
+                _validate_cache_thresh("block_cache", block_cache)
                 qf_sol.from_loader(
                     sparse_attn=sparse_attn,
                     sol_version=sol_version,
@@ -1389,7 +1444,9 @@ if _IMPORT_OK:
         def _load_common(self, transformer, model_config, attention_backend, quality_enhance, quality,
                          pinned_memory, sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                          sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
-                         *, refs_speedup=False):
+                         *, refs_speedup=False, step_cache=0.0, block_cache=0.0):
+            step_cache = _validate_cache_thresh("step_cache", step_cache)
+            block_cache = _validate_cache_thresh("block_cache", block_cache)
             pinned_memory = _coerce_bool_switch(pinned_memory, self._DEFAULT_PINNED_MEMORY, "pinned_memory")
             quality_enhance = _coerce_bool_switch(quality_enhance, False, "quality_enhance", allow_none=True)
             refs_speedup = _coerce_bool_switch(refs_speedup, False, "refs_speedup")
@@ -1399,6 +1456,7 @@ if _IMPORT_OK:
                 sparse_attn, sol_version, sol_tau, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
                 refs_speedup=refs_speedup)
+            _arm_session_caches(mm, step_cache, block_cache)
             return p, mm
 
     class QuantFuncLTXLoader(_QuantFuncLoaderBase):
@@ -1431,11 +1489,11 @@ if _IMPORT_OK:
                  step_cache=0.0, block_cache=0.0, quality_enhance=None, pinned_memory=False,
                  quality=None, sol_tau=None, sol_version=None, sol_enabled=None,
                  sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
-            p, mm = self._load_common(
+            p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
-                sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning)
-            _arm_session_caches(mm, step_cache, block_cache)
+                sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
+                step_cache=step_cache, block_cache=block_cache)
             return (p,)
 
     class QuantFuncKrea2Loader(_QuantFuncLoaderBase):
@@ -1452,6 +1510,8 @@ if _IMPORT_OK:
                 "model_config": _model_config_input("krea2"),
                 "attention_backend": _attn_backend_input(),
                 "sparse_attn": _SPARSE_ATTN_OFF_INPUT,
+                "step_cache": _STEP_CACHE_INPUT,
+                "block_cache": _BLOCK_CACHE_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
             }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
@@ -1461,12 +1521,14 @@ if _IMPORT_OK:
 
         def load(self, transformer, model_config=None, attention_backend="auto",
                  sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
-                 quality_enhance=None, pinned_memory=False, quality=None, sol_tau=None, sol_version=None,
+                 step_cache=0.0, block_cache=0.0, quality_enhance=None, pinned_memory=False,
+                 quality=None, sol_tau=None, sol_version=None,
                  sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
-                sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning)
+                sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
+                step_cache=step_cache, block_cache=block_cache)
             return (p,)
 
     class QuantFuncQwenImage21Loader(_QuantFuncLoaderBase):
@@ -1483,6 +1545,8 @@ if _IMPORT_OK:
                 "model_config": _model_config_input("qwenimage21"),
                 "attention_backend": _attn_backend_input(),
                 "sparse_attn": _SPARSE_ATTN_OFF_INPUT,
+                "step_cache": _STEP_CACHE_INPUT,
+                "block_cache": _BLOCK_CACHE_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "refs_speedup": _REFS_SPEEDUP_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
@@ -1495,13 +1559,14 @@ if _IMPORT_OK:
 
         def load(self, transformer, model_config=None, attention_backend="auto",
                  sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
-                 quality_enhance=None, refs_speedup=False, pinned_memory=False, quality=None, sol_tau=None, sol_version=None,
+                 step_cache=0.0, block_cache=0.0, quality_enhance=None, refs_speedup=False, pinned_memory=False,
+                 quality=None, sol_tau=None, sol_version=None,
                  sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
-                refs_speedup=refs_speedup)
+                refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache)
             return (p,)
 
     class QuantFuncH3Loader(_QuantFuncLoaderBase):
@@ -1539,10 +1604,9 @@ if _IMPORT_OK:
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
-                refs_speedup=refs_speedup)
+                refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache)
             if mm is not None and hasattr(mm, "set_audio_enhance"):
                 mm.set_audio_enhance(audio_enhance)
-            _arm_session_caches(mm, step_cache, block_cache)
             return (p,)
 
     class QuantFuncH3ImageLoader(_QuantFuncLoaderBase):
@@ -1559,6 +1623,8 @@ if _IMPORT_OK:
                 "model_config": _model_config_input("minimax-h3-image"),
                 "attention_backend": _attn_backend_input(),
                 "sparse_attn": _SPARSE_ATTN_OFF_INPUT,
+                "step_cache": _STEP_CACHE_INPUT,
+                "block_cache": _BLOCK_CACHE_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "refs_speedup": _REFS_SPEEDUP_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
@@ -1571,13 +1637,14 @@ if _IMPORT_OK:
 
         def load(self, transformer, model_config=None, attention_backend="auto",
                  sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
-                 quality_enhance=None, refs_speedup=False, pinned_memory=False, quality=None, sol_tau=None, sol_version=None,
+                 step_cache=0.0, block_cache=0.0, quality_enhance=None, refs_speedup=False, pinned_memory=False,
+                 quality=None, sol_tau=None, sol_version=None,
                  sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
-                refs_speedup=refs_speedup)
+                refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache)
             return (p,)
 
     class QuantFuncMOSSImageLoader(_QuantFuncLoaderBase):
@@ -1594,6 +1661,8 @@ if _IMPORT_OK:
                 "model_config": _model_config_input("moss-image"),
                 "attention_backend": _attn_backend_input(),
                 "sparse_attn": _SPARSE_ATTN_OFF_INPUT,
+                "step_cache": _STEP_CACHE_INPUT,
+                "block_cache": _BLOCK_CACHE_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "refs_speedup": _REFS_SPEEDUP_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
@@ -1605,13 +1674,276 @@ if _IMPORT_OK:
 
         def load(self, transformer, model_config=None, attention_backend="auto",
                  sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
-                 quality_enhance=None, refs_speedup=False, pinned_memory=False, quality=None, sol_tau=None, sol_version=None,
+                 step_cache=0.0, block_cache=0.0, quality_enhance=None, refs_speedup=False, pinned_memory=False,
+                 quality=None, sol_tau=None, sol_version=None,
                  sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
-                refs_speedup=refs_speedup)
+                refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache)
+            return (p,)
+
+    class QuantFuncFlux2Loader(_QuantFuncLoaderBase):
+        """FLUX.2 (Klein 4B/9B & Dev 32B) loader."""
+
+        QF_FAMILY = "flux2"
+
+        @classmethod
+        def INPUT_TYPES(cls):
+            return {"required": {
+                "transformer": (_transformer_choices(),
+                                {"tooltip": "The QuantFunc FLUX.2 model file in models/diffusion_models."}),
+            }, "optional": {
+                "model_config": _model_config_input("flux2"),
+                "attention_backend": _attn_backend_input(),
+                "sparse_attn": _SPARSE_ATTN_OFF_INPUT,
+                "step_cache": _STEP_CACHE_INPUT,
+                "block_cache": _BLOCK_CACHE_INPUT,
+                "quality_enhance": _QUALITY_ENHANCE_INPUT,
+                "refs_speedup": _REFS_SPEEDUP_INPUT,
+                "pinned_memory": _PINNED_MEMORY_INPUT,
+            }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
+
+        DESCRIPTION = (
+            "Loads a QuantFunc FLUX.2 model (Klein 4B/9B and Dev 32B text-to-image and multi-reference editing) "
+            "for ComfyUI's standard samplers - use it in place of the usual diffusion-model loader. " + _COMMON_LIMITS)
+
+        def load(self, transformer, model_config=None, attention_backend="auto",
+                 sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
+                 step_cache=0.0, block_cache=0.0, quality_enhance=None, refs_speedup=False, pinned_memory=False,
+                 quality=None, sol_tau=None, sol_version=None,
+                 sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
+            p, _ = self._load_common(
+                transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
+                sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
+                sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
+                refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache)
+            return (p,)
+
+    class QuantFuncFlux3Loader(_QuantFuncLoaderBase):
+        """FLUX.3 Image (5.6B Base & Distilled) loader."""
+
+        QF_FAMILY = "flux3"
+
+        @classmethod
+        def INPUT_TYPES(cls):
+            return {"required": {
+                "transformer": (_transformer_choices(),
+                                {"tooltip": "The QuantFunc FLUX.3 Image model file in models/diffusion_models."}),
+            }, "optional": {
+                "model_config": _model_config_input("flux3"),
+                "attention_backend": _attn_backend_input(),
+                "sparse_attn": _SPARSE_ATTN_OFF_INPUT,
+                "step_cache": _STEP_CACHE_INPUT,
+                "block_cache": _BLOCK_CACHE_INPUT,
+                "quality_enhance": _QUALITY_ENHANCE_INPUT,
+                "refs_speedup": _REFS_SPEEDUP_INPUT,
+                "pinned_memory": _PINNED_MEMORY_INPUT,
+            }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
+
+        DESCRIPTION = (
+            "Loads a QuantFunc FLUX.3 Image model (Base and Distilled text-to-image and reference editing) "
+            "for ComfyUI's standard samplers - use it in place of the usual diffusion-model loader. " + _COMMON_LIMITS)
+
+        def load(self, transformer, model_config=None, attention_backend="auto",
+                 sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
+                 step_cache=0.0, block_cache=0.0, quality_enhance=None, refs_speedup=False, pinned_memory=False,
+                 quality=None, sol_tau=None, sol_version=None,
+                 sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
+            p, _ = self._load_common(
+                transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
+                sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
+                sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
+                refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache)
+            return (p,)
+
+    class QuantFuncQwenImageLoader(_QuantFuncLoaderBase):
+        """Qwen-Image / Qwen-Image-Edit (60L) loader."""
+
+        QF_FAMILY = "qwen-image"
+
+        @classmethod
+        def INPUT_TYPES(cls):
+            return {"required": {
+                "transformer": (_transformer_choices(),
+                                {"tooltip": "The QuantFunc Qwen-Image (60L) model file in models/diffusion_models."}),
+            }, "optional": {
+                "model_config": _model_config_input("qwen-image"),
+                "attention_backend": _attn_backend_input(),
+                "sparse_attn": _SPARSE_ATTN_OFF_INPUT,
+                "step_cache": _STEP_CACHE_INPUT,
+                "block_cache": _BLOCK_CACHE_INPUT,
+                "quality_enhance": _QUALITY_ENHANCE_INPUT,
+                "refs_speedup": _REFS_SPEEDUP_INPUT,
+                "pinned_memory": _PINNED_MEMORY_INPUT,
+            }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
+
+        DESCRIPTION = (
+            "Loads a QuantFunc Qwen-Image / Qwen-Image-Edit (60-layer) model (text-to-image, 2509/2511 editing, "
+            "and layered RGBA) for ComfyUI's standard samplers - use it in place of the usual diffusion-model loader. "
+            + _COMMON_LIMITS)
+
+        def load(self, transformer, model_config=None, attention_backend="auto",
+                 sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
+                 step_cache=0.0, block_cache=0.0, quality_enhance=None, refs_speedup=False, pinned_memory=False,
+                 quality=None, sol_tau=None, sol_version=None,
+                 sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
+            p, _ = self._load_common(
+                transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
+                sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
+                sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
+                refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache)
+            return (p,)
+
+    class QuantFuncWan22Loader(_QuantFuncLoaderBase):
+        """Wan 2.2 (A14B T2V/I2V & TI2V-5B) video loader."""
+
+        QF_FAMILY = "wan"
+
+        @classmethod
+        def INPUT_TYPES(cls):
+            return {"required": {
+                "transformer": (_transformer_choices(),
+                                {"tooltip": "The QuantFunc Wan 2.2 model file in models/diffusion_models (Wan 2.2 only; Wan 2.1 is not supported)."}),
+            }, "optional": {
+                "model_config": _model_config_input("wan"),
+                "attention_backend": _attn_backend_input(),
+                "sparse_attn": _SPARSE_ATTN_ON_INPUT,
+                "step_cache": _STEP_CACHE_INPUT,
+                "block_cache": _BLOCK_CACHE_INPUT,
+                "quality_enhance": _QUALITY_ENHANCE_INPUT,
+                "pinned_memory": _PINNED_MEMORY_INPUT,
+            }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
+
+        DESCRIPTION = (
+            "Loads a QuantFunc Wan 2.2 video model (A14B T2V/I2V High/Low experts and TI2V-5B; Wan 2.1 is not "
+            "supported) for ComfyUI's standard samplers - use it in place of the usual diffusion-model loader. "
+            + _COMMON_LIMITS)
+
+        def load(self, transformer, model_config=None,
+                 attention_backend="auto", sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
+                 step_cache=0.0, block_cache=0.0, quality_enhance=None, pinned_memory=False,
+                 quality=None, sol_tau=None, sol_version=None, sol_enabled=None,
+                 sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
+            p, _ = self._load_common(
+                transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
+                sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
+                sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
+                step_cache=step_cache, block_cache=block_cache)
+            return (p,)
+
+    class QuantFuncIdeogram46Loader(_QuantFuncLoaderBase):
+        """Ideogram 4.6 dev image generation and multi-reference editing loader."""
+
+        QF_FAMILY = "ideogram46"
+
+        @classmethod
+        def INPUT_TYPES(cls):
+            return {"required": {
+                "transformer": (_transformer_choices(),
+                                {"tooltip": "The QuantFunc Ideogram 4.6 dev model file in models/diffusion_models (4.6 dev only; 4.0 is not supported)."}),
+            }, "optional": {
+                "model_config": _model_config_input("ideogram46"),
+                "attention_backend": _attn_backend_input(),
+                "sparse_attn": _SPARSE_ATTN_OFF_INPUT,
+                "step_cache": _STEP_CACHE_INPUT,
+                "block_cache": _BLOCK_CACHE_INPUT,
+                "quality_enhance": _QUALITY_ENHANCE_INPUT,
+                "refs_speedup": _REFS_SPEEDUP_INPUT,
+                "pinned_memory": _PINNED_MEMORY_INPUT,
+            }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
+
+        DESCRIPTION = (
+            "Loads a QuantFunc Ideogram 4.6 dev model (text-to-image and multi-reference editing; Ideogram 4.0 is "
+            "not supported) for ComfyUI's standard samplers - pair with QuantFunc Ideogram 4.6 Scheduler. "
+            + _COMMON_LIMITS)
+
+        def load(self, transformer, model_config=None, attention_backend="auto",
+                 sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
+                 step_cache=0.0, block_cache=0.0, quality_enhance=None, refs_speedup=False, pinned_memory=False,
+                 quality=None, sol_tau=None, sol_version=None,
+                 sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
+            p, _ = self._load_common(
+                transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
+                sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
+                sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
+                refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache)
+            return (p,)
+
+    class QuantFuncZImageLoader(_QuantFuncLoaderBase):
+        """Z-Image (Turbo / Base / Omni) loader."""
+
+        QF_FAMILY = "zimage"
+
+        @classmethod
+        def INPUT_TYPES(cls):
+            return {"required": {
+                "transformer": (_transformer_choices(),
+                                {"tooltip": "The QuantFunc Z-Image model file in models/diffusion_models."}),
+            }, "optional": {
+                "model_config": _model_config_input("zimage"),
+                "attention_backend": _attn_backend_input(),
+                "sparse_attn": _SPARSE_ATTN_OFF_INPUT,
+                "step_cache": _STEP_CACHE_INPUT,
+                "block_cache": _BLOCK_CACHE_INPUT,
+                "quality_enhance": _QUALITY_ENHANCE_INPUT,
+                "refs_speedup": _REFS_SPEEDUP_INPUT,
+                "pinned_memory": _PINNED_MEMORY_INPUT,
+            }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
+
+        DESCRIPTION = (
+            "Loads a QuantFunc Z-Image model (Turbo, Base, and Omni reference editing) for ComfyUI's standard "
+            "samplers - use it in place of the usual diffusion-model loader. " + _COMMON_LIMITS)
+
+        def load(self, transformer, model_config=None, attention_backend="auto",
+                 sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
+                 step_cache=0.0, block_cache=0.0, quality_enhance=None, refs_speedup=False, pinned_memory=False,
+                 quality=None, sol_tau=None, sol_version=None,
+                 sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
+            p, _ = self._load_common(
+                transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
+                sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
+                sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
+                refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache)
+            return (p,)
+
+    class QuantFuncFibo2Loader(_QuantFuncLoaderBase):
+        """FIBO 2.0 (Dev & Edit-Turbo) loader."""
+
+        QF_FAMILY = "fibo2"
+
+        @classmethod
+        def INPUT_TYPES(cls):
+            return {"required": {
+                "transformer": (_transformer_choices(),
+                                {"tooltip": "The QuantFunc FIBO 2.0 model file in models/diffusion_models."}),
+            }, "optional": {
+                "model_config": _model_config_input("fibo2"),
+                "attention_backend": _attn_backend_input(),
+                "sparse_attn": _SPARSE_ATTN_OFF_INPUT,
+                "step_cache": _STEP_CACHE_INPUT,
+                "block_cache": _BLOCK_CACHE_INPUT,
+                "quality_enhance": _QUALITY_ENHANCE_INPUT,
+                "refs_speedup": _REFS_SPEEDUP_INPUT,
+                "pinned_memory": _PINNED_MEMORY_INPUT,
+            }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
+
+        DESCRIPTION = (
+            "Loads a QuantFunc FIBO 2.0 model (Dev and Edit-Turbo structured text-to-image and multi-reference "
+            "editing) for ComfyUI's standard samplers - use it in place of the usual diffusion-model loader. "
+            + _COMMON_LIMITS)
+
+        def load(self, transformer, model_config=None, attention_backend="auto",
+                 sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
+                 step_cache=0.0, block_cache=0.0, quality_enhance=None, refs_speedup=False, pinned_memory=False,
+                 quality=None, sol_tau=None, sol_version=None,
+                 sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
+            p, _ = self._load_common(
+                transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
+                sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
+                sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
+                refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache)
             return (p,)
 
     class QuantFuncNativeLoRA:
@@ -1627,10 +1959,10 @@ if _IMPORT_OK:
                 },
                 "optional": {
                     "scope": (
-                        ["auto", "all", "ref_visual_only"],
+                        ["auto", "all", "ref_visual_only", "ref_audio_only"],
                         {
                             "default": "auto",
-                            "tooltip": "Modules receiving this LoRA: auto follows the default session routing; ref_visual_only restricts updates to reference image/video keys and values.",
+                            "tooltip": "Modules receiving this LoRA: auto follows the default session routing; ref_visual_only restricts updates to reference image/video keys and values; ref_audio_only restricts updates to reference audio keys and values on MiniMax-H3.",
                         },
                     ),
                 },
@@ -1711,14 +2043,32 @@ if _IMPORT_OK:
                 for k in ("ss_base_model_version", "base_model", "target_format", "modelspec.architecture")
             ).lower()
             lora_families = set()
-            if any(tok in family_fields for tok in ("minimax-h3", "minimax_h3", "minimaxh3")):
+            if any(tok in family_fields for tok in ("minimax-h3-image", "minimax_h3_image", "minimaxh3image")):
+                lora_families.add("minimax-h3-image")
+            elif any(tok in family_fields for tok in ("minimax-h3", "minimax_h3", "minimaxh3")):
                 lora_families.add("minimax-h3")
             if any(tok in family_fields for tok in ("ltx2", "ltx-2", "ltx_2", "ltxv")):
                 lora_families.add("ltx2")
-            if any(tok in family_fields for tok in ("qwen-image", "qwen_image", "qwenimage")):
+            if any(tok in family_fields for tok in ("qwen-image-2.1", "qwen_image_2.1", "qwen-image-21", "qwen_image_21", "qwenimage21")):
                 lora_families.add("qwenimage21")
+            elif any(tok in family_fields for tok in ("qwen-image", "qwen_image", "qwenimage")):
+                lora_families.add("qwen-image")
             if any(tok in family_fields for tok in ("krea2", "krea-2", "krea_2")):
                 lora_families.add("krea2")
+            if any(tok in family_fields for tok in ("moss-image", "moss_image", "mossimage")):
+                lora_families.add("moss-image")
+            if any(tok in family_fields for tok in ("flux3", "flux-3", "flux_3")):
+                lora_families.add("flux3")
+            elif any(tok in family_fields for tok in ("flux2", "flux-2", "flux_2")):
+                lora_families.add("flux2")
+            if any(tok in family_fields for tok in ("wan2.2", "wan-2.2", "wan_2.2", "wan22", "wan-22", "wan_22")):
+                lora_families.add("wan")
+            if any(tok in family_fields for tok in ("ideogram-4.6", "ideogram_4.6", "ideogram4.6", "ideogram46")):
+                lora_families.add("ideogram46")
+            if any(tok in family_fields for tok in ("z-image", "z_image", "zimage")):
+                lora_families.add("zimage")
+            if any(tok in family_fields for tok in ("fibo2", "fibo-2", "fibo_2")):
+                lora_families.add("fibo2")
             if model_family and lora_families and model_family not in lora_families:
                 _warn(
                     "[qf_native] QuantFuncNativeLoRA: model family mismatch - LoRA '%s' metadata targets %s, "
@@ -1801,9 +2151,10 @@ if _IMPORT_OK:
                     f"If it is a LoRA, convert it: python3 {conv} --in ... --out ...")
 
         def apply(self, model, lora_name, strength, scope="auto"):
-            if scope not in ("auto", "all", "ref_visual_only"):
+            if scope not in ("auto", "all", "ref_visual_only", "ref_audio_only"):
                 raise ValueError(
-                    f"QuantFuncNativeLoRA: invalid scope {scope!r} (expected 'auto', 'all', or 'ref_visual_only')."
+                    f"QuantFuncNativeLoRA: invalid scope {scope!r} "
+                    "(expected 'auto', 'all', 'ref_visual_only', or 'ref_audio_only')."
                 )
             rebuild = qfmp.rebuild_of(model)
             if rebuild is None:
@@ -1994,8 +2345,14 @@ if _IMPORT_OK:
             return (out, out_w, out_h)
 
     from .qf_h3_flex_scheduler import QuantFuncH3FlexScheduler
+    from .qf_h3_progressive_sampler import QuantFuncH3ProgressiveSampler
+    from . import qf_face_detect
+    from .qf_face_detect import QuantFuncFaceDetect
+    from .qf_region_refine import QuantFuncRegionRefine
     from . import qf_h3_vae
     from .qf_h3_vae import QuantFuncH3VAE
+    from .qf_fast_vae import QuantFuncFastVAE
+    from .qf_ideogram46_modelpatcher import QuantFuncIdeogram46Scheduler
     from .qf_video_resolution import QuantFuncVideoResolution
     from .qf_cond_select import QuantFuncConditionSelect
 
@@ -2006,11 +2363,23 @@ if _IMPORT_OK:
         "QuantFuncMOSSImageLoader": QuantFuncMOSSImageLoader,
         "QuantFuncKrea2Loader": QuantFuncKrea2Loader,
         "QuantFuncQwenImage21Loader": QuantFuncQwenImage21Loader,
+        "QuantFuncFlux2Loader": QuantFuncFlux2Loader,
+        "QuantFuncFlux3Loader": QuantFuncFlux3Loader,
+        "QuantFuncQwenImageLoader": QuantFuncQwenImageLoader,
+        "QuantFuncWan22Loader": QuantFuncWan22Loader,
+        "QuantFuncIdeogram46Loader": QuantFuncIdeogram46Loader,
+        "QuantFuncZImageLoader": QuantFuncZImageLoader,
+        "QuantFuncFibo2Loader": QuantFuncFibo2Loader,
         "QuantFuncNativeLoRA": QuantFuncNativeLoRA,
         "QuantFuncConditionSelect": QuantFuncConditionSelect,
         "QuantFuncH3LatentUpscale": QuantFuncH3LatentUpscale,
         "QuantFuncH3FlexScheduler": QuantFuncH3FlexScheduler,
+        "QuantFuncH3ProgressiveSampler": QuantFuncH3ProgressiveSampler,
+        "QuantFuncFaceDetect": QuantFuncFaceDetect,
+        "QuantFuncRegionRefine": QuantFuncRegionRefine,
+        "QuantFuncIdeogram46Scheduler": QuantFuncIdeogram46Scheduler,
         "QuantFuncH3VAE": QuantFuncH3VAE,
+        "QuantFuncFastVAE": QuantFuncFastVAE,
         "QuantFuncVideoResolution": QuantFuncVideoResolution,
     })
     NODE_DISPLAY_NAME_MAPPINGS.update({
@@ -2020,11 +2389,23 @@ if _IMPORT_OK:
         "QuantFuncMOSSImageLoader": "QuantFunc MOSS-Image Loader",
         "QuantFuncKrea2Loader": "QuantFunc Krea-2 Loader",
         "QuantFuncQwenImage21Loader": "QuantFunc Qwen-Image-2.1 Loader",
+        "QuantFuncFlux2Loader": "QuantFunc FLUX.2 Loader",
+        "QuantFuncFlux3Loader": "QuantFunc FLUX.3 Loader",
+        "QuantFuncQwenImageLoader": "QuantFunc Qwen-Image Loader",
+        "QuantFuncWan22Loader": "QuantFunc Wan 2.2 Loader",
+        "QuantFuncIdeogram46Loader": "QuantFunc Ideogram 4.6 Loader",
+        "QuantFuncZImageLoader": "QuantFunc Z-Image Loader",
+        "QuantFuncFibo2Loader": "QuantFunc FIBO-2.0 Loader",
         "QuantFuncNativeLoRA": qfmp.NATIVE_LORA_NODE,
         "QuantFuncConditionSelect": "QuantFunc Condition Select",
         "QuantFuncH3LatentUpscale": "QuantFunc MiniMax-H3 Latent Upscale",
         "QuantFuncH3FlexScheduler": "QuantFunc MiniMax-H3 Flex Scheduler",
+        "QuantFuncH3ProgressiveSampler": "QuantFunc MiniMax-H3 Progressive Sampler",
+        "QuantFuncFaceDetect": "QuantFunc Face Detect (Region Track)",
+        "QuantFuncRegionRefine": "QuantFunc Region Refine (Face / Region)",
+        "QuantFuncIdeogram46Scheduler": "QuantFunc Ideogram 4.6 Scheduler",
         "QuantFuncH3VAE": "QuantFunc Fast VAE",
+        "QuantFuncFastVAE": "QuantFunc Universal Fast VAE",
         "QuantFuncVideoResolution": "QuantFunc Video Resolution",
     })
 
@@ -2057,13 +2438,6 @@ if _IMPORT_OK:
     except Exception as _qf_route_exc:  # noqa: BLE001
         _log.warning("[qf_native] API key route not added: %s", ascii(_qf_route_exc))
 
-    try:
-        _qf_srv = getattr(sys.modules.get("server"), "PromptServer", None)
-        if getattr(_qf_srv, "instance", None) is not None:
-            qfe.start_engine_install(_comfy_device_index())
-    except Exception as _qf_install_exc:  # noqa: BLE001
-        _log.warning("[qf_native] engine install not started: %s", ascii(_qf_install_exc))
-
 if _IMPORT_OK:
     try:
         _install_host_ram_release()
@@ -2081,7 +2455,9 @@ if _IMPORT_OK:
         _log.warning("[qf_native] MiniMax-H3 post-decode CAS not installed: %s", ascii(_qf_cas_exc))
     try:
         from . import qf_cond_select as _qf_cond_select
+        from . import qf_cond_select_audio as _qf_cond_select_audio
         qfe.logger(_qf_cond_select.__name__)
+        qfe.logger(_qf_cond_select_audio.__name__)
         _qf_cond_select.install_vae_provenance_hook()
     except Exception as _qf_cs_hook_exc:  # noqa: BLE001
         _log.warning("[qf_native] VAE provenance hook not installed: %s", ascii(_qf_cs_hook_exc))

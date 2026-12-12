@@ -16,7 +16,6 @@ from . import qf_modelpatcher as qfmp
 
 
 FAMILY = "qwenimage21"
-_CAT_KEEP_QI21 = 0.85
 
 
 def matches(pipeline_class, transformer_class=""):
@@ -36,9 +35,6 @@ class QFQwenImage21Model(qfmp.QFImageSessionModel, comfy.model_base.QwenImage21)
 
     def _reset_run_cond_state(self):
         super()._reset_run_cond_state()
-        self._run_has_refs = False
-        self._run_batch = 1
-        self._run_single_cond_group = True
         self._run_cond_groups = 0
         self._begin_ref_latents = None
 
@@ -49,15 +45,6 @@ class QFQwenImage21Model(qfmp.QFImageSessionModel, comfy.model_base.QwenImage21)
     @current_patcher.setter
     def current_patcher(self, patcher):
         self._current_patcher = patcher
-
-    def _effective_cat_ratio(self, quality_enhance):
-        if quality_enhance:
-            return 1.0
-        if (getattr(self, "_run_has_refs", False)
-                or getattr(self, "_run_batch", 1) != 1
-                or not getattr(self, "_run_single_cond_group", True)):
-            return 1.0
-        return _CAT_KEEP_QI21
 
     def extra_conds(self, **kwargs):
         out = super().extra_conds(**kwargs)
@@ -84,24 +71,11 @@ class QFQwenImage21Model(qfmp.QFImageSessionModel, comfy.model_base.QwenImage21)
             kwargs, detail="TextEncodeQwenImage21 images + vae")
 
     def _prepare_begin_context(self, xin, ctx, transformer_options, kwargs):
-        batch = int(xin.shape[0])
-        cou = transformer_options.get("cond_or_uncond") if isinstance(transformer_options, dict) else None
-        cuuids = transformer_options.get("uuids") if isinstance(transformer_options, dict) else None
-        self._run_has_refs = bool(kwargs.get("ref_latents")) or getattr(self, "_run_has_refs", False)
-        self._run_batch = batch
+        super()._prepare_begin_context(xin, ctx, transformer_options, kwargs)
         self._capture_cond_select_options(transformer_options)
         incoming_refs = kwargs.get("ref_latents")
         if incoming_refs is not None:
             self._begin_ref_latents = list(incoming_refs)
-        # Note: ComfyUI's stock KSampler(cfg=1.0) calls extra_conds for both positive and negative
-        # before skipping negative in sampling_function, so _run_cond_groups is 2 even for single-pass
-        # CFG=1.0 T2I. Batched CFG>1 is caught here via batch/cond_or_uncond/uuids, and unbatched split
-        # CFG>1 is caught fail-closed by the engine's per-step multi-ctx_key guard before warmup ends.
-        self._run_single_cond_group = (
-            batch == 1
-            and (cou is None or len(cou) <= 1)
-            and (cuuids is None or len(cuuids) <= 1)
-        )
 
     def _apply_model(self, x, t, c_concat=None, c_crossattn=None, control=None,
                      transformer_options={}, **kwargs):

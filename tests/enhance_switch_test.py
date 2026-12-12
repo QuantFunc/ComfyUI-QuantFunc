@@ -66,10 +66,15 @@ for root, _dirs, files in os.walk(_PLUGIN):
 check(not hits, "arm1: no retired option key or helper reachable from the plugin path (%s)" % (hits or "clean"))
 
 _init_tree = trees["__init__.py"]
-_loader_names = ("QuantFuncLTXLoader", "QuantFuncKrea2Loader", "QuantFuncQwenImage21Loader",
-                 "QuantFuncH3Loader", "QuantFuncH3ImageLoader", "QuantFuncMOSSImageLoader")
+_loader_names = (
+    "QuantFuncLTXLoader", "QuantFuncKrea2Loader", "QuantFuncQwenImage21Loader",
+    "QuantFuncH3Loader", "QuantFuncH3ImageLoader", "QuantFuncMOSSImageLoader",
+    "QuantFuncFlux2Loader", "QuantFuncFlux3Loader", "QuantFuncQwenImageLoader",
+    "QuantFuncWan22Loader", "QuantFuncIdeogram46Loader", "QuantFuncZImageLoader",
+    "QuantFuncFibo2Loader",
+)
 _loader_classes = {c.name: c for c in ast.walk(_init_tree) if isinstance(c, ast.ClassDef) and c.name in _loader_names}
-_loader_bases_ok = (len(_loader_classes) == 6 and all(
+_loader_bases_ok = (len(_loader_classes) == 13 and all(
     any(isinstance(b, ast.Name) and b.id == "_QuantFuncLoaderBase" for b in c.bases)
     for c in _loader_classes.values()))
 _load_common_calls = [
@@ -92,9 +97,9 @@ _base_dials_calls = (_base_common_fn and [
 _sets = [c for c in ast.walk(_init_tree)
          if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
          and c.func.attr == "set_video_enhance"]
-check(_loader_bases_ok and len(_load_common_calls) == 6 and len(_common_calls) == 1
+check(_loader_bases_ok and len(_load_common_calls) == 13 and len(_common_calls) == 1
       and len(_base_dials_calls) == 1 and len(_sets) == 1,
-      f"arm1: all 6 loaders inherit _QuantFuncLoaderBase -> _load_common (x{len(_load_common_calls)}) -> "
+      f"arm1: all 13 loaders inherit _QuantFuncLoaderBase -> _load_common (x{len(_load_common_calls)}) -> "
       f"_apply_common_loader_dials (x{len(_common_calls)}) wiring set_video_enhance (x{len(_sets)})")
 
 # ---- arm 1b: user-visible text ----
@@ -117,7 +122,7 @@ for _root, _dirs, _files in os.walk(_PLUGIN):
             _claims += [f"{os.path.relpath(_path, _PLUGIN)}: {c!r}" for c in _CLAIM if c in _t]
 check(not _claims, "arm1b: no text claims the faster default gives almost / nearly the same result (%s)" % (_claims or "clean"))
 
-_PLAIN = re.compile(r"(?<![\d.])0\.\d+\b(?!\.)|\d\s*%|\bquality`? option", re.I)
+_PLAIN = re.compile(r"(?<![\d.])0\.(?!0\b)\d+\b(?!\.)|\d\s*%|\bquality`? option", re.I)
 _notes = []
 _all_wf_notes = []
 for _wf in sorted(glob.glob(os.path.join(_PLUGIN, "example_workflows", "*.json"))):
@@ -143,9 +148,60 @@ for _w, _t in _notes + [(w, p) for w, p in _doc_qe if p]:
     _bad += [(_w, m.group(0)) for m in [_PLAIN.search(_t)] if m]
 for _w, _t in _all_wf_notes + [(w, p) for w, p in _doc_qe if p]:
     _bad += [(_w, x) for x in bt.term_hits(_t) + bt.mode_id_hits(_t) + bt.desc_hits(_t, set(), bt.NOTE_PARTS, set())]
-check(len(_notes) == 5 and len(_all_wf_notes) == 20 and not _bad,
-      "arm1b: all 20 workflow notes, README and USER_GUIDE describe quality_enhance cleanly and carry no banned term, "
+check(len(_notes) == 5 and len(_all_wf_notes) == 38 and not _bad,
+      "arm1b: all 38 workflow notes, README and USER_GUIDE describe quality_enhance cleanly and carry no banned term, "
       "NOTE_PARTS hit, number or earlier option name (%s)" % (_bad or "clean"))
+
+# ---- arm 1c (C03 / M9d): _PLAIN allows exact default "0.0" while rejecting non-zero ratios ----
+_plain_zero_ok = _PLAIN.search("default `0.0` / `0.0` (off)") is None
+_plain_nonzero_blocked = all(
+    _PLAIN.search(f"internal ratio {tok}") is not None
+    for tok in ("0.80", "0.85", "0.05", "0.75", "0.00")
+)
+_legacy_plain_re = re.compile(r"(?<![\d.])0\.\d+\b(?!\.)|\d\s*%|\bquality`? option", re.I)
+_m9d_old_rejects_zero = _legacy_plain_re.search("default `0.0`") is not None
+check(_plain_zero_ok and _plain_nonzero_blocked and _m9d_old_rejects_zero,
+      "arm1c (C03/M9d): _PLAIN allows exact 0.0 default, blocks 0.80/0.85/0.05/0.75, and proves legacy regex falsely rejected 0.0")
+
+# ---- arm 1d (C02 / M9a static): all 10 image patchers chain super()._prepare_begin_context and never call dial_opts() in _begin ----
+_IMG_PATCHER_FILES = (
+    "qf_krea2_modelpatcher.py",
+    "qf_qwenimage21_modelpatcher.py",
+    "qf_h3_image_modelpatcher.py",
+    "qf_moss_modelpatcher.py",
+    "qf_qwen_image_modelpatcher.py",
+    "qf_flux2_modelpatcher.py",
+    "qf_flux3_modelpatcher.py",
+    "qf_zimage_modelpatcher.py",
+    "qf_fibo2_modelpatcher.py",
+    "qf_ideogram46_modelpatcher.py",
+)
+_super_missing = []
+_begin_dial_opts_hits = []
+for _fname in _IMG_PATCHER_FILES + ("qf_modelpatcher.py",):
+    _tr = trees[_fname]
+    for _cls in (n for n in _tr.body if isinstance(n, ast.ClassDef)):
+        for _fn in (m for m in _cls.body if isinstance(m, ast.FunctionDef)):
+            if _fn.name == "_prepare_begin_context" and _fname != "qf_modelpatcher.py":
+                _calls_super = any(
+                    isinstance(c, ast.Call)
+                    and isinstance(c.func, ast.Attribute)
+                    and c.func.attr == "_prepare_begin_context"
+                    and isinstance(c.func.value, ast.Call)
+                    and isinstance(c.func.value.func, ast.Name)
+                    and c.func.value.func.id == "super"
+                    for c in ast.walk(_fn)
+                )
+                if not _calls_super:
+                    _super_missing.append(f"{_fname}:{_cls.name}._prepare_begin_context")
+            if _fn.name == "_begin" and (_fname != "qf_modelpatcher.py" or _cls.name == "QFImageSessionModel"):
+                for c in ast.walk(_fn):
+                    if (isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
+                            and c.func.attr == "dial_opts"):
+                        _begin_dial_opts_hits.append(f"{_fname}:{_cls.name}._begin:{c.lineno}")
+check(not _super_missing and not _begin_dial_opts_hits,
+      f"arm1d (C02/M9a): all image _prepare_begin_context overrides call super() ({_super_missing or 'clean'}) "
+      f"and zero image _begin calls dial_opts() ({_begin_dial_opts_hits or 'clean'})")
 
 try:
     sys.argv = [sys.argv[0], "--cpu"]
@@ -158,8 +214,17 @@ try:
     _pkg = os.path.basename(_PLUGIN)
     sys.path.insert(0, os.path.dirname(_PLUGIN))
     qfmp = __import__(f"{_pkg}.qf_modelpatcher", fromlist=["QFSessionModelMixin"])
+    qfk2 = __import__(f"{_pkg}.qf_krea2_modelpatcher", fromlist=["QFKrea2Model"])
     qfq = __import__(f"{_pkg}.qf_qwenimage21_modelpatcher", fromlist=["QFQwenImage21Model"])
     qfh3 = __import__(f"{_pkg}.qf_h3_modelpatcher", fromlist=["QFH3Model"])
+    qfh3i = __import__(f"{_pkg}.qf_h3_image_modelpatcher", fromlist=["QFH3ImageModel"])
+    qfmoss = __import__(f"{_pkg}.qf_moss_modelpatcher", fromlist=["QFMossImageModel"])
+    qfqimg = __import__(f"{_pkg}.qf_qwen_image_modelpatcher", fromlist=["QFQwenImageModel"])
+    qffl2 = __import__(f"{_pkg}.qf_flux2_modelpatcher", fromlist=["QFFlux2Model"])
+    qffl3 = __import__(f"{_pkg}.qf_flux3_modelpatcher", fromlist=["QFFlux3Model"])
+    qfzimg = __import__(f"{_pkg}.qf_zimage_modelpatcher", fromlist=["QFZImageModel"])
+    qffib2 = __import__(f"{_pkg}.qf_fibo2_modelpatcher", fromlist=["QFFibo2Model"])
+    qfid46 = __import__(f"{_pkg}.qf_ideogram46_modelpatcher", fromlist=["QFIdeogram46Model"])
 except Exception as e:  # noqa: BLE001
     print(f"ENHANCE_SWITCH: arms 2-3 SKIP — comfy/plugin not importable here ({e!r})")
     print("ENHANCE_SWITCH: %s (%d failing checks)" % ("PASS" if fails == 0 else "FAIL", fails))
@@ -229,6 +294,76 @@ check(_qi21_ratio(False, cond_groups=2) == 0.85,
       "arm2b: QI-2.1 KSampler CFG=1.0 (extra_conds called for pos+neg, single active cond) -> 0.85")
 check(_qi21_ratio(False, batch=2) == 1.0,
       "arm2b: QI-2.1 batch>1 (B=2) -> 1.0")
+
+# ---- arm 2c (C02): unified CAT guard + residency_opts() across all 10 image patchers ----
+def _img_patcher_ratio(cls, quality_enhance, *, has_refs=False, minimax_refs=False, batch=1,
+                       cond_or_uncond=(0,), uuids=("a",)):
+    m_inst = cls.__new__(cls)
+    m_inst._qf = SimpleNamespace(current_session=None)
+    m_inst._run_has_refs = False
+    m_inst._run_batch = 1
+    m_inst._run_single_cond_group = True
+    m_inst._latent_channels = 16
+    m_inst._rope_scale_min = 0.01
+    m_inst._rope_scale_max = 100.0
+    m_inst._min_sigmas_len = 2
+    m_inst._max_sigmas_len = 256
+    m_inst._guidance_embed = False
+    m_inst._default_guidance = 1.0
+    m_inst._run_guidance = None
+    m_inst._run_ref_latents_method = None
+    m_inst._run_additional_t_cond = None
+    m_inst._use_additional_t_cond = False
+    m_inst._begin_ref_latents = None
+    m_inst._run_rope_options = None
+    m_inst._sample_sigmas = None
+    m_inst._bound_payload = {}
+    m_inst.set_video_enhance(quality_enhance)
+    m_inst.set_step_cache(0.05)
+    m_inst.set_block_cache(0.04)
+    if cls is qfh3i.QFH3ImageModel:
+        x = torch.zeros(batch, 24, 1, 8, 8, dtype=torch.bfloat16)
+    else:
+        x = torch.zeros(batch, 16, 8, 8, dtype=torch.bfloat16)
+    ctx = torch.zeros(batch, 4, 16, dtype=torch.bfloat16)
+    opts = {"cond_or_uncond": list(cond_or_uncond), "uuids": list(uuids), "sample_sigmas": [1.0, 0.5, 0.0]}
+    kw = {}
+    if minimax_refs:
+        kw["minimax_payload"] = {"refs": [{"kind": "image", "latent": torch.zeros(1, 24, 1, 8, 8, dtype=torch.bfloat16)}]}
+    elif has_refs:
+        kw["ref_latents"] = [torch.zeros(1, 16, 8, 8, dtype=torch.bfloat16)]
+    m_inst._prepare_begin_context(x, ctx, opts, kw)
+    ro = m_inst.residency_opts()
+    return ro.get("cat_keep_ratio"), ro.get("step_cache_thresh"), ro.get("block_cache_thresh")
+
+
+_ALL_10_IMG_SPECS = (
+    ("krea2", qfk2.QFKrea2Model, 0.80, False),
+    ("qwenimage21", qfq.QFQwenImage21Model, 0.85, False),
+    ("h3_image", qfh3i.QFH3ImageModel, 0.85, True),
+    ("moss_image", qfmoss.QFMossImageModel, 0.85, False),
+    ("qwen_image", qfqimg.QFQwenImageModel, 0.85, False),
+    ("flux2", qffl2.QFFlux2Model, 0.85, False),
+    ("flux3", qffl3.QFFlux3Model, 0.85, False),
+    ("zimage", qfzimg.QFZImageModel, 0.85, False),
+    ("fibo2", qffib2.QFFibo2Model, 0.85, False),
+    ("ideogram46", qfid46.QFIdeogram46Model, 0.85, False),
+)
+_arm2c_bad = []
+for _name, _cls, _exp_t2i, _is_h3i in _ALL_10_IMG_SPECS:
+    r_t2i, sc, bc = _img_patcher_ratio(_cls, False)
+    if r_t2i != _exp_t2i or sc != 0.05 or bc != 0.04:
+        _arm2c_bad.append((_name, "t2i", (r_t2i, sc, bc), (_exp_t2i, 0.05, 0.04)))
+    if _img_patcher_ratio(_cls, True)[0] != 1.0:
+        _arm2c_bad.append((_name, "qe_true"))
+    if _img_patcher_ratio(_cls, False, has_refs=not _is_h3i, minimax_refs=_is_h3i)[0] != 1.0:
+        _arm2c_bad.append((_name, "refs"))
+    if _img_patcher_ratio(_cls, False, cond_or_uncond=(0, 1), uuids=("a", "b"))[0] != 1.0:
+        _arm2c_bad.append((_name, "cfg"))
+    if not _is_h3i and _img_patcher_ratio(_cls, False, batch=2)[0] != 1.0:
+        _arm2c_bad.append((_name, "batch2"))
+check(not _arm2c_bad,
+      f"arm2c (C02): all 10 image patchers enforce unified CAT guard & emit cache thresholds ({_arm2c_bad or 'all 10 pass'})")
 
 # ---- arm 3: H3 audio_enhance compatibility switch never reaches engine ----
 h = qfh3.QFH3Model.__new__(qfh3.QFH3Model)

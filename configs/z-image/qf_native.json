@@ -1,0 +1,48 @@
+{
+  "family": "zimage",
+  "display": "Z-Image (Turbo / Base / Omni)",
+  "notes": "Z-Image single-stream image generation and reference editing model; ComfyUI owns text conditioning, VAE decode, and sampling.",
+  "require_header_check": true,
+  "required_tensor_hints": [
+    "cap_pad_token",
+    "x_pad_token"
+  ],
+  "exclude_tensor_hints": [
+    "dec_net.cond_embed.weight",
+    "clip_text_pooled_proj.0.weight",
+    "__ming_image__"
+  ],
+  "ref_patch_size": 2,
+  "sampling_settings": {
+    "multiplier": 1.0,
+    "shift": 3.0
+  },
+  "memory_usage_factor": 2.8,
+  "file_hints": {
+    "transformer1": [
+      "*z-image*convrot*",
+      "*z-image*a8w4*",
+      "*z-image*mixed*",
+      "*z-image*quantfunc*",
+      "*z-image*nvfp4*",
+      "*z_image*convrot*",
+      "*z_image*a8w4*",
+      "*z_image*mixed*",
+      "*z_image*quantfunc*",
+      "*z_image*nvfp4*",
+      "*zimage*convrot*",
+      "*zimage*a8w4*",
+      "*zimage*mixed*",
+      "*zimage*quantfunc*",
+      "*zimage*nvfp4*"
+    ]
+  },
+  "exclude_file_hints": [
+    "*vae*",
+    "*text_encoder*",
+    "*qwen3*",
+    "*clip*",
+    "*lora*",
+    "*lumina*"
+  ]
+}

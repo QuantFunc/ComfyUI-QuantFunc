@@ -1,16 +1,188 @@
-"""MiniMax-H3 Flex sigma scheduler node (pure-Python core, live model_sampling)."""
+"""MiniMax-H3 Flex sigma scheduler node (pure-Python core + native curved_4step solver, live model_sampling)."""
 
+import ctypes
 import math
 
-STEP_CHOICES = ("6", "7", "8", "9", "10")
+STEP_CHOICES = ("4", "6", "7", "8", "9", "10")
 DEFAULT_FLEX_ANCHORS = "1.0, 0.75, 0.5, 0.25, 0.1, 0.04, 0.0"
 DEFAULT_SCHEDULE = "standard"
 TWO_STAGE_SHARP_ANCHORS = "1.0, 0.80, 0.60, 0.42, 0.15, 0.03, 0.0"
-SCHEDULE_CHOICES = ("standard", "two_stage_sharp")
+SCHEDULE_CHOICES = ("standard", "two_stage_sharp", "curved_4step")
 SCHEDULE_ANCHORS = {
     "standard": DEFAULT_FLEX_ANCHORS,
     "two_stage_sharp": TWO_STAGE_SHARP_ANCHORS,
 }
+_ENHANCE_REQUIRED_SYMBOLS = (
+    "qf_enhance_plan_regions",
+    "qf_enhance_crop_regions",
+    "qf_enhance_stitch_regions",
+    "qf_enhance_progressive_step",
+)
+
+
+class _FallbackQFEnhanceProgressiveStepParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("mode", ctypes.c_int32),
+        ("curve_preset", ctypes.c_int32),
+        ("num_steps", ctypes.c_int32),
+        ("shift_video", ctypes.c_float),
+        ("shift_audio", ctypes.c_float),
+        ("sigma_km1", ctypes.c_float),
+        ("sigma_k", ctypes.c_float),
+        ("noise_scale", ctypes.c_float),
+        ("audio_scale", ctypes.c_float),
+        ("out_video_sigmas", ctypes.POINTER(ctypes.c_float)),
+        ("out_audio_sigmas", ctypes.POINTER(ctypes.c_float)),
+        ("sigmas_capacity", ctypes.c_size_t),
+        ("video_x0_high", ctypes.POINTER(ctypes.c_float)),
+        ("video_noise_high", ctypes.POINTER(ctypes.c_float)),
+        ("out_video_resume", ctypes.POINTER(ctypes.c_float)),
+        ("video_numel", ctypes.c_size_t),
+        ("audio_x_km1", ctypes.POINTER(ctypes.c_float)),
+        ("audio_x0_km1", ctypes.POINTER(ctypes.c_float)),
+        ("out_audio_resume", ctypes.POINTER(ctypes.c_float)),
+        ("audio_numel", ctypes.c_size_t),
+        ("flags", ctypes.c_uint32),
+        ("options_json", ctypes.c_char_p),
+    ]
+
+
+def _import_qf_modules():
+    qfc = None
+    qfe = None
+    if __package__:
+        try:
+            from . import qf_capi as qfc  # noqa: PLC0415
+        except Exception:  # noqa: BLE001
+            qfc = None
+        try:
+            from . import qf_engine as qfe  # noqa: PLC0415
+        except Exception:  # noqa: BLE001
+            qfe = None
+    if qfc is None:
+        try:
+            import qf_capi as qfc  # noqa: PLC0415
+        except Exception:  # noqa: BLE001
+            qfc = None
+    if qfe is None:
+        try:
+            import qf_engine as qfe  # noqa: PLC0415
+        except Exception:  # noqa: BLE001
+            qfe = None
+    return qfc, qfe
+
+
+def _require_enhance_lib(lib=None):
+    _, qfe = _import_qf_modules()
+    if lib is None:
+        if qfe is not None and callable(getattr(qfe, "require_native_enhance_api", None)):
+            return qfe.require_native_enhance_api()
+        if qfe is not None and callable(getattr(qfe, "load_lib", None)):
+            lib = qfe.load_lib()
+        else:
+            raise RuntimeError(
+                "QuantFuncH3FlexScheduler: schedule='curved_4step' requires QuantFunc PC Engine "
+                "with native enhancement API (qf_enhance_*); run 'python update.py --engine-only'."
+            )
+    else:
+        if qfe is not None and callable(getattr(qfe, "require_native_enhance_api", None)):
+            try:
+                return qfe.require_native_enhance_api(lib)
+            except TypeError:
+                pass
+    has_fn = getattr(qfe, "has_native_enhance_api", None) if qfe is not None else None
+    if callable(has_fn):
+        if not has_fn(lib):
+            raise RuntimeError(
+                "QuantFuncH3FlexScheduler: schedule='curved_4step' requires an upgraded QuantFunc PC Engine "
+                "exposing qf_enhance_* (run 'python update.py --engine-only')."
+            )
+        return lib
+    missing = [name for name in _ENHANCE_REQUIRED_SYMBOLS if not callable(getattr(lib, name, None))]
+    if missing:
+        raise RuntimeError(
+            f"QuantFuncH3FlexScheduler: schedule='curved_4step' requires an upgraded QuantFunc PC Engine "
+            f"exposing {', '.join(missing)} (run 'python update.py --engine-only')."
+        )
+    return lib
+
+
+def _last_err_text(lib):
+    _, qfe = _import_qf_modules()
+    if qfe is not None and callable(getattr(qfe, "last_err", None)):
+        try:
+            return qfe.last_err(lib)
+        except Exception:  # noqa: BLE001
+            pass
+    fn = getattr(lib, "qf_last_error", None)
+    if callable(fn):
+        try:
+            raw = fn()
+            if isinstance(raw, bytes):
+                return raw.decode("utf-8", "replace")
+            return str(raw or "")
+        except Exception:  # noqa: BLE001
+            pass
+    return "unknown engine error"
+
+
+def _as_positive_float(val, label):
+    out = _as_scalar_float(val, label)
+    if out <= 0.0:
+        raise ValueError(f"{label} must be strictly > 0.0, got {out!r}")
+    return out
+
+
+def _solve_native_curved_4step_sigmas(model_sampling, num_steps, lib=None):
+    """Solve curved_4step sigmas via native qf_enhance_progressive_step(SOLVE_SIGMAS)."""
+    qf_ok = 0
+    mode_solve_sigmas = 0
+    curve_curved_4step = 1
+
+    raw_shift = getattr(model_sampling, "shift", 1.0)
+    shift_video = _as_positive_float(raw_shift, "model_sampling.shift")
+    raw_audio_shift = getattr(model_sampling, "audio_shift", None)
+    shift_audio = (
+        shift_video
+        if raw_audio_shift is None
+        else _as_positive_float(raw_audio_shift, "model_sampling.audio_shift")
+    )
+
+    native = _require_enhance_lib(lib)
+    qfc, qfe = _import_qf_modules()
+    params_cls = (
+        getattr(qfc, "QFEnhanceProgressiveStepParams", None)
+        or getattr(qfe, "QFEnhanceProgressiveStepParams", None)
+        or _FallbackQFEnhanceProgressiveStepParams
+    )
+
+    cap = int(num_steps) + 1
+    out_v = (ctypes.c_float * cap)()
+    out_a = (ctypes.c_float * cap)()
+
+    params = params_cls()
+    ctypes.memset(ctypes.byref(params), 0, ctypes.sizeof(params))
+    params.struct_size = ctypes.sizeof(params)
+    params.mode = mode_solve_sigmas
+    params.curve_preset = curve_curved_4step
+    params.num_steps = int(num_steps)
+    params.shift_video = float(shift_video)
+    params.shift_audio = float(shift_audio)
+    params.out_video_sigmas = out_v
+    params.out_audio_sigmas = out_a
+    params.sigmas_capacity = cap
+    params.flags = 0
+    params.options_json = None
+
+    st = int(native.qf_enhance_progressive_step(ctypes.pointer(params)))
+    if st != qf_ok:
+        raise RuntimeError(
+            f"QuantFuncH3FlexScheduler: qf_enhance_progressive_step(SOLVE_SIGMAS) failed "
+            f"(status {st}): {_last_err_text(native)}"
+        )
+
+    return [_as_scalar_float(out_v[i], f"native_sigmas[{i}]") for i in range(cap)]
 
 
 def _validate_step_choice(steps):
@@ -119,20 +291,23 @@ def _sigma_from_q(model_sampling, q):
 
 
 def compute_sigmas_list(model, steps="6", schedule=DEFAULT_SCHEDULE):
-    """Pure-Python core returning strictly decreasing float64 sigmas mapped via model_sampling."""
+    """Pure-Python/native core returning strictly decreasing float64 sigmas mapped via model_sampling."""
     num_steps = _validate_step_choice(steps)
     sched_key = _validate_schedule_choice(schedule)
     model_sampling = _resolve_model_sampling(model)
-    anchors = [float(part.strip()) for part in SCHEDULE_ANCHORS[sched_key].split(",")]
-    knots = flex_interp_knots(num_steps, anchors=anchors)
-    sigmas = [_sigma_from_q(model_sampling, q) for q in knots]
+    if sched_key == "curved_4step":
+        sigmas = _solve_native_curved_4step_sigmas(model_sampling, num_steps)
+    else:
+        anchors = [float(part.strip()) for part in SCHEDULE_ANCHORS[sched_key].split(",")]
+        knots = flex_interp_knots(num_steps, anchors=anchors)
+        sigmas = [_sigma_from_q(model_sampling, q) for q in knots]
     if any(not (a > b) for a, b in zip(sigmas, sigmas[1:])):
         raise ValueError("QuantFuncH3FlexScheduler: generated sigmas must be strictly decreasing")
     return sigmas
 
 
 class QuantFuncH3FlexScheduler:
-    """MiniMax-H3 Flex sigma scheduler (6-10 steps) derived from live model_sampling."""
+    """MiniMax-H3 Flex sigma scheduler (4 and 6-10 steps) derived from live model_sampling."""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -144,8 +319,8 @@ class QuantFuncH3FlexScheduler:
                     {
                         "default": "6",
                         "tooltip": (
-                            "Flex denoising steps (6 = official Pika H3 Flex; "
-                            "7-10 interpolate the official curve)."
+                            "Denoising steps (6 = recommended default 6-step low-noise schedule; "
+                            "7-10 interpolate the curve; 4 available for custom low-step schedules)."
                         ),
                     },
                 ),
@@ -156,8 +331,9 @@ class QuantFuncH3FlexScheduler:
                     {
                         "default": DEFAULT_SCHEDULE,
                         "tooltip": (
-                            "Sigma curve preset (standard = single-stage Flex curve; "
-                            "two_stage_sharp = sharper Stage 1->2 handoff curve for double-sampling workflows)."
+                            "Sigma curve preset (standard = recommended default 6-step low-noise audio/video Flex curve; "
+                            "two_stage_sharp = sharper Stage 1->2 handoff curve for double-sampling workflows; "
+                            "curved_4step = native low-tail curve solver supporting arbitrary step counts)."
                         ),
                     },
                 ),
@@ -168,8 +344,8 @@ class QuantFuncH3FlexScheduler:
     FUNCTION = "get_sigmas"
     CATEGORY = "model/sampling/schedulers"
     DESCRIPTION = (
-        "Generates MiniMax-H3 Flex sigma schedules (6-10 steps) "
-        "derived dynamically from the model's live model_sampling shift."
+        "Generates MiniMax-H3 sigma schedules (default 6-step low-noise audio/video curve; "
+        "supports 4 and 6-10 steps) derived dynamically from the model's live model_sampling shift."
     )
 
     def get_sigmas(self, model, steps="6", schedule=DEFAULT_SCHEDULE):

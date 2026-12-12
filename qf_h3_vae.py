@@ -35,12 +35,17 @@ try:
     _log = qfe.logger(__name__)
     _console_safe_methods = qfe.console_safe_methods
 except Exception:  # noqa: BLE001
-    import logging
-    qfe = None
-    _log = logging.getLogger(__name__)
+    try:
+        import qf_engine as qfe
+        _log = qfe.logger(__name__)
+        _console_safe_methods = qfe.console_safe_methods
+    except Exception:  # noqa: BLE001
+        import logging
+        qfe = None
+        _log = logging.getLogger(__name__)
 
-    def _console_safe_methods(cls):
-        return cls
+        def _console_safe_methods(cls):
+            return cls
 
 try:
     import folder_paths as _folder_paths
@@ -62,11 +67,12 @@ _SPATIAL_OVERLAP_LATENT_DEFAULT = 2
 _MAX_VRAM_BUDGET_MB = (1 << 44) - 1
 _VAE_CACHE_MAX_ENTRIES = 4
 _VAE_ESTIMATE_CACHE_MAX_ENTRIES = 64
+_H3_VAE_UNTILED_WORK_MULT = 4
 
 VAE_FOLDER = "vae"
 _NO_VAE_HINT = "(no .safetensors in models/vae)"
 _VALID_DTYPES = ("auto", "fp16", "bf16", "fp32")
-_VALID_ATTENTION_MODES = ("auto", "sdpa")
+_VALID_ATTENTION_MODES = ("auto", "sdpa", "fp16", "sparse")
 _VALID_VAE_BACKENDS = ("auto", "native", "python")
 _VALID_OFFLOAD_MODES = ("auto", "resident", "block_offload")
 _ENV_VAE_BACKEND = "QF_VAE_BACKEND"
@@ -4076,20 +4082,30 @@ def _get_comfy_vae_classes():
                 chunk_frames = (time_block + token_overlap) * vae_ratio_t
 
                 def _estimate_encode_memory(frames, height, width, dt):
-                    fixed = 110_000_000 if frames == 1 else 1_300_000_000
-                    epp = 7 if frames == 1 else 9.5
-                    f_eff = min(frames, clip_length)
-                    return (epp * f_eff * height * width + fixed) * mm.dtype_size(dt) * 1.03
+                    return _h3_vae_estimate_encode_base(frames, height, width, mm.dtype_size(dt), clip_length)
 
                 def _estimate_decode_memory(frames, height, width, dt):
-                    fixed = 110_000_000 if frames <= 22 else 270_000_000
-                    f_eff = min(frames, chunk_frames + 2)
-                    return (9.5 * f_eff * height * width + fixed) * mm.dtype_size(dt) * 1.03
+                    return _h3_vae_estimate_decode_base(frames, height, width, mm.dtype_size(dt), chunk_frames)
 
                 def _shape_thw(shape):
                     if len(shape) == 4:
                         return 1, shape[2], shape[3]
                     return shape[2], shape[3], shape[4]
+
+                def _vae_weights_and_budget():
+                    patcher = getattr(self, "patcher", None)
+                    weights = 0
+                    if patcher is not None:
+                        try:
+                            weights = int(patcher.model_size() or 0)
+                        except Exception:  # noqa: BLE001
+                            weights = int(getattr(self, "size", 0) or 0)
+                    else:
+                        weights = int(getattr(self, "size", 0) or 0)
+                    fsm = getattr(self, "first_stage_model", None)
+                    eng = getattr(fsm, "_qf", None) if fsm is not None else None
+                    budget = int(getattr(eng, "vram_budget_bytes", 0) or 0) if eng is not None else 0
+                    return weights, budget
 
                 def _memory_used_decode(shape=None, dt=None):
                     eff_dt = vae_dtype if dt is None else dt
@@ -4104,12 +4120,31 @@ def _get_comfy_vae_classes():
                         else 0
                     )
                     fsm = getattr(self, "first_stage_model", None)
-                    if getattr(fsm, "_qf_is_native_vae", False) and hasattr(fsm, "memory_required"):
-                        floor = int(fsm.memory_required(shape) or 0)
-                        return max(base_est, floor)
-                    return base_est
+                    floor = (
+                        int(fsm.memory_required(shape) or 0)
+                        if (getattr(fsm, "_qf_is_native_vae", False) and hasattr(fsm, "memory_required"))
+                        else 0
+                    )
+                    weights, budget = _vae_weights_and_budget()
+                    return _h3_vae_stage_vram_bytes(
+                        weights, base_est, floor, getattr(self, "device", device), vram_budget_bytes=budget
+                    )
 
-                self.memory_used_encode = lambda shape, dt: _estimate_encode_memory(*_shape_thw(shape), dt)
+                def _memory_used_encode(shape=None, dt=None):
+                    eff_dt = vae_dtype if dt is None else dt
+                    base_est = _estimate_encode_memory(*_shape_thw(shape), eff_dt) if shape is not None else 0
+                    fsm = getattr(self, "first_stage_model", None)
+                    floor = (
+                        int(fsm.memory_required(shape) or 0)
+                        if (getattr(fsm, "_qf_is_native_vae", False) and hasattr(fsm, "memory_required"))
+                        else 0
+                    )
+                    weights, budget = _vae_weights_and_budget()
+                    return _h3_vae_stage_vram_bytes(
+                        weights, base_est, floor, getattr(self, "device", device), vram_budget_bytes=budget
+                    )
+
+                self.memory_used_encode = _memory_used_encode
                 self.memory_used_decode = _memory_used_decode
 
                 self.device = device
@@ -4145,7 +4180,53 @@ def _get_comfy_vae_classes():
         return _COMFY_CLASSES_CACHE
 
 
-def _resolve_vae_backend():
+def _h3_vae_stage_vram_bytes(
+    vae_weights_bytes,
+    base_work_bytes,
+    floor_bytes,
+    device,
+    *,
+    vram_budget_bytes=0,
+):
+    """Compute H3 VAE cross-stage VRAM demand: weights + untiled working set + reserve, capped at 85%."""
+    weights = max(0, int(vae_weights_bytes or 0))
+    work = max(int(base_work_bytes or 0) * _H3_VAE_UNTILED_WORK_MULT, int(floor_bytes or 0))
+    total_vram = qfe.cuda_total_vram_bytes(device) if qfe is not None else 0
+    if qfe is not None and callable(getattr(qfe, "stage_vram_safety_margin_bytes", None)):
+        headroom = int(
+            qfe.stage_vram_safety_margin_bytes(
+                device, total_vram_bytes=total_vram, vram_budget_bytes=vram_budget_bytes
+            )
+        )
+    else:
+        headroom = _VRAM_HEADROOM_MIN_BYTES
+    raw_total = weights + work + headroom
+    if qfe is not None and callable(getattr(qfe, "compute_stage_vram_target_bytes", None)):
+        return int(qfe.compute_stage_vram_target_bytes(raw_total, total_vram, is_vae=True))
+    return raw_total
+
+
+def _h3_vae_estimate_decode_base(frames, height, width, dt_size, chunk_frames):
+    fixed = 110_000_000 if frames <= 22 else 270_000_000
+    f_eff = min(frames, chunk_frames + 2)
+    return int((9.5 * f_eff * height * width + fixed) * dt_size * 1.03)
+
+
+def _h3_vae_estimate_encode_base(frames, height, width, dt_size, clip_length):
+    fixed = 110_000_000 if frames == 1 else 1_300_000_000
+    epp = 7 if frames == 1 else 9.5
+    f_eff = min(frames, clip_length)
+    return int((epp * f_eff * height * width + fixed) * dt_size * 1.03)
+
+
+def _resolve_vae_backend(backend=None):
+    if backend is not None:
+        if not isinstance(backend, str) or backend not in _VALID_VAE_BACKENDS:
+            raise ValueError(
+                f"QuantFuncH3VAE: backend must be one of {list(_VALID_VAE_BACKENDS)}, got {backend!r}"
+            )
+        if backend != "auto":
+            return backend
     raw = os.environ.get(_ENV_VAE_BACKEND, "auto")
     mode = raw.strip().lower() if isinstance(raw, str) else ""
     if not mode:
@@ -4593,6 +4674,18 @@ class QFLazyVaeEngine:
     def decode(self, params):
         return self.ensure().decode(params)
 
+    def decode_batch(self, params):
+        return self.ensure().decode_batch(params)
+
+    def has_encoder(self):
+        return self.ensure().has_encoder()
+
+    def query_encode_output_shape(self, params):
+        return self.ensure().query_encode_output_shape(params)
+
+    def encode(self, params):
+        return self.ensure().encode(params)
+
     def retire_for_full_unload(self):
         """Retire cached native VAE handle directly (zero D2H) during unload_all_models if unshared."""
         with self._lock:
@@ -4759,6 +4852,82 @@ class _QuantFuncNativeVaeModel(nn.Module):
                     "expected 'cpu' or 'cuda'"
                 )
 
+    def _stage_keep_objects(self):
+        kept = list(getattr(self, "_qf_patchers", ()))
+        kept.append(self)
+        if self._qf is not None:
+            kept.append(self._qf)
+        return tuple(kept)
+
+    def _resolve_stage_cuda_device(self, tensor_device=None):
+        if self._target_device is not None:
+            return self._target_device if self._target_device.type == "cuda" else None
+        if tensor_device is not None and getattr(tensor_device, "type", None) == "cuda":
+            return tensor_device
+        for p in list(getattr(self, "_qf_patchers", ())):
+            ld = getattr(p, "load_device", None)
+            if getattr(ld, "type", None) == "cuda":
+                return ld
+        did = getattr(self._qf, "device_id", None) if self._qf is not None else None
+        if isinstance(did, int) and not isinstance(did, bool) and did >= 0 and torch.cuda.is_available():
+            return torch.device("cuda", did)
+        return None
+
+    def _reclaim_vram_for_op(self, shape, tensor_device=None, *, is_encode=False, dtype=None):
+        if qfe is None or not callable(getattr(qfe, "reclaim_comfy_vram_for_stage", None)):
+            return 0
+        cuda_dev = self._resolve_stage_cuda_device(tensor_device)
+        if cuda_dev is None:
+            return 0
+        eff_dt = self.compute_dtype if dtype is None else dtype
+        dt_size = 4 if eff_dt == torch.float32 else 2
+        base_est = 0
+        if shape is not None and len(shape) in (4, 5):
+            if len(shape) == 4:
+                t_dim, h_dim, w_dim = 1, int(shape[2]), int(shape[3])
+            else:
+                t_dim, h_dim, w_dim = int(shape[2]), int(shape[3]), int(shape[4])
+            if is_encode:
+                base_est = _h3_vae_estimate_encode_base(t_dim, h_dim, w_dim, dt_size, self.clip_length)
+            else:
+                frames = max(
+                    1,
+                    self.vae_ratio_t * t_dim
+                    - (self.vae_ratio_t - 1) * ((t_dim + self.time_block - 1) // self.time_block),
+                )
+                chunk_frames = (self.time_block + self.token_overlap) * self.vae_ratio_t
+                base_est = _h3_vae_estimate_decode_base(
+                    frames, h_dim * self.vae_ratio, w_dim * self.vae_ratio, dt_size, chunk_frames
+                )
+        weights = 0
+        for p in list(getattr(self, "_qf_patchers", ())):
+            try:
+                weights = max(weights, int(p.model_size() or 0))
+            except Exception:  # noqa: BLE001
+                pass
+        if weights <= 0 and self._qf is not None:
+            cap = int(getattr(self._qf, "capacity_bytes", 0) or 0)
+            res = 0
+            try:
+                res = int(self._qf.resident_vram_bytes() or 0)
+            except Exception:  # noqa: BLE001
+                res = 0
+            cold_b = 0
+            cold_fn = getattr(self._qf, "cold_vram_need_bytes", None)
+            if callable(cold_fn):
+                try:
+                    cold = cold_fn()
+                    cold_b = int(getattr(cold, "bytes", 0) or 0) if cold is not None else 0
+                except Exception:  # noqa: BLE001
+                    cold_b = 0
+            weights = max(cap, res, cold_b, int(getattr(self, "_qf_cold_fallback_bytes", 0) or 0))
+        floor = int(self.memory_required(shape) or 0)
+        budget = int(getattr(self._qf, "vram_budget_bytes", 0) or 0) if self._qf is not None else 0
+        needed = _h3_vae_stage_vram_bytes(weights, base_est, floor, cuda_dev, vram_budget_bytes=budget)
+        if needed <= 0:
+            return 0
+        return qfe.reclaim_comfy_vram_for_stage(needed, cuda_dev, keep_patchers=self._stage_keep_objects())
+
     def _ensure_native_handle_or_fallback(self, z_device):
         if not self._qf_is_native_vae or self._qf is None:
             return False
@@ -4767,7 +4936,8 @@ class _QuantFuncNativeVaeModel(nn.Module):
                 return False
             try:
                 if callable(getattr(self._qf, "ensure", None)):
-                    self._qf.ensure()
+                    with qfe.active_stage_patchers(*self._stage_keep_objects()):
+                        self._qf.ensure()
                 return True
             except qfe.QFVaeUnsupportedError as exc:
                 if self._require_native:
@@ -4911,16 +5081,21 @@ class _QuantFuncNativeVaeModel(nn.Module):
             options_json=None,
         )
         # Keep z_in and write_buf alive across the synchronous C-API decode call.
-        self._qf.decode(params)
+        self._reclaim_vram_for_op(z.shape, tensor_device=z_in.device, is_encode=False, dtype=z_in.dtype)
+        with qfe.active_stage_patchers(*self._stage_keep_objects()):
+            self._qf.decode(params)
         if not direct_write:
             src_out = write_buf.squeeze(2) if is_4d else write_buf
-            output_buffer.copy_(src_out.to(device=output_buffer.device, dtype=output_buffer.dtype))
+            if src_out.dtype != output_buffer.dtype:
+                src_out = src_out.to(dtype=output_buffer.dtype)
+            output_buffer.copy_(src_out)
         return output_buffer
 
     def decode(self, z, output_buffer=None):
         self._validate_latent_z(z)
         out_shape = self.decode_output_shape(z.shape)
         self._validate_output_buffer(out_shape, output_buffer)
+        self._reclaim_vram_for_op(z.shape, tensor_device=z.device, is_encode=False, dtype=z.dtype)
         if not self._ensure_native_handle_or_fallback(z.device):
             fb = self._python_fallback
             fb_dev = _module_device(fb)
@@ -4932,6 +5107,7 @@ class _QuantFuncNativeVaeModel(nn.Module):
         self._validate_latent_z(z)
         out_shape = self.decode_output_shape(z.shape)
         self._validate_output_buffer(out_shape, output_buffer)
+        self._reclaim_vram_for_op(z.shape, tensor_device=z.device, is_encode=False, dtype=z.dtype)
         if not self._ensure_native_handle_or_fallback(z.device):
             fb = self._python_fallback
             fb_dev = _module_device(fb)
@@ -4990,14 +5166,154 @@ class _QuantFuncNativeVaeModel(nn.Module):
     def _ensure_encoder(self, target_device=None):
         return _ensure_h3_encoder(self, target_device=target_device)
 
-    def encode(self, x, device=None):
+    def _encode_native(self, x, *, tile_h=0, tile_w=0, tile_overlap=0):
+        if not isinstance(x, torch.Tensor):
+            raise ValueError("QuantFuncH3VAE: pixels x must be a floating-point torch.Tensor")
+        if x.device.type not in ("cpu", "cuda"):
+            raise ValueError(
+                f"QuantFuncH3VAE: unsupported pixels device {x.device!r}; expected 'cpu' or 'cuda'"
+            )
+        _validate_finite_tensor(x, "pixels x")
+        x_5d = x.unsqueeze(2) if x.ndim == 4 else x
+        if x_5d.ndim != 5:
+            raise ValueError(f"QuantFuncH3VAE: expected 4D/5D pixels tensor, got {x.ndim}D")
+        b, c_in, f_in, h_px, w_px = (int(v) for v in x_5d.shape)
+        if int(self.vae_ratio_t) == 1 and f_in != 1:
+            raise ValueError(f"QuantFuncH3VAE: image VAE encode expects T == 1, got {f_in}")
+        r_s = int(self.vae_ratio)
+        if b <= 0 or f_in <= 0 or h_px <= 0 or w_px <= 0 or (h_px % r_s) != 0 or (w_px % r_s) != 0:
+            raise ValueError(
+                f"QuantFuncH3VAE: encode spatial dims ({h_px}, {w_px}) must be positive multiples of {r_s}"
+            )
+        if c_in != 3:
+            raise ValueError(f"QuantFuncH3VAE: expected 3 pixel channels for encode, got {c_in}")
+
+        th = int(tile_h)
+        tw = int(tile_w)
+        ov = int(tile_overlap)
+        for name, val in (("tile_h", th), ("tile_w", tw), ("tile_overlap", ov)):
+            if val < 0 or (val > 0 and (val % r_s) != 0):
+                raise ValueError(f"QuantFuncH3VAE: {name}={val} must be 0 or a multiple of {r_s}")
+        act_th = min(h_px, th) if th > 0 else min(h_px, int(self.tile_size))
+        act_tw = min(w_px, tw) if tw > 0 else min(w_px, int(self.tile_size))
+        edge_min = min(act_th, act_tw)
+        if ov > 0 and ov >= edge_min:
+            ov = max(0, ((edge_min - r_s) // r_s) * r_s)
+
+        in_qf_dt = _torch_to_qf_vae_dtype(x_5d.dtype)
+        if in_qf_dt is None:
+            x_in = x_5d.to(dtype=torch.float32)
+            if not bool(torch.isfinite(x_in).all().item()):
+                raise ValueError("QuantFuncH3VAE: pixels x overflows float32 (non-finite after downcast)")
+            in_qf_dt = qfe.QF_DTYPE_FP32
+        else:
+            x_in = x_5d
+        if x_in.device.type == "cuda" and int(x_in.device.index or 0) != self._qf.device_id:
+            x_in = x_in.to(device=torch.device("cuda", self._qf.device_id))
+        if not x_in.is_contiguous():
+            x_in = x_in.contiguous()
+
+        out_dev = _intermediate_device()
+        out_dt = torch.float32
+        out_qf_dt = qfe.QF_DTYPE_FP32
+
+        flags = qfe._QF_VAE_ENC_FLAG_APPLY_LATENT_NORM
+        if x_in.device.type == "cpu":
+            flags |= qfe._QF_VAE_ENC_FLAG_PIXELS_IS_HOST
+        if out_dev.type == "cpu":
+            flags |= qfe._QF_VAE_ENC_FLAG_OUTPUT_IS_HOST
+
+        params = qfe._QFVaeEncodeParams(
+            struct_size=ctypes.sizeof(qfe._QFVaeEncodeParams),
+            pixels_in=x_in.data_ptr(),
+            latent_out=None,
+            latent_out_capacity=0,
+            dims=(ctypes.c_int32 * 5)(*(int(d) for d in x_in.shape)),
+            pixels_dtype=int(in_qf_dt),
+            out_dtype=int(out_qf_dt),
+            in_layout=qfe._QF_VAE_LAYOUT_BCTHW,
+            color_space=qfe._QF_VAE_COLOR_RGB_NEG1_1,
+            flags=int(flags),
+            tile_h=th,
+            tile_w=tw,
+            tile_overlap=ov,
+            producer_stream=_resolve_vae_producer_stream(x_in),
+            options_json=None,
+        )
+        queried_dims, queried_bytes = self._qf.query_encode_output_shape(params)
+        if len(queried_dims) != 5 or any(d <= 0 for d in queried_dims):
+            raise RuntimeError(
+                f"QuantFuncH3VAE: qf_vae_query_encode_output_shape returned invalid dims {queried_dims!r}"
+            )
+        out_buf = torch.empty(queried_dims, dtype=out_dt, device=out_dev)
+        buf_bytes = int(out_buf.numel()) * int(out_buf.element_size())
+        if queried_bytes > 0 and buf_bytes < queried_bytes:
+            raise RuntimeError(
+                f"QuantFuncH3VAE: allocated encode buffer ({buf_bytes} B) < required ({queried_bytes} B)"
+            )
+        params.latent_out = out_buf.data_ptr()
+        params.latent_out_capacity = buf_bytes
+        # Keep x_in and out_buf alive across the synchronous C-API encode call.
+        self._reclaim_vram_for_op(x.shape, tensor_device=x_in.device, is_encode=True, dtype=x_in.dtype)
+        with qfe.active_stage_patchers(*self._stage_keep_objects()):
+            self._qf.encode(params)
+        return out_buf
+
+    def _try_native_encode(self, x, *, device=None, tile_x=None, tile_y=None, overlap=None):
+        _require_5d_encoder_weights(self.spec)
+        if not self.has_encoder:
+            raise RuntimeError(
+                "QuantFuncH3VAE: loaded VAE checkpoint is decoder-only and does not include an encoder"
+            )
+        if device is not None and torch.device(device).type == "cpu":
+            return False, None
+        if not self._qf_is_native_vae or self._qf is None or qfe is None:
+            return False, None
+        if not qfe.has_native_vae_encode_api(self._qf.lib):
+            return False, None
         dev, dt = self._resolve_encode_target(x, device=device)
+        if isinstance(x, torch.Tensor):
+            self._reclaim_vram_for_op(x.shape, tensor_device=dev, is_encode=True, dtype=dt)
+        if not self._ensure_native_handle_or_fallback(x.device if isinstance(x, torch.Tensor) else dev):
+            return False, None
+        try:
+            if not self._qf.has_encoder():
+                _log.info("[qf_native] Native VAE handle reports no encoder, falling back to Python encoder")
+                return False, None
+            r_s = int(self.vae_ratio)
+            th = 0 if tile_y is None else max(r_s, (int(tile_y) // r_s) * r_s)
+            tw = 0 if tile_x is None else max(r_s, (int(tile_x) // r_s) * r_s)
+            ov = 0 if overlap is None else max(0, (int(overlap) // r_s) * r_s)
+            if th > 0 and ov >= th:
+                ov = max(0, th - r_s)
+            if tw > 0 and ov >= tw:
+                ov = max(0, tw - r_s)
+            return True, self._encode_native(x, tile_h=th, tile_w=tw, tile_overlap=ov)
+        except qfe.QFVaeUnsupportedError as exc:
+            _log.info(
+                "[qf_native] Native VAE encoder unsupported for checkpoint/request, falling back to Python: %s",
+                exc,
+            )
+            return False, None
+
+    def encode(self, x, device=None):
+        ok, out = self._try_native_encode(x, device=device)
+        if ok:
+            return out
+        dev, dt = self._resolve_encode_target(x, device=device)
+        if isinstance(x, torch.Tensor):
+            self._reclaim_vram_for_op(x.shape, tensor_device=dev, is_encode=True, dtype=dt)
         self._ensure_encoder(target_device=dev)
         x_in = x.to(dtype=dt) if (isinstance(x, torch.Tensor) and x.is_floating_point() and x.dtype != dt) else x
         return _encode_video_or_tiled(self, x_in, device=dev)
 
     def encode_tiled(self, x, tile_x=None, tile_y=None, overlap=None, tile_t=None, overlap_t=None):
+        ok, out = self._try_native_encode(x, device=None, tile_x=tile_x, tile_y=tile_y, overlap=overlap)
+        if ok:
+            return out
         dev, dt = self._resolve_encode_target(x, device=None)
+        if isinstance(x, torch.Tensor):
+            self._reclaim_vram_for_op(x.shape, tensor_device=dev, is_encode=True, dtype=dt)
         self._ensure_encoder(target_device=dev)
         x_in = x.to(dtype=dt) if (isinstance(x, torch.Tensor) and x.is_floating_point() and x.dtype != dt) else x
         return _encode_video_or_tiled(self, x_in, device=dev, tile_x=tile_x, tile_y=tile_y, overlap=overlap)
@@ -5044,6 +5360,7 @@ def _try_load_native_vae_model(
     *,
     dtype,
     attention_mode,
+    backend=None,
     pinned_memory=False,
     offload_mode="auto",
     vram_budget_mb=0,
@@ -5054,7 +5371,7 @@ def _try_load_native_vae_model(
     vram_budget_mb = validate_vram_budget_mb(vram_budget_mb)
     lazy = validate_lazy(lazy)
 
-    backend_mode = _resolve_vae_backend()
+    backend_mode = _resolve_vae_backend(backend)
     if backend_mode == "python":
         return None
     require_native = backend_mode == "native"
@@ -5113,7 +5430,7 @@ def _try_load_native_vae_model(
     create_cfg = {
         "vae_arch": vae_arch_map[spec.arch],
         "compute_dtype": "auto" if dtype == "auto" else dtype,
-        "attention_mode": "auto",
+        "attention_mode": attention_mode,
         "offload_mode": offload_mode,
         "pinned_memory": pinned_memory,
         "vram_budget_mb": vram_budget_mb,
@@ -5179,6 +5496,7 @@ def load_h3_vae_model(
     device=None,
     dtype="auto",
     attention_mode="auto",
+    backend=None,
     pinned_memory=False,
     offload_mode="auto",
     vram_budget_mb=0,
@@ -5187,6 +5505,7 @@ def load_h3_vae_model(
     """Load and validate a MiniMax-H3 VAE checkpoint into its first-stage nn.Module."""
     validate_dtype_choice(dtype)
     validate_attention_mode(attention_mode)
+    _resolve_vae_backend(backend)
     pinned_memory = validate_pinned_memory(pinned_memory)
     offload_mode = validate_offload_mode(offload_mode)
     vram_budget_mb = validate_vram_budget_mb(vram_budget_mb)
@@ -5211,6 +5530,7 @@ def load_h3_vae_model(
         target_dtype,
         dtype=dtype,
         attention_mode=attention_mode,
+        backend=backend,
         pinned_memory=pinned_memory,
         offload_mode=offload_mode,
         vram_budget_mb=vram_budget_mb,
@@ -5229,6 +5549,7 @@ def load_h3_comfy_vae(
     device=None,
     dtype="auto",
     attention_mode="auto",
+    backend=None,
     pinned_memory=False,
     offload_mode="auto",
     vram_budget_mb=0,
@@ -5240,6 +5561,7 @@ def load_h3_comfy_vae(
         device=device,
         dtype=dtype,
         attention_mode=attention_mode,
+        backend=backend,
         pinned_memory=pinned_memory,
         offload_mode=offload_mode,
         vram_budget_mb=vram_budget_mb,

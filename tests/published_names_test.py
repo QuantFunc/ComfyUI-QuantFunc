@@ -36,10 +36,24 @@ def check(name, ok, detail=""):
     bad += 0 if ok else 1
 
 
+def _preset_excludes(manifest, arm):
+    efh = manifest.get("exclude_file_hints")
+    if isinstance(efh, dict):
+        return list(efh.get(arm) or [])
+    if isinstance(efh, list):
+        return list(efh)
+    return []
+
+
 def main():
-    presets = {os.path.basename(os.path.dirname(f)): json.load(open(f, encoding="utf-8")).get("file_hints") or {}
-               for f in glob.glob(os.path.join(PLUGIN, "configs", "*", "qf_native.json"))}
-    slots = [(p, a, pats) for p, h in presets.items() for a, pats in h.items()]
+    presets = {}
+    excludes = {}
+    for f in glob.glob(os.path.join(PLUGIN, "configs", "*", "qf_native.json")):
+        pname = os.path.basename(os.path.dirname(f))
+        mf = json.load(open(f, encoding="utf-8"))
+        presets[pname] = mf.get("file_hints") or {}
+        excludes[pname] = {arm: _preset_excludes(mf, arm) for arm in presets[pname]}
+    slots = [(p, a, pats, excludes[p].get(a, [])) for p, h in presets.items() for a, pats in h.items()]
     listing = json.load(open(os.path.join(HERE, "published_names.json"), encoding="utf-8"))
     check("frozen list has repos", bool(listing.get("repos")))
     n_native = 0
@@ -49,7 +63,7 @@ def main():
               loader == "native" or loader.startswith(("none:", "retiring:")), f"-> {loader!r}")
         for path, a in sorted(r.get("files", {}).items()):
             name = os.path.basename(path)
-            accepted_by = [f"{p}:{arm}" for p, arm, pats in slots if name_matches_hints(name, pats)]
+            accepted_by = [f"{p}:{arm}" for p, arm, pats, excl in slots if name_matches_hints(name, pats, exclude=excl)]
             mode = loader
             if loader.startswith("retiring:"):   # the TREE decides: preset still here -> native, removed -> none
                 mode = "native" if a.get("preset") in presets else "none: preset removed"
@@ -75,7 +89,7 @@ def main():
     ltx = presets["ltx2-2.5-22b"]["transformer1"]
     official = "ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors"
     check("official distilled INT8-convrot admitted only by LTX preset",
-          [f"{p}:{a}" for p, a, pats in slots if name_matches_hints(official, pats)] ==
+          [f"{p}:{a}" for p, a, pats, excl in slots if name_matches_hints(official, pats, exclude=excl)] ==
           ["ltx2-2.5-22b:transformer1"])
     for unsupported in (official.replace("distilled", "dev"), official.replace("2.5", "2.3"),
                         official.replace("int8-convrot", "fp8"), "unrelated-int8-convrot.safetensors",
@@ -222,6 +236,123 @@ def main():
         ("moss-image", "*moss*img*a8w4*", "moss_img_a8w4.safetensors"),
         ("moss-image", "*moss*img*mixed*", "moss_img_mixed.safetensors"),
         ("moss-image", "*moss*img*quantfunc*", "moss_img_quantfunc_r128.safetensors"),
+        # flux2 (15)
+        ("flux2", "*flux2*convrot*", "flux2_dev_int8_convrot.safetensors"),
+        ("flux2", "*flux2*a8w4*", "flux2_dev_a8w4.safetensors"),
+        ("flux2", "*flux2*mixed*", "flux2_dev_mixed.safetensors"),
+        ("flux2", "*flux2*quantfunc*", "flux2_dev_quantfunc.safetensors"),
+        ("flux2", "*flux2*nvfp4*", "flux2_dev_nvfp4.safetensors"),
+        ("flux2", "*flux-2*convrot*", "flux-2-klein-int8-convrot.safetensors"),
+        ("flux2", "*flux-2*a8w4*", "flux-2-klein-a8w4.safetensors"),
+        ("flux2", "*flux-2*mixed*", "flux-2-klein-mixed.safetensors"),
+        ("flux2", "*flux-2*quantfunc*", "flux-2-klein-quantfunc.safetensors"),
+        ("flux2", "*flux-2*nvfp4*", "flux-2-klein-nvfp4.safetensors"),
+        ("flux2", "*flux_2*convrot*", "flux_2_klein_int8_convrot.safetensors"),
+        ("flux2", "*flux_2*a8w4*", "flux_2_klein_a8w4.safetensors"),
+        ("flux2", "*flux_2*mixed*", "flux_2_klein_mixed.safetensors"),
+        ("flux2", "*flux_2*quantfunc*", "flux_2_klein_quantfunc.safetensors"),
+        ("flux2", "*flux_2*nvfp4*", "flux_2_klein_nvfp4.safetensors"),
+        # flux3 (15)
+        ("flux3", "*flux3*convrot*", "flux3_image_int8_convrot.safetensors"),
+        ("flux3", "*flux3*a8w4*", "flux3_image_a8w4.safetensors"),
+        ("flux3", "*flux3*mixed*", "flux3_image_mixed.safetensors"),
+        ("flux3", "*flux3*quantfunc*", "flux3_image_quantfunc.safetensors"),
+        ("flux3", "*flux3*nvfp4*", "flux3_image_nvfp4.safetensors"),
+        ("flux3", "*flux-3*convrot*", "flux-3-image-int8-convrot.safetensors"),
+        ("flux3", "*flux-3*a8w4*", "flux-3-image-a8w4.safetensors"),
+        ("flux3", "*flux-3*mixed*", "flux-3-image-mixed.safetensors"),
+        ("flux3", "*flux-3*quantfunc*", "flux-3-image-quantfunc.safetensors"),
+        ("flux3", "*flux-3*nvfp4*", "flux-3-image-nvfp4.safetensors"),
+        ("flux3", "*flux_3*convrot*", "flux_3_image_int8_convrot.safetensors"),
+        ("flux3", "*flux_3*a8w4*", "flux_3_image_a8w4.safetensors"),
+        ("flux3", "*flux_3*mixed*", "flux_3_image_mixed.safetensors"),
+        ("flux3", "*flux_3*quantfunc*", "flux_3_image_quantfunc.safetensors"),
+        ("flux3", "*flux_3*nvfp4*", "flux_3_image_nvfp4.safetensors"),
+        # qwen-image (25)
+        ("qwen-image", "*qwen*image*2512*convrot*", "qwen_image_2512_int8_convrot.safetensors"),
+        ("qwen-image", "*qwen*image*2512*a8w4*", "qwen_image_2512_a8w4.safetensors"),
+        ("qwen-image", "*qwen*image*2512*mixed*", "qwen_image_2512_mixed.safetensors"),
+        ("qwen-image", "*qwen*image*2512*nvfp4*", "qwen_image_2512_nvfp4.safetensors"),
+        ("qwen-image", "*qwen*image*2512*quantfunc*", "qwen_image_2512_quantfunc.safetensors"),
+        ("qwen-image", "*qwen*image*2511*convrot*", "qwen_image_2511_int8_convrot.safetensors"),
+        ("qwen-image", "*qwen*image*2511*a8w4*", "qwen_image_2511_a8w4.safetensors"),
+        ("qwen-image", "*qwen*image*2511*mixed*", "qwen_image_2511_mixed.safetensors"),
+        ("qwen-image", "*qwen*image*2511*nvfp4*", "qwen_image_2511_nvfp4.safetensors"),
+        ("qwen-image", "*qwen*image*2511*quantfunc*", "qwen_image_2511_quantfunc.safetensors"),
+        ("qwen-image", "*qwen*image*2509*convrot*", "qwen_image_2509_int8_convrot.safetensors"),
+        ("qwen-image", "*qwen*image*2509*a8w4*", "qwen_image_2509_a8w4.safetensors"),
+        ("qwen-image", "*qwen*image*2509*mixed*", "qwen_image_2509_mixed.safetensors"),
+        ("qwen-image", "*qwen*image*2509*nvfp4*", "qwen_image_2509_nvfp4.safetensors"),
+        ("qwen-image", "*qwen*image*2509*quantfunc*", "qwen_image_2509_quantfunc.safetensors"),
+        ("qwen-image", "*qwen*image*edit*convrot*", "qwen_image_edit_int8_convrot.safetensors"),
+        ("qwen-image", "*qwen*image*edit*a8w4*", "qwen_image_edit_a8w4.safetensors"),
+        ("qwen-image", "*qwen*image*edit*mixed*", "qwen_image_edit_mixed.safetensors"),
+        ("qwen-image", "*qwen*image*edit*nvfp4*", "qwen_image_edit_nvfp4.safetensors"),
+        ("qwen-image", "*qwen*image*edit*quantfunc*", "qwen_image_edit_quantfunc.safetensors"),
+        ("qwen-image", "*qwen*image*layered*convrot*", "qwen_image_layered_int8_convrot.safetensors"),
+        ("qwen-image", "*qwen*image*layered*a8w4*", "qwen_image_layered_a8w4.safetensors"),
+        ("qwen-image", "*qwen*image*layered*mixed*", "qwen_image_layered_mixed.safetensors"),
+        ("qwen-image", "*qwen*image*layered*nvfp4*", "qwen_image_layered_nvfp4.safetensors"),
+        ("qwen-image", "*qwen*image*layered*quantfunc*", "qwen_image_layered_quantfunc.safetensors"),
+        # wan-2.2 (12)
+        ("wan-2.2", "*wan*2.2*convrot*", "wan_2.2_t2v_int8_convrot.safetensors"),
+        ("wan-2.2", "*wan*2.2*a8w4*", "wan_2.2_t2v_a8w4.safetensors"),
+        ("wan-2.2", "*wan*2.2*mixed*", "wan_2.2_t2v_mixed.safetensors"),
+        ("wan-2.2", "*wan*2.2*nvfp4*", "wan_2.2_t2v_nvfp4.safetensors"),
+        ("wan-2.2", "*wan2.2*quantfunc*", "wan2.2_t2v_quantfunc.safetensors"),
+        ("wan-2.2", "*wan_2.2*quantfunc*", "wan_2.2_t2v_quantfunc.safetensors"),
+        ("wan-2.2", "*wan-2.2*quantfunc*", "wan-2.2-t2v-quantfunc.safetensors"),
+        ("wan-2.2", "*wan22*convrot*", "wan22_t2v_int8_convrot.safetensors"),
+        ("wan-2.2", "*wan22*a8w4*", "wan22_t2v_a8w4.safetensors"),
+        ("wan-2.2", "*wan22*mixed*", "wan22_t2v_mixed.safetensors"),
+        ("wan-2.2", "*wan22*nvfp4*", "wan22_t2v_nvfp4.safetensors"),
+        ("wan-2.2", "*wan22*quantfunc*", "wan22_t2v_quantfunc.safetensors"),
+        # ideogram-4.6-dev (10)
+        ("ideogram-4.6-dev", "*ideogram*4.6*convrot*", "ideogram_4.6_dev_int8_convrot.safetensors"),
+        ("ideogram-4.6-dev", "*ideogram*4.6*a8w4*", "ideogram_4.6_dev_a8w4.safetensors"),
+        ("ideogram-4.6-dev", "*ideogram*4.6*mixed*", "ideogram_4.6_dev_mixed.safetensors"),
+        ("ideogram-4.6-dev", "*ideogram*4.6*quantfunc*", "ideogram_4.6_dev_quantfunc.safetensors"),
+        ("ideogram-4.6-dev", "*ideogram*4.6*nvfp4*", "ideogram_4.6_dev_nvfp4.safetensors"),
+        ("ideogram-4.6-dev", "*ideogram*46*convrot*", "ideogram_46_dev_int8_convrot.safetensors"),
+        ("ideogram-4.6-dev", "*ideogram*46*a8w4*", "ideogram_46_dev_a8w4.safetensors"),
+        ("ideogram-4.6-dev", "*ideogram*46*mixed*", "ideogram_46_dev_mixed.safetensors"),
+        ("ideogram-4.6-dev", "*ideogram*46*quantfunc*", "ideogram_46_dev_quantfunc.safetensors"),
+        ("ideogram-4.6-dev", "*ideogram*46*nvfp4*", "ideogram_46_dev_nvfp4.safetensors"),
+        # z-image (15)
+        ("z-image", "*z-image*convrot*", "z-image-turbo-int8-convrot.safetensors"),
+        ("z-image", "*z-image*a8w4*", "z-image-turbo-a8w4.safetensors"),
+        ("z-image", "*z-image*mixed*", "z-image-turbo-mixed.safetensors"),
+        ("z-image", "*z-image*quantfunc*", "z-image-turbo-quantfunc.safetensors"),
+        ("z-image", "*z-image*nvfp4*", "z-image-turbo-nvfp4.safetensors"),
+        ("z-image", "*z_image*convrot*", "z_image_turbo_int8_convrot.safetensors"),
+        ("z-image", "*z_image*a8w4*", "z_image_turbo_a8w4.safetensors"),
+        ("z-image", "*z_image*mixed*", "z_image_turbo_mixed.safetensors"),
+        ("z-image", "*z_image*quantfunc*", "z_image_turbo_quantfunc.safetensors"),
+        ("z-image", "*z_image*nvfp4*", "z_image_turbo_nvfp4.safetensors"),
+        ("z-image", "*zimage*convrot*", "zimage_turbo_int8_convrot.safetensors"),
+        ("z-image", "*zimage*a8w4*", "zimage_turbo_a8w4.safetensors"),
+        ("z-image", "*zimage*mixed*", "zimage_turbo_mixed.safetensors"),
+        ("z-image", "*zimage*quantfunc*", "zimage_turbo_quantfunc.safetensors"),
+        ("z-image", "*zimage*nvfp4*", "zimage_turbo_nvfp4.safetensors"),
+        # fibo2 (18: distinct int8 vs convrot witnesses for strict 1-to-1 ablation)
+        ("fibo2", "*fibo2*int8*", "fibo2_dev_int8.safetensors"),
+        ("fibo2", "*fibo2*convrot*", "fibo2_dev_convrot.safetensors"),
+        ("fibo2", "*fibo2*a8w4*", "fibo2_dev_a8w4.safetensors"),
+        ("fibo2", "*fibo2*mixed*", "fibo2_dev_mixed.safetensors"),
+        ("fibo2", "*fibo2*quantfunc*", "fibo2_dev_quantfunc.safetensors"),
+        ("fibo2", "*fibo2*nvfp4*", "fibo2_dev_nvfp4.safetensors"),
+        ("fibo2", "*fibo-2*int8*", "fibo-2-dev-int8.safetensors"),
+        ("fibo2", "*fibo-2*convrot*", "fibo-2-dev-convrot.safetensors"),
+        ("fibo2", "*fibo-2*a8w4*", "fibo-2-dev-a8w4.safetensors"),
+        ("fibo2", "*fibo-2*mixed*", "fibo-2-dev-mixed.safetensors"),
+        ("fibo2", "*fibo-2*quantfunc*", "fibo-2-dev-quantfunc.safetensors"),
+        ("fibo2", "*fibo-2*nvfp4*", "fibo-2-dev-nvfp4.safetensors"),
+        ("fibo2", "*fibo_2*int8*", "fibo_2_dev_int8.safetensors"),
+        ("fibo2", "*fibo_2*convrot*", "fibo_2_dev_convrot.safetensors"),
+        ("fibo2", "*fibo_2*a8w4*", "fibo_2_dev_a8w4.safetensors"),
+        ("fibo2", "*fibo_2*mixed*", "fibo_2_dev_mixed.safetensors"),
+        ("fibo2", "*fibo_2*quantfunc*", "fibo_2_dev_quantfunc.safetensors"),
+        ("fibo2", "*fibo_2*nvfp4*", "fibo_2_dev_nvfp4.safetensors"),
     ]
     all_preset_names = sorted(presets)
     actual_added = {
@@ -237,20 +368,20 @@ def main():
 
     for want_preset, pat, fname in pattern_witnesses:
         want = f"{want_preset}:transformer1"
-        accepted = [f"{p}:{a}" for p, a, pats in slots if name_matches_hints(fname, pats)]
+        accepted = [f"{p}:{a}" for p, a, pats, excl in slots if name_matches_hints(fname, pats, exclude=excl)]
         check(f"witness accepted solely by {want}: {fname}", accepted == [want], f"-> {accepted}")
-        accepted_dir = [f"{p}:{a}" for p, a, pats in slots
-                        if name_matches_hints(f"/models/diffusion_models/{fname}", pats)]
+        accepted_dir = [f"{p}:{a}" for p, a, pats, excl in slots
+                        if name_matches_hints(f"/models/diffusion_models/{fname}", pats, exclude=excl)]
         check(f"basename-only matching holds: {fname}", accepted_dir == [want], f"-> {accepted_dir}")
         for other in all_preset_names:
             if other != want_preset:
                 check(f"cross-family mismatch refused ({other} refuses {fname})",
-                      not name_matches_hints(fname, presets[other]["transformer1"]))
+                      not name_matches_hints(fname, presets[other]["transformer1"], exclude=excludes[other].get("transformer1", [])))
         # Ablation self-check: removing this single pattern MUST drop its witness.
         ablated = [x for x in presets[want_preset]["transformer1"] if x != pat]
         check(f"ablation self-check: removing {pat!r} rejects {fname}",
               len(ablated) == len(presets[want_preset]["transformer1"]) - 1
-              and not name_matches_hints(fname, ablated))
+              and not name_matches_hints(fname, ablated, exclude=excludes[want_preset].get("transformer1", [])))
 
     # Additional real / multi-token checkpoint names (all .safetensors witnesses).
     extra_official_cases = [
@@ -269,10 +400,15 @@ def main():
         ("qwenImage21_convrot_w4a4.safetensors", "qwen-image-2.1-int4"),
         ("qwen_image_21_convrot_w4a4.safetensors", "qwen-image-2.1-int4"),
         ("qwen-image-21-convrot-w4a4.safetensors", "qwen-image-2.1-int4"),
+        ("flux-2-klein-base-4b-nvfp4.safetensors", "flux2"),
+        ("fibo2_dev_int8_convrot.safetensors", "fibo2"),
+        ("fibo2_edit_turbo_int8_convrot.safetensors", "fibo2"),
+        ("qwen_image_edit_2511_int8_convrot.safetensors", "qwen-image"),
+        ("wan2.2_t2v_high_noise_14B_int8_convrot.safetensors", "wan-2.2"),
     ]
     for fname, want_preset in extra_official_cases:
         want = f"{want_preset}:transformer1"
-        accepted = [f"{p}:{a}" for p, a, pats in slots if name_matches_hints(fname, pats)]
+        accepted = [f"{p}:{a}" for p, a, pats, excl in slots if name_matches_hints(fname, pats, exclude=excl)]
         check(f"official/multi-token name accepted solely by {want}: {fname}", accepted == [want], f"-> {accepted}")
 
     check("case-insensitive pattern + filename matching in name_matches_hints",
@@ -297,7 +433,6 @@ def main():
         "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
         "minimax_h3_sol_vae_int8_convrot.safetensors",
         "minimax_h3_video_vae_int8_convrot.safetensors",
-        "flux-2-klein-base-4b-nvfp4.safetensors",
         "flux1-krea-dev-v2-nvfp4.safetensors",
         "flux1-krea-dev-2025-w4a8.safetensors",
         "krea_dev_v2_int8_convrot.safetensors",
@@ -306,20 +441,38 @@ def main():
         "qwen3.5_9b_w4a8_gptq.safetensors",
         "flux2-vae.safetensors",
         "minimax_h3_image_vae_fp16.safetensors",
+        # Adversarial exclude_file_hints regressions across the 7 new presets
+        "flux2_vae_int8_convrot.safetensors",
+        "flux2_text_encoder_qwen3_convrot.safetensors",
+        "flux3_lora_int8_convrot.safetensors",
+        "qwen_image_2512_vae_int8_convrot.safetensors",
+        "qwen_image_edit_lora_convrot.safetensors",
+        "wan2.2_vae_int8_convrot.safetensors",
+        "wan2.2_umt5_text_encoder_convrot.safetensors",
+        "wan2.2_vace_convrot.safetensors",
+        "wan2.1_t2v_14B_convrot.safetensors",
+        "ideogram_4.6_vae_convrot.safetensors",
+        "ideogram_4.6_lora_convrot.safetensors",
+        "ideogram_4.0_convrot.safetensors",
+        "z_image_vae_convrot.safetensors",
+        "z_image_qwen3_clip_convrot.safetensors",
+        "z_image_lumina_convrot.safetensors",
+        "fibo2_vae_int8_convrot.safetensors",
+        "fibo2_lora_int8.safetensors",
     ]
     for fname in refused_by_all:
-        accepted = [f"{p}:{a}" for p, a, pats in slots if name_matches_hints(fname, pats)]
-        check(f"unsupported/non-DiT checkpoint refused by all 6 families: {fname}",
+        accepted = [f"{p}:{a}" for p, a, pats, excl in slots if name_matches_hints(fname, pats, exclude=excl)]
+        check(f"unsupported/non-DiT checkpoint refused by all 13 families: {fname}",
               accepted == [], f"-> accepted by {accepted}")
 
     for h3_base in ("minimax_h3_fl2va_quantfunc_int4_r64_base.safetensors",
                     "minimax_h3_ref2va_quantfunc_int4_r64_base.safetensors"):
-        accepted = [f"{p}:{a}" for p, a, pats in slots if name_matches_hints(h3_base, pats)]
+        accepted = [f"{p}:{a}" for p, a, pats, excl in slots if name_matches_hints(h3_base, pats, exclude=excl)]
         check(f"H3 flex r64 base admitted only by minimax-h3-fl2va preset: {h3_base}",
               accepted == ["minimax-h3-fl2va:transformer1"], f"-> accepted by {accepted}")
     for h3_lora in ("flex_fl2av_adapter-qf-bf16.safetensors",
                     "flex_ref2av_adapter-qf-bf16.safetensors"):
-        accepted = [f"{p}:{a}" for p, a, pats in slots if name_matches_hints(h3_lora, pats)]
+        accepted = [f"{p}:{a}" for p, a, pats, excl in slots if name_matches_hints(h3_lora, pats, exclude=excl)]
         check(f"H3 flex LoRA refused by all native transformer presets: {h3_lora}",
               accepted == [], f"-> accepted by {accepted}")
 

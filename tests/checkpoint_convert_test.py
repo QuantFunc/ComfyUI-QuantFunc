@@ -3293,6 +3293,621 @@ class TestWindowsCrossPlatformCompat(unittest.TestCase):
             rc_broken = qcc.main(["--in", str(p_missing), "--inspect"])
         self.assertEqual(rc_broken, 5)
 
+    def test_v027_new_transformer_and_conv_vae_families_convert_and_verify(self) -> None:
+        """v0.0.27: 7 new Transformer families + 4D/5D Conv-ResNet VAE int8_tensorwise + --verify."""
+        gen = torch.Generator().manual_seed(2701)
+        w2d = torch.randn((256, 512), generator=gen) * 0.1
+        small = torch.randn((32, 32), generator=gen) * 0.1
+
+        new_xfm_cases = [
+            ("flux2", {
+                "double_stream_modulation_img.lin.weight": pack_tensor(small, "BF16"),
+                "double_stream_modulation_txt.lin.weight": pack_tensor(small, "BF16"),
+                "single_stream_modulation.lin.weight": pack_tensor(small, "BF16"),
+                "double_blocks.0.img_attn.qkv.weight": pack_tensor(w2d, "BF16"),
+            }),
+            ("flux3", {
+                "content_mode_blocks.image.0.attn.qkv.weight": pack_tensor(w2d, "BF16"),
+                "txt_mode_blocks.0.attn.qkv.weight": pack_tensor(w2d, "BF16"),
+                "single_stream_modulations.txt.lin.weight": pack_tensor(small, "BF16"),
+            }),
+            ("qwen-image", {
+                "img_in.weight": pack_tensor(small, "BF16"),
+                "txt_norm.weight": pack_tensor(torch.ones((32,), dtype=torch.float32), "BF16"),
+                "txt_in.weight": pack_tensor(small, "BF16"),
+                "transformer_blocks.0.img_mod.1.weight": pack_tensor(small, "BF16"),
+                "transformer_blocks.0.attn.to_q.weight": pack_tensor(w2d, "BF16"),
+            }),
+            ("wan", {
+                "head.modulation": pack_tensor(torch.zeros((1, 2, 3072), dtype=torch.float32), "F32"),
+                "patch_embedding.weight": pack_tensor(torch.randn((3072, 16, 1, 2, 2), generator=gen) * 0.05, "F32"),
+                "blocks.0.self_attn.q.weight": pack_tensor(w2d, "BF16"),
+            }),
+            ("ideogram46", {
+                "ref_latent_proj.weight": pack_tensor(small, "BF16"),
+                "reference_latent_indicator.weight": pack_tensor(small, "BF16"),
+                "embed_image_indicator.weight": pack_tensor(small, "BF16"),
+                "input_proj.weight": pack_tensor(small, "BF16"),
+                "blocks.0.attn.qkv.weight": pack_tensor(w2d, "BF16"),
+            }),
+            ("zimage", {
+                "cap_pad_token": pack_tensor(small, "BF16"),
+                "x_pad_token": pack_tensor(small, "BF16"),
+                "noise_refiner.0.attention.qkv.weight": pack_tensor(w2d, "BF16"),
+                "context_refiner.0.attention.qkv.weight": pack_tensor(w2d, "BF16"),
+                "layers.0.attention.qkv.weight": pack_tensor(w2d, "BF16"),
+            }),
+            ("fibo2", {
+                "perceiver.latent_queries": pack_tensor(small, "BF16"),
+                "final_layer.linear.weight": pack_tensor(small, "BF16"),
+                "layers.0.attention.qkv.weight": pack_tensor(w2d, "BF16"),
+            }),
+        ]
+        for fam, tensors in new_xfm_cases:
+            with self.subTest(family=fam):
+                src = self.tmp / f"v027_{fam}_src.safetensors"
+                dst = self.tmp / f"v027_{fam}_out.safetensors"
+                write_safetensors(src, tensors)
+                rc_i, out_i, _ = run_cli(["--in", str(src), "--inspect", "--json"])
+                self.assertEqual(rc_i, 0, out_i)
+                rep = json.loads(out_i)
+                self.assertEqual(rep["family"], fam)
+                self.assertTrue(rep["convertible"])
+                rc_c, out_c, err_c = run_cli(["--in", str(src), "--out", str(dst), "--device", "cpu", "--verify"])
+                self.assertEqual(rc_c, 0, f"{fam}: out={out_c} err={err_c}")
+                self.assertTrue(dst.is_file())
+
+        # 4D flux2-vae (32ch + bn.running_mean) & 5D wan-vae (16ch) Conv-ResNet VAE -> int8_tensorwise (convrot=false) + --verify
+        conv4d = torch.randn((32, 32, 3, 3), generator=gen) * 0.1
+        conv5d = torch.randn((32, 32, 3, 3, 3), generator=gen) * 0.1
+        vae_cases = [
+            ("flux2-vae", {
+                "bn.running_mean": pack_tensor(torch.zeros((32,), dtype=torch.float32), "F32"),
+                "bn.running_var": pack_tensor(torch.ones((32,), dtype=torch.float32), "F32"),
+                "decoder.conv_in.weight": pack_tensor(torch.randn((32, 32, 3, 3), generator=gen) * 0.1, "BF16"),
+                "decoder.conv_out.weight": pack_tensor(torch.randn((3, 32, 3, 3), generator=gen) * 0.1, "BF16"),
+                "decoder.mid.block_1.conv1.weight": pack_tensor(conv4d, "BF16"),
+                "decoder.up.0.block.0.conv1.weight": pack_tensor(conv4d, "BF16"),
+            }, "decoder.up.0.block.0.conv1"),
+            ("wan-vae", {
+                "decoder.conv1.weight": pack_tensor(torch.randn((32, 16, 3, 3, 3), generator=gen) * 0.1, "BF16"),
+                "decoder.head.2.weight": pack_tensor(torch.randn((3, 32, 3, 3, 3), generator=gen) * 0.1, "BF16"),
+                "decoder.middle.0.residual.2.weight": pack_tensor(conv5d, "BF16"),
+                "decoder.upsamples.0.residual.2.weight": pack_tensor(conv5d, "BF16"),
+            }, "decoder.upsamples.0.residual.2"),
+        ]
+        for vfam, tensors, quant_stem in vae_cases:
+            with self.subTest(vae_family=vfam):
+                src = self.tmp / f"v027_{vfam}_src.safetensors"
+                dst = self.tmp / f"v027_{vfam}_out.safetensors"
+                write_safetensors(src, tensors)
+                rc_i, out_i, _ = run_cli(["--in", str(src), "--inspect", "--json"])
+                self.assertEqual(rc_i, 0, out_i)
+                self.assertEqual(json.loads(out_i)["family"], vfam)
+                rc_c, out_c, err_c = run_cli(["--in", str(src), "--out", str(dst), "--device", "cpu", "--verify"])
+                self.assertEqual(rc_c, 0, f"{vfam}: out={out_c} err={err_c}")
+                with open(dst, "rb") as fh:
+                    hdr, _, _ = qcc.read_safetensors_header(fh, dst.stat().st_size, path=str(dst))
+                self.assertEqual(hdr[f"{quant_stem}.weight"].dtype, "I8")
+                self.assertEqual(list(hdr[f"{quant_stem}.weight_scale"].shape), [32])
+                self.assertEqual(hdr[f"{quant_stem}.weight_scale"].dtype, "F32")
+                self.assertIn(f"{quant_stem}.comfy_quant", hdr)
+
+    def test_wan_vae_outlier_gamma_protection_nested_and_diffusers(self) -> None:
+        """wan-vae keeps Conv3d slots dense when predecessor norm gamma has outlier channels, without touching normal slots."""
+        gen = torch.Generator().manual_seed(2801)
+        g_norm = torch.ones((32, 1, 1, 1), dtype=torch.float32)
+        g_high_max = torch.ones((32, 1, 1, 1), dtype=torch.float32)
+        g_high_max[3, 0, 0, 0] = 9.5
+        g_border_outlier = torch.full((32, 1, 1, 1), 0.5, dtype=torch.float32)
+        g_border_outlier[7, 0, 0, 0] = 4.8
+        g_border_ok = torch.full((32, 1, 1, 1), 1.5, dtype=torch.float32)
+        g_border_ok[1, 0, 0, 0] = 4.7
+        g_small_max_high_ratio = torch.full((32, 1, 1, 1), 0.2, dtype=torch.float32)
+        g_small_max_high_ratio[2, 0, 0, 0] = 4.0
+        g_wide_outlier = torch.full((1152, 1, 1, 1), 0.6, dtype=torch.float32)
+        g_wide_outlier[17, 0, 0, 0] = 5.1
+
+        nested_src = self.tmp / "wan_vae_nested_outlier.safetensors"
+        write_safetensors(
+            nested_src,
+            {
+                "decoder.conv1.weight": pack_tensor(torch.randn((32, 16, 3, 3, 3), generator=gen) * 0.1, "BF16"),
+                "decoder.head.2.weight": pack_tensor(torch.randn((3, 32, 3, 3, 3), generator=gen) * 0.1, "BF16"),
+                "decoder.middle.0.residual.0.gamma": pack_tensor(g_norm, "BF16"),
+                "decoder.middle.0.residual.2.weight": pack_tensor(torch.randn((32, 32, 3, 3, 3), generator=gen) * 0.1, "BF16"),
+                "decoder.middle.0.residual.3.gamma": pack_tensor(g_high_max, "BF16"),
+                "decoder.middle.0.residual.6.weight": pack_tensor(torch.randn((32, 32, 3, 3, 3), generator=gen) * 0.1, "BF16"),
+                "decoder.upsamples.0.upsamples.0.residual.0.gamma": pack_tensor(g_border_outlier, "BF16"),
+                "decoder.upsamples.0.upsamples.0.residual.2.weight": pack_tensor(torch.randn((32, 32, 3, 3, 3), generator=gen) * 0.1, "BF16"),
+                "decoder.upsamples.0.upsamples.0.residual.3.gamma": pack_tensor(g_border_ok, "BF16"),
+                "decoder.upsamples.0.upsamples.0.residual.6.weight": pack_tensor(torch.randn((32, 32, 3, 3, 3), generator=gen) * 0.1, "BF16"),
+                "decoder.upsamples.1.upsamples.0.residual.0.gamma": pack_tensor(g_small_max_high_ratio, "BF16"),
+                "decoder.upsamples.1.upsamples.0.residual.2.weight": pack_tensor(torch.randn((32, 32, 3, 3, 3), generator=gen) * 0.1, "BF16"),
+                "decoder.upsamples.1.upsamples.0.residual.3.gamma": pack_tensor(g_wide_outlier, "BF16"),
+                "decoder.upsamples.1.upsamples.0.residual.6.weight": pack_tensor(torch.randn((16, 1152, 1, 1, 1), generator=gen) * 0.05, "BF16"),
+            },
+        )
+        nested_dst = self.tmp / "wan_vae_nested_outlier_out.safetensors"
+
+        with mock.patch.dict(sys.modules, {"torch": None}):
+            rc_i, out_i, err_i = run_cli(["--in", str(nested_src), "--inspect", "--json"])
+        self.assertEqual(rc_i, 0, err_i)
+        rep_i = json.loads(out_i)
+        self.assertEqual(rep_i["family"], "wan-vae")
+        self.assertEqual(rep_i["counts"]["skipped_outlier_gamma_slots"], 3)
+        self.assertEqual(rep_i["counts"]["slots_quantize_from_float_or_fp8"], 3)
+
+        fh_p, st_p = qcc.open_regular_file_nonblock(str(nested_src))
+        with fh_p:
+            t_p, m_p, ds_p = qcc.read_safetensors_header(fh_p, st_p.st_size, path=str(nested_src))
+            cq_p = qcc.read_comfy_quant_payloads(fh_p, t_p, ds_p)
+        plan_no_fh = qcc.build_conversion_plan(str(nested_src), st_p.st_size, ds_p, t_p, m_p, cq_p)
+        self.assertEqual(plan_no_fh.counts["skipped_outlier_gamma_slots"], 3)
+        self.assertEqual(plan_no_fh.counts["slots_quantize_from_float_or_fp8"], 3)
+
+        rc_c, out_c, err_c = run_cli(["--in", str(nested_src), "--out", str(nested_dst), "--device", "cpu", "--verify"])
+        self.assertEqual(rc_c, 0, f"out={out_c} err={err_c}")
+        with open(nested_dst, "rb") as fh_o:
+            hdr_o, _, _ = qcc.read_safetensors_header(fh_o, nested_dst.stat().st_size, path=str(nested_dst))
+        for kept_dense in (
+            "decoder.middle.0.residual.6",
+            "decoder.upsamples.0.upsamples.0.residual.2",
+            "decoder.upsamples.1.upsamples.0.residual.6",
+        ):
+            self.assertEqual(hdr_o[f"{kept_dense}.weight"].dtype, "BF16")
+            self.assertNotIn(f"{kept_dense}.comfy_quant", hdr_o)
+            self.assertNotIn(f"{kept_dense}.weight_scale", hdr_o)
+        for quantized in (
+            "decoder.middle.0.residual.2",
+            "decoder.upsamples.0.upsamples.0.residual.6",
+            "decoder.upsamples.1.upsamples.0.residual.2",
+        ):
+            self.assertEqual(hdr_o[f"{quantized}.weight"].dtype, "I8")
+            self.assertIn(f"{quantized}.comfy_quant", hdr_o)
+            self.assertIn(f"{quantized}.weight_scale", hdr_o)
+
+        diffusers_src = self.tmp / "wan_vae_diffusers_outlier.safetensors"
+        write_safetensors(
+            diffusers_src,
+            {
+                "decoder.conv_in.weight": pack_tensor(torch.randn((32, 16, 3, 3, 3), generator=gen) * 0.1, "BF16"),
+                "decoder.conv_out.weight": pack_tensor(torch.randn((3, 32, 3, 3, 3), generator=gen) * 0.1, "BF16"),
+                "decoder.up_blocks.0.resnets.0.norm1.gamma": pack_tensor(g_norm.reshape(32), "F16"),
+                "decoder.up_blocks.0.resnets.0.conv1.weight": pack_tensor(torch.randn((32, 32, 3, 3, 3), generator=gen) * 0.1, "BF16"),
+                "decoder.up_blocks.0.resnets.0.norm2.gamma": pack_tensor(g_high_max, "F32"),
+                "decoder.up_blocks.0.resnets.0.conv2.weight": pack_tensor(torch.randn((32, 32, 3, 3, 3), generator=gen) * 0.1, "BF16"),
+            },
+        )
+        diffusers_dst = self.tmp / "wan_vae_diffusers_outlier_out.safetensors"
+        rc_dc, out_dc, err_dc = run_cli(["--in", str(diffusers_src), "--out", str(diffusers_dst), "--device", "cpu", "--verify"])
+        self.assertEqual(rc_dc, 0, f"out={out_dc} err={err_dc}")
+        with open(diffusers_dst, "rb") as fh_d:
+            hdr_d, _, _ = qcc.read_safetensors_header(fh_d, diffusers_dst.stat().st_size, path=str(diffusers_dst))
+        self.assertEqual(hdr_d["decoder.up_blocks.0.resnets.0.conv1.weight"].dtype, "I8")
+        self.assertEqual(hdr_d["decoder.up_blocks.0.resnets.0.conv2.weight"].dtype, "BF16")
+        self.assertNotIn("decoder.up_blocks.0.resnets.0.conv2.comfy_quant", hdr_d)
+
+        mut_dst = self.tmp / "wan_vae_nested_mut_out.safetensors"
+        with (
+            mock.patch.object(qcc, "CONV_GAMMA_OUTLIER_MAX_ABS", 1e9),
+            mock.patch.object(qcc, "CONV_GAMMA_OUTLIER_BORDER_MAX_ABS", 1e9),
+        ):
+            rc_m, out_m, err_m = run_cli(["--in", str(nested_src), "--out", str(mut_dst), "--device", "cpu"])
+            self.assertEqual(rc_m, 0, f"out={out_m} err={err_m}")
+        with open(mut_dst, "rb") as fh_m:
+            hdr_m, _, _ = qcc.read_safetensors_header(fh_m, mut_dst.stat().st_size, path=str(mut_dst))
+        self.assertEqual(hdr_m["decoder.middle.0.residual.6.weight"].dtype, "I8")
+
+    def test_diffusers_qwen_image_and_qwenimage21_with_time_text_embed_detect_while_flux1_rejects(self):
+        # 1) Realistic Diffusers Qwen-Image 60L header carrying time_text_embed.* detects as qwen-image
+        qi60_keys = {
+            "img_in.weight",
+            "txt_norm.weight",
+            "txt_in.weight",
+            "time_text_embed.timestep_embedder.linear_1.weight",
+            "time_text_embed.addition_t_embedding.weight",
+            "transformer_blocks.0.img_mod.1.weight",
+            "transformer_blocks.0.txt_mod.1.weight",
+            "transformer_blocks.0.attn.add_q_proj.weight",
+            "transformer_blocks.0.attn.to_q.weight",
+        }
+        self.assertEqual(qcc._detect_transformer_family_from_stripped(qi60_keys), "qwen-image")
+
+        # 2) Realistic Diffusers Qwen-Image-2.1 header carrying time_text_embed.* detects as qwenimage21
+        qi21_keys = {
+            "txt_in.text_norm.weight",
+            "modulation.1.weight",
+            "time_text_embed.timestep_embedder.linear_1.weight",
+            "transformer_blocks.0.img_mlp.gate_up.weight",
+        }
+        self.assertEqual(qcc._detect_transformer_family_from_stripped(qi21_keys), "qwenimage21")
+
+        # 3) End-to-end CLI --inspect accepts Diffusers Qwen-Image with time_text_embed.*
+        gen = torch.Generator().manual_seed(919)
+        w2d = torch.randn((256, 256), generator=gen) * 0.1
+        small = torch.randn((32, 32), generator=gen) * 0.1
+        p_qi60 = self.tmp / "qwen_image_diffusers_tte.safetensors"
+        write_safetensors(p_qi60, {
+            "img_in.weight": pack_tensor(small, "BF16"),
+            "txt_norm.weight": pack_tensor(torch.ones((32,), dtype=torch.float32), "BF16"),
+            "txt_in.weight": pack_tensor(small, "BF16"),
+            "time_text_embed.timestep_embedder.linear_1.weight": pack_tensor(small, "BF16"),
+            "time_text_embed.addition_t_embedding.weight": pack_tensor(small, "BF16"),
+            "transformer_blocks.0.img_mod.1.weight": pack_tensor(small, "BF16"),
+            "transformer_blocks.0.attn.add_q_proj.weight": pack_tensor(w2d, "BF16"),
+            "transformer_blocks.0.attn.to_q.weight": pack_tensor(w2d, "BF16"),
+        })
+        rc_i, out_i, _ = run_cli(["--in", str(p_qi60), "--inspect", "--json"])
+        self.assertEqual(rc_i, 0, out_i)
+        rep = json.loads(out_i)
+        self.assertEqual(rep["family"], "qwen-image")
+        self.assertTrue(rep["convertible"])
+
+        # 4) Negative: Legacy FLUX.1 checkpoints (time_text_embed.* without Qwen-Image/FLUX.2 anchors
+        #    or carrying FLUX-exclusive blocks) MUST still fail closed (UnsupportedFormatError / exit 3)
+        for bad_keys in (
+            {"time_text_embed.timestep_embedder.linear_1.weight", "transformer_blocks.0.attn.to_q.weight"},
+            {
+                "time_text_embed.timestep_embedder.linear_1.weight",
+                "transformer_blocks.0.norm1.linear.weight",
+                "single_transformer_blocks.0.norm.linear.weight",
+            },
+            {
+                "double_blocks.0.img_mod.lin.weight",
+                "img_in.weight",
+                "txt_norm.weight",
+                "txt_in.weight",
+                "time_text_embed.timestep_embedder.linear_1.weight",
+            },
+        ):
+            with self.assertRaises(qcc.UnsupportedFormatError):
+                qcc._detect_transformer_family_from_stripped(bad_keys)
+
+        p_flux1 = self.tmp / "legacy_flux1_tte.safetensors"
+        write_safetensors(p_flux1, {
+            "time_text_embed.timestep_embedder.linear_1.weight": pack_tensor(small, "BF16"),
+            "transformer_blocks.0.norm1.linear.weight": pack_tensor(small, "BF16"),
+            "transformer_blocks.0.attn.to_q.weight": pack_tensor(w2d, "BF16"),
+        })
+        rc_f1, _, _ = run_cli(["--in", str(p_flux1), "--inspect", "--json"])
+        self.assertEqual(rc_f1, 3)
+
+    def test_v027_real_engine_slot_whitelists_match_and_convert_end_to_end(self):
+        gen = torch.Generator().manual_seed(920)
+        w2d = torch.randn((256, 256), generator=gen) * 0.1
+        small = torch.randn((32, 32), generator=gen) * 0.1
+
+        # 1. Exact slot-matcher positive + dense-guard negative matrix aligned with C++ engine transformers
+        positive_slots = {
+            "flux3": [
+                "content_mode_blocks.image.0.qkv",
+                "content_mode_blocks.image.0.mlp_in",
+                "content_mode_blocks.image.0.attn_out",
+                "content_mode_blocks.image.0.mlp_out",
+                "content_mode_blocks.image_cond.0.q_proj",
+                "content_mode_blocks.image_cond.0.k_proj",
+                "content_mode_blocks.image_cond.0.v_proj",
+                "txt_mode_blocks.0.qkv",
+                "txt_mode_blocks.0.mlp_in",
+                "txt_mode_blocks.0.attn_out",
+                "txt_mode_blocks.0.mlp_out",
+                "single_blocks.0.qkv",
+                "single_blocks.0.mlp_in",
+                "single_blocks.0.attn_out",
+                "single_blocks.0.mlp_out",
+            ],
+            "qwen-image": [
+                "transformer_blocks.0.attn.to_qkv",
+                "transformer_blocks.0.attn.add_qkv_proj",
+            ],
+            "ideogram46": [
+                "layers.0.attention.qkv",
+                "layers.0.attention.o",
+                "layers.0.attention.to_q",
+                "layers.0.attention.to_out.0",
+                "layers.0.feed_forward.w1",
+                "layers.0.feed_forward.w2",
+                "layers.0.feed_forward.w3",
+                "transformer_blocks.0.attention.out",
+                "transformer_blocks.0.ff.net.0.proj",
+                "transformer_blocks.0.ff.net.2",
+            ],
+            "zimage": [
+                "layers.0.feed_forward.net.0.proj",
+                "layers.0.feed_forward.net.2",
+                "noise_refiner.0.feed_forward.net.0.proj",
+                "context_refiner.0.feed_forward.net.2",
+                "siglip_refiner.0.attention.qkv",
+                "siglip_refiner.0.feed_forward.net.0.proj",
+            ],
+            "fibo2": [
+                "noise_refiner.0.attention.qkv",
+                "noise_refiner.0.attention.out",
+                "noise_refiner.0.feed_forward.w13",
+                "layers.0.cross_attention.to_q",
+                "layers.0.cross_attention.to_kv",
+                "layers.0.cross_attention.to_out",
+                "layers.0.cross_attention.to_out.0",
+                "layers.0.ffn.w1",
+                "layers.0.ffn.w2",
+                "layers.0.ffn.w3",
+                "perceiver.layers.0.cross_attention.to_q",
+                "perceiver.layers.0.cross_attention.to_kv",
+                "perceiver.layers.0.cross_attention.to_out",
+                "perceiver.layers.0.self_attention.to_q",
+                "perceiver.layers.0.self_attention.to_kv",
+                "perceiver.layers.0.self_attention.to_out.0",
+                "perceiver.layers.0.ffn.w13",
+                "perceiver.layers.0.ffn.w2",
+                "perceiver.blocks.0.feed_forward.w1",
+            ],
+        }
+        for fam, slots in positive_slots.items():
+            for slot in slots:
+                with self.subTest(family=fam, slot=slot):
+                    self.assertEqual(qcc.match_quantizable_slot(fam, slot), "main")
+
+        dense_protected = {
+            "flux3": ["emb_in.image", "single_stream_modulations.txt.lin", "final_layer.image.linear"],
+            "qwen-image": ["img_in", "txt_in", "transformer_blocks.0.img_mod.1"],
+            "ideogram46": ["input_proj", "ref_latent_proj", "layers.0.adaln_modulation"],
+            "zimage": ["cap_pad_token", "x_pad_token", "layers.0.adaLN_modulation.0"],
+            "fibo2": ["perceiver.latent_queries", "perceiver.norm_out", "final_layer.linear", "x_embedder"],
+        }
+        for fam, slots in dense_protected.items():
+            for slot in slots:
+                with self.subTest(family=fam, dense_slot=slot):
+                    self.assertIsNone(qcc.match_quantizable_slot(fam, slot))
+
+        # 2. End-to-end CLI conversion + --verify using REAL engine slot layouts (zero synthetic attn.* aliases)
+        real_engine_cases = [
+            (
+                "flux3",
+                {
+                    "emb_in.image.weight": pack_tensor(small, "BF16"),
+                    "single_stream_modulations.txt.lin.weight": pack_tensor(small, "BF16"),
+                    "content_mode_blocks.image.0.qkv.weight": pack_tensor(w2d, "BF16"),
+                    "content_mode_blocks.image.0.mlp_in.weight": pack_tensor(w2d, "BF16"),
+                    "content_mode_blocks.image.0.attn_out.weight": pack_tensor(w2d, "BF16"),
+                    "content_mode_blocks.image.0.mlp_out.weight": pack_tensor(w2d, "BF16"),
+                    "txt_mode_blocks.0.q_proj.weight": pack_tensor(w2d, "BF16"),
+                    "single_blocks.0.mlp_out.weight": pack_tensor(w2d, "BF16"),
+                },
+                [
+                    "content_mode_blocks.image.0.qkv",
+                    "content_mode_blocks.image.0.mlp_in",
+                    "content_mode_blocks.image.0.attn_out",
+                    "content_mode_blocks.image.0.mlp_out",
+                    "txt_mode_blocks.0.q_proj",
+                    "single_blocks.0.mlp_out",
+                ],
+                ["emb_in.image"],
+            ),
+            (
+                "qwen-image",
+                {
+                    "img_in.weight": pack_tensor(small, "BF16"),
+                    "txt_norm.weight": pack_tensor(torch.ones((32,), dtype=torch.float32), "BF16"),
+                    "txt_in.weight": pack_tensor(small, "BF16"),
+                    "time_text_embed.timestep_embedder.linear_1.weight": pack_tensor(small, "BF16"),
+                    "transformer_blocks.0.img_mod.1.weight": pack_tensor(small, "BF16"),
+                    "transformer_blocks.0.attn.to_qkv.weight": pack_tensor(w2d, "BF16"),
+                    "transformer_blocks.0.attn.add_qkv_proj.weight": pack_tensor(w2d, "BF16"),
+                },
+                ["transformer_blocks.0.attn.to_qkv", "transformer_blocks.0.attn.add_qkv_proj"],
+                ["img_in", "transformer_blocks.0.img_mod.1"],
+            ),
+            (
+                "ideogram46",
+                {
+                    "ref_latent_proj.weight": pack_tensor(small, "BF16"),
+                    "reference_latent_indicator.weight": pack_tensor(small, "BF16"),
+                    "embed_image_indicator.weight": pack_tensor(small, "BF16"),
+                    "input_proj.weight": pack_tensor(small, "BF16"),
+                    "layers.0.attention.qkv.weight": pack_tensor(w2d, "BF16"),
+                    "layers.0.attention.o.weight": pack_tensor(w2d, "BF16"),
+                    "layers.0.feed_forward.w1.weight": pack_tensor(w2d, "BF16"),
+                },
+                ["layers.0.attention.qkv", "layers.0.attention.o", "layers.0.feed_forward.w1"],
+                ["input_proj"],
+            ),
+            (
+                "zimage",
+                {
+                    "cap_pad_token": pack_tensor(small, "BF16"),
+                    "x_pad_token": pack_tensor(small, "BF16"),
+                    "noise_refiner.0.attention.qkv.weight": pack_tensor(w2d, "BF16"),
+                    "context_refiner.0.attention.qkv.weight": pack_tensor(w2d, "BF16"),
+                    "layers.0.attention.qkv.weight": pack_tensor(w2d, "BF16"),
+                    "layers.0.feed_forward.net.0.proj.weight": pack_tensor(w2d, "BF16"),
+                    "layers.0.feed_forward.net.2.weight": pack_tensor(w2d, "BF16"),
+                    "siglip_refiner.0.feed_forward.net.0.proj.weight": pack_tensor(w2d, "BF16"),
+                },
+                [
+                    "layers.0.feed_forward.net.0.proj",
+                    "layers.0.feed_forward.net.2",
+                    "siglip_refiner.0.feed_forward.net.0.proj",
+                ],
+                [],
+            ),
+            (
+                "fibo2",
+                {
+                    "perceiver.latent_queries": pack_tensor(small, "BF16"),
+                    "final_layer.linear.weight": pack_tensor(small, "BF16"),
+                    "layers.0.attention.qkv.weight": pack_tensor(w2d, "BF16"),
+                    "layers.0.cross_attention.to_kv.weight": pack_tensor(w2d, "BF16"),
+                    "layers.0.cross_attention.to_out.weight": pack_tensor(w2d, "BF16"),
+                    "noise_refiner.0.attention.qkv.weight": pack_tensor(w2d, "BF16"),
+                    "perceiver.layers.0.cross_attention.to_kv.weight": pack_tensor(w2d, "BF16"),
+                    "perceiver.layers.0.self_attention.to_out.weight": pack_tensor(w2d, "BF16"),
+                    "perceiver.layers.0.ffn.w13.weight": pack_tensor(w2d, "BF16"),
+                },
+                [
+                    "layers.0.cross_attention.to_kv",
+                    "layers.0.cross_attention.to_out",
+                    "noise_refiner.0.attention.qkv",
+                    "perceiver.layers.0.cross_attention.to_kv",
+                    "perceiver.layers.0.self_attention.to_out",
+                    "perceiver.layers.0.ffn.w13",
+                ],
+                ["final_layer.linear"],
+            ),
+        ]
+        for fam, tensors, must_quant, must_dense in real_engine_cases:
+            with self.subTest(e2e_family=fam):
+                src = self.tmp / f"real_engine_{fam}_src.safetensors"
+                dst = self.tmp / f"real_engine_{fam}_out.safetensors"
+                write_safetensors(src, tensors)
+                rc_c, out_c, err_c = run_cli(["--in", str(src), "--out", str(dst), "--device", "cpu", "--verify"])
+                self.assertEqual(rc_c, 0, f"{fam}: out={out_c} err={err_c}")
+                with open(dst, "rb") as fh_o:
+                    hdr_o, _, _ = qcc.read_safetensors_header(fh_o, dst.stat().st_size, path=str(dst))
+                for qslot in must_quant:
+                    self.assertEqual(hdr_o[f"{qslot}.weight"].dtype, "I8", f"{fam}:{qslot} not quantized")
+                    self.assertIn(f"{qslot}.comfy_quant", hdr_o)
+                    self.assertIn(f"{qslot}.weight_scale", hdr_o)
+                for dslot in must_dense:
+                    self.assertEqual(hdr_o[f"{dslot}.weight"].dtype, "BF16", f"{fam}:{dslot} unexpectedly quantized")
+                    self.assertNotIn(f"{dslot}.comfy_quant", hdr_o)
+
+    def test_v027_fail_closed_conformance_wan21_hunyuan_svd_mingimage(self):
+        gen = torch.Generator().manual_seed(921)
+        w2d = torch.randn((256, 256), generator=gen) * 0.1
+        small = torch.randn((32, 32), generator=gen) * 0.1
+
+        # 1a) Wan 2.1 1.3B (dim=1536) rejected under BOTH --family auto and explicit --family wan
+        p_wan13_pe = self.tmp / "wan21_13b_pe.safetensors"
+        write_safetensors(p_wan13_pe, {
+            "head.modulation": pack_tensor(torch.zeros((1, 2, 1536), dtype=torch.float32), "F32"),
+            "patch_embedding.weight": pack_tensor(torch.randn((1536, 16, 1, 2, 2), generator=gen) * 0.05, "F32"),
+            "blocks.0.self_attn.q.weight": pack_tensor(w2d, "BF16"),
+        })
+        for fam_args in ([], ["--family", "wan"]):
+            rc, out, _ = run_cli(["--in", str(p_wan13_pe), "--inspect", "--json", *fam_args])
+            self.assertEqual(rc, 3, f"expected rc=3 for Wan 2.1 1.3B ({fam_args}): {out}")
+
+        # 1b) Wan 2.1 1.3B without patch_embedding.weight still rejected via blocks.0.{self_attn.q|attn1.to_q} dim=1536
+        for q_key in ("blocks.0.self_attn.q.weight", "blocks.0.attn1.to_q.weight"):
+            p_wan13_q = self.tmp / f"wan21_13b_{q_key.replace('.', '_')}.safetensors"
+            write_safetensors(p_wan13_q, {
+                "head.modulation": pack_tensor(torch.zeros((1, 2, 1536), dtype=torch.float32), "F32"),
+                q_key: pack_tensor(torch.randn((1536, 256), generator=gen) * 0.05, "BF16"),
+            })
+            for fam_args in ([], ["--family", "wan"]):
+                rc, out, _ = run_cli(["--in", str(p_wan13_q), "--inspect", "--json", *fam_args])
+                self.assertEqual(rc, 3, f"expected rc=3 for {q_key} dim=1536 ({fam_args}): {out}")
+
+        # 1c) Positive: Wan 2.2 TI2V-5B (dim=3072) and A14B (dim=5120) both accepted
+        for ok_dim in (3072, 5120):
+            p_wan22 = self.tmp / f"wan22_ok_{ok_dim}.safetensors"
+            write_safetensors(p_wan22, {
+                "head.modulation": pack_tensor(torch.zeros((1, 2, ok_dim), dtype=torch.float32), "F32"),
+                "patch_embedding.weight": pack_tensor(torch.randn((ok_dim, 16, 1, 2, 2), generator=gen) * 0.05, "F32"),
+                "blocks.0.self_attn.q.weight": pack_tensor(w2d, "BF16"),
+            })
+            rc, out, _ = run_cli(["--in", str(p_wan22), "--inspect", "--json"])
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(json.loads(out)["family"], "wan")
+
+        # 1d) All 9 unsupported Wan 2.1 / extension prefixes rejected under both auto and --family wan
+        for ext_pfx in (
+            "control_adapter.",
+            "casual_audio_encoder.",
+            "audio_proj.",
+            "face_adapter.",
+            "patch_embedding_pose.",
+            "patch_embedding_mask.",
+            "patch_embedding_global.",
+            "lq_proj_in.",
+            "ref_conv.",
+        ):
+            with self.subTest(wan_ext=ext_pfx):
+                p_ext = self.tmp / f"wan_ext_{ext_pfx.strip('.')}.safetensors"
+                write_safetensors(p_ext, {
+                    "head.modulation": pack_tensor(torch.zeros((1, 2, 5120), dtype=torch.float32), "F32"),
+                    "patch_embedding.weight": pack_tensor(torch.randn((5120, 16, 1, 2, 2), generator=gen) * 0.05, "F32"),
+                    f"{ext_pfx}weight": pack_tensor(small, "BF16"),
+                    "blocks.0.self_attn.q.weight": pack_tensor(w2d, "BF16"),
+                })
+                for fam_args in ([], ["--family", "wan"]):
+                    rc, out, _ = run_cli(["--in", str(p_ext), "--inspect", "--json", *fam_args])
+                    self.assertEqual(rc, 3, f"expected rc=3 for {ext_pfx} ({fam_args}): {out}")
+
+        # 2a) 5D HunyuanVideo VAE rejected for BOTH flux1-vae and flux2-vae (auto and explicit --family)
+        conv4d = torch.randn((32, 32, 3, 3), generator=gen) * 0.1
+        conv5d_cin = torch.randn((32, 32, 3, 3, 3), generator=gen) * 0.1
+        p_hy5d_f1 = self.tmp / "hunyuan_5d_f1.safetensors"
+        write_safetensors(p_hy5d_f1, {
+            "decoder.conv_in.weight": pack_tensor(conv5d_cin, "BF16"),
+            "decoder.conv_out.weight": pack_tensor(torch.randn((3, 32, 3, 3), generator=gen) * 0.1, "BF16"),
+            "decoder.up.0.block.0.conv1.weight": pack_tensor(conv4d, "BF16"),
+        })
+        for fam_args in ([], ["--family", "flux1-vae"]):
+            rc, out, _ = run_cli(["--in", str(p_hy5d_f1), "--inspect", "--json", *fam_args])
+            self.assertEqual(rc, 3, f"expected rc=3 for 5D Hunyuan flux1-vae ({fam_args}): {out}")
+
+        p_hy5d_f2 = self.tmp / "hunyuan_5d_f2.safetensors"
+        write_safetensors(p_hy5d_f2, {
+            "bn.running_mean": pack_tensor(torch.zeros((32,), dtype=torch.float32), "F32"),
+            "bn.running_var": pack_tensor(torch.ones((32,), dtype=torch.float32), "F32"),
+            "decoder.conv_in.weight": pack_tensor(conv5d_cin, "BF16"),
+            "decoder.conv_out.weight": pack_tensor(torch.randn((3, 32, 3, 3), generator=gen) * 0.1, "BF16"),
+            "decoder.up.0.block.0.conv1.weight": pack_tensor(conv4d, "BF16"),
+        })
+        for fam_args in ([], ["--family", "flux2-vae"]):
+            rc, out, _ = run_cli(["--in", str(p_hy5d_f2), "--inspect", "--json", *fam_args])
+            self.assertEqual(rc, 3, f"expected rc=3 for 5D Hunyuan flux2-vae ({fam_args}): {out}")
+
+        # 2b) 4D 64ch 32x HunyuanVideo VAE rejected for flux1-vae (auto and explicit --family flux1-vae)
+        p_hy4d_64 = self.tmp / "hunyuan_4d_64ch.safetensors"
+        write_safetensors(p_hy4d_64, {
+            "decoder.conv_in.weight": pack_tensor(torch.randn((32, 64, 3, 3), generator=gen) * 0.1, "BF16"),
+            "decoder.conv_out.weight": pack_tensor(torch.randn((3, 32, 3, 3), generator=gen) * 0.1, "BF16"),
+            "decoder.up.0.block.0.conv1.weight": pack_tensor(conv4d, "BF16"),
+        })
+        for fam_args in ([], ["--family", "flux1-vae"]):
+            rc, out, _ = run_cli(["--in", str(p_hy4d_64), "--inspect", "--json", *fam_args])
+            self.assertEqual(rc, 3, f"expected rc=3 for 4D 64ch Hunyuan VAE ({fam_args}): {out}")
+
+        # 2c) Positive: standard 4D 16ch flux1-vae and 4D 32ch flux2-vae still pass
+        p_f1_ok = self.tmp / "flux1_vae_16ch_ok.safetensors"
+        write_safetensors(p_f1_ok, {
+            "decoder.conv_in.weight": pack_tensor(torch.randn((32, 16, 3, 3), generator=gen) * 0.1, "BF16"),
+            "decoder.conv_out.weight": pack_tensor(torch.randn((3, 32, 3, 3), generator=gen) * 0.1, "BF16"),
+            "decoder.up.0.block.0.conv1.weight": pack_tensor(conv4d, "BF16"),
+        })
+        rc_f1, out_f1, _ = run_cli(["--in", str(p_f1_ok), "--inspect", "--json"])
+        self.assertEqual(rc_f1, 0, out_f1)
+        self.assertEqual(json.loads(out_f1)["family"], "flux1-vae")
+
+        # 2d) SVD VAE with .time_mix_blocks. rejected globally (auto and explicit --family)
+        p_svd = self.tmp / "svd_time_mix_blocks.safetensors"
+        write_safetensors(p_svd, {
+            "decoder.conv_in.weight": pack_tensor(torch.randn((32, 4, 3, 3), generator=gen) * 0.1, "BF16"),
+            "decoder.conv_out.weight": pack_tensor(torch.randn((3, 32, 3, 3), generator=gen) * 0.1, "BF16"),
+            "decoder.up_blocks.0.resnets.0.conv1.weight": pack_tensor(conv4d, "BF16"),
+            "decoder.up_blocks.0.resnets.0.time_mix_blocks.0.weight": pack_tensor(small, "BF16"),
+        })
+        for fam_args in ([], ["--family", "flux1-vae"]):
+            rc, out, _ = run_cli(["--in", str(p_svd), "--inspect", "--json", *fam_args])
+            self.assertEqual(rc, 3, f"expected rc=3 for SVD .time_mix_blocks. ({fam_args}): {out}")
+
+        # 3) MingImage (__ming_image__.weight) rejected even with Z-Image anchors (auto and --family zimage)
+        p_ming = self.tmp / "ming_image_zimage_anchors.safetensors"
+        write_safetensors(p_ming, {
+            "cap_pad_token": pack_tensor(small, "BF16"),
+            "x_pad_token": pack_tensor(small, "BF16"),
+            "noise_refiner.0.attention.qkv.weight": pack_tensor(w2d, "BF16"),
+            "context_refiner.0.attention.qkv.weight": pack_tensor(w2d, "BF16"),
+            "layers.0.attention.qkv.weight": pack_tensor(w2d, "BF16"),
+            "__ming_image__.weight": pack_tensor(small, "BF16"),
+        })
+        for fam_args in ([], ["--family", "zimage"]):
+            rc, out, _ = run_cli(["--in", str(p_ming), "--inspect", "--json", *fam_args])
+            self.assertEqual(rc, 3, f"expected rc=3 for __ming_image__ ({fam_args}): {out}")
+
 
 if __name__ == "__main__":
     unittest.main()

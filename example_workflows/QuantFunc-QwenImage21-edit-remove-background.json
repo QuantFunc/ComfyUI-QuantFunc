@@ -20,7 +20,7 @@
       "outputs": [],
       "properties": {},
       "widgets_values": [
-        "## QuantFunc Qwen-Image-2.1 (Remove Background / 一键抠图透明 PNG)\n\n### Usage (English)\n- **QuantFunc Qwen-Image-2.1 Loader** replaces the official `Load Diffusion Model` (UNETLoader): the QuantFunc engine runs the 32-block transformer; `CLIPLoader` (type `qwen_image`), `TextEncodeQwenImage21`, RGBA VAE, sampler and CFG stay stock ComfyUI.\n- `transformer`: `qwen_image_21_base_quantfunc_int4_r128.safetensors` under `models/diffusion_models`.\n- Output is **RGBA**: `VAE Decode` + `Save Image` preserve the alpha channel for transparent PNGs.\n- Default settings: 6 steps, CFG 1, `res_multistep` / `simple` with `QuantFuncNativeLoRA` (`qwen_image_21_lightning_v2_rl_4steps_lora_rank64.safetensors`, strength 1.0).\n- **Remove background -> transparent PNG:** uses the official background-removal prompt on `<image1>`. The subject stays opaque while background alpha goes to `0`, saved directly as a transparent PNG.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, best speed/quality balance). Manually switch to `int8` for sharper text/edges/details, or `fp16` for full-fidelity attention (slower, higher VRAM).\n- **`quality_enhance`**: OFF is faster (the subject and scene stay the same, though fine details such as poses, faces or small objects can differ); ON (already enabled by default here) gives the highest quality and cleanest alpha edges (no model reload).\n- **`sparse_attn`**: keep `off` (default) at 1K resolution; if scaling up to 2K/4K, switch `sparse_attn` to `balanced` for speedup (keep `quality` or `off` for best detail).\n\n---\n- **Reference Speedup (`refs_speedup = true`):** Enabled by default on the loader to automatically speed up reference-conditioned edits using your wired references in exact wiring order. Set `refs_speedup = false` for full reference conditioning, or connect an optional standalone `QuantFuncConditionSelect` node downstream for custom masks or threshold tuning (which overrides the loader switch).\n\n### 用法说明（中文）\n- **QuantFunc Qwen-Image-2.1 Loader** 替换原生模型加载器，引擎运行 32 层主干；文本编码器（`CLIPLoader`，类型 `qwen_image`）、`TextEncodeQwenImage21`、RGBA VAE 与采样器均保持 ComfyUI 原生节点。\n- 权重放置：`qwen_image_21_base_quantfunc_int4_r128.safetensors` 放入 `models/diffusion_models`；输出原生支持 **RGBA 透明通道**。\n- 默认配置：6 步、CFG 1、`res_multistep` / `simple` + 4 步加速 LoRA（强度 1.0）。\n- **一键去背景透明 PNG**：对 `<image1>` 执行官方去背景提示词，主体保持不透明、背景 Alpha 自动归零，由 `Save Image` 直接保存为透明 PNG。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`，速度与画质均衡）；追求更锐利文字/边缘与细节可手动改为 **`int8`**，追求最高无损画质改为 **`fp16`**（速度较慢、显存略增）。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以保障最佳画质与透明边缘（关闭可提速，切换不重载模型）。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**；若生成 **2K/4K** 大图可改为 **`balanced`** 加速，追求极致画质保持 **`off`** 或 **`quality`**。\n- **参考条件加速**（`refs_speedup = true`）：加载器默认已开启，自动按参考图/参考视频连线顺序对参考条件提速并保留主体细节；如需全量参考条件可将 `refs_speedup` 设为 `false`，或在下游串联可选的独立 `QuantFuncConditionSelect` 节点自定义蒙版或阈值（串联后会完全接管加载器开关）。"
+        "## QuantFunc Qwen-Image-2.1 (Remove Background / 一键抠图透明 PNG)\n\n### Usage (English)\n- **QuantFunc Qwen-Image-2.1 Loader** replaces the official `Load Diffusion Model` (UNETLoader): the QuantFunc engine runs the 32-block transformer; `CLIPLoader` (type `qwen_image`), `TextEncodeQwenImage21`, sampler and CFG stay stock ComfyUI, while **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`, `models/vae/qwen_image_2.1_vae_bf16.safetensors`) accelerates the RGBA VAE.\n- `transformer`: `qwen_image_21_base_quantfunc_int4_r128.safetensors` under `models/diffusion_models`.\n- Output is **RGBA**: `VAE Decode` + `Save Image` preserve the alpha channel for transparent PNGs.\n- Default settings: 6 steps, CFG 1, `res_multistep` / `simple` with `QuantFuncNativeLoRA` (`qwen_image_21_lightning_v2_rl_4steps_lora_rank64.safetensors`, strength 1.0).\n- **Remove background -> transparent PNG:** uses the official background-removal prompt on `<image1>`. The subject stays opaque while background alpha goes to `0`, saved directly as a transparent PNG.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, best speed/quality balance). Manually switch to `int8` for sharper text/edges/details, or `fp16` for full-fidelity attention (slower, higher VRAM).\n- **`quality_enhance`**: OFF is faster (the subject and scene stay the same, though fine details such as poses, faces or small objects can differ); ON (already enabled by default here) gives the highest quality and cleanest alpha edges (no model reload).\n- **`sparse_attn`**: keep `off` (default) at 1K resolution; if scaling up to 2K/4K, switch `sparse_attn` to `balanced` for speedup (keep `quality` or `off` for best detail).\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n\n---\n- **Reference Speedup (`refs_speedup = true`):** Enabled by default on the loader to automatically speed up reference-conditioned edits using your wired references in exact wiring order. Set `refs_speedup = false` for full reference conditioning, or connect an optional standalone `QuantFuncConditionSelect` node downstream for custom masks or threshold tuning (which overrides the loader switch).\n\n### 用法说明（中文）\n- **QuantFunc Qwen-Image-2.1 Loader** 替换原生模型加载器，引擎运行 32 层主干；文本编码器（`CLIPLoader`，类型 `qwen_image`）、`TextEncodeQwenImage21` 与采样器保持 ComfyUI 原生节点，RGBA VAE 使用 **QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`，`qwen_image_2.1_vae_bf16.safetensors`）加速。\n- 权重放置：`qwen_image_21_base_quantfunc_int4_r128.safetensors` 放入 `models/diffusion_models`；输出原生支持 **RGBA 透明通道**。\n- 默认配置：6 步、CFG 1、`res_multistep` / `simple` + 4 步加速 LoRA（强度 1.0）。\n- **一键去背景透明 PNG**：对 `<image1>` 执行官方去背景提示词，主体保持不透明、背景 Alpha 自动归零，由 `Save Image` 直接保存为透明 PNG。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`，速度与画质均衡）；追求更锐利文字/边缘与细节可手动改为 **`int8`**，追求最高无损画质改为 **`fp16`**（速度较慢、显存略增）。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以保障最佳画质与透明边缘（关闭可提速，切换不重载模型）。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**；若生成 **2K/4K** 大图可改为 **`balanced`** 加速，追求极致画质保持 **`off`** 或 **`quality`**。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。\n- **参考条件加速**（`refs_speedup = true`）：加载器默认已开启，自动按参考图/参考视频连线顺序对参考条件提速并保留主体细节；如需全量参考条件可将 `refs_speedup` 设为 `false`，或在下游串联可选的独立 `QuantFuncConditionSelect` 节点自定义蒙版或阈值（串联后会完全接管加载器开关）。"
       ]
     },
     {
@@ -49,7 +49,7 @@
         }
       ],
       "properties": {
-        "qf_layout": 6,
+        "qf_layout": 7,
         "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncQwenImage21Loader"
       },
@@ -58,6 +58,8 @@
         "qwen-image-2.1-int4",
         "auto",
         "off",
+        0.0,
+        0.0,
         true,
         true,
         false
@@ -138,14 +140,14 @@
     },
     {
       "id": 4,
-      "type": "VAELoader",
+      "type": "QuantFuncFastVAE",
       "pos": [
         0,
         540
       ],
       "size": [
         400,
-        60
+        58
       ],
       "flags": {},
       "order": 4,
@@ -163,18 +165,21 @@
         }
       ],
       "properties": {
-        "Node name for S&R": "VAELoader"
+        "Node name for S&R": "QuantFuncFastVAE"
       },
       "widgets_values": [
         "qwen_image_2.1_vae_bf16.safetensors"
-      ]
+      ],
+      "widgets_values_named": {
+        "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+      }
     },
     {
       "id": 5,
       "type": "LoadImage",
       "pos": [
         0,
-        660
+        720
       ],
       "size": [
         300,

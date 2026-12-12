@@ -22,10 +22,10 @@
       "outputs": [],
       "properties": {},
       "widgets_values": [
-        "## QuantFunc Krea-2 — Double Sampling (双采样高分精修)\n\n### Usage (English)\n- **QuantFunc Krea-2 Loader** replaces the official `Load Diffusion Model` (UNETLoader): both loaders share ONE loaded transformer in memory as long as `transformer` and `pinned_memory` match.\n- `transformer`: `krea2-turbo-quantfunc-int4-r128.safetensors` (or smaller `krea2-turbo-quantfunc-int4-r32.safetensors`) from ModelScope [QuantFunc/Krea-2-QuantFunc-4bit](https://modelscope.cn/models/QuantFunc/Krea-2-QuantFunc-4bit), in `models/diffusion_models`.\n- Text encoder `qwen3vl_4b_fp8_scaled.safetensors` and VAE `qwen_image_vae.safetensors`: Hugging Face [Comfy-Org/Krea-2](https://huggingface.co/Comfy-Org/Krea-2).\n- **Two passes, two loaders:** Loader 1 (`quality_enhance` OFF, fast) generates 1024x1024 in 8 steps (`res_multistep` / `simple`, CFG 1); `Upscale Latent By` enlarges 1.5x to 1536x1536 and Loader 2 (`quality_enhance` ON) refines in 3 steps (`denoise` 0.3; lower keeps more of Stage 1).\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, best speed/quality balance). Manually switch Loader 2 (or both loaders) to `int8` for finer textures, or `fp16` for full-fidelity attention (slower, higher VRAM).\n- **`quality_enhance`**: Loader 2 already has `quality_enhance` `ON`; turn it `ON` on Loader 1 too if you want maximum Stage 1 fidelity (no model reload).\n- **`sparse_attn`**: keep `off` (default) at 1K/1.5K for best quality; if upscaling to 2K/4K, you may switch `sparse_attn` to `balanced` for extra speed (or keep `quality` / `off` for maximum detail).\n\n---\n\n### 用法说明（中文）\n- **双加载器共享单份显存**：两个 `QuantFunc Krea-2 Loader` 指向同一权重且 `pinned_memory` 一致时，只加载一份模型。\n- **两阶段流程**：Stage 1（Loader 1，`quality_enhance` 关闭）以 1024×1024 跑 8 步快速成图；潜空间 1.5× 放大至 1536×1536 后，Stage 2（Loader 2，`quality_enhance` 开启）用 3 步、`denoise=0.3` 精细重绘（调低 `denoise` 更贴近第一阶段构图）。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`）；追求更高画质可将 Loader 2（或两个 Loader）手动改为 **`int8`**，追求最高无损画质改为 **`fp16`**（速度较慢、显存略增）。\n- **`quality_enhance`**：Stage 2 默认已开启；若希望一阶段构图细节同样拉满，也可将 Loader 1 的 `quality_enhance` 设为 **`ON`**（不重载模型）。\n- **`sparse_attn`**：1K/1.5K 默认 **`off`** 即可保最佳细节；若进一步放大到 **2K/4K**，可开启 **`balanced`** 提速（极致画质保持 **`off`** 或 **`quality`**）。"
+        "## QuantFunc Krea-2 — Double Sampling (双采样高分精修)\n\n### Usage (English)\n- **QuantFunc Krea-2 Loader** replaces the official `Load Diffusion Model` (UNETLoader): both loaders share ONE loaded transformer in memory as long as `transformer` and `pinned_memory` match.\n- `transformer`: `krea2-turbo-quantfunc-int4-r128.safetensors` (or smaller `krea2-turbo-quantfunc-int4-r32.safetensors`) from ModelScope [QuantFunc/Krea-2-QuantFunc-4bit](https://modelscope.cn/models/QuantFunc/Krea-2-QuantFunc-4bit), in `models/diffusion_models`.\n- Text encoder `qwen3vl_4b_fp8_scaled.safetensors` and VAE `qwen_image_vae.safetensors` (`QuantFuncFastVAE`): Hugging Face [Comfy-Org/Krea-2](https://huggingface.co/Comfy-Org/Krea-2).\n- **Two passes, two loaders:** Loader 1 (`quality_enhance` OFF, fast) generates 1024x1024 in 8 steps (`res_multistep` / `simple`, CFG 1); `Upscale Latent By` enlarges 1.5x to 1536x1536 and Loader 2 (`quality_enhance` ON) refines in 3 steps (`denoise` 0.3; lower keeps more of Stage 1).\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, best speed/quality balance). Manually switch Loader 2 (or both loaders) to `int8` for finer textures, or `fp16` for full-fidelity attention (slower, higher VRAM).\n- **`quality_enhance`**: Loader 2 already has `quality_enhance` `ON`; turn it `ON` on Loader 1 too if you want maximum Stage 1 fidelity (no model reload).\n- **`sparse_attn`**: keep `off` (default) at 1K/1.5K for best quality; if upscaling to 2K/4K, you may switch `sparse_attn` to `balanced` for extra speed (or keep `quality` / `off` for maximum detail).\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n\n---\n\n### 用法说明（中文）\n- **双加载器共享单份显存**：两个 `QuantFunc Krea-2 Loader` 指向同一权重且 `pinned_memory` 一致时，只加载一份模型。\n- **两阶段流程**：Stage 1（Loader 1，`quality_enhance` 关闭）以 1024×1024 跑 8 步快速成图；潜空间 1.5× 放大至 1536×1536 后，Stage 2（Loader 2，`quality_enhance` 开启）用 3 步、`denoise=0.3` 精细重绘（调低 `denoise` 更贴近第一阶段构图）。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`）；追求更高画质可将 Loader 2（或两个 Loader）手动改为 **`int8`**，追求最高无损画质改为 **`fp16`**（速度较慢、显存略增）。\n- **`quality_enhance`**：Stage 2 默认已开启；若希望一阶段构图细节同样拉满，也可将 Loader 1 的 `quality_enhance` 设为 **`ON`**（不重载模型）。\n- **`sparse_attn`**：1K/1.5K 默认 **`off`** 即可保最佳细节；若进一步放大到 **2K/4K**，可开启 **`balanced`** 提速（极致画质保持 **`off`** 或 **`quality`**）。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。"
       ],
       "widgets_values_named": {
-        "text": "## QuantFunc Krea-2 — Double Sampling (双采样高分精修)\n\n### Usage (English)\n- **QuantFunc Krea-2 Loader** replaces the official `Load Diffusion Model` (UNETLoader): both loaders share ONE loaded transformer in memory as long as `transformer` and `pinned_memory` match.\n- `transformer`: `krea2-turbo-quantfunc-int4-r128.safetensors` (or smaller `krea2-turbo-quantfunc-int4-r32.safetensors`) from ModelScope [QuantFunc/Krea-2-QuantFunc-4bit](https://modelscope.cn/models/QuantFunc/Krea-2-QuantFunc-4bit), in `models/diffusion_models`.\n- Text encoder `qwen3vl_4b_fp8_scaled.safetensors` and VAE `qwen_image_vae.safetensors`: Hugging Face [Comfy-Org/Krea-2](https://huggingface.co/Comfy-Org/Krea-2).\n- **Two passes, two loaders:** Loader 1 (`quality_enhance` OFF, fast) generates 1024x1024 in 8 steps (`res_multistep` / `simple`, CFG 1); `Upscale Latent By` enlarges 1.5x to 1536x1536 and Loader 2 (`quality_enhance` ON) refines in 3 steps (`denoise` 0.3; lower keeps more of Stage 1).\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, best speed/quality balance). Manually switch Loader 2 (or both loaders) to `int8` for finer textures, or `fp16` for full-fidelity attention (slower, higher VRAM).\n- **`quality_enhance`**: Loader 2 already has `quality_enhance` `ON`; turn it `ON` on Loader 1 too if you want maximum Stage 1 fidelity (no model reload).\n- **`sparse_attn`**: keep `off` (default) at 1K/1.5K for best quality; if upscaling to 2K/4K, you may switch `sparse_attn` to `balanced` for extra speed (or keep `quality` / `off` for maximum detail).\n\n---\n\n### 用法说明（中文）\n- **双加载器共享单份显存**：两个 `QuantFunc Krea-2 Loader` 指向同一权重且 `pinned_memory` 一致时，只加载一份模型。\n- **两阶段流程**：Stage 1（Loader 1，`quality_enhance` 关闭）以 1024×1024 跑 8 步快速成图；潜空间 1.5× 放大至 1536×1536 后，Stage 2（Loader 2，`quality_enhance` 开启）用 3 步、`denoise=0.3` 精细重绘（调低 `denoise` 更贴近第一阶段构图）。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`）；追求更高画质可将 Loader 2（或两个 Loader）手动改为 **`int8`**，追求最高无损画质改为 **`fp16`**（速度较慢、显存略增）。\n- **`quality_enhance`**：Stage 2 默认已开启；若希望一阶段构图细节同样拉满，也可将 Loader 1 的 `quality_enhance` 设为 **`ON`**（不重载模型）。\n- **`sparse_attn`**：1K/1.5K 默认 **`off`** 即可保最佳细节；若进一步放大到 **2K/4K**，可开启 **`balanced`** 提速（极致画质保持 **`off`** 或 **`quality`**）。"
+        "text": "## QuantFunc Krea-2 — Double Sampling (双采样高分精修)\n\n### Usage (English)\n- **QuantFunc Krea-2 Loader** replaces the official `Load Diffusion Model` (UNETLoader): both loaders share ONE loaded transformer in memory as long as `transformer` and `pinned_memory` match.\n- `transformer`: `krea2-turbo-quantfunc-int4-r128.safetensors` (or smaller `krea2-turbo-quantfunc-int4-r32.safetensors`) from ModelScope [QuantFunc/Krea-2-QuantFunc-4bit](https://modelscope.cn/models/QuantFunc/Krea-2-QuantFunc-4bit), in `models/diffusion_models`.\n- Text encoder `qwen3vl_4b_fp8_scaled.safetensors` and VAE `qwen_image_vae.safetensors` (`QuantFuncFastVAE`): Hugging Face [Comfy-Org/Krea-2](https://huggingface.co/Comfy-Org/Krea-2).\n- **Two passes, two loaders:** Loader 1 (`quality_enhance` OFF, fast) generates 1024x1024 in 8 steps (`res_multistep` / `simple`, CFG 1); `Upscale Latent By` enlarges 1.5x to 1536x1536 and Loader 2 (`quality_enhance` ON) refines in 3 steps (`denoise` 0.3; lower keeps more of Stage 1).\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`, best speed/quality balance). Manually switch Loader 2 (or both loaders) to `int8` for finer textures, or `fp16` for full-fidelity attention (slower, higher VRAM).\n- **`quality_enhance`**: Loader 2 already has `quality_enhance` `ON`; turn it `ON` on Loader 1 too if you want maximum Stage 1 fidelity (no model reload).\n- **`sparse_attn`**: keep `off` (default) at 1K/1.5K for best quality; if upscaling to 2K/4K, you may switch `sparse_attn` to `balanced` for extra speed (or keep `quality` / `off` for maximum detail).\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n\n---\n\n### 用法说明（中文）\n- **双加载器共享单份显存**：两个 `QuantFunc Krea-2 Loader` 指向同一权重且 `pinned_memory` 一致时，只加载一份模型。\n- **两阶段流程**：Stage 1（Loader 1，`quality_enhance` 关闭）以 1024×1024 跑 8 步快速成图；潜空间 1.5× 放大至 1536×1536 后，Stage 2（Loader 2，`quality_enhance` 开启）用 3 步、`denoise=0.3` 精细重绘（调低 `denoise` 更贴近第一阶段构图）。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`）；追求更高画质可将 Loader 2（或两个 Loader）手动改为 **`int8`**，追求最高无损画质改为 **`fp16`**（速度较慢、显存略增）。\n- **`quality_enhance`**：Stage 2 默认已开启；若希望一阶段构图细节同样拉满，也可将 Loader 1 的 `quality_enhance` 设为 **`ON`**（不重载模型）。\n- **`sparse_attn`**：1K/1.5K 默认 **`off`** 即可保最佳细节；若进一步放大到 **2K/4K**，可开启 **`balanced`** 提速（极致画质保持 **`off`** 或 **`quality`**）。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。"
       },
       "color": "#432",
       "bgcolor": "#653"
@@ -107,7 +107,7 @@
       ],
       "title": "Loader 1: fast (first pass)",
       "properties": {
-        "qf_layout": 6,
+        "qf_layout": 7,
         "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncKrea2Loader"
       },
@@ -116,6 +116,8 @@
         "krea2-turbo-int4",
         "auto",
         "off",
+        0.0,
+        0.0,
         false,
         false
       ]
@@ -190,29 +192,19 @@
     },
     {
       "id": 4,
-      "type": "VAELoader",
+      "type": "QuantFuncFastVAE",
       "pos": [
         0,
         930
       ],
       "size": [
-        270,
+        315,
         58
       ],
       "flags": {},
       "order": 3,
       "mode": 0,
-      "inputs": [
-        {
-          "localized_name": "vae_name",
-          "name": "vae_name",
-          "type": "COMBO",
-          "widget": {
-            "name": "vae_name"
-          },
-          "link": null
-        }
-      ],
+      "inputs": [],
       "outputs": [
         {
           "localized_name": "VAE",
@@ -224,7 +216,7 @@
         }
       ],
       "properties": {
-        "Node name for S&R": "VAELoader"
+        "Node name for S&R": "QuantFuncFastVAE"
       },
       "widgets_values": [
         "qwen_image_vae.safetensors"
@@ -521,7 +513,7 @@
       "type": "QuantFuncKrea2Loader",
       "pos": [
         0,
-        1058
+        1120
       ],
       "size": [
         271.2359375,
@@ -593,7 +585,7 @@
       ],
       "title": "Loader 2: quality (second pass)",
       "properties": {
-        "qf_layout": 6,
+        "qf_layout": 7,
         "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncKrea2Loader"
       },
@@ -602,6 +594,8 @@
         "krea2-turbo-int4",
         "auto",
         "off",
+        0.0,
+        0.0,
         true,
         false
       ]

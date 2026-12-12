@@ -1,0 +1,70 @@
+{
+  "family": "flux2",
+  "display": "FLUX.2 (Klein 4B/9B & Dev 32B)",
+  "notes": "FLUX.2 dual-stream and single-stream image generation and multi-reference editing DiT (Klein 4B/9B and Dev 32B, 128-channel 16x latent); ComfyUI owns text conditioning, Flux2 VAE decode, and sampling.",
+  "require_header_check": true,
+  "target_text_len": 512,
+  "default_guidance": 3.5,
+  "rope_scale_min": 0.001,
+  "rope_scale_max": 1000.0,
+  "all_tensor_hints": [
+    [
+      "double_stream_modulation_img.lin.",
+      "double_stream_modulation_img.linear."
+    ],
+    [
+      "double_stream_modulation_txt.lin.",
+      "double_stream_modulation_txt.linear."
+    ],
+    [
+      "single_stream_modulation.lin.",
+      "single_stream_modulation.linear."
+    ]
+  ],
+  "exclude_tensor_hints": [
+    "vector_in.",
+    ".img_mod.",
+    ".txt_mod.",
+    "single_blocks.0.modulation.",
+    ".norm1.linear.",
+    "single_transformer_blocks.0.norm.linear.",
+    "time_text_embed."
+  ],
+  "sampling_settings": {
+    "shift": 2.02
+  },
+  "file_hints": {
+    "transformer1": [
+      "*flux2*convrot*",
+      "*flux2*a8w4*",
+      "*flux2*mixed*",
+      "*flux2*quantfunc*",
+      "*flux2*nvfp4*",
+      "*flux-2*convrot*",
+      "*flux-2*a8w4*",
+      "*flux-2*mixed*",
+      "*flux-2*quantfunc*",
+      "*flux-2*nvfp4*",
+      "*flux_2*convrot*",
+      "*flux_2*a8w4*",
+      "*flux_2*mixed*",
+      "*flux_2*quantfunc*",
+      "*flux_2*nvfp4*"
+    ]
+  },
+  "exclude_file_hints": [
+    "*vae*",
+    "*text_encoder*",
+    "*clip*",
+    "*t5*",
+    "*mistral*",
+    "*qwen3*",
+    "*lora*",
+    "*flux1*",
+    "*flux-1*",
+    "*flux_1*",
+    "*flux3*",
+    "*flux-3*",
+    "*flux_3*"
+  ]
+}

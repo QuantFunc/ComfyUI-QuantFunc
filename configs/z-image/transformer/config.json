@@ -1,0 +1,36 @@
+{
+  "_class_name": "ZImageTransformer2DModel",
+  "image_model": "zimage",
+  "in_channels": 16,
+  "dim": 3840,
+  "n_layers": 30,
+  "n_refiner_layers": 2,
+  "n_heads": 30,
+  "n_kv_heads": 30,
+  "cap_feat_dim": 2560,
+  "t_embed_in_dim": 256,
+  "t_embed_mid_dim": 1024,
+  "patch_size": 2,
+  "all_patch_size": [
+    2
+  ],
+  "all_f_patch_size": [
+    1
+  ],
+  "ffn_dim_multiplier": 2.6666666666666665,
+  "norm_eps": 1e-05,
+  "qk_norm": true,
+  "axes_dims": [
+    32,
+    48,
+    48
+  ],
+  "axes_lens": [
+    1536,
+    512,
+    512
+  ],
+  "rope_theta": 256.0,
+  "t_scale": 1000.0,
+  "z_image_modulation": true
+}

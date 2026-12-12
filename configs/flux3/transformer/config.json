@@ -1,0 +1,27 @@
+{
+  "_class_name": "Flux3Transformer2DModel",
+  "image_model": "flux3",
+  "in_channels": 128,
+  "out_channels": 128,
+  "latent_channels": 128,
+  "patch_size": 1,
+  "hidden_size": 3072,
+  "num_heads": 24,
+  "head_dim": 128,
+  "depth": 5,
+  "depth_single_blocks": 28,
+  "context_in_dim": 20480,
+  "mlp_ratio": 3.0,
+  "axes_dim": [
+    32,
+    32,
+    32,
+    32
+  ],
+  "theta": 10000,
+  "image_rope_scale": 0.5,
+  "fused_qkv": false,
+  "flow_map": false,
+  "norm_eps": 1e-06,
+  "qk_norm_eps": 1e-06
+}

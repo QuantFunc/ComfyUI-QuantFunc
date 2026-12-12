@@ -1,0 +1,955 @@
+{
+  "last_node_id": 19,
+  "last_link_id": 19,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [
+        -440,
+        0
+      ],
+      "size": [
+        500,
+        480
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {},
+      "widgets_values": [
+        "## QuantFunc Ideogram 4.6 dev (Multi-Reference Edit / 12 步多图编辑)\n\n### Usage (English)\n- **Ideogram 4.6 dev ONLY** (rejects legacy Ideogram 4.0). **QuantFunc Ideogram 4.6 Loader** (`QuantFuncIdeogram46Loader`, `models/diffusion_models/ideogram_4.6_dev_int8_convrot.safetensors`) pairs with **QuantFunc Ideogram 4.6 Scheduler** (`QuantFuncIdeogram46Scheduler`) and **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`, `models/vae/flux2-vae.safetensors`).\n- Two `LoadImage -> VAEEncode -> ReferenceLatent` stages chain reference images into `BasicGuider` + `SamplerCustomAdvanced`.\n- Default settings: `1024x1024`, `12` steps, CFG-free (`BasicGuider`), `mu=1.25, std=2.25, alpha=0.25`, `res_multistep`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: 256-dim attention heads resolve `auto` to **`fp16`** automatically (or pick `int8`).\n- **`quality_enhance`**: ON (default) keeps highest edit and typography fidelity without reloading.\n- **`sparse_attn`**: keep `off` at 1K resolution.\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n- **Reference Speedup (`refs_speedup = true`):** Enabled by default on the loader to speed up multi-reference conditioning automatically. Set `refs_speedup = false` for full reference conditioning, or attach a downstream `QuantFuncConditionSelect` node for custom masks.\n\n---\n\n### 用法说明（中文）\n- **仅支持 Ideogram 4.6 dev**（不兼容旧版 Ideogram 4.0）。**QuantFunc Ideogram 4.6 Loader**（`QuantFuncIdeogram46Loader`，`ideogram_4.6_dev_int8_convrot.safetensors`）配合 `QuantFuncIdeogram46Scheduler` 与 **QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`，`flux2-vae.safetensors`）。\n- 两路 `LoadImage → VAEEncode → ReferenceLatent` 串联参考图送入 `BasicGuider`（12 步免 CFG）。\n- 默认参数：`1024x1024`、`12` 步、免 CFG、`mu=1.25, std=2.25, alpha=0.25`、`res_multistep`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：256 维注意力头下 `auto` 自动选用 **`fp16`**（亦可手动选择 **`int8`**）。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以获得最佳编辑画质，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。\n- **参考条件加速**（`refs_speedup = true`）：默认开启，自动对多图参考条件提速并保留主体细节；如需全量参考条件可设为 `false`，或串联 `QuantFuncConditionSelect` 自定义蒙版。"
+      ],
+      "widgets_values_named": {
+        "text": "## QuantFunc Ideogram 4.6 dev (Multi-Reference Edit / 12 步多图编辑)\n\n### Usage (English)\n- **Ideogram 4.6 dev ONLY** (rejects legacy Ideogram 4.0). **QuantFunc Ideogram 4.6 Loader** (`QuantFuncIdeogram46Loader`, `models/diffusion_models/ideogram_4.6_dev_int8_convrot.safetensors`) pairs with **QuantFunc Ideogram 4.6 Scheduler** (`QuantFuncIdeogram46Scheduler`) and **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`, `models/vae/flux2-vae.safetensors`).\n- Two `LoadImage -> VAEEncode -> ReferenceLatent` stages chain reference images into `BasicGuider` + `SamplerCustomAdvanced`.\n- Default settings: `1024x1024`, `12` steps, CFG-free (`BasicGuider`), `mu=1.25, std=2.25, alpha=0.25`, `res_multistep`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: 256-dim attention heads resolve `auto` to **`fp16`** automatically (or pick `int8`).\n- **`quality_enhance`**: ON (default) keeps highest edit and typography fidelity without reloading.\n- **`sparse_attn`**: keep `off` at 1K resolution.\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n- **Reference Speedup (`refs_speedup = true`):** Enabled by default on the loader to speed up multi-reference conditioning automatically. Set `refs_speedup = false` for full reference conditioning, or attach a downstream `QuantFuncConditionSelect` node for custom masks.\n\n---\n\n### 用法说明（中文）\n- **仅支持 Ideogram 4.6 dev**（不兼容旧版 Ideogram 4.0）。**QuantFunc Ideogram 4.6 Loader**（`QuantFuncIdeogram46Loader`，`ideogram_4.6_dev_int8_convrot.safetensors`）配合 `QuantFuncIdeogram46Scheduler` 与 **QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`，`flux2-vae.safetensors`）。\n- 两路 `LoadImage → VAEEncode → ReferenceLatent` 串联参考图送入 `BasicGuider`（12 步免 CFG）。\n- 默认参数：`1024x1024`、`12` 步、免 CFG、`mu=1.25, std=2.25, alpha=0.25`、`res_multistep`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：256 维注意力头下 `auto` 自动选用 **`fp16`**（亦可手动选择 **`int8`**）。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以获得最佳编辑画质，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。\n- **参考条件加速**（`refs_speedup = true`）：默认开启，自动对多图参考条件提速并保留主体细节；如需全量参考条件可设为 `false`，或串联 `QuantFuncConditionSelect` 自定义蒙版。"
+      }
+    },
+    {
+      "id": 2,
+      "type": "QuantFuncIdeogram46Loader",
+      "pos": [
+        120,
+        0
+      ],
+      "size": [
+        400,
+        290
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            10
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "qf_layout": 7,
+        "qf_sol_version": 3,
+        "Node name for S&R": "QuantFuncIdeogram46Loader"
+      },
+      "widgets_values": [
+        "ideogram_4.6_dev_int8_convrot.safetensors",
+        "ideogram-4.6-dev",
+        "auto",
+        "off",
+        0.0,
+        0.0,
+        true,
+        true,
+        false
+      ],
+      "widgets_values_named": {
+        "transformer": "ideogram_4.6_dev_int8_convrot.safetensors",
+        "model_config": "ideogram-4.6-dev",
+        "attention_backend": "auto",
+        "sparse_attn": "off",
+        "step_cache": 0.0,
+        "block_cache": 0.0,
+        "quality_enhance": true,
+        "refs_speedup": true,
+        "pinned_memory": false
+      }
+    },
+    {
+      "id": 3,
+      "type": "CLIPLoader",
+      "pos": [
+        120,
+        350
+      ],
+      "size": [
+        400,
+        110
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [
+            1
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPLoader"
+      },
+      "widgets_values": [
+        "qwen_3_vl_8b_fp8_scaled.safetensors",
+        "ideogram4",
+        "default"
+      ],
+      "widgets_values_named": {
+        "clip_name": "qwen_3_vl_8b_fp8_scaled.safetensors",
+        "type": "ideogram4",
+        "device": "default"
+      }
+    },
+    {
+      "id": 4,
+      "type": "QuantFuncFastVAE",
+      "pos": [
+        120,
+        520
+      ],
+      "size": [
+        400,
+        58
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            3,
+            5,
+            18
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "QuantFuncFastVAE"
+      },
+      "widgets_values": [
+        "flux2-vae.safetensors"
+      ],
+      "widgets_values_named": {
+        "vae_name": "flux2-vae.safetensors"
+      }
+    },
+    {
+      "id": 5,
+      "type": "LoadImage",
+      "pos": [
+        120,
+        690
+      ],
+      "size": [
+        300,
+        320
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            2
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": [],
+          "slot_index": 1
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage"
+      },
+      "widgets_values": [
+        "ref_subject.png",
+        "image"
+      ],
+      "widgets_values_named": {
+        "image": "ref_subject.png",
+        "upload": "image"
+      }
+    },
+    {
+      "id": 6,
+      "type": "LoadImage",
+      "pos": [
+        120,
+        1070
+      ],
+      "size": [
+        300,
+        320
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            4
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": [],
+          "slot_index": 1
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage"
+      },
+      "widgets_values": [
+        "ref_object.png",
+        "image"
+      ],
+      "widgets_values_named": {
+        "image": "ref_object.png",
+        "upload": "image"
+      }
+    },
+    {
+      "id": 7,
+      "type": "CLIPTextEncode",
+      "pos": [
+        580,
+        0
+      ],
+      "size": [
+        420,
+        170
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 1
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            6
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPTextEncode"
+      },
+      "title": "Positive Edit",
+      "widgets_values": [
+        "Combine the subject from the first reference image holding the coffee mug from the second reference image printed with STUDIO 46"
+      ],
+      "widgets_values_named": {
+        "text": "Combine the subject from the first reference image holding the coffee mug from the second reference image printed with STUDIO 46"
+      }
+    },
+    {
+      "id": 8,
+      "type": "VAEEncode",
+      "pos": [
+        580,
+        230
+      ],
+      "size": [
+        220,
+        60
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "pixels",
+          "type": "IMAGE",
+          "link": 2
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 3
+        }
+      ],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            7
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAEEncode"
+      },
+      "title": "Encode Ref 1",
+      "widgets_values": []
+    },
+    {
+      "id": 9,
+      "type": "VAEEncode",
+      "pos": [
+        580,
+        350
+      ],
+      "size": [
+        220,
+        60
+      ],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "pixels",
+          "type": "IMAGE",
+          "link": 4
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 5
+        }
+      ],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            9
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAEEncode"
+      },
+      "title": "Encode Ref 2",
+      "widgets_values": []
+    },
+    {
+      "id": 10,
+      "type": "ReferenceLatent",
+      "pos": [
+        860,
+        230
+      ],
+      "size": [
+        240,
+        70
+      ],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "conditioning",
+          "type": "CONDITIONING",
+          "link": 6
+        },
+        {
+          "name": "latent",
+          "type": "LATENT",
+          "link": 7,
+          "shape": 7
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            8
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "ReferenceLatent"
+      },
+      "title": "ReferenceLatent 1",
+      "widgets_values": []
+    },
+    {
+      "id": 11,
+      "type": "ReferenceLatent",
+      "pos": [
+        860,
+        360
+      ],
+      "size": [
+        240,
+        70
+      ],
+      "flags": {},
+      "order": 10,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "conditioning",
+          "type": "CONDITIONING",
+          "link": 8
+        },
+        {
+          "name": "latent",
+          "type": "LATENT",
+          "link": 9,
+          "shape": 7
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            11
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "ReferenceLatent"
+      },
+      "title": "ReferenceLatent 2",
+      "widgets_values": []
+    },
+    {
+      "id": 12,
+      "type": "EmptyFlux2LatentImage",
+      "pos": [
+        580,
+        480
+      ],
+      "size": [
+        240,
+        120
+      ],
+      "flags": {},
+      "order": 11,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            16
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "EmptyFlux2LatentImage"
+      },
+      "widgets_values": [
+        1024,
+        1024,
+        1
+      ],
+      "widgets_values_named": {
+        "width": 1024,
+        "height": 1024,
+        "batch_size": 1
+      }
+    },
+    {
+      "id": 13,
+      "type": "QuantFuncIdeogram46Scheduler",
+      "pos": [
+        580,
+        660
+      ],
+      "size": [
+        340,
+        200
+      ],
+      "flags": {},
+      "order": 12,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "sigmas",
+          "type": "SIGMAS",
+          "links": [
+            15
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "QuantFuncIdeogram46Scheduler"
+      },
+      "widgets_values": [
+        12,
+        1024,
+        1024,
+        1.25,
+        2.25,
+        0.25
+      ],
+      "widgets_values_named": {
+        "steps": 12,
+        "width": 1024,
+        "height": 1024,
+        "mu": 1.25,
+        "std": 2.25,
+        "alpha": 0.25
+      }
+    },
+    {
+      "id": 14,
+      "type": "RandomNoise",
+      "pos": [
+        1160,
+        0
+      ],
+      "size": [
+        280,
+        90
+      ],
+      "flags": {},
+      "order": 13,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "NOISE",
+          "type": "NOISE",
+          "links": [
+            12
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "RandomNoise"
+      },
+      "widgets_values": [
+        0,
+        "randomize"
+      ],
+      "widgets_values_named": {
+        "noise_seed": 0,
+        "control_after_generate": "randomize"
+      }
+    },
+    {
+      "id": 15,
+      "type": "BasicGuider",
+      "pos": [
+        1160,
+        150
+      ],
+      "size": [
+        280,
+        80
+      ],
+      "flags": {},
+      "order": 14,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 10
+        },
+        {
+          "name": "conditioning",
+          "type": "CONDITIONING",
+          "link": 11
+        }
+      ],
+      "outputs": [
+        {
+          "name": "GUIDER",
+          "type": "GUIDER",
+          "links": [
+            13
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "BasicGuider"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 16,
+      "type": "KSamplerSelect",
+      "pos": [
+        1160,
+        290
+      ],
+      "size": [
+        280,
+        70
+      ],
+      "flags": {},
+      "order": 15,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "SAMPLER",
+          "type": "SAMPLER",
+          "links": [
+            14
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "KSamplerSelect"
+      },
+      "widgets_values": [
+        "res_multistep"
+      ],
+      "widgets_values_named": {
+        "sampler_name": "res_multistep"
+      }
+    },
+    {
+      "id": 17,
+      "type": "SamplerCustomAdvanced",
+      "pos": [
+        1500,
+        0
+      ],
+      "size": [
+        280,
+        180
+      ],
+      "flags": {},
+      "order": 16,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "noise",
+          "type": "NOISE",
+          "link": 12
+        },
+        {
+          "name": "guider",
+          "type": "GUIDER",
+          "link": 13
+        },
+        {
+          "name": "sampler",
+          "type": "SAMPLER",
+          "link": 14
+        },
+        {
+          "name": "sigmas",
+          "type": "SIGMAS",
+          "link": 15
+        },
+        {
+          "name": "latent_image",
+          "type": "LATENT",
+          "link": 16
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output",
+          "type": "LATENT",
+          "links": [
+            17
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "denoised_output",
+          "type": "LATENT",
+          "links": [],
+          "slot_index": 1
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "SamplerCustomAdvanced"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 18,
+      "type": "VAEDecode",
+      "pos": [
+        1840,
+        0
+      ],
+      "size": [
+        220,
+        60
+      ],
+      "flags": {},
+      "order": 17,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 17
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 18
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            19
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAEDecode"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 19,
+      "type": "SaveImage",
+      "pos": [
+        2120,
+        0
+      ],
+      "size": [
+        480,
+        520
+      ],
+      "flags": {},
+      "order": 18,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 19
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveImage"
+      },
+      "widgets_values": [
+        "QuantFunc_Ideogram46_edit"
+      ],
+      "widgets_values_named": {
+        "filename_prefix": "QuantFunc_Ideogram46_edit"
+      }
+    }
+  ],
+  "links": [
+    [
+      1,
+      3,
+      0,
+      7,
+      0,
+      "CLIP"
+    ],
+    [
+      2,
+      5,
+      0,
+      8,
+      0,
+      "IMAGE"
+    ],
+    [
+      3,
+      4,
+      0,
+      8,
+      1,
+      "VAE"
+    ],
+    [
+      4,
+      6,
+      0,
+      9,
+      0,
+      "IMAGE"
+    ],
+    [
+      5,
+      4,
+      0,
+      9,
+      1,
+      "VAE"
+    ],
+    [
+      6,
+      7,
+      0,
+      10,
+      0,
+      "CONDITIONING"
+    ],
+    [
+      7,
+      8,
+      0,
+      10,
+      1,
+      "LATENT"
+    ],
+    [
+      8,
+      10,
+      0,
+      11,
+      0,
+      "CONDITIONING"
+    ],
+    [
+      9,
+      9,
+      0,
+      11,
+      1,
+      "LATENT"
+    ],
+    [
+      10,
+      2,
+      0,
+      15,
+      0,
+      "MODEL"
+    ],
+    [
+      11,
+      11,
+      0,
+      15,
+      1,
+      "CONDITIONING"
+    ],
+    [
+      12,
+      14,
+      0,
+      17,
+      0,
+      "NOISE"
+    ],
+    [
+      13,
+      15,
+      0,
+      17,
+      1,
+      "GUIDER"
+    ],
+    [
+      14,
+      16,
+      0,
+      17,
+      2,
+      "SAMPLER"
+    ],
+    [
+      15,
+      13,
+      0,
+      17,
+      3,
+      "SIGMAS"
+    ],
+    [
+      16,
+      12,
+      0,
+      17,
+      4,
+      "LATENT"
+    ],
+    [
+      17,
+      17,
+      0,
+      18,
+      0,
+      "LATENT"
+    ],
+    [
+      18,
+      4,
+      0,
+      18,
+      1,
+      "VAE"
+    ],
+    [
+      19,
+      18,
+      0,
+      19,
+      0,
+      "IMAGE"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.75,
+      "offset": [
+        0,
+        0
+      ]
+    }
+  },
+  "version": 0.4
+}

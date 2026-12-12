@@ -149,6 +149,7 @@ class QFH3Model(qfmp.QFAVSessionModel, comfy.model_base.MiniMaxH3):
 
     _TAG = "H3"
     _SUPPORTS_COND_SELECT = True
+    _SUPPORTS_AUDIO_COND_SELECT = True
     _COND_SELECT_VIDEO_SCHEDULE = True
     _NO_COND_HINT = "wire the H3 CLIP prompt."
     _SESSION_DIALS = QFSessionModelMixin._SESSION_DIALS + ("_audio_enhance",)
@@ -367,6 +368,7 @@ class QFH3Model(qfmp.QFAVSessionModel, comfy.model_base.MiniMaxH3):
         self._kf_keep = []
         conds = []
         visual_orig_latents = []
+        audio_orig_latents = []
         self._bound_av_counts = (len(pl.get("keyframes") or []), len(pl.get("refs") or []))
         for e in (pl.get("keyframes") or []):
             lat = e["latent"]
@@ -398,6 +400,8 @@ class QFH3Model(qfmp.QFAVSessionModel, comfy.model_base.MiniMaxH3):
                 c["latent_dtype"] = int(_qf_dtype(lat.dtype))
             if r.get("audio_latent") is not None:
                 alat = r["audio_latent"]
+                if r.get("kind") in ("audio", "video_audio"):
+                    audio_orig_latents.append(alat)
                 if not alat.is_cuda:
                     alat = alat.to(x_video.device)
                 alat = alat.contiguous()
@@ -428,6 +432,8 @@ class QFH3Model(qfmp.QFAVSessionModel, comfy.model_base.MiniMaxH3):
                 "lengths differ (%s != %s).", mn, mx,
             ),
             visual_orig_latents=visual_orig_latents,
+            audio_orig_latents=audio_orig_latents,
+            engine_supports_audio=qfe.engine_supports_audio_cond_select(self._qf.lib),
         )
         session = self._open_native_session(
             "H3",

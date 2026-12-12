@@ -8,12 +8,13 @@ the `cryptography` package is there; with the openssl CLI it is deleted right af
   stage   <out>/stage/version.json (the live version.json + a win32 "<version>" entry with "kernel_so": true),
           <out>/stage/<version>/verify.json ("win32": the SHA-256 of every staged file, cross-checked against the DLL
           builder's own verify.json when given), <out>/stage/<version>/windows/{sets.json, <set>/<file>}
-  A.      the plugin's OWN install_engine(). The ONLY deviation from production: _ENGINE_BASE_URL -> the local stage. The
-          install process trusts the throwaway CA through SSL_CERT_FILE — the plugin fetches with urllib's default context,
-          whose set_default_verify_paths() honours it; measured first, both ways (trusted with it, refused without).
-  B.      a NORMAL ComfyUI start on this plugin copy (no overrides: its startup installer talks to the real repo, which
-          publishes no Windows per-arch release yet, and leaves the staged install alone), the QI-2.1 t2i template's API
-          prompt (the frontend's own graphToPrompt output), the engine DLL the ComfyUI process loaded, the image.
+  A.      the plugin's OWN install_engine(0, base_url=base, allow_private_mirror=True). The ONLY deviation from production
+          is the local stage URL + allow_private_mirror=True for 127.0.0.1. The install process trusts the throwaway CA
+          through SSL_CERT_FILE — the plugin fetches with urllib's default context, whose set_default_verify_paths()
+          honours it; measured first, both ways (trusted with it, refused without).
+  B.      a NORMAL ComfyUI start on this plugin copy (no overrides: ComfyUI startup never contacts the network and loads
+          the staged install offline), the QI-2.1 t2i template's API prompt (the frontend's own graphToPrompt output),
+          the engine DLL the ComfyUI process loaded, the image.
 
 Run with that ComfyUI's python, from anywhere; the plugin is the folder this file sits in (a FRESH copy: `git archive`
 of the plugin commit into ComfyUI\\custom_nodes\\ComfyUI-QuantFunc, no local build lock, QF_NATIVE_SO_PATH unset):
@@ -251,11 +252,11 @@ if dry:   # no GPU / not Windows: stub what only the box can answer; the install
 print("platform row:", qfe._BIN_SUBDIR, qfe._engine_platform()["key"], "| driver CUDA", qfe._driver_cuda_major())
 major, sm = qfe.engine_choice(0)
 print(f"engine_choice(0): torch CUDA {major}, GPU SM {sm}")
-qfe._ENGINE_BASE_URL = base                      # the ONLY deviation from production: the local stage
-t0 = time.time(); m = qfe.install_engine(0)
+t0 = time.time(); m = qfe.install_engine(0, base_url=base, allow_private_mirror=True)
 print(f"install_engine: {time.time() - t0:.1f} s, status {qfe.engine_install_status()}")
 print("marker:", json.dumps(m, sort_keys=True))
-man = json.loads(qfe._engine_http_get(f"{base}/{m['version']}/verify.json"))["win32"]
+with qfe._private_mirror_scope(True):
+    man = json.loads(qfe._engine_http_get(f"{base}/{m['version']}/verify.json"))["win32"]
 pair_dir = os.path.join(qfe._engine_bin_dir(), f"{m['version']}-{m['set']}-cu{m['cuda']}")
 host_dll = os.path.join(pair_dir, m["host"])
 kern_dll = os.path.join(pair_dir, m["kernel"])
@@ -271,7 +272,7 @@ print("host PE imports:", qfe._pe_imports(host_dll), "forbidden CUDA:", qfe._hos
 print("kernel PE imports:", qfe._pe_imports(kern_dll), "CUDA major:", qfe._so_cuda_major(kern_dll))
 qfe.assert_toolchain_compatible(host_dll)
 print("FORK-2 guard: passed")
-t0 = time.time(); print(f"re-run: same marker {qfe.install_engine(0) == m} in {time.time() - t0:.1f} s")
+t0 = time.time(); print(f"re-run: same marker {qfe.install_engine(0, base_url=base, allow_private_mirror=True) == m} in {time.time() - t0:.1f} s")
 print("resolve_so_path:", qfe.resolve_so_path())
 '''
 

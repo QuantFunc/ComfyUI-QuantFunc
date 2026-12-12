@@ -22,6 +22,7 @@ from pathlib import Path
 import sys
 import types
 import unittest
+from unittest import mock
 
 import torch
 
@@ -1497,6 +1498,38 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
             m_over_crop.install_vae_provenance_hook(_VB)
             lat_mb = _VB(handles_tiling=True).encode_tiled(px11)
             self.assertEqual(int(m_over_crop.lookup_latent_provenance(lat_mb).shape[0]), 9)
+
+            # v0.0.27 Track D7: truncates_unaligned_video_frames=True truncates untiled video encode too,
+            # while handles_tiling=True without truncates_unaligned_video_frames still keeps full T=11.
+            class _FastTruncVidVAE(_FakeVideoVAE):
+                truncates_unaligned_video_frames = True
+
+            self.qfcs.install_vae_provenance_hook(_FastTruncVidVAE)
+            try:
+                lat_ft_untiled = _FastTruncVidVAE(handles_tiling=True).encode(px11)
+                self.assertEqual(int(self.qfcs.lookup_latent_provenance(lat_ft_untiled).shape[0]), 9)
+                lat_ft_tiled = _FastTruncVidVAE(handles_tiling=True).encode_tiled(px11)
+                self.assertEqual(int(self.qfcs.lookup_latent_provenance(lat_ft_tiled).shape[0]), 9)
+            finally:
+                self.qfcs.uninstall_vae_provenance_hook(_FastTruncVidVAE)
+
+            # v0.0.27: ref_patch_size=2 halves spatial token grid (8x8 latent -> 4x4 = 16 tokens)
+            px_img = _make_textured_rgb(1, 64, 64, seed=277)
+            ref_lat = torch.randn((1, 16, 8, 8))
+            self.qfcs.register_latent_provenance(ref_lat, px_img)
+            att_p2 = self.qfcs.CondSelectAttachment(
+                config=self.qfcs.ConditionSelectConfig(
+                    enabled=True, provider="native_mb", mode="priority", target_drop_ratio=0.5
+                ),
+                auto_bind=True,
+            )
+            plan_p2 = self.qfcs.build_step_ref_session_opts(
+                att_p2,
+                [ref_lat],
+                ref_patch_size=2,
+            )
+            self.assertIn("step_ref_keep_masks", plan_p2)
+            self.assertEqual(plan_p2["step_ref_keep_masks"][0]["orig_tokens"], 16)
         finally:
             self.qfcs.uninstall_vae_provenance_hook(_TiledVidVAE)
 
@@ -1555,7 +1588,7 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
             # Mutant A: emitting cond_select_schedule on 0-ref breaks legacy T2V
             m_cs_m10 = _exec_mutated_module(
                 ROOT / "qf_cond_select.py",
-                "    if not any_visual_masked and text_plan is None:\n"
+                "    if not any_visual_masked and not any_audio_masked and text_plan is None:\n"
                 "        return None, None",
                 "    if False:\n"
                 "        return None, None",
@@ -1587,6 +1620,90 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
             )
         finally:
             self.qfe.assert_engine_supports_cond_select = orig_assert
+
+    # ── U19 + M11: Low-ROI / all-kept auto_bind refs_speedup bypass ──────────────────────────────
+    def test_auto_bind_low_roi_and_all_kept_bypass_with_mutation(self):
+        att_auto = self.qfcs.build_loader_default_attachment(is_video_model=True, num_steps=4, last_sigma=0.0)
+        self.assertTrue(att_auto.auto_bind)
+        self.assertEqual(
+            self.qfcs.build_cond_select_schedule_dict(att_auto.config),
+            {"mode": "prefix_sparse_tail_full", "dense_tail_steps": 1},
+        )
+
+        # 1) Positive (all_kept): 0% dropped across all refs strips keep_mask_b64 & suppresses active schedule
+        lat_all = torch.randn((1, 24, 1, 4, 4))
+        self.qfcs.register_latent_provenance(lat_all, torch.rand((1, 64, 64, 3)))
+        conds_all = [{"kind": "image", "latent_dims": [1, 24, 1, 4, 4]}]
+        with mock.patch.object(
+            self.qfcs,
+            "_compute_entry_mask",
+            return_value=(torch.ones((1, 2, 2), dtype=torch.bool), None),
+        ):
+            tp_all, sched_all = self.qfcs.build_av_cond_select_plan(
+                att_auto, conds_all, patch_hw=(2, 2), visual_orig_latents=[lat_all]
+            )
+        self.assertIsNone(tp_all)
+        self.assertIsNone(sched_all)
+        self.assertNotIn("keep_mask_b64", conds_all[0])
+        self.assertFalse(self.qfe.options_use_cond_select({"av_conds": conds_all}))
+
+        # 2) Positive (low-ROI < 10% dropped): 1 of 20 tokens (5%) strips low-ROI keep_mask_b64 & suppresses schedule
+        lat_low = torch.randn((1, 24, 1, 8, 10))
+        self.qfcs.register_latent_provenance(lat_low, torch.rand((1, 128, 160, 3)))
+        conds_low = [{"kind": "image", "latent_dims": [1, 24, 1, 8, 10]}]
+        low_mask = torch.ones((1, 4, 5), dtype=torch.bool)
+        low_mask[0, 0, 0] = False  # 1/20 = 5% < 10%
+        with mock.patch.object(self.qfcs, "_compute_entry_mask", return_value=(low_mask, None)):
+            tp_low, sched_low = self.qfcs.build_av_cond_select_plan(
+                att_auto, conds_low, patch_hw=(2, 2), visual_orig_latents=[lat_low]
+            )
+        self.assertIsNone(tp_low)
+        self.assertIsNone(sched_low)
+        self.assertNotIn("keep_mask_b64", conds_low[0])
+        self.assertFalse(self.qfe.options_use_cond_select({"av_conds": conds_low}))
+
+        # 3) Boundary (exact 10% dropped): 2 of 20 tokens (10%) keeps mask and active schedule
+        conds_ok = [{"kind": "image", "latent_dims": [1, 24, 1, 8, 10]}]
+        ok_mask = torch.ones((1, 4, 5), dtype=torch.bool)
+        ok_mask[0, 0, 0] = False
+        ok_mask[0, 0, 1] = False  # 2/20 = 10% >= 10%
+        with mock.patch.object(self.qfcs, "_compute_entry_mask", return_value=(ok_mask, None)):
+            _, sched_ok = self.qfcs.build_av_cond_select_plan(
+                att_auto, conds_ok, patch_hw=(2, 2), visual_orig_latents=[lat_low]
+            )
+        self.assertIn("keep_mask_b64", conds_ok[0])
+        self.assertEqual(sched_ok, {"mode": "prefix_sparse_tail_full", "dense_tail_steps": 1})
+
+        # 4) Negative: explicit QuantFuncConditionSelect (auto_bind=False) is NEVER auto-bypassed even on 0% or 5% drop
+        att_explicit = self.qfcs.CondSelectAttachment(
+            config=att_auto.config,
+            reference_pixels=torch.rand((1, 128, 160, 3)),
+            auto_bind=False,
+        )
+        for test_mask in (torch.ones((1, 4, 5), dtype=torch.bool), low_mask):
+            conds_exp = [{"kind": "image", "latent_dims": [1, 24, 1, 8, 10]}]
+            with mock.patch.object(self.qfcs, "_compute_entry_mask", return_value=(test_mask, None)):
+                _, sched_exp = self.qfcs.build_av_cond_select_plan(att_explicit, conds_exp, patch_hw=(2, 2))
+            self.assertIn("keep_mask_b64", conds_exp[0])
+            self.assertEqual(sched_exp, {"mode": "prefix_sparse_tail_full", "dense_tail_steps": 1})
+
+        # 5) M11 mutation kill: disabling auto_bind low-ROI bypass erroneously emits cond_select_schedule on all_kept & 5% drop
+        m_cs_m11 = _exec_mutated_module(
+            ROOT / "qf_cond_select.py",
+            "    if attachment.auto_bind and text_plan is None and total_ref_tokens > 0:",
+            "    if False:",
+            pkg_name=self.pkg.__name__,
+            mod_name="qf_cond_select_m11",
+        )
+        att_m11 = m_cs_m11.build_loader_default_attachment(is_video_model=True, num_steps=4, last_sigma=0.0)
+        lat_m11 = torch.randn((1, 24, 1, 8, 10))
+        m_cs_m11.register_latent_provenance(lat_m11, torch.rand((1, 128, 160, 3)))
+        conds_m11 = [{"kind": "image", "latent_dims": [1, 24, 1, 8, 10]}]
+        with mock.patch.object(m_cs_m11, "_compute_entry_mask", return_value=(torch.ones((1, 4, 5), dtype=torch.bool), None)):
+            _, sched_m11 = m_cs_m11.build_av_cond_select_plan(
+                att_m11, conds_m11, patch_hw=(2, 2), visual_orig_latents=[lat_m11]
+            )
+        self.assertEqual(sched_m11, {"mode": "prefix_sparse_tail_full", "dense_tail_steps": 1})
 
 
 if __name__ == "__main__":

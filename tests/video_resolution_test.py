@@ -824,7 +824,7 @@ class H3LatentUpscaleTargetOverrideTest(unittest.TestCase):
         self.assertTrue(um_opts["tooltip"].strip())
         sh_typ, sh_opts = spec["optional"]["sharpness"]
         self.assertEqual(sh_typ, "INT")
-        self.assertEqual((sh_opts["default"], sh_opts["min"], sh_opts["max"], sh_opts["step"]), (3, 1, 6, 1))
+        self.assertEqual((sh_opts["default"], sh_opts["min"], sh_opts["max"], sh_opts["step"]), (1, 1, 6, 1))
         self.assertTrue(sh_opts["tooltip"].strip())
         self.assertIsInstance(cls.DESCRIPTION, str)
         self.assertTrue(cls.DESCRIPTION.strip())

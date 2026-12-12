@@ -23,6 +23,7 @@ except ImportError:
 import shutil
 import signal
 import stat
+import statistics
 import struct
 import sys
 import tempfile
@@ -48,12 +49,26 @@ DISK_SPACE_MARGIN_BYTES = 64 * 1024 * 1024
 STREAM_COPY_CHUNK_BYTES = 16 * 1024 * 1024
 VERIFY_BATCH_ROWS = 16
 SCALE_INV_MEDIAN_WARN_THRESHOLD = 10.0
+CONV_GAMMA_OUTLIER_MAX_ABS = 5.0
+CONV_GAMMA_OUTLIER_BORDER_MAX_ABS = 4.5
+CONV_GAMMA_OUTLIER_RATIO = 5.0
+CONV_GAMMA_SCALE_EPS = 1e-6
+MAX_NORM_GAMMA_BYTES = 256 * 1024
+_CONV_PREDECESSOR_GAMMA_SUFFIXES: tuple[tuple[str, str], ...] = (
+    (".residual.2", ".residual.0.gamma"),
+    (".residual.6", ".residual.3.gamma"),
+    (".conv1", ".norm1.gamma"),
+    (".conv2", ".norm2.gamma"),
+)
 
 CANONICAL_COMFY_QUANT_STR = (
     '{"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256}'
 )
 CANONICAL_COMFY_QUANT_BYTES = CANONICAL_COMFY_QUANT_STR.encode("utf-8")
 assert len(CANONICAL_COMFY_QUANT_BYTES) == 72
+
+CANONICAL_VAE_COMFY_QUANT_STR = '{"format": "int8_tensorwise", "convrot": false}'
+CANONICAL_VAE_COMFY_QUANT_BYTES = CANONICAL_VAE_COMFY_QUANT_STR.encode("utf-8")
 
 H4_ROWS: tuple[tuple[int, int, int, int], ...] = (
     (1, 1, 1, -1),
@@ -112,7 +127,17 @@ ALL_FAMILIES = (
     "minimax-h3-image",
     "qwenimage21",
     "moss-image",
+    "flux2",
+    "flux3",
+    "qwen-image",
+    "wan",
+    "ideogram46",
+    "zimage",
+    "fibo2",
     "h3-video-vae",
+    "flux2-vae",
+    "flux1-vae",
+    "wan-vae",
 )
 TRANSFORMER_FAMILIES = frozenset({
     "krea2",
@@ -121,6 +146,18 @@ TRANSFORMER_FAMILIES = frozenset({
     "minimax-h3-image",
     "qwenimage21",
     "moss-image",
+    "flux2",
+    "flux3",
+    "qwen-image",
+    "wan",
+    "ideogram46",
+    "zimage",
+    "fibo2",
+})
+CONV_VAE_FAMILIES = frozenset({
+    "flux2-vae",
+    "flux1-vae",
+    "wan-vae",
 })
 
 # Forbidden format / architecture signatures (aligned with qf_file_hints.py)
@@ -145,6 +182,45 @@ _LORA_KEY_SUBSTRS = (
     ".lokr_",
     ".oft_",
     ".boft_",
+)
+_UNCONDITIONAL_LEGACY_PREFIXES = (
+    "input_blocks.",
+    "middle_block.",
+    "output_blocks.",
+)
+_WAN21_EXCLUDED_HINTS = (
+    "img_emb.",
+    ".k_img.",
+    ".v_img.",
+    ".norm_k_img.",
+    "condition_embedder.image_embedder.",
+    ".attn2.add_k_proj.",
+    ".attn2.add_v_proj.",
+    ".attn2.norm_added_k.",
+    "vace_blocks.",
+    "vace_",
+    "control_adapter.",
+    "casual_audio_encoder.",
+    "audio_proj.",
+    "face_adapter.",
+    "patch_embedding_pose.",
+    "patch_embedding_mask.",
+    "patch_embedding_global.",
+    "lq_proj_in.",
+    "ref_conv.",
+)
+_WAN22_ALLOWED_HIDDEN_DIMS = frozenset({3072, 5120})
+_WAN22_DIM_ANCHOR_KEYS = (
+    "patch_embedding.weight",
+    "blocks.0.self_attn.q.weight",
+    "blocks.0.attn1.to_q.weight",
+)
+_UNSUPPORTED_VAE_HINTS = (
+    "per_channel_statistics.mean-of-means",
+    "decoder.conv_in.conv.weight",
+    "upsample_conv.",
+    "time_mix_weight",
+    ".time_mix_",
 )
 _LEGACY_KEY_SUBSTRS = (".txt_mlp.", ".to_add_out.", ".img_mod.", ".txt_mod.")
 _LEGACY_KEY_PREFIXES = (
@@ -252,12 +328,125 @@ FAMILY_SPECS: dict[str, dict[str, Any]] = {
             re.compile(r"^layers\.\d+\.proj\.(qkv|q|k|v|o|ffn_up_gate|ffn_down)$"),
         ),
     },
+    "flux2": {
+        "main": (
+            re.compile(r"^double_blocks\.\d+\.(img|txt)_(attn\.(qkv|proj)|mlp\.(0|2))$"),
+            re.compile(r"^single_blocks\.\d+\.(linear1|linear2)$"),
+            re.compile(
+                r"^transformer_blocks\.\d+\.("
+                r"attn\.(to_q|to_k|to_v|to_out\.0|to_out_0|add_q_proj|add_k_proj|add_v_proj|to_add_out)"
+                r"|ff(_context)?\.linear_(in|out))$"
+            ),
+            re.compile(r"^single_transformer_blocks\.\d+\.attn\.(to_qkv_mlp_proj|to_out|to_out\.0|to_out_0)$"),
+            re.compile(r"^(double_stream_modulation_(img|txt)|single_stream_modulation)\.(lin|linear)$"),
+        ),
+    },
+    "flux3": {
+        "main": (
+            re.compile(
+                r"^content_mode_blocks\.(image|image_cond)\.\d+\.("
+                r"qkv|q_proj|k_proj|v_proj|mlp_in|attn_out|mlp_out"
+                r"|attn\.(qkv|to_q|to_k|to_v|proj|to_out|to_out\.0|to_out_0)"
+                r"|mlp\.(0|2|linear_in|linear_out)|ff\.linear_(in|out))$"
+            ),
+            re.compile(
+                r"^txt_mode_blocks\.\d+\.("
+                r"qkv|q_proj|k_proj|v_proj|mlp_in|attn_out|mlp_out"
+                r"|attn\.(qkv|to_q|to_k|to_v|proj|to_out|to_out\.0|to_out_0)"
+                r"|mlp\.(0|2|linear_in|linear_out)|ff\.linear_(in|out))$"
+            ),
+            re.compile(
+                r"^single_blocks\.\d+\.("
+                r"qkv|q_proj|k_proj|v_proj|mlp_in|attn_out|mlp_out"
+                r"|linear1|linear2|attn\.(qkv|to_qkv_mlp_proj|proj|to_out|to_out\.0|to_out_0)"
+                r"|mlp\.(0|2|linear_in|linear_out))$"
+            ),
+            re.compile(
+                r"^single_transformer_blocks\.\d+\.("
+                r"attn\.(to_qkv_mlp_proj|to_out|to_out\.0|to_out_0)|ff\.linear_(in|out))$"
+            ),
+        ),
+    },
+    "qwen-image": {
+        "main": (
+            re.compile(
+                r"^transformer_blocks\.\d+\.("
+                r"attn\.(to_qkv|add_qkv_proj|to_q|to_k|to_v|to_out\.0|add_q_proj|add_k_proj|add_v_proj|to_add_out)"
+                r"|(img|txt)_mlp\.net\.(0\.proj|2))$"
+            ),
+        ),
+    },
+    "wan": {
+        "main": (
+            re.compile(
+                r"^blocks\.\d+\.("
+                r"(self_attn|cross_attn)\.(q|k|v|o)|ffn\.(0|2)"
+                r"|(attn1|attn2)\.(to_q|to_k|to_v|to_out\.0)|ffn\.net\.(0\.proj|2))$"
+            ),
+        ),
+    },
+    "ideogram46": {
+        "main": (
+            re.compile(
+                r"^(blocks|layers|transformer_blocks)\.\d+\.("
+                r"(attn|attention)\.(qkv|qkv_proj|to_qkv|to_q|to_k|to_v|o|out|out_proj|proj|to_out|to_out\.0)"
+                r"|(mlp|feed_forward|ff)\.(fc1|fc2|w1|w2|w3|w13|gate_proj|up_proj|down_proj|net\.0\.proj|net\.2))$"
+            ),
+        ),
+    },
+    "zimage": {
+        "main": (
+            re.compile(
+                r"^(layers|noise_refiner|context_refiner|siglip_refiner)\.\d+\.("
+                r"attention\.(qkv|to_q|to_k|to_v|out|to_out\.0)"
+                r"|feed_forward\.(w1|w2|w3|w13|net\.0\.proj|net\.2))$"
+            ),
+        ),
+    },
+    "fibo2": {
+        "main": (
+            re.compile(
+                r"^(layers|noise_refiner)\.\d+\.("
+                r"attention\.(qkv|to_q|to_k|to_v|out|to_out|to_out\.0)"
+                r"|cross_attention\.(to_q|to_k|to_v|to_kv|to_out|to_out\.0|out)"
+                r"|(feed_forward|ffn)\.(w1|w2|w3|w13))$"
+            ),
+            re.compile(
+                r"^perceiver\.(layers|blocks)\.\d+\.("
+                r"(cross_attention|self_attention)\.(to_q|to_k|to_v|to_kv|to_out|to_out\.0|out)"
+                r"|(ffn|feed_forward)\.(w1|w2|w3|w13))$"
+            ),
+        ),
+    },
     "h3-video-vae": {
         "main": (
             re.compile(
                 r"^(decoder\.|dwd_pixel_refiner\.|)(blocks|transformer_blocks)\.\d+\."
                 r"(attn\.(to_qkv|to_out)|ff\.(w1|w2))$"
             ),
+        ),
+    },
+    "flux2-vae": {
+        "main": (
+            re.compile(r"^(encoder|decoder)\.(up_blocks|down_blocks)\.\d+\.resnets\.\d+\.(conv1|conv2)$"),
+            re.compile(r"^(encoder|decoder)\.(up|down)\.\d+\.block\.\d+\.(conv1|conv2)$"),
+            re.compile(r"^(encoder|decoder)\.(mid_block\.resnets\.\d+\.(conv1|conv2)|mid\.block_\d+\.(conv1|conv2))$"),
+        ),
+    },
+    "flux1-vae": {
+        "main": (
+            re.compile(r"^(encoder|decoder)\.(up_blocks|down_blocks)\.\d+\.resnets\.\d+\.(conv1|conv2)$"),
+            re.compile(r"^(encoder|decoder)\.(up|down)\.\d+\.block\.\d+\.(conv1|conv2)$"),
+            re.compile(r"^(encoder|decoder)\.(mid_block\.resnets\.\d+\.(conv1|conv2)|mid\.block_\d+\.(conv1|conv2))$"),
+        ),
+    },
+    "wan-vae": {
+        "main": (
+            re.compile(
+                r"^(encoder|decoder)\.(middle\.\d+|upsamples\.\d+(\.upsamples\.\d+)?|downsamples\.\d+(\.downsamples\.\d+)?)\.residual\.(2|6)$"
+            ),
+            re.compile(r"^(encoder|decoder)\.(up_blocks|down_blocks)\.\d+\.resnets\.\d+\.(conv1|conv2)$"),
+            re.compile(r"^(encoder|decoder)\.mid_block\.resnets\.\d+\.(conv1|conv2)$"),
         ),
     },
 }
@@ -769,24 +958,20 @@ def _check_global_forbidden(
     if any(k.endswith(".weight_s_rel") for k in raw_keys):
         raise UnsupportedFormatError("A8W4 quantized checkpoint is not supported")
 
-    # Check legacy / non-QuantFunc architectures
-    if any(any(sub in k for sub in _LEGACY_KEY_SUBSTRS) for k in stripped_keys) or any(
-        any(k.startswith(pfx) for pfx in _LEGACY_KEY_PREFIXES) for k in stripped_keys
-    ):
+    # Check unconditional legacy UNet / Wan 2.1 / unsupported VAE architectures
+    if any(any(k.startswith(pfx) for pfx in _UNCONDITIONAL_LEGACY_PREFIXES) for k in stripped_keys):
         raise UnsupportedFormatError("legacy or non-QuantFunc model architecture detected")
+    if any(any(h in k for h in _WAN21_EXCLUDED_HINTS) for k in stripped_keys):
+        raise UnsupportedFormatError("legacy or unsupported Wan 2.1 / extension checkpoint architecture detected")
+    if any(any(h in k for h in _UNSUPPORTED_VAE_HINTS) for k in stripped_keys):
+        raise UnsupportedFormatError("unsupported VAE architecture (LTX/SeedVR2/SVD) is not supported")
 
-    # Check Audio VAE and convolutional VAE (never convertible; cannot be bypassed by --family)
+    # Check Audio VAE (never convertible; cannot be bypassed by --family)
     if "minimax_h3_audio_vae" in metadata or any(
         k in _AUDIO_VAE_EXACT or k.startswith(("pre_block.attn.zero_k_bias", "decoder.pre_block.attn.zero_k_bias"))
         for k in stripped_keys
     ):
-        raise UnsupportedFormatError("Audio VAE checkpoints are not supported for INT8 ConvRot conversion")
-    if any(k.startswith(_CONV_VAE_PREFIXES) for k in stripped_keys) or any(
-        k.startswith(_CONV_VAE_PREFIXES) for k in raw_keys
-    ):
-        raise UnsupportedFormatError(
-            "convolutional/non-ViT VAE checkpoints (up_blocks/down_blocks/decoder.mid) are not supported"
-        )
+        raise UnsupportedFormatError("Audio VAE checkpoints are not supported for INT8 conversion")
 
 
 # ---------------------------------------------------------------------------
@@ -794,7 +979,7 @@ def _check_global_forbidden(
 # ---------------------------------------------------------------------------
 
 def _detect_transformer_family_from_stripped(keys: set[str]) -> str | None:
-    """Mirror `qf_file_hints.detect_family_from_keys` exactly for the 6 Transformer families."""
+    """Mirror `qf_file_hints.detect_family_from_keys` across all 13 Transformer families."""
     if not keys:
         return None
 
@@ -807,7 +992,126 @@ def _detect_transformer_family_from_stripped(keys: set[str]) -> str | None:
     def has_substr(sub: str) -> bool:
         return any(sub in k for k in keys)
 
-    # 1. LTX-2.5
+    # Conditional FLUX.1 / Ideogram 4.0 / Lumina-2.0 rejections before matching
+    if has_prefix("input_proj.") and has_prefix("llm_cond_proj.") and not (
+        has_prefix("ref_latent_proj.") and has_prefix("reference_latent_indicator.")
+    ):
+        raise UnsupportedFormatError("unsupported Ideogram 4.0 checkpoint architecture detected")
+    if (
+        has_exact("dec_net.cond_embed.weight")
+        or has_exact("clip_text_pooled_proj.0.weight")
+        or has_substr("__ming_image__")
+    ):
+        raise UnsupportedFormatError("unsupported Lumina/PixelSpace/NewBie/MingImage checkpoint architecture detected")
+
+    # Qwen-Image family MUST run BEFORE the FLUX.1 `time_text_embed.` probe because
+    # real Diffusers Qwen-Image (60L) and Qwen-Image-2.1 checkpoints legitimately carry
+    # `time_text_embed.timestep_embedder.*` and `time_text_embed.addition_t_embedding.*`.
+    # Guard strictly against FLUX-exclusive keys so FLUX.1/2/3 & mixed FLUX layouts still
+    # route deterministically to the FLUX.1 fail-closed rejection and FLUX.2/3 probes.
+    has_flux_exclusive_block = (
+        has_prefix("double_blocks.")
+        or has_prefix("single_blocks.")
+        or has_prefix("single_transformer_blocks.")
+        or has_prefix("double_stream_modulation_img.")
+        or has_prefix("double_stream_modulation_txt.")
+        or has_prefix("single_stream_modulation.")
+        or has_prefix("content_mode_blocks.")
+        or has_prefix("vector_in.")
+        or has_substr(".norm1.linear.")
+    )
+    if not has_flux_exclusive_block:
+        if has_prefix("txt_in.text_norm.") and (
+            has_prefix("modulation.1.") or has_prefix("transformer_blocks.0.img_mlp.gate_up.")
+        ):
+            return "qwenimage21"
+        if (
+            has_prefix("img_in.")
+            and has_prefix("txt_norm.")
+            and has_prefix("txt_in.")
+            and (
+                has_substr(".img_mod.")
+                or has_substr(".txt_mod.")
+                or has_substr(".attn.add_q_proj.")
+                or has_prefix("transformer_blocks.0.img_mod.")
+            )
+            and not (has_prefix("txt_in.text_norm.") or has_prefix("modulation.1."))
+        ):
+            return "qwen-image"
+
+    has_flux2_anchors = (
+        (has_prefix("double_stream_modulation_img.lin.") or has_prefix("double_stream_modulation_img.linear."))
+        and (has_prefix("double_stream_modulation_txt.lin.") or has_prefix("double_stream_modulation_txt.linear."))
+        and (has_prefix("single_stream_modulation.lin.") or has_prefix("single_stream_modulation.linear."))
+    )
+    if (
+        has_prefix("vector_in.")
+        or has_prefix("single_blocks.0.modulation.")
+        or (has_prefix("double_blocks.") and (has_substr(".img_mod.") or has_substr(".txt_mod.")))
+        or has_prefix("transformer_blocks.0.norm1.linear.")
+        or has_prefix("single_transformer_blocks.0.norm.linear.")
+        or has_prefix("time_text_embed.")
+    ) and not has_flux2_anchors:
+        raise UnsupportedFormatError("legacy FLUX.1 or non-QuantFunc model architecture detected")
+
+    # Stage 1: v0.0.27 7 new Transformer families (strict priority)
+    if (
+        has_prefix("content_mode_blocks.image.0.")
+        and has_prefix("txt_mode_blocks.0.")
+        and has_prefix("single_stream_modulations.txt.")
+        and not has_prefix("double_stream_modulation_img.")
+    ):
+        return "flux3"
+
+    if has_flux2_anchors and not (
+        has_prefix("vector_in.")
+        or has_substr(".img_mod.")
+        or has_substr(".txt_mod.")
+        or has_prefix("single_blocks.0.modulation.")
+        or has_prefix("transformer_blocks.0.norm1.linear.")
+        or has_prefix("single_transformer_blocks.0.norm.linear.")
+        or has_prefix("time_text_embed.")
+    ):
+        return "flux2"
+
+    if (
+        has_exact("perceiver.latent_queries")
+        and (has_prefix("layers.0.attention.qkv.") or has_prefix("layers.0.attention.to_q."))
+        and has_prefix("final_layer.linear.")
+        and not (
+            has_prefix("cap_embedder.")
+            or has_exact("cap_pad_token")
+            or has_exact("x_pad_token")
+            or has_prefix("context_refiner.")
+            or has_prefix("shared_block_modulation.")
+            or has_prefix("video_head_modulation.")
+        )
+    ):
+        return "fibo2"
+
+    if (
+        has_exact("ref_latent_proj.weight")
+        and has_exact("reference_latent_indicator.weight")
+        and has_exact("embed_image_indicator.weight")
+        and has_exact("input_proj.weight")
+    ):
+        return "ideogram46"
+
+    if has_exact("cap_pad_token") and has_exact("x_pad_token"):
+        if (
+            has_prefix("noise_refiner.0.")
+            and has_prefix("context_refiner.0.")
+            and (has_prefix("layers.0.attention.qkv.") or has_prefix("layers.0.attention.to_q."))
+        ):
+            return "zimage"
+        raise UnsupportedFormatError("unsupported Lumina-2.0 / non-Z-Image checkpoint architecture detected")
+
+    if (has_exact("head.modulation") or has_exact("scale_shift_table")) and (
+        has_prefix("blocks.0.self_attn.") or has_prefix("blocks.0.attn1.")
+    ):
+        return "wan"
+
+    # Stage 2: Existing 6 Transformer families
     has_ltx_audio = (
         has_substr(".audio_attn1.")
         or has_substr(".audio_to_video_attn.")
@@ -820,7 +1124,6 @@ def _detect_transformer_family_from_stripped(keys: set[str]) -> str | None:
     if has_prefix("transformer_blocks.0.") and has_ltx_audio:
         return "ltx2"
 
-    # 2. MiniMax-H3 (AV vs Image-only)
     has_h3 = (
         has_exact("adaln_t_table")
         or has_prefix("token_refiner.")
@@ -842,13 +1145,11 @@ def _detect_transformer_family_from_stripped(keys: set[str]) -> str | None:
         )
         return "minimax-h3" if has_h3_audio else "minimax-h3-image"
 
-    # 3. MOSS-Image
     if has_exact("shared_block_modulation.weight") and (
         has_exact("video_head_modulation.weight") or has_prefix("layers.0.proj.ffn_up_gate.")
     ):
         return "moss-image"
 
-    # 4. Krea-2
     if (
         has_prefix("text_fusion.projector.")
         or has_prefix("text_fusion.layerwise_blocks.")
@@ -864,12 +1165,6 @@ def _detect_transformer_family_from_stripped(keys: set[str]) -> str | None:
         )
     ):
         return "krea2"
-
-    # 5. Qwen-Image-2.1
-    if has_prefix("txt_in.text_norm.") and (
-        has_prefix("modulation.1.") or has_prefix("transformer_blocks.0.img_mlp.gate_up.")
-    ):
-        return "qwenimage21"
 
     return None
 
@@ -914,12 +1209,62 @@ def match_quantizable_slot(family: str, normalized_slot: str) -> str | None:
     return None
 
 
+def _check_family_shape_guards(
+    family: str,
+    tensors: dict[str, TensorInfo] | None,
+    stripped_map: dict[str, tuple[str, str]] | None = None,
+) -> None:
+    """Enforce fail-closed geometry guards for Wan 2.2 hidden dim and 2D Conv-ResNet VAEs."""
+    if not tensors:
+        return
+    stripped_to_info: dict[str, TensorInfo] = {}
+    if stripped_map is not None:
+        for raw_k, info in tensors.items():
+            entry = stripped_map.get(raw_k)
+            stripped_to_info[entry[1] if entry is not None else _strip_outer_wrapper(raw_k)[1]] = info
+    else:
+        for raw_k, info in tensors.items():
+            stripped_to_info[_strip_outer_wrapper(raw_k)[1]] = info
+
+    if family == "wan":
+        for anchor_k in _WAN22_DIM_ANCHOR_KEYS:
+            info = stripped_to_info.get(anchor_k)
+            if info is not None and info.shape:
+                got_dim = int(info.shape[0])
+                if got_dim not in _WAN22_ALLOWED_HIDDEN_DIMS:
+                    raise UnsupportedFormatError(
+                        f"legacy or unsupported Wan geometry dim={got_dim} on {anchor_k!r} "
+                        f"(only Wan 2.2 hidden dims {sorted(_WAN22_ALLOWED_HIDDEN_DIMS)} are supported)"
+                    )
+                break
+
+    if family in ("flux2-vae", "flux1-vae"):
+        cin = stripped_to_info.get("decoder.conv_in.weight")
+        if cin is not None:
+            if len(cin.shape) != 4:
+                raise UnsupportedFormatError(
+                    f"unsupported tensor rank {len(cin.shape)} on 'decoder.conv_in.weight' "
+                    f"for family {family!r} (expected 4D; 5D HunyuanVideo VAE is not supported)"
+                )
+            if family == "flux1-vae" and int(cin.shape[1]) == 64:
+                raise UnsupportedFormatError(
+                    "unsupported 64ch 32x HunyuanVideo VAE checkpoint on 'decoder.conv_in.weight' "
+                    "for family 'flux1-vae'"
+                )
+
+
 def detect_family_and_style(
     stripped_keys: set[str],
     metadata: dict[str, str],
     explicit_family: str = "auto",
+    *,
+    tensors: dict[str, TensorInfo] | None = None,
+    stripped_map: dict[str, tuple[str, str]] | None = None,
 ) -> tuple[str, str]:
     """Identify target model family & key_style, applying fail-closed `--family` override rules."""
+    if explicit_family != "auto":
+        _check_family_shape_guards(explicit_family, tensors, stripped_map)
+
     detected = _detect_transformer_family_from_stripped(stripped_keys)
 
     if detected is None:
@@ -954,10 +1299,43 @@ def detect_family_and_style(
                     detected = "h3-video-vae"
                     break
 
+    if detected is None:
+        # 8. Conv-ResNet VAEs (require both decoder entry & exit/stage anchors so stray partial fragments stay rejected)
+        has_dec_io = "decoder.conv_in.weight" in stripped_keys and "decoder.conv_out.weight" in stripped_keys
+        if "bn.running_mean" in stripped_keys and "bn.running_var" in stripped_keys and has_dec_io:
+            detected = "flux2-vae"
+        elif (
+            "decoder.conv1.weight" in stripped_keys
+            and any(k.startswith(("decoder.upsamples.", "decoder.middle.")) for k in stripped_keys)
+        ) or (
+            has_dec_io
+            and any(k.startswith("decoder.up_blocks.") for k in stripped_keys)
+            and (
+                "decoder.up_blocks.0.resnets.0.norm1.gamma" in stripped_keys
+                or any(k.startswith("decoder.up_blocks.") and k.endswith(".gamma") for k in stripped_keys)
+                or any("time_conv" in k or "feat_cache" in k for k in stripped_keys)
+            )
+        ):
+            detected = "wan-vae"
+        elif has_dec_io and any(
+            k.startswith(("decoder.up.", "decoder.up_blocks.")) for k in stripped_keys
+        ):
+            detected = "flux1-vae"
+
+    if detected is None and explicit_family == "auto":
+        if any(any(sub in k for sub in _LEGACY_KEY_SUBSTRS) for k in stripped_keys) or any(
+            any(k.startswith(pfx) for pfx in _LEGACY_KEY_PREFIXES) for k in stripped_keys
+        ):
+            raise UnsupportedFormatError("legacy or non-QuantFunc model architecture detected")
+
     if explicit_family != "auto":
         if detected is not None and detected != explicit_family:
             raise UnsupportedFormatError(
                 f"explicit --family={explicit_family!r} conflicts with detected architecture {detected!r}"
+            )
+        if explicit_family == "h3-video-vae" and any(k.startswith(_CONV_VAE_PREFIXES) for k in stripped_keys):
+            raise UnsupportedFormatError(
+                "convolutional/non-ViT VAE checkpoints (up_blocks/down_blocks/decoder.mid) are not valid h3-video-vae"
             )
         if detected is None:
             # Transformer families MUST still match qf_file_hints.detect_family_from_keys
@@ -965,7 +1343,7 @@ def detect_family_and_style(
                 raise UnsupportedFormatError(
                     f"checkpoint keys do not satisfy required architecture signature for --family={explicit_family!r}"
                 )
-            # Non-transformer families (ltx2-connectors / h3-video-vae): check layout + >=1 slot
+            # Non-transformer families (ltx2-connectors / h3-video-vae / conv-vae): check layout + >=1 slot
             if explicit_family == "ltx2-connectors":
                 if any(k.startswith("transformer_blocks.0.") for k in stripped_keys):
                     raise UnsupportedFormatError(
@@ -984,10 +1362,15 @@ def detect_family_and_style(
                     f"no valid quantizable slot found for explicit --family={explicit_family!r}"
                 )
             detected = explicit_family
+    elif detected == "h3-video-vae" and any(k.startswith(_CONV_VAE_PREFIXES) for k in stripped_keys):
+        raise UnsupportedFormatError(
+            "convolutional/non-ViT VAE checkpoints (up_blocks/down_blocks/decoder.mid) are not valid h3-video-vae"
+        )
 
     if detected is None:
         raise UnsupportedFormatError("unrecognized or unsupported model architecture")
 
+    _check_family_shape_guards(detected, tensors, stripped_map)
     return detected, _infer_key_style(detected, stripped_keys)
 
 
@@ -1070,6 +1453,12 @@ def resolve_wrapper_plan(
                 frozenset(),
                 f"h3-video-vae ({key_style})",
             )
+    elif family in CONV_VAE_FAMILIES:
+        legal_keep, allowed_explicit, ctx = (
+            frozenset({""}),
+            frozenset(),
+            family,
+        )
     elif has_short_alias_conn:
         legal_keep, allowed_explicit, ctx = (
             frozenset({""}),
@@ -1122,6 +1511,7 @@ class SlotPlan:
     explicit_block_size: tuple[int, int] | None = None
     layer_explicit_block_size: bool = False
     note: str = ""
+    convrot: bool = True
 
 
 @dataclass
@@ -1222,7 +1612,74 @@ def _empty_counts(total_input: int = 0) -> dict[str, int]:
         "dense_passthrough": 0,
         "dropped_auxiliary_tensors": 0,
         "skipped_unaligned_k_slots": 0,
+        "skipped_outlier_gamma_slots": 0,
     }
+
+
+def _find_conv_predecessor_gamma_key(raw_slot: str, tensors: dict[str, TensorInfo]) -> str | None:
+    """Return the safetensors key for a convolutional slot's predecessor norm ``.gamma``, if present."""
+    for conv_sfx, gamma_sfx in _CONV_PREDECESSOR_GAMMA_SUFFIXES:
+        if raw_slot.endswith(conv_sfx):
+            cand = raw_slot[: -len(conv_sfx)] + gamma_sfx
+            if cand in tensors:
+                return cand
+    return None
+
+
+def _decode_norm_gamma_floats(raw: bytes, dtype: str, count: int) -> list[float]:
+    """Decode a tiny floating-point norm ``.gamma`` payload using stdlib ``struct`` only."""
+    if dtype == "F32":
+        return list(struct.unpack(f"<{count}f", raw))
+    if dtype == "F64":
+        return list(struct.unpack(f"<{count}d", raw))
+    if dtype == "F16":
+        return list(struct.unpack(f"<{count}e", raw))
+    if dtype == "BF16":
+        u16 = struct.unpack(f"<{count}H", raw)
+        return [struct.unpack("<f", struct.pack("<I", x << 16))[0] for x in u16]
+    raise DataIntegrityError(f"unsupported norm gamma dtype {dtype!r}")
+
+
+def _inspect_conv_predecessor_gamma_outlier(
+    fh: Any,
+    data_start: int,
+    file_size: int,
+    gamma_key: str,
+    g_info: TensorInfo,
+    c_in: int,
+) -> tuple[bool, float, float, float]:
+    """Inspect predecessor norm ``.gamma`` for channel outliers that blow up INT8 activations."""
+    if g_info.dtype not in FLOAT_DTYPES:
+        return False, 0.0, 0.0, 0.0
+    n_elems = math.prod(g_info.shape)
+    if (
+        n_elems <= 0
+        or n_elems != c_in
+        or sum(1 for d in g_info.shape if d > 1) > 1
+        or g_info.nbytes <= 0
+        or g_info.nbytes > MAX_NORM_GAMMA_BYTES
+    ):
+        return False, 0.0, 0.0, 0.0
+    if data_start + g_info.end > file_size:
+        raise DataIntegrityError(
+            f"norm gamma tensor {gamma_key!r} payload [{data_start + g_info.begin}, {data_start + g_info.end}) "
+            f"exceeds file size {file_size}"
+        )
+    fh.seek(data_start + g_info.begin)
+    raw = fh.read(g_info.nbytes)
+    if len(raw) != g_info.nbytes:
+        raise DataIntegrityError(f"truncated norm gamma payload for {gamma_key!r}")
+    vals = _decode_norm_gamma_floats(raw, g_info.dtype, n_elems)
+    abs_vals = [abs(x) for x in vals]
+    if not all(math.isfinite(x) for x in abs_vals):
+        return True, float("inf"), 0.0, float("inf")
+    max_abs = max(abs_vals)
+    med_abs = float(statistics.median(abs_vals))
+    ratio = max_abs / max(med_abs, CONV_GAMMA_SCALE_EPS)
+    is_outlier = max_abs > CONV_GAMMA_OUTLIER_MAX_ABS or (
+        max_abs > CONV_GAMMA_OUTLIER_BORDER_MAX_ABS and ratio > CONV_GAMMA_OUTLIER_RATIO
+    )
+    return is_outlier, max_abs, med_abs, ratio
 
 
 def _validate_scale_dtype(scale_info: TensorInfo, owner_name: str) -> None:
@@ -1461,101 +1918,153 @@ def _plan_weight_entries(
     counts: dict[str, int],
     warnings: list[str],
     re_quantized_layers: list[dict[str, str]],
+    in_fh: Any | None = None,
+    path: str = "",
+    data_start: int = 0,
+    file_size: int = 0,
 ) -> tuple[list[SlotPlan], list[DensePlan], int, bool]:
     """Plan all `.weight` tensors into quantizable SlotPlans or must-stay-dense DensePlans."""
     slots: list[SlotPlan] = []
     denses: list[DensePlan] = []
     dropped_aux = 0
     any_renamed = False
+    owned_fh: Any | None = None
+    eff_file_size = file_size
 
-    for wk in weight_keys:
-        w_info = tensors[wk]
-        raw_slot = wk[:-len(".weight")]
-        _pfx, stripped_wk = stripped_map[wk]
-        stripped_slot = stripped_wk[:-len(".weight")]
-        norm_slot = _normalize_stripped_key(stripped_slot, rename_h3_tb)
-        out_slot = out_wrapper + norm_slot
-        if wk != out_slot + ".weight":
-            any_renamed = True
+    try:
+        for wk in weight_keys:
+            w_info = tensors[wk]
+            raw_slot = wk[:-len(".weight")]
+            _pfx, stripped_wk = stripped_map[wk]
+            stripped_slot = stripped_wk[:-len(".weight")]
+            norm_slot = _normalize_stripped_key(stripped_slot, rename_h3_tb)
+            out_slot = out_wrapper + norm_slot
+            if wk != out_slot + ".weight":
+                any_renamed = True
 
-        found_scales = [(sfx, raw_slot + sfx) for sfx in SCALE_SUFFIXES if (raw_slot + sfx) in tensors]
-        if len(found_scales) > 1:
-            raise DataIntegrityError(
-                f"ambiguous multiple scale tensors for layer {raw_slot!r}: {[sk for _, sk in found_scales]}"
-            )
-        scale_suffix, scale_key = found_scales[0] if found_scales else (None, None)
-        scale_info = tensors[scale_key] if scale_key is not None else None
-        if scale_info is not None:
-            _validate_scale_dtype(scale_info, wk)
-
-        cq_key = raw_slot + ".comfy_quant"
-        cq_info = tensors.get(cq_key)
-        aux_keys = [raw_slot + sfx for sfx in DROP_AUX_SUFFIXES if (raw_slot + sfx) in tensors]
-        layer_aux_total = (1 if scale_info is not None else 0) + (1 if cq_info is not None else 0) + len(aux_keys)
-
-        consumed_keys.add(wk)
-        if scale_key is not None:
-            consumed_keys.add(scale_key)
-        if cq_info is not None:
-            consumed_keys.add(cq_key)
-        consumed_keys.update(aux_keys)
-
-        desc, _from_cq = _lookup_layer_descriptor(raw_slot, stripped_slot, norm_slot, cq_descs, qmeta_layers)
-        if w_info.dtype == "I8":
-            eff_convrot, eff_gs = _resolve_int8_weight_convrot(
-                wk, scale_info, desc, assume_unrotated=assume_unrotated,
-                assume_rotated_gs256=assume_rotated_gs256, detected_formats=detected_formats,
-            )
-        else:
-            eff_convrot, eff_gs = False, None
-
-        slot_kind = match_quantizable_slot(family, norm_slot)
-        is_target_slot = (slot_kind == "main") or (
-            slot_kind == "refiner" and (quantize_refiner or w_info.dtype == "I8")
-        )
-        if is_target_slot:
-            if len(w_info.shape) != 2:
-                raise DataIntegrityError(f"quantizable slot {wk!r} must be 2D, got shape {w_info.shape}")
-            n_out, k_in = w_info.shape
-            if n_out <= 0 or k_in <= 0:
-                raise DataIntegrityError(f"quantizable slot {wk!r} has non-positive dimensions {w_info.shape}")
-            if w_info.dtype == "I8" and eff_convrot:
-                assert eff_gs is not None
-                if eff_gs > k_in or k_in % eff_gs != 0 or k_in % CONVROT_GROUPSIZE != 0:
-                    raise DataIntegrityError(
-                        f"convrot INT8 slot {wk!r} has incompatible geometry K={k_in} for convrot_groupsize={eff_gs}"
-                    )
-            if k_in % CONVROT_GROUPSIZE != 0:
-                if strict_slots:
-                    raise DataIntegrityError(
-                        f"whitelist slot {wk!r} has K={k_in} not divisible by {CONVROT_GROUPSIZE} (--strict-slots)"
-                    )
-                counts["skipped_unaligned_k_slots"] += 1
-                warnings.append(
-                    f"keeping whitelist slot {wk!r} dense because K={k_in} is not divisible by {CONVROT_GROUPSIZE}"
+            found_scales = [(sfx, raw_slot + sfx) for sfx in SCALE_SUFFIXES if (raw_slot + sfx) in tensors]
+            if len(found_scales) > 1:
+                raise DataIntegrityError(
+                    f"ambiguous multiple scale tensors for layer {raw_slot!r}: {[sk for _, sk in found_scales]}"
                 )
-                is_target_slot = False
+            scale_suffix, scale_key = found_scales[0] if found_scales else (None, None)
+            scale_info = tensors[scale_key] if scale_key is not None else None
+            if scale_info is not None:
+                _validate_scale_dtype(scale_info, wk)
 
-        if is_target_slot:
-            sp, dropped = _plan_slot_weight(
-                wk, raw_slot, out_slot, w_info, scale_info, scale_suffix, cq_key, cq_info,
-                aux_keys, layer_aux_total, desc, cq_payloads,
-                eff_convrot=eff_convrot, eff_gs=eff_gs, scale_semantics=scale_semantics,
-                global_block_size=global_block_size, detected_formats=detected_formats,
-                counts=counts, warnings=warnings, re_quantized_layers=re_quantized_layers,
+            cq_key = raw_slot + ".comfy_quant"
+            cq_info = tensors.get(cq_key)
+            aux_keys = [raw_slot + sfx for sfx in DROP_AUX_SUFFIXES if (raw_slot + sfx) in tensors]
+            layer_aux_total = (1 if scale_info is not None else 0) + (1 if cq_info is not None else 0) + len(aux_keys)
+
+            consumed_keys.add(wk)
+            if scale_key is not None:
+                consumed_keys.add(scale_key)
+            if cq_info is not None:
+                consumed_keys.add(cq_key)
+            consumed_keys.update(aux_keys)
+
+            desc, _from_cq = _lookup_layer_descriptor(raw_slot, stripped_slot, norm_slot, cq_descs, qmeta_layers)
+            if w_info.dtype == "I8":
+                eff_convrot, eff_gs = _resolve_int8_weight_convrot(
+                    wk, scale_info, desc, assume_unrotated=assume_unrotated,
+                    assume_rotated_gs256=assume_rotated_gs256, detected_formats=detected_formats,
+                )
+            else:
+                eff_convrot, eff_gs = False, None
+
+            slot_kind = match_quantizable_slot(family, norm_slot)
+            is_conv_vae = family in CONV_VAE_FAMILIES
+            is_target_slot = (slot_kind == "main") or (
+                slot_kind == "refiner" and (quantize_refiner or w_info.dtype == "I8")
             )
-            slots.append(sp)
-            dropped_aux += dropped
-        else:
-            dropped_aux += layer_aux_total
-            denses.append(
-                _plan_dense_weight(
-                    wk, out_slot + ".weight", w_info, scale_info, scale_suffix, cq_info, desc,
-                    eff_convrot=eff_convrot, eff_gs=eff_gs, target_dense_dtype=target_dense_dtype,
+            if is_target_slot:
+                if is_conv_vae:
+                    if len(w_info.shape) not in (4, 5):
+                        raise DataIntegrityError(
+                            f"quantizable VAE conv slot {wk!r} must be 4D or 5D, got shape {w_info.shape}"
+                        )
+                    if any(d <= 0 for d in w_info.shape):
+                        raise DataIntegrityError(
+                            f"quantizable VAE conv slot {wk!r} has non-positive dimensions {w_info.shape}"
+                        )
+                    if w_info.dtype not in FLOAT_DTYPES:
+                        raise UnsupportedFormatError(
+                            f"VAE conv slot {wk!r} with dtype {w_info.dtype!r} is not supported (expected float)"
+                        )
+                    c_in = int(w_info.shape[1])
+                    gamma_key = _find_conv_predecessor_gamma_key(raw_slot, tensors)
+                    if gamma_key is not None:
+                        gamma_fh = in_fh
+                        if gamma_fh is None:
+                            if owned_fh is None and path and os.path.isfile(path):
+                                owned_fh, owned_st = open_regular_file_nonblock(path)
+                                eff_file_size = max(eff_file_size, owned_st.st_size)
+                            gamma_fh = owned_fh
+                        if gamma_fh is not None:
+                            is_outlier, max_abs, med_abs, ratio = _inspect_conv_predecessor_gamma_outlier(
+                                gamma_fh,
+                                data_start,
+                                eff_file_size,
+                                gamma_key,
+                                tensors[gamma_key],
+                                c_in,
+                            )
+                            if is_outlier:
+                                counts["skipped_outlier_gamma_slots"] += 1
+                                warnings.append(
+                                    f"keeping whitelist conv slot {wk!r} dense due to predecessor norm gamma outlier "
+                                    f"({gamma_key!r}: max_abs={max_abs:.4f}, med_abs={med_abs:.4f}, ratio={ratio:.2f})"
+                                )
+                                is_target_slot = False
+                else:
+                    if len(w_info.shape) != 2:
+                        raise DataIntegrityError(f"quantizable slot {wk!r} must be 2D, got shape {w_info.shape}")
+                    n_out, k_in = w_info.shape
+                    if n_out <= 0 or k_in <= 0:
+                        raise DataIntegrityError(f"quantizable slot {wk!r} has non-positive dimensions {w_info.shape}")
+                    if w_info.dtype == "I8" and eff_convrot:
+                        assert eff_gs is not None
+                        if eff_gs > k_in or k_in % eff_gs != 0 or k_in % CONVROT_GROUPSIZE != 0:
+                            raise DataIntegrityError(
+                                f"convrot INT8 slot {wk!r} has incompatible geometry K={k_in} for convrot_groupsize={eff_gs}"
+                            )
+                    if k_in % CONVROT_GROUPSIZE != 0:
+                        if strict_slots:
+                            raise DataIntegrityError(
+                                f"whitelist slot {wk!r} has K={k_in} not divisible by {CONVROT_GROUPSIZE} (--strict-slots)"
+                            )
+                        counts["skipped_unaligned_k_slots"] += 1
+                        warnings.append(
+                            f"keeping whitelist slot {wk!r} dense because K={k_in} is not divisible by {CONVROT_GROUPSIZE}"
+                        )
+                        is_target_slot = False
+
+            if is_target_slot:
+                sp, dropped = _plan_slot_weight(
+                    wk, raw_slot, out_slot, w_info, scale_info, scale_suffix, cq_key, cq_info,
+                    aux_keys, layer_aux_total, desc, cq_payloads,
+                    eff_convrot=eff_convrot, eff_gs=eff_gs, scale_semantics=scale_semantics,
                     global_block_size=global_block_size, detected_formats=detected_formats,
-                    counts=counts, warnings=warnings,
+                    counts=counts, warnings=warnings, re_quantized_layers=re_quantized_layers,
                 )
-            )
+                if is_conv_vae:
+                    sp.convrot = False
+                slots.append(sp)
+                dropped_aux += dropped
+            else:
+                dropped_aux += layer_aux_total
+                denses.append(
+                    _plan_dense_weight(
+                        wk, out_slot + ".weight", w_info, scale_info, scale_suffix, cq_info, desc,
+                        eff_convrot=eff_convrot, eff_gs=eff_gs, target_dense_dtype=target_dense_dtype,
+                        global_block_size=global_block_size, detected_formats=detected_formats,
+                        counts=counts, warnings=warnings,
+                    )
+                )
+    finally:
+        if owned_fh is not None:
+            owned_fh.close()
 
     return slots, denses, dropped_aux, any_renamed
 
@@ -1672,11 +2181,18 @@ def _finalize_output_header_plan(
 
     cursor = 0
     for sp in slots:
-        n_out, k_in = sp.weight_info.shape
+        w_shape = sp.weight_info.shape
+        n_out = w_shape[0]
+        if sp.convrot:
+            scale_shape: tuple[int, ...] = (n_out, 1)
+            cq_bytes_len = len(CANONICAL_COMFY_QUANT_BYTES)
+        else:
+            scale_shape = (n_out,)
+            cq_bytes_len = len(CANONICAL_VAE_COMFY_QUANT_BYTES)
         for name, dt, shp in (
-            (sp.out_slot + ".weight", "I8", (n_out, k_in)),
-            (sp.out_slot + ".weight_scale", "F32", (n_out, 1)),
-            (sp.out_slot + ".comfy_quant", "U8", (len(CANONICAL_COMFY_QUANT_BYTES),)),
+            (sp.out_slot + ".weight", "I8", w_shape),
+            (sp.out_slot + ".weight_scale", "F32", scale_shape),
+            (sp.out_slot + ".comfy_quant", "U8", (cq_bytes_len,)),
         ):
             nb = math.prod(shp) * DTYPE_NBYTES[dt]
             entry = OutputTensorEntry(name=name, dtype=dt, shape=shp, begin=cursor, end=cursor + nb)
@@ -1772,6 +2288,7 @@ def build_conversion_plan(
     assume_rotated_gs256: bool = False,
     quantize_refiner: bool = False,
     strict_slots: bool = False,
+    in_fh: Any | None = None,
 ) -> ConversionPlan:
     """Build complete deterministic conversion plan and precompute output byte offsets."""
     if assume_unrotated and assume_rotated_gs256:
@@ -1790,7 +2307,13 @@ def build_conversion_plan(
             raise DataIntegrityError(f"orphaned .comfy_quant tensor {cq_key!r} lacks sibling .weight")
         cq_descs[cq_key] = _parse_quant_descriptor(cq_obj, cq_key)
 
-    family, key_style = detect_family_and_style(stripped_keys, metadata, explicit_family=family_arg)
+    family, key_style = detect_family_and_style(
+        stripped_keys,
+        metadata,
+        explicit_family=family_arg,
+        tensors=tensors,
+        stripped_map=stripped_map,
+    )
     input_wrappers, out_wrapper, rename_h3_tb, warnings = resolve_wrapper_plan(
         family, key_style, raw_keys, wrapper_arg
     )
@@ -1843,6 +2366,10 @@ def build_conversion_plan(
         counts=counts,
         warnings=warnings,
         re_quantized_layers=re_quantized_layers,
+        in_fh=in_fh,
+        path=path,
+        data_start=data_start,
+        file_size=file_size,
     )
     nonweight_denses, dropped_nw, renamed_nw = _plan_nonweight_entries(
         raw_keys,
@@ -2449,6 +2976,27 @@ def _write_slot(
     warnings_out: list[str],
 ) -> None:
     torch = _require_torch()
+    if not sp.convrot:
+        # 4D/5D per-output-channel symmetric INT8 quantization (convrot=false) for Conv-ResNet VAEs
+        orig_shape = sp.weight_info.shape
+        n_out = orig_shape[0]
+        raw_t = _read_full_tensor(in_fh, data_start, sp.weight_info)
+        w_f32 = raw_t.to(device=device, dtype=torch.float32)
+        if not torch.isfinite(w_f32).all():
+            raise DataIntegrityError(f"non-finite values in VAE conv weight {sp.weight_info.name!r}")
+        w_flat = w_f32.reshape(n_out, -1)
+        absmax = w_flat.abs().max(dim=1).values
+        scale_1d = (absmax / 127.0).clamp(min=MIN_SCALE_CLAMP)
+        q_flat = (w_flat / scale_1d.unsqueeze(1)).round().clamp(-127.0, 127.0).to(torch.int8)
+        q_out = q_flat.reshape(orig_shape).detach().cpu()
+        s_out = scale_1d.to(torch.float32).detach().cpu()
+        if s_out.shape != (n_out,) or not ((s_out > 0.0).all() and torch.isfinite(s_out).all()):
+            raise DataIntegrityError(f"invalid output VAE weight_scale on {sp.out_slot!r}")
+        out_fh.write(tensor_to_bytes(q_out))
+        out_fh.write(tensor_to_bytes(s_out))
+        out_fh.write(CANONICAL_VAE_COMFY_QUANT_BYTES)
+        return
+
     n_out, k_in = sp.weight_info.shape
 
     if sp.action in {"canonical_passthrough", "mode_b_lossless"}:
@@ -2605,6 +3153,8 @@ def _write_dense(
                 )
                 if s_eff.numel() == 1:
                     w_f32 = w_f32 * s_eff.reshape(()).to(device=device)
+                elif len(shape) >= 2 and tuple(s_eff.shape) == (shape[0],):
+                    w_f32 = w_f32 * s_eff.reshape((-1,) + (1,) * (len(shape) - 1)).to(device=device)
                 elif tuple(s_eff.shape) == shape:
                     w_f32 = w_f32 * s_eff.to(device=device)
                 else:
@@ -2642,6 +3192,8 @@ def _write_dense(
             w_f32 = raw_t.to(device=device, dtype=torch.float32)
             if s_eff.numel() == 1:
                 w_f32 = w_f32 * s_eff.reshape(()).to(device=device)
+            elif len(shape) >= 2 and tuple(s_eff.shape) == (shape[0],):
+                w_f32 = w_f32 * s_eff.reshape((-1,) + (1,) * (len(shape) - 1)).to(device=device)
             elif tuple(s_eff.shape) == shape:
                 w_f32 = w_f32 * s_eff.to(device=device)
             else:
@@ -2685,25 +3237,40 @@ def self_check_output_header(out_path: str, expected_family: str) -> None:
             raise DataIntegrityError("self-check failed: output contains 0 quantized slots")
 
         scale_infos: list[TensorInfo] = []
+        is_conv_vae = expected_family in CONV_VAE_FAMILIES
+        want_cq = CANONICAL_VAE_COMFY_QUANT_BYTES if is_conv_vae else CANONICAL_COMFY_QUANT_BYTES
         for cq_key, (raw_cq, _obj) in cq_payloads.items():
-            if raw_cq != CANONICAL_COMFY_QUANT_BYTES:
+            if raw_cq != want_cq:
                 raise DataIntegrityError(
                     f"self-check failed: non-canonical .comfy_quant bytes on {cq_key!r}"
                 )
             slot = cq_key[:-len(".comfy_quant")]
             w_info = tensors.get(slot + ".weight")
             ws_info = tensors.get(slot + ".weight_scale")
-            if w_info is None or w_info.dtype != "I8" or len(w_info.shape) != 2:
-                raise DataIntegrityError(f"self-check failed: invalid quantized .weight for {slot!r}")
-            n_out, k_in = w_info.shape
-            if n_out <= 0 or k_in <= 0 or k_in % CONVROT_GROUPSIZE != 0:
-                raise DataIntegrityError(
-                    f"self-check failed: invalid quantized shape {w_info.shape} for {slot!r}"
-                )
-            if ws_info is None or ws_info.dtype != "F32" or ws_info.shape != (n_out, 1):
-                raise DataIntegrityError(
-                    f"self-check failed: invalid .weight_scale metadata for {slot!r}"
-                )
+            if is_conv_vae:
+                if w_info is None or w_info.dtype != "I8" or len(w_info.shape) not in (4, 5):
+                    raise DataIntegrityError(f"self-check failed: invalid quantized VAE .weight for {slot!r}")
+                n_out = w_info.shape[0]
+                if any(d <= 0 for d in w_info.shape):
+                    raise DataIntegrityError(
+                        f"self-check failed: invalid quantized VAE shape {w_info.shape} for {slot!r}"
+                    )
+                if ws_info is None or ws_info.dtype != "F32" or ws_info.shape != (n_out,):
+                    raise DataIntegrityError(
+                        f"self-check failed: invalid VAE .weight_scale metadata for {slot!r}"
+                    )
+            else:
+                if w_info is None or w_info.dtype != "I8" or len(w_info.shape) != 2:
+                    raise DataIntegrityError(f"self-check failed: invalid quantized .weight for {slot!r}")
+                n_out, k_in = w_info.shape
+                if n_out <= 0 or k_in <= 0 or k_in % CONVROT_GROUPSIZE != 0:
+                    raise DataIntegrityError(
+                        f"self-check failed: invalid quantized shape {w_info.shape} for {slot!r}"
+                    )
+                if ws_info is None or ws_info.dtype != "F32" or ws_info.shape != (n_out, 1):
+                    raise DataIntegrityError(
+                        f"self-check failed: invalid .weight_scale metadata for {slot!r}"
+                    )
             scale_infos.append(ws_info)
 
         # Verify every output .weight_scale element is strictly positive and finite (> 0.0)
@@ -2795,6 +3362,47 @@ def verify_converted_checkpoint(
         h256 = build_convrot_basis(CONVROT_GROUPSIZE, device=device)
 
         for sp in sampled:
+            if not sp.convrot:
+                orig_shape = sp.weight_info.shape
+                n_out = orig_shape[0]
+                k_flat = math.prod(orig_shape[1:])
+                w_out_info = out_tensors[sp.out_slot + ".weight"]
+                s_out_info = out_tensors[sp.out_slot + ".weight_scale"]
+                s_out_cpu = _read_full_tensor(out_fh, out_data_start, s_out_info)
+                if s_out_cpu.dtype != torch.float32 or s_out_cpu.shape != (n_out,):
+                    raise DataIntegrityError(f"--verify failed: bad VAE weight_scale shape/dtype on {sp.out_slot!r}")
+                if not (torch.isfinite(s_out_cpu).all() and (s_out_cpu > 0.0).all()):
+                    raise DataIntegrityError(f"--verify failed: non-positive/non-finite scale on {sp.out_slot!r}")
+                w_out_full = _read_full_tensor(out_fh, out_data_start, w_out_info)
+                if int(w_out_full.min().item()) < -127 or int(w_out_full.max().item()) > 127:
+                    raise DataIntegrityError(
+                        f"--verify failed: quantized VAE weights out of [-127, 127] on {sp.out_slot!r}"
+                    )
+                w_src_full = _read_full_tensor(in_fh, plan.data_start, sp.weight_info).to(
+                    device=device, dtype=torch.float32
+                ).reshape(n_out, k_flat)
+                w_deq = w_out_full.to(device=device, dtype=torch.float32).reshape(n_out, k_flat) * s_out_cpu.to(
+                    device=device
+                ).unsqueeze(1)
+                x_f32 = torch.randn((VERIFY_BATCH_ROWS, k_flat), generator=gen, dtype=torch.float32).to(device)
+                y_ref = torch.matmul(x_f32, w_src_full.T)
+                y_fp32 = torch.matmul(x_f32, w_deq.T)
+                ref_norm = float(torch.linalg.norm(y_ref).item())
+                layer_max_abs = float((y_fp32 - y_ref).abs().max().item())
+                max_abs_err = max(max_abs_err, layer_max_abs)
+                if ref_norm > 0.0:
+                    fp32_norm = float(torch.linalg.norm(y_fp32).item())
+                    cos_fp32 = float(torch.sum(y_ref * y_fp32).item()) / (ref_norm * fp32_norm) if fp32_norm > 0.0 else 0.0
+                    rel_fp32 = float(torch.linalg.norm(y_fp32 - y_ref).item()) / ref_norm
+                    min_cos_fp32 = min(min_cos_fp32, cos_fp32)
+                    max_rel_fp32 = max(max_rel_fp32, rel_fp32)
+                    if cos_fp32 < 0.999 or rel_fp32 > 0.04:
+                        raise DataIntegrityError(
+                            f"--verify failed on VAE slot {sp.out_slot!r}: "
+                            f"cos_fp32={cos_fp32:.6f} (rel={rel_fp32:.4f})"
+                        )
+                continue
+
             n_out, k_in = sp.weight_info.shape
             w_out_info = out_tensors[sp.out_slot + ".weight"]
             s_out_info = out_tensors[sp.out_slot + ".weight_scale"]
@@ -3350,7 +3958,8 @@ def format_human_report(report: dict[str, Any]) -> str:
         f"dense_deq={c['dense_dequantize_from_fp8_or_int8']} "
         f"dense_pass={c['dense_passthrough']} "
         f"dropped_aux={c['dropped_auxiliary_tensors']} "
-        f"skipped_k={c['skipped_unaligned_k_slots']}"
+        f"skipped_k={c['skipped_unaligned_k_slots']} "
+        f"skipped_gamma={c.get('skipped_outlier_gamma_slots', 0)}"
     )
     if report.get("estimated_output_bytes"):
         lines.append(f"EstOutBytes:  {report['estimated_output_bytes']}")
@@ -3468,6 +4077,7 @@ def main(argv: list[str] | None = None) -> int:
                 assume_rotated_gs256=args.assume_rotated_gs256,
                 quantize_refiner=args.quantize_refiner,
                 strict_slots=args.strict_slots,
+                in_fh=in_fh,
             )
 
             if args.inspect:
