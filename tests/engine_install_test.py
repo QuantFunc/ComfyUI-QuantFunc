@@ -219,7 +219,8 @@ def mk_elf(sections):
 
 
 _STUBBED = ("_engine_http_open", "_torch_cuda_major", "_driver_cuda_major", "_gpu_sm", "_engine_bin_dir",
-            "_elf_needed", "_elf_pair_id", "install_engine", "_ENGINE_DEVICE", "_MANIFEST_VERIFY_PUBKEYS")
+            "_elf_needed", "_elf_pair_id", "install_engine", "_ENGINE_DEVICE", "_MANIFEST_VERIFY_PUBKEYS",
+            "_load_bundled_manifest_info")
 
 
 class Env:
@@ -250,6 +251,11 @@ class Env:
         qfe.platform.machine = lambda: machine
         qfe._ENGINE_DEVICE = 0
         qfe._MANIFEST_VERIFY_PUBKEYS = {}
+        qfe._load_bundled_manifest_info = lambda: (
+            {"status": "PENDING_STAGE1_RELEASE", "engine_version": "0.0.28"},
+            False,
+            "0.0.28",
+        )
         qfe._engine_status("idle")
 
     def __enter__(self):
@@ -540,7 +546,12 @@ class _RangeResp:
 
 
 def _test_r2_ed25519_and_rotation():
-    """§4 #11: RFC 8032 §7.1 official vectors + 5 malleability/torsion rejections + dual key_id rotation."""
+    """§4 #11: RFC 8032 §7.1 official vectors + 5 malleability/torsion rejections + dual key_id rotation + pinned prod key."""
+    expected_prod_pub = "2fe961c957bfbedb431f111b20c706d1156db7d95a0606e7b9cebafc4f7ea42b"
+    prod_key_ok = (
+        qfe._MANIFEST_VERIFY_PUBKEYS.get("qf-manifest-ed25519-2026-v1") == expected_prod_pub
+        and qfe._active_manifest_verify_pubkeys() == {"qf-manifest-ed25519-2026-v1": expected_prod_pub}
+    )
     vectors = (
         (
             bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"),
@@ -619,9 +630,9 @@ def _test_r2_ed25519_and_rotation():
         qfe.verify_signed_manifest_envelope(env_wrong_kid, pubkeys=rot_keys)
     except RuntimeError:
         wrong_kid_rejected = True
-    check("R2-#11 RFC 8032 vectors, 5 malleability/torsion rejections & dual key_id rotation",
-          vec_ok and boundary_ok and doc1["engine_version"] == "0.0.28" and doc2["engine_version"] == "0.0.28" and wrong_kid_rejected,
-          (vec_ok, boundary_ok, wrong_kid_rejected))
+    check("R2-#11 RFC 8032 vectors, 5 malleability/torsion rejections, dual key_id rotation & pinned prod pubkey",
+          prod_key_ok and vec_ok and boundary_ok and doc1["engine_version"] == "0.0.28" and doc2["engine_version"] == "0.0.28" and wrong_kid_rejected,
+          (prod_key_ok, vec_ok, boundary_ok, wrong_kid_rejected))
 
 
 def _test_r2_state3_and_version_rollback():
@@ -823,8 +834,16 @@ def _test_r2_state1_state2_and_bypasses():
         chk_s1 = qfe.check_engine_update(0)
         s1_ok = chk_s1["manifest_source"] == "legacy_fallback" and chk_s1["latest_version"] == "0.0.14"
 
-    # State 2: Finalized bundled manifest + 404 remote -> bundled
+    # State 2: Finalized bundled manifest + 404 remote -> bundled (also verify real on-disk finalized manifest)
     saved_bundled = qfe._load_bundled_manifest_info
+    real_doc, real_fin, real_ver = saved_bundled()
+    real_bundled_ok = (
+        real_fin is True
+        and real_ver == "0.0.28"
+        and isinstance(real_doc, dict)
+        and real_doc.get("status") == "RELEASED"
+        and (real_doc.get("windows_authenticode") or {}).get("required") is False
+    )
     try:
         with Env(Release("0.0.14"), sm=89, plugin_version="0.0.22"):
             qfe._MANIFEST_VERIFY_PUBKEYS = {"qf-manifest-ed25519-2026-v1": pub_hex}
@@ -871,7 +890,11 @@ def _test_r2_state1_state2_and_bypasses():
                 air_ver_refused = not airgap_hits
 
             # (c) PENDING_STAGE1_RELEASE bundled -> RuntimeError with 0 HTTP calls (never falls back to version.json)
-            qfe._load_bundled_manifest_info = saved_bundled
+            qfe._load_bundled_manifest_info = lambda: (
+                {"status": "PENDING_STAGE1_RELEASE", "engine_version": "0.0.28"},
+                False,
+                "0.0.28",
+            )
             air_pending_refused = False
             try:
                 qfe.check_engine_update(0)
@@ -893,10 +916,10 @@ def _test_r2_state1_state2_and_bypasses():
     finally:
         qfe._load_bundled_manifest_info = saved_bundled
 
-    check("R2-#14 State 1/2, bypasses (#2/#3/#5) & strict zero-network QF_ENGINE_OFFLINE_MANIFEST=1 air-gap",
-          s1_ok and s2_ok and bp2_ok and bp3_ok and air_pos_ok and air_ver_refused
+    check("R2-#14 State 1/2, finalized on-disk manifest, bypasses (#2/#3/#5) & strict zero-network QF_ENGINE_OFFLINE_MANIFEST=1 air-gap",
+          real_bundled_ok and s1_ok and s2_ok and bp2_ok and bp3_ok and air_pos_ok and air_ver_refused
           and air_pending_refused and air_pending_inst_refused and air_missing_refused,
-          (s1_ok, s2_ok, bp2_ok, bp3_ok, air_pos_ok, air_ver_refused, air_pending_refused, air_pending_inst_refused, air_missing_refused))
+          (real_bundled_ok, s1_ok, s2_ok, bp2_ok, bp3_ok, air_pos_ok, air_ver_refused, air_pending_refused, air_pending_inst_refused, air_missing_refused))
 
 
 def _test_r2_state4_security_strict_downgrade_and_compat():
@@ -1641,6 +1664,218 @@ def _test_r2_hardening_and_coverage_gaps():
         and ua_plain_ok
         and ua_override_ok,
         (r21_res, captured_open_kw, h_default._context.check_hostname, h_explicit_false._context.check_hostname, ua_default_ok, ua_plain_ok, ua_override_ok),
+    )
+
+
+def _test_r2_windows_authenticode_policy():
+    """Stage-2A signed-manifest-driven Windows Authenticode policy (fail-closed default True, strict is False waiver, org validation & legacy verify.json enforcement)."""
+    seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    pub_hex = _TEST_ED25519_PUB(seed).hex()
+    kid = "qf-manifest-ed25519-2026-v1"
+    r2_base = qfe._ENGINE_SOURCES["r2"]
+
+    # (a) Helper unit checks: _validate_windows_authenticode_org & _resolve_windows_authenticode_policy (strict `is False`)
+    org_ok = (
+        qfe._validate_windows_authenticode_org("MYNDEER LLC") == "MYNDEER LLC"
+        and qfe._validate_windows_authenticode_org("  myndeer LLC  ") == "myndeer LLC"
+        and qfe._validate_windows_authenticode_org("A" * 128) == "A" * 128
+    )
+    bad_orgs_rejected = True
+    for bad_org in ("", "   ", "A" * 129, "MYNDEER\nLLC", "MYNDEER\tLLC", "MYNDEER\x00LLC", "MYNDEER\x7fLLC", "MYNDEER\u2122", None, 123):
+        try:
+            qfe._validate_windows_authenticode_org(bad_org)
+            bad_orgs_rejected = False
+        except ValueError:
+            pass
+
+    policy_fail_closed = all(
+        qfe._resolve_windows_authenticode_policy(p) == (True, qfe._WINDOWS_AUTH_ORG)
+        for p in (None, {}, [], "false", {"required": 0}, {"required": ""}, {"required": "false"}, {"required": None}, {"required": True})
+    )
+    policy_org_ok = (
+        qfe._resolve_windows_authenticode_policy({"required": True, "subject_org": "myndeer LLC"}) == (True, "myndeer LLC")
+        and qfe._resolve_windows_authenticode_policy({"required": False, "subject_org": "myndeer LLC"}) == (False, "myndeer LLC")
+        and qfe._resolve_windows_authenticode_policy({"required": False, "subject_org": "bad\x00org"}) == (False, qfe._WINDOWS_AUTH_ORG)
+    )
+
+    # (b) validate_engine_manifest fail-closed schema validation for windows_authenticode
+    mf_base, _, _ = _build_static_manifest("0.0.28")
+    mf_valid_false = json.loads(json.dumps(mf_base))
+    mf_valid_false["windows_authenticode"] = {
+        "required": False,
+        "subject_org": "myndeer LLC",
+        "require_chain": True,
+        "require_timestamp": True,
+    }
+    qfe.validate_engine_manifest(mf_valid_false, require_hashes=True)
+
+    mf_valid_omitted = json.loads(json.dumps(mf_base))
+    mf_valid_omitted.pop("windows_authenticode", None)
+    qfe.validate_engine_manifest(mf_valid_omitted, require_hashes=True)
+
+    bad_wa_configs = (
+        "skip",
+        {"required": 0, "subject_org": "MYNDEER LLC", "require_chain": True, "require_timestamp": True},
+        {"required": "false", "subject_org": "MYNDEER LLC", "require_chain": True, "require_timestamp": True},
+        {"required": None, "subject_org": "MYNDEER LLC", "require_chain": True, "require_timestamp": True},
+        {"required": True, "subject_org": "MYNDEER LLC", "require_chain": False, "require_timestamp": True},
+        {"required": True, "subject_org": "MYNDEER LLC", "require_chain": True, "require_timestamp": False},
+        {"subject_org": "MYNDEER LLC", "require_chain": False, "require_timestamp": True},
+        {"subject_org": "MYNDEER LLC", "require_chain": True, "require_timestamp": False},
+        {"required": True, "subject_org": "MYNDEER LLC", "require_chain": "true", "require_timestamp": True},
+        {"required": True, "subject_org": "MYNDEER LLC", "require_chain": True, "require_timestamp": 1},
+        {"required": True, "subject_org": " MYNDEER LLC ", "require_chain": True, "require_timestamp": True},
+        {"required": True, "subject_org": "", "require_chain": True, "require_timestamp": True},
+        {"required": True, "subject_org": "A" * 129, "require_chain": True, "require_timestamp": True},
+        {"required": True, "subject_org": "MYNDEER\nLLC", "require_chain": True, "require_timestamp": True},
+        {"required": True, "subject_org": None, "require_chain": True, "require_timestamp": True},
+    )
+    bad_wa_rejected = True
+    for bad_wa in bad_wa_configs:
+        mf_bad = json.loads(json.dumps(mf_base))
+        mf_bad["windows_authenticode"] = bad_wa
+        try:
+            qfe.validate_engine_manifest(mf_bad, require_hashes=True)
+            bad_wa_rejected = False
+        except ValueError:
+            pass
+
+    # (c) Positive: signed remote manifest with required=False skips WinVerifyTrust on Windows,
+    #     while STILL enforcing PE zero-CUDA host guard and SHA-256!
+    mf_skip, urls_skip, _ = _build_static_manifest("0.0.28")
+    mf_skip["windows_authenticode"]["required"] = False
+    env_skip = _make_signed_envelope(mf_skip, seed)
+    skip_install_ok = skip_pe_guard_ok = skip_sha_guard_ok = False
+    with windows():
+        with Env(WinRelease(), sm=89, machine="AMD64", plugin_version="0.0.22") as env:
+            qfe._MANIFEST_VERIFY_PUBKEYS = {kid: pub_hex}
+            srv_skip = {**urls_skip, f"{r2_base}/latest_manifest.json": env_skip}
+            qfe._engine_http_open = lambda u: _Resp(srv_skip[u], u)
+            saved_auth = qfe.verify_windows_authenticode
+            saved_pe = qfe._host_forbidden_cuda_pe
+            auth_calls = []
+            pe_calls = []
+            try:
+                qfe.verify_windows_authenticode = lambda p, expected_org=qfe._WINDOWS_AUTH_ORG, **_kw: (
+                    auth_calls.append((p, expected_org)),
+                    (False, "unsigned"),
+                )[1]
+                qfe._host_forbidden_cuda_pe = lambda p: (pe_calls.append(p), [])[1]
+                res_skip = qfe.install_engine(0)
+                skip_install_ok = (
+                    res_skip is not None
+                    and res_skip["version"] == "0.0.28"
+                    and env.marker("sm89", 13)["version"] == "0.0.28"
+                    and auth_calls == []
+                    and len(pe_calls) == 1
+                )
+
+                # PE zero-CUDA host guard MUST still fail closed even when required=False
+                qfe._host_forbidden_cuda_pe = lambda _p: ["cudart64_13.dll"]
+                try:
+                    qfe.install_engine(0, force=True)
+                except RuntimeError as exc:
+                    skip_pe_guard_ok = "zero cuda pe imports" in str(exc).lower()
+
+                # SHA-256 guard MUST still fail closed even when required=False (same-length tamper bypasses size cap)
+                qfe._host_forbidden_cuda_pe = lambda _p: []
+                win_host_url = f"{r2_base}/0.0.28/windows/{WIN_DLLS[13]}"
+                orig_wh = srv_skip[win_host_url]
+                srv_tamper = dict(srv_skip)
+                srv_tamper[win_host_url] = orig_wh[:-1] + (b"X" if orig_wh[-1:] != b"X" else b"Y")
+                qfe._engine_http_open = lambda u: _Resp(srv_tamper[u], u)
+                try:
+                    qfe.install_engine(0, force=True)
+                except RuntimeError as exc:
+                    skip_sha_guard_ok = "sha-256" in str(exc).lower()
+            finally:
+                qfe.verify_windows_authenticode = saved_auth
+                qfe._host_forbidden_cuda_pe = saved_pe
+
+    # (d) Negative fail-closed: required=True uses manifest subject_org (incl. custom casing),
+    #     omitted windows_authenticode defaults to required=True + MYNDEER LLC,
+    #     and legacy verify.json ALWAYS enforces Authenticode fail-closed!
+    mf_req_case, urls_req_case, _ = _build_static_manifest("0.0.28")
+    mf_req_case["windows_authenticode"] = {
+        "required": True,
+        "subject_org": "myndeer LLC",
+        "require_chain": True,
+        "require_timestamp": True,
+    }
+    mf_omitted, urls_omitted, _ = _build_static_manifest("0.0.28")
+    mf_omitted.pop("windows_authenticode", None)
+
+    req_true_refused = req_true_custom_org_ok = omitted_refused = legacy_refused = False
+    with windows():
+        with Env(WinRelease("0.0.18"), sm=89, machine="AMD64", plugin_version="0.0.22") as env:
+            saved_auth = qfe.verify_windows_authenticode
+            try:
+                seen_orgs = []
+                qfe.verify_windows_authenticode = lambda _p, expected_org=qfe._WINDOWS_AUTH_ORG, **_kw: (
+                    seen_orgs.append(expected_org),
+                    (False, "unsigned"),
+                )[1]
+                qfe._engine_http_open = lambda u: _Resp(urls_req_case[u], u)
+                try:
+                    qfe.install_engine(0, manifest=mf_req_case)
+                except RuntimeError as exc:
+                    req_true_refused = ("untrusted windows binary" in str(exc).lower() and seen_orgs == ["myndeer LLC"])
+
+                seen_orgs.clear()
+                qfe.verify_windows_authenticode = lambda _p, expected_org=qfe._WINDOWS_AUTH_ORG, **_kw: (
+                    seen_orgs.append(expected_org),
+                    ((True, "trusted") if expected_org == "myndeer LLC" else (False, "wrong org")),
+                )[1]
+                res_case = qfe.install_engine(0, manifest=mf_req_case)
+                req_true_custom_org_ok = (
+                    res_case is not None
+                    and res_case["version"] == "0.0.28"
+                    and env.marker("sm89", 13)["version"] == "0.0.28"
+                    and seen_orgs == ["myndeer LLC", "myndeer LLC"]
+                )
+
+                # Omitted windows_authenticode defaults fail-closed to required=True + MYNDEER LLC
+                seen_orgs.clear()
+                qfe.verify_windows_authenticode = lambda _p, expected_org=qfe._WINDOWS_AUTH_ORG, **_kw: (
+                    seen_orgs.append(expected_org),
+                    (False, "unsigned"),
+                )[1]
+                qfe._engine_http_open = lambda u: _Resp(urls_omitted[u], u)
+                try:
+                    qfe.install_engine(0, manifest=mf_omitted, force=True)
+                except RuntimeError as exc:
+                    omitted_refused = ("untrusted windows binary" in str(exc).lower() and seen_orgs == [qfe._WINDOWS_AUTH_ORG])
+            finally:
+                qfe.verify_windows_authenticode = saved_auth
+
+        # Legacy _install_pair (verify.json) ALWAYS enforces Authenticode fail-closed
+        with Env(WinRelease("0.0.18"), sm=120, machine="AMD64", plugin_version="0.0.22"):
+            saved_auth = qfe.verify_windows_authenticode
+            leg_orgs = []
+            try:
+                qfe.verify_windows_authenticode = lambda _p, expected_org=qfe._WINDOWS_AUTH_ORG, **_kw: (
+                    leg_orgs.append(expected_org),
+                    (False, "unsigned"),
+                )[1]
+                try:
+                    qfe.install_engine(0)
+                except RuntimeError as exc:
+                    legacy_refused = ("untrusted windows binary" in str(exc).lower() and leg_orgs == [qfe._WINDOWS_AUTH_ORG])
+            finally:
+                qfe.verify_windows_authenticode = saved_auth
+
+    check(
+        "R2-#22 signed-manifest windows_authenticode policy (required=False waiver keeps PE/SHA guards, fail-closed defaults, org casing & legacy verify.json)",
+        all((
+            org_ok, bad_orgs_rejected, policy_fail_closed, policy_org_ok, bad_wa_rejected,
+            skip_install_ok, skip_pe_guard_ok, skip_sha_guard_ok,
+            req_true_refused, req_true_custom_org_ok, omitted_refused, legacy_refused,
+        )),
+        (
+            org_ok, bad_orgs_rejected, policy_fail_closed, policy_org_ok, bad_wa_rejected,
+            skip_install_ok, skip_pe_guard_ok, skip_sha_guard_ok,
+            req_true_refused, req_true_custom_org_ok, omitted_refused, legacy_refused,
+        ),
     )
 
 
@@ -3952,7 +4187,23 @@ def main():
           and norm_sess["refine_algo"] == "int8convrot" and norm_sess["refine_step_anchor"] == "last",
           (len(qfe.CREATE_CONFIG_ALLOWLIST), len(qfe.SESSION_OPTIONS_ALLOWLIST), norm_sess))
 
-    pending_mf = qfe._active_static_manifest(None)
+    disk_mf = qfe._active_static_manifest(None)
+    disk_mf_ok = (
+        isinstance(disk_mf, dict)
+        and disk_mf.get("status") == "RELEASED"
+        and disk_mf.get("engine_version") == "0.0.28"
+        and (disk_mf.get("windows_authenticode") or {}).get("required") is False
+    )
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".json", delete=False) as pend_tmp:
+        json.dump({"schema": 2, "status": "PENDING_STAGE1_RELEASE", "engine_version": "0.0.28"}, pend_tmp)
+        pend_tmp_path = pend_tmp.name
+    saved_load_mf = qfe.load_engine_manifest
+    try:
+        qfe.load_engine_manifest = lambda _p=None: saved_load_mf(pend_tmp_path)
+        pending_mf = qfe._active_static_manifest(None)
+    finally:
+        qfe.load_engine_manifest = saved_load_mf
+        os.unlink(pend_tmp_path)
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".json", delete=False) as mf_tmp:
         json.dump(
             {
@@ -3974,9 +4225,9 @@ def main():
         loaded_rel_mf = qfe._active_static_manifest(mf_tmp_path)
     finally:
         os.unlink(mf_tmp_path)
-    check("T9e _active_static_manifest skips PENDING_STAGE1_RELEASE and accepts finalized manifest",
-          pending_mf is None and isinstance(loaded_rel_mf, dict) and loaded_rel_mf["status"] == "RELEASED",
-          (pending_mf, loaded_rel_mf))
+    check("T9e _active_static_manifest loads finalized on-disk manifest, skips PENDING_STAGE1_RELEASE & accepts explicit manifest",
+          disk_mf_ok and pending_mf is None and isinstance(loaded_rel_mf, dict) and loaded_rel_mf["status"] == "RELEASED",
+          (disk_mf_ok, pending_mf, loaded_rel_mf))
 
     id46_lib = types.SimpleNamespace(
         qf_last_error=lambda: b"ID46_NC_ONLY: ideogram46 commercial or sealed models forbidden",
@@ -4274,6 +4525,7 @@ def main():
     _test_r2_range206_hardened_and_backoff()
     _test_r2_mutations_all_8_guards(_compile_qfe_func_mutant)
     _test_r2_hardening_and_coverage_gaps()
+    _test_r2_windows_authenticode_policy()
 
     print("ENGINE_INSTALL:", "PASS" if bad == 0 else f"FAIL ({bad} wrong)")
     return 1 if bad else 0

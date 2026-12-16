@@ -5,7 +5,7 @@ description: "Safely update ComfyUI-QuantFunc GitHub code and Cloudflare R2 comp
 
 # ComfyUI-QuantFunc Safe Automated Update Skill
 
-Use this skill to safely update **ComfyUI-QuantFunc** (GitHub plugin repository) and/or the **QuantFunc PC Engine** (Cloudflare R2 `https://releases.quantfunc.com/engine`, verified offline via cryptographically signed single-file release pointers against pinned release public keys + SHA-256 + Windows `WinVerifyTrust` `MYNDEER LLC`) without overwriting user edits and with mandatory end-to-end startup verification.
+Use this skill to safely update **ComfyUI-QuantFunc** (GitHub plugin repository) and/or the **QuantFunc PC Engine** (Cloudflare R2 `https://releases.quantfunc.com/engine` — **Live now (`v0.0.28`)**: verified offline via cryptographically signed single-file release pointers against pinned release public keys + anti-downgrade + strong-ETag HTTP Range resume (206 Partial Content) + whole-file SHA-256; **Coming soon (next release)**: Windows Authenticode code signing co-verified by **Google Cloud & SSL.com** (`MYNDEER LLC` + RFC 3161 timestamp, automatically enforced via native Win32 `WinVerifyTrust` once enabled in the signed release manifest — no client update required)) without overwriting user edits and with mandatory end-to-end startup verification.
 
 ---
 

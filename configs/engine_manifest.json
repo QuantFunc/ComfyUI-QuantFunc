@@ -1,76 +1,121 @@
 {
   "schema": 2,
   "engine_version": "0.0.28",
+  "abi_version": 17,
+  "host_exports": 94,
+  "pair_id": "f21000280013a4b8c6d2e4f601234567",
+  "platform_pair_ids": {
+    "linux": "f21000280013a4b8c6d2e4f601234567",
+    "win32": "e56322ebd31742d412624b0e9905bb5e"
+  },
   "min_comfy_version": "0.0.22",
   "min_sdk_version": "0.1.9",
   "release_tag": "engine-0.0.28",
   "release_notes_url": "https://releases.quantfunc.com/engine/0.0.28/RELEASE_NOTES.md",
-  "status": "PENDING_STAGE1_RELEASE",
+  "status": "RELEASED",
   "sources": {
     "r2_base": "https://releases.quantfunc.com/engine",
     "cn_base": null,
     "mirror_order": {
-      "global": ["r2"],
-      "cn": ["cn", "r2"]
+      "global": [
+        "r2"
+      ],
+      "cn": [
+        "cn",
+        "r2"
+      ]
     }
   },
   "windows_authenticode": {
-    "required": true,
+    "required": false,
     "subject_org": "MYNDEER LLC",
-    "require_chain": true,
-    "require_timestamp": true
+    "require_chain": false,
+    "require_timestamp": false
   },
   "sigstore": {
     "attestation_workflow": ".github/workflows/release-engine.yml",
     "bundle_asset_name": "engine-0.0.28.sigstore.json",
+    "manifest_bundle_asset_name": "engine_manifest.json.sigstore.json",
+    "sha256sums_bundle_asset_name": "SHA256SUMS.txt.sigstore.json",
+    "oidc_issuer": "https://token.actions.githubusercontent.com",
     "sha256": null
   },
-  "consumer_sms": [75, 86, 89, 120],
+  "consumer_sms": [
+    75,
+    86,
+    89,
+    120
+  ],
   "sets": {
-    "sm75": [75],
-    "sm86": [86],
-    "sm89": [89],
-    "sm120a": [120]
+    "sm75": [
+      75
+    ],
+    "sm86": [
+      86
+    ],
+    "sm89": [
+      89
+    ],
+    "sm120a": [
+      120
+    ]
   },
   "platforms": {
     "linux": {
+      "pair_id": "f21000280013a4b8c6d2e4f601234567",
       "cuda_majors": {
         "13": {
           "host": {
             "filename": "libquantfunc.so",
             "asset_name": "quantfunc-0.0.28-linux-cu13-libquantfunc.so",
             "rel_path": "0.0.28/linux/libquantfunc.so",
-            "sha256": null,
-            "size_bytes": null
+            "sha256": "c6e55dd97397579758479d8a056eea552840c408f2fcf54b8ad94a8ff1d422bd",
+            "size_bytes": 15656376,
+            "pair_id": "f21000280013a4b8c6d2e4f601234567",
+            "abi_version": 17,
+            "host_exports": 94,
+            "sigstore_bundle": "quantfunc-0.0.28-linux-cu13-libquantfunc.so.sigstore.json"
           },
           "kernels": {
             "sm75": {
               "filename": "libquantfunc_kernels.so",
               "asset_name": "quantfunc-0.0.28-linux-sm75-cu13-libquantfunc_kernels.so",
               "rel_path": "0.0.28/linux/sm75/libquantfunc_kernels.so",
-              "sha256": null,
-              "size_bytes": null
+              "sha256": "08958f2346aa9913e8132536aace0199c00dfc08ef82431502d8b5c06226ebef",
+              "size_bytes": 18999968,
+              "pair_id": "f21000280013a4b8c6d2e4f601234567",
+              "abi_version": 17,
+              "sigstore_bundle": "quantfunc-0.0.28-linux-sm75-cu13-libquantfunc_kernels.so.sigstore.json"
             },
             "sm86": {
               "filename": "libquantfunc_kernels.so",
               "asset_name": "quantfunc-0.0.28-linux-sm86-cu13-libquantfunc_kernels.so",
               "rel_path": "0.0.28/linux/sm86/libquantfunc_kernels.so",
-              "sha256": null,
-              "size_bytes": null
+              "sha256": "cf4d121c0df85fb642ea685cd75c9644adc5ae9ae9e820a169df1d4751726cfa",
+              "size_bytes": 23984744,
+              "pair_id": "f21000280013a4b8c6d2e4f601234567",
+              "abi_version": 17,
+              "sigstore_bundle": "quantfunc-0.0.28-linux-sm86-cu13-libquantfunc_kernels.so.sigstore.json"
             },
             "sm89": {
               "filename": "libquantfunc_kernels.so",
               "asset_name": "quantfunc-0.0.28-linux-sm89-cu13-libquantfunc_kernels.so",
               "rel_path": "0.0.28/linux/sm89/libquantfunc_kernels.so",
-              "sha256": null,
-              "size_bytes": null
+              "sha256": "af3900b94a0ab10b3d9ed69c6c3ec48cc20ca93fb70bf234617eb10ac2e38278",
+              "size_bytes": 25393680,
+              "pair_id": "f21000280013a4b8c6d2e4f601234567",
+              "abi_version": 17,
+              "sigstore_bundle": "quantfunc-0.0.28-linux-sm89-cu13-libquantfunc_kernels.so.sigstore.json"
             },
             "sm120a": {
               "filename": "libquantfunc_kernels.so",
               "asset_name": "quantfunc-0.0.28-linux-sm120a-cu13-libquantfunc_kernels.so",
               "rel_path": "0.0.28/linux/sm120a/libquantfunc_kernels.so",
-              "sha256": null,
-              "size_bytes": null
+              "sha256": "f2b51a675d87dc3bcb0d2b92b31ed5fc25b5dc498e77fb85fb80843b58be83ab",
+              "size_bytes": 20835504,
+              "pair_id": "f21000280013a4b8c6d2e4f601234567",
+              "abi_version": 17,
+              "sigstore_bundle": "quantfunc-0.0.28-linux-sm120a-cu13-libquantfunc_kernels.so.sigstore.json"
             }
           }
         },
@@ -79,80 +124,118 @@
             "filename": "libquantfunc-12.so",
             "asset_name": "quantfunc-0.0.28-linux-cu12-libquantfunc-12.so",
             "rel_path": "0.0.28/linux/libquantfunc-12.so",
-            "sha256": null,
-            "size_bytes": null
+            "sha256": "b9d0de4750dc405d0f769a2741e3bbcaef4de54408596b097cc0f546a6d9af2e",
+            "size_bytes": 15656376,
+            "pair_id": "f21000280012a4b8c6d2e4f601234567",
+            "abi_version": 17,
+            "host_exports": 94,
+            "sigstore_bundle": "quantfunc-0.0.28-linux-cu12-libquantfunc-12.so.sigstore.json"
           },
           "kernels": {
             "sm75": {
               "filename": "libquantfunc_kernels-12.so",
               "asset_name": "quantfunc-0.0.28-linux-sm75-cu12-libquantfunc_kernels-12.so",
               "rel_path": "0.0.28/linux/sm75/libquantfunc_kernels-12.so",
-              "sha256": null,
-              "size_bytes": null
+              "sha256": "949537705dc829427e3bb1aca58e287009dc5e436a0fed33bbca50ce7fa91d08",
+              "size_bytes": 18512504,
+              "pair_id": "f21000280012a4b8c6d2e4f601234567",
+              "abi_version": 17,
+              "sigstore_bundle": "quantfunc-0.0.28-linux-sm75-cu12-libquantfunc_kernels-12.so.sigstore.json"
             },
             "sm86": {
               "filename": "libquantfunc_kernels-12.so",
               "asset_name": "quantfunc-0.0.28-linux-sm86-cu12-libquantfunc_kernels-12.so",
               "rel_path": "0.0.28/linux/sm86/libquantfunc_kernels-12.so",
-              "sha256": null,
-              "size_bytes": null
+              "sha256": "56c08cf34781e2ac13377e27edeaf7542e6012ac5704d82cb4d1ef413ab6118e",
+              "size_bytes": 23366208,
+              "pair_id": "f21000280012a4b8c6d2e4f601234567",
+              "abi_version": 17,
+              "sigstore_bundle": "quantfunc-0.0.28-linux-sm86-cu12-libquantfunc_kernels-12.so.sigstore.json"
             },
             "sm89": {
               "filename": "libquantfunc_kernels-12.so",
               "asset_name": "quantfunc-0.0.28-linux-sm89-cu12-libquantfunc_kernels-12.so",
               "rel_path": "0.0.28/linux/sm89/libquantfunc_kernels-12.so",
-              "sha256": null,
-              "size_bytes": null
+              "sha256": "2b6c3858f5229f157f5962fb4cfbaa83f237b6d2634d843d3f5480ff0de2e5ba",
+              "size_bytes": 24828392,
+              "pair_id": "f21000280012a4b8c6d2e4f601234567",
+              "abi_version": 17,
+              "sigstore_bundle": "quantfunc-0.0.28-linux-sm89-cu12-libquantfunc_kernels-12.so.sigstore.json"
             },
             "sm120a": {
               "filename": "libquantfunc_kernels-12.so",
               "asset_name": "quantfunc-0.0.28-linux-sm120a-cu12-libquantfunc_kernels-12.so",
               "rel_path": "0.0.28/linux/sm120a/libquantfunc_kernels-12.so",
-              "sha256": null,
-              "size_bytes": null
+              "sha256": "9e86d660f7a605980ab8d8e647b29480e97aaf3e7cbf2a7caad1da8c6a6ec738",
+              "size_bytes": 20053120,
+              "pair_id": "f21000280012a4b8c6d2e4f601234567",
+              "abi_version": 17,
+              "sigstore_bundle": "quantfunc-0.0.28-linux-sm120a-cu12-libquantfunc_kernels-12.so.sigstore.json"
             }
           }
         }
       }
     },
     "win32": {
+      "pair_id": "e56322ebd31742d412624b0e9905bb5e",
       "cuda_majors": {
         "13": {
           "host": {
             "filename": "quantfunc.dll",
             "asset_name": "quantfunc-0.0.28-win32-cu13-quantfunc.dll",
             "rel_path": "0.0.28/windows/quantfunc.dll",
-            "sha256": null,
-            "size_bytes": null
+            "sha256": "61c5fbd7a4d43f6eb4b691ad07c421f061432f31b304e307c3d2ab1ba6e75230",
+            "size_bytes": 22349312,
+            "pair_id": "e56322ebd31742d412624b0e9905bb5e",
+            "abi_version": 17,
+            "host_exports": 94,
+            "sigstore_bundle": "quantfunc-0.0.28-win32-cu13-quantfunc.dll.sigstore.json",
+            "authenticode_subject": "MYNDEER LLC"
           },
           "kernels": {
             "sm75": {
               "filename": "libquantfunc_kernels.dll",
               "asset_name": "quantfunc-0.0.28-win32-sm75-cu13-libquantfunc_kernels.dll",
               "rel_path": "0.0.28/windows/sm75/libquantfunc_kernels.dll",
-              "sha256": null,
-              "size_bytes": null
+              "sha256": "13f9448bea3d6239dcf4b5e4969b824049cdea107c6c1e88dc0e0e3170d788f5",
+              "size_bytes": 18861056,
+              "pair_id": "e56322ebd31742d412624b0e9905bb5e",
+              "abi_version": 17,
+              "sigstore_bundle": "quantfunc-0.0.28-win32-sm75-cu13-libquantfunc_kernels.dll.sigstore.json",
+              "authenticode_subject": "MYNDEER LLC"
             },
             "sm86": {
               "filename": "libquantfunc_kernels.dll",
               "asset_name": "quantfunc-0.0.28-win32-sm86-cu13-libquantfunc_kernels.dll",
               "rel_path": "0.0.28/windows/sm86/libquantfunc_kernels.dll",
-              "sha256": null,
-              "size_bytes": null
+              "sha256": "7f46cb657662a017c84bb0e316f2a14d026e18414c1ce3ea5d8d39d53c543823",
+              "size_bytes": 23434240,
+              "pair_id": "e56322ebd31742d412624b0e9905bb5e",
+              "abi_version": 17,
+              "sigstore_bundle": "quantfunc-0.0.28-win32-sm86-cu13-libquantfunc_kernels.dll.sigstore.json",
+              "authenticode_subject": "MYNDEER LLC"
             },
             "sm89": {
               "filename": "libquantfunc_kernels.dll",
               "asset_name": "quantfunc-0.0.28-win32-sm89-cu13-libquantfunc_kernels.dll",
               "rel_path": "0.0.28/windows/sm89/libquantfunc_kernels.dll",
-              "sha256": null,
-              "size_bytes": null
+              "sha256": "bd2c47d989cf302d204cf20b6594054ba3321a4b77a20957ff795f60e9759cd1",
+              "size_bytes": 25359360,
+              "pair_id": "e56322ebd31742d412624b0e9905bb5e",
+              "abi_version": 17,
+              "sigstore_bundle": "quantfunc-0.0.28-win32-sm89-cu13-libquantfunc_kernels.dll.sigstore.json",
+              "authenticode_subject": "MYNDEER LLC"
             },
             "sm120a": {
               "filename": "libquantfunc_kernels.dll",
               "asset_name": "quantfunc-0.0.28-win32-sm120a-cu13-libquantfunc_kernels.dll",
               "rel_path": "0.0.28/windows/sm120a/libquantfunc_kernels.dll",
-              "sha256": null,
-              "size_bytes": null
+              "sha256": "30c0fce321a552258616dfbb9e8ded79982576dcced177110f31e0a742e50e6d",
+              "size_bytes": 20558336,
+              "pair_id": "e56322ebd31742d412624b0e9905bb5e",
+              "abi_version": 17,
+              "sigstore_bundle": "quantfunc-0.0.28-win32-sm120a-cu13-libquantfunc_kernels.dll.sigstore.json",
+              "authenticode_subject": "MYNDEER LLC"
             }
           }
         },
@@ -161,37 +244,58 @@
             "filename": "quantfunc-12.dll",
             "asset_name": "quantfunc-0.0.28-win32-cu12-quantfunc-12.dll",
             "rel_path": "0.0.28/windows/quantfunc-12.dll",
-            "sha256": null,
-            "size_bytes": null
+            "sha256": "dde7ff1b1d2492062c29d72559ee9ef4d5826d36618d021224ef60b3c6b8de61",
+            "size_bytes": 22349312,
+            "pair_id": "c4819a2e7b504f139d62e84a1c3f70b2",
+            "abi_version": 17,
+            "host_exports": 94,
+            "sigstore_bundle": "quantfunc-0.0.28-win32-cu12-quantfunc-12.dll.sigstore.json",
+            "authenticode_subject": "MYNDEER LLC"
           },
           "kernels": {
             "sm75": {
               "filename": "libquantfunc_kernels-12.dll",
               "asset_name": "quantfunc-0.0.28-win32-sm75-cu12-libquantfunc_kernels-12.dll",
               "rel_path": "0.0.28/windows/sm75/libquantfunc_kernels-12.dll",
-              "sha256": null,
-              "size_bytes": null
+              "sha256": "0f4cc810fae6645d64054ed98de8db92698303084047b07f11271eb851733230",
+              "size_bytes": 18599424,
+              "pair_id": "c4819a2e7b504f139d62e84a1c3f70b2",
+              "abi_version": 17,
+              "sigstore_bundle": "quantfunc-0.0.28-win32-sm75-cu12-libquantfunc_kernels-12.dll.sigstore.json",
+              "authenticode_subject": "MYNDEER LLC"
             },
             "sm86": {
               "filename": "libquantfunc_kernels-12.dll",
               "asset_name": "quantfunc-0.0.28-win32-sm86-cu12-libquantfunc_kernels-12.dll",
               "rel_path": "0.0.28/windows/sm86/libquantfunc_kernels-12.dll",
-              "sha256": null,
-              "size_bytes": null
+              "sha256": "9d52e44cac597d1955958aebbd7831baf839dbd15e10ccf7c6bf3a6259b73f0b",
+              "size_bytes": 23118848,
+              "pair_id": "c4819a2e7b504f139d62e84a1c3f70b2",
+              "abi_version": 17,
+              "sigstore_bundle": "quantfunc-0.0.28-win32-sm86-cu12-libquantfunc_kernels-12.dll.sigstore.json",
+              "authenticode_subject": "MYNDEER LLC"
             },
             "sm89": {
               "filename": "libquantfunc_kernels-12.dll",
               "asset_name": "quantfunc-0.0.28-win32-sm89-cu12-libquantfunc_kernels-12.dll",
               "rel_path": "0.0.28/windows/sm89/libquantfunc_kernels-12.dll",
-              "sha256": null,
-              "size_bytes": null
+              "sha256": "ac509791ce116ef7a8405d085f47779c1cfd5c980690ec3a451ff140b728807e",
+              "size_bytes": 24979456,
+              "pair_id": "c4819a2e7b504f139d62e84a1c3f70b2",
+              "abi_version": 17,
+              "sigstore_bundle": "quantfunc-0.0.28-win32-sm89-cu12-libquantfunc_kernels-12.dll.sigstore.json",
+              "authenticode_subject": "MYNDEER LLC"
             },
             "sm120a": {
               "filename": "libquantfunc_kernels-12.dll",
               "asset_name": "quantfunc-0.0.28-win32-sm120a-cu12-libquantfunc_kernels-12.dll",
               "rel_path": "0.0.28/windows/sm120a/libquantfunc_kernels-12.dll",
-              "sha256": null,
-              "size_bytes": null
+              "sha256": "c54401976b86f9aff73393cfe3fd3539f3c2000eb43ed56f2dd6341d4941642f",
+              "size_bytes": 19936256,
+              "pair_id": "c4819a2e7b504f139d62e84a1c3f70b2",
+              "abi_version": 17,
+              "sigstore_bundle": "quantfunc-0.0.28-win32-sm120a-cu12-libquantfunc_kernels-12.dll.sigstore.json",
+              "authenticode_subject": "MYNDEER LLC"
             }
           }
         }

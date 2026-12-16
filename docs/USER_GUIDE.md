@@ -26,7 +26,7 @@ ComfyUI/
 └── custom_nodes/
     └── ComfyUI-QuantFunc/
         ├── __init__.py                  all 13 model loaders, QuantFuncMultiGPUConfig, QuantFuncFastVAE, QuantFuncH3VAE, QuantFuncIdeogram46Scheduler, QuantFunc Native LoRA, QuantFunc MiniMax-H3 Latent Upscale, QuantFunc MiniMax-H3 Progressive Sampler, QuantFunc Face Detect, QuantFunc Region Refine, QuantFunc Video Resolution, PSSR, Open-H3 Regenerate, and SeedVR2/RelayVSR/FlashVSR nodes
-        ├── update.py                    standalone cross-platform manual updater (Cloudflare R2 https://releases.quantfunc.com/engine + cryptographically signed release pointer + --mirror cn + native Windows WinVerifyTrust + --print-gpu-id)
+        ├── update.py                    standalone cross-platform manual updater (Cloudflare R2 https://releases.quantfunc.com/engine + cryptographically signed release pointer + --mirror cn + --print-gpu-id; Windows Authenticode via Google Cloud & SSL.com coming soon)
         ├── qf_multigpu.py               QuantFuncMultiGPUConfig pure-wire node (auto / ulysses_sp / cfg_parallel / stage_split)
         ├── qf_fast_vae.py               QuantFunc Universal Fast VAE (13/13 families incl. LTX-2.5 Video NA/Conv + Audio VAEs, parallel_rank_pin)
         ├── qf_face_detect.py            decoupled model-agnostic face detector node with shot-cut detection and 5-point geometry gating (pure ONNX prioritized: 2.5g_bnkps.onnx SCRFD-2.5G, YuNet, YOLO-face; legacy .pt local trusted pickle)
@@ -71,7 +71,7 @@ ComfyUI/
 | **CUDA Runtime** | PyTorch built for CUDA 12.6+ (CUDA 12 engine) or CUDA 13.0+ (CUDA 13 engine); the engine matches PyTorch's CUDA major. **Zero `cuDNN 9.x` or legacy dependency archives required** (see [2.4](#24-runtime-dependencies) & [`RUNTIME_DEPS_INSTALL.md`](RUNTIME_DEPS_INSTALL.md)) |
 | **OS** | Linux (glibc 2.31+) or Windows 10/11 |
 | **Python** | 3.10+ (ComfyUI's embedded Python) |
-| **Engine build** (0.0.28, Linux & Windows) | Distributed via **Cloudflare R2 (`https://releases.quantfunc.com/engine`)** using a cryptographically signed single-file release pointer verified offline against pinned release public keys + whole-file SHA-256 + strong-ETag HTTP Range resume (206 Partial Content) + native Windows `WinVerifyTrust` Authenticode (`MYNDEER LLC`) |
+| **Engine build** (0.0.28, Linux & Windows) | Distributed via **Cloudflare R2 (`https://releases.quantfunc.com/engine`)** — **Live now (`v0.0.28`)**: cryptographically signed single-file release pointer verified offline against pinned release public keys + anti-downgrade + strong-ETag HTTP Range resume (206 Partial Content) + whole-file SHA-256; **Coming soon (next release)**: Windows Authenticode code signing co-verified by **Google Cloud & SSL.com** (`MYNDEER LLC` + RFC 3161 timestamp, automatically enforced via native Win32 `WinVerifyTrust` once enabled in the signed manifest — no client update required) |
 
 ### 2.4 Runtime Dependencies
 
@@ -124,7 +124,7 @@ When invoked, `update.py`:
 1. optionally fast-forwards the standalone plugin repository (`git pull --ff-only`, `shell=False`) and re-execs Phase 2 so updated manifests take effect;
 2. fetches the single-file cryptographically signed release pointer from **Cloudflare R2 (`https://releases.quantfunc.com/engine`)** (or an official CN mirror when enabled in the signed manifest, or an explicit HTTPS `--base-url` with Anti-SSRF protection, `HTTPS_PROXY` tunnel verification, and dual-stack IPv4 fallback — zero `api.github.com` and zero `*.r2.dev`), verifies it offline against pinned release public keys, and enforces strict anti-downgrade & `min_comfy_version` compatibility gates;
 3. selects the exact package for your CUDA major (12 or 13) and consumer GPU architecture (`sm_75`/`sm_86`/`sm_89`/`sm_120`) — unsupported architectures are refused with their SM number, never given another's;
-4. downloads to an exclusive `.part` file (`O_NOFOLLOW` / symlink refusal on `bin/`) with strong-ETag HTTP Range resume (206 Partial Content) and 4-attempt exponential backoff, recomputes whole-file SHA-256 against the signed manifest (plus native Windows `WinVerifyTrust` Authenticode organization check for `MYNDEER LLC` on Windows hosts) before atomically installing into `bin/<linux|windows>/<version>-<architecture>-cu<major>/`.
+4. downloads to an exclusive `.part` file (`O_NOFOLLOW` / symlink refusal on `bin/`) with strong-ETag HTTP Range resume (206 Partial Content) and 4-attempt exponential backoff, recomputes whole-file SHA-256 against the signed manifest (and automatically enforces native Windows `WinVerifyTrust` Authenticode for `MYNDEER LLC` + RFC 3161 timestamp once **Google Cloud & SSL.com** code signing flips on in the signed manifest in the next release — no client update required) before atomically installing into `bin/<linux|windows>/<version>-<architecture>-cu<major>/`.
 
 Before every load the plugin hashes the installed files again: a corrupted or tampered file is refused fail-closed with instructions to re-run `python update.py --engine-only --force`. Several ComfyUI instances with different GPUs can share one plugin folder; each uses the engine for its own GPU. One ComfyUI serves one GPU architecture: to use two GPU architectures on one host, run one ComfyUI per architecture with `CUDA_VISIBLE_DEVICES`.
 

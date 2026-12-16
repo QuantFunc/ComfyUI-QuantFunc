@@ -2023,7 +2023,7 @@ _ENGINE_LATEST_MANIFEST_NAME = "latest_manifest.json"
 _ENGINE_VERSIONED_MANIFEST_NAME = "signed_manifest.json"
 _MANIFEST_SIGNING_DOMAIN = b"QF-ENGINE-MANIFEST-V2\n"
 _MANIFEST_VERIFY_PUBKEYS = {
-    "qf-manifest-ed25519-2026-v1": "",
+    "qf-manifest-ed25519-2026-v1": "2fe961c957bfbedb431f111b20c706d1156db7d95a0606e7b9cebafc4f7ea42b",
 }
 _VALID_MANIFEST_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _ENVELOPE_KEY_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$", re.ASCII)
@@ -3524,6 +3524,31 @@ def load_engine_manifest(path=None):
     return doc
 
 
+def _validate_windows_authenticode_org(org):
+    """Validate and return stripped printable ASCII (1..128 chars, no control chars) subject_org."""
+    if not isinstance(org, str) or any(ord(ch) < 32 or ord(ch) >= 127 for ch in org):
+        raise ValueError(f"invalid windows_authenticode.subject_org: {org!r}")
+    clean = org.strip()
+    if not clean or len(clean) > 128:
+        raise ValueError(f"invalid windows_authenticode.subject_org: {org!r}")
+    return clean
+
+
+def _resolve_windows_authenticode_policy(policy):
+    """Resolve (required, expected_org) fail-closed from a verified manifest windows_authenticode dict."""
+    if not isinstance(policy, dict):
+        return True, _WINDOWS_AUTH_ORG
+    eff_org = _WINDOWS_AUTH_ORG
+    if "subject_org" in policy:
+        try:
+            eff_org = _validate_windows_authenticode_org(policy["subject_org"])
+        except ValueError:
+            eff_org = _WINDOWS_AUTH_ORG
+    if policy.get("required") is False:
+        return False, eff_org
+    return True, eff_org
+
+
 def validate_engine_manifest(manifest, *, require_hashes=False):
     """Strictly validate schema v2 R2 engine manifest (zero api.github.com, zero *.r2.dev, strict regexes)."""
     if not isinstance(manifest, dict):
@@ -3568,6 +3593,29 @@ def validate_engine_manifest(manifest, *, require_hashes=False):
             m_val = mirror_order.get(m_key)
             if not isinstance(m_val, list) or not m_val or not all(x in ("r2", "cn") for x in m_val):
                 raise ValueError(f"invalid sources.mirror_order.{m_key} in engine_manifest: {m_val!r}")
+    win_auth = manifest.get("windows_authenticode")
+    if win_auth is not None:
+        if not isinstance(win_auth, dict):
+            raise ValueError("engine_manifest windows_authenticode must be an object")
+        req = win_auth.get("required", True)
+        if "required" in win_auth and not isinstance(win_auth["required"], bool):
+            raise ValueError(f"invalid windows_authenticode.required in engine_manifest: {win_auth['required']!r}")
+        for flag_name in ("require_chain", "require_timestamp"):
+            if flag_name in win_auth:
+                flag_val = win_auth[flag_name]
+                if not isinstance(flag_val, bool):
+                    raise ValueError(f"invalid windows_authenticode.{flag_name} in engine_manifest: {flag_val!r}")
+                if req is True and flag_val is False:
+                    raise ValueError(
+                        f"windows_authenticode.{flag_name} cannot be false when required is true"
+                    )
+        if "subject_org" in win_auth:
+            raw_org = win_auth["subject_org"]
+            clean_org = _validate_windows_authenticode_org(raw_org)
+            if raw_org != clean_org:
+                raise ValueError(
+                    f"windows_authenticode.subject_org must not have leading/trailing whitespace: {raw_org!r}"
+                )
     plats = manifest.get("platforms")
     if not isinstance(plats, dict) or not {"linux", "win32"}.issubset(plats):
         raise ValueError("engine_manifest.platforms must include linux and win32")
@@ -4451,11 +4499,14 @@ def _active_static_manifest(manifest, *, requested_version=None, base_url=None):
     return doc
 
 
-def _enforce_windows_authenticode(parts, names, *, force_windows=None):
+def _enforce_windows_authenticode(parts, names, *, force_windows=None, authenticode_policy=None):
     """Verify native Windows Authenticode before atomic replacement (no PowerShell)."""
+    required, expected_org = _resolve_windows_authenticode_policy(authenticode_policy)
+    if not required:
+        return
     is_win = (platform.system() == "Windows") if force_windows is None else bool(force_windows)
     for part_path, name in zip(parts, names):
-        auth_ok, auth_msg = verify_windows_authenticode(part_path, expected_org=_WINDOWS_AUTH_ORG)
+        auth_ok, auth_msg = verify_windows_authenticode(part_path, expected_org=expected_org)
         if auth_ok is False or (is_win and auth_ok is not True):
             raise RuntimeError(
                 f"QuantFunc refused untrusted Windows binary {name}: {auth_msg}"
@@ -4469,7 +4520,7 @@ def _harden_pair_files(pair_dir, marker, names):
     _harden_posix_mode(marker, 0o644)
 
 
-def _verify_downloaded_pair(parts, names, version, has_kernel):
+def _verify_downloaded_pair(parts, names, version, has_kernel, *, authenticode_policy=None):
     if has_kernel:
         if _BIN_SUBDIR == "windows":
             host_cuda = _host_forbidden_cuda_pe(parts[0])
@@ -4478,7 +4529,7 @@ def _verify_downloaded_pair(parts, names, version, has_kernel):
                     f"the {version} host library unexpectedly imports CUDA ({', '.join(host_cuda)}); "
                     f"PC Engine host must have zero CUDA PE imports"
                 )
-            _enforce_windows_authenticode(parts, names)
+            _enforce_windows_authenticode(parts, names, authenticode_policy=authenticode_policy)
         else:
             host_cuda = _host_forbidden_cuda(parts[0])
             if host_cuda:
@@ -4493,7 +4544,7 @@ def _verify_downloaded_pair(parts, names, version, has_kernel):
                     f"{ids[1]}); nothing was installed"
                 )
     elif _BIN_SUBDIR == "windows":
-        _enforce_windows_authenticode(parts, names)
+        _enforce_windows_authenticode(parts, names, authenticode_policy=authenticode_policy)
 
 
 def _commit_installed_pair(
@@ -4712,7 +4763,13 @@ def _install_pair_from_manifest(
                 raise last_exc
             got[name] = digest
             _harden_posix_mode(part_path, 0o755)
-        _verify_downloaded_pair(parts, [host, kernel], version, True)
+        _verify_downloaded_pair(
+            parts,
+            [host, kernel],
+            version,
+            True,
+            authenticode_policy=plan.get("windows_authenticode"),
+        )
     except Exception as e:
         for p in parts:
             try:
@@ -4956,7 +5013,7 @@ def _install_pair(
             if got[name] != hashes[key]:
                 raise RuntimeError(f"{key} does not match its published SHA-256 (download corrupt or tampered)")
             _harden_posix_mode(part_path, 0o755)
-        _verify_downloaded_pair(parts, names, version, bool(kernel))
+        _verify_downloaded_pair(parts, names, version, bool(kernel), authenticode_policy=None)
     except Exception as e:
         for p in parts:
             try:

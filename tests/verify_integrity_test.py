@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import ast
 import base64
+import contextlib
 import copy
 import ctypes
 import hashlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import struct
@@ -185,9 +187,14 @@ class VerifyIntegrityTests(unittest.TestCase):
 
     def test_manifest_schema_and_mirror_order(self) -> None:
         manifest = json.loads(_MANIFEST_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(manifest.get("status"), "RELEASED")
         self.assertEqual(self.mod.validate_manifest(manifest, require_hashes=False), [])
-        # Pending Stage 1 hashes must fail closed when require_hashes=True
-        self.assertTrue(self.mod.validate_manifest(manifest, require_hashes=True))
+        # Finalized Stage-1 manifest ships real 64-hex SHA-256 digests for all published binaries
+        self.assertEqual(self.mod.validate_manifest(manifest, require_hashes=True), [])
+        # Missing/null hashes must still fail closed when require_hashes=True
+        missing_hash_mf = copy.deepcopy(manifest)
+        missing_hash_mf["platforms"]["linux"]["cuda_majors"]["13"]["host"]["sha256"] = None
+        self.assertTrue(self.mod.validate_manifest(missing_hash_mf, require_hashes=True))
 
         asset = manifest["platforms"]["linux"]["cuda_majors"]["13"]["host"]
         win_asset = manifest["platforms"]["win32"]["cuda_majors"]["13"]["host"]
@@ -664,6 +671,162 @@ class VerifyIntegrityTests(unittest.TestCase):
             no_ts_qfe, no_ts_msg = qfe.verify_windows_authenticode(win_path, windll=no_ts, is_windows=True)
             self.assertFalse(no_ts_qfe)
             self.assertIn("timestamp", no_ts_msg.lower())
+
+    def test_manifest_windows_authenticode_policy_validation(self) -> None:
+        manifest = json.loads(_MANIFEST_PATH.read_text(encoding="utf-8"))
+
+        # required=False and mixed-case CA subject_org pass validation
+        mf_false = copy.deepcopy(manifest)
+        mf_false["windows_authenticode"] = {
+            "required": False,
+            "subject_org": "MYNDEER LLC",
+            "require_chain": True,
+            "require_timestamp": True,
+        }
+        self.assertEqual(self.mod.validate_manifest(mf_false, require_hashes=False), [])
+
+        mf_case = copy.deepcopy(manifest)
+        mf_case["windows_authenticode"] = {
+            "required": True,
+            "subject_org": "myndeer LLC",
+            "require_chain": True,
+            "require_timestamp": True,
+        }
+        self.assertEqual(self.mod.validate_manifest(mf_case, require_hashes=False), [])
+
+        mf_false_relax = copy.deepcopy(manifest)
+        mf_false_relax["windows_authenticode"] = {
+            "required": False,
+            "subject_org": "myndeer LLC",
+            "require_chain": False,
+            "require_timestamp": False,
+        }
+        self.assertEqual(self.mod.validate_manifest(mf_false_relax, require_hashes=False), [])
+
+        # Fail-closed rejections for malformed windows_authenticode fields
+        bad_policies: list[Any] = [
+            None,
+            "skip",
+            {"required": 0, "subject_org": "MYNDEER LLC", "require_chain": True, "require_timestamp": True},
+            {"required": "false", "subject_org": "MYNDEER LLC", "require_chain": True, "require_timestamp": True},
+            {"required": True, "subject_org": "MYNDEER LLC", "require_chain": False, "require_timestamp": True},
+            {"required": True, "subject_org": "MYNDEER LLC", "require_chain": True, "require_timestamp": False},
+            {"required": True, "subject_org": "MYNDEER LLC", "require_chain": 1, "require_timestamp": True},
+            {"required": True, "subject_org": "MYNDEER LLC", "require_chain": True, "require_timestamp": "true"},
+            {"required": True, "subject_org": "", "require_chain": True, "require_timestamp": True},
+            {"required": True, "subject_org": " MYNDEER LLC ", "require_chain": True, "require_timestamp": True},
+            {"required": True, "subject_org": "MYNDEER\nLLC", "require_chain": True, "require_timestamp": True},
+            {"required": True, "subject_org": "MYNDEER\x7fLLC", "require_chain": True, "require_timestamp": True},
+            {"required": True, "subject_org": "A" * 129, "require_chain": True, "require_timestamp": True},
+            {"required": True, "subject_org": None, "require_chain": True, "require_timestamp": True},
+        ]
+        for bad_pol in bad_policies:
+            with self.subTest(bad_policy=bad_pol):
+                m_bad = copy.deepcopy(manifest)
+                m_bad["windows_authenticode"] = bad_pol
+                self.assertTrue(self.mod.validate_manifest(m_bad, require_hashes=False))
+
+    def test_cli_check_authenticode_manifest_driven_policy(self) -> None:
+        manifest = json.loads(_MANIFEST_PATH.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            dll_p = tdir / "quantfunc.dll"
+            dll_p.write_bytes(b"MZ-DUMMY-PE")
+
+            # (1) Finalized on-disk manifest (required=False) -> SKIPPED without calling WinVerifyTrust
+            self.assertIs((manifest.get("windows_authenticode") or {}).get("required"), False)
+            mf_false = copy.deepcopy(manifest)
+            mf_false["windows_authenticode"]["required"] = False
+            mf_false_p = tdir / "mf_false.json"
+            mf_false_p.write_text(json.dumps(mf_false), encoding="utf-8")
+            buf = io.StringIO()
+            with (
+                mock.patch.object(
+                    self.mod,
+                    "verify_windows_authenticode",
+                    side_effect=AssertionError("verify_windows_authenticode must be skipped when required=False"),
+                ),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = self.mod.main(["--manifest", str(mf_false_p), "--file", str(dll_p), "--check-authenticode", "--json"])
+            self.assertEqual(rc, 0)
+            out = json.loads(buf.getvalue())
+            self.assertTrue(out["ok"])
+            wa_chk = next(c for c in out["checks"] if c["check"] == "windows_authenticode")
+            self.assertTrue(wa_chk["ok"])
+            self.assertEqual(wa_chk["status"], "SKIPPED")
+            self.assertIn("Coming soon", wa_chk["detail"])
+
+            # (2) Valid manifest with required=True + custom subject_org -> enforces fail-closed with manifest subject_org
+            mf_true = copy.deepcopy(manifest)
+            mf_true["windows_authenticode"] = {
+                "required": True,
+                "subject_org": "myndeer LLC",
+                "require_chain": True,
+                "require_timestamp": True,
+            }
+            mf_true_p = tdir / "mf_true.json"
+            mf_true_p.write_text(json.dumps(mf_true), encoding="utf-8")
+
+            seen_orgs: list[str] = []
+
+            def _mock_fail(path, *, expected_org=self.mod.EXPECTED_WINDOWS_ORG):
+                _ = path
+                seen_orgs.append(expected_org)
+                return False, "unsigned PE"
+
+            buf_fail = io.StringIO()
+            with (
+                mock.patch.object(self.mod, "verify_windows_authenticode", side_effect=_mock_fail),
+                contextlib.redirect_stdout(buf_fail),
+            ):
+                rc_fail = self.mod.main(["--manifest", str(mf_true_p), "--file", str(dll_p), "--check-authenticode", "--json"])
+            self.assertEqual(rc_fail, 1)
+            self.assertEqual(seen_orgs, ["myndeer LLC"])
+            self.assertFalse(json.loads(buf_fail.getvalue())["ok"])
+
+            seen_orgs.clear()
+
+            def _mock_pass(path, *, expected_org=self.mod.EXPECTED_WINDOWS_ORG):
+                _ = path
+                seen_orgs.append(expected_org)
+                return True, f"verified ({expected_org})"
+
+            buf_pass = io.StringIO()
+            with (
+                mock.patch.object(self.mod, "verify_windows_authenticode", side_effect=_mock_pass),
+                contextlib.redirect_stdout(buf_pass),
+            ):
+                rc_pass = self.mod.main(["--manifest", str(mf_true_p), "--file", str(dll_p), "--check-authenticode", "--json"])
+            self.assertEqual(rc_pass, 0)
+            self.assertEqual(seen_orgs, ["myndeer LLC"])
+            self.assertTrue(json.loads(buf_pass.getvalue())["ok"])
+
+            # (3) --manifest omitted -> enforces EXPECTED_WINDOWS_ORG fail-closed
+            seen_orgs.clear()
+            buf_nomf = io.StringIO()
+            with (
+                mock.patch.object(self.mod, "verify_windows_authenticode", side_effect=_mock_fail),
+                contextlib.redirect_stdout(buf_nomf),
+            ):
+                rc_nomf = self.mod.main(["--file", str(dll_p), "--check-authenticode", "--json"])
+            self.assertEqual(rc_nomf, 1)
+            self.assertEqual(seen_orgs, [self.mod.EXPECTED_WINDOWS_ORG])
+
+            # (4) Invalid manifest with required=False MUST NOT waive Authenticode
+            mf_bad = copy.deepcopy(mf_false)
+            mf_bad["release_tag"] = "../evil"
+            mf_bad_p = tdir / "mf_bad.json"
+            mf_bad_p.write_text(json.dumps(mf_bad), encoding="utf-8")
+            seen_orgs.clear()
+            buf_bad = io.StringIO()
+            with (
+                mock.patch.object(self.mod, "verify_windows_authenticode", side_effect=_mock_fail),
+                contextlib.redirect_stdout(buf_bad),
+            ):
+                rc_bad = self.mod.main(["--manifest", str(mf_bad_p), "--file", str(dll_p), "--check-authenticode", "--json"])
+            self.assertEqual(rc_bad, 1)
+            self.assertEqual(seen_orgs, [self.mod.EXPECTED_WINDOWS_ORG])
 
     def test_mutation_m11_subproc_injection_detected(self) -> None:
         bad_src = "import subprocess\n\ndef f():\n    return subprocess.run(['pwsh'])\n"

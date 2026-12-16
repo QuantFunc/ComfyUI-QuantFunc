@@ -83,6 +83,13 @@ def verify_sha256(path: str | os.PathLike[str], expected_sha256: str | None) -> 
     return True, f"SHA-256 verified ({actual})"
 
 
+def _is_valid_subject_org(org: Any) -> bool:
+    """Return True iff org is a non-empty trimmed printable ASCII string (1..128 chars, no control chars)."""
+    if not isinstance(org, str) or not org or org != org.strip() or len(org) > 128:
+        return False
+    return all(32 <= ord(ch) < 127 for ch in org)
+
+
 def validate_public_https_url(url: Any) -> str:
     """Strictly validate a public HTTPS manifest/release URL with Anti-SSRF host/IP rules (pure stdlib)."""
     if (
@@ -210,8 +217,23 @@ def validate_manifest(manifest: dict[str, Any], *, require_hashes: bool = False)
                 errors.append(f"unexpected cn mirror order: {mirror_order.get('cn')!r}")
 
     win_auth = manifest.get("windows_authenticode")
-    if not isinstance(win_auth, dict) or win_auth.get("subject_org") != EXPECTED_WINDOWS_ORG:
-        errors.append(f"windows_authenticode.subject_org must equal {EXPECTED_WINDOWS_ORG!r}")
+    if not isinstance(win_auth, dict):
+        errors.append("manifest.windows_authenticode must be an object")
+    else:
+        req = win_auth.get("required")
+        if not isinstance(req, bool):
+            errors.append(f"windows_authenticode.required must be a boolean: {req!r}")
+        for flag_name in ("require_chain", "require_timestamp"):
+            flag_val = win_auth.get(flag_name)
+            if not isinstance(flag_val, bool):
+                errors.append(f"windows_authenticode.{flag_name} must be a boolean: {flag_val!r}")
+            elif req is True and flag_val is not True:
+                errors.append(f"windows_authenticode.{flag_name} must be true when required is true")
+        subj_org = win_auth.get("subject_org")
+        if not _is_valid_subject_org(subj_org):
+            errors.append(
+                f"windows_authenticode.subject_org must be trimmed printable ASCII (1..128 chars): {subj_org!r}"
+            )
 
     platforms = manifest.get("platforms")
     if not isinstance(platforms, dict) or not {"linux", "win32"}.issubset(platforms):
@@ -1101,6 +1123,7 @@ def main(argv: list[str] | None = None) -> int:
     checks: list[dict[str, Any]] = []
     ok = True
 
+    valid_manifest_doc: dict[str, Any] | None = None
     if args.manifest:
         try:
             manifest_doc = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
@@ -1112,6 +1135,8 @@ def main(argv: list[str] | None = None) -> int:
             checks.append({"check": "manifest", "ok": not errs, "detail": errs or "valid"})
             if errs:
                 ok = False
+            else:
+                valid_manifest_doc = manifest_doc
 
     if args.file:
         if args.sha256 is not None:
@@ -1134,17 +1159,37 @@ def main(argv: list[str] | None = None) -> int:
             checks.append({"check": "elf_host", "ok": elf_ok, "detail": elf_msg})
             ok = ok and elf_ok
         if args.check_authenticode:
-            win_ok, win_msg = verify_windows_authenticode(args.file)
-            checks.append(
-                {
-                    "check": "windows_authenticode",
-                    "ok": win_ok,
-                    "status": "PASS" if win_ok is True else ("UNVERIFIED" if win_ok is None else "FAIL"),
-                    "detail": win_msg,
-                }
+            wa_cfg = (
+                valid_manifest_doc.get("windows_authenticode")
+                if isinstance(valid_manifest_doc, dict)
+                else None
             )
-            if win_ok is False:
-                ok = False
+            if isinstance(wa_cfg, dict) and wa_cfg.get("required") is False:
+                checks.append(
+                    {
+                        "check": "windows_authenticode",
+                        "ok": True,
+                        "status": "SKIPPED",
+                        "detail": "Windows Authenticode not required by verified release manifest policy (Coming soon in next release)",
+                    }
+                )
+            else:
+                eff_org = (
+                    wa_cfg["subject_org"]
+                    if isinstance(wa_cfg, dict) and _is_valid_subject_org(wa_cfg.get("subject_org"))
+                    else EXPECTED_WINDOWS_ORG
+                )
+                win_ok, win_msg = verify_windows_authenticode(args.file, expected_org=eff_org)
+                checks.append(
+                    {
+                        "check": "windows_authenticode",
+                        "ok": win_ok,
+                        "status": "PASS" if win_ok is True else ("UNVERIFIED" if win_ok is None else "FAIL"),
+                        "detail": win_msg,
+                    }
+                )
+                if win_ok is False or (platform.system() == "Windows" and win_ok is not True):
+                    ok = False
 
     if not checks:
         parser.error("specify at least one of --manifest or --file")
