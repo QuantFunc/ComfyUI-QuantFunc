@@ -346,7 +346,7 @@ def test_manifests_and_transformer_configs_schema():
 # ── 2. Fail-Closed Checkpoint Validation & Legacy FLUX.1 Rejection ───────────
 
 
-def test_flux2_checkpoint_validation_conjunctive_and_legacy_rejection(tmp_path):
+def test_flux2_checkpoint_validation_conjunctive_and_legacy_rejection(tmp_path, monkeypatch):
     manifest = q_f2._load_flux2_manifest()
 
     # Positive 1: BFL Klein 4B & Dev 32B (includes time_in.in_layer.weight)
@@ -368,6 +368,50 @@ def test_flux2_checkpoint_validation_conjunctive_and_legacy_rejection(tmp_path):
     )
     _, probe_dq = q_f2._require_flux2_checkpoint(str(p_diff_q), manifest=manifest, latent_channels=128)
     assert probe_dq["hidden_size"] == 4096
+
+    # Positive 3 & Mutation: BFL and Diffusers packed 4-bit modulation suffixes pass via SSOT
+    packed_mod_paths = []
+    for mod_tail in ("qw_i4_packed", "qw_fp4_packed"):
+        t_bfl_pk = _flux2_bfl_tensors()
+        for base in (
+            "double_stream_modulation_img.lin",
+            "double_stream_modulation_txt.lin",
+            "single_stream_modulation.lin",
+        ):
+            _, shp = t_bfl_pk.pop(f"{base}.weight")
+            t_bfl_pk[f"{base}.{mod_tail}"] = ("U8", [shp[0], shp[1] // 2])
+        p_bfl_pk = _write_mini_safetensors(tmp_path / f"flux2_bfl_{mod_tail}.safetensors", t_bfl_pk)
+        _, probe_bfl_pk = q_f2._require_flux2_checkpoint(str(p_bfl_pk), manifest=manifest, latent_channels=128)
+        assert probe_bfl_pk["hidden_size"] == 3072
+        packed_mod_paths.append(p_bfl_pk)
+
+        t_diff_pk = _flux2_diffusers_tensors(prefix="transformer.", hidden=4096, quant_mod=False)
+        for base in (
+            "transformer.double_stream_modulation_img.linear",
+            "transformer.double_stream_modulation_txt.linear",
+            "transformer.single_stream_modulation.linear",
+        ):
+            _, shp = t_diff_pk.pop(f"{base}.weight")
+            t_diff_pk[f"{base}.{mod_tail}"] = ("U8", [shp[0], shp[1] // 2])
+        p_diff_pk = _write_mini_safetensors(tmp_path / f"flux2_diff_{mod_tail}.safetensors", t_diff_pk)
+        _, probe_diff_pk = q_f2._require_flux2_checkpoint(str(p_diff_pk), manifest=manifest, latent_channels=128)
+        assert probe_diff_pk["hidden_size"] == 4096
+        packed_mod_paths.append(p_diff_pk)
+
+    # Negative 6: Invalid modulation tensor tail rejected fail-closed
+    t_bad_tail = _flux2_bfl_tensors()
+    t_bad_tail.pop("single_stream_modulation.lin.weight")
+    t_bad_tail["single_stream_modulation.lin.bogus_tail"] = ("U8", [9216, 1536])
+    p_bad_tail = _write_mini_safetensors(tmp_path / "flux2_bad_mod_tail.safetensors", t_bad_tail)
+    with pytest.raises(RuntimeError, match="missing required FLUX.2 global modulation"):
+        q_f2._require_flux2_checkpoint(str(p_bad_tail), manifest=manifest, latent_channels=128)
+
+    # Mutation: reverting _VALID_MOD_TAILS to pre-SSOT set MUST reject packed modulation checkpoints
+    with monkeypatch.context() as mp:
+        mp.setattr(q_f2, "_VALID_MOD_TAILS", ("weight", "qweight", "qweight_n64", "comfy_quant"))
+        for p_pk in packed_mod_paths:
+            with pytest.raises(RuntimeError, match="missing required FLUX.2 global modulation"):
+                q_f2._require_flux2_checkpoint(str(p_pk), manifest=manifest, latent_channels=128)
 
     # Negative 1: BFL FLUX.1 with vector_in / .img_mod. / .txt_mod. / single_blocks.0.modulation.
     for bad_key in (

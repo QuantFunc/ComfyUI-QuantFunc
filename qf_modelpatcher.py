@@ -502,6 +502,7 @@ class QFSessionModelMixin:
     _ENGINE_IGNORED_COND_KEYS = ()
     _TAG = ""
     _REFUSED_HINT = ""
+    _ENGINE_HAS_DEFAULT_REFINE = False
     _qf_supports_rank_local = True
 
     def _init_session_state(self, engine, *, arm_concat_channels=None):
@@ -576,30 +577,45 @@ class QFSessionModelMixin:
         self._qf_refine_step_anchor = norm.get("refine_step_anchor")
 
     def _effective_refine_opts(self):
-        pct = getattr(self, "_qf_refine_step_pct", None)
-        algo = getattr(self, "_qf_refine_algo", None)
-        anc = getattr(self, "_qf_refine_step_anchor", None)
-        if pct is None:
-            raw_pct = os.environ.get("QF_REFINE_STEP_PCT", "").strip()
-            if raw_pct:
-                pct = float(raw_pct)
-        if algo is None:
-            raw_algo = os.environ.get("QF_REFINE_ALGO", "").strip()
-            if raw_algo:
-                algo = raw_algo
-        if anc is None:
-            raw_anc = os.environ.get("QF_REFINE_STEP_ANCHOR", "").strip()
-            if raw_anc:
-                anc = raw_anc
+        explicit_pct = getattr(self, "_qf_refine_step_pct", None)
+        explicit_algo = getattr(self, "_qf_refine_algo", None)
+        explicit_anc = getattr(self, "_qf_refine_step_anchor", None)
+        raw_env_pct = os.environ.get("QF_REFINE_STEP_PCT", "").strip()
+        raw_env_algo = os.environ.get("QF_REFINE_ALGO", "").strip()
+        raw_env_anc = os.environ.get("QF_REFINE_STEP_ANCHOR", "").strip()
+        pct = explicit_pct
+        if pct is None and raw_env_pct:
+            try:
+                pct = float(raw_env_pct)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"CA_OPT_RPCT: invalid QF_REFINE_STEP_PCT={raw_env_pct!r}; expected finite number in [0, 100]"
+                ) from exc
+        algo = explicit_algo if explicit_algo is not None else (raw_env_algo or None)
+        anc = explicit_anc if explicit_anc is not None else (raw_env_anc or None)
         if pct is None and algo is None and anc is None:
             return {}
-        return qfe.normalize_refine_options(
+        norm = qfe.normalize_refine_options(
             {
                 "refine_step_pct": pct,
                 "refine_algo": algo,
                 "refine_step_anchor": anc,
             }
         )
+        qf_eng = getattr(self, "_qf", None)
+        lib = getattr(qf_eng, "lib", None) if qf_eng is not None else None
+        is_real_or_ver = qfe.is_real_or_versioned_engine_lib(lib)
+        eff_pct = norm.get("refine_step_pct")
+        if eff_pct == 0.0:
+            needs_zero_suppress = bool(getattr(self, "_ENGINE_HAS_DEFAULT_REFINE", False)) or bool(raw_env_pct)
+            if not needs_zero_suppress:
+                return {}
+            if not is_real_or_ver or qfe.engine_supports_v028(lib):
+                return {"refine_step_pct": 0.0}
+            return {}
+        if is_real_or_ver:
+            qfe.assert_engine_supports_v028(lib, "step-level precision refinement")
+        return norm
 
     def _clear_schedule_cache(self):
         d = vars(self)

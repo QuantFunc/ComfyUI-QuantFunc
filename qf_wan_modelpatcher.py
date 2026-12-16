@@ -16,6 +16,7 @@ import comfy.supported_models
 import comfy.utils
 
 from . import qf_engine as qfe
+from . import qf_file_hints as qfh
 from . import qf_modelpatcher as qfmp
 from .qf_modelpatcher import _qf_dtype, QFSessionModelMixin
 
@@ -120,15 +121,7 @@ def _require_wan22_checkpoint(weights_path, manifest=None):
         )
     out_dim = int(head_shape[0]) // patch_area
 
-    has_block_attn = any(
-        k in stripped
-        for k in (
-            "blocks.0.self_attn.q.weight",
-            "blocks.0.self_attn.q.qweight",
-            "blocks.0.attn1.to_q.weight",
-            "blocks.0.attn1.to_q.qweight",
-        )
-    )
+    has_block_attn = qfh.has_any_linear_weight(stripped, ("blocks.0.self_attn.q", "blocks.0.attn1.to_q"))
     if not has_block_attn:
         raise RuntimeError(
             f"qf_native {FAMILY}: checkpoint lacks expected blocks.0 attention weights: {weights_path}"
@@ -151,11 +144,10 @@ def _require_wan22_checkpoint(weights_path, manifest=None):
 
     ffn_key, ffn_entry = _find_first_entry(
         stripped,
-        (
-            "blocks.0.ffn.0.weight",
-            "blocks.0.ffn.0.qweight",
-            "blocks.0.ffn.net.0.proj.weight",
-            "blocks.0.ffn.net.0.proj.qweight",
+        tuple(
+            f"{stem}{suf}"
+            for stem in ("blocks.0.ffn.0", "blocks.0.ffn.net.0.proj")
+            for suf in qfh.LINEAR_WEIGHT_SUFFIXES
         ),
     )
     if isinstance(ffn_entry, dict) and isinstance(ffn_entry.get("shape"), list) and len(ffn_entry["shape"]) == 2:

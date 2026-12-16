@@ -28,5 +28,12 @@
       "*mmh3*fl2va*nvfp4*",
       "*mmh3*ref2va*nvfp4*"
     ]
-  }
+  },
+  "exclude_file_hints": [
+    "*vae*",
+    "*lora*",
+    "*text_encoder*",
+    "*clip*",
+    "*upscaler*"
+  ]
 }

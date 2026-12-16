@@ -18,6 +18,7 @@ import comfy.supported_models_base
 
 from . import qf_cond_select
 from . import qf_engine as qfe
+from . import qf_file_hints as qfh
 from . import qf_modelpatcher as qfmp
 from .qf_modelpatcher import _qf_dtype
 
@@ -46,7 +47,8 @@ _LORA_KEY_SUBSTRS = (".lora_up.", ".lora_down.", ".lora_a.", ".lora_b.", ".hada_
 _FP8_DTYPES = ("F8_E4M3", "F8_E5M2", "F8_E8M0")
 _DENSE_FLOAT_DTYPES = ("F32", "F16", "BF16", "F64")
 _QUANT_INT_DTYPES = ("I8", "U8")
-_INT4_SCALE_SUFFIXES = (".wscales", ".weight_scale", ".weight_scale_2", ".scales")
+_PACKED_4BIT_WEIGHT_SUFFIXES = qfh.PACKED_4BIT_WEIGHT_SUFFIXES
+_INT4_SCALE_SUFFIXES = qfh.INT4_SCALE_SUFFIXES + (".weight_scale", ".weight_scale_2", ".scales")
 _GPTQ_AWQ_FORBIDDEN_SUFFIXES = (".qzeros", ".g_idx")
 _COMFY_ATTN_CONFIG_SUFFIX = ".comfy_attention.config"
 _ROPE_OPTION_KEYS = ("scale_x", "scale_y", "shift_t", "shift_y", "shift_x")
@@ -102,26 +104,8 @@ def _expected_context_dim_from_cfg(cfg_doc):
 
 
 def _validate_fibo2_quant_entry(obj, source, expected_convrot_groupsize):
-    """Validate one quantization descriptor entry aligned with engine convrot_groupsize semantics.
-
-    When convrot is True:
-      - Omitting "convrot_groupsize" is allowed (defaults to expected_convrot_groupsize).
-      - Providing "convrot_groupsize" with a bool, non-int, or value != expected_convrot_groupsize
-        is rejected fail-closed with ValueError.
-    """
-    if not isinstance(obj, dict):
-        raise ValueError(f"malformed quant metadata entry in {source}")
-    fmt = obj.get("format")
-    if not isinstance(fmt, str) or not fmt:
-        raise ValueError(f"missing quant 'format' in {source}")
-    if obj.get("convrot") is True and "convrot_groupsize" in obj:
-        gs = obj["convrot_groupsize"]
-        exp = int(expected_convrot_groupsize)
-        if isinstance(gs, bool) or not isinstance(gs, int) or gs != exp:
-            raise ValueError(
-                f"unsupported convrot_groupsize={gs!r} in {source}; "
-                f"expected integer {exp} (convert checkpoint before loading)"
-            )
+    """Validate one quantization descriptor entry aligned with engine convrot_groupsize semantics."""
+    qfh.validate_quant_entry(obj, source, expected_convrot_groupsize=int(expected_convrot_groupsize))
 
 
 def _anchor_matches(stripped_keys, hint):
@@ -261,7 +245,7 @@ def _require_fibo2_checkpoint(weights_path, manifest=None, latent_channels=None)
             has_valid_qmeta = True
 
         has_valid_qweight = False
-        qw_keys = [sk for sk in stripped if sk.endswith((".qweight", ".qweight_n64"))]
+        qw_keys = [sk for sk in stripped if sk.endswith(_PACKED_4BIT_WEIGHT_SUFFIXES)]
         if qw_keys:
             if any(sk.endswith(_GPTQ_AWQ_FORBIDDEN_SUFFIXES) for sk in stripped):
                 raise ValueError(
@@ -278,6 +262,8 @@ def _require_fibo2_checkpoint(weights_path, manifest=None, latent_channels=None)
             if not any(sk.endswith(_INT4_SCALE_SUFFIXES) for sk in stripped):
                 raise ValueError(f"qf_native {FAMILY}: quantized checkpoint lacks required scale tensors")
             has_valid_qweight = True
+
+        has_valid_managed_kv = qfh.has_valid_managed_kv_quant(meta, stripped, err_prefix=f"qf_native {FAMILY}: ")
 
         has_valid_comfy_quant = False
         cq_keys = sorted(sk for sk in stripped if sk.endswith(".comfy_quant"))
@@ -316,7 +302,7 @@ def _require_fibo2_checkpoint(weights_path, manifest=None, latent_channels=None)
                 "comfy_attention.config",
             )
 
-    if not (has_valid_qweight or has_valid_qmeta or has_valid_comfy_quant):
+    if not (has_valid_qweight or has_valid_qmeta or has_valid_comfy_quant or has_valid_managed_kv):
         weight_dtypes = sorted({
             str(info.get("dtype"))
             for sk, info in stripped.items()

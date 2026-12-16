@@ -36,8 +36,6 @@ EXPECTED_WORKFLOWS = {
     "QuantFunc-LTX25-t2v.json",
     "QuantFunc-MiniMaxH3-Image-edit.json",
     "QuantFunc-MiniMaxH3-Image-t2i.json",
-    "QuantFunc-MiniMaxH3-fl2va-4step.json",
-    "QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json",
     "QuantFunc-MiniMaxH3-fl2va-flex-6step.json",
     "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json",
     "QuantFunc-MiniMaxH3-ref2va-4step.json",
@@ -157,9 +155,11 @@ FACE_REFINE_WORKFLOW_SPECS = {
         "save_prefix": "video/QuantFunc_FaceRefine_Video",
         "model_src_type": "QuantFuncH3Loader",
         "vae_src_type": "QuantFuncFastVAE",
-        "vae_file": "minimax_h3_video_vae_int8_convrot.safetensors",
+        "vae_file": "minimax_h3_video_vae_36L_quantfunc_int4.safetensors",
+        "vae_nvfp4_file": "minimax_h3_video_vae_36L_quantfunc_nvfp4.safetensors",
         "vae_title": "QuantFunc Universal Fast VAE (video)",
-        "loader_transformer": "minimax_h3_ref2va_4step_quantfunc_int8convRot.safetensors",
+        "loader_transformer": "minimax_h3_ref2va_4step_quantfunc_int4.safetensors",
+        "loader_transformer_nvfp4": "minimax_h3_ref2va_4step_quantfunc_nvfp4.safetensors",
         "loader_sparse_attn": "fast",
         "pos_src_type": "CLIPTextEncode",
         "has_neg": True,
@@ -184,12 +184,6 @@ EMBEDDED_FACE_REFINE_GROUP_TITLE = (
     "Optional Face Refine — Muted by Default (Right-Click Group → Set Group Nodes to Always / Ctrl+M)"
 )
 EMBEDDED_MUTED_FACE_REFINE_WORKFLOW_SPECS = {
-    "QuantFunc-MiniMaxH3-fl2va-4step.json": {
-        "pos_src_type": "MiniMaxH3ImageToVideo",
-    },
-    "QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json": {
-        "pos_src_type": "QuantFuncH3ImageToVideoStage2",
-    },
     "QuantFunc-MiniMaxH3-fl2va-flex-6step.json": {
         "pos_src_type": "MiniMaxH3ImageToVideo",
     },
@@ -317,23 +311,6 @@ COND_SELECT_WORKFLOW_SPECS = {
         ),
         "expected_widgets": COND_SELECT_H3_6STEP_WIDGETS,
     },
-    "QuantFunc-MiniMaxH3-fl2va-4step.json": {
-        "upstream_type": "QuantFuncNativeLoRA",
-        "upstream_mode": 4,
-        "consumer_types": ("BasicGuider", H3_FLEX_SCHEDULER_TYPE, REGION_REFINE_NODE_TYPE),
-        "cond_slots": (("MiniMaxH3ImageToVideo", ("first_frame", "last_frame")),),
-        "expected_widgets": COND_SELECT_H3_4STEP_WIDGETS,
-    },
-    "QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json": {
-        "upstream_type": "QuantFuncNativeLoRA",
-        "upstream_mode": 4,
-        "consumer_types": ("BasicGuider", H3_FLEX_SCHEDULER_TYPE, H3_PROGRESSIVE_SAMPLER_TYPE, REGION_REFINE_NODE_TYPE),
-        "cond_slots": (
-            ("MiniMaxH3ImageToVideo", ("first_frame", "last_frame")),
-            ("QuantFuncH3ImageToVideoStage2", ("first_frame", "last_frame")),
-        ),
-        "expected_widgets": COND_SELECT_H3_4STEP_WIDGETS,
-    },
     "QuantFunc-MiniMaxH3-fl2va-flex-6step.json": {
         "upstream_type": "QuantFuncNativeLoRA",
         "upstream_mode": 4,
@@ -416,56 +393,9 @@ REFS_SPEEDUP_FALSE_WORKFLOWS = frozenset({
 })
 
 H3_LIGHTX2V_4STEP_SPECS = {
-    "QuantFunc-MiniMaxH3-fl2va-4step.json": {
-        "transformer": "minimax_h3_fl2va_4step_quantfunc_int8convRot.safetensors",
-        "lora": "minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors",
-        "lora_url": "https://huggingface.co/lightx2v/Minimax-h3-Turbo/resolve/main/minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors",
-        "double_sampling": False,
-        "split_step": None,
-        "steps": "4",
-        "schedule": "curved_4step",
-        "stage1_type": "MiniMaxH3ImageToVideo",
-        "stage2_type": None,
-        "canvas": (640, 640, 124),
-        "attention_backend": "int8",
-        "sparse_attn": "fast",
-        "quality_enhance": False,
-        "step_cache": 0.0,
-        "block_cache": 0.0,
-        "audio_enhance": False,
-        "refs_speedup": True,
-        "pinned_memory": False,
-        "save_prefix": "video/QuantFunc_H3_fl2va_4step",
-        "expected_note_attn": "attention int8.",
-        "expected_note_mode": "sparse_attn fast",
-        "expected_note_qe": "quality_enhance off",
-    },
-    "QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json": {
-        "transformer": "minimax_h3_fl2va_4step_quantfunc_int8convRot.safetensors",
-        "lora": "minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors",
-        "lora_url": "https://huggingface.co/lightx2v/Minimax-h3-Turbo/resolve/main/minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors",
-        "double_sampling": True,
-        "split_step": 2,
-        "steps": "4",
-        "schedule": "curved_4step",
-        "stage1_type": "MiniMaxH3ImageToVideo",
-        "stage2_type": "QuantFuncH3ImageToVideoStage2",
-        "canvas": (672, 384, 124),
-        "attention_backend": "int8",
-        "sparse_attn": "fast",
-        "quality_enhance": False,
-        "step_cache": 0.0,
-        "block_cache": 0.0,
-        "audio_enhance": False,
-        "refs_speedup": True,
-        "pinned_memory": False,
-        "save_prefix": "video/QuantFunc_H3_fl2va_4step_two_stage",
-        "expected_note_attn": "attention int8.",
-        "expected_note_mode": "sparse_attn fast",
-        "expected_note_qe": "quality_enhance off",
-    },
     "QuantFunc-MiniMaxH3-ref2va-4step.json": {
-        "transformer": "minimax_h3_ref2va_4step_quantfunc_int8convRot.safetensors",
+        "transformer": "minimax_h3_ref2va_4step_quantfunc_int4.safetensors",
+        "transformer_nvfp4": "minimax_h3_ref2va_4step_quantfunc_nvfp4.safetensors",
         "lora": "minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors",
         "lora_url": "https://huggingface.co/lightx2v/Minimax-h3-Turbo/resolve/main/minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors",
         "double_sampling": False,
@@ -489,7 +419,8 @@ H3_LIGHTX2V_4STEP_SPECS = {
         "expected_note_qe": "quality_enhance off",
     },
     "QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json": {
-        "transformer": "minimax_h3_ref2va_4step_quantfunc_int8convRot.safetensors",
+        "transformer": "minimax_h3_ref2va_4step_quantfunc_int4.safetensors",
+        "transformer_nvfp4": "minimax_h3_ref2va_4step_quantfunc_nvfp4.safetensors",
         "lora": "minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors",
         "lora_url": "https://huggingface.co/lightx2v/Minimax-h3-Turbo/resolve/main/minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors",
         "double_sampling": True,
@@ -516,7 +447,8 @@ H3_LIGHTX2V_4STEP_SPECS = {
 
 H3_FLEX_6STEP_SPECS = {
     "QuantFunc-MiniMaxH3-fl2va-flex-6step.json": {
-        "transformer": "minimax_h3_fl2va_6step_quantfunc_int8convRot.safetensors",
+        "transformer": "minimax_h3_fl2va_6step_quantfunc_int4.safetensors",
+        "transformer_nvfp4": "minimax_h3_fl2va_6step_quantfunc_nvfp4.safetensors",
         "lora": "flex_fl2av_adapter-qf-bf16.safetensors",
         "double_sampling": False,
         "split_step": None,
@@ -533,7 +465,8 @@ H3_FLEX_6STEP_SPECS = {
         "expected_note_qe": "quality_enhance off",
     },
     "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json": {
-        "transformer": "minimax_h3_fl2va_6step_quantfunc_int8convRot.safetensors",
+        "transformer": "minimax_h3_fl2va_6step_quantfunc_int4.safetensors",
+        "transformer_nvfp4": "minimax_h3_fl2va_6step_quantfunc_nvfp4.safetensors",
         "lora": "flex_fl2av_adapter-qf-bf16.safetensors",
         "double_sampling": True,
         "split_step": 3,
@@ -550,7 +483,8 @@ H3_FLEX_6STEP_SPECS = {
         "expected_note_qe": "quality_enhance off",
     },
     "QuantFunc-MiniMaxH3-ref2va-flex-6step.json": {
-        "transformer": "minimax_h3_ref2va_6step_quantfunc_int8convRot.safetensors",
+        "transformer": "minimax_h3_ref2va_6step_quantfunc_int4.safetensors",
+        "transformer_nvfp4": "minimax_h3_ref2va_6step_quantfunc_nvfp4.safetensors",
         "lora": "flex_ref2av_adapter-qf-bf16.safetensors",
         "double_sampling": False,
         "split_step": None,
@@ -567,7 +501,8 @@ H3_FLEX_6STEP_SPECS = {
         "expected_note_qe": "quality_enhance off",
     },
     "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json": {
-        "transformer": "minimax_h3_ref2va_6step_quantfunc_int8convRot.safetensors",
+        "transformer": "minimax_h3_ref2va_6step_quantfunc_int4.safetensors",
+        "transformer_nvfp4": "minimax_h3_ref2va_6step_quantfunc_nvfp4.safetensors",
         "lora": "flex_ref2av_adapter-qf-bf16.safetensors",
         "double_sampling": True,
         "split_step": 3,
@@ -592,12 +527,6 @@ VIDEO_RESOLUTION_SPECS = {
         "stage1_type": "EmptyLTXVLatentVideo",
         "stage2_type": None,
     },
-    "QuantFunc-MiniMaxH3-fl2va-4step.json": {
-        "kind": "h3_single",
-        "expected_widgets": ["480p", "1:1 (Square)", 1.5, "nearest-exact"],
-        "stage1_type": "MiniMaxH3ImageToVideo",
-        "stage2_type": None,
-    },
     "QuantFunc-MiniMaxH3-fl2va-flex-6step.json": {
         "kind": "h3_single",
         "expected_widgets": ["480p", "1:1 (Square)", 1.5, "nearest-exact"],
@@ -615,12 +544,6 @@ VIDEO_RESOLUTION_SPECS = {
         "expected_widgets": ["480p", "1:1 (Square)", 1.5, "nearest-exact"],
         "stage1_type": "MiniMaxH3ReferenceToVideo",
         "stage2_type": None,
-    },
-    "QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json": {
-        "kind": "h3_double",
-        "expected_widgets": ["768p", "16:9 (Widescreen)", 2.0, "nearest-exact"],
-        "stage1_type": "MiniMaxH3ImageToVideo",
-        "stage2_type": "QuantFuncH3ImageToVideoStage2",
     },
     "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json": {
         "kind": "h3_double",
@@ -655,8 +578,10 @@ def _expected_sampler_name(name):
 QI21_LORA_FILE = "qwen_image_21_lightning_v2_rl_4steps_lora_rank64.safetensors"
 QI21_VAE_FILE = "qwen_image_2.1_vae_bf16.safetensors"
 KREA2_VAE_FILE = "qwen_image_vae.safetensors"
-H3_VIDEO_VAE_FILE = "minimax_h3_video_vae_int8_convrot.safetensors"
-H3_FAST_VIDEO_VAE_FILE = "minimax-h3-fast-vae-int8.safetensors"
+H3_VIDEO_VAE_FILE = "minimax_h3_video_vae_36L_quantfunc_int4.safetensors"
+H3_VIDEO_VAE_NVFP4_FILE = "minimax_h3_video_vae_36L_quantfunc_nvfp4.safetensors"
+H3_FAST_VIDEO_VAE_FILE = "minimax_h3_fast_vae_24L_quantfunc_int4.safetensors"
+H3_FAST_VIDEO_VAE_NVFP4_FILE = "minimax_h3_fast_vae_24L_quantfunc_nvfp4.safetensors"
 H3_FAST_VAE_REPO = "QuantFunc/Minimax-H3-Quantfunc-4bit"
 H3_AUDIO_VAE_FILE = "minimax_h3_audio_vae_fp32.safetensors"
 H3_TEXT_ENCODER_FILE = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
@@ -940,7 +865,28 @@ def _check_topology(name, doc):
                 if lid not in links_by_id or links_by_id[lid][3] != nid or links_by_id[lid][4] != i_idx:
                     raise ValueError(f"{name}: node {nid}.inputs[{i_idx}] dangling/mismatched ref {lid}")
         if node.get("type") != "MarkdownNote" and nid not in connected:
-            raise ValueError(f"{name}: orphan node id={nid} type={node.get('type')!r}")
+            ntype = node.get("type") or ""
+            wv = node.get("widgets_values")
+            is_paired_muted_nvfp4 = (
+                node.get("mode", 0) == 2
+                and (ntype == "QuantFuncFastVAE" or (ntype.startswith("QuantFunc") and ntype.endswith("Loader")))
+                and isinstance(wv, list)
+                and len(wv) >= 1
+                and isinstance(wv[0], str)
+                and wv[0].endswith("_nvfp4.safetensors")
+                and sum(
+                    1
+                    for other in nodes_by_id.values()
+                    if other.get("type") == ntype and other.get("mode", 0) == 0 and other["id"] in connected
+                ) >= 1
+                and sum(
+                    1
+                    for other in nodes_by_id.values()
+                    if other.get("type") == ntype and other.get("mode", 0) == 2 and other["id"] not in connected
+                ) == 1
+            )
+            if not is_paired_muted_nvfp4:
+                raise ValueError(f"{name}: orphan node id={nid} type={node.get('type')!r}")
 
 
 class _ContractSampling:
@@ -968,8 +914,8 @@ def _validate_loader_node(name, node, loader_schemas):
     props = node.get("properties")
     if not isinstance(props, dict):
         raise ValueError(f"{name}: node {nid} ({ntype}) missing properties dict")
-    if props.get("qf_layout") != 7 or isinstance(props.get("qf_layout"), bool):
-        raise ValueError(f"{name}: node {nid} ({ntype}) properties.qf_layout={props.get('qf_layout')!r} != 7")
+    if props.get("qf_layout") != 8 or isinstance(props.get("qf_layout"), bool):
+        raise ValueError(f"{name}: node {nid} ({ntype}) properties.qf_layout={props.get('qf_layout')!r} != 8")
     if props.get("qf_sol_version") != 3 or isinstance(props.get("qf_sol_version"), bool):
         raise ValueError(f"{name}: node {nid} ({ntype}) properties.qf_sol_version={props.get('qf_sol_version')!r} != 3")
     if props.get("Node name for S&R") != ntype:
@@ -1698,6 +1644,52 @@ def _validate_h3_lora_and_model_chain(
     return lora
 
 
+_DUAL_LOADER_FORBIDDEN_FILENAME_TOKENS = ("pika", "hybrid", "fl2va_4step", "r128", "r64_base")
+
+
+def _validate_muted_nvfp4_sibling(name, doc, muted_nodes, *, expected_nvfp4, expected_dir, expected_type):
+    """Enforce exact 1-to-1 muted (mode=2) SM120 NVFP4 sibling node with complete properties.models & zero overlap."""
+    if len(muted_nodes) != 1 or muted_nodes[0].get("mode", 0) != 2:
+        raise ValueError(
+            f"{name}: expected unique muted (mode=2) SM120 NVFP4 {expected_type}, got {len(muted_nodes)}"
+        )
+    node = muted_nodes[0]
+    nid = node.get("id")
+    if node.get("type") != expected_type:
+        raise ValueError(f"{name}: muted NVFP4 node {nid} type={node.get('type')!r} != {expected_type!r}")
+    wv = node.get("widgets_values")
+    if not isinstance(wv, list) or not wv or wv[0] != expected_nvfp4:
+        raise ValueError(
+            f"{name}: muted NVFP4 {expected_type} id={nid} widgets_values[0]={wv[0] if isinstance(wv, list) and wv else None!r} != {expected_nvfp4!r}"
+        )
+    lower_fn = wv[0].lower()
+    for bad_tok in _DUAL_LOADER_FORBIDDEN_FILENAME_TOKENS:
+        if bad_tok in lower_fn:
+            raise ValueError(f"{name}: muted NVFP4 {expected_type} id={nid} forbidden filename token {bad_tok!r}")
+    props = node.get("properties") or {}
+    if props.get("Node name for S&R") != expected_type:
+        raise ValueError(f"{name}: muted NVFP4 {expected_type} id={nid} S&R mismatch")
+    models = props.get("models")
+    if not isinstance(models, list) or not models:
+        raise ValueError(f"{name}: muted NVFP4 {expected_type} id={nid} missing properties.models")
+    entry = next((m for m in models if isinstance(m, dict) and m.get("name") == expected_nvfp4), None)
+    if entry is None or entry.get("directory") != expected_dir or not str(entry.get("url") or "").startswith("https://"):
+        raise ValueError(
+            f"{name}: muted NVFP4 {expected_type} id={nid} invalid properties.models entry for {expected_nvfp4!r}: {models!r}"
+        )
+    if expected_type == "QuantFuncFastVAE":
+        size = node.get("size")
+        if not isinstance(size, list) or len(size) != 2 or size[1] != 58:
+            raise ValueError(f"{name}: muted NVFP4 QuantFuncFastVAE id={nid} height != 58: {size!r}")
+        if wv != [expected_nvfp4]:
+            raise ValueError(f"{name}: muted NVFP4 QuantFuncFastVAE id={nid} must be single-slot [{expected_nvfp4!r}]")
+        if node.get("widgets_values_named") != {"vae_name": expected_nvfp4}:
+            raise ValueError(f"{name}: muted NVFP4 QuantFuncFastVAE id={nid} widgets_values_named mismatch")
+        if node.get("inputs"):
+            raise ValueError(f"{name}: muted NVFP4 QuantFuncFastVAE id={nid} unexpected inputs")
+    _check_node_no_overlap(name, doc, node)
+
+
 def _validate_minimax_h3(name, raw_text, doc, loaders):
     h3_loaders = [(n, vals) for n, vals in loaders if n.get("type") == "QuantFuncH3Loader"]
     if not h3_loaders:
@@ -1718,13 +1710,22 @@ def _validate_minimax_h3(name, raw_text, doc, loaders):
             f"{name}: MiniMax-H3 workflow must use QuantFuncFastVAE instead of legacy QuantFuncH3VAE"
         )
     qf_vaes = [n for n in doc["nodes"] if n.get("type") == "QuantFuncFastVAE"]
+    active_qf_vaes = [n for n in qf_vaes if n.get("mode", 0) == 0]
+    muted_qf_vaes = [n for n in qf_vaes if n.get("mode", 0) == 2]
     stock_vaes = [n for n in doc["nodes"] if n.get("type") == "VAELoader"]
-    if len(qf_vaes) != 1:
-        raise ValueError(f"{name}: expected 1 QuantFuncFastVAE video node, got {len(qf_vaes)}")
-    _validate_quantfunc_fast_vae_node(name, doc, qf_vaes[0], H3_VIDEO_VAE_FILE)
-    if qf_vaes[0].get("title") != "QuantFunc Universal Fast VAE (video)":
+    if len(active_qf_vaes) != 1 or len(qf_vaes) != 2:
         raise ValueError(
-            f"{name}: QuantFuncFastVAE video node title={qf_vaes[0].get('title')!r} != 'QuantFunc Universal Fast VAE (video)'"
+            f"{name}: expected 1 active INT4 + 1 muted SM120 NVFP4 QuantFuncFastVAE video node, "
+            f"got active={len(active_qf_vaes)} muted={len(muted_qf_vaes)} total={len(qf_vaes)}"
+        )
+    _validate_quantfunc_fast_vae_node(name, doc, active_qf_vaes[0], H3_VIDEO_VAE_FILE)
+    _validate_muted_nvfp4_sibling(
+        name, doc, muted_qf_vaes,
+        expected_nvfp4=H3_VIDEO_VAE_NVFP4_FILE, expected_dir="vae", expected_type="QuantFuncFastVAE",
+    )
+    if active_qf_vaes[0].get("title") != "QuantFunc Universal Fast VAE (video)":
+        raise ValueError(
+            f"{name}: QuantFuncFastVAE video node title={active_qf_vaes[0].get('title')!r} != 'QuantFunc Universal Fast VAE (video)'"
         )
     if len(stock_vaes) != 1:
         raise ValueError(f"{name}: expected 1 stock VAELoader audio node, got {len(stock_vaes)}")
@@ -1765,6 +1766,8 @@ def _validate_minimax_h3(name, raw_text, doc, loaders):
         raise ValueError(f"{name}: MarkdownNote id=1 widgets_values_named['text'] out of sync")
     if H3_VIDEO_VAE_FILE not in text:
         raise ValueError(f"{name}: MarkdownNote id=1 must mention {H3_VIDEO_VAE_FILE!r}")
+    if H3_VIDEO_VAE_NVFP4_FILE not in text:
+        raise ValueError(f"{name}: MarkdownNote id=1 must mention {H3_VIDEO_VAE_NVFP4_FILE!r}")
     if H3_FAST_VIDEO_VAE_FILE not in text:
         raise ValueError(f"{name}: MarkdownNote id=1 must mention optional {H3_FAST_VIDEO_VAE_FILE!r}")
     if H3_FAST_VAE_REPO not in text:
@@ -1831,15 +1834,28 @@ def _validate_minimax_h3(name, raw_text, doc, loaders):
 
 def _validate_minimax_h3_lightx2v_4step(name, doc, h3_loaders, note_text):
     sspec = H3_LIGHTX2V_4STEP_SPECS[name]
-    if len(h3_loaders) != 1:
-        raise ValueError(f"{name}: expected unique QuantFuncH3Loader, got {len(h3_loaders)}")
-    loader_node, lvals = h3_loaders[0]
-    if loader_node.get("mode", 0) != 0:
-        raise ValueError(f"{name}: QuantFuncH3Loader id={loader_node['id']} must be active (mode=0)")
+    active_h3 = [(n, v) for n, v in h3_loaders if n.get("mode", 0) == 0]
+    muted_h3 = [n for n, _v in h3_loaders if n.get("mode", 0) == 2]
+    if len(active_h3) != 1 or len(h3_loaders) != 2:
+        raise ValueError(
+            f"{name}: expected 1 active INT4 + 1 muted SM120 NVFP4 QuantFuncH3Loader, "
+            f"got active={len(active_h3)} muted={len(muted_h3)} total={len(h3_loaders)}"
+        )
+    loader_node, lvals = active_h3[0]
+    _validate_muted_nvfp4_sibling(
+        name, doc, muted_h3,
+        expected_nvfp4=sspec["transformer_nvfp4"], expected_dir="diffusion_models", expected_type="QuantFuncH3Loader",
+    )
     if lvals.get("transformer") != sspec["transformer"]:
         raise ValueError(
             f"{name}: QuantFuncH3Loader.transformer={lvals.get('transformer')!r} != {sspec['transformer']!r}"
         )
+    if (
+        lvals.get("refine_step_pct") != 0.0
+        or lvals.get("refine_algo") != "int8convrot"
+        or lvals.get("refine_step_anchor") != "auto"
+    ):
+        raise ValueError(f"{name}: QuantFuncH3Loader refine defaults mismatch: {lvals!r}")
     for field in ("attention_backend", "sparse_attn", "quality_enhance",
                   "step_cache", "block_cache", "audio_enhance", "refs_speedup", "pinned_memory"):
         expected = sspec[field]
@@ -2066,15 +2082,28 @@ def _validate_minimax_h3_lightx2v_4step(name, doc, h3_loaders, note_text):
 
 def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
     spec = H3_FLEX_6STEP_SPECS[name]
-    if len(h3_loaders) != 1:
-        raise ValueError(f"{name}: expected unique QuantFuncH3Loader, got {len(h3_loaders)}")
-    loader_node, lvals = h3_loaders[0]
-    if loader_node.get("mode", 0) != 0:
-        raise ValueError(f"{name}: QuantFuncH3Loader id={loader_node['id']} must be active (mode=0)")
+    active_h3 = [(n, v) for n, v in h3_loaders if n.get("mode", 0) == 0]
+    muted_h3 = [n for n, _v in h3_loaders if n.get("mode", 0) == 2]
+    if len(active_h3) != 1 or len(h3_loaders) != 2:
+        raise ValueError(
+            f"{name}: expected 1 active INT4 + 1 muted SM120 NVFP4 QuantFuncH3Loader, "
+            f"got active={len(active_h3)} muted={len(muted_h3)} total={len(h3_loaders)}"
+        )
+    loader_node, lvals = active_h3[0]
+    _validate_muted_nvfp4_sibling(
+        name, doc, muted_h3,
+        expected_nvfp4=spec["transformer_nvfp4"], expected_dir="diffusion_models", expected_type="QuantFuncH3Loader",
+    )
     if lvals.get("transformer") != spec["transformer"]:
         raise ValueError(
             f"{name}: QuantFuncH3Loader.transformer={lvals.get('transformer')!r} != {spec['transformer']!r}"
         )
+    if (
+        lvals.get("refine_step_pct") != 0.0
+        or lvals.get("refine_algo") != "int8convrot"
+        or lvals.get("refine_step_anchor") != "auto"
+    ):
+        raise ValueError(f"{name}: QuantFuncH3Loader refine defaults mismatch: {lvals!r}")
     expected_dials = {
         "model_config": "minimax-h3-fl2va",
         "attention_backend": spec["attention_backend"],
@@ -2709,7 +2738,7 @@ def _validate_docs_bilingual_and_guidance(doc_name, text):
         if "r64_base" in row:
             raise ValueError(f"{doc_name}: {h3_wf} row contains stale 'r64_base'")
         if (
-            "QuantFunc pre-fused `INT8 ConvRot`" not in row
+            "QuantFunc 4-bit `INT4`" not in row
             or expected_xfm not in row
             or "bypassed `QuantFuncNativeLoRA`" not in row
             or "`QuantFuncFastVAE`" not in row
@@ -2717,7 +2746,7 @@ def _validate_docs_bilingual_and_guidance(doc_name, text):
             or "QuantFuncH3VAE" in row
         ):
             raise ValueError(
-                f"{doc_name}: {h3_wf} row must document QuantFunc pre-fused `INT8 ConvRot` ({expected_xfm}) + bypassed `QuantFuncNativeLoRA` + single-dropdown `QuantFuncFastVAE` (without stale attention_mode/QuantFuncH3VAE)"
+                f"{doc_name}: {h3_wf} row must document QuantFunc 4-bit `INT4` ({expected_xfm}) + bypassed `QuantFuncNativeLoRA` + single-dropdown `QuantFuncFastVAE` (without stale attention_mode/QuantFuncH3VAE)"
             )
         if "`euler`" not in row or "`QuantFuncH3FlexScheduler`" not in row or "ManualSigmas" in row or "`lcm`" in row:
             raise ValueError(
@@ -2893,6 +2922,27 @@ def _validate_moss_image(name, doc, loaders):
     moss_loaders = [(n, vals) for n, vals in loaders if n.get("type") == "QuantFuncMOSSImageLoader"]
     if not moss_loaders:
         raise ValueError(f"{name}: missing QuantFuncMOSSImageLoader")
+    active_moss = [(n, vals) for n, vals in moss_loaders if n.get("mode", 0) == 0]
+    muted_moss = [n for n, _vals in moss_loaders if n.get("mode", 0) == 2]
+    if len(active_moss) != 1 or len(moss_loaders) != 2:
+        raise ValueError(
+            f"{name}: expected 1 active INT4 + 1 muted SM120 NVFP4 QuantFuncMOSSImageLoader, "
+            f"got active={len(active_moss)} muted={len(muted_moss)} total={len(moss_loaders)}"
+        )
+    expected_int4 = (
+        "moss_edit_4steps_quantfunc_int4.safetensors"
+        if "-edit" in name
+        else "moss_t2i_4steps_quantfunc_int4.safetensors"
+    )
+    expected_nvfp4 = expected_int4.replace("_int4.safetensors", "_nvfp4.safetensors")
+    if active_moss[0][1].get("transformer") != expected_int4:
+        raise ValueError(
+            f"{name}: MOSS-Image active transformer={active_moss[0][1].get('transformer')!r} != {expected_int4!r}"
+        )
+    _validate_muted_nvfp4_sibling(
+        name, doc, muted_moss,
+        expected_nvfp4=expected_nvfp4, expected_dir="diffusion_models", expected_type="QuantFuncMOSSImageLoader",
+    )
     for _n, vals in moss_loaders:
         if vals.get("sparse_attn") != "off":
             raise ValueError(f"{name}: MOSS-Image loader sparse_attn={vals.get('sparse_attn')!r} != 'off'")
@@ -2900,9 +2950,18 @@ def _validate_moss_image(name, doc, loaders):
             raise ValueError(f"{name}: MOSS-Image loader quality_enhance={vals.get('quality_enhance')!r} is not True")
         if vals.get("pinned_memory") is not False:
             raise ValueError(f"{name}: MOSS-Image loader pinned_memory={vals.get('pinned_memory')!r} is not False")
+        if (
+            vals.get("refine_step_pct") != 5.0
+            or vals.get("refine_algo") != "int8convrot"
+            or vals.get("refine_step_anchor") != "first"
+        ):
+            raise ValueError(
+                f"{name}: MOSS-Image loader refine_step_* mismatch: "
+                f"pct={vals.get('refine_step_pct')!r} algo={vals.get('refine_algo')!r} anchor={vals.get('refine_step_anchor')!r}"
+            )
 
     _check_loader_clip_vae_models(name, doc, (
-        ("QuantFuncMOSSImageLoader", "diffusion_models", "moss_image_sft_int8_convrot.safetensors"),
+        ("QuantFuncMOSSImageLoader", "diffusion_models", expected_int4),
         ("CLIPLoader", "text_encoders", "qwen3.5_9b_w4a8_gptq.safetensors"),
         ("QuantFuncFastVAE", "vae", "flux2-vae.safetensors"),
     ))
@@ -2935,7 +2994,7 @@ def _validate_moss_image(name, doc, loaders):
         raise ValueError(f"{name}: MOSS-Image workflow missing active KSampler")
     for ks in samplers:
         kwv = ks.get("widgets_values") or []
-        if len(kwv) < 7 or kwv[2] != 20 or float(kwv[3]) != 3.0 or kwv[4] != "res_multistep" or kwv[5] != "simple":
+        if len(kwv) < 7 or kwv[2] != 4 or float(kwv[3]) != 1.0 or kwv[4] != "res_multistep" or kwv[5] != "simple":
             raise ValueError(f"{name}: MOSS-Image KSampler mismatch: {kwv!r}")
     if not any(n.get("type") == "SaveImage" and n.get("mode", 0) == 0 for n in doc["nodes"]):
         raise ValueError(f"{name}: MOSS-Image workflow missing SaveImage")
@@ -3217,11 +3276,11 @@ def _validate_embedded_muted_face_refine(name, doc, loaders, fd_nodes, rr_nodes)
     fd, rr = fd_nodes[0], rr_nodes[0]
     _validate_fd_rr_nodes(name, doc, fd, rr, FACE_DETECT_DEFAULT_WIDGETS)
 
-    # Zero duplicate Loaders / VAE / CLIP / TextEncoder
-    if loaders is not None and len(loaders) != 1:
-        raise ValueError(f"{name}: embedded FaceRefine must reuse existing QuantFuncH3Loader (got {len(loaders)} loaders)")
-    if len([n for n in doc["nodes"] if n.get("type") == "QuantFuncFastVAE"]) != 1:
-        raise ValueError(f"{name}: embedded FaceRefine must reuse existing QuantFuncFastVAE")
+    # Zero duplicate ACTIVE Loaders / VAE / CLIP / TextEncoder (allows paired muted SM120 NVFP4 sibling)
+    if loaders is not None and len([1 for n, _v in loaders if n.get("mode", 0) == 0]) != 1:
+        raise ValueError(f"{name}: embedded FaceRefine must reuse existing active QuantFuncH3Loader (got {len(loaders)} loaders)")
+    if len([n for n in doc["nodes"] if n.get("type") == "QuantFuncFastVAE" and n.get("mode", 0) == 0]) != 1:
+        raise ValueError(f"{name}: embedded FaceRefine must reuse existing active QuantFuncFastVAE")
     if len([n for n in doc["nodes"] if n.get("type") == "VAELoader"]) != 1:
         raise ValueError(f"{name}: embedded FaceRefine must not duplicate VAELoader")
     if len([n for n in doc["nodes"] if n.get("type") == "CLIPLoader"]) != 1:
@@ -3409,9 +3468,24 @@ def _validate_face_detect_region_refine(name, doc, loaders=None):
     if loaders is not None:
         exp_ltype = spec["model_src_type"]
         matching_loaders = [(n, vals) for n, vals in loaders if n.get("type") == exp_ltype]
-        if len(matching_loaders) != 1 or matching_loaders[0][0].get("mode", 0) != 0:
-            raise ValueError(f"{name}: expected unique active {exp_ltype}, got {len(matching_loaders)}")
-        _lnode, lvals = matching_loaders[0]
+        active_loaders = [(n, vals) for n, vals in matching_loaders if n.get("mode", 0) == 0]
+        muted_loaders = [n for n, _vals in matching_loaders if n.get("mode", 0) == 2]
+        if "loader_transformer_nvfp4" in spec:
+            if len(active_loaders) != 1 or len(matching_loaders) != 2:
+                raise ValueError(
+                    f"{name}: expected 1 active INT4 + 1 muted SM120 NVFP4 {exp_ltype}, "
+                    f"got active={len(active_loaders)} muted={len(muted_loaders)} total={len(matching_loaders)}"
+                )
+            _validate_muted_nvfp4_sibling(
+                name, doc, muted_loaders,
+                expected_nvfp4=spec["loader_transformer_nvfp4"],
+                expected_dir="diffusion_models",
+                expected_type=exp_ltype,
+            )
+        else:
+            if len(matching_loaders) != 1 or matching_loaders[0][0].get("mode", 0) != 0:
+                raise ValueError(f"{name}: expected unique active {exp_ltype}, got {len(matching_loaders)}")
+        _lnode, lvals = active_loaders[0]
         if lvals.get("transformer") != spec["loader_transformer"]:
             raise ValueError(
                 f"{name}: {exp_ltype}.transformer={lvals.get('transformer')!r} != {spec['loader_transformer']!r}"
@@ -3430,11 +3504,24 @@ def _validate_face_detect_region_refine(name, doc, loaders=None):
     if any(n.get("type") in ("VAELoader", "QuantFuncH3VAE") for n in doc["nodes"]):
         raise ValueError(f"{name}: standalone FaceRefine workflow must use QuantFuncFastVAE, not VAELoader/QuantFuncH3VAE")
     qf_vaes = [n for n in doc["nodes"] if n.get("type") == "QuantFuncFastVAE"]
-    if len(qf_vaes) != 1:
-        raise ValueError(f"{name}: expected unique QuantFuncFastVAE node, got {len(qf_vaes)}")
-    _validate_quantfunc_fast_vae_node(name, doc, qf_vaes[0], spec["vae_file"])
-    if "vae_title" in spec and qf_vaes[0].get("title") != spec["vae_title"]:
-        raise ValueError(f"{name}: QuantFuncFastVAE title={qf_vaes[0].get('title')!r} != {spec['vae_title']!r}")
+    active_qf_vaes = [n for n in qf_vaes if n.get("mode", 0) == 0]
+    muted_qf_vaes = [n for n in qf_vaes if n.get("mode", 0) == 2]
+    if "vae_nvfp4_file" in spec:
+        if len(active_qf_vaes) != 1 or len(qf_vaes) != 2:
+            raise ValueError(
+                f"{name}: expected 1 active INT4 + 1 muted SM120 NVFP4 QuantFuncFastVAE, "
+                f"got active={len(active_qf_vaes)} muted={len(muted_qf_vaes)} total={len(qf_vaes)}"
+            )
+        _validate_muted_nvfp4_sibling(
+            name, doc, muted_qf_vaes,
+            expected_nvfp4=spec["vae_nvfp4_file"], expected_dir="vae", expected_type="QuantFuncFastVAE",
+        )
+    else:
+        if len(qf_vaes) != 1:
+            raise ValueError(f"{name}: expected unique QuantFuncFastVAE node, got {len(qf_vaes)}")
+    _validate_quantfunc_fast_vae_node(name, doc, active_qf_vaes[0], spec["vae_file"])
+    if "vae_title" in spec and active_qf_vaes[0].get("title") != spec["vae_title"]:
+        raise ValueError(f"{name}: QuantFuncFastVAE title={active_qf_vaes[0].get('title')!r} != {spec['vae_title']!r}")
 
     clip_nodes = [n for n in doc["nodes"] if n.get("type") == "CLIPLoader" and n.get("mode", 0) == 0]
     if len(clip_nodes) != 1:
@@ -3605,7 +3692,11 @@ def validate_workflow(name, raw_text, loader_schemas):
         if ntype.startswith("QuantFunc") and ntype.endswith("Loader"):
             loaders.append((node, _validate_loader_node(name, node, loader_schemas)))
         elif ntype == "QuantFuncFastVAE":
-            _validate_quantfunc_fast_vae_node(name, doc, node)
+            if not (
+                node.get("mode", 0) == 2
+                and name in (set(H3_LIGHTX2V_4STEP_SPECS) | set(H3_FLEX_6STEP_SPECS) | {"QuantFunc-FaceRefine-Video.json"})
+            ):
+                _validate_quantfunc_fast_vae_node(name, doc, node)
     if not loaders:
         raise ValueError(f"{name}: workflow contains zero QuantFunc*Loader nodes")
 
@@ -3795,9 +3886,9 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         return json.dumps(doc, indent=2, ensure_ascii=False)
 
     def test_exact_36_example_workflows_exist_and_schemas_loaded(self):
-        self.assertEqual(len(self.all_raw_workflows), 44)
+        self.assertEqual(len(self.all_raw_workflows), 42)
         self.assertEqual(set(self.all_raw_workflows), ALL_SHIPPED_WORKFLOWS)
-        self.assertEqual(len(self.raw_workflows), 38)
+        self.assertEqual(len(self.raw_workflows), 36)
         self.assertEqual(set(self.raw_workflows), EXPECTED_WORKFLOWS)
         self.assertEqual(len(self.vsr_raw_workflows), 6)
         self.assertEqual(set(self.vsr_raw_workflows), VSR_WORKFLOWS)
@@ -3838,7 +3929,8 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 self.assertTrue(wf_loaders, f"{wf_name} missing QuantFunc loader")
                 for lnode in wf_loaders:
                     loader_count += 1
-                    self.assertIs(lnode["widgets_values"][-1], False, f"{wf_name} node {lnode['id']}")
+                    pm_idx = self._widget_index(lnode["type"], "pinned_memory")
+                    self.assertIs(lnode["widgets_values"][pm_idx], False, f"{wf_name} node {lnode['id']}")
                 legacy_h3_vae_count += sum(1 for n in doc["nodes"] if n.get("type") == "QuantFuncH3VAE")
                 active_fast_vaes = [
                     n for n in doc["nodes"] if n.get("type") == "QuantFuncFastVAE" and n.get("mode", 0) == 0
@@ -3867,20 +3959,20 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         self.assertEqual(
             fast_vae_workflows,
             EXPECTED_WORKFLOWS,
-            "all 38/38 shipped DiT/FaceRefine workflows (incl. LTX-2.5 3-VAE) must wire QuantFuncFastVAE",
+            "all 36/36 shipped DiT/FaceRefine workflows (incl. LTX-2.5 3-VAE) must wire QuantFuncFastVAE",
         )
-        self.assertEqual(len(minimax_h3_vae_files), 10)
+        self.assertEqual(len(minimax_h3_vae_files), 8)
         video_vaes = [(w, v) for w, v in minimax_h3_vae_files if "Image-" not in w]
         image_vaes = [(w, v) for w, v in minimax_h3_vae_files if "Image-" in w]
-        self.assertEqual(len(video_vaes), 8)
+        self.assertEqual(len(video_vaes), 6)
         self.assertTrue(all(v == H3_VIDEO_VAE_FILE for _, v in video_vaes), video_vaes)
         self.assertEqual(len(image_vaes), 2)
         self.assertTrue(
             all(v == "minimax_h3_image_vae_fp16.safetensors" for _, v in image_vaes),
             image_vaes,
         )
-        self.assertEqual(len(h3_prefixes), 8)
-        self.assertEqual(len(set(h3_prefixes)), 8, f"Duplicate MiniMax-H3 SaveVideo prefixes: {h3_prefixes!r}")
+        self.assertEqual(len(h3_prefixes), 6)
+        self.assertEqual(len(set(h3_prefixes)), 6, f"Duplicate MiniMax-H3 SaveVideo prefixes: {h3_prefixes!r}")
         self.assertEqual(len(img_prefixes), 4)
         self.assertEqual(len(set(img_prefixes)), 4, f"Duplicate MOSS/H3-Image SaveImage prefixes: {img_prefixes!r}")
 
@@ -3937,38 +4029,36 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
     # ── Negative / Mutation Arms ───────────────────────────────────────────────
 
     def test_mutation_qf_layout_2_rejected(self):
-        for bad_layout in (2, 3, 4, 5, 6):
+        for bad_layout in (2, 3, 4, 5, 6, 7):
             with self.subTest(bad_layout=bad_layout):
                 def m(doc, lay=bad_layout):
-                    loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")
+                    loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader" and n.get("mode", 0) == 0)
                     loader["properties"]["qf_layout"] = lay
 
-                raw = self._mutate_doc("QuantFunc-MiniMaxH3-fl2va-4step.json", m)
+                raw = self._mutate_doc("QuantFunc-MiniMaxH3-ref2va-4step.json", m)
                 with self.assertRaisesRegex(ValueError, "qf_layout"):
-                    validate_workflow("QuantFunc-MiniMaxH3-fl2va-4step.json", raw, self.schemas)
+                    validate_workflow("QuantFunc-MiniMaxH3-ref2va-4step.json", raw, self.schemas)
 
         def m_ver(doc):
-            loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")
+            loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader" and n.get("mode", 0) == 0)
             loader["properties"]["qf_sol_version"] = 2
 
-        raw_ver = self._mutate_doc("QuantFunc-MiniMaxH3-fl2va-4step.json", m_ver)
+        raw_ver = self._mutate_doc("QuantFunc-MiniMaxH3-ref2va-4step.json", m_ver)
         with self.assertRaisesRegex(ValueError, "qf_sol_version"):
-            validate_workflow("QuantFunc-MiniMaxH3-fl2va-4step.json", raw_ver, self.schemas)
+            validate_workflow("QuantFunc-MiniMaxH3-ref2va-4step.json", raw_ver, self.schemas)
 
         def m_stale_inp(doc):
-            loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")
+            loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader" and n.get("mode", 0) == 0)
             loader["inputs"].append({"name": "sol_start_percent", "type": "FLOAT", "link": None})
 
-        raw_inp = self._mutate_doc("QuantFunc-MiniMaxH3-fl2va-4step.json", m_stale_inp)
+        raw_inp = self._mutate_doc("QuantFunc-MiniMaxH3-ref2va-4step.json", m_stale_inp)
         with self.assertRaisesRegex(ValueError, "stale input slot"):
-            validate_workflow("QuantFunc-MiniMaxH3-fl2va-4step.json", raw_inp, self.schemas)
+            validate_workflow("QuantFunc-MiniMaxH3-ref2va-4step.json", raw_inp, self.schemas)
 
     def test_mutation_stale_attention_backend_rejected(self):
         attn_idx = self._widget_index("QuantFuncH3Loader", "attention_backend")
-        for wf, bad in (("QuantFunc-MiniMaxH3-fl2va-4step.json", "sage"),
-                        ("QuantFunc-MiniMaxH3-fl2va-4step.json", "auto"),
+        for wf, bad in (("QuantFunc-MiniMaxH3-ref2va-4step.json", "sage"),
                         ("QuantFunc-MiniMaxH3-ref2va-4step.json", "auto"),
-                        ("QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json", "auto"),
                         ("QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json", "auto"),
                         ("QuantFunc-MiniMaxH3-fl2va-flex-6step.json", "auto"),
                         ("QuantFunc-MiniMaxH3-ref2va-flex-6step.json", "sage"),
@@ -3977,7 +4067,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                         ("QuantFunc-FaceRefine-Video.json", "auto")):
             with self.subTest(wf=wf, bad=bad):
                 def m(doc, b=bad):
-                    loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")
+                    loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader" and n.get("mode", 0) == 0)
                     loader["widgets_values"][attn_idx] = b
 
                 raw = self._mutate_doc(wf, m)
@@ -4219,8 +4309,6 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         for wf, bad_sampler in (
             ("QuantFunc-LTX25-t2v.json", "euler"),
             ("QuantFunc-LTX25-t2v.json", "lcm"),
-            ("QuantFunc-MiniMaxH3-fl2va-4step.json", "res_multistep"),
-            ("QuantFunc-MiniMaxH3-fl2va-4step.json", "lcm"),
             ("QuantFunc-MiniMaxH3-ref2va-4step.json", "res_multistep"),
             ("QuantFunc-MiniMaxH3-ref2va-4step.json", "lcm"),
             ("QuantFunc-MiniMaxH3-fl2va-flex-6step.json", "res_multistep"),
@@ -4252,7 +4340,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         for wf, ntype, drift_val in (
             ("QuantFunc-Krea2-t2i.json", "KSampler", "euler"),
             ("QuantFunc-LTX25-t2v.json", "KSamplerSelect", "euler"),
-            ("QuantFunc-MiniMaxH3-fl2va-4step.json", "KSamplerSelect", "res_multistep"),
+            ("QuantFunc-MiniMaxH3-ref2va-4step.json", "KSamplerSelect", "res_multistep"),
             ("QuantFunc-MiniMaxH3-fl2va-flex-6step.json", "KSamplerSelect", "lcm"),
         ):
             with self.subTest(case="wvn_sampler_drift", wf=wf):
@@ -4279,7 +4367,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         for wf, ntype in (
             ("QuantFunc-Krea2-t2i.json", "KSampler"),
             ("QuantFunc-LTX25-t2v.json", "KSamplerSelect"),
-            ("QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json", H3_PROGRESSIVE_SAMPLER_TYPE),
+            ("QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json", H3_PROGRESSIVE_SAMPLER_TYPE),
             ("QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json", H3_PROGRESSIVE_SAMPLER_TYPE),
         ):
             with self.subTest(case="bypassed_sampler", wf=wf):
@@ -4360,38 +4448,37 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         xfm_idx = self._widget_index("QuantFuncH3Loader", "transformer")
         for wf in all_4step:
             other_base = (
-                "minimax_h3_ref2va_4step_quantfunc_int8convRot.safetensors"
+                "minimax_h3_ref2va_4step_quantfunc_int4.safetensors"
                 if "fl2va" in wf
-                else "minimax_h3_fl2va_4step_quantfunc_int8convRot.safetensors"
+                else "minimax_h3_fl2va_6step_quantfunc_int4.safetensors"
             )
             for bad_xfm in (
                 "minimax_h3_fl2va_4step_quantfunc_int4_r128.safetensors",
                 "minimax_h3_fl2va_quantfunc_int4_r64_base.safetensors",
                 "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
                 "minimax_h3_fl2va_4step_quantfunc_int8convRot_mix.safetensors",
-                "minimax_h3_fl2va_6step_quantfunc_int8convRot.safetensors",
+                "minimax_h3_ref2va_4step_quantfunc_int8convRot.safetensors",
                 other_base,
             ):
                 with self.subTest(case="wrong_transformer", wf=wf, bad_xfm=bad_xfm):
                     def mut_xfm(doc, x=bad_xfm):
-                        next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")["widgets_values"][xfm_idx] = x
+                        next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader" and n.get("mode", 0) == 0)["widgets_values"][xfm_idx] = x
 
                     with self.assertRaisesRegex(ValueError, "transformer"):
                         validate_workflow(wf, self._mutate_doc(wf, mut_xfm), self.schemas)
 
             with self.subTest(case="bypass_loader", wf=wf):
                 def mut_bypass_loader(doc):
-                    next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")["mode"] = 4
+                    next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader" and n.get("mode", 0) == 0)["mode"] = 4
 
-                with self.assertRaisesRegex(ValueError, "QuantFuncH3Loader"):
+                with self.assertRaisesRegex(ValueError, "QuantFuncH3Loader|orphan"):
                     validate_workflow(wf, self._mutate_doc(wf, mut_bypass_loader), self.schemas)
 
             with self.subTest(case="missing_loader", wf=wf):
                 def mut_missing_loader(doc):
-                    loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")
-                    lid = loader["id"]
-                    drop_lids = {lnk[0] for lnk in doc["links"] if lnk[1] == lid or lnk[3] == lid}
-                    doc["nodes"] = [n for n in doc["nodes"] if n["id"] != lid]
+                    drop_ids = {n["id"] for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader"}
+                    drop_lids = {lnk[0] for lnk in doc["links"] if lnk[1] in drop_ids or lnk[3] in drop_ids}
+                    doc["nodes"] = [n for n in doc["nodes"] if n["id"] not in drop_ids]
                     doc["links"] = [lnk for lnk in doc["links"] if lnk[0] not in drop_lids]
                     for n in doc["nodes"]:
                         for inp in n.get("inputs") or []:
@@ -4425,7 +4512,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     doc["last_node_id"] = nid2
                     doc["last_link_id"] = lid
 
-                with self.assertRaisesRegex(ValueError, "expected unique QuantFuncH3Loader, got 2"):
+                with self.assertRaisesRegex(ValueError, "expected 1 active.*QuantFuncH3Loader"):
                     validate_workflow(wf, self._mutate_doc(wf, mut_dup_loader), self.schemas)
 
         # 2. QuantFuncNativeLoRA missing / bypass / duplicate / wrong lora / wrong strength / wvn drift / properties.models / overlap
@@ -4479,7 +4566,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             wrong_turbo = (
                 H3_LIGHTX2V_4STEP_SPECS["QuantFunc-MiniMaxH3-ref2va-4step.json"]["lora"]
                 if "fl2va" in wf
-                else H3_LIGHTX2V_4STEP_SPECS["QuantFunc-MiniMaxH3-fl2va-4step.json"]["lora"]
+                else "minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors"
             )
             wrong_flex = (
                 "flex_fl2av_adapter-qf-bf16.safetensors"
@@ -5118,8 +5205,6 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         # Explicitly verify every shipped LTX & H3 workflow produces min_tokens=0, first_steps_dense=1, last_steps_dense=0 (fast), window=None
         for wf, cls_name in (
             ("QuantFunc-LTX25-t2v.json", "QuantFuncLTXLoader"),
-            ("QuantFunc-MiniMaxH3-fl2va-4step.json", "QuantFuncH3Loader"),
-            ("QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json", "QuantFuncH3Loader"),
             ("QuantFunc-MiniMaxH3-ref2va-4step.json", "QuantFuncH3Loader"),
             ("QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json", "QuantFuncH3Loader"),
             ("QuantFunc-MiniMaxH3-fl2va-flex-6step.json", "QuantFuncH3Loader"),
@@ -5204,13 +5289,12 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         ltx_doc = json.loads(self.raw_workflows["QuantFunc-LTX25-t2v.json"])
         with self.assertRaisesRegex(ValueError, "missing QuantFuncLTXLoader"):
             _validate_ltx25("QuantFunc-LTX25-t2v.json", ltx_doc, [])
-        h3_doc = json.loads(self.raw_workflows["QuantFunc-MiniMaxH3-fl2va-4step.json"])
+        h3_doc = json.loads(self.raw_workflows["QuantFunc-MiniMaxH3-ref2va-4step.json"])
         with self.assertRaisesRegex(ValueError, "missing QuantFuncH3Loader"):
-            _validate_minimax_h3("QuantFunc-MiniMaxH3-fl2va-4step.json", self.raw_workflows["QuantFunc-MiniMaxH3-fl2va-4step.json"], h3_doc, [])
+            _validate_minimax_h3("QuantFunc-MiniMaxH3-ref2va-4step.json", self.raw_workflows["QuantFunc-MiniMaxH3-ref2va-4step.json"], h3_doc, [])
 
         # H3 MarkdownNote stale '(fixed)' seed description & PrimitiveInt frame-count preservation
         for wf in (
-            "QuantFunc-MiniMaxH3-fl2va-4step.json",
             "QuantFunc-MiniMaxH3-ref2va-4step.json",
             "QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json",
         ):
@@ -5234,7 +5318,6 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     validate_workflow(wf, self._mutate_doc(wf, m_note_missing), self.schemas)
 
         for wf in (
-            "QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json",
             "QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json",
             "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json",
             "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json",
@@ -5312,30 +5395,30 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         xfm_idx = self._widget_index("QuantFuncH3Loader", "transformer")
         for wf in flex_all:
             other_base = (
-                "minimax_h3_ref2va_6step_quantfunc_int8convRot.safetensors"
+                "minimax_h3_ref2va_6step_quantfunc_int4.safetensors"
                 if "fl2va" in wf
-                else "minimax_h3_fl2va_6step_quantfunc_int8convRot.safetensors"
+                else "minimax_h3_fl2va_6step_quantfunc_int4.safetensors"
             )
             for bad_xfm in (
                 "minimax_h3_fl2va_4step_quantfunc_int4_r128.safetensors",
                 "minimax_h3_fl2va_quantfunc_int4_r64_base.safetensors",
                 "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
                 "minimax_h3_fl2va_6step_quantfunc_int8convRot_mix.safetensors",
-                "minimax_h3_fl2va_4step_quantfunc_int8convRot.safetensors",
+                "minimax_h3_fl2va_6step_quantfunc_int8convRot.safetensors",
                 other_base,
             ):
                 with self.subTest(case="wrong_transformer", wf=wf, bad_xfm=bad_xfm):
                     def mut_xfm(doc, x=bad_xfm):
-                        next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")["widgets_values"][xfm_idx] = x
+                        next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader" and n.get("mode", 0) == 0)["widgets_values"][xfm_idx] = x
 
                     with self.assertRaisesRegex(ValueError, "transformer"):
                         validate_workflow(wf, self._mutate_doc(wf, mut_xfm), self.schemas)
 
             with self.subTest(case="bypass_loader", wf=wf):
                 def mut_bypass_loader(doc):
-                    next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")["mode"] = 4
+                    next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader" and n.get("mode", 0) == 0)["mode"] = 4
 
-                with self.assertRaisesRegex(ValueError, "QuantFuncH3Loader"):
+                with self.assertRaisesRegex(ValueError, "QuantFuncH3Loader|orphan"):
                     validate_workflow(wf, self._mutate_doc(wf, mut_bypass_loader), self.schemas)
 
             with self.subTest(case="duplicate_loader", wf=wf):
@@ -6096,10 +6179,10 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "missing bilingual/quality token"):
                         validate_workflow(wf, self._mutate_doc(wf, lambda d, t=bad_tok: _replace_note(d, t, "REMOVED")), self.schemas)
 
-        # 3. All 3/3 cache tokens (block_cache, step_cache, 0.0) required across BOTH video AND image loaders (Layout 7)
+        # 3. All 3/3 cache tokens (block_cache, step_cache, 0.0) required across BOTH video AND image loaders (Layout 8)
         for c_wf in (
             "QuantFunc-LTX25-t2v.json",
-            "QuantFunc-MiniMaxH3-fl2va-4step.json",
+            "QuantFunc-MiniMaxH3-ref2va-4step.json",
             wf_krea,
             "QuantFunc-QwenImage21-t2i.json",
             "QuantFunc-Flux2-Klein-t2i.json",
@@ -6121,8 +6204,8 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
 
         # 5. All 5/5 MiniMax-H3 480p single-stage vs double-sampling tokens, 6/6 quality_enhance default-OFF & scene tokens, and stale default-ON rejection
         for h3_wf in (
-            "QuantFunc-MiniMaxH3-fl2va-4step.json",
-            "QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json",
+            "QuantFunc-MiniMaxH3-ref2va-4step.json",
+            "QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json",
             "QuantFunc-MiniMaxH3-fl2va-flex-6step.json",
             "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json",
         ):
@@ -6162,7 +6245,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     ),
                     self.schemas,
                 )
-        for bold_wf in ("QuantFunc-MiniMaxH3-fl2va-4step.json", "QuantFunc-QwenImage21-t2i.json"):
+        for bold_wf in ("QuantFunc-MiniMaxH3-ref2va-4step.json", "QuantFunc-QwenImage21-t2i.json"):
             with self.subTest(case="generic_broken_cjk_bold", wf=bold_wf):
                 with self.assertRaisesRegex(ValueError, "broken CommonMark CJK bold"):
                     validate_workflow(
@@ -6173,7 +6256,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
 
         # 6. NOTE_PARTS inner-vocab canary rejected across ALL 4 model families (without spelling banned words)
         with mock.patch.object(bt, "NOTE_PARTS", bt.NOTE_PARTS | {bt.h("zqvcanary")}):
-            for wf in (wf_krea, "QuantFunc-LTX25-t2v.json", "QuantFunc-MiniMaxH3-fl2va-4step.json", "QuantFunc-QwenImage21-t2i.json"):
+            for wf in (wf_krea, "QuantFunc-LTX25-t2v.json", "QuantFunc-MiniMaxH3-ref2va-4step.json", "QuantFunc-QwenImage21-t2i.json"):
                 with self.subTest(case="note_parts_canary", wf=wf):
                     with self.assertRaisesRegex(ValueError, "banned/inner-vocab terms"):
                         validate_workflow(wf, self._mutate_doc(wf, lambda d: _append_note(d, "\nzqvcanary")), self.schemas)
@@ -6215,7 +6298,16 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             self.assertIsNone(_DOCS_PLAIN_RE.search("keep block_cache and step_cache at `0.0`"))
             for bad_dec in ("0.80", "0.85", "0.05"):
                 with self.subTest(doc=rel, bad_decimal=bad_dec):
-                    mut = raw.replace("`0.0`", f"`{bad_dec}`", 1)
+                    # Mutate a `0.0` inside a quality_enhance paragraph (earlier paragraphs may mention `0.0` e.g. refine_step_pct)
+                    paras = re.split(r"(\n\s*\n)", raw)
+                    mutated = False
+                    for idx, seg in enumerate(paras):
+                        if "quality_enhance" in seg and "`0.0`" in seg:
+                            paras[idx] = seg.replace("`0.0`", f"`{bad_dec}`", 1)
+                            mutated = True
+                            break
+                    self.assertTrue(mutated, f"{rel}: expected `0.0` inside a quality_enhance paragraph")
+                    mut = "".join(paras)
                     with self.assertRaisesRegex(ValueError, "disallowed plain pattern"):
                         _validate_docs_bilingual_and_guidance(rel, mut)
             # M9d mutation: legacy regex 0\.\d+\b falsely rejected "0.0" while overly broad regex would miss "0.85"
@@ -6248,7 +6340,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                         _validate_docs_bilingual_and_guidance(rel, mut)
                 with self.subTest(doc=rel, h3_row_stale_r64=h3_wf):
                     mut = "\n".join(
-                        ln.replace("QuantFunc pre-fused `INT8 ConvRot`", "`r64_base`") if needle in ln else ln
+                        ln.replace("QuantFunc 4-bit `INT4`", "`r64_base`") if needle in ln else ln
                         for ln in raw.splitlines()
                     )
                     with self.assertRaisesRegex(ValueError, h3_wf):
@@ -6573,7 +6665,6 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
     # M07: Double-sampling neural upscaler (sharpness=1 via QuantFuncH3ProgressiveSampler), schedules, CAS, and traversal mutations
     def test_mutation_h3_double_sampling_neural_upscaler_schedules_and_cas_rejected(self):
         all_double = (
-            "QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json",
             "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json",
             "QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json",
             "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json",
@@ -6741,9 +6832,8 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, H3_FLEX_SCHEDULER_TYPE):
                         validate_workflow(wf, self._mutate_doc(wf, mut_flex_sched), self.schemas)
 
-        # (6) FL2VA & Ref2VA 4-step double-sampling mutated to BasicScheduler, wrong schedule, or reverted to 1+3 split
+        # (6) Ref2VA 4-step double-sampling mutated to BasicScheduler, wrong schedule, or reverted to 1+3 split
         for wf_4d in (
-            "QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json",
             "QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json",
         ):
             with self.subTest(case="double_4step_reverted_to_basic_sched", wf=wf_4d):
@@ -6931,8 +7021,8 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     validate_workflow(image_wf, self._mutate_doc(image_wf, mut_img_unwire), self.schemas)
 
-        # M-U5b: All 8 MiniMax-H3 video workflows carry a default-muted (mode=2) single-chain FaceRefine group
-        self.assertEqual(len(EMBEDDED_MUTED_FACE_REFINE_WORKFLOW_SPECS), 8)
+        # M-U5b: All 6 MiniMax-H3 video workflows carry a default-muted (mode=2) single-chain FaceRefine group
+        self.assertEqual(len(EMBEDDED_MUTED_FACE_REFINE_WORKFLOW_SPECS), 6)
         for h3_wf in sorted(EMBEDDED_MUTED_FACE_REFINE_WORKFLOW_SPECS):
             # 1) Activating (mode=0) or bypassing (mode=4) any of the 4 muted tail nodes must fail
             for node_kind in (FACE_DETECT_NODE_TYPE, REGION_REFINE_NODE_TYPE, "CreateVideo", "SaveVideo"):
@@ -7177,14 +7267,14 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, pat):
                     validate_workflow(h3_edit, self._mutate_doc(h3_edit, fn), self.schemas)
 
-        # MOSS-Image specifics: CLIPLoader type, EmptyFlux2LatentImage, edit_format & image_1, KSampler preset
+        # MOSS-Image specifics: CLIPLoader type, EmptyFlux2LatentImage, edit_format & image_1, KSampler 4-step CFG 1.0 preset
         for moss_wf in ("QuantFunc-MOSS-Image-t2i.json", "QuantFunc-MOSS-Image-edit.json"):
             for case, fn, pat in (
                 ("bad_clip_type", lambda d: next(n for n in d["nodes"] if n["type"] == "CLIPLoader")["widgets_values"].__setitem__(1, "flux"), "type != 'moss_image'"),
                 ("bad_latent_size", lambda d: next(n for n in d["nodes"] if n["type"] == "EmptyFlux2LatentImage")["widgets_values"].__setitem__(0, 512), "EmptyFlux2LatentImage"),
                 ("bypass_empty_latent", lambda d: next(n for n in d["nodes"] if n["type"] == "EmptyFlux2LatentImage").__setitem__("mode", 4), "EmptyFlux2LatentImage"),
-                ("bad_steps", lambda d: next(n for n in d["nodes"] if n["type"] == "KSampler")["widgets_values"].__setitem__(2, 6), "KSampler"),
-                ("bad_cfg", lambda d: next(n for n in d["nodes"] if n["type"] == "KSampler")["widgets_values"].__setitem__(3, 1.0), "KSampler"),
+                ("bad_steps", lambda d: next(n for n in d["nodes"] if n["type"] == "KSampler")["widgets_values"].__setitem__(2, 20), "KSampler"),
+                ("bad_cfg", lambda d: next(n for n in d["nodes"] if n["type"] == "KSampler")["widgets_values"].__setitem__(3, 3.0), "KSampler"),
                 ("bad_sampler", lambda d: next(n for n in d["nodes"] if n["type"] == "KSampler")["widgets_values"].__setitem__(4, "euler"), "KSampler"),
                 ("bad_scheduler", lambda d: next(n for n in d["nodes"] if n["type"] == "KSampler")["widgets_values"].__setitem__(5, "karras"), "KSampler"),
             ):
@@ -7205,7 +7295,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
     def test_mutation_minimax_quantfunc_h3_vae_all_10_workflows(self):
         video_wfs = sorted(w for w in EXPECTED_WORKFLOWS if w.startswith("QuantFunc-MiniMaxH3-") and "Image-" not in w)
         image_wfs = sorted(w for w in EXPECTED_WORKFLOWS if w.startswith("QuantFunc-MiniMaxH3-Image-"))
-        self.assertEqual((len(video_wfs), len(image_wfs)), (8, 2))
+        self.assertEqual((len(video_wfs), len(image_wfs)), (6, 2))
 
         for wf in video_wfs + image_wfs:
             is_video = wf in video_wfs
@@ -7293,7 +7383,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     aud["widgets_values_named"] = {"vae_name": aud["widgets_values"][0]}
 
                 with self.subTest(wf=wf, case="audio_vae_must_stay_stock"):
-                    with self.assertRaisesRegex(ValueError, "expected 1 QuantFuncFastVAE"):
+                    with self.assertRaisesRegex(ValueError, "expected 1 active.*QuantFuncFastVAE"):
                         validate_workflow(wf, self._mutate_doc(wf, upgrade_audio_vae), self.schemas)
 
                 def stale_video_vae_title(doc):
@@ -7526,8 +7616,8 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         return cs_node
 
     def test_mutation_cond_select_workflow_contracts_rejected(self):
-        # 1) M08: ALL 38 shipped Layout 7 workflows MUST forbid standalone QuantFuncConditionSelect
-        self.assertEqual(len(REFS_SPEEDUP_TRUE_WORKFLOWS), 20)
+        # 1) M08: ALL 36 shipped Layout 8 workflows MUST forbid standalone QuantFuncConditionSelect
+        self.assertEqual(len(REFS_SPEEDUP_TRUE_WORKFLOWS), 18)
         self.assertEqual(len(REFS_SPEEDUP_FALSE_WORKFLOWS), 12)
         self.assertEqual(len(EXPECTED_WORKFLOWS - REFS_SPEEDUP_TRUE_WORKFLOWS - REFS_SPEEDUP_FALSE_WORKFLOWS), 6)
         for wf in sorted(EXPECTED_WORKFLOWS):
@@ -7621,7 +7711,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
 
         # 3) Double-sampling Stage 2 visual conditioning mismatch & Stage 1/2 order swap caught immediately
         for ds_wf, s2_type, s2_drop_slot, s2_swap_slot in (
-            ("QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json", "QuantFuncH3ImageToVideoStage2", "last_frame", "first_frame"),
+            ("QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json", "QuantFuncH3ImageToVideoStage2", "last_frame", "first_frame"),
             ("QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json", "QuantFuncH3ReferenceToVideoStage2", "ref_images.ref_image_1", "ref_images.ref_image_0"),
         ):
             with self.subTest(case="stage2_ref_mismatch", wf=ds_wf):
@@ -7766,6 +7856,90 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "missing input slot 'reference_pixels'"):
                 _validate_standalone_cond_select(compact_wf, _syn_compact(mut_drop_base_px), compact_spec)
+
+    def test_mc6_dual_loader_and_moss_refine_mutations_rejected(self):
+        # 1) Dropping muted SM120 NVFP4 loader or VAE sibling fails closed across H3 video, FaceRefine-Video & MOSS
+        for wf, ntype in (
+            ("QuantFunc-MiniMaxH3-ref2va-4step.json", "QuantFuncH3Loader"),
+            ("QuantFunc-MiniMaxH3-ref2va-4step.json", "QuantFuncFastVAE"),
+            ("QuantFunc-MiniMaxH3-fl2va-flex-6step.json", "QuantFuncH3Loader"),
+            ("QuantFunc-MiniMaxH3-fl2va-flex-6step.json", "QuantFuncFastVAE"),
+            ("QuantFunc-FaceRefine-Video.json", "QuantFuncH3Loader"),
+            ("QuantFunc-FaceRefine-Video.json", "QuantFuncFastVAE"),
+            ("QuantFunc-MOSS-Image-t2i.json", "QuantFuncMOSSImageLoader"),
+            ("QuantFunc-MOSS-Image-edit.json", "QuantFuncMOSSImageLoader"),
+        ):
+            with self.subTest(case="drop_muted_nvfp4", wf=wf, ntype=ntype):
+                def mut_drop_muted(doc, nt=ntype):
+                    doc["nodes"] = [n for n in doc["nodes"] if not (n.get("type") == nt and n.get("mode", 0) == 2)]
+
+                with self.assertRaisesRegex(ValueError, "muted SM120 NVFP4"):
+                    validate_workflow(wf, self._mutate_doc(wf, mut_drop_muted), self.schemas)
+
+        # 2) Injecting delisted/hybrid filename on muted NVFP4 sibling fails closed
+        for bad_name in (
+            "minimax_h3_fl2va_4step_quantfunc_nvfp4.safetensors",
+            "minimax_h3_ref2va_4step_hybrid_nvfp4.safetensors",
+        ):
+            with self.subTest(case="bad_muted_nvfp4_name", bad_name=bad_name):
+                def mut_bad_muted(doc, bn=bad_name):
+                    m = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader" and n.get("mode", 0) == 2)
+                    m["widgets_values"][0] = bn
+
+                with self.assertRaisesRegex(ValueError, "muted NVFP4|file_hints"):
+                    validate_workflow(
+                        "QuantFunc-MiniMaxH3-ref2va-4step.json",
+                        self._mutate_doc("QuantFunc-MiniMaxH3-ref2va-4step.json", mut_bad_muted),
+                        self.schemas,
+                    )
+
+        # 3) MOSS refine_step_pct != 5.0 or refine_step_anchor != 'first' fails closed
+        pct_idx = self._widget_index("QuantFuncMOSSImageLoader", "refine_step_pct")
+        anc_idx = self._widget_index("QuantFuncMOSSImageLoader", "refine_step_anchor")
+        for moss_wf in ("QuantFunc-MOSS-Image-t2i.json", "QuantFunc-MOSS-Image-edit.json"):
+            with self.subTest(case="moss_bad_refine_pct", wf=moss_wf):
+                def mut_pct(doc):
+                    n = next(x for x in doc["nodes"] if x["type"] == "QuantFuncMOSSImageLoader" and x.get("mode", 0) == 0)
+                    n["widgets_values"][pct_idx] = 0.0
+                    if isinstance(n.get("widgets_values_named"), dict):
+                        n["widgets_values_named"]["refine_step_pct"] = 0.0
+
+                with self.assertRaisesRegex(ValueError, "refine_step_\\*"):
+                    validate_workflow(moss_wf, self._mutate_doc(moss_wf, mut_pct), self.schemas)
+
+            with self.subTest(case="moss_bad_refine_anchor", wf=moss_wf):
+                def mut_anc(doc):
+                    n = next(x for x in doc["nodes"] if x["type"] == "QuantFuncMOSSImageLoader" and x.get("mode", 0) == 0)
+                    n["widgets_values"][anc_idx] = "auto"
+                    if isinstance(n.get("widgets_values_named"), dict):
+                        n["widgets_values_named"]["refine_step_anchor"] = "auto"
+
+                with self.assertRaisesRegex(ValueError, "refine_step_\\*"):
+                    validate_workflow(moss_wf, self._mutate_doc(moss_wf, mut_anc), self.schemas)
+
+        # 4) Unpaired muted orphan (non-NVFP4 or duplicate muted loader) still fails _check_topology
+        with self.subTest(case="unpaired_muted_orphan_rejected"):
+            def mut_orphan(doc):
+                nid = doc["last_node_id"] + 1
+                doc["nodes"].append({
+                    "id": nid,
+                    "type": "QuantFuncH3Loader",
+                    "pos": [3000, 3000],
+                    "size": [330, 310],
+                    "mode": 2,
+                    "inputs": [],
+                    "outputs": [{"name": "MODEL", "type": "MODEL", "links": []}],
+                    "properties": {"Node name for S&R": "QuantFuncH3Loader", "qf_layout": 8, "qf_sol_version": 3},
+                    "widgets_values": ["orphan_int4.safetensors"],
+                })
+                doc["last_node_id"] = nid
+
+            with self.assertRaisesRegex(ValueError, "orphan node"):
+                validate_workflow(
+                    "QuantFunc-Krea2-t2i.json",
+                    self._mutate_doc("QuantFunc-Krea2-t2i.json", mut_orphan),
+                    self.schemas,
+                )
 
 
 if __name__ == "__main__":

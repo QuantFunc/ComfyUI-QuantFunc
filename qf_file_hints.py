@@ -29,9 +29,26 @@ _SUPPORTED_QUANT_FORMATS = frozenset({
     "nvfp4",
 })
 _CONVROT_MIXED_FMT_HASH = "05fd57d66f96f870e282f42a00df88f472c07531ff92984aedcc9b8fcc0e5e75"
+_V3_QUANT_FMT_HASHES = frozenset({
+    "84e86d0f6ee92e4dfee80c9e3d898943b3ad8e1fe95955078e6dcd8fd904c938",
+    "f183ca63ed2908b3e31bdfc2bb3179505f4a3b6a9715a9e53678d69f382bb35b",
+})
 _SUPPORTED_CONVROT_LINEAR_DTYPES = frozenset({"int8", "int4"})
 _QUANT_INT_DTYPES = frozenset({"I8", "U8"})
-_INT4_SCALE_SUFFIXES = (".wscales", ".wcscales", ".wtscale")
+PACKED_4BIT_WEIGHT_SUFFIXES = (".qweight", ".qweight_n64", ".qw_i4_packed", ".qw_fp4_packed")
+LINEAR_WEIGHT_SUFFIXES = (".weight",) + PACKED_4BIT_WEIGHT_SUFFIXES
+INT4_SCALE_SUFFIXES = (
+    ".wscales",
+    ".wcscales",
+    ".wtscale",
+    ".sw_i4",
+    ".wscales_ue4m3_u8",
+    ".wscales_ue4m3",
+    ".wscales_f16",
+    ".wtscale_f32",
+)
+_PACKED_4BIT_WEIGHT_SUFFIXES = PACKED_4BIT_WEIGHT_SUFFIXES
+_INT4_SCALE_SUFFIXES = INT4_SCALE_SUFFIXES
 _GPTQ_AWQ_FORBIDDEN_SUFFIXES = (".qzeros", ".g_idx")
 _FP8_DTYPES = frozenset({"F8_E4M3", "F8_E5M2"})
 _DENSE_FLOAT_DTYPES = frozenset({"BF16", "F16", "F32", "F64"})
@@ -249,15 +266,37 @@ def read_safetensors_header_safe(path, max_bytes=_MAX_SAFETENSORS_HEADER_BYTES):
         return hdr, data_start, file_size
 
 
-def _validate_quant_entry(obj, source):
+def has_any_linear_weight(tensors, stems):
+    """Return True if any stem has a dense or packed linear weight tensor key in `tensors`."""
+    return any(f"{stem}{suf}" in tensors for stem in stems for suf in LINEAR_WEIGHT_SUFFIXES)
+
+
+def has_valid_managed_kv_quant(meta, tensors, *, err_prefix=""):
+    """Validate managed-kv quantized checkpoint metadata and quantized weight/scale presence."""
+    if not (isinstance(meta, dict) and str(meta.get("quantfunc_metadata_kv", "")).strip() == "1"):
+        return False
+    if any(k.endswith(_GPTQ_AWQ_FORBIDDEN_SUFFIXES) for k in tensors):
+        raise ValueError(f"{err_prefix}unsupported GPTQ/AWQ checkpoint (.qzeros/.g_idx tensors are not supported)")
+    model_id = str(meta.get("quantfunc_model_id", "")).strip()
+    has_quant_w = any(
+        k.endswith(".weight") and isinstance(info, dict) and info.get("dtype") in _QUANT_INT_DTYPES
+        for k, info in tensors.items()
+    )
+    has_w_scale = any(k.endswith(".weight_scale") for k in tensors)
+    return bool(model_id and has_quant_w and has_w_scale)
+
+
+def validate_quant_entry(obj, source, *, expected_convrot_groupsize=_SUPPORTED_CONVROT_GROUPSIZE):
     """Validate one quantization descriptor dict (from _quantization_metadata or .comfy_quant)."""
     if not isinstance(obj, dict):
         raise ValueError(f"malformed quant metadata entry in {source}")
     fmt = obj.get("format")
     if not isinstance(fmt, str) or not fmt:
         raise ValueError(f"missing quant 'format' in {source}")
-    is_convrot_mixed = hashlib.sha256(fmt.encode("utf-8")).hexdigest() == _CONVROT_MIXED_FMT_HASH
-    if fmt not in _SUPPORTED_QUANT_FORMATS and not is_convrot_mixed:
+    fmt_hash = hashlib.sha256(fmt.encode("utf-8")).hexdigest()
+    is_convrot_mixed = fmt_hash == _CONVROT_MIXED_FMT_HASH
+    is_v3_quant = fmt_hash in _V3_QUANT_FMT_HASHES
+    if fmt not in _SUPPORTED_QUANT_FORMATS and not is_convrot_mixed and not is_v3_quant:
         raise ValueError(f"unsupported quant format {fmt!r} in {source}")
     if is_convrot_mixed:
         ld = obj.get("linear_dtype")
@@ -265,10 +304,13 @@ def _validate_quant_entry(obj, source):
             raise ValueError(f"unsupported linear_dtype {ld!r} in {source}")
     if obj.get("convrot") is True and "convrot_groupsize" in obj:
         gs = obj["convrot_groupsize"]
-        if type(gs) is not int or gs != _SUPPORTED_CONVROT_GROUPSIZE:
-            raise ValueError(
-                f"unsupported convrot_groupsize {gs!r} in {source} (expected {_SUPPORTED_CONVROT_GROUPSIZE})"
-            )
+        exp = int(expected_convrot_groupsize)
+        if type(gs) is not int or gs != exp:
+            raise ValueError(f"unsupported convrot_groupsize {gs!r} in {source} (expected {exp})")
+
+
+def _validate_quant_entry(obj, source):
+    validate_quant_entry(obj, source)
 
 
 def detect_family_from_keys(stripped_keys, *, tensor_shapes=None):
@@ -426,7 +468,14 @@ def detect_family_from_keys(stripped_keys, *, tensor_shapes=None):
         if isinstance(tensor_shapes, dict):
             allowed_dims = _wan22_allowed_dims()
             if allowed_dims:
-                for dim_key in ("patch_embedding.weight", "blocks.0.self_attn.q.weight", "blocks.0.attn1.to_q.weight"):
+                for dim_key in (
+                    "patch_embedding.weight",
+                    *(
+                        f"{stem}{suf}"
+                        for stem in ("blocks.0.self_attn.q", "blocks.0.attn1.to_q")
+                        for suf in LINEAR_WEIGHT_SUFFIXES
+                    ),
+                ):
                     dim_shape = tensor_shapes.get(dim_key)
                     if isinstance(dim_shape, (list, tuple)) and dim_shape:
                         if int(dim_shape[0]) not in allowed_dims:
@@ -534,7 +583,7 @@ def _check_canonical_weight_format(fh, hdr, data_start, file_size, tensors):
         has_valid_qmeta = True
 
     has_valid_qweight = False
-    qw_keys = [k for k in tensors if k.endswith((".qweight", ".qweight_n64"))]
+    qw_keys = [k for k in tensors if k.endswith(_PACKED_4BIT_WEIGHT_SUFFIXES)]
     if qw_keys:
         if any(k.endswith(_GPTQ_AWQ_FORBIDDEN_SUFFIXES) for k in tensors):
             raise ValueError("unsupported GPTQ/AWQ checkpoint (.qzeros/.g_idx tensors are not supported)")
@@ -549,6 +598,8 @@ def _check_canonical_weight_format(fh, hdr, data_start, file_size, tensors):
         if not any(k.endswith(_INT4_SCALE_SUFFIXES) for k in tensors):
             raise ValueError("qweight checkpoint lacks required QuantFunc INT4 scale tensors")
         has_valid_qweight = True
+
+    has_valid_managed_kv = has_valid_managed_kv_quant(meta, tensors)
 
     has_valid_comfy_quant = False
     cq_keys = [k for k in tensors if k.endswith(".comfy_quant")]
@@ -602,7 +653,7 @@ def _check_canonical_weight_format(fh, hdr, data_start, file_size, tensors):
                 _validate_quant_entry(cq_obj, k)
         has_valid_comfy_quant = True
 
-    if has_valid_qweight or has_valid_qmeta or has_valid_comfy_quant:
+    if has_valid_qweight or has_valid_qmeta or has_valid_comfy_quant or has_valid_managed_kv:
         return
 
     weight_dtypes = sorted({

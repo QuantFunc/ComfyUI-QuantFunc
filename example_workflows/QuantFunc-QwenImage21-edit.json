@@ -49,7 +49,7 @@
         }
       ],
       "properties": {
-        "qf_layout": 7,
+        "qf_layout": 8,
         "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncQwenImage21Loader"
       },
@@ -62,7 +62,10 @@
         0.0,
         true,
         true,
-        false
+        false,
+        0.0,
+        "int8convrot",
+        "auto"
       ]
     },
     {

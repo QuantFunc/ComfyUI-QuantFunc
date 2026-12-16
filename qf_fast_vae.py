@@ -84,11 +84,10 @@ _WAN_FLAT_TIME_UP_RE = re.compile(r"^decoder\.upsamples\.(\d+)\.time_conv\.weigh
 _WAN_NESTED_STAGE_RE = re.compile(r"^decoder\.upsamples\.(\d+)\.upsamples\.(\d+)\.")
 _WAN_NESTED_SPATIAL_UP_RE = re.compile(r"^decoder\.upsamples\.(\d+)\.upsamples\.(\d+)\.resample\.1\.weight$")
 _WAN_NESTED_TIME_UP_RE = re.compile(r"^decoder\.upsamples\.(\d+)\.upsamples\.(\d+)\.time_conv\.weight$")
-_H3_ANCHOR_KEYS = (
-    "decoder.blocks.0.attn.to_qkv.weight",
-    "blocks.0.attn.to_qkv.weight",
-    "decoder.transformer_blocks.0.attn.to_qkv.weight",
-    "transformer_blocks.0.attn.to_qkv.weight",
+_H3_ANCHOR_KEYS = tuple(
+    f"{pfx}0.attn.to_qkv{suf}"
+    for pfx in ("decoder.blocks.", "blocks.", "decoder.transformer_blocks.", "transformer_blocks.")
+    for suf in qfh3._H3_LINEAR_WEIGHT_SUFFIXES
 )
 
 _FAST_COMFY_CLASSES_CACHE = None
@@ -718,7 +717,12 @@ def detect_fast_vae_checkpoint(path, *, raise_on_unsupported=False):
         if has_ltx_aud_dec or has_ltx_voc:
             return _reject("VF_REJ_AUD", "Audio VAE checkpoints are not supported by QuantFuncFastVAE")
 
-        if any(info["dtype"] in _FP8_ST_DTYPES for info in tensors.values()):
+        is_h3_candidate = (
+            any(k in tensors for k in _H3_ANCHOR_KEYS)
+            or qfh3._is_sealed_h3_video_vae_header(metadata, tensors)
+        )
+
+        if not is_h3_candidate and any(info["dtype"] in _FP8_ST_DTYPES for info in tensors.values()):
             return _reject(
                 "VF_REJ_FP8",
                 "FP8 VAE checkpoints are not supported by native acceleration",
@@ -781,14 +785,15 @@ def detect_fast_vae_checkpoint(path, *, raise_on_unsupported=False):
         ):
             return _reject("VF_REJ_TAE", "TAESD/TAEHV checkpoints are not supported natively")
 
-        # 2. MiniMax-H3 video/image VAE delegation.
-        if any(k in tensors for k in _H3_ANCHOR_KEYS):
+        # 2. MiniMax-H3 video/image VAE delegation (dense, INT8, unsealed 4-bit, and sealed 4-bit).
+        if is_h3_candidate:
             h3_spec = qfh3.detect_h3_vae_checkpoint(path_s, validate_scales=True)
             h3_arch_map = {
                 "sol": "minimax_h3_sol",
                 "vit2d": "minimax_h3_image",
                 "ph3_vit": "minimax_ph3_image",
                 "vit3d": "minimax_h3_native",
+                "sealed_h3": "auto",
             }
             return FastVaeSpec(
                 path=path_s,
@@ -1350,6 +1355,14 @@ class _PerChannelStatisticsProxy(nn.Module):
 
 def _load_stock_comfy_vae(path, *, spec=None, device=None, dtype=None):
     """Load checkpoint through stock comfy.sd.VAE, remapping Diffusers Wan keys when needed."""
+    if spec is not None and (
+        getattr(spec, "quant", "") in ("quantfunc_sealed", "quantfunc_4bit")
+        or getattr(getattr(spec, "h3_spec", None), "requires_native", False)
+    ):
+        raise RuntimeError(
+            "QuantFuncFastVAE: 4-bit and sealed MiniMax-H3 VAE checkpoints require native CUDA acceleration "
+            "and cannot fall back to stock ComfyUI VAE"
+        )
     import comfy.sd as csd  # noqa: PLC0415
     import comfy.utils as cutils  # noqa: PLC0415
 

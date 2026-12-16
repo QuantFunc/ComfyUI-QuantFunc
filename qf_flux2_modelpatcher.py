@@ -18,6 +18,7 @@ import comfy.supported_models_base
 
 from . import qf_cond_select
 from . import qf_engine as qfe
+from . import qf_file_hints as qfh
 from . import qf_modelpatcher as qfmp
 from .qf_modelpatcher import _qf_dtype
 
@@ -44,7 +45,7 @@ _DEFAULT_EXCLUDE_TENSOR_HINTS = (
 )
 _BFL_BLOCK_PREFIXES = ("double_blocks.", "single_blocks.")
 _DIFFUSERS_BLOCK_PREFIXES = ("transformer_blocks.", "single_transformer_blocks.")
-_VALID_MOD_TAILS = ("weight", "qweight", "qweight_n64", "comfy_quant")
+_VALID_MOD_TAILS = tuple(s.lstrip(".") for s in qfh.LINEAR_WEIGHT_SUFFIXES) + ("comfy_quant",)
 _VALID_MOD_TAIL_PREFIXES = ("_qweight", "qweight")
 
 _DEFAULT_REF_LATENTS_METHOD = "index"

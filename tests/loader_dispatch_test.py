@@ -367,23 +367,33 @@ def main():
 
     _sparse_common = ["model_config", "attention_backend", "sparse_attn"]
     _cache_parallel = ["step_cache", "block_cache", "parallel_config"]
-    check("LTX, Krea2 & Wan22 node surfaces match Layout 7 spec (caches + parallel_config, no refs_speedup)",
+    _refine_tail = ["refine_step_pct", "refine_algo", "refine_step_anchor"]
+    check("LTX, Krea2 & Wan22 node surfaces match Layout 8 spec (caches + parallel_config, no refs_speedup + refine tail)",
           all(list(cls.INPUT_TYPES()["required"]) == ["transformer"]
-              and list(cls.INPUT_TYPES()["optional"]) == _sparse_common + _cache_parallel + ["quality_enhance", "pinned_memory"]
+              and list(cls.INPUT_TYPES()["optional"]) == _sparse_common + _cache_parallel + ["quality_enhance", "pinned_memory"] + _refine_tail
               and "refs_speedup" not in cls.INPUT_TYPES()["optional"]
+              and cls.INPUT_TYPES()["optional"]["refine_step_pct"][1]["default"] == 0.0
+              and cls.INPUT_TYPES()["optional"]["refine_algo"][1]["default"] == "int8convrot"
+              and cls.INPUT_TYPES()["optional"]["refine_step_anchor"][1]["default"] == "auto"
               for cls in (LtxL, KreaL, Wan22L)))
-    check("H3 node surface matches Layout 7 spec (parallel_config + refs_speedup before pinned_memory, default False)",
+    check("H3 node surface matches Layout 8 spec (parallel_config + refs_speedup before pinned_memory + refine tail)",
           list(H3L.INPUT_TYPES()["required"]) == ["transformer"]
-          and list(H3L.INPUT_TYPES()["optional"]) == _sparse_common + _cache_parallel + ["quality_enhance", "audio_enhance", "refs_speedup", "pinned_memory"]
+          and list(H3L.INPUT_TYPES()["optional"]) == _sparse_common + _cache_parallel + ["quality_enhance", "audio_enhance", "refs_speedup", "pinned_memory"] + _refine_tail
           and H3L.INPUT_TYPES()["optional"]["refs_speedup"][0] == "BOOLEAN"
-          and H3L.INPUT_TYPES()["optional"]["refs_speedup"][1]["default"] is False)
-    check("All 9 image ref-capable loaders match Layout 7 spec (caches + parallel_config + refs_speedup before pinned_memory, default False)",
+          and H3L.INPUT_TYPES()["optional"]["refs_speedup"][1]["default"] is False
+          and H3L.INPUT_TYPES()["optional"]["refine_step_pct"][1]["default"] == 0.0
+          and H3L.INPUT_TYPES()["optional"]["refine_algo"][1]["default"] == "int8convrot"
+          and H3L.INPUT_TYPES()["optional"]["refine_step_anchor"][1]["default"] == "auto")
+    check("All 9 image ref-capable loaders match Layout 8 spec (caches + parallel_config + refs_speedup + refine tail; MOSS defaults 5.0/int8convrot/first)",
           all(list(cls.INPUT_TYPES()["required"]) == ["transformer"]
-              and list(cls.INPUT_TYPES()["optional"]) == _sparse_common + _cache_parallel + ["quality_enhance", "refs_speedup", "pinned_memory"]
+              and list(cls.INPUT_TYPES()["optional"]) == _sparse_common + _cache_parallel + ["quality_enhance", "refs_speedup", "pinned_memory"] + _refine_tail
               and cls.INPUT_TYPES()["optional"]["step_cache"][1]["default"] == 0.0
               and cls.INPUT_TYPES()["optional"]["block_cache"][1]["default"] == 0.0
               and cls.INPUT_TYPES()["optional"]["refs_speedup"][0] == "BOOLEAN"
               and cls.INPUT_TYPES()["optional"]["refs_speedup"][1]["default"] is False
+              and cls.INPUT_TYPES()["optional"]["refine_step_pct"][1]["default"] == (5.0 if cls is MossL else 0.0)
+              and cls.INPUT_TYPES()["optional"]["refine_algo"][1]["default"] == "int8convrot"
+              and cls.INPUT_TYPES()["optional"]["refine_step_anchor"][1]["default"] == ("first" if cls is MossL else "auto")
               for cls in (QiL, H3ImgL, MossL, Flux2L, Flux3L, QwenImgL, Ideo46L, ZImgL, Fibo2L)))
     _legacy_hidden_keys = {
         "quality", "sol_tau", "sol_version", "sol_enabled", "sol_window_enabled",
@@ -404,9 +414,12 @@ def main():
     _sw = {n: qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES() for n in _SIX}
     _order = {n: [(k, v[0]) for k, v in list(it["required"].items()) + list(it.get("optional", {}).items())]
               for n, it in _sw.items()}
-    _late = {n: o for n, o in _order.items()
+    _tail_bad = {n: [k for k, _ in o[-3:]] for n, o in _order.items() if [k for k, _ in o[-3:]] != _refine_tail}
+    _main_order = {n: o[:-3] for n, o in _order.items()}
+    _late = {n: o for n, o in _main_order.items()
              if any(t != "BOOLEAN" for _, t in o[next((i for i, (_, t) in enumerate(o) if t == "BOOLEAN"), len(o)):])}
-    check("every loader: all BOOLEAN switches come after all value inputs", not _late, f"-> {_late}")
+    check("every loader: main widget zone places all BOOLEAN switches after value inputs, followed by 3 refine tail inputs",
+          not _late and not _tail_bad, f"-> late={_late} tail={_tail_bad}")
 
     # attention_backend: ["auto", "int8", "i4xi8", "int4", "fp16"], default "auto", aliases mapped, VALIDATE_INPUTS works
     _want_attn = ["auto", "int8", "i4xi8", "int4", "fp16"]
@@ -1171,6 +1184,51 @@ def main():
           and KreaL.VALIDATE_INPUTS(step_cache=0.05, block_cache=0.04) is True
           and _val_refused and _load_refused,
           f"krea={_krea_ro} qi21={_qi21_ro} ideo={_ideo_ro} val={_val_refused} load={_load_refused}")
+
+    # ── 12) C04: Non-MOSS Loader refine_step_* defaults, env suppression (0.028 vs 0.027), explicit override & adopt_session_dials_from ──
+    _saved_rpct = os.environ.pop("QF_REFINE_STEP_PCT", None)
+    try:
+        _krea_def_ref = KreaL.load("fx-krea2-turbo-quantfunc-int4.safetensors", "krea2-turbo-int4")[0].model
+        _krea_def_ro = _krea_def_ref.residency_opts()
+        _krea_exp_ref = KreaL.load(
+            "fx-krea2-turbo-quantfunc-int4.safetensors", "krea2-turbo-int4",
+            refine_step_pct=25.0, refine_algo="2xq4", refine_step_anchor="last",
+        )[0].model
+        _krea_exp_ro = _krea_exp_ref.residency_opts()
+        _krea_clone = KreaL.load("fx-krea2-turbo-quantfunc-int4.safetensors", "krea2-turbo-int4")[0].model
+        _krea_clone.adopt_session_dials_from(_krea_exp_ref)
+        _krea_clone_ro = _krea_clone.residency_opts()
+
+        os.environ["QF_REFINE_STEP_PCT"] = "25"
+        _krea_env0 = KreaL.load(
+            "fx-krea2-turbo-quantfunc-int4.safetensors", "krea2-turbo-int4",
+            refine_step_pct=0.0,
+        )[0].model
+        _krea_env0_lib = _krea_env0._qf.lib
+        _krea_env0_lib.qf_version = lambda: b"0.0.28"
+        _krea_env0_ro28 = _krea_env0.residency_opts()
+        _krea_env0_lib.qf_version = lambda: b"0.0.27"
+        _krea_env0_ro27 = _krea_env0.residency_opts()
+        delattr(_krea_env0_lib, "qf_version")
+    finally:
+        if _saved_rpct is None:
+            os.environ.pop("QF_REFINE_STEP_PCT", None)
+        else:
+            os.environ["QF_REFINE_STEP_PCT"] = _saved_rpct
+    check("C04 non-MOSS refine options: default 0.0 omits keys, env suppression sends 0.0 on >=0.0.28 and omits on <0.0.28, explicit 25/2xq4/last survives adopt_session_dials_from",
+          "refine_step_pct" not in _krea_def_ro
+          and "refine_algo" not in _krea_def_ro
+          and "refine_step_anchor" not in _krea_def_ro
+          and _krea_exp_ro.get("refine_step_pct") == 25.0
+          and _krea_exp_ro.get("refine_algo") == "2xq4"
+          and _krea_exp_ro.get("refine_step_anchor") == "last"
+          and _krea_clone_ro.get("refine_step_pct") == 25.0
+          and _krea_clone_ro.get("refine_algo") == "2xq4"
+          and _krea_clone_ro.get("refine_step_anchor") == "last"
+          and _krea_env0_ro28.get("refine_step_pct") == 0.0
+          and "refine_algo" not in _krea_env0_ro28
+          and "refine_step_pct" not in _krea_env0_ro27,
+          f"def={_krea_def_ro} exp={_krea_exp_ro} clone={_krea_clone_ro} ro28={_krea_env0_ro28} ro27={_krea_env0_ro27}")
 
     shutil.rmtree(tmp, ignore_errors=True)
     print("LOADER_DISPATCH:", "PASS" if bad == 0 else f"FAIL ({bad} wrong)")

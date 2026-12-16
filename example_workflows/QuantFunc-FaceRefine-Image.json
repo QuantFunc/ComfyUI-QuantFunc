@@ -57,7 +57,7 @@
         }
       ],
       "properties": {
-        "qf_layout": 7,
+        "qf_layout": 8,
         "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncH3ImageLoader",
         "models": [
@@ -77,7 +77,10 @@
         0.0,
         false,
         false,
-        false
+        false,
+        0.0,
+        "int8convrot",
+        "auto"
       ],
       "widgets_values_named": {
         "transformer": "minimax_h3_image_pruned_int8_convrot.safetensors",
@@ -88,7 +91,10 @@
         "block_cache": 0.0,
         "quality_enhance": false,
         "refs_speedup": false,
-        "pinned_memory": false
+        "pinned_memory": false,
+        "refine_step_pct": 0.0,
+        "refine_algo": "int8convrot",
+        "refine_step_anchor": "auto"
       }
     },
     {

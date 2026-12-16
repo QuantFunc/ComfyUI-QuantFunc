@@ -453,6 +453,11 @@ def main():
         "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
         "minimax_h3_sol_vae_int8_convrot.safetensors",
         "minimax_h3_video_vae_int8_convrot.safetensors",
+        "minimax_h3_video_vae_36L_quantfunc_int4.safetensors",
+        "minimax_h3_video_vae_36L_quantfunc_nvfp4.safetensors",
+        "minimax_h3_fast_vae_24L_quantfunc_int4.safetensors",
+        "minimax_h3_fast_vae_24L_quantfunc_nvfp4.safetensors",
+        "moss_t2i_vae_quantfunc_int4.safetensors",
         "flux1-krea-dev-v2-nvfp4.safetensors",
         "flux1-krea-dev-2025-w4a8.safetensors",
         "krea_dev_v2_int8_convrot.safetensors",
@@ -495,6 +500,23 @@ def main():
         accepted = [f"{p}:{a}" for p, a, pats, excl in slots if name_matches_hints(h3_lora, pats, exclude=excl)]
         check(f"H3 flex LoRA refused by all native transformer presets: {h3_lora}",
               accepted == [], f"-> accepted by {accepted}")
+
+    # M-C5 mutation self-check: dropping "*vae*" from minimax-h3-fl2va exclude_file_hints must falsely admit
+    # all 4 published 4-bit H3 Video VAE checkpoints into the DiT transformer dropdown.
+    _h3_4bit_vaes = (
+        "minimax_h3_video_vae_36L_quantfunc_int4.safetensors",
+        "minimax_h3_video_vae_36L_quantfunc_nvfp4.safetensors",
+        "minimax_h3_fast_vae_24L_quantfunc_int4.safetensors",
+        "minimax_h3_fast_vae_24L_quantfunc_nvfp4.safetensors",
+    )
+    _h3_pats = presets["minimax-h3-fl2va"]["transformer1"]
+    _h3_excl = excludes["minimax-h3-fl2va"]["transformer1"]
+    _h3_excl_no_vae = [x for x in _h3_excl if x != "*vae*"]
+    check("M-C5: minimax-h3-fl2va exclude_file_hints carries *vae* and blocks all 4-bit H3 Video VAEs",
+          "*vae*" in _h3_excl
+          and all(not name_matches_hints(v, _h3_pats, exclude=_h3_excl) for v in _h3_4bit_vaes))
+    check("M-C5 mutation self-check: removing *vae* wrongly admits all 4-bit H3 Video VAEs",
+          all(name_matches_hints(v, _h3_pats, exclude=_h3_excl_no_vae) for v in _h3_4bit_vaes))
 
     print("PUBLISHED_NAMES:", "PASS" if bad == 0 else f"FAIL ({bad} wrong)")
     return 0 if bad == 0 else 1

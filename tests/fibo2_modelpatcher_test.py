@@ -667,10 +667,10 @@ def test_fibo2_example_workflows_contract():
         loaders = [n for n in nodes if n["type"] == "QuantFuncFibo2Loader"]
         assert len(loaders) == 1
         loader = loaders[0]
-        assert loader["properties"]["qf_layout"] == 7
+        assert loader["properties"]["qf_layout"] == 8
         assert loader["properties"]["qf_sol_version"] == 3
         wv = loader["widgets_values"]
-        assert len(wv) == 9
+        assert len(wv) == 12
         assert wv[1] == "fibo2"
         assert wv[2] == "auto"
         assert wv[3] == "off"
@@ -679,6 +679,9 @@ def test_fibo2_example_workflows_contract():
         assert wv[6] is True
         assert wv[7] is exp_refs_speedup
         assert wv[8] is False
+        assert wv[9] == 0.0
+        assert wv[10] == "int8convrot"
+        assert wv[11] == "auto"
 
         samplers = [n for n in nodes if n["type"] == "KSampler"]
         assert len(samplers) == 1
@@ -752,6 +755,61 @@ def test_fibo2_files_zero_opsec_leaks():
         text = path.read_text(encoding="utf-8").lower()
         for tok in forbidden:
             assert tok not in text, f"OpSec leak ({tok!r}) found in {path.name}"
+
+
+def test_preflight_accepts_v3_packed_and_managed_kv_and_rejects_spoofed_dense(tmp_path):
+    # Positive 1: packed 4-bit integer checkpoint passes
+    v3_i4 = {
+        "perceiver.latent_queries": ("BF16", [512, 3584]),
+        "x_embedder.weight": ("BF16", [3584, 128]),
+        "layers.0.attention.qkv.qw_i4_packed": ("U8", [10752, 1792]),
+        "layers.0.attention.qkv.sw_i4": ("F32", [10752]),
+        "final_layer.linear.weight": ("BF16", [128, 3584]),
+    }
+    p_i4 = _write_safetensors_with_payloads(tmp_path / "fibo2_v3_i4.safetensors", v3_i4)
+    q_fibo2._require_fibo2_checkpoint(str(p_i4), latent_channels=128)
+
+    # Positive 2: packed 4-bit floating checkpoint passes
+    v3_fp4 = {
+        "perceiver.latent_queries": ("BF16", [512, 3584]),
+        "x_embedder.weight": ("BF16", [3584, 128]),
+        "layers.0.attention.qkv.qw_fp4_packed": ("U8", [10752, 1792]),
+        "layers.0.attention.qkv.wscales_ue4m3_u8": ("U8", [10752, 224]),
+        "final_layer.linear.weight": ("BF16", [128, 3584]),
+    }
+    p_fp4 = _write_safetensors_with_payloads(tmp_path / "fibo2_v3_fp4.safetensors", v3_fp4)
+    q_fibo2._require_fibo2_checkpoint(str(p_fp4), latent_channels=128)
+
+    # Positive 3: managed-kv quantized checkpoint passes
+    kv_ok = {
+        "perceiver.latent_queries": ("BF16", [512, 3584]),
+        "x_embedder.weight": ("BF16", [3584, 128]),
+        "layers.0.attention.qkv.weight": ("U8", [10752, 1792]),
+        "layers.0.attention.qkv.weight_scale": ("F32", [10752]),
+        "final_layer.linear.weight": ("BF16", [128, 3584]),
+    }
+    p_kv = _write_safetensors_with_payloads(
+        tmp_path / "fibo2_kv.safetensors",
+        kv_ok,
+        metadata={"quantfunc_metadata_kv": "1", "quantfunc_model_id": "00000000-0000-0000-0000-000000000001"},
+    )
+    q_fibo2._require_fibo2_checkpoint(str(p_kv), latent_channels=128)
+
+    # Negative: spoofed managed-kv on dense BF16 weights is still rejected fail-closed
+    kv_dense = {
+        "perceiver.latent_queries": ("BF16", [512, 3584]),
+        "x_embedder.weight": ("BF16", [3584, 128]),
+        "layers.0.attention.qkv.weight": ("BF16", [10752, 3584]),
+        "layers.0.attention.qkv.weight_scale": ("F32", [10752]),
+        "final_layer.linear.weight": ("BF16", [128, 3584]),
+    }
+    p_spoof = _write_safetensors_with_payloads(
+        tmp_path / "fibo2_kv_spoof.safetensors",
+        kv_dense,
+        metadata={"quantfunc_metadata_kv": "1", "quantfunc_model_id": "00000000-0000-0000-0000-000000000001"},
+    )
+    with pytest.raises(ValueError, match="unquantized/dense"):
+        q_fibo2._require_fibo2_checkpoint(str(p_spoof), latent_channels=128)
 
 
 if __name__ == "__main__":

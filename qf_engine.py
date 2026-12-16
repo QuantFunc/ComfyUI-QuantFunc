@@ -2946,6 +2946,34 @@ def assert_engine_supports_audio_cond_select(lib, feature="audio condition selec
     _assert_min_engine_version(lib, _MIN_ENGINE_VERSION_AUDIO_COND_SELECT, feature)
 
 
+def is_real_or_versioned_engine_lib(lib):
+    """Return True for a real ctypes.CDLL or any handle carrying version metadata or callable qf_version."""
+    if lib is None:
+        return False
+    return bool(
+        isinstance(lib, ctypes.CDLL)
+        or callable(getattr(lib, "qf_version", None))
+        or getattr(lib, "_qf_engine_version", None) is not None
+        or getattr(lib, "_qf_marker_version", None) is not None
+    )
+
+
+def engine_supports_v028(lib=None):
+    """Return True iff loaded engine version is >= _MIN_ENGINE_VERSION_V028 (0.0.28)."""
+    target = _LIB if lib is None else lib
+    ver = engine_version_tuple(target)
+    return bool(
+        ver is not None
+        and ver != _LEGACY_PLACEHOLDER_VERSION
+        and ver >= _MIN_ENGINE_VERSION_V028
+    )
+
+
+def assert_engine_supports_v028(lib, feature="step-level precision refinement"):
+    """Fail closed when loaded engine library reports missing/unparseable, legacy *-pc, or < (0, 0, 28) version."""
+    _assert_min_engine_version(lib, _MIN_ENGINE_VERSION_V028, feature)
+
+
 def engine_choice(device_idx=0, *, cuda_major=None, sm=None):
     """(cuda_major, sm) for this machine (or explicit overrides); raises EngineNotInstallable if unsupported."""
     plat = _engine_platform()

@@ -328,6 +328,31 @@ def test_hints_zimage_accepts_zimage_and_rejects_lumina2_and_pixelspace(tmp_path
     )
     q_zimg._require_zimage_checkpoint(str(p_diff), cfg_doc=cfg_doc, manifest=manifest)
 
+    # Positive: pure packed 4-bit attention and embedders (no sibling .weight) pass
+    for packed_suf in (".qw_i4_packed", ".qw_fp4_packed", ".qweight_n64"):
+        t_pk = _zimage_valid_tensors()
+        t_pk.pop("layers.0.attention.qkv.weight")
+        t_pk[f"layers.0.attention.qkv{packed_suf}"] = ("U8", [11520, 1920])
+        t_pk.pop("cap_embedder.1.weight")
+        t_pk[f"cap_embedder.1{packed_suf}"] = ("U8", [3840, 1280])
+        t_pk.pop("t_embedder.mlp.0.weight")
+        t_pk[f"t_embedder.mlp.0{packed_suf}"] = ("U8", [1024, 128])
+        p_pk = _write_mini_safetensors(tmp_path / f"z_image_packed_{packed_suf.strip('.')}.safetensors", t_pk)
+        q_zimg._require_zimage_checkpoint(str(p_pk), cfg_doc=cfg_doc, manifest=manifest)
+
+    # Positive: managed-kv sealed U8 half-K embedder with weight_scale passes
+    t_mkv = _zimage_valid_tensors()
+    t_mkv["layers.0.attention.qkv.weight"] = ("U8", [11520, 1920])
+    t_mkv["layers.0.attention.qkv.weight_scale"] = ("F32", [11520])
+    t_mkv["cap_embedder.1.weight"] = ("U8", [3840, 1280])
+    t_mkv["cap_embedder.1.weight_scale"] = ("F32", [3840])
+    p_mkv = _write_mini_safetensors(
+        tmp_path / "z_image_managed_kv.safetensors",
+        t_mkv,
+        metadata={"quantfunc_metadata_kv": "1", "quantfunc_model_id": "test-zimg-kv"},
+    )
+    q_zimg._require_zimage_checkpoint(str(p_mkv), cfg_doc=cfg_doc, manifest=manifest)
+
     # Negative 1: Lumina-2.0 disguised as z_image (has refiners, lacks cap_pad_token & x_pad_token)
     t_lumina = _zimage_valid_tensors()
     t_lumina.pop("cap_pad_token")
@@ -350,6 +375,44 @@ def test_hints_zimage_accepts_zimage_and_rejects_lumina2_and_pixelspace(tmp_path
     p_dim = _write_mini_safetensors(tmp_path / "z_image_wrong_dim.safetensors", t_dim)
     with pytest.raises(RuntimeError, match="cap_embedder.1.weight"):
         q_zimg._require_zimage_checkpoint(str(p_dim), cfg_doc=cfg_doc, manifest=manifest)
+
+    # Negative 4: pure packed wrong cap_embedder dim (no sibling .weight) MUST NOT bypass guard
+    t_pk_bad_cap = _zimage_valid_tensors()
+    t_pk_bad_cap.pop("cap_embedder.1.weight")
+    t_pk_bad_cap["cap_embedder.1.qw_i4_packed"] = ("U8", [3840, 1152])
+    p_pk_bad_cap = _write_mini_safetensors(tmp_path / "z_image_packed_bad_cap.safetensors", t_pk_bad_cap)
+    with pytest.raises(RuntimeError, match="cap_embedder.1.qw_i4_packed"):
+        q_zimg._require_zimage_checkpoint(str(p_pk_bad_cap), cfg_doc=cfg_doc, manifest=manifest)
+
+    # Negative 5: pure packed wrong t_embedder dim (no sibling .weight) rejected
+    t_pk_bad_t = _zimage_valid_tensors()
+    t_pk_bad_t.pop("t_embedder.mlp.0.weight")
+    t_pk_bad_t["t_embedder.mlp.0.qw_fp4_packed"] = ("U8", [1024, 64])
+    p_pk_bad_t = _write_mini_safetensors(tmp_path / "z_image_packed_bad_t.safetensors", t_pk_bad_t)
+    with pytest.raises(RuntimeError, match="t_embedder.mlp.0.qw_fp4_packed"):
+        q_zimg._require_zimage_checkpoint(str(p_pk_bad_t), cfg_doc=cfg_doc, manifest=manifest)
+
+    # Negative 6: BF16 half-K on packed suffix rejected (not U8/I8)
+    t_pk_bf16 = _zimage_valid_tensors()
+    t_pk_bf16.pop("cap_embedder.1.weight")
+    t_pk_bf16["cap_embedder.1.qw_i4_packed"] = ("BF16", [3840, 1280])
+    p_pk_bf16 = _write_mini_safetensors(tmp_path / "z_image_packed_bf16_halfk.safetensors", t_pk_bf16)
+    with pytest.raises(RuntimeError, match="cap_embedder.1.qw_i4_packed"):
+        q_zimg._require_zimage_checkpoint(str(p_pk_bf16), cfg_doc=cfg_doc, manifest=manifest)
+
+    # Negative 7: unsealed U8 half-K .weight without comfy_quant or managed_kv rejected
+    t_unsealed_u8 = _zimage_valid_tensors()
+    t_unsealed_u8["cap_embedder.1.weight"] = ("U8", [3840, 1280])
+    p_unsealed_u8 = _write_mini_safetensors(tmp_path / "z_image_unsealed_u8_halfk.safetensors", t_unsealed_u8)
+    with pytest.raises(RuntimeError, match="cap_embedder.1.weight"):
+        q_zimg._require_zimage_checkpoint(str(p_unsealed_u8), cfg_doc=cfg_doc, manifest=manifest)
+
+    # Negative 8: missing layers.0 attention weights rejected (has_attn == False)
+    t_no_attn = _zimage_valid_tensors()
+    t_no_attn.pop("layers.0.attention.qkv.weight")
+    p_no_attn = _write_mini_safetensors(tmp_path / "z_image_no_attn.safetensors", t_no_attn)
+    with pytest.raises(RuntimeError, match="lacks expected Z-Image transformer/refiner blocks"):
+        q_zimg._require_zimage_checkpoint(str(p_no_attn), cfg_doc=cfg_doc, manifest=manifest)
 
     assert q_zimg.matches("ZImagePipeline")
     assert q_zimg.matches("", "ZImageTransformer2DModel")

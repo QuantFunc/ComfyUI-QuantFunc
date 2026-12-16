@@ -27,12 +27,61 @@
   "Minimax-H3-Quantfunc-4bit": {
    "loader": "native",
    "files": {
-    "minimax_h3_fl2va_4step_quantfunc_int4_r128.safetensors": {
+    "minimax_h3_fl2va_6step_quantfunc_int4.safetensors": {
      "preset": "minimax-h3-fl2va",
      "arm": "transformer1"
     },
-    "minimax_h3_ref2va_8steps_quantfunc_int4_r128.safetensors": {
+    "minimax_h3_fl2va_6step_quantfunc_int8convRot.safetensors": {
      "preset": "minimax-h3-fl2va",
+     "arm": "transformer1"
+    },
+    "minimax_h3_fl2va_6step_quantfunc_nvfp4.safetensors": {
+     "preset": "minimax-h3-fl2va",
+     "arm": "transformer1"
+    },
+    "minimax_h3_ref2va_4step_quantfunc_int4.safetensors": {
+     "preset": "minimax-h3-fl2va",
+     "arm": "transformer1"
+    },
+    "minimax_h3_ref2va_4step_quantfunc_int8convRot.safetensors": {
+     "preset": "minimax-h3-fl2va",
+     "arm": "transformer1"
+    },
+    "minimax_h3_ref2va_4step_quantfunc_nvfp4.safetensors": {
+     "preset": "minimax-h3-fl2va",
+     "arm": "transformer1"
+    },
+    "minimax_h3_ref2va_6step_quantfunc_int4.safetensors": {
+     "preset": "minimax-h3-fl2va",
+     "arm": "transformer1"
+    },
+    "minimax_h3_ref2va_6step_quantfunc_int8convRot.safetensors": {
+     "preset": "minimax-h3-fl2va",
+     "arm": "transformer1"
+    },
+    "minimax_h3_ref2va_6step_quantfunc_nvfp4.safetensors": {
+     "preset": "minimax-h3-fl2va",
+     "arm": "transformer1"
+    }
+   }
+  },
+  "Moss-Quantfunc-4bit": {
+   "loader": "native",
+   "files": {
+    "moss_edit_4steps_quantfunc_int4.safetensors": {
+     "preset": "moss-image",
+     "arm": "transformer1"
+    },
+    "moss_edit_4steps_quantfunc_nvfp4.safetensors": {
+     "preset": "moss-image",
+     "arm": "transformer1"
+    },
+    "moss_t2i_4steps_quantfunc_int4.safetensors": {
+     "preset": "moss-image",
+     "arm": "transformer1"
+    },
+    "moss_t2i_4steps_quantfunc_nvfp4.safetensors": {
+     "preset": "moss-image",
      "arm": "transformer1"
     }
    }

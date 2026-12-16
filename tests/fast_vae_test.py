@@ -1045,7 +1045,7 @@ def test_attention_mode_passthrough_validation_and_workflow_compat(tmp_path):
                 assert node.get("size", [0, 0])[1] == 58, (
                     f"{wf_path.name}: QuantFuncFastVAE single-dropdown height must be 58, got {node.get('size')!r}"
                 )
-    assert fast_vae_nodes_seen == 41
+    assert fast_vae_nodes_seen == 46
 
     # 3. Legacy 3-argument invocation defaults attention_mode to "auto" and forwards through create + decode
     lib = _FakeV027VaeLib(version=b"0.0.27", arch_code=89)

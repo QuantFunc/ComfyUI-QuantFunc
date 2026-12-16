@@ -282,6 +282,47 @@ def test_wan22_manifest_and_dual_naming_validation(tmp_path):
     with pytest.raises(RuntimeError, match="block count 30 != expected 40"):
         q_wan._require_wan22_checkpoint(str(p_layers), manifest=mf)
 
+    # Positive & negative for packed 4-bit attention and FFN weights (ComfyUI & Diffusers naming)
+    for packed_suf in (".qw_i4_packed", ".qw_fp4_packed", ".qweight_n64"):
+        t_pk = _wan_tensors(dim=5120, in_dim=16, out_dim=16, ffn_dim=13824, naming="comfy")
+        t_pk.pop("blocks.0.self_attn.q.weight")
+        t_pk[f"blocks.0.self_attn.q{packed_suf}"] = ("U8", [5120, 2560])
+        t_pk.pop("blocks.0.ffn.0.weight")
+        t_pk[f"blocks.0.ffn.0{packed_suf}"] = ("U8", [13824, 2560])
+        p_pk = _write_mini_safetensors(tmp_path / f"wan22_packed_{packed_suf.strip('.')}.safetensors", t_pk)
+        info_pk = q_wan._require_wan22_checkpoint(str(p_pk), manifest=mf)
+        assert info_pk["variant"] == "a14b_t2v"
+
+        t_pk_bad = dict(t_pk)
+        t_pk_bad[f"blocks.0.ffn.0{packed_suf}"] = ("U8", [8960, 2560])
+        p_pk_bad = _write_mini_safetensors(tmp_path / f"wan22_packed_bad_{packed_suf.strip('.')}.safetensors", t_pk_bad)
+        with pytest.raises(RuntimeError, match="ffn_dim"):
+            q_wan._require_wan22_checkpoint(str(p_pk_bad), manifest=mf)
+
+        t_dpk = _wan_tensors(dim=5120, in_dim=16, out_dim=16, ffn_dim=13824, naming="diffusers")
+        t_dpk.pop("blocks.0.attn1.to_q.weight")
+        t_dpk[f"blocks.0.attn1.to_q{packed_suf}"] = ("U8", [5120, 2560])
+        t_dpk.pop("blocks.0.ffn.net.0.proj.weight")
+        t_dpk[f"blocks.0.ffn.net.0.proj{packed_suf}"] = ("U8", [13824, 2560])
+        p_dpk = _write_mini_safetensors(tmp_path / f"wan22_diff_packed_{packed_suf.strip('.')}.safetensors", t_dpk)
+        info_dpk = q_wan._require_wan22_checkpoint(str(p_dpk), manifest=mf)
+        assert info_dpk["variant"] == "a14b_t2v"
+
+        t_dpk_bad = dict(t_dpk)
+        t_dpk_bad[f"blocks.0.ffn.net.0.proj{packed_suf}"] = ("U8", [8960, 2560])
+        p_dpk_bad = _write_mini_safetensors(
+            tmp_path / f"wan22_diff_packed_bad_{packed_suf.strip('.')}.safetensors", t_dpk_bad
+        )
+        with pytest.raises(RuntimeError, match="ffn_dim"):
+            q_wan._require_wan22_checkpoint(str(p_dpk_bad), manifest=mf)
+
+    # Negative 4: Missing blocks.0 attention weights rejected fail-closed (has_block_attn == False)
+    t_no_attn = _wan_tensors(dim=5120, in_dim=16, out_dim=16, ffn_dim=13824, naming="comfy")
+    t_no_attn.pop("blocks.0.self_attn.q.weight")
+    p_no_attn = _write_mini_safetensors(tmp_path / "wan22_no_block_attn.safetensors", t_no_attn)
+    with pytest.raises(RuntimeError, match="lacks expected blocks.0 attention weights"):
+        q_wan._require_wan22_checkpoint(str(p_no_attn), manifest=mf)
+
     # matches() rejects Wan 2.1 and VACE
     assert q_wan.matches("WanPipeline")
     assert q_wan.matches("", "WanTransformer3DModel")

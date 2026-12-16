@@ -871,6 +871,159 @@ class CheckpointHeaderPreflightTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "MingImage|Lumina|unsupported"):
             qf_file_hints.verify_checkpoint_header_for_family(p_ming, "zimage", model_config="z-image")
 
+    def test_v3_4bit_formats_packed_suffixes_and_managed_kv_preflight(self):
+        v3_int4_fmt = bytes.fromhex("773461345f62666c79325f73796d37").decode("ascii")
+        v3_nvfp4_fmt = bytes.fromhex("773461345f6e766670345f68323536").decode("ascii")
+
+        # 1. Positive: renamed live-shape managed-kv 4-bit checkpoints (H3 and MOSS)
+        for fname, expect_fam, mcfg, tensors in (
+            ("renamed_h3_i4.safetensors", "minimax-h3", "minimax-h3-fl2va", {
+                "adaln_t_table": _w("F32"),
+                "audio_patch_proj.weight": _w("BF16"),
+                "blocks.0.attn.qkv_proj.weight": _w("U8"),
+                "blocks.0.attn.qkv_proj.weight_scale": _w("F32"),
+                "blocks.0.attn.qkv_proj.input_scale": _w("F32"),
+                "blocks.0.attn.qkv_proj.weight_scale_2": _w("I8"),
+            }),
+            ("renamed_h3_fp4.safetensors", "minimax-h3", "minimax-h3-fl2va", {
+                "adaln_t_table": _w("F32"),
+                "audio_patch_proj.weight": _w("BF16"),
+                "blocks.0.attn.qkv_proj.weight": _w("U8"),
+                "blocks.0.attn.qkv_proj.weight_scale": _w("F8_E4M3"),
+                "blocks.0.attn.qkv_proj.weight_scale_2": _w("F32"),
+                "blocks.0.attn.qkv_proj.input_scale": _w("F32"),
+            }),
+            ("renamed_moss_i4.safetensors", "moss-image", "moss-image", {
+                "shared_block_modulation.weight": _w("BF16"),
+                "layers.0.proj.ffn_up_gate.weight": _w("U8"),
+                "layers.0.proj.ffn_up_gate.weight_scale": _w("F32"),
+                "layers.0.proj.ffn_up_gate.input_scale": _w("F32"),
+                "layers.0.proj.ffn_up_gate.weight_scale_2": _w("I8"),
+            }),
+            ("renamed_moss_fp4.safetensors", "moss-image", "moss-image", {
+                "shared_block_modulation.weight": _w("BF16"),
+                "layers.0.proj.ffn_up_gate.weight": _w("U8"),
+                "layers.0.proj.ffn_up_gate.weight_scale": _w("F8_E4M3"),
+                "layers.0.proj.ffn_up_gate.weight_scale_2": _w("F32"),
+                "layers.0.proj.ffn_up_gate.input_scale": _w("F32"),
+            }),
+        ):
+            hdr = dict(tensors)
+            hdr["__metadata__"] = {
+                "quantfunc_metadata_kv": "1",
+                "quantfunc_model_id": "e383a1f1-10f8-44b4-a86f-a713ebc41f94",
+            }
+            p = _write_st(self.tmp / fname, hdr)
+            qf_file_hints.verify_checkpoint_header_for_family(p, expect_fam, model_config=mcfg)
+
+        # 2. Positive: unsealed v3 packed 4-bit checkpoints and hashed format descriptors
+        p_v3_i4 = _write_st(self.tmp / "unsealed_v3_i4.safetensors", {
+            "__metadata__": {
+                "_quantization_metadata": json.dumps({"layers": {"blocks.0.attn.qkv_proj": {"format": v3_int4_fmt}}}),
+            },
+            "adaln_t_table": _w("F32"),
+            "audio_patch_proj.weight": _w("BF16"),
+            "blocks.0.attn.qkv_proj.qw_i4_packed": _w("U8"),
+            "blocks.0.attn.qkv_proj.sw_i4": _w("F32"),
+        })
+        qf_file_hints.verify_checkpoint_header_for_family(p_v3_i4, "minimax-h3", model_config="minimax-h3-fl2va")
+
+        p_v3_fp4 = _write_st(self.tmp / "unsealed_v3_fp4.safetensors", {
+            "__metadata__": {
+                "_quantization_metadata": json.dumps({"layers": {"blocks.0.self_attn.q": {"format": v3_nvfp4_fmt}}}),
+            },
+            "head.modulation": _w("BF16"),
+            "blocks.0.self_attn.q.qw_fp4_packed": {"dtype": "U8", "shape": [5120, 2560], "data_offsets": [0, 16]},
+            "blocks.0.self_attn.q.wscales_ue4m3_u8": _w("U8"),
+        })
+        qf_file_hints.verify_checkpoint_header_for_family(p_v3_fp4, "wan", model_config="wan-2.2")
+
+        # 3. Negative: spoofed managed-kv on dense weights, missing model id, missing scale, or GPTQ rejected
+        p_spoof_dense = _write_st(self.tmp / "spoof_dense.safetensors", {
+            "__metadata__": {"quantfunc_metadata_kv": "1", "quantfunc_model_id": "fake-id"},
+            "shared_block_modulation.weight": _w("BF16"),
+            "layers.0.proj.ffn_up_gate.weight": _w("BF16"),
+            "layers.0.proj.ffn_up_gate.weight_scale": _w("F32"),
+        })
+        with self.assertRaisesRegex(RuntimeError, "unquantized/dense"):
+            qf_file_hints.verify_checkpoint_header_for_family(p_spoof_dense, "moss-image")
+
+        p_no_id = _write_st(self.tmp / "kv_no_id.safetensors", {
+            "__metadata__": {"quantfunc_metadata_kv": "1", "quantfunc_model_id": ""},
+            "shared_block_modulation.weight": _w("BF16"),
+            "layers.0.proj.ffn_up_gate.weight": _w("U8"),
+            "layers.0.proj.ffn_up_gate.weight_scale": _w("F32"),
+        })
+        with self.assertRaisesRegex(RuntimeError, "lacks canonical"):
+            qf_file_hints.verify_checkpoint_header_for_family(p_no_id, "moss-image")
+
+        p_kv_noscale = _write_st(self.tmp / "kv_noscale.safetensors", {
+            "__metadata__": {"quantfunc_metadata_kv": "1", "quantfunc_model_id": "e383a1f1"},
+            "shared_block_modulation.weight": _w("BF16"),
+            "layers.0.proj.ffn_up_gate.weight": _w("U8"),
+        })
+        with self.assertRaisesRegex(RuntimeError, "lacks canonical"):
+            qf_file_hints.verify_checkpoint_header_for_family(p_kv_noscale, "moss-image")
+
+        p_kv_gptq = _write_st(self.tmp / "kv_gptq.safetensors", {
+            "__metadata__": {"quantfunc_metadata_kv": "1", "quantfunc_model_id": "e383a1f1"},
+            "shared_block_modulation.weight": _w("BF16"),
+            "layers.0.proj.ffn_up_gate.weight": _w("U8"),
+            "layers.0.proj.ffn_up_gate.weight_scale": _w("F32"),
+            "layers.0.proj.ffn_up_gate.qzeros": _w("I32"),
+        })
+        with self.assertRaisesRegex(RuntimeError, "GPTQ/AWQ"):
+            qf_file_hints.verify_checkpoint_header_for_family(p_kv_gptq, "moss-image")
+
+        # Mutation: disabling managed-kv validator rejects renamed live-shape 4-bit checkpoint
+        p_h3_kv = self.tmp / "renamed_h3_i4.safetensors"
+        with mock.patch.object(qf_file_hints, "has_valid_managed_kv_quant", lambda *a, **k: False):
+            with self.assertRaisesRegex(RuntimeError, "lacks canonical"):
+                qf_file_hints.verify_checkpoint_header_for_family(str(p_h3_kv), "minimax-h3")
+
+        p_v3_noscale = _write_st(self.tmp / "v3_noscale.safetensors", {
+            "adaln_t_table": _w("F32"),
+            "audio_patch_proj.weight": _w("BF16"),
+            "blocks.0.attn.qkv_proj.qw_i4_packed": _w("U8"),
+        })
+        with self.assertRaisesRegex(RuntimeError, "scale tensors"):
+            qf_file_hints.verify_checkpoint_header_for_family(p_v3_noscale, "minimax-h3")
+
+        p_v3_i32 = _write_st(self.tmp / "v3_i32.safetensors", {
+            "adaln_t_table": _w("F32"),
+            "audio_patch_proj.weight": _w("BF16"),
+            "blocks.0.attn.qkv_proj.qw_fp4_packed": _w("I32"),
+            "blocks.0.attn.qkv_proj.wscales_ue4m3": _w("F8_E4M3"),
+        })
+        with self.assertRaisesRegex(RuntimeError, "unsupported qweight dtype"):
+            qf_file_hints.verify_checkpoint_header_for_family(p_v3_i32, "minimax-h3")
+
+        # 4. Negative: Wan 2.1 dim=1536 packed 4-bit still rejected
+        p_w13_v3 = _write_st(self.tmp / "wan21_13b_v3.safetensors", {
+            "head.modulation": _w("BF16"),
+            "blocks.0.self_attn.q.qw_i4_packed": {"dtype": "U8", "shape": [1536, 768], "data_offsets": [0, 16]},
+            "blocks.0.self_attn.q.sw_i4": _w("F32"),
+        })
+        with self.assertRaisesRegex(RuntimeError, "dim=1536"):
+            qf_file_hints.verify_checkpoint_header_for_family(p_w13_v3, "wan", model_config="wan-2.2")
+
+        # 5. Mutation: clearing v3 format hash table rejects v3 metadata
+        with mock.patch.object(qf_file_hints, "_V3_QUANT_FMT_HASHES", frozenset()):
+            with self.assertRaisesRegex(RuntimeError, "unsupported quant format"):
+                qf_file_hints.verify_checkpoint_header_for_family(p_v3_i4, "minimax-h3")
+
+        # 6. Mutation: reverting packed 4-bit suffix tuple rejects unsealed v3 packed checkpoint
+        p_v3_packed_only = _write_st(self.tmp / "v3_packed_only.safetensors", {
+            "adaln_t_table": _w("F32"),
+            "audio_patch_proj.weight": _w("BF16"),
+            "blocks.0.attn.qkv_proj.qw_i4_packed": _w("U8"),
+            "blocks.0.attn.qkv_proj.sw_i4": _w("F32"),
+        })
+        qf_file_hints.verify_checkpoint_header_for_family(p_v3_packed_only, "minimax-h3")
+        with mock.patch.object(qf_file_hints, "_PACKED_4BIT_WEIGHT_SUFFIXES", (".qweight", ".qweight_n64")):
+            with self.assertRaisesRegex(RuntimeError, "unquantized/dense|lacks canonical"):
+                qf_file_hints.verify_checkpoint_header_for_family(p_v3_packed_only, "minimax-h3")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

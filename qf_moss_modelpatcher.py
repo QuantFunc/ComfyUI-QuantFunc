@@ -173,6 +173,7 @@ class QFMossImageModel(qfmp.QFImageSessionModel, _MOSS_IMAGE_BASE):
 
     _TAG = "moss_image"
     _SUPPORTS_COND_SELECT = True
+    _ENGINE_HAS_DEFAULT_REFINE = True
     _NO_COND_HINT = "wire a MOSS-Image text encoder node"
     _REFUSED_HINT = " (controlnet, noise_concat, concat_mask, and hooks are unsupported)"
     _ENGINE_IGNORED_COND_KEYS = (

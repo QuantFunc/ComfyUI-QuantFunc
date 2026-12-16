@@ -23,5 +23,12 @@
       "*moss*4step*nvfp4*",
       "*moss*edit*quantfunc*"
     ]
-  }
+  },
+  "exclude_file_hints": [
+    "*vae*",
+    "*lora*",
+    "*text_encoder*",
+    "*clip*",
+    "*upscaler*"
+  ]
 }

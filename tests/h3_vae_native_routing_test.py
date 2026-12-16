@@ -10,6 +10,7 @@ import io
 import json
 import math
 import os
+import struct
 import sys
 import tempfile
 import textwrap
@@ -38,6 +39,11 @@ def _load_plugin_modules():
     qfe = importlib.import_module(f"{pkg_name}.qf_engine")
     qfh3 = importlib.import_module(f"{pkg_name}.qf_h3_vae")
     return env, qfe, qfh3
+
+
+def _load_fast_vae_module(env):
+    pkg_name = env["plugin"].__name__
+    return importlib.import_module(f"{pkg_name}.qf_fast_vae")
 
 
 class _FakeFunc:
@@ -90,9 +96,11 @@ class _MockEngineLibrary:
         unsupported_groupsizes=(),
         decode_value=0.375,
         last_error_text="mock engine diagnostic",
+        version_bytes=b"0.0.28",
     ):
         self.qfe = qfe
         self.last_error_text = last_error_text
+        self.version_bytes = version_bytes
         self.oom_cb_rc = oom_cb_rc
         self.oom_cb_raise = oom_cb_raise
         self.oom_callbacks = []
@@ -140,6 +148,8 @@ class _MockEngineLibrary:
                 return self.last_error_text.encode("utf-8")
             if name == "qf_abi_version":
                 return self.qfe._EXPECTED_CAPI_ABI
+            if name == "qf_version":
+                return self.version_bytes
             return 0
 
         return _base_impl
@@ -2264,6 +2274,413 @@ class TestNativeH3VaeEncodeRouting(unittest.TestCase):
             self.assertIsNotNone(m_mut.encoder)
         finally:
             m_mut._qf.destroy()
+
+
+class TestH3Vae4BitAndSealed(unittest.TestCase):
+    """C09-C11 + M-C4: Sealed & unsealed 4-bit H3 Video VAE detection, auth redaction & Fail-Closed enforcement."""
+
+    _FMT_INT4 = bytes.fromhex("773461345f62666c79325f73796d37").decode("ascii")
+    _FMT_NVFP4 = bytes.fromhex("773461345f6e766670345f68323536").decode("ascii")
+    _FMT_CONVROT_4B = bytes.fromhex("636f6e76726f745f77346134").decode("ascii")
+    _BPE = {"U8": 1, "I8": 1, "F8_E4M3": 1, "F16": 2, "BF16": 2, "F32": 4}
+
+    def setUp(self):
+        self.env, self.qfe, self.qfh3 = _load_plugin_modules()
+        self.qffv = _load_fast_vae_module(self.env)
+        self._tmp = tempfile.TemporaryDirectory(prefix="qf_h3_4b_sealed_")
+        self.tmp_dir = Path(self._tmp.name)
+        self._saved_env = os.environ.get("QF_VAE_BACKEND")
+
+    def tearDown(self):
+        if self._saved_env is None:
+            os.environ.pop("QF_VAE_BACKEND", None)
+        else:
+            os.environ["QF_VAE_BACKEND"] = self._saved_env
+        self._tmp.cleanup()
+
+    def _write_raw_st(self, name, tensor_specs, metadata=None):
+        """Write a valid safetensors file with exact dtype byte lengths (supports F8_E4M3/U8/F32)."""
+        hdr = {}
+        chunks = []
+        off = 0
+        for key, dtype, shape, payload in tensor_specs:
+            numel = 1
+            for d in shape:
+                numel *= int(d)
+            nbytes = numel * self._BPE[dtype]
+            if payload is None:
+                if dtype == "F32":
+                    raw = struct.pack("<f", 1.0) * numel
+                else:
+                    raw = b"\x01" * nbytes
+            else:
+                raw = payload
+            self.assertEqual(len(raw), nbytes, f"{key}: len(raw)={len(raw)} != {nbytes}")
+            hdr[key] = {"dtype": dtype, "shape": list(shape), "data_offsets": [off, off + nbytes]}
+            chunks.append(raw)
+            off += nbytes
+        if metadata is not None:
+            hdr["__metadata__"] = metadata
+        hdr_bytes = json.dumps(hdr).encode("utf-8")
+        hdr_bytes += b" " * ((8 - len(hdr_bytes) % 8) % 8)
+        out_path = self.tmp_dir / name
+        with open(out_path, "wb") as fh:
+            fh.write(struct.pack("<Q", len(hdr_bytes)))
+            fh.write(hdr_bytes)
+            for c in chunks:
+                fh.write(c)
+        return out_path
+
+    def _make_sealed_h3_specs(self, *, conv_in_shape=(16, 3, 3, 3, 3), extra_specs=()):
+        specs = [
+            ("encoder.conv_in.weight", "BF16", conv_in_shape, None),
+            ("encoder.down.0.block.0.conv1.weight", "BF16", (16, 16, 3, 3, 3), None),
+            ("encoder.conv_out.weight", "BF16", (48, 16, 3, 3, 3), None),
+            ("quant_conv.weight", "BF16", (48, 48, 1, 1, 1), None),
+            ("sealed_payload_0", "U8", (64,), None),
+        ]
+        specs.extend(extra_specs)
+        meta = {
+            "quantfunc_metadata_kv": '{"sealed_version": 1}',
+            "quantfunc_model_id": "minimax-h3-video-vae-sealed",
+        }
+        return specs, meta
+
+    def _make_unsealed_4bit_h3(
+        self,
+        name,
+        *,
+        weight_suffix=".weight",
+        weight_dtype="U8",
+        scale_suffix=".weight_scale",
+        scale_dtype="F32",
+        qdesc_obj=None,
+        bad_packed_cols=False,
+        omit_scales=False,
+        unpacked=False,
+    ):
+        dim = 64
+        ffn_dim = 64
+        lat_ch = 24
+        out_proj = 3 * 4 * 16 * 16
+        meta = {
+            "minimax_h3_video_vae": json.dumps({
+                "source_config": {
+                    "vae_ratio": 16,
+                    "vae_ratio_t": 4,
+                    "out_ch": 3,
+                    "vit_decoder_kwargs": {"heads": 1, "dim_head": dim},
+                },
+            }),
+        }
+        specs = [
+            ("decoder.x_embedder.weight", "BF16", (dim, lat_ch), None),
+            ("decoder.norm_out.weight", "BF16", (dim,), None),
+            ("decoder.proj_out.weight", "BF16", (out_proj, dim), None),
+            ("decoder.post_quant_conv.weight", "BF16", (lat_ch, lat_ch, 1, 1, 1), None),
+            ("encoder.conv_in.weight", "BF16", (8, 3, 3, 3, 3), None),
+            ("encoder.conv_out.weight", "BF16", (2 * lat_ch, 8, 3, 3, 3), None),
+            ("quant_conv.weight", "BF16", (2 * lat_ch, 2 * lat_ch, 1, 1, 1), None),
+            ("decoder.transformer_blocks.0.norm1.weight", "BF16", (dim,), None),
+            ("decoder.transformer_blocks.0.norm2.weight", "BF16", (dim,), None),
+            ("decoder.transformer_blocks.0.scale1", "BF16", (dim,), None),
+            ("decoder.transformer_blocks.0.scale2", "BF16", (dim,), None),
+        ]
+        for proj_rel, exp_out, exp_in in (
+            ("attn.to_qkv", 3 * dim, dim),
+            ("attn.to_out", dim, dim),
+            ("ff.w1", 2 * ffn_dim, dim),
+            ("ff.w2", dim, ffn_dim),
+        ):
+            base = f"decoder.transformer_blocks.0.{proj_rel}"
+            cols = exp_in if unpacked else ((exp_in // 2) + (1 if (bad_packed_cols and proj_rel == "attn.to_qkv") else 0))
+            specs.append((f"{base}{weight_suffix}", weight_dtype, (exp_out, cols), None))
+            if not omit_scales:
+                specs.append((f"{base}{scale_suffix}", scale_dtype, (exp_out,), None))
+            if qdesc_obj is not None:
+                raw_cq = json.dumps(qdesc_obj).encode("utf-8")
+                specs.append((f"{base}.comfy_quant", "U8", (len(raw_cq),), raw_cq))
+        return self._write_raw_st(name, specs, metadata=meta)
+
+    def test_c09_sealed_4bit_h3_vae_detect_auth_redaction_and_create(self):
+        specs, meta = self._make_sealed_h3_specs()
+        sealed_path = self._write_raw_st("sealed_h3_vid_vae.safetensors", specs, metadata=meta)
+
+        h3_spec = self.qfh3.detect_h3_vae_checkpoint(sealed_path)
+        self.assertEqual(h3_spec.arch, "sealed_h3")
+        self.assertEqual(h3_spec.quant, "quantfunc_sealed")
+        self.assertTrue(h3_spec.is_sealed)
+        self.assertTrue(h3_spec.is_4bit)
+        self.assertTrue(h3_spec.requires_native)
+        self.assertEqual(h3_spec.latent_channels, 24)
+
+        fast_spec = self.qffv.detect_fast_vae_checkpoint(sealed_path)
+        self.assertEqual(fast_spec.family, "h3")
+        self.assertEqual(fast_spec.vae_arch, "auto")
+        self.assertEqual(fast_spec.quant, "quantfunc_sealed")
+
+        # Load + materialize: verifies vae_arch="auto", auth forwarding, omitted latents_mean/std, and API-key redaction
+        secret_key = "qf_super_secret_sealed_vae_token_999"
+        lib = _MockEngineLibrary(self.qfe, include_oom_cb=True, include_vae=True, include_vae_encode=True)
+        self.qfe._bind(lib)
+        with (
+            mock.patch.object(self.qfe, "has_ready_so", return_value=True),
+            mock.patch.object(self.qfe, "load_lib", return_value=lib),
+            mock.patch.object(
+                self.qfe,
+                "_read_auth_config_defaults",
+                return_value=(secret_key, "https://api.example.test", str(self.tmp_dir / "lic_cache")),
+            ),
+            mock.patch.object(
+                self.qfe,
+                "resolve_license_path",
+                return_value=str(self.tmp_dir / "lic.json"),
+            ),
+            mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "auto"}),
+        ):
+            vae = self.qfh3.load_h3_comfy_vae(sealed_path, device=torch.device("cuda", 0), dtype="bf16")
+            model = vae.first_stage_model
+            try:
+                model._qf.ensure()
+                self.assertEqual(len(lib.created_configs), 1)
+                cfg = lib.created_configs[0]["config"]
+                self.assertEqual(cfg["vae_arch"], "auto")
+                self.assertNotIn("latents_mean", cfg)
+                self.assertNotIn("latents_std", cfg)
+                self.assertEqual(cfg["api_key"], secret_key)
+                self.assertEqual(cfg["server_url"], "https://api.example.test")
+                self.assertIn("cache_dir", cfg)
+                self.assertIn("license_path", cfg)
+
+                # Plaintext secret must NEVER leak into cache keys, lock dict, estimate cache, or handle._create_cfg
+                self.assertNotIn(secret_key, repr(model._qf._create_cfg))
+                self.assertNotIn(secret_key, repr(list(self.qfh3._VAE_CREATE_LOCKS.keys())))
+                self.assertNotIn(secret_key, repr(list(self.qfh3._VAE_ESTIMATE_CACHE._entries.keys())))
+                ckey = self.qfh3._vae_cache_key(lib, sealed_path, 0, cfg)
+                self.assertNotIn(secret_key, repr(ckey))
+            finally:
+                model._qf.destroy()
+
+        # Negative sealed exclusions (foreign VAE/audio/4D encoder)
+        bad_cases = [
+            ("foreign_dec_up", {"extra_specs": [("decoder.up_blocks.0.weight", "BF16", (4, 4), None)]}),
+            ("foreign_enc_down", {"extra_specs": [("encoder.down_blocks.0.weight", "BF16", (4, 4), None)]}),
+            ("cog_conv_in", {"extra_specs": [("decoder.conv_in.conv.weight", "BF16", (4, 4), None)]}),
+            ("h3_audio_marker", {"extra_specs": [("pre_block.attn.zero_k_bias", "BF16", (4,), None)]}),
+            ("encoder_4d", {"conv_in_shape": (16, 3, 3, 3)}),
+        ]
+        for label, kw in bad_cases:
+            with self.subTest(bad_sealed=label):
+                bs, bm = self._make_sealed_h3_specs(**kw)
+                bp = self._write_raw_st(f"bad_sealed_{label}.safetensors", bs, metadata=bm)
+                self.assertFalse(self.qfh3._is_sealed_h3_video_vae_header(bm, {s[0]: {"shape": s[2]} for s in bs}))
+                with self.assertRaises(ValueError):
+                    self.qfh3.detect_h3_vae_checkpoint(bp)
+
+    def test_c10_unsealed_4bit_h3_vae_matrix(self):
+        # 1) All 4 weight suffixes + INT4 & NVFP4 (F8_E4M3 scales)
+        matrix = [
+            ("u8_int4", ".weight", "U8", ".weight_scale", "F32", {"format": self._FMT_INT4, "convrot": False}),
+            ("u8_nvfp4", ".weight", "U8", ".weight_scale", "F8_E4M3", {"format": self._FMT_NVFP4, "convrot": False}),
+            ("qw_i4", ".qw_i4_packed", "I8", ".qs_row", "F32", None),
+            ("qw_fp4", ".qw_fp4_packed", "U8", ".qs_block", "F8_E4M3", None),
+            ("qweight", ".qweight", "U8", ".scales", "F32", None),
+        ]
+        for label, wsuf, wdt, ssuf, sdt, qd in matrix:
+            with self.subTest(unsealed_4b=label):
+                p = self._make_unsealed_4bit_h3(
+                    f"h3_4b_{label}.safetensors",
+                    weight_suffix=wsuf, weight_dtype=wdt,
+                    scale_suffix=ssuf, scale_dtype=sdt, qdesc_obj=qd,
+                )
+                spec = self.qfh3.detect_h3_vae_checkpoint(p)
+                self.assertEqual(spec.quant, "quantfunc_4bit")
+                self.assertTrue(spec.is_4bit)
+                self.assertFalse(spec.is_sealed)
+                self.assertTrue(spec.requires_native)
+                # FastVAE must accept NVFP4 H3 VAE even with F8_E4M3 block scales (not VF_REJ_FP8!)
+                fspec = self.qffv.detect_fast_vae_checkpoint(p)
+                self.assertEqual(fspec.family, "h3")
+                self.assertEqual(fspec.quant, "quantfunc_4bit")
+
+        # 2) convrot 4-bit linear_dtype allowlist ("", "int8", "int4") vs reject ("fp8")
+        for ok_ld in ("", "int8", "int4"):
+            p_ok = self._make_unsealed_4bit_h3(
+                f"h3_4b_cr_{ok_ld or 'empty'}.safetensors",
+                qdesc_obj={"format": self._FMT_CONVROT_4B, "linear_dtype": ok_ld, "convrot": True, "convrot_groupsize": 16},
+            )
+            spec_ok = self.qfh3.detect_h3_vae_checkpoint(p_ok)
+            self.assertTrue(spec_ok.is_4bit)
+        p_bad_ld = self._make_unsealed_4bit_h3(
+            "h3_4b_cr_fp8.safetensors",
+            qdesc_obj={"format": self._FMT_CONVROT_4B, "linear_dtype": "fp8", "convrot": True, "convrot_groupsize": 16},
+        )
+        with self.assertRaises(ValueError):
+            self.qfh3.detect_h3_vae_checkpoint(p_bad_ld)
+
+        # 3) Bad packed shape, missing scale, and unpacked I8 with pure 4-bit format fail closed
+        p_bad_shape = self._make_unsealed_4bit_h3("h3_4b_bad_shape.safetensors", bad_packed_cols=True)
+        with self.assertRaises(ValueError):
+            self.qfh3.detect_h3_vae_checkpoint(p_bad_shape)
+        p_no_scale = self._make_unsealed_4bit_h3("h3_4b_no_scale.safetensors", omit_scales=True)
+        with self.assertRaises(ValueError):
+            self.qfh3.detect_h3_vae_checkpoint(p_no_scale)
+        p_unpacked_nvfp4 = self._make_unsealed_4bit_h3(
+            "h3_4b_unpacked_nvfp4.safetensors",
+            weight_suffix=".weight", weight_dtype="I8", unpacked=True,
+            qdesc_obj={"format": self._FMT_NVFP4, "convrot": False},
+        )
+        with self.assertRaises(ValueError):
+            self.qfh3.detect_h3_vae_checkpoint(p_unpacked_nvfp4)
+        p_unpacked_cr_i8 = self._make_unsealed_4bit_h3(
+            "h3_4b_unpacked_cr_i8.safetensors",
+            weight_suffix=".weight", weight_dtype="I8", unpacked=True,
+            qdesc_obj={"format": self._FMT_CONVROT_4B, "linear_dtype": "int8", "convrot": True, "convrot_groupsize": 16},
+        )
+        spec_cr_i8 = self.qfh3.detect_h3_vae_checkpoint(p_unpacked_cr_i8)
+        self.assertTrue(spec_cr_i8.is_4bit)
+        self.assertEqual(spec_cr_i8.quant, "quantfunc_4bit")
+        p_unpacked_cr_i4 = self._make_unsealed_4bit_h3(
+            "h3_4b_unpacked_cr_i4.safetensors",
+            weight_suffix=".weight", weight_dtype="I8", unpacked=True,
+            qdesc_obj={"format": self._FMT_CONVROT_4B, "linear_dtype": "int4", "convrot": True, "convrot_groupsize": 16},
+        )
+        with self.assertRaises(ValueError):
+            self.qfh3.detect_h3_vae_checkpoint(p_unpacked_cr_i4)
+
+        # 4) Non-H3 FP8 VAE still rejected with VF_REJ_FP8
+        non_h3_fp8 = self._write_raw_st(
+            "foreign_fp8_vae.safetensors",
+            [
+                ("decoder.conv_in.weight", "F8_E4M3", (16, 16, 3, 3), None),
+                ("decoder.conv_out.weight", "BF16", (3, 16, 3, 3), None),
+            ],
+        )
+        spec_soft = self.qffv.detect_fast_vae_checkpoint(non_h3_fp8, raise_on_unsupported=False)
+        self.assertEqual(spec_soft.family, "unsupported")
+        self.assertEqual(spec_soft.unsupported_reason, "VF_REJ_FP8")
+        with self.assertRaisesRegex(ValueError, "VF_REJ_FP8"):
+            self.qffv.detect_fast_vae_checkpoint(non_h3_fp8, raise_on_unsupported=True)
+
+    def test_c11_and_mc4_4bit_and_sealed_fail_closed_no_fallback(self):
+        specs, meta = self._make_sealed_h3_specs()
+        sealed_path = self._write_raw_st("fc_sealed.safetensors", specs, metadata=meta)
+        unsealed_4b = self._make_unsealed_4bit_h3("fc_unsealed_4b.safetensors")
+
+        for label, ckpt in (("sealed", sealed_path), ("unsealed_4bit", unsealed_4b)):
+            with self.subTest(ckpt=label):
+                lib28 = _MockEngineLibrary(self.qfe, include_oom_cb=True, include_vae=True, include_vae_encode=True, version_bytes=b"0.0.28")
+                self.qfe._bind(lib28)
+                # 1) backend="python" refuses without calling _build_python_vae_model
+                with (
+                    mock.patch.object(self.qfe, "has_ready_so", return_value=True),
+                    mock.patch.object(self.qfe, "load_lib", return_value=lib28),
+                    mock.patch.object(self.qfh3, "_build_python_vae_model", side_effect=AssertionError("must not fall back to python")),
+                    mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "python"}),
+                ):
+                    with self.assertRaises(RuntimeError):
+                        self.qfh3.load_h3_vae_model(ckpt, device=torch.device("cuda", 0), dtype="bf16")
+
+                # 2) CPU refuses without Python fallback
+                with (
+                    mock.patch.object(self.qfe, "has_ready_so", return_value=True),
+                    mock.patch.object(self.qfe, "load_lib", return_value=lib28),
+                    mock.patch.object(self.qfh3, "_build_python_vae_model", side_effect=AssertionError("must not fall back on CPU")),
+                    mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "auto"}),
+                ):
+                    with self.assertRaises(RuntimeError):
+                        self.qfh3.load_h3_vae_model(ckpt, device=torch.device("cpu"), dtype="bf16")
+
+                # 3) < 0.0.28 engine refuses with upgrade message
+                lib27 = _MockEngineLibrary(self.qfe, include_oom_cb=True, include_vae=True, version_bytes=b"0.0.27")
+                self.qfe._bind(lib27)
+                with (
+                    mock.patch.object(self.qfe, "has_ready_so", return_value=True),
+                    mock.patch.object(self.qfe, "load_lib", return_value=lib27),
+                    mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "auto"}),
+                ):
+                    with self.assertRaises(RuntimeError) as ctx27:
+                        vae27 = self.qfh3.load_h3_comfy_vae(ckpt, device=torch.device("cuda", 0), dtype="bf16")
+                        vae27.first_stage_model._qf.ensure()
+                    self.assertIn("python update.py --engine-only", str(ctx27.exception))
+                    self.assertIn("0.0.28", str(ctx27.exception))
+
+                # 4) lazy=True decode / decode_tiled Fail-Closed on QFVaeUnsupportedError
+                lib_unsup = _MockEngineLibrary(
+                    self.qfe, include_oom_cb=True, include_vae=True,
+                    create_rc=self.qfe.QF_ERR_UNSUPPORTED, version_bytes=b"0.0.28",
+                )
+                self.qfe._bind(lib_unsup)
+                with (
+                    mock.patch.object(self.qfe, "has_ready_so", return_value=True),
+                    mock.patch.object(self.qfe, "load_lib", return_value=lib_unsup),
+                    mock.patch.object(self.qfh3, "_build_python_vae_model", side_effect=AssertionError("must not fall back on decode")),
+                    mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "auto"}),
+                ):
+                    vae_u = self.qfh3.load_h3_comfy_vae(ckpt, device=torch.device("cuda", 0), dtype="bf16")
+                    m_u = vae_u.first_stage_model
+                    try:
+                        z = torch.zeros((1, 24, 1, 2, 2), dtype=torch.float16)
+                        with self.assertRaises(Exception):
+                            m_u.decode(z)
+                        with self.assertRaises(Exception):
+                            m_u.decode_tiled(z, tile_x=2, tile_y=2)
+                    finally:
+                        m_u._qf.destroy()
+
+                # 5) encode / encode_tiled Fail-Closed when !has_encoder_flag or missing qf_vae_encode
+                for enc_case, kw in (
+                    ("no_encode_sym", {"include_vae_encode": False}),
+                    ("has_encoder_false", {"include_vae_encode": True, "has_encoder_flag": False}),
+                    ("encode_unsup", {"include_vae_encode": True, "encode_rc": self.qfe.QF_ERR_UNSUPPORTED}),
+                ):
+                    lib_e = _MockEngineLibrary(self.qfe, include_oom_cb=True, include_vae=True, version_bytes=b"0.0.28", **kw)
+                    self.qfe._bind(lib_e)
+                    with (
+                        mock.patch.object(self.qfe, "has_ready_so", return_value=True),
+                        mock.patch.object(self.qfe, "load_lib", return_value=lib_e),
+                        mock.patch.object(self.qfh3, "_ensure_h3_encoder", side_effect=AssertionError(f"{label}/{enc_case}: python encoder called!")),
+                        mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "auto"}),
+                    ):
+                        vae_e = self.qfh3.load_h3_comfy_vae(ckpt, device=torch.device("cuda", 0), dtype="bf16")
+                        m_e = vae_e.first_stage_model
+                        try:
+                            px = torch.zeros((1, 3, 1, 32, 32), dtype=torch.float32)
+                            with self.assertRaises(Exception):
+                                m_e.encode(px)
+                            with self.assertRaises(Exception):
+                                m_e.encode_tiled(px, tile_x=32, tile_y=32)
+                        finally:
+                            m_e._qf.destroy()
+
+                # 6) qf_fast_vae._load_stock_comfy_vae refuses native-only spec Fail-Closed
+                fspec = self.qffv.detect_fast_vae_checkpoint(ckpt)
+                with self.assertRaises(RuntimeError):
+                    self.qffv._load_stock_comfy_vae(ckpt, spec=fspec)
+
+        # M-C4 mutation: clearing _require_native = False falls through into Python _ensure_h3_encoder!
+        lib_mc4 = _MockEngineLibrary(
+            self.qfe, include_oom_cb=True, include_vae=True,
+            include_vae_encode=True, has_encoder_flag=False, version_bytes=b"0.0.28",
+        )
+        self.qfe._bind(lib_mc4)
+        enc_fb_called = []
+        with (
+            mock.patch.object(self.qfe, "has_ready_so", return_value=True),
+            mock.patch.object(self.qfe, "load_lib", return_value=lib_mc4),
+            mock.patch.object(self.qfh3, "_ensure_h3_encoder", side_effect=lambda *a, **k: (enc_fb_called.append(True), (_ for _ in ()).throw(RuntimeError("py_enc_reached")))),
+            mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "auto"}),
+        ):
+            vae_m = self.qfh3.load_h3_comfy_vae(unsealed_4b, device=torch.device("cuda", 0), dtype="bf16")
+            m_m = vae_m.first_stage_model
+            try:
+                m_m._require_native = False
+                with self.assertRaises(RuntimeError) as ctx_m:
+                    m_m.encode(torch.zeros((1, 3, 1, 32, 32), dtype=torch.float32))
+                self.assertTrue(enc_fb_called, "M-C4 mutant failed to reach Python encoder fallback")
+                self.assertIn("py_enc_reached", str(ctx_m.exception))
+            finally:
+                m_m._qf.destroy()
 
 
 class TestBannedTermsInNativeVaeDiff(unittest.TestCase):

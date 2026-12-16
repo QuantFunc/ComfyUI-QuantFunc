@@ -14,6 +14,7 @@ import comfy.supported_models
 
 from . import qf_cond_select
 from . import qf_engine as qfe
+from . import qf_file_hints as qfh
 from . import qf_modelpatcher as qfmp
 
 FAMILY = "zimage"
@@ -82,10 +83,7 @@ def _require_zimage_checkpoint(weights_path, cfg_doc=None, manifest=None):
             f"(Lumina-2.0 checkpoints are not supported): {weights_path}"
         )
 
-    has_attn = (
-        "layers.0.attention.qkv.weight" in stripped
-        or "layers.0.attention.to_q.weight" in stripped
-    )
+    has_attn = qfh.has_any_linear_weight(stripped, ("layers.0.attention.qkv", "layers.0.attention.to_q"))
     has_noise_refiner = any(k.startswith("noise_refiner.0.") for k in stripped)
     has_ctx_refiner = any(k.startswith("context_refiner.0.") for k in stripped)
     if not (has_attn and has_noise_refiner and has_ctx_refiner):
@@ -95,13 +93,24 @@ def _require_zimage_checkpoint(weights_path, cfg_doc=None, manifest=None):
 
     if isinstance(cfg_doc, dict):
         mat_rank = 2
+        meta = hdr.get("__metadata__")
+        managed_kv = qfh.has_valid_managed_kv_quant(meta if isinstance(meta, dict) else {}, stripped)
 
-        def _in_dim_matches(entry, stem, shape, expected_in):
+        def _find_linear_entry(stem):
+            for suf in qfh.LINEAR_WEIGHT_SUFFIXES:
+                cand = stripped.get(f"{stem}{suf}")
+                if isinstance(cand, dict):
+                    return f"{stem}{suf}", suf, cand
+            return None, None, None
+
+        def _in_dim_matches(entry, stem, suf, shape, expected_in):
             if shape[1] == expected_in:
                 return True
             dtype_s = str(entry.get("dtype", "")).upper()
             is_packed_4bit = dtype_s in ("U8", "I8") and (
-                f"{stem}.comfy_quant" in stripped or f"{stem}.qweight" in stripped
+                suf in qfh.PACKED_4BIT_WEIGHT_SUFFIXES
+                or f"{stem}.comfy_quant" in stripped
+                or (managed_kv and f"{stem}.weight_scale" in stripped)
             )
             return is_packed_4bit and expected_in % 2 == 0 and shape[1] == expected_in // 2
 
@@ -109,24 +118,24 @@ def _require_zimage_checkpoint(weights_path, cfg_doc=None, manifest=None):
         cap_dim = cfg_doc.get("cap_feat_dim")
         t_mid = cfg_doc.get("t_embed_mid_dim")
         t_in = cfg_doc.get("t_embed_in_dim")
-        cap_entry = stripped.get("cap_embedder.1.weight")
+        cap_name, cap_suf, cap_entry = _find_linear_entry("cap_embedder.1")
         if isinstance(cap_entry, dict) and dim is not None and cap_dim is not None:
             shape = qfmp.validate_shape_dims(
-                cap_entry.get("shape"), mat_rank, f"{FAMILY} cap_embedder.1.weight", weights_path
+                cap_entry.get("shape"), mat_rank, f"{FAMILY} {cap_name}", weights_path
             )
-            if shape[0] != int(dim) or not _in_dim_matches(cap_entry, "cap_embedder.1", shape, int(cap_dim)):
+            if shape[0] != int(dim) or not _in_dim_matches(cap_entry, "cap_embedder.1", cap_suf, shape, int(cap_dim)):
                 raise RuntimeError(
-                    f"qf_native {FAMILY}: cap_embedder.1.weight shape {shape} != [{int(dim)}, {int(cap_dim)}] "
+                    f"qf_native {FAMILY}: {cap_name} shape {shape} != [{int(dim)}, {int(cap_dim)}] "
                     f"(unsupported NextDiT/Lumina variant): {weights_path}"
                 )
-        t_entry = stripped.get("t_embedder.mlp.0.weight")
+        t_name, t_suf, t_entry = _find_linear_entry("t_embedder.mlp.0")
         if isinstance(t_entry, dict) and t_mid is not None and t_in is not None:
             shape = qfmp.validate_shape_dims(
-                t_entry.get("shape"), mat_rank, f"{FAMILY} t_embedder.mlp.0.weight", weights_path
+                t_entry.get("shape"), mat_rank, f"{FAMILY} {t_name}", weights_path
             )
-            if shape[0] != int(t_mid) or not _in_dim_matches(t_entry, "t_embedder.mlp.0", shape, int(t_in)):
+            if shape[0] != int(t_mid) or not _in_dim_matches(t_entry, "t_embedder.mlp.0", t_suf, shape, int(t_in)):
                 raise RuntimeError(
-                    f"qf_native {FAMILY}: t_embedder.mlp.0.weight shape {shape} != [{int(t_mid)}, {int(t_in)}] "
+                    f"qf_native {FAMILY}: {t_name} shape {shape} != [{int(t_mid)}, {int(t_in)}] "
                     f"(unsupported NextDiT/Lumina variant): {weights_path}"
                 )
     return hdr
