@@ -12,6 +12,7 @@ const GUIDANCE_PREFIX_RE =
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[A-Za-z]/g;
 const CTRL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
 const API_KEY_ANY_RE = /qf_[0-9a-fA-F]{8,}/g;
+const DEVICE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 const DEFAULT_UPGRADE_URL = "https://www.quantfunc.com/#pricing";
 const DEFAULT_ACCOUNT_URL = "https://www.quantfunc.com/account";
@@ -304,6 +305,11 @@ export function redactApiKeys(text) {
     .replace(API_KEY_ANY_RE, "qf_***");
 }
 
+export function sanitizeDeviceId(value) {
+  const s = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return DEVICE_ID_RE.test(s) ? s : "";
+}
+
 function sanitizeAction(action) {
   const s = typeof action === "string" ? action.trim().toLowerCase() : "";
   return /^[a-z0-9_-]{1,64}$/.test(s) ? s : "";
@@ -382,6 +388,7 @@ function normalizeGuidancePayload(rawPayload) {
         : undefined,
     trial_ended_at:
       typeof rawPayload.trial_ended_at === "string" ? redactApiKeys(rawPayload.trial_ended_at).trim() : "",
+    device_id: sanitizeDeviceId(rawPayload.device_id),
     lang: rawPayload.lang === "zh" || rawPayload.lang === "en" ? rawPayload.lang : undefined,
   };
 }
@@ -555,6 +562,44 @@ function renderAuthGuidanceModal(rawPayload) {
     "margin:0 0 10px 0;font-size:13px;color:#fcd34d;display:none;",
   );
 
+  let currentDeviceId = payload.device_id || "";
+  let deviceIdCopied = false;
+  const deviceIdRow = document.createElement("div");
+  deviceIdRow.setAttribute("data-qf-role", "device-id-row");
+  deviceIdRow.setAttribute(
+    "style",
+    currentDeviceId
+      ? "margin:0 0 12px 0;padding:8px 10px;border-radius:8px;background:#121620;border:1px solid #262d3b;" +
+          "display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:12px;color:#cbd5e1;"
+      : "display:none;",
+  );
+  const deviceIdLabel = makeTextEl("span", "", "device-id-label", "font-weight:600;color:#94a3b8;");
+  const deviceIdCode = makeTextEl(
+    "code",
+    currentDeviceId,
+    "device-id",
+    "font-family:monospace;font-size:12px;color:#e2e8f0;background:#0d1017;padding:2px 6px;" +
+      "border-radius:4px;word-break:break-all;",
+  );
+  const deviceIdCopyBtn = makeTextEl(
+    "button",
+    "",
+    "device-id-copy",
+    "background:#232936;color:#cbd5e1;border:1px solid #364154;border-radius:5px;" +
+      "padding:2px 8px;font-size:11.5px;cursor:pointer;",
+  );
+  deviceIdCopyBtn.type = "button";
+  const deviceIdHint = makeTextEl(
+    "div",
+    "",
+    "device-id-hint",
+    "flex-basis:100%;font-size:11.5px;color:#94a3b8;",
+  );
+  deviceIdRow.appendChild(deviceIdLabel);
+  deviceIdRow.appendChild(deviceIdCode);
+  deviceIdRow.appendChild(deviceIdCopyBtn);
+  deviceIdRow.appendChild(deviceIdHint);
+
   const detailEl = makeTextEl(
     "div",
     payload.message,
@@ -706,7 +751,44 @@ function renderAuthGuidanceModal(rawPayload) {
       keyInput.placeholder = lang === "zh" ? "输入个人 API Key (qf_...)" : "Paste QuantFunc API key (qf_...)";
       saveBtn.textContent = lang === "zh" ? "保存 Key" : "Save Key";
     }
+    if (currentDeviceId) {
+      deviceIdRow.setAttribute(
+        "style",
+        "margin:0 0 12px 0;padding:8px 10px;border-radius:8px;background:#121620;border:1px solid #262d3b;" +
+          "display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:12px;color:#cbd5e1;",
+      );
+      deviceIdLabel.textContent = lang === "zh" ? "本机设备 ID：" : "Device ID:";
+      deviceIdCode.textContent = currentDeviceId;
+      deviceIdCopyBtn.textContent = deviceIdCopied
+        ? lang === "zh"
+          ? "已复制"
+          : "Copied"
+        : lang === "zh"
+          ? "复制"
+          : "Copy";
+      deviceIdHint.textContent =
+        lang === "zh"
+          ? "可在官网账户页对应此匿名设备 ID。"
+          : "Match this anonymous ID in your Account portal.";
+    }
   };
+
+  deviceIdCopyBtn.addEventListener("click", async () => {
+    if (!currentDeviceId) {
+      return;
+    }
+    const writeText = navigator?.clipboard?.writeText;
+    if (typeof writeText !== "function") {
+      return;
+    }
+    try {
+      await writeText.call(navigator.clipboard, currentDeviceId);
+      deviceIdCopied = true;
+      applyCopy();
+    } catch {
+      // Clipboard API may be unavailable in restricted contexts.
+    }
+  });
 
   langBtn.addEventListener("click", () => {
     lang = lang === "zh" ? "en" : "zh";
@@ -719,6 +801,7 @@ function renderAuthGuidanceModal(rawPayload) {
   card.appendChild(codeBadge);
   card.appendChild(summaryEl);
   card.appendChild(quotaEl);
+  card.appendChild(deviceIdRow);
   card.appendChild(detailEl);
   if (formBox) {
     card.appendChild(formBox);
@@ -743,6 +826,18 @@ function renderAuthGuidanceModal(rawPayload) {
 
   document.body.appendChild(overlay);
   activeModalEl = overlay;
+  if (!currentDeviceId && typeof api?.fetchApi === "function") {
+    Promise.resolve(api.fetchApi(API_KEY_ROUTE))
+      .then((res) => (res?.ok ? res.json() : {}))
+      .then((answer) => {
+        const fetched = sanitizeDeviceId(answer?.device_id);
+        if (fetched && activeModalEl === overlay) {
+          currentDeviceId = fetched;
+          applyCopy();
+        }
+      })
+      .catch(() => {});
+  }
   return true;
 }
 

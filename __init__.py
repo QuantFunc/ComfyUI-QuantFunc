@@ -2708,12 +2708,21 @@ if _IMPORT_OK:
     def _serve_api_key_route():
         srv = getattr(getattr(sys.modules.get("server"), "PromptServer", None), "instance", None)
         if srv is not None:
-            qf_api_key.register_route(srv.routes, _resolve_keyfile)
+            qf_api_key.register_route(
+                srv.routes,
+                _resolve_keyfile,
+                device_id_getter=getattr(qfe, "probe_machine_gpu_uuid", None),
+            )
 
     try:
         _serve_api_key_route()
     except Exception as _qf_route_exc:  # noqa: BLE001
         _log.warning("[qf_native] API key route not added: %s", ascii(_qf_route_exc))
+
+    try:
+        qfe.announce_device_id()
+    except Exception as _qf_dev_exc:  # noqa: BLE001
+        _log.debug("[qf_native] device ID announcement skipped: %s", ascii(_qf_dev_exc))
 
 if _IMPORT_OK:
     try:

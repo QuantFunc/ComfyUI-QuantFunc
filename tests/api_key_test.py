@@ -1639,6 +1639,56 @@ class Route(unittest.TestCase):
             self.assertNotIn(long, text)
             self.assertEqual(self.read(), before)
 
+    def test_get_device_id_getter_sanitizes_uuid_and_rejects_hostname(self):
+        from aiohttp import web
+
+        g1_uuid = "3a0e1295-7e34-5cb3-b44a-2f1e391e5be1"
+        state = {"val": g1_uuid.upper()}
+
+        def _getter():
+            if state["val"] == "RAISE":
+                raise RuntimeError("nvml unavailable")
+            return state["val"]
+
+        routes = web.RouteTableDef()
+        ak.register_route(routes, lambda: self.keyfile, device_id_getter=_getter)
+        get_handler = next(r.handler for r in routes if r.method == "GET" and r.path == "/quantfunc/api_key")
+
+        resp = asyncio.run(get_handler(Request()))
+        self.assertEqual((resp.status, json.loads(resp.text)), (200, {"shown": "", "device_id": g1_uuid}))
+
+        for bad_val in ("DESKTOP-ALICE", "alice-workstation.local", "<script>alert(1)</script>", None, "RAISE"):
+            state["val"] = bad_val
+            resp_bad = asyncio.run(get_handler(Request()))
+            self.assertEqual((resp_bad.status, json.loads(resp_bad.text)), (200, {"shown": "", "device_id": ""}), bad_val)
+
+    def test_format_license_auth_error_emits_sanitized_device_id_only(self):
+        emitted = []
+        fake_server = types.SimpleNamespace(
+            PromptServer=types.SimpleNamespace(
+                instance=types.SimpleNamespace(send_sync=lambda ev, payload: emitted.append((ev, payload)))
+            )
+        )
+        g1_uuid = "3a0e1295-7e34-5cb3-b44a-2f1e391e5be1"
+        detail = (
+            "[QF_GUIDANCE:MACHINE_LIMIT_REACHED] Seats full 1/1 seats "
+            "(pricing: https://www.quantfunc.com/#pricing | account: https://www.quantfunc.com/account)"
+        )
+        with mock.patch.dict(sys.modules, {"server": fake_server}):
+            ak.format_license_auth_error(detail, emit_event=True, device_id=g1_uuid.upper())
+            ak.format_license_auth_error(detail, emit_event=True, device_id="DESKTOP-ALICE")
+            ak.format_license_auth_error("HTTP 426 UPGRADE_REQUIRED", emit_event=True, device_id=g1_uuid)
+            ak.format_license_auth_error("HTTP 409 slots_used=2 slots_limit=2", emit_event=True, device_id=g1_uuid)
+            ak.format_license_auth_error("QF_ERR_AUTH LIC_EXPIRED", emit_event=True, device_id=g1_uuid)
+            ak.format_license_auth_error("unexpected auth rejection", emit_event=True, device_id=g1_uuid)
+            ak.emit_auth_guidance({"error_code": "API_KEY_REQUIRED", "device_id": "DESKTOP-ALICE"})
+        self.assertEqual(len(emitted), 7)
+        self.assertEqual(emitted[0][1].get("device_id"), g1_uuid)
+        self.assertNotIn("device_id", emitted[1][1])
+        for idx in (2, 3, 4, 5):
+            self.assertEqual(emitted[idx][1].get("device_id"), g1_uuid, idx)
+        self.assertNotIn("device_id", emitted[6][1])
+
 
 class Retrofit(unittest.TestCase):
     """A7: add_api_key_input on a loader class this plugin has never seen (a loader added later)."""
@@ -2124,10 +2174,22 @@ if _COMFY and (Path(_COMFY) / "comfy/model_management.py").is_file():
             routes = web.RouteTableDef()
             server = types.SimpleNamespace(PromptServer=types.SimpleNamespace(
                 instance=types.SimpleNamespace(routes=routes)))
-            with mock.patch.dict(sys.modules, {"server": server}):
+            g1_uuid = "3a0e1295-7e34-5cb3-b44a-2f1e391e5be1"
+            with mock.patch.dict(sys.modules, {"server": server}), mock.patch.object(
+                plugin.qfe, "probe_machine_gpu_uuid", return_value=g1_uuid
+            ):
                 plugin._serve_api_key_route()
-            self.assertEqual([(r.method, r.path) for r in routes],
-                             [("GET", "/quantfunc/api_key"), ("POST", "/quantfunc/api_key")])
+                self.assertEqual([(r.method, r.path) for r in routes],
+                                 [("GET", "/quantfunc/api_key"), ("POST", "/quantfunc/api_key")])
+                get_h = next(r.handler for r in routes if r.method == "GET" and r.path == "/quantfunc/api_key")
+                resp = asyncio.run(get_h(Request()))
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(json.loads(resp.text).get("device_id"), g1_uuid)
+
+        def test_startup_init_wires_announce_device_id(self):
+            init_src = (PLUGIN / "__init__.py").read_text(encoding="utf-8")
+            self.assertIn("qfe.announce_device_id()", init_src)
+            self.assertIn('device_id_getter=getattr(qfe, "probe_machine_gpu_uuid", None)', init_src)
 else:
     print("[SKIP] api_key_test part B (plugin wiring): set COMFY_ROOT to a ComfyUI checkout")
 
@@ -3183,6 +3245,68 @@ out.xssAndDedup.afterSwitchCodeModals = document.querySelectorAll('[data-qf-role
 fireKeydown("Escape");
 out.xssAndDedup.afterEscapeModals = document.querySelectorAll('[data-qf-role="auth-guidance-modal"]').length;
 
+// C09: Anonymous Device ID display, copy, async GET fallback, and hostname rejection
+const devG1 = "3a0e1295-7e34-5cb3-b44a-2f1e391e5be1";
+const devG2 = "9a6c01e9-a43f-5a24-b81c-f83e09777484";
+let copiedText = "";
+globalThis.navigator.clipboard = { async writeText(v) { copiedText = v; } };
+guidanceMod.closeActiveModal(true);
+navigator.language = "en-US";
+navigator.languages = ["en-US"];
+api.deviceId = "";
+api.emit("quantfunc.auth_guidance", { error_code: "MACHINE_LIMIT_REACHED", device_id: devG1.toUpperCase() });
+const mDev = document.querySelector('[data-qf-role="auth-guidance-modal"]');
+const devLabelEn = mDev.querySelector('[data-qf-role="device-id-label"]').textContent;
+const devCodeDirect = mDev.querySelector('[data-qf-role="device-id"]').textContent;
+mDev.querySelector('[data-qf-role="device-id-copy"]').dispatchEvent({ type: "click" });
+await tick();
+const copyBtnAfterEn = mDev.querySelector('[data-qf-role="device-id-copy"]').textContent;
+mDev.querySelector('[data-qf-role="lang-toggle"]').dispatchEvent({ type: "click" });
+const devLabelZh = mDev.querySelector('[data-qf-role="device-id-label"]').textContent;
+const copyBtnAfterZh = mDev.querySelector('[data-qf-role="device-id-copy"]').textContent;
+
+// Async fallback from GET /quantfunc/api_key when event omits device_id
+guidanceMod.closeActiveModal(true);
+api.deviceId = devG2;
+api.emit("quantfunc.auth_guidance", { error_code: "TRIAL_EXPIRED_SUBSCRIBE_REQUIRED" });
+await tick(); await tick();
+const mDevFetch = document.querySelector('[data-qf-role="auth-guidance-modal"]');
+const devCodeFetched = mDevFetch.querySelector('[data-qf-role="device-id"]').textContent;
+
+// Clipboard missing (e.g. plain HTTP LAN) must NOT falsely flip button to "Copied"
+guidanceMod.closeActiveModal(true);
+globalThis.navigator.clipboard = undefined;
+api.deviceId = "";
+api.emit("quantfunc.auth_guidance", { error_code: "MACHINE_LIMIT_REACHED", device_id: devG1 });
+const mNoClip = document.querySelector('[data-qf-role="auth-guidance-modal"]');
+mNoClip.querySelector('[data-qf-role="device-id-copy"]').dispatchEvent({ type: "click" });
+await tick();
+const copyBtnNoClip = mNoClip.querySelector('[data-qf-role="device-id-copy"]').textContent;
+
+// Reject OS hostname / XSS in device_id
+guidanceMod.closeActiveModal(true);
+api.deviceId = "DESKTOP-ALICE";
+api.emit("quantfunc.auth_guidance", { error_code: "SUBSCRIPTION_REQUIRED", device_id: "DESKTOP-ALICE" });
+await tick(); await tick();
+const mDevBad = document.querySelector('[data-qf-role="auth-guidance-modal"]');
+const devCodeBad = mDevBad.querySelector('[data-qf-role="device-id"]').textContent;
+const devRowBadStyle = mDevBad.querySelector('[data-qf-role="device-id-row"]').getAttribute("style") ?? "";
+out.deviceIdTests = {
+  devLabelEn,
+  devLabelZh,
+  devCodeDirect,
+  copiedText,
+  copyBtnAfterEn,
+  copyBtnAfterZh,
+  copyBtnNoClip,
+  devCodeFetched,
+  devCodeBad,
+  devRowBadHidden: devRowBadStyle.includes("display:none"),
+  sanitizedBad: guidanceMod.sanitizeDeviceId("DESKTOP-ALICE"),
+  sanitizedGood: guidanceMod.sanitizeDeviceId(devG1.toUpperCase()),
+};
+guidanceMod.closeActiveModal(true);
+
 console.log(JSON.stringify(out));
 """
 
@@ -3204,11 +3328,11 @@ class AuthGuidanceJs(unittest.TestCase):
             (Path(d) / "scripts" / "app.js").write_text(_APP_STUB, encoding="utf-8")
             api_stub = (
                 "export const api = {\n"
-                "  shown: '', postMode: 'saved', listeners: {},\n"
+                "  shown: '', deviceId: '', postMode: 'saved', listeners: {},\n"
                 "  addEventListener(t, fn) { (this.listeners[t] ??= []).push(fn); },\n"
                 "  emit(t, detail) { for (const fn of this.listeners[t] ?? []) fn({ detail }); },\n"
                 "  async fetchApi(route, opts = {}) {\n"
-                "    if ((opts.method ?? 'GET') === 'GET') return { ok: true, status: 200, json: async () => ({ shown: this.shown }) };\n"
+                "    if ((opts.method ?? 'GET') === 'GET') return { ok: true, status: 200, json: async () => ({ shown: this.shown, device_id: this.deviceId }) };\n"
                 "    if (this.postMode === 'http500') return { ok: false, status: 500, json: async () => ({}) };\n"
                 "    if (this.postMode === 'unsaved') return { ok: true, status: 200, json: async () => ({ ref: 'qfk:' + '1'.repeat(32), saved: false, shown: '' }) };\n"
                 "    return { ok: true, status: 200, json: async () => ({ ref: 'qfk:' + '1'.repeat(32), saved: true, shown: this.shown }) };\n"
@@ -3318,6 +3442,48 @@ class AuthGuidanceJs(unittest.TestCase):
         self.assertNotIn(KEY, xd["fullText"])
         self.assertIn("qf_***", xd["fullText"])
         self.assertIn("<script>alert(1)</script>", xd["fullText"])
+
+    def test_c09_device_id_display_fallback_and_hostname_rejection(self):
+        dt = self.out["deviceIdTests"]
+        self.assertEqual(dt["devCodeDirect"], "3a0e1295-7e34-5cb3-b44a-2f1e391e5be1")
+        self.assertEqual(dt["copiedText"], "3a0e1295-7e34-5cb3-b44a-2f1e391e5be1")
+        self.assertEqual(dt["devLabelEn"], "Device ID:")
+        self.assertEqual(dt["devLabelZh"], "本机设备 ID：")
+        self.assertEqual(dt["copyBtnAfterEn"], "Copied")
+        self.assertEqual(dt["copyBtnAfterZh"], "已复制")
+        self.assertEqual(dt["copyBtnNoClip"], "Copy")
+        self.assertEqual(dt["devCodeFetched"], "9a6c01e9-a43f-5a24-b81c-f83e09777484")
+        self.assertEqual(dt["devCodeBad"], "")
+        self.assertTrue(dt["devRowBadHidden"])
+        self.assertEqual(dt["sanitizedBad"], "")
+        self.assertEqual(dt["sanitizedGood"], "3a0e1295-7e34-5cb3-b44a-2f1e391e5be1")
+
+        # Mutation: disabling DEVICE_ID_RE lets OS hostname leak through sanitizeDeviceId
+        node = shutil.which("node")
+        if node is None:
+            return
+        self.assertIn("return DEVICE_ID_RE.test(s) ? s : \"\";", self.js_src)
+        mut_src = self.js_src.replace(
+            'return DEVICE_ID_RE.test(s) ? s : "";',
+            "return s;",
+            1,
+        )
+        with tempfile.TemporaryDirectory(prefix="qf_devid_mut_") as td:
+            (Path(td) / "package.json").write_text('{"type":"module"}', encoding="utf-8")
+            (Path(td) / "scripts").mkdir()
+            (Path(td) / "scripts" / "app.js").write_text("export const app = { registerExtension() {} };\n", encoding="utf-8")
+            (Path(td) / "scripts" / "api.js").write_text("export const api = { addEventListener() {} };\n", encoding="utf-8")
+            ext = Path(td) / "extensions" / "ComfyUI-QuantFunc"
+            ext.mkdir(parents=True)
+            (ext / "quantfunc_auth_guidance.js").write_text(mut_src, encoding="utf-8")
+            drv = (
+                "import { sanitizeDeviceId } from './extensions/ComfyUI-QuantFunc/quantfunc_auth_guidance.js';\n"
+                "console.log(JSON.stringify({ leaked: sanitizeDeviceId('DESKTOP-ALICE') }));\n"
+            )
+            (Path(td) / "mut.mjs").write_text(drv, encoding="utf-8")
+            r = subprocess.run([node, "mut.mjs"], cwd=td, capture_output=True, encoding="utf-8", timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(json.loads(r.stdout.strip())["leaked"], "desktop-alice")
 
 
 class ClientAuthMutations(unittest.TestCase):

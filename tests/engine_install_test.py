@@ -4597,9 +4597,220 @@ def main():
     _test_r2_mutations_all_8_guards(_compile_qfe_func_mutant)
     _test_r2_hardening_and_coverage_gaps()
     _test_r2_windows_authenticode_policy()
+    _test_device_id_probe_and_announce(_compile_qfe_func_mutant)
 
     print("ENGINE_INSTALL:", "PASS" if bad == 0 else f"FAIL ({bad} wrong)")
     return 1 if bad else 0
+
+
+def _test_device_id_probe_and_announce(compile_mutant):
+    """Positive, negative, and mutation checks for anonymous Device ID probing & one-shot startup announcement."""
+    # 1. Golden G1/G2 parity (case-insensitive, GPU- prefix strip, dedup, order-independent)
+    g1_uuid, g1_sha, g1_sorted = qfe.compute_machine_gpu_uuid([
+        "GPU-9F8E7D6C-5B4A-3210-FEDC-BA9876543210",
+        "11223344-5566-7788-99aa-bbccddeeff00",
+        "gpu-9f8e7d6c-5b4a-3210-fedc-ba9876543210",
+    ])
+    g2_uuid, g2_sha, g2_sorted = qfe.compute_machine_gpu_uuid(["01234567-89ab-cdef-0123-456789abcdef"])
+    check(
+        "D1 compute_machine_gpu_uuid matches canonical G1/G2 golden vectors",
+        g1_uuid == "3a0e1295-7e34-5cb3-b44a-2f1e391e5be1"
+        and g1_sha == "3a0e12957e34ecb3344a2f1e391e5be14214d82cb5494f1b90b646eecc5777c5"
+        and g1_sorted == ["11223344-5566-7788-99aa-bbccddeeff00", "9f8e7d6c-5b4a-3210-fedc-ba9876543210"]
+        and g2_uuid == "9a6c01e9-a43f-5a24-b81c-f83e09777484"
+        and g2_sha == "9a6c01e9a43f9a24b81cf83e097774843061ee3970110f62b99e73e7e3d47b0b"
+        and g2_sorted == ["01234567-89ab-cdef-0123-456789abcdef"],
+        (g1_uuid, g2_uuid),
+    )
+
+    saved_lib = qfe._LIB
+    saved_cache = qfe._CACHED_MACHINE_GPU_UUID
+    saved_ann = qfe._DEVICE_ID_ANNOUNCED
+    saved_find = qfe._find_nvidia_smi
+    saved_co = qfe.subprocess.check_output
+    saved_say = qfe.say
+    saved_qhw = qfe.query_hardware_ids
+    saved_trust = qfe.has_native_trust_api
+    try:
+        # 2. Offline nvidia-smi fallback + cache + one-shot announce_device_id
+        qfe._LIB = None
+        qfe._CACHED_MACHINE_GPU_UUID = None
+        qfe._DEVICE_ID_ANNOUNCED = False
+        qfe._find_nvidia_smi = lambda: "/usr/bin/nvidia-smi"
+        qfe.subprocess.check_output = lambda *_a, **_kw: (
+            "GPU-9F8E7D6C-5B4A-3210-FEDC-BA9876543210\n"
+            "11223344-5566-7788-99aa-bbccddeeff00\n"
+        )
+        spoken = []
+        qfe.say = lambda msg, flush=True: spoken.append(msg)
+        dev1 = qfe.announce_device_id()
+        dev2 = qfe.announce_device_id()
+        check(
+            "D2 probe_machine_gpu_uuid & announce_device_id emit canonical UUID once via nvidia-smi fallback",
+            dev1 == g1_uuid and dev2 == g1_uuid and len(spoken) == 1
+            and g1_uuid in spoken[0] and "https://www.quantfunc.com/account" in spoken[0],
+            (dev1, dev2, spoken),
+        )
+
+        # 3. Native _LIB path preferred and strictly rejects OS hostname / non-UUID strings
+        qfe._LIB = object()
+        qfe._CACHED_MACHINE_GPU_UUID = None
+        qfe.has_native_trust_api = lambda _l: True
+        qfe.query_hardware_ids = lambda lib=None, device_id=0: {"machine_gpu_uuid": g2_uuid.upper()}
+        dev_native = qfe.probe_machine_gpu_uuid(force_refresh=True)
+        qfe._CACHED_MACHINE_GPU_UUID = None
+        qfe.query_hardware_ids = lambda lib=None, device_id=0: {"machine_gpu_uuid": "DESKTOP-ALICE.local"}
+        qfe._find_nvidia_smi = lambda: None
+        dev_host_rejected = qfe.probe_machine_gpu_uuid(force_refresh=True)
+        check(
+            "D3 probe_machine_gpu_uuid prefers native UUID and rejects OS hostname / non-UUID strings",
+            dev_native == g2_uuid and dev_host_rejected == "",
+            (dev_native, dev_host_rejected),
+        )
+
+        # 3b. Non-ASCII garbled AND plain ASCII non-UUID nvidia-smi outputs degrade cleanly to "" without caching
+        bad_smi_results = []
+        for bad_smi in ("无法初始化 GPU\ufffd\n", "No devices were found\n", "[Not Supported]\n", "N/A\n"):
+            qfe._LIB = None
+            qfe._CACHED_MACHINE_GPU_UUID = None
+            qfe._find_nvidia_smi = lambda: "/usr/bin/nvidia-smi"
+            qfe.subprocess.check_output = lambda *_a, _b=bad_smi, **_kw: _b
+            bad_smi_results.append((qfe.probe_machine_gpu_uuid(force_refresh=True), qfe._CACHED_MACHINE_GPU_UUID))
+        check(
+            "D3b non-ASCII and ASCII non-UUID nvidia-smi outputs degrade cleanly without forging/caching UUID",
+            all(res == ("", None) for res in bad_smi_results),
+            bad_smi_results,
+        )
+
+        # 3c. _format_license_auth_error forwards probed device_id and survives probe errors
+        saved_ak = qfe._qf_api_key
+        saved_probe = qfe.probe_machine_gpu_uuid
+        try:
+            fwd_calls = []
+
+            def _fake_fmt(detail, *, keyfile_hint="", emit_event=False, device_id=None):
+                fwd_calls.append((detail, keyfile_hint, emit_event, device_id))
+                return "formatted-ok"
+
+            qfe._qf_api_key = types.SimpleNamespace(format_license_auth_error=_fake_fmt)
+            qfe.probe_machine_gpu_uuid = lambda: g1_uuid
+            r_ok = qfe._format_license_auth_error("auth err", "bin/linux/config.json", emit_event=True)
+            qfe.probe_machine_gpu_uuid = lambda: (_ for _ in ()).throw(RuntimeError("probe boom"))
+            r_err = qfe._format_license_auth_error("auth err 2", "bin/linux/config.json", emit_event=True)
+            check(
+                "D3c _format_license_auth_error forwards device_id and tolerates probe failure",
+                r_ok == "formatted-ok" and r_err == "formatted-ok"
+                and fwd_calls[0][3] == g1_uuid and fwd_calls[1][3] is None,
+                fwd_calls,
+            )
+        finally:
+            qfe._qf_api_key = saved_ak
+            qfe.probe_machine_gpu_uuid = saved_probe
+
+        # 3d. Real load_lib() invokes announce_device_id ONCE outside _LIB_LOCK, ignores announce errors, and skips on 2nd call
+        saved_sync = qfe._sync_host_reserved_vram_env
+        saved_resolve = qfe.resolve_so_path
+        saved_toolchain = qfe.assert_toolchain_compatible
+        saved_needs = qfe._engine_cuda_needs
+        saved_sidecars = qfe._sidecar_preloads
+        saved_plan = qfe._torch_cuda_plan
+        saved_ident = qfe._file_identity
+        saved_cdll = qfe.ctypes.CDLL
+        saved_load_ok = qfe._engine_load_ok
+        saved_cuda_fam = qfe._assert_torch_cuda_family
+        saved_bind = qfe._bind
+        saved_marker_ver = qfe._managed_marker_version
+        saved_emit_fp = qfe._emit_fingerprint
+        saved_announce_fn = qfe.announce_device_id
+        saved_lib_path = qfe._LIB_PATH
+        saved_eng_dev = qfe._ENGINE_DEVICE
+        try:
+            ann_events = []
+            qfe._LIB = None
+            qfe._LIB_PATH = None
+            qfe._sync_host_reserved_vram_env = lambda: None
+            qfe.resolve_so_path = lambda: "/tmp/fake_libquantfunc.so"
+            qfe.assert_toolchain_compatible = lambda *_a, **_kw: None
+            qfe._engine_cuda_needs = lambda _p: []
+            qfe._sidecar_preloads = lambda _p: []
+            qfe._torch_cuda_plan = lambda *_a, **_kw: ([], [], [])
+            qfe._file_identity = lambda _p: None
+            qfe.ctypes.CDLL = lambda *_a, **_kw: object()
+            qfe._engine_load_ok = lambda _p: None
+            qfe._assert_torch_cuda_family = lambda *_a, **_kw: None
+            fake_bound = types.SimpleNamespace(qf_set_log_level=lambda _lvl: None)
+            qfe._bind = lambda _raw: fake_bound
+            qfe._managed_marker_version = lambda _p: (0, 0, 28)
+            qfe._emit_fingerprint = lambda: None
+
+            def _spy_announce(device_id=0):
+                ann_events.append((device_id, qfe._LIB_LOCK.locked()))
+                raise RuntimeError("non-fatal announce failure")
+
+            qfe.announce_device_id = _spy_announce
+            l1 = qfe.load_lib(device_id=0)
+            l2 = qfe.load_lib(device_id=0)
+            check(
+                "D3d load_lib calls announce_device_id once outside _LIB_LOCK and survives announce errors",
+                l1 is fake_bound and l2 is fake_bound and ann_events == [(0, False)],
+                ann_events,
+            )
+        finally:
+            qfe._sync_host_reserved_vram_env = saved_sync
+            qfe.resolve_so_path = saved_resolve
+            qfe.assert_toolchain_compatible = saved_toolchain
+            qfe._engine_cuda_needs = saved_needs
+            qfe._sidecar_preloads = saved_sidecars
+            qfe._torch_cuda_plan = saved_plan
+            qfe._file_identity = saved_ident
+            qfe.ctypes.CDLL = saved_cdll
+            qfe._engine_load_ok = saved_load_ok
+            qfe._assert_torch_cuda_family = saved_cuda_fam
+            qfe._bind = saved_bind
+            qfe._managed_marker_version = saved_marker_ver
+            qfe._emit_fingerprint = saved_emit_fp
+            qfe.announce_device_id = saved_announce_fn
+            qfe._LIB_PATH = saved_lib_path
+            qfe._ENGINE_DEVICE = saved_eng_dev
+
+        # 4. Mutations: (a) relaxing _DEVICE_ID_UUID_RE leaks hostname; (b) dropping nvidia-smi line UUID filter forges UUID
+        qfe._LIB = object()
+        qfe.has_native_trust_api = lambda _l: True
+        qfe.query_hardware_ids = lambda lib=None, device_id=0: {"machine_gpu_uuid": "DESKTOP-ALICE.local"}
+        qfe._find_nvidia_smi = lambda: None
+        mut_probe = compile_mutant(
+            "probe_machine_gpu_uuid",
+            lambda s: s.replace("if _DEVICE_ID_UUID_RE.fullmatch(cand):", "if bool(cand):"),
+        )
+        qfe._CACHED_MACHINE_GPU_UUID = None
+        leaked = mut_probe(force_refresh=True)
+
+        qfe._LIB = None
+        qfe._CACHED_MACHINE_GPU_UUID = None
+        qfe._find_nvidia_smi = lambda: "/usr/bin/nvidia-smi"
+        qfe.subprocess.check_output = lambda *_a, **_kw: "No devices were found\n"
+        mut_smi_probe = compile_mutant(
+            "probe_machine_gpu_uuid",
+            lambda s: s.replace(
+                "and _DEVICE_ID_UUID_RE.fullmatch(norm_u) is not None",
+                "",
+            ),
+        )
+        forged_from_ascii = mut_smi_probe(force_refresh=True)
+        check(
+            "D4 mutations relaxing native UUID or nvidia-smi line UUID guard are caught",
+            leaked == "desktop-alice.local" and bool(qfe._DEVICE_ID_UUID_RE.fullmatch(forged_from_ascii)),
+            (leaked, forged_from_ascii),
+        )
+    finally:
+        qfe._LIB = saved_lib
+        qfe._CACHED_MACHINE_GPU_UUID = saved_cache
+        qfe._DEVICE_ID_ANNOUNCED = saved_ann
+        qfe._find_nvidia_smi = saved_find
+        qfe.subprocess.check_output = saved_co
+        qfe.say = saved_say
+        qfe.query_hardware_ids = saved_qhw
+        qfe.has_native_trust_api = saved_trust
 
 
 if __name__ == "__main__":

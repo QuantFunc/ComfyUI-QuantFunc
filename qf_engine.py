@@ -31,6 +31,7 @@ import shutil
 import socket
 import ssl
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -5603,6 +5604,10 @@ def load_lib(device_id=None):
         except BaseException:
             _ENGINE_DEVICE = prev_dev
             raise
+    try:
+        announce_device_id(device_id=device_id)
+    except Exception:  # noqa: BLE001
+        pass
     return _LIB
 
 
@@ -5812,6 +5817,107 @@ def normalize_refine_options(opts):
     return out
 
 
+_DEVICE_ID_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+_CACHED_MACHINE_GPU_UUID = None
+_DEVICE_ID_ANNOUNCED = False
+
+
+def _normalize_gpu_uuid(raw):
+    cleaned = str(raw or "").strip().lower()
+    if cleaned.startswith("gpu-"):
+        cleaned = cleaned[4:]
+    return cleaned
+
+
+def compute_machine_gpu_uuid(raw_uuids):
+    """Compute canonical anonymous device ID (UUIDv5) from physical GPU UUIDs."""
+    normalized = sorted({_normalize_gpu_uuid(u) for u in raw_uuids if str(u or "").strip()})
+    domain_prefix = b"".join((b"QF", b"-MACHINE-", b"GPU-V1\x00"))
+    buf = bytearray(domain_prefix)
+    buf.extend(struct.pack("<I", len(normalized)))
+    for u in normalized:
+        ub = u.encode("ascii")
+        buf.extend(struct.pack("<I", len(ub)))
+        buf.extend(ub)
+    digest = hashlib.sha256(buf).digest()
+    raw16 = bytearray(digest[:16])
+    raw16[6] = (raw16[6] & 0x0F) | 0x50
+    raw16[8] = (raw16[8] & 0x3F) | 0x80
+    hx = raw16.hex()
+    uuid_str = f"{hx[0:8]}-{hx[8:12]}-{hx[12:16]}-{hx[16:20]}-{hx[20:32]}"
+    return uuid_str, digest.hex(), normalized
+
+
+def _find_nvidia_smi():
+    found = shutil.which("nvidia-smi")
+    if found:
+        return found
+    if os.name == "nt":
+        sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+        prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+        for cand in (
+            os.path.join(sys_root, "System32", "nvidia-smi.exe"),
+            os.path.join(prog_files, "NVIDIA Corporation", "NVSMI", "nvidia-smi.exe"),
+        ):
+            if os.path.isfile(cand):
+                return cand
+    return None
+
+
+def probe_machine_gpu_uuid(device_id=0, *, force_refresh=False):
+    """Best-effort offline anonymous device ID lookup without network calls or OS hostname."""
+    global _CACHED_MACHINE_GPU_UUID
+    if not force_refresh and _CACHED_MACHINE_GPU_UUID:
+        return _CACHED_MACHINE_GPU_UUID
+    dev = 0 if device_id is None else max(0, int(device_id))
+    if _LIB is not None and (has_native_trust_api(_LIB) or _bind_optional_trust(_LIB)):
+        try:
+            hw = query_hardware_ids(lib=_LIB, device_id=dev)
+            cand = str(hw.get("machine_gpu_uuid") or "").strip().lower()
+            if _DEVICE_ID_UUID_RE.fullmatch(cand):
+                _CACHED_MACHINE_GPU_UUID = cand
+                return cand
+        except Exception:  # noqa: BLE001
+            pass
+    nvsmi = _find_nvidia_smi()
+    if nvsmi:
+        try:
+            out = subprocess.check_output(
+                [nvsmi, "--query-gpu=uuid", "--format=csv,noheader"],
+                encoding="utf-8",
+                errors="replace",
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+            uuids = [
+                norm_u
+                for line in out.splitlines()
+                if (norm_u := _normalize_gpu_uuid(line)) and _DEVICE_ID_UUID_RE.fullmatch(norm_u) is not None
+            ]
+            if uuids:
+                cand, _, _ = compute_machine_gpu_uuid(uuids)
+                if _DEVICE_ID_UUID_RE.fullmatch(cand):
+                    _CACHED_MACHINE_GPU_UUID = cand
+                    return cand
+        except Exception:  # noqa: BLE001
+            pass
+    return ""
+
+
+def announce_device_id(device_id=0):
+    """Print the anonymous device ID once per process so users can match it in their account portal."""
+    global _DEVICE_ID_ANNOUNCED
+    dev_id = probe_machine_gpu_uuid(device_id=device_id)
+    if dev_id and not _DEVICE_ID_ANNOUNCED:
+        _DEVICE_ID_ANNOUNCED = True
+        say(
+            f"[QuantFunc] Device ID: {dev_id} "
+            "(match this anonymous ID at https://www.quantfunc.com/account)",
+            flush=True,
+        )
+    return dev_id
+
+
 def query_hardware_ids(lib=None, device_id=0):
     """Query whole-machine hardware UUID & GPU inventory via ABI v17 #84 qf_query_hardware_ids."""
     target = load_lib() if lib is None else lib
@@ -5887,8 +5993,12 @@ class _AuthRuntimeError(RuntimeError):
 def _format_license_auth_error(detail, keyfile_hint, *, emit_event=False):
     """Build user-actionable auth guidance without leaking internal details."""
     if _qf_api_key is not None and callable(getattr(_qf_api_key, "format_license_auth_error", None)):
+        try:
+            dev_id = probe_machine_gpu_uuid()
+        except Exception:  # noqa: BLE001
+            dev_id = ""
         return _qf_api_key.format_license_auth_error(
-            detail, keyfile_hint=keyfile_hint, emit_event=emit_event
+            detail, keyfile_hint=keyfile_hint, emit_event=emit_event, device_id=dev_id or None
         )
     return (
         f"QuantFunc API key or subscription missing/rejected: enter a valid key (qf_...) in the loader's api_key "

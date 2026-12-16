@@ -179,16 +179,24 @@ def add_api_key_input(cls, published):
     return cls
 
 
-def register_route(routes, keyfile):
+def register_route(routes, keyfile, device_id_getter=None):
     """Add /quantfunc/api_key to ComfyUI's route table (PromptServer.instance.routes); `keyfile()` is config.json's path.
-    GET -> {"shown": user config.json's key shortened, or "" when unset}. POST {"key": text, "clear": bool?} -> {"ref":
-    reference ("" for an empty key), "saved": whether config.json was updated (true for a well-formed key or an explicit
-    clear: true on an existing config.json), "shown": ...}; contradictory clear: true with non-empty key -> 400. Neither
-    ever answers with, or logs, the whole key."""
+    GET -> {"shown": user config.json's key shortened, or "" when unset} (plus "device_id" when `device_id_getter` is
+    provided). POST {"key": text, "clear": bool?} -> {"ref": reference ("" for an empty key), "saved": whether
+    config.json was updated (true for a well-formed key or an explicit clear: true on an existing config.json),
+    "shown": ...}; contradictory clear: true with non-empty key -> 400. Neither ever answers with, or logs, the whole
+    key."""
     from aiohttp import web
 
     async def get_key(request):
-        return web.json_response({"shown": shortened(saved_key(keyfile()))})
+        body = {"shown": shortened(saved_key(keyfile()))}
+        if callable(device_id_getter):
+            try:
+                dev_id = sanitize_device_id(device_id_getter())
+            except Exception:  # noqa: BLE001
+                dev_id = ""
+            body["device_id"] = dev_id
+        return web.json_response(body)
 
     async def post_key(request):
         try:
@@ -233,6 +241,15 @@ _GUIDANCE_PREFIX_RE = re.compile(
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _API_KEY_ANY_RE = re.compile(r"qf_[0-9a-fA-F]{8,}")
+_DEVICE_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def sanitize_device_id(value):
+    """Return canonical lowercase anonymous device UUID, or '' for non-UUID / malformed values."""
+    if not isinstance(value, str):
+        return ""
+    cleaned = value.strip().lower()
+    return cleaned if _DEVICE_ID_RE.fullmatch(cleaned) is not None else ""
 
 _GUIDANCE_CODE_DEFAULTS = {
     "TRIAL_EXPIRED_SUBSCRIBE_REQUIRED": {
@@ -475,6 +492,12 @@ def emit_auth_guidance(guidance):
     )
     if payload.get("message") is not None:
         payload["message"] = redact_api_keys(str(payload["message"]))
+    if "device_id" in payload:
+        clean_dev = sanitize_device_id(payload.get("device_id"))
+        if clean_dev:
+            payload["device_id"] = clean_dev
+        else:
+            payload.pop("device_id", None)
     try:
         send_sync("quantfunc.auth_guidance", payload)
         return True
@@ -482,12 +505,16 @@ def emit_auth_guidance(guidance):
         return False
 
 
-def format_license_auth_error(detail, *, keyfile_hint="bin/linux/config.json", emit_event=False):
+def format_license_auth_error(detail, *, keyfile_hint="bin/linux/config.json", emit_event=False, device_id=None):
     """Format actionable license/auth guidance without exposing internal details."""
+    clean_dev = sanitize_device_id(device_id)
     parsed = parse_auth_guidance(detail)
     if parsed is not None:
         if emit_event:
-            emit_auth_guidance(parsed)
+            ev = dict(parsed)
+            if clean_dev:
+                ev["device_id"] = clean_dev
+            emit_auth_guidance(ev)
         return (
             f"[QF_GUIDANCE:{parsed['error_code']}] {parsed['message']} "
             f"(pricing: {parsed['upgrade_url']} | account: {parsed['account_url']})"
@@ -502,7 +529,7 @@ def format_license_auth_error(detail, *, keyfile_hint="bin/linux/config.json", e
         )
         if emit_event:
             meta = _GUIDANCE_CODE_DEFAULTS["UPGRADE_REQUIRED"]
-            emit_auth_guidance({
+            ev = {
                 "error_code": "UPGRADE_REQUIRED",
                 "known_code": True,
                 "http_status": meta["http_status"],
@@ -511,7 +538,10 @@ def format_license_auth_error(detail, *, keyfile_hint="bin/linux/config.json", e
                 "message": out,
                 "upgrade_url": meta["upgrade_url"],
                 "account_url": meta["account_url"],
-            })
+            }
+            if clean_dev:
+                ev["device_id"] = clean_dev
+            emit_auth_guidance(ev)
         return out
     if "409" in msg or "MACHINE_LIMIT_REACHED" in msg or "slots_used" in low:
         used_m = re.search(r'"?slots_used"?\s*[:=]\s*(\d+)', msg)
@@ -540,6 +570,8 @@ def format_license_auth_error(detail, *, keyfile_hint="bin/linux/config.json", e
             if used_m and lim_m:
                 ev["slots_used"] = int(used_m.group(1))
                 ev["slots_limit"] = int(lim_m.group(1))
+            if clean_dev:
+                ev["device_id"] = clean_dev
             emit_auth_guidance(ev)
         return out
     if "LIC_" in msg or "license" in low or "QF_ERR_AUTH" in msg:
@@ -550,7 +582,7 @@ def format_license_auth_error(detail, *, keyfile_hint="bin/linux/config.json", e
         )
         if emit_event:
             meta = _GUIDANCE_CODE_DEFAULTS["API_KEY_REQUIRED"]
-            emit_auth_guidance({
+            ev = {
                 "error_code": "API_KEY_REQUIRED",
                 "known_code": True,
                 "http_status": meta["http_status"],
@@ -559,7 +591,10 @@ def format_license_auth_error(detail, *, keyfile_hint="bin/linux/config.json", e
                 "message": out,
                 "upgrade_url": meta["upgrade_url"],
                 "account_url": meta["account_url"],
-            })
+            }
+            if clean_dev:
+                ev["device_id"] = clean_dev
+            emit_auth_guidance(ev)
         return out
     out = (
         f"QuantFunc API key or subscription check failed: enter a valid key (qf_...) in the loader's api_key "
@@ -567,7 +602,7 @@ def format_license_auth_error(detail, *, keyfile_hint="bin/linux/config.json", e
     )
     if emit_event:
         meta = _GUIDANCE_CODE_DEFAULTS["API_KEY_REQUIRED"]
-        emit_auth_guidance({
+        ev = {
             "error_code": "API_KEY_REQUIRED",
             "known_code": True,
             "http_status": meta["http_status"],
@@ -576,5 +611,8 @@ def format_license_auth_error(detail, *, keyfile_hint="bin/linux/config.json", e
             "message": out,
             "upgrade_url": meta["upgrade_url"],
             "account_url": meta["account_url"],
-        })
+        }
+        if clean_dev:
+            ev["device_id"] = clean_dev
+        emit_auth_guidance(ev)
     return out
