@@ -1,0 +1,614 @@
+{
+  "id": "qf-openh3-regenerate-2k-ic-v1",
+  "revision": 0,
+  "last_node_id": 16,
+  "last_link_id": 20,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [40, 40],
+      "size": [520, 700],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {},
+      "widgets_values": [
+        "### QuantFunc Open-H3-Regenerate-2K-IC (2560x1440 Audio-Video Regeneration)\n\n#### Usage (English)\n1. **QuantFunc H3 Loader** loads the single-expert MiniMax-H3 checkpoint (`minimax_h3_fl2va_6step_quantfunc_int8convRot.safetensors`) once and **QuantFunc Universal Fast VAE** loads `fast_h3_vae_v2_24l.safetensors` — **QuantFunc Open-H3 Regenerate** reuses both directly with zero duplicate model memory.\n2. Attach `open_h3_regenerate_2k_ic_lora.safetensors` (or `minimax_h3_hyperflow_8step_v1.0.safetensors`) via **QuantFunc Native LoRA** and optionally select `minimax_h3_lms_v1.0_r64.safetensors` or `sharp_curve_branches.safetensors` in `sharp_model`.\n3. Stage 1 generates a `1344x768` draft AV latent (`124` frames); **QuantFunc Open-H3 Regenerate** upscales it via `minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors` to `2560x1440` (`2k`) and refines with `up3`/`up4`/`hf8` passes (`refine_steps = 3`, `4`, or `8`).\n4. Keep `freeze_clean_audio = true` to preserve Stage 1 audio tracks verbatim, or connect `silence_audio_124f.safetensors` when refining video-only drafts. Wire **QuantFunc Multi-GPU Config** to `parallel_config` for multi-GPU scaling.\n\n---\n\n#### 用法说明（中文）\n1. **QuantFunc H3 Loader** 加载一次主干权重（`minimax_h3_fl2va_6step_quantfunc_int8convRot.safetensors`），**QuantFunc Universal Fast VAE** 加载 `fast_h3_vae_v2_24l.safetensors`；下游 **QuantFunc Open-H3 Regenerate** 直接复用两者，零双倍显存。\n2. 通过 **QuantFunc Native LoRA** 挂载 `open_h3_regenerate_2k_ic_lora.safetensors`（或 HyperFlow LoRA），并在 `sharp_model` 中可选挂载 `minimax_h3_lms_v1.0_r64.safetensors` 或 `sharp_curve_branches.safetensors`。\n3. Stage 1 生成 `1344x768` 124 帧音视频潜空间；**QuantFunc Open-H3 Regenerate** 通过 `minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors` 放大至 `2560x1440`（`2k`）并运行 `up3` / `up4` / `hf8` 精修。\n4. 开启 `freeze_clean_audio` 可原样锁死清洁音轨；纯视频潜空间自动读取 `silence_audio_124f.safetensors`。多卡环境可连接 **QuantFunc Multi-GPU Config** 至 `parallel_config`。"
+      ],
+      "widgets_values_named": {
+        "text": "### QuantFunc Open-H3-Regenerate-2K-IC (2560x1440 Audio-Video Regeneration)\n\n#### Usage (English)\n1. **QuantFunc H3 Loader** loads the single-expert MiniMax-H3 checkpoint (`minimax_h3_fl2va_6step_quantfunc_int8convRot.safetensors`) once and **QuantFunc Universal Fast VAE** loads `fast_h3_vae_v2_24l.safetensors` — **QuantFunc Open-H3 Regenerate** reuses both directly with zero duplicate model memory.\n2. Attach `open_h3_regenerate_2k_ic_lora.safetensors` (or `minimax_h3_hyperflow_8step_v1.0.safetensors`) via **QuantFunc Native LoRA** and optionally select `minimax_h3_lms_v1.0_r64.safetensors` or `sharp_curve_branches.safetensors` in `sharp_model`.\n3. Stage 1 generates a `1344x768` draft AV latent (`124` frames); **QuantFunc Open-H3 Regenerate** upscales it via `minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors` to `2560x1440` (`2k`) and refines with `up3`/`up4`/`hf8` passes (`refine_steps = 3`, `4`, or `8`).\n4. Keep `freeze_clean_audio = true` to preserve Stage 1 audio tracks verbatim, or connect `silence_audio_124f.safetensors` when refining video-only drafts. Wire **QuantFunc Multi-GPU Config** to `parallel_config` for multi-GPU scaling.\n\n---\n\n#### 用法说明（中文）\n1. **QuantFunc H3 Loader** 加载一次主干权重（`minimax_h3_fl2va_6step_quantfunc_int8convRot.safetensors`），**QuantFunc Universal Fast VAE** 加载 `fast_h3_vae_v2_24l.safetensors`；下游 **QuantFunc Open-H3 Regenerate** 直接复用两者，零双倍显存。\n2. 通过 **QuantFunc Native LoRA** 挂载 `open_h3_regenerate_2k_ic_lora.safetensors`（或 HyperFlow LoRA），并在 `sharp_model` 中可选挂载 `minimax_h3_lms_v1.0_r64.safetensors` 或 `sharp_curve_branches.safetensors`。\n3. Stage 1 生成 `1344x768` 124 帧音视频潜空间；**QuantFunc Open-H3 Regenerate** 通过 `minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors` 放大至 `2560x1440`（`2k`）并运行 `up3` / `up4` / `hf8` 精修。\n4. 开启 `freeze_clean_audio` 可原样锁死清洁音轨；纯视频潜空间自动读取 `silence_audio_124f.safetensors`。多卡环境可连接 **QuantFunc Multi-GPU Config** 至 `parallel_config`。"
+      }
+    },
+    {
+      "id": 2,
+      "type": "QuantFuncH3Loader",
+      "pos": [600, 40],
+      "size": [320, 260],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [1],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "QuantFuncH3Loader"
+      },
+      "widgets_values": [
+        "minimax_h3_fl2va_6step_quantfunc_int8convRot.safetensors",
+        "minimax-h3-fl2va",
+        "int8",
+        "balanced",
+        0.0,
+        0.0,
+        false,
+        false,
+        true,
+        false
+      ]
+    },
+    {
+      "id": 3,
+      "type": "QuantFuncNativeLoRA",
+      "pos": [600, 340],
+      "size": [320, 120],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 1
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [2, 3, 20],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "QuantFuncNativeLoRA"
+      },
+      "widgets_values": [
+        "open_h3_regenerate_2k_ic_lora.safetensors",
+        1.0
+      ],
+      "widgets_values_named": {
+        "lora_name": "open_h3_regenerate_2k_ic_lora.safetensors",
+        "strength_model": 1.0
+      }
+    },
+    {
+      "id": 4,
+      "type": "CLIPLoader",
+      "pos": [600, 500],
+      "size": [300, 110],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [4],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPLoader"
+      },
+      "widgets_values": [
+        "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "minimax",
+        "default"
+      ],
+      "widgets_values_named": {
+        "clip_name": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "type": "minimax",
+        "device": "default"
+      }
+    },
+    {
+      "id": 5,
+      "type": "QuantFuncFastVAE",
+      "pos": [600, 650],
+      "size": [320, 58],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [5, 6],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "QuantFuncFastVAE"
+      },
+      "widgets_values": [
+        "fast_h3_vae_v2_24l.safetensors"
+      ],
+      "widgets_values_named": {
+        "vae_name": "fast_h3_vae_v2_24l.safetensors"
+      }
+    },
+    {
+      "id": 6,
+      "type": "VAELoader",
+      "pos": [600, 750],
+      "size": [300, 60],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [7],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAELoader"
+      },
+      "widgets_values": [
+        "minimax_h3_audio_vae_fp32.safetensors"
+      ],
+      "widgets_values_named": {
+        "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
+      }
+    },
+    {
+      "id": 7,
+      "type": "MiniMaxH3ImageToVideo",
+      "pos": [980, 40],
+      "size": [380, 260],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 4
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 5
+        }
+      ],
+      "outputs": [
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "links": [8, 9],
+          "slot_index": 0
+        },
+        {
+          "name": "latent",
+          "type": "LATENT",
+          "links": [10],
+          "slot_index": 1
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MiniMaxH3ImageToVideo"
+      },
+      "widgets_values": [
+        "A cinematic tracking shot across sunlit pine forests and mist-filled valleys, crisp ambient soundscape",
+        1344,
+        768,
+        124
+      ],
+      "widgets_values_named": {
+        "prompt": "A cinematic tracking shot across sunlit pine forests and mist-filled valleys, crisp ambient soundscape",
+        "width": 1344,
+        "height": 768,
+        "length": 124
+      }
+    },
+    {
+      "id": 8,
+      "type": "RandomNoise",
+      "pos": [980, 340],
+      "size": [240, 80],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "NOISE",
+          "type": "NOISE",
+          "links": [11],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "RandomNoise"
+      },
+      "widgets_values": [42, "randomize"]
+    },
+    {
+      "id": 9,
+      "type": "BasicGuider",
+      "pos": [980, 450],
+      "size": [240, 80],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 2
+        },
+        {
+          "name": "conditioning",
+          "type": "CONDITIONING",
+          "link": 8
+        }
+      ],
+      "outputs": [
+        {
+          "name": "GUIDER",
+          "type": "GUIDER",
+          "links": [12],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "BasicGuider"
+      }
+    },
+    {
+      "id": 10,
+      "type": "KSamplerSelect",
+      "pos": [980, 560],
+      "size": [240, 60],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "SAMPLER",
+          "type": "SAMPLER",
+          "links": [13],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "KSamplerSelect"
+      },
+      "widgets_values": ["euler"]
+    },
+    {
+      "id": 11,
+      "type": "QuantFuncH3FlexScheduler",
+      "pos": [980, 650],
+      "size": [260, 90],
+      "flags": {},
+      "order": 10,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 3
+        }
+      ],
+      "outputs": [
+        {
+          "name": "SIGMAS",
+          "type": "SIGMAS",
+          "links": [14],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "QuantFuncH3FlexScheduler"
+      },
+      "widgets_values": ["6", "two_stage_sharp"]
+    },
+    {
+      "id": 12,
+      "type": "SamplerCustomAdvanced",
+      "pos": [1420, 40],
+      "size": [260, 220],
+      "flags": {},
+      "order": 11,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "noise",
+          "type": "NOISE",
+          "link": 11
+        },
+        {
+          "name": "guider",
+          "type": "GUIDER",
+          "link": 12
+        },
+        {
+          "name": "sampler",
+          "type": "SAMPLER",
+          "link": 13
+        },
+        {
+          "name": "sigmas",
+          "type": "SIGMAS",
+          "link": 14
+        },
+        {
+          "name": "latent_image",
+          "type": "LATENT",
+          "link": 10
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output",
+          "type": "LATENT",
+          "links": [15],
+          "slot_index": 0
+        },
+        {
+          "name": "denoised_output",
+          "type": "LATENT",
+          "links": [],
+          "slot_index": 1
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "SamplerCustomAdvanced"
+      }
+    },
+    {
+      "id": 13,
+      "type": "QuantFuncOpenH3Regenerate",
+      "pos": [1740, 40],
+      "size": [400, 480],
+      "flags": {},
+      "order": 12,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 20
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 6
+        },
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "link": 9
+        },
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 15
+        },
+        {
+          "name": "parallel_config",
+          "shape": 7,
+          "type": "QF_PARALLEL_CONFIG",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "latent",
+          "type": "LATENT",
+          "links": [16],
+          "slot_index": 0
+        },
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "links": [17],
+          "slot_index": 1
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "QuantFuncOpenH3Regenerate"
+      },
+      "widgets_values": [
+        "regenerate_2k_ic",
+        "2k",
+        "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors",
+        3,
+        42,
+        "minimax_h3_lms_v1.0_r64.safetensors",
+        1.0,
+        "none",
+        "auto",
+        0,
+        0,
+        "bilinear",
+        1,
+        "auto",
+        64,
+        8,
+        0.999,
+        "auto",
+        true,
+        true
+      ],
+      "widgets_values_named": {
+        "variant": "regenerate_2k_ic",
+        "target_resolution": "2k",
+        "upscale_model": "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors",
+        "refine_steps": 3,
+        "seed": 42,
+        "sharp_model": "minimax_h3_lms_v1.0_r64.safetensors",
+        "sharp_strength": 1.0,
+        "sharp_curve_file": "none",
+        "silence_audio_file": "auto",
+        "target_width": 0,
+        "target_height": 0,
+        "upscale_method": "bilinear",
+        "sharpness": 1,
+        "tile_mode": "auto",
+        "latent_tile_size": 64,
+        "latent_tile_overlap": 8,
+        "video_cond_noise_aug": 0.999,
+        "hyperflow_endpoint_mode": "auto",
+        "freeze_clean_audio": true,
+        "decode_output": true
+      }
+    },
+    {
+      "id": 14,
+      "type": "VAEDecodeAudio",
+      "pos": [1740, 560],
+      "size": [260, 80],
+      "flags": {},
+      "order": 13,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 16
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 7
+        }
+      ],
+      "outputs": [
+        {
+          "name": "AUDIO",
+          "type": "AUDIO",
+          "links": [18],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAEDecodeAudio"
+      }
+    },
+    {
+      "id": 15,
+      "type": "CreateVideo",
+      "pos": [2200, 140],
+      "size": [280, 140],
+      "flags": {},
+      "order": 14,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 17
+        },
+        {
+          "name": "audio",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": 18
+        }
+      ],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [19],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CreateVideo"
+      },
+      "widgets_values": [24],
+      "widgets_values_named": {
+        "fps": 24
+      }
+    },
+    {
+      "id": 16,
+      "type": "SaveVideo",
+      "pos": [2540, 140],
+      "size": [360, 420],
+      "flags": {},
+      "order": 15,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 19
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveVideo"
+      },
+      "widgets_values": [
+        "video/QuantFunc_OpenH3_Regenerate_2K_IC",
+        "auto",
+        "auto"
+      ],
+      "widgets_values_named": {
+        "filename_prefix": "video/QuantFunc_OpenH3_Regenerate_2K_IC",
+        "format": "auto",
+        "codec": "auto"
+      }
+    }
+  ],
+  "links": [
+    [1, 2, 0, 3, 0, "MODEL"],
+    [2, 3, 0, 9, 0, "MODEL"],
+    [3, 3, 0, 11, 0, "MODEL"],
+    [4, 4, 0, 7, 0, "CLIP"],
+    [5, 5, 0, 7, 1, "VAE"],
+    [6, 5, 0, 13, 1, "VAE"],
+    [7, 6, 0, 14, 1, "VAE"],
+    [8, 7, 0, 9, 1, "CONDITIONING"],
+    [9, 7, 0, 13, 2, "CONDITIONING"],
+    [10, 7, 1, 12, 4, "LATENT"],
+    [11, 8, 0, 12, 0, "NOISE"],
+    [12, 9, 0, 12, 1, "GUIDER"],
+    [13, 10, 0, 12, 2, "SAMPLER"],
+    [14, 11, 0, 12, 3, "SIGMAS"],
+    [15, 12, 0, 13, 3, "LATENT"],
+    [16, 13, 0, 14, 0, "LATENT"],
+    [17, 13, 1, 15, 0, "IMAGE"],
+    [18, 14, 0, 15, 1, "AUDIO"],
+    [19, 15, 0, 16, 0, "VIDEO"],
+    [20, 3, 0, 13, 0, "MODEL"]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.75,
+      "offset": [0, 0]
+    }
+  },
+  "version": 0.4
+}

@@ -48,5 +48,6 @@ bin/*/.*_lock
 # Local editor / code-intel tooling
 .cursor/
 .codegraph/
+.serena/
 .codegraph-init.log
 .codegraph-init.lock

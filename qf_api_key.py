@@ -24,7 +24,9 @@ import inspect
 import json
 import os
 import re
+import sys
 import tempfile
+from urllib.parse import urlsplit
 
 # QuantFunc API keys follow the format "qf_" + 64 lowercase hex digits (32 random bytes).
 # Any other shape is treated as a typo and refused locally, never sent.
@@ -216,3 +218,363 @@ def register_route(routes, keyfile):
 
     routes.get("/quantfunc/api_key")(get_key)
     routes.post("/quantfunc/api_key")(post_key)
+
+
+_DEFAULT_UPGRADE_URL = "https://www.quantfunc.com/#pricing"
+_DEFAULT_ACCOUNT_URL = "https://www.quantfunc.com/account"
+_DEFAULT_INSTALL_URL = "https://www.quantfunc.com/install"
+_DEFAULT_BILLING_URL = "https://www.quantfunc.com/account?tab=billing"
+_GUIDANCE_URL_MAX_LEN = 256
+_ALLOWED_GUIDANCE_HOSTS = frozenset(("www.quantfunc.com", "quantfunc.com"))
+_GUIDANCE_URL_SUFFIX_RE = re.compile(r"^/[A-Za-z0-9._~/?#=&-]*$")
+_GUIDANCE_PREFIX_RE = re.compile(
+    r"^\[QF_GUIDANCE:([A-Z0-9_]{1,64})\]\s*(.*?)\s*\(pricing:\s*(\S+)\s*\|\s*account:\s*(\S+)\)\s*$"
+)
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_API_KEY_ANY_RE = re.compile(r"qf_[0-9a-fA-F]{8,}")
+
+_GUIDANCE_CODE_DEFAULTS = {
+    "TRIAL_EXPIRED_SUBSCRIBE_REQUIRED": {
+        "http_status": 403,
+        "requires_api_key": True,
+        "action": "subscribe_and_set_api_key",
+        "upgrade_url": _DEFAULT_UPGRADE_URL,
+        "account_url": _DEFAULT_ACCOUNT_URL,
+    },
+    "API_KEY_REQUIRED": {
+        "http_status": 401,
+        "requires_api_key": True,
+        "action": "set_api_key",
+        "upgrade_url": _DEFAULT_UPGRADE_URL,
+        "account_url": _DEFAULT_ACCOUNT_URL,
+    },
+    "INVALID_API_KEY": {
+        "http_status": 401,
+        "requires_api_key": True,
+        "action": "check_api_key",
+        "upgrade_url": _DEFAULT_UPGRADE_URL,
+        "account_url": _DEFAULT_ACCOUNT_URL,
+    },
+    "SUBSCRIPTION_REQUIRED": {
+        "http_status": 403,
+        "requires_api_key": False,
+        "action": "subscribe",
+        "upgrade_url": _DEFAULT_UPGRADE_URL,
+        "account_url": _DEFAULT_ACCOUNT_URL,
+    },
+    "SUBSCRIPTION_PAST_DUE": {
+        "http_status": 403,
+        "requires_api_key": False,
+        "action": "update_payment_method",
+        "upgrade_url": _DEFAULT_UPGRADE_URL,
+        "account_url": _DEFAULT_BILLING_URL,
+    },
+    "MACHINE_LIMIT_REACHED": {
+        "http_status": 409,
+        "requires_api_key": False,
+        "action": "unbind_or_upgrade",
+        "upgrade_url": _DEFAULT_UPGRADE_URL,
+        "account_url": _DEFAULT_ACCOUNT_URL,
+    },
+    "UPGRADE_REQUIRED": {
+        "http_status": 426,
+        "requires_api_key": False,
+        "action": "upgrade_client",
+        "upgrade_url": _DEFAULT_INSTALL_URL,
+        "account_url": _DEFAULT_ACCOUNT_URL,
+    },
+    "PRO_CARD_NOT_ALLOWED": {
+        "http_status": 403,
+        "requires_api_key": False,
+        "action": "upgrade",
+        "upgrade_url": _DEFAULT_UPGRADE_URL,
+        "account_url": _DEFAULT_ACCOUNT_URL,
+    },
+    "GPU_COUNT_LIMIT_EXCEEDED": {
+        "http_status": 403,
+        "requires_api_key": False,
+        "action": "upgrade",
+        "upgrade_url": _DEFAULT_UPGRADE_URL,
+        "account_url": _DEFAULT_ACCOUNT_URL,
+    },
+    "BINDING_OFFLINE_LOCKED": {
+        "http_status": 409,
+        "requires_api_key": False,
+        "action": "manage_devices",
+        "upgrade_url": _DEFAULT_UPGRADE_URL,
+        "account_url": _DEFAULT_ACCOUNT_URL,
+    },
+    "K_SM120_USE_NVFP4": {
+        "http_status": 400,
+        "requires_api_key": False,
+        "action": "use_nvfp4",
+        "upgrade_url": _DEFAULT_INSTALL_URL,
+        "account_url": _DEFAULT_ACCOUNT_URL,
+    },
+}
+
+
+def plan_tiers():
+    """Return QuantFunc Plan A tier specification (weighted GPU seats, 4-SM consumer & workstation tiers)."""
+    return {
+        "free": {
+            "price_usd_mo": 0,
+            "seats": 0,
+            "non_int4_offline": True,
+            "int4_trial_days": 7,
+            "excluded_families": ("ideogram46", "fibo2", "qwenimage21", "flux2_dev", "flux2_klein_9b"),
+        },
+        "vip": {
+            "price_usd_mo": 12,
+            "price_usd_yr": 120,
+            "seats": 1,
+            "max_gpus_per_machine": 2,
+            "allow_pro_cards": False,
+            "plan_code": "pc-vip",
+            "uid_only": True,
+        },
+        "studio": {
+            "price_usd_mo": 69,
+            "price_usd_yr": 690,
+            "seats": 6,
+            "max_gpus_per_machine": 4,
+            "allow_pro_cards": True,
+            "plan_code": "pc-studio",
+            "uid_only": True,
+        },
+        "team": {
+            "price_usd_mo": 219,
+            "price_usd_yr": 2190,
+            "seats": 20,
+            "max_gpus_per_machine": 8,
+            "allow_pro_cards": True,
+            "plan_code": "pc-team",
+            "uid_only": True,
+        },
+    }
+
+
+def is_allowed_guidance_url(url):
+    """Strict safe-charset URL allowlist for official QuantFunc pricing/account links."""
+    if not isinstance(url, str) or not (1 <= len(url) <= _GUIDANCE_URL_MAX_LEN):
+        return False
+    if not url.startswith("https://"):
+        return False
+    rest = url[len("https://"):]
+    cut = len(rest)
+    for sep in ("/", "?", "#"):
+        idx = rest.find(sep)
+        if idx != -1 and idx < cut:
+            cut = idx
+    authority = rest[:cut]
+    suffix = rest[cut:]
+    if authority not in _ALLOWED_GUIDANCE_HOSTS:
+        return False
+    if suffix:
+        if _GUIDANCE_URL_SUFFIX_RE.fullmatch(suffix) is None:
+            return False
+        if suffix.count("?") > 1 or suffix.count("#") > 1:
+            return False
+        if "?" in suffix and "#" in suffix and suffix.index("?") > suffix.index("#"):
+            return False
+        path_only = suffix.split("#", 1)[0].split("?", 1)[0]
+        if ".." in path_only.split("/"):
+            return False
+    parsed = urlsplit(url)
+    return parsed.scheme == "https" and parsed.netloc in _ALLOWED_GUIDANCE_HOSTS
+
+
+def sanitize_guidance_url(url, default=_DEFAULT_ACCOUNT_URL):
+    """Return `url` when strictly allowlisted, else safe fallback QuantFunc URL."""
+    if is_allowed_guidance_url(url):
+        return url
+    return default if is_allowed_guidance_url(default) else _DEFAULT_ACCOUNT_URL
+
+
+def redact_api_keys(text):
+    """Strip ANSI/control characters and redact QuantFunc API keys (`qf_...`)."""
+    if text is None:
+        return ""
+    cleaned = _ANSI_ESCAPE_RE.sub("", str(text))
+    cleaned = _CTRL_CHARS_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"[\r\n\t]+", " ", cleaned)
+    return _API_KEY_ANY_RE.sub("qf_***", cleaned)
+
+
+def parse_auth_guidance(detail):
+    """Parse head-anchored `[QF_GUIDANCE:<CODE>]` structured payload from native error text."""
+    raw = str(detail or "").rstrip()
+    m = _GUIDANCE_PREFIX_RE.match(raw)
+    if m is None:
+        return None
+    code = m.group(1)
+    msg = re.sub(r"\[QF_GUIDANCE:[^\]]*\]", "", redact_api_keys(m.group(2)))
+    msg = re.sub(r"\s{2,}", " ", msg).strip()
+    meta = _GUIDANCE_CODE_DEFAULTS.get(code)
+    if meta is None:
+        def_up = _DEFAULT_UPGRADE_URL
+        def_acc = _DEFAULT_ACCOUNT_URL
+        known = False
+        http_status = 0
+        requires_api_key = False
+        action = ""
+    else:
+        def_up = meta["upgrade_url"]
+        def_acc = meta["account_url"]
+        known = True
+        http_status = meta["http_status"]
+        requires_api_key = meta["requires_api_key"]
+        action = meta["action"]
+    out = {
+        "error_code": code,
+        "known_code": known,
+        "http_status": http_status,
+        "requires_api_key": requires_api_key,
+        "action": action,
+        "message": msg,
+        "upgrade_url": sanitize_guidance_url(m.group(3), default=def_up),
+        "account_url": sanitize_guidance_url(m.group(4), default=def_acc),
+    }
+    used_m = re.search(r'"?slots_used"?\s*[:=]\s*(\d+)', msg)
+    lim_m = re.search(r'"?slots_limit"?\s*[:=]\s*(\d+)', msg)
+    if not (used_m and lim_m):
+        pair_m = re.search(r"\b(\d+)/(\d+)\s+(?:seats?|devices?)\b", msg)
+        if pair_m:
+            out["slots_used"] = int(pair_m.group(1))
+            out["slots_limit"] = int(pair_m.group(2))
+    else:
+        out["slots_used"] = int(used_m.group(1))
+        out["slots_limit"] = int(lim_m.group(1))
+    ended_m = re.search(r'"?trial_ended_at"?\s*[:=]\s*([^\s,;\)]+)', msg)
+    if ended_m:
+        out["trial_ended_at"] = ended_m.group(1)
+    return out
+
+
+def emit_auth_guidance(guidance):
+    """Best-effort publish structured auth guidance over ComfyUI PromptServer WebSocket."""
+    if not isinstance(guidance, dict):
+        return False
+    srv_mod = sys.modules.get("server")
+    ps = getattr(srv_mod, "PromptServer", None) if srv_mod is not None else None
+    srv = getattr(ps, "instance", None) if ps is not None else None
+    send_sync = getattr(srv, "send_sync", None) if srv is not None else None
+    if not callable(send_sync):
+        return False
+    code = str(guidance.get("error_code") or "")
+    meta = _GUIDANCE_CODE_DEFAULTS.get(code)
+    payload = dict(guidance)
+    payload["upgrade_url"] = sanitize_guidance_url(
+        payload.get("upgrade_url"),
+        default=meta["upgrade_url"] if meta else _DEFAULT_UPGRADE_URL,
+    )
+    payload["account_url"] = sanitize_guidance_url(
+        payload.get("account_url"),
+        default=meta["account_url"] if meta else _DEFAULT_ACCOUNT_URL,
+    )
+    if payload.get("message") is not None:
+        payload["message"] = redact_api_keys(str(payload["message"]))
+    try:
+        send_sync("quantfunc.auth_guidance", payload)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def format_license_auth_error(detail, *, keyfile_hint="bin/linux/config.json", emit_event=False):
+    """Format actionable license/auth guidance without exposing internal details."""
+    parsed = parse_auth_guidance(detail)
+    if parsed is not None:
+        if emit_event:
+            emit_auth_guidance(parsed)
+        return (
+            f"[QF_GUIDANCE:{parsed['error_code']}] {parsed['message']} "
+            f"(pricing: {parsed['upgrade_url']} | account: {parsed['account_url']})"
+        )
+
+    msg = redact_api_keys(detail)
+    low = msg.lower()
+    if "426" in msg or "UPGRADE_REQUIRED" in msg or "KM_UPGRADE_REQUIRED" in msg:
+        out = (
+            "QuantFunc plugin/engine upgrade required (HTTP 426 UPGRADE_REQUIRED): "
+            f"run `python update.py` to update to the latest version ({msg})."
+        )
+        if emit_event:
+            meta = _GUIDANCE_CODE_DEFAULTS["UPGRADE_REQUIRED"]
+            emit_auth_guidance({
+                "error_code": "UPGRADE_REQUIRED",
+                "known_code": True,
+                "http_status": meta["http_status"],
+                "requires_api_key": meta["requires_api_key"],
+                "action": meta["action"],
+                "message": out,
+                "upgrade_url": meta["upgrade_url"],
+                "account_url": meta["account_url"],
+            })
+        return out
+    if "409" in msg or "MACHINE_LIMIT_REACHED" in msg or "slots_used" in low:
+        used_m = re.search(r'"?slots_used"?\s*[:=]\s*(\d+)', msg)
+        lim_m = re.search(r'"?slots_limit"?\s*[:=]\s*(\d+)', msg)
+        slot_txt = (
+            f" ({used_m.group(1)}/{lim_m.group(1)} seats used)"
+            if (used_m and lim_m)
+            else " (account seat quota reached; quotas: Personal 1 seat / <=2 consumer GPUs, Studio 6 seats / <=4 GPUs, Team 20 seats / <=8 GPUs)"
+        )
+        out = (
+            f"QuantFunc seat quota reached{slot_txt}: weighted GPU seats follow your QuantFunc account. "
+            f"Release an unused machine seat or upgrade your plan at {_DEFAULT_ACCOUNT_URL} / {_DEFAULT_UPGRADE_URL} ({msg})."
+        )
+        if emit_event:
+            meta = _GUIDANCE_CODE_DEFAULTS["MACHINE_LIMIT_REACHED"]
+            ev = {
+                "error_code": "MACHINE_LIMIT_REACHED",
+                "known_code": True,
+                "http_status": meta["http_status"],
+                "requires_api_key": meta["requires_api_key"],
+                "action": meta["action"],
+                "message": out,
+                "upgrade_url": meta["upgrade_url"],
+                "account_url": meta["account_url"],
+            }
+            if used_m and lim_m:
+                ev["slots_used"] = int(used_m.group(1))
+                ev["slots_limit"] = int(lim_m.group(1))
+            emit_auth_guidance(ev)
+        return out
+    if "LIC_" in msg or "license" in low or "QF_ERR_AUTH" in msg:
+        out = (
+            f"QuantFunc license check failed: manage your subscription at {_DEFAULT_ACCOUNT_URL}, "
+            f"or enter an API key (qf_...) in the loader's api_key field / QUANTFUNC_API_KEY / {keyfile_hint}. "
+            f"Official formats and community-standard 4-bit weights stay free and offline on single-GPU ({msg})."
+        )
+        if emit_event:
+            meta = _GUIDANCE_CODE_DEFAULTS["API_KEY_REQUIRED"]
+            emit_auth_guidance({
+                "error_code": "API_KEY_REQUIRED",
+                "known_code": True,
+                "http_status": meta["http_status"],
+                "requires_api_key": meta["requires_api_key"],
+                "action": meta["action"],
+                "message": out,
+                "upgrade_url": meta["upgrade_url"],
+                "account_url": meta["account_url"],
+            })
+        return out
+    out = (
+        f"QuantFunc API key or subscription check failed: enter a valid key (qf_...) in the loader's api_key "
+        f"field, set QUANTFUNC_API_KEY, update {keyfile_hint}, or manage your account at {_DEFAULT_ACCOUNT_URL} ({msg})."
+    )
+    if emit_event:
+        meta = _GUIDANCE_CODE_DEFAULTS["API_KEY_REQUIRED"]
+        emit_auth_guidance({
+            "error_code": "API_KEY_REQUIRED",
+            "known_code": True,
+            "http_status": meta["http_status"],
+            "requires_api_key": meta["requires_api_key"],
+            "action": meta["action"],
+            "message": out,
+            "upgrade_url": meta["upgrade_url"],
+            "account_url": meta["account_url"],
+        })
+    return out

@@ -97,8 +97,13 @@ def listed_files_selftest():
 
 def shipped_files(root=_PLUGIN):
     try:
-        out = subprocess.run(["git", "-C", root, "ls-files", "-z"], capture_output=True, check=True, timeout=60).stdout
-        files = [f for f in out.decode("utf-8", "replace").split("\0") if f]
+        out = subprocess.run(
+            ["git", "-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            capture_output=True,
+            check=True,
+            timeout=60,
+        ).stdout
+        files = [f for f in out.decode("utf-8", "replace").split("\0") if f and os.path.isfile(os.path.join(root, f))]
     except (OSError, subprocess.SubprocessError):
         files = [os.path.relpath(os.path.join(r, f), root) for r, _d, fs in os.walk(root)
                  if ".git" not in os.path.relpath(r, root).split(os.sep) for f in fs]

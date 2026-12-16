@@ -1,0 +1,306 @@
+{
+  "id": "qf-vsr-seedvr2-4k-v1",
+  "revision": 0,
+  "last_node_id": 7,
+  "last_link_id": 8,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [40, 40],
+      "size": [480, 720],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {},
+      "widgets_values": [
+        "### QuantFunc SeedVR2 4K Video & Image Upscaler\n\n#### Usage (English)\n1. Select a SeedVR2 3B or 7B transformer checkpoint (`dit_name`) and matching causal 3D VAE (`vae_name`) in **QuantFunc SeedVR2 Loader**.\n2. Keep `attention_backend` at `int8` for maximum speedup or switch to `fp16` for native FP16.\n3. Connect any video via `LoadVideo` -> `GetVideoComponents` (or single RGBA/RGB `LoadImage`) into **QuantFunc SeedVR2 Upscale**.\n4. Set `target_resolution` (e.g. `2160` for 4K) and adjust `tile_size` / `tile_overlap` for long high-resolution clips. Audio passes through losslessly.\n\n#### Best Quality Tips (English)\n- Keep `color_correction` on `lab` (`fidelity_blend` ~ `0.85`) to anchor color fidelity after spatial tile blending.\n- Use `batch_size` = `5` (or `4n+1` multiples such as `9` or `13`) for smooth temporal coherence on video; single-frame images run automatically at `F=1`.\n- Optionally connect **QuantFunc Multi-GPU Config** (`auto` or `stage_split`) to `parallel_config` when running across multiple matched GPUs.\n\n---\n\n#### 用法说明（中文）\n1. 在 **QuantFunc SeedVR2 Loader** 中选择 SeedVR2 3B 或 7B 权重（`dit_name`）与配套因果 3D VAE（`vae_name`）。\n2. 建议将 `attention_backend` 保持为 `int8` 以获得最佳加速比，或切换至 `fp16` 原生精度。\n3. 通过 `LoadVideo` -> `GetVideoComponents` 接入视频（也可直接接入单张 RGBA/RGB 图像）并连接至 **QuantFunc SeedVR2 Upscale**，音轨将无损透传。\n4. 设置目标分辨率 `target_resolution`（如 `2160` 对应 4K），必要时调节 `tile_size` 与 `tile_overlap` 控制显存占用。\n\n#### 实现最佳画质建议（中文）\n- 保持 `color_correction` 为 `lab`（`fidelity_blend` 约 `0.85`），在分块羽化拼合后执行整帧色彩校准，消除接缝色偏。\n- 视频模式推荐 `batch_size` 使用 `5`、`9`、`13`（满足 `4n+1` 批大小）以保证时序稳定；单张图像会自动以 `F=1` 图像模式执行。\n- 多卡环境可将 **QuantFunc Multi-GPU Config**（`auto` 或 `stage_split`）纯连线接入 `parallel_config` 端口。"
+      ],
+      "widgets_values_named": {
+        "text": "### QuantFunc SeedVR2 4K Video & Image Upscaler\n\n#### Usage (English)\n1. Select a SeedVR2 3B or 7B transformer checkpoint (`dit_name`) and matching causal 3D VAE (`vae_name`) in **QuantFunc SeedVR2 Loader**.\n2. Keep `attention_backend` at `int8` for maximum speedup or switch to `fp16` for native FP16.\n3. Connect any video via `LoadVideo` -> `GetVideoComponents` (or single RGBA/RGB `LoadImage`) into **QuantFunc SeedVR2 Upscale**.\n4. Set `target_resolution` (e.g. `2160` for 4K) and adjust `tile_size` / `tile_overlap` for long high-resolution clips. Audio passes through losslessly.\n\n#### Best Quality Tips (English)\n- Keep `color_correction` on `lab` (`fidelity_blend` ~ `0.85`) to anchor color fidelity after spatial tile blending.\n- Use `batch_size` = `5` (or `4n+1` multiples such as `9` or `13`) for smooth temporal coherence on video; single-frame images run automatically at `F=1`.\n- Optionally connect **QuantFunc Multi-GPU Config** (`auto` or `stage_split`) to `parallel_config` when running across multiple matched GPUs.\n\n---\n\n#### 用法说明（中文）\n1. 在 **QuantFunc SeedVR2 Loader** 中选择 SeedVR2 3B 或 7B 权重（`dit_name`）与配套因果 3D VAE（`vae_name`）。\n2. 建议将 `attention_backend` 保持为 `int8` 以获得最佳加速比，或切换至 `fp16` 原生精度。\n3. 通过 `LoadVideo` -> `GetVideoComponents` 接入视频（也可直接接入单张 RGBA/RGB 图像）并连接至 **QuantFunc SeedVR2 Upscale**，音轨将无损透传。\n4. 设置目标分辨率 `target_resolution`（如 `2160` 对应 4K），必要时调节 `tile_size` 与 `tile_overlap` 控制显存占用。\n\n#### 实现最佳画质建议（中文）\n- 保持 `color_correction` 为 `lab`（`fidelity_blend` 约 `0.85`），在分块羽化拼合后执行整帧色彩校准，消除接缝色偏。\n- 视频模式推荐 `batch_size` 使用 `5`、`9`、`13`（满足 `4n+1` 批大小）以保证时序稳定；单张图像会自动以 `F=1` 图像模式执行。\n- 多卡环境可将 **QuantFunc Multi-GPU Config**（`auto` 或 `stage_split`）纯连线接入 `parallel_config` 端口。"
+      }
+    },
+    {
+      "id": 2,
+      "type": "LoadVideo",
+      "pos": [560, 40],
+      "size": [320, 320],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [1],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadVideo"
+      },
+      "widgets_values": [
+        "example_input.mp4",
+        "image"
+      ],
+      "widgets_values_named": {
+        "file": "example_input.mp4",
+        "upload": "image"
+      }
+    },
+    {
+      "id": 3,
+      "type": "GetVideoComponents",
+      "pos": [560, 400],
+      "size": [280, 120],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 1
+        }
+      ],
+      "outputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "links": [2],
+          "slot_index": 0
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "links": [3],
+          "slot_index": 1
+        },
+        {
+          "name": "fps",
+          "type": "FLOAT",
+          "links": [4],
+          "slot_index": 2
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "GetVideoComponents"
+      }
+    },
+    {
+      "id": 4,
+      "type": "QuantFuncSeedVR2Loader",
+      "pos": [560, 560],
+      "size": [400, 260],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "parallel_config",
+          "shape": 7,
+          "type": "QF_PARALLEL_CONFIG",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "seedvr2_pipe",
+          "type": "QF_SEEDVR2_PIPE",
+          "links": [5],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "QuantFuncSeedVR2Loader"
+      },
+      "widgets_values": [
+        "seedvr2_ema_3b.safetensors",
+        "seedvr2_ema_vae.safetensors",
+        "auto",
+        "int8",
+        "auto",
+        0
+      ],
+      "widgets_values_named": {
+        "dit_name": "seedvr2_ema_3b.safetensors",
+        "vae_name": "seedvr2_ema_vae.safetensors",
+        "variant": "auto",
+        "attention_backend": "int8",
+        "offload_mode": "auto",
+        "vram_budget_mb": 0
+      }
+    },
+    {
+      "id": 5,
+      "type": "QuantFuncSeedVR2Upscale",
+      "pos": [1020, 240],
+      "size": [400, 320],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "seedvr2_pipe",
+          "type": "QF_SEEDVR2_PIPE",
+          "link": 5
+        },
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 2
+        },
+        {
+          "name": "audio",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": 3
+        },
+        {
+          "name": "parallel_config",
+          "shape": 7,
+          "type": "QF_PARALLEL_CONFIG",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "links": [6],
+          "slot_index": 0
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "links": [7],
+          "slot_index": 1
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "QuantFuncSeedVR2Upscale"
+      },
+      "widgets_values": [
+        2160,
+        5,
+        42,
+        "randomize",
+        1.0,
+        "lab",
+        0.85,
+        1024,
+        64
+      ],
+      "widgets_values_named": {
+        "target_resolution": 2160,
+        "batch_size": 5,
+        "seed": 42,
+        "control_after_generate": "randomize",
+        "noise_scale": 1.0,
+        "color_correction": "lab",
+        "fidelity_blend": 0.85,
+        "tile_size": 1024,
+        "tile_overlap": 64
+      }
+    },
+    {
+      "id": 6,
+      "type": "CreateVideo",
+      "pos": [1480, 240],
+      "size": [280, 140],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 6
+        },
+        {
+          "name": "fps",
+          "type": "FLOAT",
+          "widget": {
+            "name": "fps"
+          },
+          "link": 4
+        },
+        {
+          "name": "audio",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": 7
+        }
+      ],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [8],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CreateVideo"
+      },
+      "widgets_values": [
+        24
+      ],
+      "widgets_values_named": {
+        "fps": 24
+      }
+    },
+    {
+      "id": 7,
+      "type": "SaveVideo",
+      "pos": [1800, 240],
+      "size": [360, 420],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 8
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveVideo"
+      },
+      "widgets_values": [
+        "video/QuantFunc_Upscale_SeedVR2_4K",
+        "auto",
+        "auto"
+      ],
+      "widgets_values_named": {
+        "filename_prefix": "video/QuantFunc_Upscale_SeedVR2_4K",
+        "format": "auto",
+        "codec": "auto"
+      }
+    }
+  ],
+  "links": [
+    [1, 2, 0, 3, 0, "VIDEO"],
+    [2, 3, 0, 5, 1, "IMAGE"],
+    [3, 3, 1, 5, 2, "AUDIO"],
+    [4, 3, 2, 6, 1, "FLOAT"],
+    [5, 4, 0, 5, 0, "QF_SEEDVR2_PIPE"],
+    [6, 5, 0, 6, 0, "IMAGE"],
+    [7, 5, 1, 6, 2, "AUDIO"],
+    [8, 6, 0, 7, 0, "VIDEO"]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.9,
+      "offset": [0, 0]
+    }
+  },
+  "version": 0.4
+}

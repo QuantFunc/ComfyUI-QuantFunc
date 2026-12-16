@@ -213,8 +213,8 @@ def _pe_arms():
 def _wiring_ok():
     """(B) Prove load_lib() calls the guard BEFORE ctypes.CDLL."""
     calls = []
-    o_assert, o_cdll, o_resolve, o_bind, o_lib = (qfe.assert_toolchain_compatible, qfe.ctypes.CDLL,
-                                                  qfe.resolve_so_path, qfe._bind, qfe._LIB)
+    o_assert, o_cdll, o_resolve, o_bind = (qfe.assert_toolchain_compatible, qfe.ctypes.CDLL,
+                                           qfe.resolve_so_path, qfe._bind)
     qfe._LIB = None
     qfe.resolve_so_path = lambda: "/fake/libquantfunc.so"
     qfe.assert_toolchain_compatible = lambda _p: calls.append("guard")

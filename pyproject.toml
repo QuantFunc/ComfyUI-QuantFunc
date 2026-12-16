@@ -1,0 +1,18 @@
+[project]
+name = "comfyui-quantfunc"
+description = "Native CUDA inference acceleration for 13 diffusion video and image model families in ComfyUI."
+version = "0.0.22"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.urls]
+Homepage = "https://www.quantfunc.com/"
+Documentation = "https://www.quantfunc.com/docs/comfyui"
+Repository = "https://github.com/QuantFunc/ComfyUI-QuantFunc"
+Issues = "https://github.com/QuantFunc/ComfyUI-QuantFunc/issues"
+
+[tool.comfy]
+PublisherId = "quantfunc"
+DisplayName = "ComfyUI-QuantFunc"
+Icon = "https://raw.githubusercontent.com/QuantFunc/ComfyUI-QuantFunc/main/assets/logo.webp"

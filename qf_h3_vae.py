@@ -52,6 +52,14 @@ try:
 except Exception:  # noqa: BLE001
     _folder_paths = None
 
+try:
+    from . import qf_multigpu as _qfmg
+except Exception:  # noqa: BLE001
+    try:
+        import qf_multigpu as _qfmg
+    except Exception:  # noqa: BLE001
+        _qfmg = None
+
 
 # Policy and trust-boundary constants (registered in tests/no_hardcoded_values_test.py::ALLOWED).
 _MAX_SAFETENSORS_HEADER_BYTES = 64 * 1024 * 1024
@@ -2686,10 +2694,10 @@ def _encode_video_or_tiled(module, x, *, device=None, tile_x=None, tile_y=None, 
         return _stitch_2d_tile_grid(
             rows,
             [p // module.vae_ratio for p in yi],
-            [l // module.vae_ratio for l in yl],
+            [ln // module.vae_ratio for ln in yl],
             [o // module.vae_ratio for o in yo],
             [p // module.vae_ratio for p in xi],
-            [l // module.vae_ratio for l in xl],
+            [ln // module.vae_ratio for ln in xl],
             [o // module.vae_ratio for o in xo],
             h_px // module.vae_ratio,
             w_px // module.vae_ratio,
@@ -3022,10 +3030,10 @@ class _QuantFuncSolVideoVAE(nn.Module):
                 row.append(tile_raw)
             tiles_2d.append(row)
         y_idx_px = [s * self.vae_ratio for s in y_starts]
-        y_len_px = [l * self.vae_ratio for l in y_lens]
+        y_len_px = [ln * self.vae_ratio for ln in y_lens]
         y_ov_px = [o * self.vae_ratio for o in y_ovs]
         x_idx_px = [s * self.vae_ratio for s in x_starts]
-        x_len_px = [l * self.vae_ratio for l in x_lens]
+        x_len_px = [ln * self.vae_ratio for ln in x_lens]
         x_ov_px = [o * self.vae_ratio for o in x_ovs]
         return _stitch_2d_tile_grid(
             tiles_2d, y_idx_px, y_len_px, y_ov_px, x_idx_px, x_len_px, x_ov_px,
@@ -4033,6 +4041,8 @@ def _get_comfy_vae_classes():
         class _QuantFuncH3ComfyVAE(csd.VAE):
             """ComfyUI comfy.sd.VAE wrapper around lightweight, standard, or native H3 VAE modules."""
 
+            _qf_supports_rank_local = True
+
             def __init__(self, first_stage_model, *, device, vae_dtype):
                 self.first_stage_model = first_stage_model.eval()
                 defaults = _minimax_h3_defaults()
@@ -4176,6 +4186,70 @@ def _get_comfy_vae_classes():
                     out = out.to(device=self.output_device, dtype=target_dt)
                 return self.process_output(out)
 
+            def decode_rank_local(self, samples_in, *, parallel_rank_pin=0, device_id=None, vae_options=None):
+                self.throw_exception_if_invalid()
+                if self.latent_dim == 2 and samples_in.ndim == 5:
+                    samples_in = samples_in[:, :, 0]
+                pin = int(parallel_rank_pin)
+                fsm = self.first_stage_model
+                if not getattr(fsm, "_qf_is_native_vae", False):
+                    lock = getattr(fsm, "_backend_lock", None)
+                    if lock is not None:
+                        with lock:
+                            return super().decode(samples_in, vae_options=vae_options or {})
+                    return super().decode(samples_in, vae_options=vae_options or {})
+                eff_dev_id = fsm._pin_device_id(pin) if device_id is None else int(device_id)
+                rank_dev = torch.device("cuda", eff_dev_id) if self.device.type == "cuda" else self.device
+                z_in = samples_in.to(dtype=self.vae_dtype) if samples_in.dtype != self.vae_dtype else samples_in
+                if fsm._ensure_native_handle_or_fallback(rank_dev):
+                    fsm._reclaim_vram_for_op(
+                        z_in.shape, tensor_device=rank_dev, is_encode=False, dtype=z_in.dtype, parallel_rank_pin=pin
+                    )
+                    out = fsm.decode(z_in, parallel_rank_pin=pin)
+                else:
+                    with fsm._backend_lock:
+                        out = fsm.decode(z_in)
+                out = out.to(device=self.output_device, dtype=self.vae_output_dtype())
+                self.process_output(out)
+                return out.movedim(1, -1)
+
+            def decode(self, samples_in, vae_options=None, *, parallel_rank_pin=None):
+                if parallel_rank_pin is None:
+                    return super().decode(samples_in, vae_options=vae_options or {})
+                return self.decode_rank_local(
+                    samples_in, parallel_rank_pin=parallel_rank_pin, vae_options=vae_options
+                )
+
+            def encode_rank_local(self, pixel_samples, *, parallel_rank_pin=0, device_id=None):
+                self.throw_exception_if_invalid()
+                pin = int(parallel_rank_pin)
+                fsm = self.first_stage_model
+                if not getattr(fsm, "_qf_is_native_vae", False):
+                    lock = getattr(fsm, "_backend_lock", None)
+                    if lock is not None:
+                        with lock:
+                            return super().encode(pixel_samples)
+                    return super().encode(pixel_samples)
+                cropped = self.vae_encode_crop_pixels(pixel_samples).movedim(-1, 1)
+                if self.latent_dim == 3 and cropped.ndim < 5:
+                    if not self.not_video:
+                        cropped = cropped.movedim(1, 0).unsqueeze(0)
+                    else:
+                        cropped = cropped.unsqueeze(2)
+                pixels_in = self.process_input(cropped).to(dtype=self.vae_dtype)
+                eff_dev_id = fsm._pin_device_id(pin) if device_id is None else int(device_id)
+                rank_dev = torch.device("cuda", eff_dev_id) if self.device.type == "cuda" else self.device
+                out = fsm.encode(pixels_in, device=rank_dev, parallel_rank_pin=pin)
+                out = out.to(device=self.output_device, dtype=self.vae_output_dtype())
+                if self.format_encoded is not None:
+                    out = self.format_encoded(out)
+                return out
+
+            def encode(self, pixel_samples, *, parallel_rank_pin=None):
+                if parallel_rank_pin is None:
+                    return super().encode(pixel_samples)
+                return self.encode_rank_local(pixel_samples, parallel_rank_pin=parallel_rank_pin)
+
         _COMFY_CLASSES_CACHE = (_QuantFunc36LVideoVAE, _QuantFuncH3ComfyVAE)
         return _COMFY_CLASSES_CACHE
 
@@ -4309,19 +4383,30 @@ def _vae_create_lock_for(ckey):
         return lock
 
 
-def _estimate_vae_vram_cached(lib, weights_path, device_id, create_cfg):
-    if qfe is None or not qfe.has_native_vae_api(lib):
-        return qfe.ColdNeed(None, None) if qfe is not None else None
+def _estimate_vae_vram_cached(lib, weights_path, device_id, create_cfg, *, is_audio=False):
+    if qfe is None:
+        return None
+    if is_audio:
+        if not qfe.has_native_audio_api(lib):
+            return qfe.ColdNeed(None, None)
+    elif not qfe.has_native_vae_api(lib):
+        return qfe.ColdNeed(None, None)
     key = _vae_estimate_cache_key(lib, weights_path, device_id, create_cfg)
     if key is not None and _VAE_ESTIMATE_CACHE is not None:
         hit = _VAE_ESTIMATE_CACHE.get(key, lib=lib)
         if hit is not None:
             return hit
-    params = qfe.make_vae_create_params(
-        weights_path=weights_path, device_id=device_id, config_json=create_cfg
-    )
     try:
-        cold = qfe.estimate_vae_vram(lib, params)
+        if is_audio:
+            params = qfe.make_audio_vae_create_params(
+                weights_path=weights_path, device_id=device_id, config_json=create_cfg
+            )
+            cold = qfe.estimate_audio_vae_vram(lib, params)
+        else:
+            params = qfe.make_vae_create_params(
+                weights_path=weights_path, device_id=device_id, config_json=create_cfg
+            )
+            cold = qfe.estimate_vae_vram(lib, params)
     except Exception as exc:  # noqa: BLE001
         cold = qfe.ColdNeed(None, str(exc))
     if key is not None and _VAE_ESTIMATE_CACHE is not None and cold is not None and cold.bytes is not None:
@@ -4417,13 +4502,16 @@ def _sweep_dead_vae_handles(keep_key=None):
         _retire_vae_handle(k, requester=None)
 
 
-def _get_or_create_vae_handle(lib, weights_path, device_id, create_cfg, consumer, *, cold_estimate=None):
+def _get_or_create_vae_handle(
+    lib, weights_path, device_id, create_cfg, consumer, *, cold_estimate=None, is_audio=False
+):
+    handle_cls = qfe.QFAudioVaeEngineHandle if is_audio else qfe.QFVaeEngineHandle
     ckey = _vae_cache_key(lib, weights_path, device_id, create_cfg)
     if ckey is None:
         start_epoch = _VAE_CACHE_STATE.shutdown_epoch
         if sys.is_finalizing():
             raise RuntimeError("QuantFunc VAE create aborted by shutdown")
-        real = qfe.QFVaeEngineHandle.create(
+        real = handle_cls.create(
             lib,
             weights_path=weights_path,
             device_id=device_id,
@@ -4454,13 +4542,15 @@ def _get_or_create_vae_handle(lib, weights_path, device_id, create_cfg, consumer
 
         _sweep_dead_vae_handles(keep_key=ckey)
         if cold_estimate is None:
-            cold_estimate = _estimate_vae_vram_cached(lib, weights_path, device_id, create_cfg)
+            cold_estimate = _estimate_vae_vram_cached(
+                lib, weights_path, device_id, create_cfg, is_audio=is_audio
+            )
 
         start_epoch = _VAE_CACHE_STATE.shutdown_epoch
         if sys.is_finalizing():
             raise RuntimeError("QuantFunc VAE create aborted by shutdown")
 
-        real = qfe.QFVaeEngineHandle.create(
+        real = handle_cls.create(
             lib,
             weights_path=weights_path,
             device_id=device_id,
@@ -4560,6 +4650,7 @@ class QFLazyVaeEngine:
         vram_budget_bytes=0,
         recipe_key=None,
         cold_fallback_bytes=0,
+        is_audio=False,
     ):
         self._lib = lib
         self._weights_path = os.fspath(weights_path)
@@ -4568,6 +4659,7 @@ class QFLazyVaeEngine:
         self.vram_budget_bytes = int(vram_budget_bytes or 0)
         self._recipe_key = recipe_key
         self._cold_fallback_bytes = int(cold_fallback_bytes or 0)
+        self._is_audio = bool(is_audio)
         self._lock = threading.RLock()
         self._real = None
         self._ckey = None
@@ -4622,7 +4714,7 @@ class QFLazyVaeEngine:
         if self._real is not None:
             return self._real.cold_vram_need_bytes()
         return _estimate_vae_vram_cached(
-            self._lib, self._weights_path, self._device_id, self._create_cfg
+            self._lib, self._weights_path, self._device_id, self._create_cfg, is_audio=self._is_audio
         )
 
     def resident_vram_bytes(self):
@@ -4653,7 +4745,7 @@ class QFLazyVaeEngine:
             if self._real is not None:
                 return self._real
             cold = _estimate_vae_vram_cached(
-                self._lib, self._weights_path, self._device_id, self._create_cfg
+                self._lib, self._weights_path, self._device_id, self._create_cfg, is_audio=self._is_audio
             )
             real, ckey = _get_or_create_vae_handle(
                 self._lib,
@@ -4662,6 +4754,7 @@ class QFLazyVaeEngine:
                 self._create_cfg,
                 self,
                 cold_estimate=cold,
+                is_audio=self._is_audio,
             )
             self._real = real
             self._ckey = ckey
@@ -4755,6 +4848,7 @@ class _QuantFuncNativeVaeModel(nn.Module):
         cold_fallback_bytes=0,
         target_device=None,
         require_native=False,
+        parallel_devices=None,
     ):
         super().__init__()
         defaults = _minimax_h3_defaults()
@@ -4765,6 +4859,7 @@ class _QuantFuncNativeVaeModel(nn.Module):
         self._qf = handle
         self._qf_cold_fallback_bytes = int(cold_fallback_bytes or 0)
         self._target_device = None if target_device is None else torch.device(target_device)
+        self._parallel_devices = tuple(int(d) for d in parallel_devices) if parallel_devices else None
         self._require_native = bool(require_native)
         self._backend_lock = threading.RLock()
         self._python_fallback = None
@@ -4859,7 +4954,19 @@ class _QuantFuncNativeVaeModel(nn.Module):
             kept.append(self._qf)
         return tuple(kept)
 
-    def _resolve_stage_cuda_device(self, tensor_device=None):
+    def _pin_device_id(self, parallel_rank_pin=None):
+        if parallel_rank_pin is not None:
+            pin = int(parallel_rank_pin)
+            if pin < 0:
+                raise ValueError(f"QuantFuncH3VAE: parallel_rank_pin must be >= 0, got {pin}")
+            if self._parallel_devices and pin < len(self._parallel_devices):
+                return int(self._parallel_devices[pin])
+            return pin
+        return int(self._qf.device_id) if self._qf is not None else 0
+
+    def _resolve_stage_cuda_device(self, tensor_device=None, *, parallel_rank_pin=None):
+        if parallel_rank_pin is not None and torch.cuda.is_available():
+            return torch.device("cuda", self._pin_device_id(parallel_rank_pin))
         if self._target_device is not None:
             return self._target_device if self._target_device.type == "cuda" else None
         if tensor_device is not None and getattr(tensor_device, "type", None) == "cuda":
@@ -4873,10 +4980,12 @@ class _QuantFuncNativeVaeModel(nn.Module):
             return torch.device("cuda", did)
         return None
 
-    def _reclaim_vram_for_op(self, shape, tensor_device=None, *, is_encode=False, dtype=None):
+    def _reclaim_vram_for_op(
+        self, shape, tensor_device=None, *, is_encode=False, dtype=None, parallel_rank_pin=None
+    ):
         if qfe is None or not callable(getattr(qfe, "reclaim_comfy_vram_for_stage", None)):
             return 0
-        cuda_dev = self._resolve_stage_cuda_device(tensor_device)
+        cuda_dev = self._resolve_stage_cuda_device(tensor_device, parallel_rank_pin=parallel_rank_pin)
         if cuda_dev is None:
             return 0
         eff_dt = self.compute_dtype if dtype is None else dtype
@@ -4988,6 +5097,7 @@ class _QuantFuncNativeVaeModel(nn.Module):
         tile_w=0,
         tile_overlap=0,
         tile_t=0,
+        parallel_rank_pin=None,
     ):
         if not isinstance(z, torch.Tensor):
             raise ValueError("QuantFuncH3VAE: latent z must be a floating-point torch.Tensor")
@@ -5014,6 +5124,7 @@ class _QuantFuncNativeVaeModel(nn.Module):
         buf_5d = output_buffer.unsqueeze(2) if is_4d else output_buffer
         out_5d_shape = tuple(buf_5d.shape)
 
+        target_dev_id = self._pin_device_id(parallel_rank_pin)
         in_qf_dt = _torch_to_qf_vae_dtype(z_5d.dtype)
         if in_qf_dt is None:
             z_in = z_5d.to(dtype=self.compute_dtype if self.compute_dtype in (torch.float16, torch.bfloat16) else torch.float32)
@@ -5022,8 +5133,8 @@ class _QuantFuncNativeVaeModel(nn.Module):
             in_qf_dt = _torch_to_qf_vae_dtype(z_in.dtype)
         else:
             z_in = z_5d
-        if z_in.device.type == "cuda" and int(z_in.device.index or 0) != self._qf.device_id:
-            z_in = z_in.to(device=torch.device("cuda", self._qf.device_id))
+        if z_in.device.type == "cuda" and int(z_in.device.index or 0) != target_dev_id:
+            z_in = z_in.to(device=torch.device("cuda", target_dev_id))
         if not z_in.is_contiguous():
             z_in = z_in.contiguous()
 
@@ -5042,7 +5153,7 @@ class _QuantFuncNativeVaeModel(nn.Module):
                 output_buffer.device.type == "cpu"
                 or (
                     output_buffer.device.type == "cuda"
-                    and int(output_buffer.device.index or 0) == self._qf.device_id
+                    and int(output_buffer.device.index or 0) == target_dev_id
                 )
             )
         )
@@ -5060,6 +5171,15 @@ class _QuantFuncNativeVaeModel(nn.Module):
         if int(z_in.shape[2]) == 1 and int(self.vae_ratio_t) != 1:
             flags |= qfe._QF_VAE_FLAG_STILL_FRAME_SINGLE
 
+        opts_bytes = (
+            json.dumps(
+                {"parallel_rank_pin": int(parallel_rank_pin)},
+                allow_nan=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            if parallel_rank_pin is not None
+            else None
+        )
         params = qfe._QFVaeDecodeParams(
             struct_size=ctypes.sizeof(qfe._QFVaeDecodeParams),
             latent_in=z_in.data_ptr(),
@@ -5078,10 +5198,16 @@ class _QuantFuncNativeVaeModel(nn.Module):
             tile_overlap=int(tile_overlap),
             tile_t=int(tile_t),
             producer_stream=_resolve_vae_producer_stream(z_in),
-            options_json=None,
+            options_json=opts_bytes,
         )
         # Keep z_in and write_buf alive across the synchronous C-API decode call.
-        self._reclaim_vram_for_op(z.shape, tensor_device=z_in.device, is_encode=False, dtype=z_in.dtype)
+        self._reclaim_vram_for_op(
+            z.shape,
+            tensor_device=z_in.device,
+            is_encode=False,
+            dtype=z_in.dtype,
+            parallel_rank_pin=parallel_rank_pin,
+        )
         with qfe.active_stage_patchers(*self._stage_keep_objects()):
             self._qf.decode(params)
         if not direct_write:
@@ -5091,23 +5217,38 @@ class _QuantFuncNativeVaeModel(nn.Module):
             output_buffer.copy_(src_out)
         return output_buffer
 
-    def decode(self, z, output_buffer=None):
+    def decode(self, z, output_buffer=None, *, parallel_rank_pin=None):
         self._validate_latent_z(z)
         out_shape = self.decode_output_shape(z.shape)
         self._validate_output_buffer(out_shape, output_buffer)
-        self._reclaim_vram_for_op(z.shape, tensor_device=z.device, is_encode=False, dtype=z.dtype)
+        self._reclaim_vram_for_op(
+            z.shape, tensor_device=z.device, is_encode=False, dtype=z.dtype, parallel_rank_pin=parallel_rank_pin
+        )
         if not self._ensure_native_handle_or_fallback(z.device):
             fb = self._python_fallback
             fb_dev = _module_device(fb)
             z_fb = z if z.device == fb_dev else z.to(device=fb_dev)
             return fb.decode(z_fb, output_buffer=output_buffer)
-        return self._decode_native(z, output_buffer=output_buffer)
+        return self._decode_native(z, output_buffer=output_buffer, parallel_rank_pin=parallel_rank_pin)
 
-    def decode_tiled(self, z, tile_x=None, tile_y=None, overlap=None, tile_t=None, overlap_t=None, output_buffer=None):
+    def decode_tiled(
+        self,
+        z,
+        tile_x=None,
+        tile_y=None,
+        overlap=None,
+        tile_t=None,
+        overlap_t=None,
+        output_buffer=None,
+        *,
+        parallel_rank_pin=None,
+    ):
         self._validate_latent_z(z)
         out_shape = self.decode_output_shape(z.shape)
         self._validate_output_buffer(out_shape, output_buffer)
-        self._reclaim_vram_for_op(z.shape, tensor_device=z.device, is_encode=False, dtype=z.dtype)
+        self._reclaim_vram_for_op(
+            z.shape, tensor_device=z.device, is_encode=False, dtype=z.dtype, parallel_rank_pin=parallel_rank_pin
+        )
         if not self._ensure_native_handle_or_fallback(z.device):
             fb = self._python_fallback
             fb_dev = _module_device(fb)
@@ -5158,6 +5299,7 @@ class _QuantFuncNativeVaeModel(nn.Module):
             tile_w=tw_lat,
             tile_overlap=ov_lat,
             tile_t=tt_lat,
+            parallel_rank_pin=parallel_rank_pin,
         )
 
     def _resolve_encode_target(self, x, device=None):
@@ -5166,7 +5308,7 @@ class _QuantFuncNativeVaeModel(nn.Module):
     def _ensure_encoder(self, target_device=None):
         return _ensure_h3_encoder(self, target_device=target_device)
 
-    def _encode_native(self, x, *, tile_h=0, tile_w=0, tile_overlap=0):
+    def _encode_native(self, x, *, tile_h=0, tile_w=0, tile_overlap=0, parallel_rank_pin=None):
         if not isinstance(x, torch.Tensor):
             raise ValueError("QuantFuncH3VAE: pixels x must be a floating-point torch.Tensor")
         if x.device.type not in ("cpu", "cuda"):
@@ -5200,6 +5342,7 @@ class _QuantFuncNativeVaeModel(nn.Module):
         if ov > 0 and ov >= edge_min:
             ov = max(0, ((edge_min - r_s) // r_s) * r_s)
 
+        target_dev_id = self._pin_device_id(parallel_rank_pin)
         in_qf_dt = _torch_to_qf_vae_dtype(x_5d.dtype)
         if in_qf_dt is None:
             x_in = x_5d.to(dtype=torch.float32)
@@ -5208,8 +5351,8 @@ class _QuantFuncNativeVaeModel(nn.Module):
             in_qf_dt = qfe.QF_DTYPE_FP32
         else:
             x_in = x_5d
-        if x_in.device.type == "cuda" and int(x_in.device.index or 0) != self._qf.device_id:
-            x_in = x_in.to(device=torch.device("cuda", self._qf.device_id))
+        if x_in.device.type == "cuda" and int(x_in.device.index or 0) != target_dev_id:
+            x_in = x_in.to(device=torch.device("cuda", target_dev_id))
         if not x_in.is_contiguous():
             x_in = x_in.contiguous()
 
@@ -5223,6 +5366,15 @@ class _QuantFuncNativeVaeModel(nn.Module):
         if out_dev.type == "cpu":
             flags |= qfe._QF_VAE_ENC_FLAG_OUTPUT_IS_HOST
 
+        opts_bytes = (
+            json.dumps(
+                {"parallel_rank_pin": int(parallel_rank_pin)},
+                allow_nan=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            if parallel_rank_pin is not None
+            else None
+        )
         params = qfe._QFVaeEncodeParams(
             struct_size=ctypes.sizeof(qfe._QFVaeEncodeParams),
             pixels_in=x_in.data_ptr(),
@@ -5238,7 +5390,7 @@ class _QuantFuncNativeVaeModel(nn.Module):
             tile_w=tw,
             tile_overlap=ov,
             producer_stream=_resolve_vae_producer_stream(x_in),
-            options_json=None,
+            options_json=opts_bytes,
         )
         queried_dims, queried_bytes = self._qf.query_encode_output_shape(params)
         if len(queried_dims) != 5 or any(d <= 0 for d in queried_dims):
@@ -5254,12 +5406,18 @@ class _QuantFuncNativeVaeModel(nn.Module):
         params.latent_out = out_buf.data_ptr()
         params.latent_out_capacity = buf_bytes
         # Keep x_in and out_buf alive across the synchronous C-API encode call.
-        self._reclaim_vram_for_op(x.shape, tensor_device=x_in.device, is_encode=True, dtype=x_in.dtype)
+        self._reclaim_vram_for_op(
+            x.shape,
+            tensor_device=x_in.device,
+            is_encode=True,
+            dtype=x_in.dtype,
+            parallel_rank_pin=parallel_rank_pin,
+        )
         with qfe.active_stage_patchers(*self._stage_keep_objects()):
             self._qf.encode(params)
         return out_buf
 
-    def _try_native_encode(self, x, *, device=None, tile_x=None, tile_y=None, overlap=None):
+    def _try_native_encode(self, x, *, device=None, tile_x=None, tile_y=None, overlap=None, parallel_rank_pin=None):
         _require_5d_encoder_weights(self.spec)
         if not self.has_encoder:
             raise RuntimeError(
@@ -5273,7 +5431,9 @@ class _QuantFuncNativeVaeModel(nn.Module):
             return False, None
         dev, dt = self._resolve_encode_target(x, device=device)
         if isinstance(x, torch.Tensor):
-            self._reclaim_vram_for_op(x.shape, tensor_device=dev, is_encode=True, dtype=dt)
+            self._reclaim_vram_for_op(
+                x.shape, tensor_device=dev, is_encode=True, dtype=dt, parallel_rank_pin=parallel_rank_pin
+            )
         if not self._ensure_native_handle_or_fallback(x.device if isinstance(x, torch.Tensor) else dev):
             return False, None
         try:
@@ -5288,7 +5448,9 @@ class _QuantFuncNativeVaeModel(nn.Module):
                 ov = max(0, th - r_s)
             if tw > 0 and ov >= tw:
                 ov = max(0, tw - r_s)
-            return True, self._encode_native(x, tile_h=th, tile_w=tw, tile_overlap=ov)
+            return True, self._encode_native(
+                x, tile_h=th, tile_w=tw, tile_overlap=ov, parallel_rank_pin=parallel_rank_pin
+            )
         except qfe.QFVaeUnsupportedError as exc:
             _log.info(
                 "[qf_native] Native VAE encoder unsupported for checkpoint/request, falling back to Python: %s",
@@ -5296,8 +5458,11 @@ class _QuantFuncNativeVaeModel(nn.Module):
             )
             return False, None
 
-    def encode(self, x, device=None):
-        ok, out = self._try_native_encode(x, device=device)
+    def encode(self, x, device=None, *, parallel_rank_pin=None):
+        if parallel_rank_pin is None:
+            ok, out = self._try_native_encode(x, device=device)
+        else:
+            ok, out = self._try_native_encode(x, device=device, parallel_rank_pin=parallel_rank_pin)
         if ok:
             return out
         dev, dt = self._resolve_encode_target(x, device=device)
@@ -5307,8 +5472,12 @@ class _QuantFuncNativeVaeModel(nn.Module):
         x_in = x.to(dtype=dt) if (isinstance(x, torch.Tensor) and x.is_floating_point() and x.dtype != dt) else x
         return _encode_video_or_tiled(self, x_in, device=dev)
 
-    def encode_tiled(self, x, tile_x=None, tile_y=None, overlap=None, tile_t=None, overlap_t=None):
-        ok, out = self._try_native_encode(x, device=None, tile_x=tile_x, tile_y=tile_y, overlap=overlap)
+    def encode_tiled(
+        self, x, tile_x=None, tile_y=None, overlap=None, tile_t=None, overlap_t=None, *, parallel_rank_pin=None
+    ):
+        ok, out = self._try_native_encode(
+            x, device=None, tile_x=tile_x, tile_y=tile_y, overlap=overlap, parallel_rank_pin=parallel_rank_pin
+        )
         if ok:
             return out
         dev, dt = self._resolve_encode_target(x, device=None)
@@ -5365,6 +5534,7 @@ def _try_load_native_vae_model(
     offload_mode="auto",
     vram_budget_mb=0,
     lazy=True,
+    parallel_config=None,
 ):
     pinned_memory = validate_pinned_memory(pinned_memory)
     offload_mode = validate_offload_mode(offload_mode)
@@ -5438,6 +5608,18 @@ def _try_load_native_vae_model(
         "latents_mean": mean_vals,
         "latents_std": std_vals,
     }
+    parallel_devices = None
+    if parallel_config is not None and _qfmg is not None:
+        dev_id, create_cfg = _qfmg.inject_parallel_into_create_config(
+            create_cfg,
+            parallel_config,
+            role="vae",
+            engine_version=qfe.engine_version_tuple(lib),
+            default_device_id=dev_id,
+        )
+        p_payload = create_cfg.get("parallel")
+        if isinstance(p_payload, dict) and p_payload.get("devices"):
+            parallel_devices = tuple(int(d) for d in p_payload["devices"])
     try:
         file_bytes = int(os.path.getsize(spec.path))
     except OSError:
@@ -5484,6 +5666,7 @@ def _try_load_native_vae_model(
             cold_fallback_bytes=file_bytes,
             target_device=target_device,
             require_native=require_native,
+            parallel_devices=parallel_devices,
         )
     except BaseException:
         handle.destroy()
@@ -5501,6 +5684,7 @@ def load_h3_vae_model(
     offload_mode="auto",
     vram_budget_mb=0,
     lazy=True,
+    parallel_config=None,
 ):
     """Load and validate a MiniMax-H3 VAE checkpoint into its first-stage nn.Module."""
     validate_dtype_choice(dtype)
@@ -5514,11 +5698,15 @@ def load_h3_vae_model(
     spec = detect_h3_vae_checkpoint(path, validate_scales=True)
 
     if device is None:
-        try:
-            import comfy.model_management as mm  # noqa: PLC0415
-            target_device = mm.vae_device()
-        except Exception:  # noqa: BLE001
-            target_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if parallel_config is not None and _qfmg is not None and torch.cuda.is_available():
+            prim_dev = _qfmg.primary_device_id(parallel_config, default=0)
+            target_device = torch.device("cuda", prim_dev)
+        else:
+            try:
+                import comfy.model_management as mm  # noqa: PLC0415
+                target_device = mm.vae_device()
+            except Exception:  # noqa: BLE001
+                target_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     else:
         target_device = torch.device(device)
 
@@ -5535,10 +5723,13 @@ def load_h3_vae_model(
         offload_mode=offload_mode,
         vram_budget_mb=vram_budget_mb,
         lazy=lazy,
+        parallel_config=parallel_config,
     )
     if native_model is not None:
         return native_model.eval(), target_device, target_dtype, spec
 
+    if parallel_config is not None and _qfmg is not None:
+        _qfmg.normalize_parallel_config(parallel_config)
     model = _build_python_vae_model(spec, target_dtype, attention_mode, defer_encoder=True)
     return model, target_device, target_dtype, spec
 
@@ -5554,6 +5745,7 @@ def load_h3_comfy_vae(
     offload_mode="auto",
     vram_budget_mb=0,
     lazy=True,
+    parallel_config=None,
 ):
     """Load a MiniMax-H3 VAE checkpoint and wrap it in a full comfy.sd.VAE instance."""
     model, target_device, target_dtype, spec = load_h3_vae_model(
@@ -5566,6 +5758,7 @@ def load_h3_comfy_vae(
         offload_mode=offload_mode,
         vram_budget_mb=vram_budget_mb,
         lazy=lazy,
+        parallel_config=parallel_config,
     )
     _cls_36l, cls_comfy = _get_comfy_vae_classes()
     vae = cls_comfy(model, device=target_device, vae_dtype=target_dtype)
@@ -5614,10 +5807,18 @@ class QuantFuncH3VAE:
                     },
                 ),
             },
+            "optional": {
+                "parallel_config": (
+                    "QF_PARALLEL_CONFIG",
+                    {
+                        "tooltip": "Optional Multi-GPU configuration wired from QuantFunc Multi-GPU Config.",
+                    },
+                ),
+            },
         }
 
     @classmethod
-    def VALIDATE_INPUTS(cls, vae_name=None, dtype="auto", attention_mode="auto"):
+    def VALIDATE_INPUTS(cls, vae_name=None, dtype="auto", attention_mode="auto", parallel_config=None):
         try:
             validate_dtype_choice(dtype)
             validate_attention_mode(attention_mode)
@@ -5627,12 +5828,16 @@ class QuantFuncH3VAE:
             return str(exc)
         return True
 
-    def load_vae(self, vae_name, dtype="auto", attention_mode="auto"):
+    def load_vae(self, vae_name, dtype="auto", attention_mode="auto", parallel_config=None):
         # Unconditionally enforce trust-boundary path and parameter checks inside load_vae().
         validate_dtype_choice(dtype)
         validate_attention_mode(attention_mode)
         path = resolve_vae_path(vae_name, _folder_paths)
-        return (load_h3_comfy_vae(path, dtype=dtype, attention_mode=attention_mode),)
+        return (
+            load_h3_comfy_vae(
+                path, dtype=dtype, attention_mode=attention_mode, parallel_config=parallel_config
+            ),
+        )
 
 
 if qfe is not None and callable(getattr(qfe, "register_vae_shutdown_hook", None)):

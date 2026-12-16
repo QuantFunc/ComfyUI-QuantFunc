@@ -18,7 +18,10 @@
       "*moss*img*w4a8*",
       "*moss*img*a8w4*",
       "*moss*img*mixed*",
-      "*moss*img*quantfunc*"
+      "*moss*img*quantfunc*",
+      "*moss*4step*int4*",
+      "*moss*4step*nvfp4*",
+      "*moss*edit*quantfunc*"
     ]
   }
 }

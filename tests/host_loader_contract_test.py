@@ -15,9 +15,9 @@ if not root or not (Path(root) / "comfy/model_management.py").is_file():
     raise SystemExit(77)
 sys.path.insert(0, root)
 sys.argv = [sys.argv[0], "--cpu"]
-import comfy.options
+import comfy.options  # noqa: E402
 comfy.options.enable_args_parsing()
-import torch
+import torch  # noqa: E402
 
 plugin_root = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("qf_loader_contract", plugin_root / "__init__.py",

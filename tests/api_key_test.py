@@ -92,6 +92,7 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -152,6 +153,1298 @@ class FieldKey(unittest.TestCase):
     def test_a_reference_this_process_never_issued_is_refused(self):
         with self.assertRaises(RuntimeError):
             ak.field_key("qfk:" + "0" * 32)
+
+    def test_plan_tiers_and_format_license_auth_error(self):
+        tiers = ak.plan_tiers()
+        self.assertEqual(set(tiers.keys()), {"free", "vip", "studio", "team"})
+        self.assertEqual(tiers["free"]["price_usd_mo"], 0)
+        self.assertEqual(tiers["free"]["int4_trial_days"], 7)
+        self.assertTrue(tiers["free"]["non_int4_offline"])
+        self.assertIn("ideogram46", tiers["free"]["excluded_families"])
+        self.assertIn("fibo2", tiers["free"]["excluded_families"])
+        self.assertEqual((tiers["vip"]["price_usd_mo"], tiers["vip"]["price_usd_yr"], tiers["vip"]["seats"], tiers["vip"]["max_gpus_per_machine"], tiers["vip"]["allow_pro_cards"]), (12, 120, 1, 2, False))
+        self.assertEqual((tiers["studio"]["price_usd_mo"], tiers["studio"]["price_usd_yr"], tiers["studio"]["seats"], tiers["studio"]["max_gpus_per_machine"], tiers["studio"]["allow_pro_cards"]), (69, 690, 6, 4, True))
+        self.assertEqual((tiers["team"]["price_usd_mo"], tiers["team"]["price_usd_yr"], tiers["team"]["seats"], tiers["team"]["max_gpus_per_machine"], tiers["team"]["allow_pro_cards"]), (219, 2190, 20, 8, True))
+        self.assertTrue(all("devices" not in tiers[k] for k in tiers))
+        self.assertTrue(tiers["vip"]["uid_only"])
+
+        err_409_fallback = ak.format_license_auth_error("409 MACHINE_LIMIT_REACHED")
+        self.assertIn("Personal 1 seat", err_409_fallback)
+        self.assertIn("Studio 6 seats", err_409_fallback)
+        self.assertIn("Team 20 seats", err_409_fallback)
+        self.assertNotIn("Studio 15", err_409_fallback)
+        self.assertNotIn("Team 30", err_409_fallback)
+
+        err_409 = ak.format_license_auth_error('409 MACHINE_LIMIT_REACHED slots_used=2 slots_limit=2')
+        self.assertIn("2/2 seats used", err_409)
+        self.assertNotIn("devices bound", err_409)
+        self.assertIn("QuantFunc account", err_409)
+        self.assertNotIn("account UID", err_409)
+        self.assertNotIn("6-digit", err_409)
+
+        parsed_seats = ak.parse_auth_guidance(
+            "[QF_GUIDANCE:MACHINE_LIMIT_REACHED] Seat quota full 3/6 seats used "
+            "(pricing: https://www.quantfunc.com/#pricing | account: https://www.quantfunc.com/account)"
+        )
+        self.assertEqual((parsed_seats.get("slots_used"), parsed_seats.get("slots_limit")), (3, 6))
+        parsed_legacy = ak.parse_auth_guidance(
+            "[QF_GUIDANCE:MACHINE_LIMIT_REACHED] Quota 2/2 devices "
+            "(pricing: https://www.quantfunc.com/#pricing | account: https://www.quantfunc.com/account)"
+        )
+        self.assertEqual((parsed_legacy.get("slots_used"), parsed_legacy.get("slots_limit")), (2, 2))
+
+        err_426 = ak.format_license_auth_error("426 UPGRADE_REQUIRED")
+        self.assertIn("426 UPGRADE_REQUIRED", err_426)
+        self.assertIn("python update.py", err_426)
+
+        err_lic = ak.format_license_auth_error("QF_ERR_AUTH: subscription inactive")
+        self.assertIn("https://www.quantfunc.com/account", err_lic)
+        self.assertIn("QUANTFUNC_API_KEY", err_lic)
+        self.assertNotIn(".qf_license", err_lic)
+        self.assertNotIn("QF_LICENSE_PATH", err_lic)
+
+        err_default = ak.format_license_auth_error("invalid token")
+        self.assertIn("QUANTFUNC_API_KEY", err_default)
+        self.assertNotIn(KEY, err_default)
+
+
+def _load_plugin_mod(mod_name, rel_path):
+    p = str(PLUGIN)
+    if p not in sys.path:
+        sys.path.insert(0, p)
+    spec = importlib.util.spec_from_file_location(mod_name, PLUGIN / rel_path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _load_modelpatcher_mod(mod_name, qfe_mod, *, mutator=None):
+    pkg_name = f"_qf_mp_pkg_{mod_name}"
+    pkg = types.ModuleType(pkg_name)
+    pkg.__path__ = [str(PLUGIN)]
+    sol_spec = importlib.util.spec_from_file_location(f"{pkg_name}.qf_sol", PLUGIN / "qf_sol.py")
+    sol_mod = importlib.util.module_from_spec(sol_spec)
+    sol_spec.loader.exec_module(sol_mod)
+
+    stub_mods = {
+        pkg_name: pkg,
+        f"{pkg_name}.qf_engine": qfe_mod,
+        f"{pkg_name}.qf_sol": sol_mod,
+    }
+    if "torch" not in sys.modules:
+        try:
+            __import__("torch")
+        except ImportError:
+            stub_mods["torch"] = types.SimpleNamespace(
+                float32="fp32",
+                float16="fp16",
+                bfloat16="bf16",
+                nn=types.SimpleNamespace(
+                    Module=type("Module", (), {"__init__": lambda self: None}),
+                    Parameter=lambda x, **_kw: x,
+                ),
+                empty=lambda *_a, **_kw: None,
+                cuda=types.SimpleNamespace(is_available=lambda: False),
+            )
+    if "comfy.model_patcher" not in sys.modules:
+        comfy_pkg = types.ModuleType("comfy")
+        comfy_pkg.__path__ = []
+        comfy_mp = types.ModuleType("comfy.model_patcher")
+        comfy_mp.ModelPatcher = type("ModelPatcher", (), {})
+        stub_mods.update({
+            "comfy": comfy_pkg,
+            "comfy.conds": types.ModuleType("comfy.conds"),
+            "comfy.model_base": types.ModuleType("comfy.model_base"),
+            "comfy.model_management": types.ModuleType("comfy.model_management"),
+            "comfy.model_patcher": comfy_mp,
+            "comfy.nested_tensor": types.ModuleType("comfy.nested_tensor"),
+            "comfy.patcher_extension": types.ModuleType("comfy.patcher_extension"),
+        })
+
+    src = (PLUGIN / "qf_modelpatcher.py").read_text(encoding="utf-8")
+    if mutator is not None:
+        src = mutator(src)
+    full_name = f"{pkg_name}.{mod_name}"
+    mod = types.ModuleType(full_name)
+    mod.__file__ = str(PLUGIN / "qf_modelpatcher.py")
+    mod.__package__ = pkg_name
+    with mock.patch.dict(sys.modules, stub_mods):
+        sys.modules[full_name] = mod
+        exec(compile(src, str(PLUGIN / "qf_modelpatcher.py"), "exec"), mod.__dict__)
+    return mod
+
+
+class AuthGuidancePython(unittest.TestCase):
+    """C01-C04: guidance parsing, strict URL allowlist, S2 empty defaults, CDLL/mock auth sync & zero swallow."""
+
+    def test_shipped_defaults_empty_api_key(self):
+        for plat in ("linux", "windows"):
+            p = PLUGIN / "bin" / plat / "config.default.json"
+            doc = json.loads(p.read_text(encoding="utf-8"))
+            self.assertEqual(doc.get("api_key"), "", f"{p} must ship empty api_key")
+            self.assertEqual(doc.get("server_url"), "https://service.quantfunc.com")
+
+    def test_parse_all_7_codes_unknown_fallback_and_head_anchor(self):
+        cases = [
+            ("TRIAL_EXPIRED_SUBSCRIBE_REQUIRED", True, "subscribe_and_set_api_key", 403),
+            ("API_KEY_REQUIRED", True, "set_api_key", 401),
+            ("INVALID_API_KEY", True, "check_api_key", 401),
+            ("SUBSCRIPTION_REQUIRED", False, "subscribe", 403),
+            ("SUBSCRIPTION_PAST_DUE", False, "update_payment_method", 403),
+            ("MACHINE_LIMIT_REACHED", False, "unbind_or_upgrade", 409),
+            ("UPGRADE_REQUIRED", False, "upgrade_client", 426),
+            ("PRO_CARD_NOT_ALLOWED", False, "upgrade", 403),
+            ("GPU_COUNT_LIMIT_EXCEEDED", False, "upgrade", 403),
+            ("BINDING_OFFLINE_LOCKED", False, "manage_devices", 409),
+            ("K_SM120_USE_NVFP4", False, "use_nvfp4", 400),
+        ]
+        self.assertEqual({c for c, *_ in cases}, set(ak._GUIDANCE_CODE_DEFAULTS.keys()))
+        for code, req_key, action, status in cases:
+            raw = (
+                f"[QF_GUIDANCE:{code}] Action required for {code} slots_used=2 slots_limit=2 "
+                "(pricing: https://www.quantfunc.com/#pricing | account: https://www.quantfunc.com/account)"
+            )
+            parsed = ak.parse_auth_guidance(raw)
+            self.assertIsNotNone(parsed, code)
+            self.assertEqual(parsed["error_code"], code)
+            self.assertTrue(parsed["known_code"])
+            self.assertEqual(parsed["requires_api_key"], req_key)
+            self.assertEqual(parsed["action"], action)
+            self.assertEqual(parsed["http_status"], status)
+            self.assertEqual(parsed["upgrade_url"], "https://www.quantfunc.com/#pricing")
+            self.assertEqual(parsed["account_url"], "https://www.quantfunc.com/account")
+
+        unk = ak.parse_auth_guidance(
+            "[QF_GUIDANCE:FUTURE_UNKNOWN_V9] New policy details "
+            "(pricing: https://quantfunc.com/#pricing | account: https://quantfunc.com/account)"
+        )
+        self.assertIsNotNone(unk)
+        self.assertEqual(unk["error_code"], "FUTURE_UNKNOWN_V9")
+        self.assertFalse(unk["known_code"])
+        self.assertFalse(unk["requires_api_key"])
+        self.assertEqual(unk["action"], "")
+
+        for spoof in (
+            "prefix [QF_GUIDANCE:SUBSCRIPTION_REQUIRED] x (pricing: https://www.quantfunc.com/#pricing | account: https://www.quantfunc.com/account)",
+            "\n[QF_GUIDANCE:API_KEY_REQUIRED] x (pricing: https://www.quantfunc.com/#pricing | account: https://www.quantfunc.com/account)",
+            "plain text without guidance prefix",
+        ):
+            self.assertIsNone(ak.parse_auth_guidance(spoof))
+
+        emitted = []
+        srv_mod = types.SimpleNamespace(
+            PromptServer=types.SimpleNamespace(
+                instance=types.SimpleNamespace(send_sync=lambda ev, data: emitted.append((ev, data)))
+            )
+        )
+        with mock.patch.dict(sys.modules, {"server": srv_mod}):
+            formatted = ak.format_license_auth_error(
+                f"[QF_GUIDANCE:INVALID_API_KEY] Rejected {KEY} "
+                "(pricing: https://evil.com/%5B | account: https://www.quantfunc.com/account)",
+                emit_event=True,
+            )
+        self.assertTrue(formatted.startswith("[QF_GUIDANCE:INVALID_API_KEY]"), formatted)
+        self.assertNotIn(KEY, formatted)
+        self.assertIn("https://www.quantfunc.com/#pricing", formatted)
+        self.assertEqual(len(emitted), 1)
+        self.assertEqual(emitted[0][0], "quantfunc.auth_guidance")
+        self.assertNotIn(KEY, emitted[0][1]["message"])
+
+        # Parenthesized malicious URLs (e.g. javascript:alert(1)) must not prematurely truncate regex match.
+        js_pricing = ak.parse_auth_guidance(
+            "[QF_GUIDANCE:API_KEY_REQUIRED] Auth needed "
+            "(pricing: javascript:alert(1) | account: https://www.quantfunc.com/account)"
+        )
+        self.assertIsNotNone(js_pricing)
+        self.assertEqual(js_pricing["upgrade_url"], "https://www.quantfunc.com/#pricing")
+        self.assertEqual(js_pricing["account_url"], "https://www.quantfunc.com/account")
+        js_account = ak.parse_auth_guidance(
+            "[QF_GUIDANCE:API_KEY_REQUIRED] Auth needed "
+            "(pricing: https://www.quantfunc.com/#pricing | account: javascript:alert(1))"
+        )
+        self.assertIsNotNone(js_account)
+        self.assertEqual(js_account["upgrade_url"], "https://www.quantfunc.com/#pricing")
+        self.assertEqual(js_account["account_url"], "https://www.quantfunc.com/account")
+
+    def test_url_strict_charset_and_redaction(self):
+        for ok_url in (
+            "https://www.quantfunc.com/#pricing",
+            "https://www.quantfunc.com/account",
+            "https://www.quantfunc.com/account?tab=billing",
+            "https://www.quantfunc.com/install",
+            "https://quantfunc.com",
+            "https://quantfunc.com/a/b_c~1.html?x=1&y=2#frag",
+        ):
+            self.assertTrue(ak.is_allowed_guidance_url(ok_url), ok_url)
+
+        for bad_url in (
+            "",
+            "http://www.quantfunc.com/account",
+            "HTTPS://www.quantfunc.com/account",
+            "javascript:alert(1)",
+            "https://evil.com/account",
+            "https://user@www.quantfunc.com/account",
+            "https://www.quantfunc.com:443/account",
+            "https://www.quantfunc.com/%5B",
+            "https://www.quantfunc.com/%5b",
+            "https://www.quantfunc.com/%2E%2E/account",
+            "https://www.quantfunc.com/%2e",
+            "https://www.quantfunc.com/%40evil",
+            "https://www.quantfunc.com/[bad]",
+            "https://www.quantfunc.com/..",
+            "https://www.quantfunc.com/a/../b",
+            "https://www.quantfunc.com/\\bad",
+            "https://www.quantfunc.com/a b",
+            "https://www.quantfunc.com/#a?b=1",
+            "https://www.quantfunc.com/" + ("a" * 260),
+        ):
+            self.assertFalse(ak.is_allowed_guidance_url(bad_url), bad_url)
+            self.assertEqual(ak.sanitize_guidance_url(bad_url), "https://www.quantfunc.com/account")
+
+        redacted = ak.redact_api_keys(f"\x1b[31mError with key {KEY} and {KEY2}\x1b[0m\n")
+        self.assertNotIn(KEY, redacted)
+        self.assertNotIn(KEY2, redacted)
+        self.assertNotIn("\x1b", redacted)
+        self.assertIn("qf_***", redacted)
+
+    def test_all_wrappers_auth_sync_and_no_swallow(self):
+        qfc = _load_plugin_mod("qf_capi", "qf_capi.py")
+        qfe = _load_plugin_mod("qf_engine", "qf_engine.py")
+        qf_vsr = _load_plugin_mod("qf_vsr_common", "qf_vsr_common.py")
+        qf_pssr = _load_plugin_mod("qf_pssr", "qf_pssr.py")
+        qf_fc = _load_plugin_mod("qf_fast_clip", "qf_fast_clip.py")
+        qf_h3u = _load_plugin_mod("qf_h3_latent_upscaler", "qf_h3_latent_upscaler.py")
+        qf_regen = _load_plugin_mod("qf_openh3_regenerate", "qf_openh3_regenerate.py")
+
+        # 1. Frozen 17-key allowlist + no cache_dir/license_path injected into VAE params
+        self.assertEqual(len(qf_vsr.VAE_CREATE_CONFIG_ALLOWLIST), 17)
+        self.assertNotIn("cache_dir", qf_vsr.VAE_CREATE_CONFIG_ALLOWLIST)
+        self.assertNotIn("license_path", qf_vsr.VAE_CREATE_CONFIG_ALLOWLIST)
+        self.assertNotIn("cache_dir", qfe.AUDIO_VAE_CREATE_CONFIG_ALLOWLIST)
+        vp = qfe.make_vae_create_params(weights_path="/tmp/vae.safetensors", device_id=0, config_json={"offload_mode": "auto"})
+        self.assertNotIn(b"cache_dir", vp.config_json or b"")
+        self.assertNotIn(b"license_path", vp.config_json or b"")
+        ap = qfe.make_audio_vae_create_params(weights_path="/tmp/avae.safetensors", device_id=0, config_json={"vram_budget_mb": 1024})
+        self.assertNotIn(b"cache_dir", ap.config_json or b"")
+        self.assertNotIn(b"license_path", ap.config_json or b"")
+
+        # 2. _sync_native_auth_config CDLL fail-closed vs non-CDLL mock returns False
+        self.assertFalse(qfe._sync_native_auth_config(types.SimpleNamespace()))
+
+        class _MissingAuthCDLL(ctypes.CDLL):
+            def __init__(self):
+                pass
+
+            def __getattr__(self, name):
+                raise AttributeError(name)
+
+        with self.assertRaisesRegex(RuntimeError, "qf_auth_configure"):
+            qfe._sync_native_auth_config(_MissingAuthCDLL())
+
+        guidance_msg = (
+            "[QF_GUIDANCE:TRIAL_EXPIRED_SUBSCRIBE_REQUIRED] Trial expired "
+            "(pricing: https://www.quantfunc.com/#pricing | account: https://www.quantfunc.com/account)"
+        ).encode("utf-8")
+
+        def _make_auth_mock(fail_op=None):
+            calls = []
+
+            class _Lib:
+                def _rec_auth(self, cfg_ptr):
+                    c = getattr(cfg_ptr, "_obj", cfg_ptr)
+                    calls.append((
+                        "auth",
+                        c.api_key.decode("utf-8", "replace") if c.api_key else "",
+                        int(c.device_id),
+                        c.server_url.decode("utf-8", "replace") if c.server_url else "",
+                    ))
+                    return qfc.QF_OK
+
+                qf_auth_configure = _rec_auth
+
+                def qf_version(self):
+                    return b"0.0.28"
+
+                def qf_last_error(self):
+                    return guidance_msg
+
+                def qf_device_query_caps(self, did, out_ptr):
+                    out = getattr(out_ptr, "_obj", out_ptr)
+                    out.device_id = int(did)
+                    out.arch_code = 89
+                    out.total_vram_bytes = 24 * 1024**3
+                    return qfc.QF_OK
+
+                def qf_xfm_estimate_vram(self, _p, _e):
+                    calls.append(("xfm_est",))
+                    return qfc.QF_ERR_AUTH if fail_op == "xfm_est" else qfc.QF_OK
+
+                def qf_default_xfm_create_params(self):
+                    return qfc.QFXfmCreateParams(struct_size=ctypes.sizeof(qfc.QFXfmCreateParams))
+
+                def qf_xfm_create(self, _p, out_h):
+                    calls.append(("xfm_create",))
+                    if fail_op == "xfm_create":
+                        return qfc.QF_ERR_AUTH
+                    out_h._obj.value = 101
+                    return qfc.QF_OK
+
+                def qf_xfm_destroy(self, _h):
+                    return None
+
+                def qf_xfm_unload_vram(self, _h, _b, _out):
+                    return qfc.QF_OK
+
+                def qf_auth_set_api_key(self, _h, _k):
+                    calls.append(("set_key",))
+                    return qfc.QF_ERR_AUTH if fail_op == "set_key" else qfc.QF_OK
+
+                def qf_default_vae_create_params(self):
+                    return qfe._QFVaeCreateParams(struct_size=ctypes.sizeof(qfe._QFVaeCreateParams))
+
+                def qf_vae_estimate_vram(self, _p, _e):
+                    calls.append(("vae_est",))
+                    return qfc.QF_ERR_AUTH if fail_op == "vae_est" else qfc.QF_OK
+
+                def qf_vae_create(self, _p, out_h):
+                    calls.append(("vae_create",))
+                    if fail_op == "vae_create":
+                        return qfc.QF_ERR_AUTH
+                    out_h._obj.value = 202
+                    return qfc.QF_OK
+
+                def qf_vae_destroy(self, _h):
+                    return None
+
+                def qf_vae_encode(self, _h, _p):
+                    return qfc.QF_OK
+
+                def qf_vae_decode(self, _h, _p):
+                    return qfc.QF_OK
+
+                def qf_vae_resident_vram_bytes(self, _h, out_b):
+                    out_b._obj.value = 1
+                    return qfc.QF_OK
+
+                def qf_vae_unload_vram(self, _h, _b, _out):
+                    return qfc.QF_OK
+
+                def qf_vae_query_output_shape(self, *_a):
+                    return qfc.QF_OK
+
+                def qf_vae_has_encoder(self, _h, out_flag):
+                    out_flag._obj.value = 1
+                    return qfc.QF_OK
+
+                def qf_vae_query_encode_output_shape(self, *_a):
+                    return qfc.QF_OK
+
+                def qf_default_vae_decode_params(self):
+                    return qfc.QFVaeDecodeParams(struct_size=ctypes.sizeof(qfc.QFVaeDecodeParams))
+
+                def qf_default_vae_decode_batch_params(self):
+                    return qfe._QFVaeDecodeBatchParams(struct_size=ctypes.sizeof(qfe._QFVaeDecodeBatchParams))
+
+                def qf_vae_decode_batch(self, _h, _p):
+                    return qfc.QF_OK
+
+                def qf_default_vae_encode_params(self):
+                    return qfc.QFVaeEncodeParams(struct_size=ctypes.sizeof(qfc.QFVaeEncodeParams))
+
+                def qf_default_session_begin_params(self):
+                    return qfc.QFSessionBeginParams(struct_size=ctypes.sizeof(qfc.QFSessionBeginParams))
+
+                def qf_xfm_session_begin(self, *_a):
+                    return qfc.QF_OK
+
+                def qf_xfm_session_end(self, *_a):
+                    return qfc.QF_OK
+
+                def qf_default_step_vsr_params(self):
+                    return qfc.QFStepVsrParams(struct_size=ctypes.sizeof(qfc.QFStepVsrParams))
+
+                def qf_xfm_step_vsr(self, *_a):
+                    return qfc.QF_OK
+
+                def qf_default_vae_decode_cond_params(self):
+                    return qfc.QFVaeDecodeCondParams(struct_size=ctypes.sizeof(qfc.QFVaeDecodeCondParams))
+
+                def qf_vae_decode_cond(self, *_a):
+                    return qfc.QF_OK
+
+                def qf_default_vsr_color_fix_params(self):
+                    return qfc.QFVsrColorFixParams(struct_size=ctypes.sizeof(qfc.QFVsrColorFixParams))
+
+                def qf_vsr_color_fix(self, *_a):
+                    return qfc.QF_OK
+
+                def qf_enhance_vsr_postprocess(self, *_a):
+                    return qfc.QF_OK
+
+                def qf_default_audio_vae_create_params(self):
+                    return qfc.QFAudioVaeCreateParams(struct_size=ctypes.sizeof(qfc.QFAudioVaeCreateParams))
+
+                def qf_default_audio_vae_encode_params(self):
+                    return qfc.QFAudioVaeEncodeParams(struct_size=ctypes.sizeof(qfc.QFAudioVaeEncodeParams))
+
+                def qf_default_audio_vae_decode_params(self):
+                    return qfc.QFAudioVaeDecodeParams(struct_size=ctypes.sizeof(qfc.QFAudioVaeDecodeParams))
+
+                def qf_audio_vae_estimate_vram(self, _p, _e):
+                    calls.append(("avae_est",))
+                    return qfc.QF_ERR_AUTH if fail_op == "avae_est" else qfc.QF_OK
+
+                def qf_audio_vae_create(self, _p, out_h):
+                    calls.append(("avae_create",))
+                    if fail_op == "avae_create":
+                        return qfc.QF_ERR_AUTH
+                    out_h._obj.value = 303
+                    return qfc.QF_OK
+
+                def qf_audio_vae_destroy(self, _h):
+                    return None
+
+                def qf_audio_vae_encode(self, *_a):
+                    return qfc.QF_OK
+
+                def qf_audio_vae_decode(self, *_a):
+                    return qfc.QF_OK
+
+                def qf_audio_vae_unload_vram(self, *_a):
+                    return qfc.QF_OK
+
+                def qf_audio_vae_resident_vram_bytes(self, _h, out_b):
+                    out_b._obj.value = 1
+                    return qfc.QF_OK
+
+                def qf_default_upscale_tile_plan_params(self):
+                    return qfc.QFUpscaleTilePlanParams(struct_size=ctypes.sizeof(qfc.QFUpscaleTilePlanParams))
+
+                def qf_upscale_plan_tiles(self, p_ptr):
+                    calls.append(("tile_plan",))
+                    if fail_op == "tile_plan":
+                        return qfc.QF_ERR_AUTH
+                    p = getattr(p_ptr, "_obj", p_ptr)
+                    if p.out_num_tiles:
+                        p.out_num_tiles[0] = 1
+                    if p.out_tiles and int(p.out_tiles_cap) >= 1:
+                        r = p.out_tiles[0]
+                        r.in_x0 = 0
+                        r.in_y0 = 0
+                        r.in_x1 = int(p.full_width)
+                        r.in_y1 = int(p.full_height)
+                        r.out_x0 = 0
+                        r.out_y0 = 0
+                        r.out_x1 = int(p.full_width) * max(1, int(p.scale_factor))
+                        r.out_y1 = int(p.full_height) * max(1, int(p.scale_factor))
+                        r.tile_index = 0
+                    return qfc.QF_OK
+
+            return _Lib(), calls
+
+        emitted = []
+        srv_mod = types.SimpleNamespace(
+            PromptServer=types.SimpleNamespace(
+                instance=types.SimpleNamespace(send_sync=lambda ev, data: emitted.append((ev, data)))
+            )
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            keyfile = os.path.join(tmp, "config.json")
+            with open(keyfile, "w", encoding="utf-8") as fh:
+                json.dump({"api_key": "", "server_url": "https://service.quantfunc.com"}, fh)
+            env_patch = {
+                "QUANTFUNC_API_KEY": "",
+                qfe._ENV_KEYFILE_OVERRIDE: keyfile,
+                "QF_CACHE_DIR": os.path.join(tmp, "cache"),
+            }
+            with mock.patch.dict(os.environ, env_patch), mock.patch.dict(sys.modules, {"server": srv_mod}):
+                # 3. qf_engine entries sync auth & emit on QF_ERR_AUTH
+                for op_name, fn_call in (
+                    ("xfm_est", lambda lb: qfe.estimate_vram(lb, qfe.make_create_params(weights_path="/tmp/m.st"))),
+                    ("xfm_create", lambda lb: qfe.create_transformer(lb, weights_path="/tmp/m.st")),
+                    ("vae_est", lambda lb: qfe.estimate_vae_vram(lb, qfe.make_vae_create_params(weights_path="/tmp/v.st"))),
+                    ("vae_create", lambda lb: qfe.QFVaeEngineHandle.create(lb, weights_path="/tmp/v.st")),
+                    ("avae_est", lambda lb: qfe.estimate_audio_vae_vram(lb, qfe.make_audio_vae_create_params(weights_path="/tmp/av.st"))),
+                    ("avae_create", lambda lb: qfe.QFAudioVaeEngineHandle.create(lb, weights_path="/tmp/av.st")),
+                    ("tile_plan", lambda lb: qfe.enforce_multigpu_entitlement(lb, 2)),
+                ):
+                    emitted.clear()
+                    lb, calls = _make_auth_mock(fail_op=op_name)
+                    with self.assertRaises(RuntimeError) as ctx:
+                        fn_call(lb)
+                    self.assertTrue(str(ctx.exception).startswith("[QF_GUIDANCE:TRIAL_EXPIRED_SUBSCRIBE_REQUIRED]"), op_name)
+                    self.assertEqual(calls[0][0], "auth", op_name)
+                    self.assertEqual(len(emitted), 1, op_name)
+
+                # set_api_key QF_ERR_AUTH
+                emitted.clear()
+                lb_sk, calls_sk = _make_auth_mock(fail_op="set_key")
+                eh = qfe.QFEngineHandle(lb_sk, ctypes.c_void_p(101))
+                with self.assertRaises(RuntimeError) as ctx:
+                    eh.set_api_key(KEY)
+                self.assertTrue(str(ctx.exception).startswith("[QF_GUIDANCE:TRIAL_EXPIRED_SUBSCRIBE_REQUIRED]"))
+                self.assertEqual(len(emitted), 1)
+                eh.xfm = None
+
+                # 4. VSR & PSSR widget api_key reaches qf_auth_configure BEFORE qf_xfm_create and multi-GPU qf_vae_create
+                st_path = os.path.join(tmp, "dummy.safetensors")
+                hb = json.dumps({}).encode("utf-8")
+                with open(st_path, "wb") as sfh:
+                    sfh.write(struct.pack("<Q", len(hb)) + hb)
+
+                lb_vsr, calls_vsr = _make_auth_mock()
+                with (
+                    mock.patch.object(qfe, "_refuse_second_arch", return_value=None),
+                    mock.patch.object(
+                        qf_vsr,
+                        "build_vsr_parallel_create_payload",
+                        side_effect=[
+                            (0, {"devices": [0], "strategy": "auto"}),
+                            (1, {"devices": [1], "strategy": "auto"}),
+                        ],
+                    ),
+                ):
+                    bundle = qf_vsr.create_vsr_pipe_bundle(
+                        family="seedvr2",
+                        manifest=qf_vsr.load_vsr_manifest("seedvr2"),
+                        dit_path=st_path,
+                        vae_path=st_path,
+                        attention_backend="auto",
+                        offload_mode="auto",
+                        vram_budget_mb=0,
+                        parallel_config={"devices": [0, 1], "strategy": "auto"},
+                        api_key=KEY,
+                        lib=lb_vsr,
+                        sm_probe=lambda _d: 89,
+                        device_count_probe=lambda: 2,
+                    )
+                bundle["_vae_ctx"].vae = None
+                bundle["_xfm_ctx"].xfm = None
+                idx_xfm = calls_vsr.index(("xfm_create",))
+                idx_vae = calls_vsr.index(("vae_create",))
+                auth_before_xfm = [c for c in calls_vsr[:idx_xfm] if c[0] == "auth"]
+                auth_between = [c for c in calls_vsr[idx_xfm:idx_vae] if c[0] == "auth"]
+                self.assertTrue(any(c[1] == KEY and c[2] == 0 for c in auth_before_xfm), calls_vsr)
+                self.assertTrue(any(c[1] == KEY and c[2] == 1 for c in auth_between), calls_vsr)
+
+                lb_pssr, calls_pssr = _make_auth_mock()
+                fp_pssr = types.SimpleNamespace(get_full_path=lambda _f, _n: st_path)
+                qfmp_mod = qf_vsr.get_qfmp_module()
+                tok_pssr = qfmp_mod.LOADER_API_KEY.set(KEY2)
+                try:
+                    with (
+                        mock.patch.object(qfe, "_refuse_second_arch", return_value=None),
+                        mock.patch.object(
+                            qf_pssr,
+                            "_validate_pssr_parallel_config",
+                            side_effect=[
+                                (0, {"devices": [0], "strategy": "auto"}),
+                                (1, {"devices": [1], "strategy": "auto"}),
+                            ],
+                        ),
+                    ):
+                        (p_bundle,) = qf_pssr.QuantFuncPSSRLoader().load(
+                            base_model="dummy.safetensors",
+                            draft_model="none",
+                            vae_name="dummy.safetensors",
+                            empty_context_file="none",
+                            parallel_config={"devices": [0, 1], "strategy": "auto"},
+                            _folder_paths=fp_pssr,
+                            _lib=lb_pssr,
+                            _sm_probe=lambda _d: 89,
+                            _device_count_probe=lambda: 2,
+                        )
+                    p_bundle["_vae_ctx"].vae = None
+                    p_bundle["_xfm_ctx"].xfm = None
+                finally:
+                    qfmp_mod.LOADER_API_KEY.reset(tok_pssr)
+                p_xfm = calls_pssr.index(("xfm_create",))
+                p_vae = calls_pssr.index(("vae_create",))
+                self.assertTrue(any(c[0] == "auth" and c[1] == KEY2 and c[2] == 0 for c in calls_pssr[:p_xfm]), calls_pssr)
+                self.assertTrue(any(c[0] == "auth" and c[1] == KEY2 and c[2] == 1 for c in calls_pssr[p_xfm:p_vae]), calls_pssr)
+
+                # 5. qf_vsr_common plan_vsr_tiles & fallback _create_vsr_vae_handle fail closed on QF_ERR_AUTH,
+                #    and DEFECT 2 regression: run_tiled_upscale -> plan_vsr_tiles keeps pipe_bundle._api_key_holder key
+                emitted.clear()
+                lb_pt, calls_pt = _make_auth_mock(fail_op="tile_plan")
+                with self.assertRaises(RuntimeError) as ctx:
+                    qf_vsr.plan_vsr_tiles(128, 128, num_frames=1, scale_factor=2, align_multiple=16, lib=lb_pt)
+                self.assertTrue(str(ctx.exception).startswith("[QF_GUIDANCE:TRIAL_EXPIRED_SUBSCRIBE_REQUIRED]"))
+                self.assertEqual(calls_pt[0][0], "auth")
+                self.assertEqual(len(emitted), 1)
+
+                emitted.clear()
+                lb_fb, calls_fb = _make_auth_mock(fail_op="vae_create")
+                with mock.patch.object(qfe, "has_native_vae_api", return_value=False):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        qf_vsr._create_vsr_vae_handle(
+                            lb_fb,
+                            vae_path=st_path,
+                            device_id=0,
+                            vae_cfg={"offload_mode": "auto"},
+                            api_key_override=KEY,
+                        )
+                self.assertTrue(str(ctx.exception).startswith("[QF_GUIDANCE:TRIAL_EXPIRED_SUBSCRIBE_REQUIRED]"))
+                self.assertEqual(calls_fb[0][0], "auth")
+                self.assertEqual(calls_fb[0][1], KEY)
+                self.assertEqual(calls_fb[1], ("vae_create",))
+                self.assertEqual(len(emitted), 1)
+
+                class _StubRgb:
+                    shape = (1, 64, 64, 3)
+                    device = types.SimpleNamespace(type="cpu", index=None)
+
+                    def __getitem__(self, _idx):
+                        return self
+
+                    def to(self, device=None):
+                        return self
+
+                fake_torch_rtu = types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=lambda: False))
+                qfe_ak = getattr(qfe, "_qf_api_key", None) or ak
+                for holder_val in (qf_vsr.SecretTokenHolder(KEY), qf_vsr.SecretTokenHolder(qfe_ak.remember(KEY2))):
+                    expected_k = qfe_ak.field_key(holder_val.get()) if holder_val.get().startswith("qfk:") else holder_val.get()
+                    lb_rtu, calls_rtu = _make_auth_mock()
+                    qf_vsr.run_tiled_upscale(
+                        _StubRgb(),
+                        128,
+                        128,
+                        scale_factor=2,
+                        align_multiple=16,
+                        tile_size=0,
+                        tile_overlap=0,
+                        vram_budget_bytes=0,
+                        bytes_per_out_px=12,
+                        tile_fn=lambda tile_in, _oh, _ow, _rect: tile_in,
+                        lib=lb_rtu,
+                        torch_mod=fake_torch_rtu,
+                        pipe_bundle={"_api_key_holder": holder_val},
+                    )
+                    auth_rtu = [c for c in calls_rtu if c[0] == "auth"]
+                    self.assertTrue(auth_rtu and auth_rtu[0][1] == expected_k, calls_rtu)
+                    self.assertLess(calls_rtu.index(auth_rtu[0]), calls_rtu.index(("tile_plan",)))
+
+                # 6. qf_fast_clip probe (even is_std=True) & create do NOT fallback to stock on QF_ERR_AUTH
+                fc_calls = []
+
+                class _FastClipAuthLib:
+                    def qf_auth_configure(self, _c):
+                        fc_calls.append("auth")
+                        return qfc.QF_OK
+
+                    def qf_last_error(self):
+                        return guidance_msg
+
+                    def qf_clip_probe(self, _p, _cfg, info_ptr):
+                        fc_calls.append("probe")
+                        if fail_stage == "probe":
+                            return qfc.QF_ERR_AUTH
+                        info_obj = getattr(info_ptr, "_obj", info_ptr)
+                        info_obj.supports_current_sm = 1
+                        return qfc.QF_OK
+
+                    def qf_clip_create(self, _p, _cfg, _out):
+                        fc_calls.append("create")
+                        return qfc.QF_ERR_AUTH
+
+                fp_clip = types.SimpleNamespace(
+                    get_full_path_or_raise=lambda _f, _n: st_path,
+                    get_folder_paths=lambda _f: [tmp],
+                )
+                for fail_stage in ("probe", "create"):
+                    fc_calls.clear()
+                    emitted.clear()
+                    with (
+                        mock.patch.object(
+                            qf_fc,
+                            "inspect_clip_checkpoint",
+                            return_value={
+                                "real_path": st_path,
+                                "resolved_type": "sd3",
+                                "is_standard_fp_or_fp8": True,
+                                "quant_formats": (),
+                                "tensors": {},
+                            },
+                        ),
+                        mock.patch.object(qfe, "has_native_clip_api", return_value=True),
+                        mock.patch.object(
+                            qf_fc, "_fallback_stock_clip", side_effect=AssertionError("QF_ERR_AUTH must never fall back")
+                        ),
+                    ):
+                        with self.assertRaises(RuntimeError) as ctx:
+                            qf_fc.QuantFuncFastCLIP().load_clip(
+                                "clip.safetensors", type="sd3", _folder_paths=fp_clip, _lib=_FastClipAuthLib()
+                            )
+                    self.assertTrue(str(ctx.exception).startswith("[QF_GUIDANCE:TRIAL_EXPIRED_SUBSCRIBE_REQUIRED]"))
+                    self.assertEqual(fc_calls[0], "auth")
+                    self.assertEqual(len(emitted), 1)
+
+                # 7. qf_h3_latent_upscaler: require_native=False still fails closed on QF_ERR_AUTH and passes clean JSON
+                h3_calls = []
+                h3_cfgs = []
+
+                class _H3UpscalerAuthLib:
+                    def qf_auth_configure(self, _c):
+                        h3_calls.append("auth")
+                        return qfc.QF_OK
+
+                    def qf_last_error(self):
+                        return guidance_msg
+
+                    def qf_default_upscaler_create_params(self):
+                        return qfc.QFUpscalerCreateParams(struct_size=ctypes.sizeof(qfc.QFUpscalerCreateParams))
+
+                    def qf_upscaler_estimate_vram(self, p_ptr, _est):
+                        p = getattr(p_ptr, "_obj", p_ptr)
+                        h3_cfgs.append(p.config_json.decode("utf-8") if p.config_json else "{}")
+                        h3_calls.append("est")
+                        return qfc.QF_OK
+
+                    def qf_upscaler_create(self, p_ptr, _out):
+                        p = getattr(p_ptr, "_obj", p_ptr)
+                        h3_cfgs.append(p.config_json.decode("utf-8") if p.config_json else "{}")
+                        h3_calls.append("create")
+                        return qfc.QF_ERR_AUTH
+
+                emitted.clear()
+                fake_torch = types.SimpleNamespace(
+                    float16="f16",
+                    bfloat16="bf16",
+                    float32="f32",
+                    device=lambda t, i=0: types.SimpleNamespace(type=t, index=i),
+                    cuda=types.SimpleNamespace(is_available=lambda: True, get_device_capability=lambda _d: (8, 9)),
+                )
+                with (
+                    mock.patch.dict(os.environ, {"QF_UPSCALER_BACKEND": "auto"}),
+                    mock.patch.object(qfe, "has_ready_so", return_value=True),
+                    mock.patch.object(qfe, "load_lib", return_value=_H3UpscalerAuthLib()),
+                    mock.patch.object(qfe, "has_native_upscaler_api", return_value=True),
+                    mock.patch.object(qfe, "reclaim_comfy_vram_for_stage", return_value=None),
+                    mock.patch.object(qfe, "engine_version_tuple", return_value=(0, 0, 28)),
+                ):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        qf_h3u._try_native_upscale_video_latent(
+                            types.SimpleNamespace(device=types.SimpleNamespace(type="cpu")),
+                            128,
+                            128,
+                            st_path,
+                            sharpness=1,
+                            enable_chunking=False,
+                            chunk_frames=16,
+                            dev=types.SimpleNamespace(type="cuda", index=0),
+                            mm_mod=None,
+                            torch_mod=fake_torch,
+                        )
+                self.assertTrue(str(ctx.exception).startswith("[QF_GUIDANCE:TRIAL_EXPIRED_SUBSCRIBE_REQUIRED]"))
+                self.assertEqual(h3_calls, ["auth", "est", "create"])
+                for raw_cfg in h3_cfgs:
+                    parsed_cfg = json.loads(raw_cfg)
+                    self.assertNotIn("cache_dir", parsed_cfg)
+                    self.assertNotIn("license_path", parsed_cfg)
+                self.assertEqual(len(emitted), 1)
+
+                # 7b. Runtime QF_ERR_AUTH interception, API-key redaction & emit_event=True across
+                # QFVaeEngineHandle.{query_output_shape,decode,decode_batch,query_encode_output_shape,encode},
+                # _FastClipHandleHolder.encode (+ _format_diag redaction), and qf_upscaler_run
+                leaked_msg = (
+                    f"[QF_GUIDANCE:INVALID_API_KEY] Rejected {KEY} "
+                    "(pricing: https://www.quantfunc.com/#pricing | account: https://www.quantfunc.com/account)"
+                ).encode("utf-8")
+
+                class _VaeRuntimeAuthLib:
+                    _qf_has_vae_encode_api = True
+
+                    def qf_last_error(self):
+                        return leaked_msg
+
+                    def qf_vae_query_output_shape(self, *_a):
+                        return qfc.QF_ERR_AUTH
+
+                    def qf_vae_decode(self, *_a):
+                        return qfc.QF_ERR_AUTH
+
+                    def qf_vae_decode_batch(self, *_a):
+                        return qfc.QF_ERR_AUTH
+
+                    def qf_vae_query_encode_output_shape(self, *_a):
+                        return qfc.QF_ERR_AUTH
+
+                    def qf_vae_encode(self, *_a):
+                        return qfc.QF_ERR_AUTH
+
+                    def qf_vae_destroy(self, _h):
+                        return None
+
+                vh = qfe.QFVaeEngineHandle(_VaeRuntimeAuthLib(), ctypes.c_void_p(0x4100))
+                try:
+                    for vae_op_name, vae_call in (
+                        ("query_output_shape", lambda: vh.query_output_shape(qfc.QFVaeDecodeParams())),
+                        ("decode", lambda: vh.decode(qfc.QFVaeDecodeParams())),
+                        ("decode_batch", lambda: vh.decode_batch(qfe._QFVaeDecodeBatchParams())),
+                        ("query_encode_output_shape", lambda: vh.query_encode_output_shape(qfc.QFVaeEncodeParams())),
+                        ("encode", lambda: vh.encode(qfc.QFVaeEncodeParams())),
+                    ):
+                        emitted.clear()
+                        with self.assertRaises(qfe._AuthRuntimeError) as ctx:
+                            vae_call()
+                        msg = str(ctx.exception)
+                        self.assertTrue(msg.startswith("[QF_GUIDANCE:INVALID_API_KEY]"), (vae_op_name, msg))
+                        self.assertNotIn(KEY, msg)
+                        self.assertIn("qf_***", msg)
+                        self.assertEqual(len(emitted), 1, vae_op_name)
+                        self.assertEqual(emitted[0][0], "quantfunc.auth_guidance")
+                        self.assertNotIn(KEY, emitted[0][1]["message"])
+                finally:
+                    vh.destroy()
+
+                class _MiniArr:
+                    def __init__(self, shape, dtype=1, dev=None):
+                        self.shape = tuple(shape)
+                        self.dtype = dtype
+                        self.device = dev or types.SimpleNamespace(type="cpu", index=None)
+                        self.ndim = len(self.shape)
+                        self._n = 1
+                        for d in self.shape:
+                            self._n *= int(d)
+                        self._buf = (ctypes.c_uint8 * max(1, self._n * 4))()
+
+                    def to(self, device=None, dtype=None, copy=False):
+                        return _MiniArr(self.shape, self.dtype if dtype is None else dtype, self.device if device is None else device)
+
+                    def contiguous(self):
+                        return self
+
+                    def numel(self):
+                        return self._n
+
+                    def element_size(self):
+                        return 4
+
+                    def data_ptr(self):
+                        return ctypes.addressof(self._buf)
+
+                    def __sub__(self, _other):
+                        return self
+
+                    def __truediv__(self, _other):
+                        return self
+
+                fake_fc_torch = types.SimpleNamespace(
+                    float32=1,
+                    int32=2,
+                    uint8=3,
+                    float16=4,
+                    bfloat16=5,
+                    device=lambda t, i=0: types.SimpleNamespace(type=t, index=i),
+                    empty=lambda shape, dtype=1, device=None: _MiniArr(shape, dtype, device),
+                )
+
+                class _ClipEncodeAuthLib:
+                    def qf_last_error(self):
+                        return leaked_msg
+
+                    def qf_clip_encode(self, *_a):
+                        return qfc.QF_ERR_AUTH
+
+                    def qf_clip_destroy(self, _h):
+                        return None
+
+                fc_info = qfc.QFClipInfo(hidden_size=4, num_layers=1, act_dtype=qfc.QF_DTYPE_FP32)
+                fc_holder = qf_fc._FastClipHandleHolder(
+                    lib=_ClipEncodeAuthLib(),
+                    clip_handle=ctypes.c_void_p(0x4200),
+                    info=fc_info,
+                    device_id=0,
+                    unload_after_encode=False,
+                )
+                try:
+                    emitted.clear()
+                    with self.assertRaises(RuntimeError) as ctx:
+                        fc_holder.encode(
+                            input_ids_host=_MiniArr((1, 4), dtype=2),
+                            out_fp32=True,
+                            torch_mod=fake_fc_torch,
+                        )
+                    fc_msg = str(ctx.exception)
+                    self.assertTrue(fc_msg.startswith("[QF_GUIDANCE:INVALID_API_KEY]"), fc_msg)
+                    self.assertNotIn(KEY, fc_msg)
+                    self.assertIn("qf_***", fc_msg)
+                    self.assertEqual(len(emitted), 1)
+                    self.assertNotIn(KEY, emitted[0][1]["message"])
+                    diag_redacted = qf_fc._format_diag(
+                        types.SimpleNamespace(qf_last_error=lambda: f"internal failure with {KEY}".encode("utf-8")),
+                        "QuantFuncFastCLIP: op",
+                        qfc.QF_ERR_INTERNAL,
+                    )
+                    self.assertNotIn(KEY, diag_redacted)
+                    self.assertIn("qf_***", diag_redacted)
+                finally:
+                    fc_holder.close()
+
+                h3_run_destroyed = []
+
+                class _H3RunAuthLib:
+                    def qf_auth_configure(self, _c):
+                        return qfc.QF_OK
+
+                    def qf_last_error(self):
+                        return leaked_msg
+
+                    def qf_default_upscaler_create_params(self):
+                        return qfc.QFUpscalerCreateParams(struct_size=ctypes.sizeof(qfc.QFUpscalerCreateParams))
+
+                    def qf_default_upscaler_run_params(self):
+                        return qfc.QFUpscalerRunParams(struct_size=ctypes.sizeof(qfc.QFUpscalerRunParams))
+
+                    def qf_upscaler_create(self, _p, out_h):
+                        out_h._obj.value = 0x4300
+                        return qfc.QF_OK
+
+                    def qf_upscaler_run(self, *_a):
+                        return qfc.QF_ERR_AUTH
+
+                    def qf_upscaler_destroy(self, h):
+                        h3_run_destroyed.append(getattr(h, "value", h))
+
+                fake_h3_torch = types.SimpleNamespace(
+                    float16=4,
+                    bfloat16=5,
+                    float32=1,
+                    device=lambda t, i=0: types.SimpleNamespace(type=t, index=i),
+                    empty=lambda shape, dtype=1, device=None: _MiniArr(shape, dtype, device),
+                    no_grad=lambda: contextlib.nullcontext(),
+                    cuda=types.SimpleNamespace(is_available=lambda: True, get_device_capability=lambda _d: (8, 9)),
+                )
+                emitted.clear()
+                with (
+                    mock.patch.dict(os.environ, {"QF_UPSCALER_BACKEND": "auto", "QF_UPSCALER_DTYPE": "fp32"}),
+                    mock.patch.object(qfe, "has_ready_so", return_value=True),
+                    mock.patch.object(qfe, "load_lib", return_value=_H3RunAuthLib()),
+                    mock.patch.object(qfe, "has_native_upscaler_api", return_value=True),
+                    mock.patch.object(qfe, "reclaim_comfy_vram_for_stage", return_value=None),
+                    mock.patch.object(qf_h3u, "_get_minimax_norm_stats", return_value=(0.0, 1.0)),
+                ):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        qf_h3u._try_native_upscale_video_latent(
+                            _MiniArr((1, 4, 2, 4, 4), dtype=1),
+                            8,
+                            8,
+                            st_path,
+                            sharpness=1,
+                            enable_chunking=False,
+                            chunk_frames=16,
+                            dev=types.SimpleNamespace(type="cuda", index=0),
+                            mm_mod=types.SimpleNamespace(soft_empty_cache=lambda: None),
+                            torch_mod=fake_h3_torch,
+                        )
+                h3_run_msg = str(ctx.exception)
+                self.assertTrue(h3_run_msg.startswith("[QF_GUIDANCE:INVALID_API_KEY]"), h3_run_msg)
+                self.assertNotIn(KEY, h3_run_msg)
+                self.assertIn("qf_***", h3_run_msg)
+                self.assertEqual(len(emitted), 1)
+                self.assertNotIn(KEY, emitted[0][1]["message"])
+                self.assertEqual(len(h3_run_destroyed), 1)
+
+                # 8. qf_openh3_regenerate _acquire_upscaler_entry syncs auth & fails closed on QF_ERR_AUTH
+                regen_calls = []
+
+                class _RegenAuthLib:
+                    def qf_auth_configure(self, _c):
+                        regen_calls.append("auth")
+                        return qfc.QF_OK
+
+                    def qf_last_error(self):
+                        return guidance_msg
+
+                    def qf_default_upscaler_create_params(self):
+                        return qfc.QFUpscalerCreateParams(struct_size=ctypes.sizeof(qfc.QFUpscalerCreateParams))
+
+                    def qf_upscaler_create(self, _p, _out):
+                        regen_calls.append("create")
+                        return qfc.QF_ERR_AUTH
+
+                emitted.clear()
+                with qf_regen._UPSCALER_CACHE_LOCK:
+                    qf_regen._UPSCALER_CACHE.clear()
+                with self.assertRaises(RuntimeError) as ctx:
+                    qf_regen._acquire_upscaler_entry(_RegenAuthLib(), st_path, 0)
+                self.assertTrue(str(ctx.exception).startswith("[QF_GUIDANCE:TRIAL_EXPIRED_SUBSCRIBE_REQUIRED]"))
+                self.assertEqual(regen_calls, ["auth", "create"])
+                self.assertEqual(len(emitted), 1)
+
+                # Positive + negative: explicit plaintext and qfk: model.model._qf._api_key reach qf_auth_configure before qf_upscaler_create under S2 empty config
+                for key_val in (KEY, qfe_ak.remember(KEY2), ""):
+                    exp_regen_k = qfe_ak.field_key(key_val) if key_val.startswith("qfk:") else key_val
+                    regen_cfg_keys = []
+
+                    class _RegenFwdLib:
+                        def qf_version(self):
+                            return b"0.0.28"
+
+                        def qf_xfm_session_begin(self, *_a):
+                            return qfc.QF_OK
+
+                        def qf_xfm_step(self, *_a):
+                            return qfc.QF_OK
+
+                        def qf_xfm_session_end(self, *_a):
+                            return qfc.QF_OK
+
+                        def qf_auth_configure(self, cfg_ptr):
+                            cfg_o = cfg_ptr._obj if hasattr(cfg_ptr, "_obj") else cfg_ptr
+                            raw_b = getattr(cfg_o, "api_key", b"") or b""
+                            regen_cfg_keys.append(("auth", raw_b.decode("utf-8")))
+                            return qfc.QF_OK
+
+                        def qf_last_error(self):
+                            return guidance_msg
+
+                        def qf_default_upscaler_create_params(self):
+                            return qfc.QFUpscalerCreateParams(struct_size=ctypes.sizeof(qfc.QFUpscalerCreateParams))
+
+                        def qf_default_upscaler_run_params(self):
+                            return qfc.QFUpscalerRunParams(struct_size=ctypes.sizeof(qfc.QFUpscalerRunParams))
+
+                        def qf_upscaler_create(self, _p, _out):
+                            regen_cfg_keys.append(("create",))
+                            return qfc.QF_ERR_AUTH
+
+                        def qf_upscaler_destroy(self, _h):
+                            return None
+
+                        def qf_upscaler_run(self, _h, _p):
+                            return qfc.QF_OK
+
+                        def qf_upscaler_unload_vram(self, _h, _b, _out):
+                            return qfc.QF_OK
+
+                        def qf_upscaler_resident_vram_bytes(self, _h, _out):
+                            return qfc.QF_OK
+
+                        def qf_xfm_set_sharp_branches(self, *_a):
+                            return qfc.QF_OK
+
+                        def qf_xfm_set_step_roi(self, *_a):
+                            return qfc.QF_OK
+
+                    class _RegenStubLat:
+                        dtype = 2
+                        shape = (1, 24, 1, 8, 8)
+                        device = types.SimpleNamespace(type="cpu", index=None)
+
+                        def to(self, device=None, dtype=None, copy=False):
+                            return self
+
+                        def contiguous(self):
+                            return self
+
+                        def __sub__(self, _other):
+                            return self
+
+                        def __truediv__(self, _other):
+                            return self
+
+                    fake_torch_regen = types.SimpleNamespace(
+                        float32=1,
+                        float16=2,
+                        bfloat16=3,
+                        cuda=types.SimpleNamespace(is_available=lambda: False),
+                        device=lambda _s: types.SimpleNamespace(type="cpu", index=None),
+                    )
+                    stub_m = types.SimpleNamespace(
+                        model=types.SimpleNamespace(_qf=types.SimpleNamespace(_api_key=key_val))
+                    )
+                    emitted.clear()
+                    with qf_regen._UPSCALER_CACHE_LOCK:
+                        qf_regen._UPSCALER_CACHE.clear()
+                    with (
+                        mock.patch.object(qf_regen, "_resolve_openh3_norm_stats", return_value=(0.0, 1.0)),
+                        self.assertRaises(RuntimeError) as ctx,
+                    ):
+                        qf_regen._execute_native_openh3_regenerate(
+                            _RegenFwdLib(),
+                            xfm_ptr=0xB201,
+                            model=stub_m,
+                            vid_lat=_RegenStubLat(),
+                            aud_lat=None,
+                            positive=None,
+                            geom={"lat_h": 8, "lat_w": 8, "pad_h": 0, "pad_w": 0, "full_ph": 4, "full_pw": 4},
+                            sigmas=[1.0, 0.0],
+                            upscale_path=st_path,
+                            upscale_method="latent",
+                            sharpness=1,
+                            sharp_path=None,
+                            curve_path=None,
+                            sharp_strength=0.0,
+                            tile_mode="tiled",
+                            latent_tile_size=128,
+                            latent_tile_overlap=16,
+                            video_cond_noise_aug=0.0,
+                            hyperflow_endpoint_mode="x0",
+                            freeze_clean_audio=False,
+                            primary_device=0,
+                            set_roi_fn=lambda _r: None,
+                            torch_mod=fake_torch_regen,
+                        )
+                    self.assertTrue(str(ctx.exception).startswith("[QF_GUIDANCE:TRIAL_EXPIRED_SUBSCRIBE_REQUIRED]"))
+                    self.assertEqual(regen_cfg_keys, [("auth", exp_regen_k), ("create",)])
+
+                # Cache-hit api_key_override resync: positive (new key re-syncs without re-create) & negative (None skips redundant sync)
+                hit_calls = []
+
+                class _RegenCacheHitLib:
+                    def qf_auth_configure(self, cfg_ptr):
+                        cfg_o = cfg_ptr._obj if hasattr(cfg_ptr, "_obj") else cfg_ptr
+                        raw_b = getattr(cfg_o, "api_key", b"") or b""
+                        hit_calls.append(("auth", raw_b.decode("utf-8")))
+                        return qfc.QF_OK
+
+                    def qf_default_upscaler_create_params(self):
+                        return qfc.QFUpscalerCreateParams(struct_size=ctypes.sizeof(qfc.QFUpscalerCreateParams))
+
+                    def qf_upscaler_create(self, _p, out_h):
+                        hit_calls.append(("create",))
+                        out_h._obj.value = 0x9901
+                        return qfc.QF_OK
+
+                    def qf_upscaler_destroy(self, _h):
+                        return None
+
+                hit_lib = _RegenCacheHitLib()
+                with qf_regen._UPSCALER_CACHE_LOCK:
+                    qf_regen._UPSCALER_CACHE.clear()
+                try:
+                    e1 = qf_regen._acquire_upscaler_entry(hit_lib, st_path, 0, api_key_override=KEY)
+                    self.assertEqual(hit_calls, [("auth", KEY), ("create",)])
+                    e2 = qf_regen._acquire_upscaler_entry(hit_lib, st_path, 0, api_key_override=KEY2)
+                    self.assertIs(e2, e1)
+                    self.assertEqual(hit_calls, [("auth", KEY), ("create",), ("auth", KEY2)])
+                    e3 = qf_regen._acquire_upscaler_entry(hit_lib, st_path, 0, api_key_override=None)
+                    self.assertIs(e3, e1)
+                    self.assertEqual(hit_calls, [("auth", KEY), ("create",), ("auth", KEY2)])
+                finally:
+                    with qf_regen._UPSCALER_CACHE_LOCK:
+                        qf_regen._UPSCALER_CACHE.clear()
+
+                # 9. qf_modelpatcher runtime QF_ERR_AUTH interception, key redaction & emit_event=True
+                qf_mp = _load_modelpatcher_mod("qf_modelpatcher_auth_test", qfe)
+                mp_lib_log = []
+                mp_sess_events = []
+
+                class _ModelPatcherAuthLib:
+                    def __init__(self, fail_op, err_code=qfc.QF_ERR_AUTH, err_msg=leaked_msg):
+                        self.fail_op = fail_op
+                        self.err_code = err_code
+                        self.err_msg = err_msg
+
+                    def qf_version(self):
+                        return b"0.0.28"
+
+                    def qf_last_error(self):
+                        mp_lib_log.append("last_error")
+                        return self.err_msg
+
+                    def qf_xfm_session_begin(self, *_a):
+                        mp_lib_log.append("begin")
+                        return self.err_code if self.fail_op == "begin" else qfc.QF_OK
+
+                    def qf_xfm_step(self, *_a):
+                        mp_lib_log.append("step")
+                        return self.err_code if self.fail_op == "step" else qfc.QF_OK
+
+                    def qf_xfm_step_refs(self, *_a):
+                        mp_lib_log.append("step_refs")
+                        return self.err_code if self.fail_op == "step_refs" else qfc.QF_OK
+
+                    def qf_xfm_step_av(self, *_a):
+                        mp_lib_log.append("step_av")
+                        return self.err_code if self.fail_op == "step_av" else qfc.QF_OK
+
+                def _make_stub_session_model(lb):
+                    eng = types.SimpleNamespace(
+                        lib=lb,
+                        xfm=0x7700,
+                        device_id=None,
+                        current_session=0x7701,
+                        end_session_if_open=lambda: mp_sess_events.append("end"),
+                    )
+                    m_obj = qf_mp.QFImageSessionModel.__new__(qf_mp.QFImageSessionModel)
+                    m_obj._qf = eng
+                    m_obj._num_steps = 1
+                    m_obj._stage_last_sigma = None
+                    m_obj._SUPPORTS_COND_SELECT = False
+                    m_obj._SUPPORTS_AUDIO_COND_SELECT = False
+                    m_obj._ctx_key_assigner = qf_mp._CtxKeyAssigner()
+                    m_obj._clear_schedule_cache = lambda: mp_sess_events.append("clr")
+                    m_obj.device = None
+                    m_obj.current_patcher = None
+                    m_obj._qf_load_device = None
+                    return m_obj
+
+                busy_leaked_msg = (
+                    f"[QF_GUIDANCE:INVALID_API_KEY] Rejected {KEY} busy_check "
+                    "(pricing: https://www.quantfunc.com/#pricing | account: https://www.quantfunc.com/account)"
+                ).encode("utf-8")
+                step_p = qfe.QFStepParams()
+                step_rp = qfe.QFStepRefsParams()
+                step_mp = qfe.QFStepAvParams()
+                with mock.patch.object(qf_mp.torch.cuda, "is_available", return_value=False):
+                    for mp_op, mp_msg, mp_fn in (
+                        (
+                            "begin",
+                            busy_leaked_msg,
+                            lambda mm: mm._open_native_session("FLUX2", (1, 8, 8), qfe.QF_DTYPE_BF16, 512, 512, {}),
+                        ),
+                        (
+                            "step",
+                            leaked_msg,
+                            lambda mm: mm._call_denoise_step(step_p, "FLUX2 qf_xfm_step[step=0]", fn_name="qf_xfm_step"),
+                        ),
+                        (
+                            "step_refs",
+                            leaked_msg,
+                            lambda mm: mm._call_denoise_step(
+                                step_rp, "KONTEXT qf_xfm_step_refs[step=0,refs=1]", fn_name="qf_xfm_step_refs"
+                            ),
+                        ),
+                        (
+                            "step_av",
+                            leaked_msg,
+                            lambda mm: mm._call_denoise_step_av(step_mp, "LTX2 qf_xfm_step_av[step=0]"),
+                        ),
+                    ):
+                        emitted.clear()
+                        mp_lib_log.clear()
+                        mp_sess_events.clear()
+                        mm = _make_stub_session_model(_ModelPatcherAuthLib(mp_op, qfc.QF_ERR_AUTH, mp_msg))
+                        with self.assertRaises(qfe._AuthRuntimeError) as ctx:
+                            mp_fn(mm)
+                        msg = str(ctx.exception)
+                        self.assertTrue(msg.startswith("[QF_GUIDANCE:INVALID_API_KEY]"), (mp_op, msg))
+                        self.assertNotIn(KEY, msg)
+                        self.assertIn("qf_***", msg)
+                        self.assertEqual(len(emitted), 1, mp_op)
+                        self.assertEqual(emitted[0][0], "quantfunc.auth_guidance")
+                        self.assertNotIn(KEY, emitted[0][1]["message"])
+                        self.assertEqual(mp_lib_log, [mp_op, "last_error"], mp_op)
+                        if mp_op != "begin":
+                            self.assertEqual(mp_sess_events, ["end", "clr"], mp_op)
+
+                    # Negative: non-auth C-API failures keep plain RuntimeError without emitting auth_guidance
+                    for mp_op, mp_fn in (
+                        ("begin", lambda mm: mm._open_native_session("FLUX2", (1, 8, 8), qfe.QF_DTYPE_BF16, 512, 512, {})),
+                        ("step", lambda mm: mm._call_denoise_step(step_p, "FLUX2 step", fn_name="qf_xfm_step")),
+                    ):
+                        emitted.clear()
+                        mm = _make_stub_session_model(
+                            _ModelPatcherAuthLib(mp_op, qfc.QF_ERR_INTERNAL, b"device launch failed")
+                        )
+                        with self.assertRaises(RuntimeError) as ctx:
+                            mp_fn(mm)
+                        self.assertNotIsInstance(ctx.exception, qfe._AuthRuntimeError)
+                        self.assertIn("failed: device launch failed", str(ctx.exception))
+                        self.assertEqual(emitted, [])
 
 
 class Reference(unittest.TestCase):
@@ -405,7 +1698,7 @@ class Retrofit(unittest.TestCase):
 # ── B: the plugin ─────────────────────────────────────────────────────────────────────────────────────────────────────
 _COMFY = os.environ.get("COMFY_ROOT")
 if _COMFY and (Path(_COMFY) / "comfy/model_management.py").is_file():
-    from host_loader_contract_test import plugin, torch   # imports ComfyUI (--cpu) and the plugin package
+    from host_loader_contract_test import plugin   # imports ComfyUI (--cpu) and the plugin package
 
     qfe, qfmp = plugin.qfe, plugin.qfmp
     mm = qfmp.comfy.model_management
@@ -547,17 +1840,49 @@ if _COMFY and (Path(_COMFY) / "comfy/model_management.py").is_file():
 
         def run_loader(self, name, api_key):
             seen = []
+            cls = plugin.NODE_CLASS_MAPPINGS[name]
+            family = getattr(cls, "QF_FAMILY", None)
+            if family is not None:
+                def builder(transformer1_path, bundle_dir, pinned_memory):
+                    seen.append(qfmp.LOADER_API_KEY.get())
+                    return types.SimpleNamespace(model=self.model())
+                with mock.patch.dict(plugin._FAMILY_BUILDERS, {family: builder}), \
+                        mock.patch.object(plugin, "_family_preset", return_value="preset"), \
+                        mock.patch.object(plugin, "_load_model_config", return_value=("/bundle", {"family": family})), \
+                        mock.patch.object(plugin, "_resolve_transformer", side_effect=lambda n: "/models/" + n):
+                    try:
+                        cls().load(transformer="t.safetensors", api_key=api_key)
+                    except RuntimeError as exc:
+                        return seen, exc
+                return seen, None
 
-            def builder(transformer1_path, bundle_dir, pinned_memory):
+            class _StopLoad(Exception):
+                pass
+
+            def _capture_pssr(*_a, **_kw):
                 seen.append(qfmp.LOADER_API_KEY.get())
-                return types.SimpleNamespace(model=self.model())
-            family = plugin.NODE_CLASS_MAPPINGS[name].QF_FAMILY
-            with mock.patch.dict(plugin._FAMILY_BUILDERS, {family: builder}), \
-                    mock.patch.object(plugin, "_family_preset", return_value="preset"), \
-                    mock.patch.object(plugin, "_load_model_config", return_value=("/bundle", {"family": family})), \
-                    mock.patch.object(plugin, "_resolve_transformer", side_effect=lambda n: "/models/" + n):
+                raise _StopLoad()
+
+            if name == "QuantFuncPSSRLoader":
+                pssr_mod = sys.modules[plugin.__name__ + ".qf_pssr"]
+                with mock.patch.object(pssr_mod, "_resolve_model_file", side_effect=_capture_pssr):
+                    try:
+                        cls().load("base.safetensors", "none", "vae.safetensors", api_key=api_key)
+                    except _StopLoad:
+                        return seen, None
+                    except RuntimeError as exc:
+                        return seen, exc
+            vsr_common = sys.modules[plugin.__name__ + ".qf_vsr_common"]
+            kwargs_by_loader = {
+                "QuantFuncSeedVR2Loader": {"dit_name": "seedvr2_ema_3b.safetensors", "vae_name": "vae.safetensors"},
+                "QuantFuncRelayVSRLoader": {"dit_name": "relayvsr_x4.safetensors", "vae_name": "vae.safetensors"},
+                "QuantFuncFlashVSRLoader": {"dit_name": "flashvsr_1_3b.safetensors", "vae_or_tcdecoder_name": "vae.safetensors"},
+            }[name]
+            with mock.patch.object(vsr_common, "resolve_model_file", side_effect=_capture_pssr):
                 try:
-                    plugin.NODE_CLASS_MAPPINGS[name]().load(transformer="t.safetensors", api_key=api_key)
+                    cls().load(**kwargs_by_loader, api_key=api_key)
+                except _StopLoad:
+                    return seen, None
                 except RuntimeError as exc:
                     return seen, exc
             return seen, None
@@ -1601,6 +2926,1272 @@ class FieldScript(unittest.TestCase):
             "queued": "",
             "posts": 0,
         })
+
+
+_GUIDANCE_DRIVER = r"""
+import { app } from "./scripts/app.js";
+import { api } from "./scripts/api.js";
+
+const CFG = __CONFIG_JSON__;
+
+class MiniEl {
+  constructor(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.id = "";
+    this.attributes = {};
+    this.children = [];
+    this.parentNode = null;
+    this.type = "";
+    this.value = "";
+    this.href = "";
+    this.target = "";
+    this.rel = "";
+    this.disabled = false;
+    this.autocomplete = "";
+    this.placeholder = "";
+    this.listeners = {};
+    this._textContent = "";
+  }
+  get textContent() { return this._textContent; }
+  set textContent(v) { this._textContent = String(v ?? ""); }
+  setAttribute(k, v) {
+    const val = String(v);
+    this.attributes[k] = val;
+    if (k === "id") this.id = val;
+  }
+  getAttribute(k) {
+    if (k === "id") return this.id || this.attributes[k] || null;
+    return this.attributes[k] ?? null;
+  }
+  appendChild(ch) {
+    ch.parentNode = this;
+    this.children.push(ch);
+    return ch;
+  }
+  remove() {
+    if (this.parentNode) {
+      this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+      this.parentNode = null;
+    }
+  }
+  addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); }
+  dispatchEvent(ev) {
+    ev.target ??= this;
+    for (const fn of this.listeners[ev.type] ?? []) fn(ev);
+  }
+  querySelectorAll(sel) {
+    const m = /^\[([a-z0-9-]+)="([^"]+)"\]$/.exec(sel);
+    const out = [];
+    const walk = (n) => {
+      for (const ch of n.children) {
+        if (m && ch.getAttribute(m[1]) === m[2]) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] ?? null; }
+  collectText() {
+    let s = this._textContent;
+    for (const ch of this.children) s += "\n" + ch.collectText();
+    return s;
+  }
+}
+
+const body = new MiniEl("body");
+const docListeners = {};
+globalThis.document = {
+  body,
+  activeElement: null,
+  createElement(tag) { return new MiniEl(tag); },
+  getElementById(id) {
+    const walk = (n) => {
+      for (const ch of n.children) {
+        if (ch.id === id) return ch;
+        const found = walk(ch);
+        if (found) return found;
+      }
+      return null;
+    };
+    return walk(body);
+  },
+  querySelectorAll(sel) { return body.querySelectorAll(sel); },
+  querySelector(sel) { return body.querySelector(sel); },
+  addEventListener(t, fn) { (docListeners[t] ??= []).push(fn); },
+  removeEventListener(t, fn) { docListeners[t] = (docListeners[t] ?? []).filter((f) => f !== fn); },
+};
+
+const winListeners = {};
+const updatedEvents = [];
+globalThis.window = {
+  addEventListener(t, fn) { (winListeners[t] ??= []).push(fn); },
+  dispatchEvent(ev) {
+    if (ev.type === "quantfunc:api_key_updated") updatedEvents.push(ev.detail ?? {});
+    for (const fn of winListeners[ev.type] ?? []) fn(ev);
+  },
+};
+globalThis.CustomEvent = class CustomEvent {
+  constructor(type, init = {}) { this.type = type; this.detail = init.detail; }
+};
+globalThis.navigator = { language: "en-US", languages: ["en-US"] };
+
+const fireKeydown = (key) => {
+  for (const fn of [...(docListeners.keydown ?? [])]) fn({ key });
+};
+const tick = () => new Promise((r) => setTimeout(r, 0));
+
+await import("./extensions/ComfyUI-QuantFunc/quantfunc_api_key.js");
+const guidanceMod = await import("./extensions/ComfyUI-QuantFunc/quantfunc_auth_guidance.js");
+for (const ext of app.extensions) {
+  await ext.beforeRegisterNodeDef?.({}, { name: "QuantFuncLTXLoader", input: { hidden: { api_key: ["STRING", {}] } } });
+}
+for (const ext of app.extensions) {
+  await ext.setup?.();
+}
+
+const liveNode = {
+  id: 1,
+  comfyClass: "QuantFuncLTXLoader",
+  widgets: [],
+  addWidget(type, name, value, callback, options) {
+    const w = { type, name, value, callback, options };
+    this.widgets.push(w);
+    return w;
+  },
+};
+for (const ext of app.extensions) {
+  ext.nodeCreated?.(liveNode);
+}
+await tick();
+
+const out = { all7: [], zhTitles: {}, zhQuotas: {}, urlTests: {}, xssAndDedup: {}, saveTests: {}, metaKeys: Object.keys(guidanceMod.CODE_META || {}) };
+const codes7 = [
+  "TRIAL_EXPIRED_SUBSCRIBE_REQUIRED",
+  "API_KEY_REQUIRED",
+  "INVALID_API_KEY",
+  "SUBSCRIPTION_REQUIRED",
+  "SUBSCRIPTION_PAST_DUE",
+  "MACHINE_LIMIT_REACHED",
+  "UPGRADE_REQUIRED",
+  "PRO_CARD_NOT_ALLOWED",
+  "GPU_COUNT_LIMIT_EXCEEDED",
+  "BINDING_OFFLINE_LOCKED",
+  "K_SM120_USE_NVFP4",
+  "FUTURE_UNKNOWN_V9",
+];
+
+for (const code of codes7) {
+  guidanceMod.closeActiveModal(true);
+  navigator.language = "en-US";
+  navigator.languages = ["en-US"];
+  api.emit("quantfunc.auth_guidance", {
+    error_code: code,
+    user_message: "Detail for " + code,
+    slots_used: code === "MACHINE_LIMIT_REACHED" ? 2 : undefined,
+    slots_limit: code === "MACHINE_LIMIT_REACHED" ? 2 : undefined,
+  });
+  const m = document.querySelector('[data-qf-role="auth-guidance-modal"]');
+  const inp = m.querySelector('[data-qf-role="api-key-input"]');
+  const quota = m.querySelector('[data-qf-role="quota"]');
+  out.all7.push({
+    code,
+    hasModal: Boolean(m),
+    hasInput: Boolean(inp),
+    inputType: inp ? inp.type : null,
+    quotaText: quota ? quota.textContent : "",
+    titleEn: m.querySelector('[data-qf-role="title"]').textContent,
+    summaryEn: m.querySelector('[data-qf-role="summary"]').textContent,
+  });
+  m.querySelector('[data-qf-role="lang-toggle"]').dispatchEvent({ type: "click" });
+  out.zhTitles[code] = m.querySelector('[data-qf-role="title"]').textContent;
+  out.zhQuotas[code] = quota ? quota.textContent : "";
+  guidanceMod.closeActiveModal(true);
+}
+
+// C06: saved:false / HTTP 500 vs saved:true
+api.emit("quantfunc.auth_guidance", { error_code: "API_KEY_REQUIRED" });
+const modalSave = document.querySelector('[data-qf-role="auth-guidance-modal"]');
+const keyInp = modalSave.querySelector('[data-qf-role="api-key-input"]');
+const saveBtn = modalSave.querySelector('[data-qf-role="api-key-save"]');
+const statusEl = modalSave.querySelector('[data-qf-role="api-key-status"]');
+keyInp.value = CFG.KEY;
+
+api.postMode = "unsaved";
+saveBtn.dispatchEvent({ type: "click" });
+await tick(); await tick();
+out.saveTests.afterUnsaved = {
+  modals: document.querySelectorAll('[data-qf-role="auth-guidance-modal"]').length,
+  updatedCount: updatedEvents.length,
+  statusHasText: statusEl.textContent.length > 0,
+  statusLeaksKey: statusEl.textContent.includes(CFG.KEY),
+};
+
+api.postMode = "http500";
+saveBtn.dispatchEvent({ type: "click" });
+await tick(); await tick();
+out.saveTests.afterHttp500 = {
+  modals: document.querySelectorAll('[data-qf-role="auth-guidance-modal"]').length,
+  updatedCount: updatedEvents.length,
+};
+
+api.postMode = "saved";
+api.shown = CFG.SHORT;
+saveBtn.dispatchEvent({ type: "click" });
+await tick(); await tick();
+out.saveTests.afterSaved = {
+  modals: document.querySelectorAll('[data-qf-role="auth-guidance-modal"]').length,
+  inputCleared: keyInp.value === "",
+  updatedEvents: updatedEvents.slice(),
+  rowValue: liveNode.widgets[0].value,
+};
+
+// C07: URL charset filter, XSS textContent, execution_error redaction, 1500ms dedup, anti-stack, Escape
+guidanceMod.closeActiveModal(true);
+const badUrls = [
+  "https://www.quantfunc.com/%5Bbad",
+  "https://www.quantfunc.com/%2E%2E/bad",
+  "https://user@www.quantfunc.com/account",
+  "https://www.quantfunc.com/[evil]",
+  "javascript:alert(1)",
+  "http://www.quantfunc.com/account",
+];
+out.urlTests.rejected = badUrls.map((u) => guidanceMod.isAllowedGuidanceUrl(u));
+out.urlTests.allowed = [
+  "https://www.quantfunc.com/#pricing",
+  "https://www.quantfunc.com/account?tab=billing",
+].map((u) => guidanceMod.isAllowedGuidanceUrl(u));
+
+api.emit("execution_error", {
+  exception_message: "Wrapped failure\n[QF_GUIDANCE:SUBSCRIPTION_REQUIRED] spoof (pricing: https://www.quantfunc.com/#pricing | account: https://www.quantfunc.com/account)",
+});
+out.xssAndDedup.afterSpoofModals = document.querySelectorAll('[data-qf-role="auth-guidance-modal"]').length;
+
+const errMsg = `[QF_GUIDANCE:INVALID_API_KEY] <script>alert(1)</script> bad key ${CFG.KEY} (pricing: https://www.quantfunc.com/%5B | account: javascript:alert(1))`;
+api.emit("execution_error", { exception_message: errMsg });
+api.emit("execution_error", { exception_message: errMsg });
+api.emit("execution_error", { exception_message: errMsg });
+const mXss = document.querySelector('[data-qf-role="auth-guidance-modal"]');
+out.xssAndDedup.after3BurstModals = document.querySelectorAll('[data-qf-role="auth-guidance-modal"]').length;
+out.xssAndDedup.fullText = mXss.collectText();
+out.xssAndDedup.upgradeHref = mXss.querySelector('[data-qf-role="upgrade-link"]').href;
+out.xssAndDedup.accountHref = mXss.querySelector('[data-qf-role="account-link"]').href;
+
+api.emit("quantfunc.auth_guidance", { error_code: "SUBSCRIPTION_PAST_DUE" });
+out.xssAndDedup.afterSwitchCodeModals = document.querySelectorAll('[data-qf-role="auth-guidance-modal"]').length;
+
+fireKeydown("Escape");
+out.xssAndDedup.afterEscapeModals = document.querySelectorAll('[data-qf-role="auth-guidance-modal"]').length;
+
+console.log(JSON.stringify(out));
+"""
+
+
+class AuthGuidanceJs(unittest.TestCase):
+    """C05-C08: Node execution of web/quantfunc_auth_guidance.js & integration with web/quantfunc_api_key.js."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.out = None
+        cls.js_src = (PLUGIN / "web" / "quantfunc_auth_guidance.js").read_text(encoding="utf-8")
+        node = shutil.which("node")
+        if node is None:
+            return
+        d = tempfile.mkdtemp(prefix="qf_guidance_js_")
+        try:
+            (Path(d) / "package.json").write_text('{"type": "module"}', encoding="utf-8")
+            (Path(d) / "scripts").mkdir()
+            (Path(d) / "scripts" / "app.js").write_text(_APP_STUB, encoding="utf-8")
+            api_stub = (
+                "export const api = {\n"
+                "  shown: '', postMode: 'saved', listeners: {},\n"
+                "  addEventListener(t, fn) { (this.listeners[t] ??= []).push(fn); },\n"
+                "  emit(t, detail) { for (const fn of this.listeners[t] ?? []) fn({ detail }); },\n"
+                "  async fetchApi(route, opts = {}) {\n"
+                "    if ((opts.method ?? 'GET') === 'GET') return { ok: true, status: 200, json: async () => ({ shown: this.shown }) };\n"
+                "    if (this.postMode === 'http500') return { ok: false, status: 500, json: async () => ({}) };\n"
+                "    if (this.postMode === 'unsaved') return { ok: true, status: 200, json: async () => ({ ref: 'qfk:' + '1'.repeat(32), saved: false, shown: '' }) };\n"
+                "    return { ok: true, status: 200, json: async () => ({ ref: 'qfk:' + '1'.repeat(32), saved: true, shown: this.shown }) };\n"
+                "  }\n"
+                "};\n"
+            )
+            (Path(d) / "scripts" / "api.js").write_text(api_stub, encoding="utf-8")
+            ext = Path(d) / "extensions" / "ComfyUI-QuantFunc"
+            ext.mkdir(parents=True)
+            shutil.copy(PLUGIN / "web" / "quantfunc_auth_guidance.js", ext)
+            shutil.copy(PLUGIN / "web" / "quantfunc_api_key.js", ext)
+            cfg = {"KEY": KEY, "SHORT": SHORT}
+            (Path(d) / "driver.mjs").write_text(
+                _GUIDANCE_DRIVER.replace("__CONFIG_JSON__", json.dumps(cfg)), encoding="utf-8"
+            )
+            r = subprocess.run([node, "driver.mjs"], cwd=d, capture_output=True, encoding="utf-8", timeout=60)
+            if r.returncode != 0:
+                raise AssertionError(f"node guidance driver failed: {r.stderr[-2000:]}")
+            cls.out = json.loads(r.stdout.strip().splitlines()[-1])
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def setUp(self):
+        if self.out is None:
+            skip(self, "node is not installed")
+
+    def test_zero_inner_html_sink_in_source(self):
+        self.assertNotIn("innerHTML", self.js_src)
+        self.assertNotIn("outerHTML", self.js_src)
+        self.assertNotIn("insertAdjacentHTML", self.js_src)
+
+    def test_c05_all_7_codes_unknown_and_bilingual(self):
+        by_code = {row["code"]: row for row in self.out["all7"]}
+        expected_known = {
+            "TRIAL_EXPIRED_SUBSCRIBE_REQUIRED",
+            "API_KEY_REQUIRED",
+            "INVALID_API_KEY",
+            "SUBSCRIPTION_REQUIRED",
+            "SUBSCRIPTION_PAST_DUE",
+            "MACHINE_LIMIT_REACHED",
+            "UPGRADE_REQUIRED",
+            "PRO_CARD_NOT_ALLOWED",
+            "GPU_COUNT_LIMIT_EXCEEDED",
+            "BINDING_OFFLINE_LOCKED",
+            "K_SM120_USE_NVFP4",
+        }
+        self.assertEqual(set(by_code.keys()), expected_known | {"FUTURE_UNKNOWN_V9"})
+        for kcode in expected_known:
+            self.assertIn(kcode, self.js_src)
+            self.assertNotEqual(by_code[kcode]["titleEn"], "QuantFunc Authorization Notice", kcode)
+        self.assertNotIn("device slots", self.js_src.lower())
+        self.assertNotIn("设备名额", self.js_src)
+        self.assertNotIn("已绑定设备", self.js_src)
+        for code in ("TRIAL_EXPIRED_SUBSCRIBE_REQUIRED", "API_KEY_REQUIRED", "INVALID_API_KEY"):
+            self.assertTrue(by_code[code]["hasModal"], code)
+            self.assertTrue(by_code[code]["hasInput"], code)
+            self.assertEqual(by_code[code]["inputType"], "password", code)
+        for code in (
+            "SUBSCRIPTION_REQUIRED",
+            "SUBSCRIPTION_PAST_DUE",
+            "MACHINE_LIMIT_REACHED",
+            "UPGRADE_REQUIRED",
+            "PRO_CARD_NOT_ALLOWED",
+            "GPU_COUNT_LIMIT_EXCEEDED",
+            "BINDING_OFFLINE_LOCKED",
+            "K_SM120_USE_NVFP4",
+            "FUTURE_UNKNOWN_V9",
+        ):
+            self.assertTrue(by_code[code]["hasModal"], code)
+            self.assertFalse(by_code[code]["hasInput"], code)
+            self.assertTrue(self.out["zhTitles"].get(code), code)
+        self.assertEqual(by_code["MACHINE_LIMIT_REACHED"]["quotaText"], "Seats used: 2/2")
+        self.assertEqual(self.out["zhQuotas"]["MACHINE_LIMIT_REACHED"], "当前已用授权席位：2/2 席")
+        self.assertIn("NVFP4", by_code["K_SM120_USE_NVFP4"]["titleEn"])
+        self.assertIn("nvfp4.safetensors", by_code["K_SM120_USE_NVFP4"]["summaryEn"].lower())
+        self.assertIn("NVFP4", self.out["zhTitles"]["K_SM120_USE_NVFP4"])
+        self.assertEqual(by_code["FUTURE_UNKNOWN_V9"]["titleEn"], "QuantFunc Authorization Notice")
+        self.assertEqual(self.out["zhTitles"]["FUTURE_UNKNOWN_V9"], "QuantFunc \u6388\u6743\u63d0\u793a")
+        self.assertEqual(self.out["zhTitles"]["TRIAL_EXPIRED_SUBSCRIBE_REQUIRED"], "QuantFunc 7 \u5929\u514d\u8d39\u8bd5\u7528\u5df2\u7ed3\u675f")
+
+    def test_c06_save_key_requires_ok_and_saved_true(self):
+        st = self.out["saveTests"]
+        self.assertEqual(st["afterUnsaved"], {
+            "modals": 1,
+            "updatedCount": 0,
+            "statusHasText": True,
+            "statusLeaksKey": False,
+        })
+        self.assertEqual(st["afterHttp500"], {"modals": 1, "updatedCount": 0})
+        self.assertEqual(st["afterSaved"], {
+            "modals": 0,
+            "inputCleared": True,
+            "updatedEvents": [{"shown": SHORT}],
+            "rowValue": SHORT,
+        })
+
+    def test_c07_url_charset_xss_redaction_dedup_and_escape(self):
+        self.assertEqual(self.out["urlTests"]["rejected"], [False] * 6)
+        self.assertEqual(self.out["urlTests"]["allowed"], [True, True])
+        xd = self.out["xssAndDedup"]
+        self.assertEqual(xd["afterSpoofModals"], 0)
+        self.assertEqual(xd["after3BurstModals"], 1)
+        self.assertEqual(xd["afterSwitchCodeModals"], 1)
+        self.assertEqual(xd["afterEscapeModals"], 0)
+        self.assertEqual(xd["upgradeHref"], "https://www.quantfunc.com/#pricing")
+        self.assertEqual(xd["accountHref"], "https://www.quantfunc.com/account")
+        self.assertNotIn(KEY, xd["fullText"])
+        self.assertIn("qf_***", xd["fullText"])
+        self.assertIn("<script>alert(1)</script>", xd["fullText"])
+
+
+class ClientAuthMutations(unittest.TestCase):
+    """M-C1..M-C3: executable mutations proving auth fail-closed, key sync, and UI security gates catch regressions."""
+
+    @staticmethod
+    def _exec_mutated(rel_path, mutator, mod_name):
+        src = (PLUGIN / rel_path).read_text(encoding="utf-8")
+        mut_src = mutator(src)
+        mod = types.ModuleType(mod_name)
+        mod.__file__ = str(PLUGIN / rel_path)
+        mod.__package__ = ""
+        if str(PLUGIN) not in sys.path:
+            sys.path.insert(0, str(PLUGIN))
+        sys.modules[mod_name] = mod
+        try:
+            with mock.patch("atexit.register", lambda *_a, **_kw: None):
+                exec(compile(mut_src, str(PLUGIN / rel_path), "exec"), mod.__dict__)
+            return mod
+        except BaseException:
+            sys.modules.pop(mod_name, None)
+            raise
+
+    def test_m_c1_fast_clip_and_h3_upscaler_auth_intercept_caught(self):
+        qfc = _load_plugin_mod("qf_capi", "qf_capi.py")
+        qfe = _load_plugin_mod("qf_engine", "qf_engine.py")
+        guidance_msg = (
+            "[QF_GUIDANCE:TRIAL_EXPIRED_SUBSCRIBE_REQUIRED] Trial expired "
+            "(pricing: https://www.quantfunc.com/#pricing | account: https://www.quantfunc.com/account)"
+        ).encode("utf-8")
+
+        def mut_fc(src):
+            target = "        if st_probe == _qf_capi.QF_ERR_AUTH:"
+            self.assertIn(target, src)
+            return src.replace(target, "        if False:", 1)
+
+        def mut_h3u(src):
+            target = "    if st == _qfc.QF_ERR_AUTH:"
+            self.assertIn(target, src)
+            return src.replace(target, "    if False:", 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st_path = os.path.join(tmp, "m_c1.safetensors")
+            hb = json.dumps({}).encode("utf-8")
+            with open(st_path, "wb") as sfh:
+                sfh.write(struct.pack("<Q", len(hb)) + hb)
+
+            mut_fc_mod = self._exec_mutated("qf_fast_clip.py", mut_fc, "qf_fast_clip_mut_mc1")
+            try:
+                class _ClipAuthLib:
+                    def qf_auth_configure(self, _c):
+                        return qfc.QF_OK
+
+                    def qf_last_error(self):
+                        return guidance_msg
+
+                    def qf_clip_probe(self, _p, _cfg, _info):
+                        return qfc.QF_ERR_AUTH
+
+                fp_clip = types.SimpleNamespace(
+                    get_full_path_or_raise=lambda _f, _n: st_path,
+                    get_folder_paths=lambda _f: [tmp],
+                )
+                with (
+                    mock.patch.object(
+                        mut_fc_mod,
+                        "inspect_clip_checkpoint",
+                        return_value={
+                            "real_path": st_path,
+                            "resolved_type": "sd3",
+                            "is_standard_fp_or_fp8": True,
+                            "quant_formats": (),
+                            "tensors": {},
+                        },
+                    ),
+                    mock.patch.object(mut_fc_mod._qfe, "has_native_clip_api", return_value=True),
+                    mock.patch.object(
+                        mut_fc_mod,
+                        "_fallback_stock_clip",
+                        side_effect=AssertionError("M-C1 caught: fallback stock CLIP reached"),
+                    ),
+                ):
+                    with self.assertRaisesRegex(AssertionError, "M-C1 caught"):
+                        mut_fc_mod.QuantFuncFastCLIP().load_clip(
+                            "clip.safetensors", type="sd3", _folder_paths=fp_clip, _lib=_ClipAuthLib()
+                        )
+            finally:
+                sys.modules.pop("qf_fast_clip_mut_mc1", None)
+
+            mut_h3u_mod = self._exec_mutated("qf_h3_latent_upscaler.py", mut_h3u, "qf_h3_latent_upscaler_mut_mc1")
+            try:
+                class _H3uAuthLib:
+                    def qf_auth_configure(self, _c):
+                        return qfc.QF_OK
+
+                    def qf_last_error(self):
+                        return guidance_msg
+
+                    def qf_default_upscaler_create_params(self):
+                        return qfc.QFUpscalerCreateParams(struct_size=ctypes.sizeof(qfc.QFUpscalerCreateParams))
+
+                    def qf_upscaler_create(self, _p, _out):
+                        return qfc.QF_ERR_AUTH
+
+                fake_torch = types.SimpleNamespace(
+                    float16="f16",
+                    bfloat16="bf16",
+                    float32="f32",
+                    device=lambda t, i=0: types.SimpleNamespace(type=t, index=i),
+                    cuda=types.SimpleNamespace(is_available=lambda: True, get_device_capability=lambda _d: (8, 9)),
+                )
+                with (
+                    mock.patch.dict(os.environ, {"QF_UPSCALER_BACKEND": "auto"}),
+                    mock.patch.object(qfe, "has_ready_so", return_value=True),
+                    mock.patch.object(qfe, "load_lib", return_value=_H3uAuthLib()),
+                    mock.patch.object(qfe, "has_native_upscaler_api", return_value=True),
+                    mock.patch.object(qfe, "reclaim_comfy_vram_for_stage", return_value=None),
+                    mock.patch.object(qfe, "engine_version_tuple", return_value=(0, 0, 28)),
+                ):
+                    silently_fell_back = mut_h3u_mod._try_native_upscale_video_latent(
+                        types.SimpleNamespace(device=types.SimpleNamespace(type="cpu")),
+                        128,
+                        128,
+                        st_path,
+                        sharpness=1,
+                        enable_chunking=False,
+                        chunk_frames=16,
+                        dev=types.SimpleNamespace(type="cuda", index=0),
+                        mm_mod=None,
+                        torch_mod=fake_torch,
+                    )
+                self.assertIsNone(silently_fell_back, "M-C1 caught: QF_ERR_AUTH degraded silently to None")
+            finally:
+                sys.modules.pop("qf_h3_latent_upscaler_mut_mc1", None)
+
+    def test_m_c2_vae_vsr_pssr_auth_sync_override_and_allowlist_caught(self):
+        qfc = _load_plugin_mod("qf_capi", "qf_capi.py")
+        qfe = _load_plugin_mod("qf_engine", "qf_engine.py")
+        qf_vsr = _load_plugin_mod("qf_vsr_common", "qf_vsr_common.py")
+
+        def mut_eng_vae_sync(src):
+            anchor = "    @classmethod\n    def create(\n"
+            self.assertIn(anchor, src)
+            target = "        _sync_native_auth_config(lib, api_key_override=api_key_override, device_id=max(0, int(device_id)))"
+            self.assertIn(target, src)
+            return src.replace(target, "        pass", 1)
+
+        def mut_vsr_plan_drop_key(src):
+            target = "        _qfe._sync_native_auth_config(lib, api_key_override=_resolve_explicit_api_key(api_key_override))  # noqa: SLF001"
+            self.assertIn(target, src)
+            return src.replace(target, "        _qfe._sync_native_auth_config(lib)  # noqa: SLF001", 1)
+
+        def mut_vsr_allowlist(src):
+            target = '    "upscale_factor",\n})'
+            self.assertIn(target, src)
+            return src.replace(target, '    "upscale_factor",\n    "cache_dir",\n})', 1)
+
+        def mut_pssr_drop_override(src):
+            target = "                api_key_override=explicit_key,\n                device_id=int(primary_dev),"
+            self.assertIn(target, src)
+            return src.replace(target, "                api_key_override=None,\n                device_id=int(primary_dev),", 1)
+
+        def mut_regen_drop_cache_resync(src):
+            target = "            if api_key_override is not None:\n"
+            self.assertIn(target, src)
+            return src.replace(target, "            if False:\n", 1)
+
+        def mut_regen_drop_forward(src):
+            target = "            api_key_override=explicit_api_key,"
+            self.assertIn(target, src)
+            return src.replace(target, "            api_key_override=None,", 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            keyfile = os.path.join(tmp, "config.json")
+            with open(keyfile, "w", encoding="utf-8") as fh:
+                json.dump({"api_key": "", "server_url": "https://service.quantfunc.com"}, fh)
+            st_path = os.path.join(tmp, "m_c2.safetensors")
+            hb = json.dumps({}).encode("utf-8")
+            with open(st_path, "wb") as sfh:
+                sfh.write(struct.pack("<Q", len(hb)) + hb)
+
+            class _RecLib:
+                def __init__(self):
+                    self.calls = []
+
+                def qf_auth_configure(self, cfg_ptr):
+                    c = getattr(cfg_ptr, "_obj", cfg_ptr)
+                    self.calls.append(("auth", c.api_key.decode("utf-8", "replace") if c.api_key else ""))
+                    return qfc.QF_OK
+
+                def qf_version(self):
+                    return b"0.0.28"
+
+                def qf_last_error(self):
+                    return b""
+
+                def qf_device_query_caps(self, did, out_ptr):
+                    out = getattr(out_ptr, "_obj", out_ptr)
+                    out.device_id = int(did)
+                    out.arch_code = 89
+                    out.total_vram_bytes = 24 * 1024**3
+                    return qfc.QF_OK
+
+                def qf_default_vae_create_params(self):
+                    return qfe._QFVaeCreateParams(struct_size=ctypes.sizeof(qfe._QFVaeCreateParams))
+
+                def qf_vae_estimate_vram(self, _p, _e):
+                    return qfc.QF_OK
+
+                def qf_vae_create(self, _p, out_h):
+                    self.calls.append(("vae_create",))
+                    out_h._obj.value = 505
+                    return qfc.QF_OK
+
+                def qf_vae_destroy(self, _h):
+                    return None
+
+                def qf_vae_query_output_shape(self, *_a):
+                    return qfc.QF_OK
+
+                def qf_vae_resident_vram_bytes(self, _h, out_b):
+                    out_b._obj.value = 1
+                    return qfc.QF_OK
+
+                def qf_vae_unload_vram(self, *_a):
+                    return qfc.QF_OK
+
+                def qf_vae_decode(self, *_a):
+                    return qfc.QF_OK
+
+                def qf_vae_decode_batch(self, *_a):
+                    return qfc.QF_OK
+
+                def qf_default_vae_decode_params(self):
+                    return qfc.QFVaeDecodeParams(struct_size=ctypes.sizeof(qfc.QFVaeDecodeParams))
+
+                def qf_default_vae_decode_batch_params(self):
+                    return qfe._QFVaeDecodeBatchParams(struct_size=ctypes.sizeof(qfe._QFVaeDecodeBatchParams))
+
+                def qf_default_upscale_tile_plan_params(self):
+                    return qfc.QFUpscaleTilePlanParams(struct_size=ctypes.sizeof(qfc.QFUpscaleTilePlanParams))
+
+                def qf_upscale_plan_tiles(self, p_ptr):
+                    self.calls.append(("tile_plan",))
+                    p = getattr(p_ptr, "_obj", p_ptr)
+                    if p.out_num_tiles:
+                        p.out_num_tiles[0] = 1
+                    if p.out_tiles and int(p.out_tiles_cap) >= 1:
+                        r = p.out_tiles[0]
+                        r.in_x1, r.in_y1 = int(p.full_width), int(p.full_height)
+                        r.out_x1, r.out_y1 = int(p.full_width) * 2, int(p.full_height) * 2
+                    return qfc.QF_OK
+
+                def qf_default_xfm_create_params(self):
+                    return qfc.QFXfmCreateParams(struct_size=ctypes.sizeof(qfc.QFXfmCreateParams))
+
+                def qf_xfm_estimate_vram(self, *_a):
+                    return qfc.QF_OK
+
+                def qf_xfm_create(self, _p, out_h):
+                    self.calls.append(("xfm_create",))
+                    out_h._obj.value = 606
+                    return qfc.QF_OK
+
+                def qf_xfm_destroy(self, _h):
+                    return None
+
+                def qf_xfm_unload_vram(self, *_a):
+                    return qfc.QF_OK
+
+                def qf_default_session_begin_params(self):
+                    return qfc.QFSessionBeginParams(struct_size=ctypes.sizeof(qfc.QFSessionBeginParams))
+
+                def qf_xfm_session_begin(self, *_a):
+                    return qfc.QF_OK
+
+                def qf_xfm_session_end(self, *_a):
+                    return qfc.QF_OK
+
+                def qf_default_step_vsr_params(self):
+                    return qfc.QFStepVsrParams(struct_size=ctypes.sizeof(qfc.QFStepVsrParams))
+
+                def qf_xfm_step_vsr(self, *_a):
+                    return qfc.QF_OK
+
+                def qf_default_vae_decode_cond_params(self):
+                    return qfc.QFVaeDecodeCondParams(struct_size=ctypes.sizeof(qfc.QFVaeDecodeCondParams))
+
+                def qf_vae_decode_cond(self, *_a):
+                    return qfc.QF_OK
+
+                def qf_default_vsr_color_fix_params(self):
+                    return qfc.QFVsrColorFixParams(struct_size=ctypes.sizeof(qfc.QFVsrColorFixParams))
+
+                def qf_vsr_color_fix(self, *_a):
+                    return qfc.QF_OK
+
+                def qf_enhance_vsr_postprocess(self, *_a):
+                    return qfc.QF_OK
+
+            env_patch = {
+                "QUANTFUNC_API_KEY": "",
+                qfe._ENV_KEYFILE_OVERRIDE: keyfile,
+                "QF_CACHE_DIR": os.path.join(tmp, "cache"),
+            }
+            with mock.patch.dict(os.environ, env_patch):
+                # 1. QFVaeEngineHandle.create without _sync_native_auth_config skips auth before vae_create
+                mut_eng = self._exec_mutated("qf_engine.py", mut_eng_vae_sync, "qf_engine_mut_mc2")
+                try:
+                    lb1 = _RecLib()
+                    with mock.patch.object(mut_eng, "_refuse_second_arch", return_value=None):
+                        vh = mut_eng.QFVaeEngineHandle.create(lb1, weights_path=st_path, api_key_override=KEY)
+                        vh.vae = None
+                    self.assertFalse(any(c[0] == "auth" for c in lb1.calls), lb1.calls)
+                finally:
+                    sys.modules.pop("qf_engine_mut_mc2", None)
+
+                # 2. plan_vsr_tiles dropping api_key_override drops SecretTokenHolder(KEY) under S2 empty config.json
+                mut_vsr = self._exec_mutated("qf_vsr_common.py", mut_vsr_plan_drop_key, "qf_vsr_common_mut_mc2")
+                try:
+                    class _StubRgb2:
+                        shape = (1, 64, 64, 3)
+                        device = types.SimpleNamespace(type="cpu", index=None)
+
+                        def __getitem__(self, _i):
+                            return self
+
+                        def to(self, device=None):
+                            return self
+
+                    lb2 = _RecLib()
+                    mut_vsr.run_tiled_upscale(
+                        _StubRgb2(),
+                        128,
+                        128,
+                        scale_factor=2,
+                        align_multiple=16,
+                        tile_size=0,
+                        tile_overlap=0,
+                        vram_budget_bytes=0,
+                        bytes_per_out_px=12,
+                        tile_fn=lambda tile_in, _oh, _ow, _r: tile_in,
+                        lib=lb2,
+                        torch_mod=types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=lambda: False)),
+                        pipe_bundle={"_api_key_holder": mut_vsr.SecretTokenHolder(KEY)},
+                    )
+                    self.assertEqual(lb2.calls[0], ("auth", ""), "M-C2 caught: explicit pipe key dropped")
+                finally:
+                    sys.modules.pop("qf_vsr_common_mut_mc2", None)
+
+                # 3. Mutated VAE_CREATE_CONFIG_ALLOWLIST breaks 17-key freeze invariant & allows cache_dir
+                mut_allow = self._exec_mutated("qf_vsr_common.py", mut_vsr_allowlist, "qf_vsr_common_mut_allow")
+                try:
+                    self.assertNotEqual(len(mut_allow.VAE_CREATE_CONFIG_ALLOWLIST), 17)
+                    self.assertIn("cache_dir", mut_allow.VAE_CREATE_CONFIG_ALLOWLIST)
+                    allowed_bad = mut_allow.validate_vae_create_config({"cache_dir": "/tmp/x", "offload_mode": "auto"})
+                    self.assertEqual(allowed_bad["cache_dir"], "/tmp/x")
+                finally:
+                    sys.modules.pop("qf_vsr_common_mut_allow", None)
+
+                # 4. qf_pssr dropping api_key_override=explicit_key before xfm_create sends empty key
+                mut_pssr = self._exec_mutated("qf_pssr.py", mut_pssr_drop_override, "qf_pssr_mut_mc2")
+                try:
+                    lb4 = _RecLib()
+                    fp4 = types.SimpleNamespace(get_full_path=lambda _f, _n: st_path)
+                    qfmp_mod = qf_vsr.get_qfmp_module()
+                    tok4 = qfmp_mod.LOADER_API_KEY.set(KEY2)
+                    try:
+                        with (
+                            mock.patch.object(qfe, "_refuse_second_arch", return_value=None),
+                            mock.patch.object(
+                                mut_pssr,
+                                "_validate_pssr_parallel_config",
+                                side_effect=[(0, None), (0, None)],
+                            ),
+                        ):
+                            (pb,) = mut_pssr.QuantFuncPSSRLoader().load(
+                                base_model="d.safetensors",
+                                draft_model="none",
+                                vae_name="d.safetensors",
+                                empty_context_file="none",
+                                _folder_paths=fp4,
+                                _lib=lb4,
+                            )
+                        pb["_vae_ctx"].vae = None
+                        pb["_xfm_ctx"].xfm = None
+                    finally:
+                        qfmp_mod.LOADER_API_KEY.reset(tok4)
+                    self.assertEqual(lb4.calls[0], ("auth", ""), "M-C2 caught: PSSR dropped explicit api_key_override")
+                finally:
+                    sys.modules.pop("qf_pssr_mut_mc2", None)
+
+                # 5. qf_openh3_regenerate dropping cache-hit resync or explicit_api_key forwarding drops session key
+                mut_regen_hit = self._exec_mutated("qf_openh3_regenerate.py", mut_regen_drop_cache_resync, "qf_regen_mut_hit_mc2")
+                try:
+                    class _RegenMc2Lib(_RecLib):
+                        def qf_xfm_step(self, *_a):
+                            return qfc.QF_OK
+
+                        def qf_default_upscaler_create_params(self):
+                            return qfc.QFUpscalerCreateParams(struct_size=ctypes.sizeof(qfc.QFUpscalerCreateParams))
+
+                        def qf_default_upscaler_run_params(self):
+                            return qfc.QFUpscalerRunParams(struct_size=ctypes.sizeof(qfc.QFUpscalerRunParams))
+
+                        def qf_upscaler_create(self, _p, out_h):
+                            self.calls.append(("upscaler_create",))
+                            out_h._obj.value = 707
+                            return qfc.QF_OK
+
+                        def qf_upscaler_destroy(self, _h):
+                            return None
+
+                        def qf_upscaler_run(self, *_a):
+                            return qfc.QF_OK
+
+                        def qf_upscaler_unload_vram(self, *_a):
+                            return qfc.QF_OK
+
+                        def qf_upscaler_resident_vram_bytes(self, *_a):
+                            return qfc.QF_OK
+
+                        def qf_xfm_set_sharp_branches(self, *_a):
+                            return qfc.QF_OK
+
+                        def qf_xfm_set_step_roi(self, *_a):
+                            return qfc.QF_OK
+
+                    lb5a = _RegenMc2Lib()
+                    with mut_regen_hit._UPSCALER_CACHE_LOCK:
+                        mut_regen_hit._UPSCALER_CACHE.clear()
+                    try:
+                        mut_regen_hit._acquire_upscaler_entry(lb5a, st_path, 0, api_key_override=KEY)
+                        mut_regen_hit._acquire_upscaler_entry(lb5a, st_path, 0, api_key_override=KEY2)
+                    finally:
+                        with mut_regen_hit._UPSCALER_CACHE_LOCK:
+                            mut_regen_hit._UPSCALER_CACHE.clear()
+                    self.assertEqual(lb5a.calls, [("auth", KEY), ("upscaler_create",)], "M-C2 caught: cache-hit resync dropped")
+                finally:
+                    sys.modules.pop("qf_regen_mut_hit_mc2", None)
+
+                mut_regen_fwd = self._exec_mutated("qf_openh3_regenerate.py", mut_regen_drop_forward, "qf_regen_mut_fwd_mc2")
+                try:
+                    class _RegenMc2FailLib(_RegenMc2Lib):
+                        def qf_upscaler_create(self, _p, _out_h):
+                            self.calls.append(("upscaler_create",))
+                            return qfc.QF_ERR_AUTH
+
+                    class _RegenMc2Lat:
+                        dtype = 2
+                        shape = (1, 24, 1, 8, 8)
+                        device = types.SimpleNamespace(type="cpu", index=None)
+
+                        def to(self, device=None, dtype=None, copy=False):
+                            return self
+
+                        def contiguous(self):
+                            return self
+
+                        def __sub__(self, _other):
+                            return self
+
+                        def __truediv__(self, _other):
+                            return self
+
+                    fake_t5 = types.SimpleNamespace(
+                        float32=1,
+                        float16=2,
+                        bfloat16=3,
+                        cuda=types.SimpleNamespace(is_available=lambda: False),
+                        device=lambda _s: types.SimpleNamespace(type="cpu", index=None),
+                    )
+                    lb5b = _RegenMc2FailLib()
+                    with mut_regen_fwd._UPSCALER_CACHE_LOCK:
+                        mut_regen_fwd._UPSCALER_CACHE.clear()
+                    with (
+                        mock.patch.object(mut_regen_fwd, "_resolve_openh3_norm_stats", return_value=(0.0, 1.0)),
+                        self.assertRaises(RuntimeError),
+                    ):
+                        mut_regen_fwd._execute_native_openh3_regenerate(
+                            lb5b,
+                            xfm_ptr=0xB201,
+                            model=types.SimpleNamespace(model=types.SimpleNamespace(_qf=types.SimpleNamespace(_api_key=KEY))),
+                            vid_lat=_RegenMc2Lat(),
+                            aud_lat=None,
+                            positive=None,
+                            geom={"lat_h": 8, "lat_w": 8, "pad_h": 0, "pad_w": 0, "full_ph": 4, "full_pw": 4},
+                            sigmas=[1.0, 0.0],
+                            upscale_path=st_path,
+                            upscale_method="latent",
+                            sharpness=1,
+                            sharp_path=None,
+                            curve_path=None,
+                            sharp_strength=0.0,
+                            tile_mode="tiled",
+                            latent_tile_size=128,
+                            latent_tile_overlap=16,
+                            video_cond_noise_aug=0.0,
+                            hyperflow_endpoint_mode="x0",
+                            freeze_clean_audio=False,
+                            primary_device=0,
+                            set_roi_fn=lambda _r: None,
+                            torch_mod=fake_t5,
+                        )
+                    self.assertEqual(lb5b.calls[0], ("auth", ""), "M-C2 caught: explicit_api_key forwarding dropped")
+                finally:
+                    sys.modules.pop("qf_regen_mut_fwd_mc2", None)
+
+    def test_m_c3_guidance_js_window_guard_and_opsec_caught(self):
+        # 1. Pure-Python OpSec hygiene mutation caught by check_auth_opsec (runs unconditionally, no Node needed)
+        opsec_mod = _load_plugin_mod("public_opsec_under_mc3", "tests/public_opsec_ip_hygiene_test.py")
+        try:
+            canary = bytes.fromhex("2e71665f6c6963656e7365").decode("ascii")
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "web").mkdir()
+                (root / "qf_api_key.py").write_text(
+                    (PLUGIN / "qf_api_key.py").read_text(encoding="utf-8") + f'\n_LEAK = "{canary}"\n',
+                    encoding="utf-8",
+                )
+                (root / "web" / "quantfunc_auth_guidance.js").write_text(
+                    (PLUGIN / "web" / "quantfunc_auth_guidance.js").read_text(encoding="utf-8") + f"\n// {canary}\n",
+                    encoding="utf-8",
+                )
+                (root / "web" / "quantfunc_api_key.js").write_text(
+                    (PLUGIN / "web" / "quantfunc_api_key.js").read_text(encoding="utf-8"),
+                    encoding="utf-8",
+                )
+                eng_src = (PLUGIN / "qf_engine.py").read_text(encoding="utf-8")
+                eng_anchor = 'f"https://www.quantfunc.com/account ({detail})."'
+                self.assertIn(eng_anchor, eng_src)
+                (root / "qf_engine.py").write_text(
+                    eng_src.replace(eng_anchor, f'f"https://www.quantfunc.com/account {canary} ({{detail}})."', 1),
+                    encoding="utf-8",
+                )
+                errs = opsec_mod.check_auth_opsec(root)
+                self.assertIn("AuthOpSec:qf_api_key.py", errs)
+                self.assertIn("AuthOpSec:web/quantfunc_auth_guidance.js", errs)
+                self.assertIn("AuthOpSec:qf_engine.py:_format_license_auth_error", errs)
+        finally:
+            sys.modules.pop("public_opsec_under_mc3", None)
+
+        # 2. Executable JS XSS/URL, saved===true gate, and window guard mutations under Node
+        node = shutil.which("node")
+        if node is None:
+            return
+        guidance_src = (PLUGIN / "web" / "quantfunc_auth_guidance.js").read_text(encoding="utf-8")
+        self.assertIn('if (!url.startsWith("https://")) {', guidance_src)
+        self.assertIn('const rest = url.slice("https://".length);', guidance_src)
+        self.assertIn("res.ok && answer?.saved === true", guidance_src)
+        mut_guid_src = guidance_src.replace(
+            'if (!url.startsWith("https://")) {\n    return false;\n  }',
+            "// mutated: scheme guard disabled",
+            1,
+        ).replace(
+            'const rest = url.slice("https://".length);',
+            'const rest = url.replace(/^https?:\\/\\//, "");',
+            1,
+        ).replace("res.ok && answer?.saved === true", "res.ok", 1)
+        self.assertNotIn("innerHTML", guidance_src)
+        self.assertIn("innerHTML", mut_guid_src + "\n// innerHTML sink canary\n")
+
+        key_src = (PLUGIN / "web" / "quantfunc_api_key.js").read_text(encoding="utf-8")
+        guard = 'typeof window !== "undefined" && '
+        self.assertIn(guard, key_src)
+        mut_key_src = key_src.replace(guard, "", 1)
+
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "package.json").write_text('{"type": "module"}', encoding="utf-8")
+            (Path(d) / "scripts").mkdir()
+            (Path(d) / "scripts" / "app.js").write_text("export const app = { registerExtension() {} };\n", encoding="utf-8")
+            (Path(d) / "scripts" / "api.js").write_text(
+                "export const api = {\n"
+                "  listeners: {},\n"
+                "  addEventListener(t, fn) { (this.listeners[t] ??= []).push(fn); },\n"
+                "  async fetchApi() { return { ok: true, status: 200, json: async () => ({ saved: false, shown: '' }) }; }\n"
+                "};\n",
+                encoding="utf-8",
+            )
+            ext = Path(d) / "extensions" / "ComfyUI-QuantFunc"
+            ext.mkdir(parents=True)
+            (ext / "quantfunc_auth_guidance.js").write_text(mut_guid_src, encoding="utf-8")
+            (ext / "quantfunc_api_key.js").write_text(mut_key_src, encoding="utf-8")
+
+            prelude = _GUIDANCE_DRIVER.split(
+                'await import("./extensions/ComfyUI-QuantFunc/quantfunc_api_key.js");'
+            )[0].replace("__CONFIG_JSON__", json.dumps({"KEY": KEY, "SHORT": SHORT}))
+            dom_driver = prelude + (
+                "const g = await import('./extensions/ComfyUI-QuantFunc/quantfunc_auth_guidance.js');\n"
+                "const httpAllowed = g.isAllowedGuidanceUrl('http://www.quantfunc.com/account');\n"
+                "g.handleAuthGuidancePayload({ error_code: 'API_KEY_REQUIRED' });\n"
+                "document.querySelector('[data-qf-role=\"api-key-input\"]').value = CFG.KEY;\n"
+                "document.querySelector('[data-qf-role=\"api-key-save\"]').dispatchEvent({ type: 'click' });\n"
+                "await tick(); await tick();\n"
+                "const unsavedClosed = document.querySelectorAll('[data-qf-role=\"auth-guidance-modal\"]').length === 0;\n"
+                "const unsavedBroadcast = updatedEvents.length;\n"
+                "console.log(JSON.stringify({ httpAllowed, unsavedClosed, unsavedBroadcast }));\n"
+            )
+            (Path(d) / "mut_dom_driver.mjs").write_text(dom_driver, encoding="utf-8")
+            r_dom = subprocess.run([node, "mut_dom_driver.mjs"], cwd=d, capture_output=True, encoding="utf-8", timeout=30)
+            self.assertEqual(r_dom.returncode, 0, r_dom.stderr)
+            res_dom = json.loads(r_dom.stdout.strip().splitlines()[-1])
+            self.assertTrue(res_dom["httpAllowed"], "M-C3 caught: scheme downgrade allowed")
+            self.assertTrue(res_dom["unsavedClosed"], "M-C3 caught: saved:false wrongly closed modal")
+            self.assertEqual(res_dom["unsavedBroadcast"], 1, "M-C3 caught: saved:false wrongly broadcast update")
+
+            win_driver = (
+                "let winErr = '';\n"
+                "try { await import('./extensions/ComfyUI-QuantFunc/quantfunc_api_key.js'); }\n"
+                "catch (e) { winErr = String(e && e.name) + ':' + String(e && e.message); }\n"
+                "console.log(JSON.stringify({ winErr }));\n"
+            )
+            (Path(d) / "mut_win_driver.mjs").write_text(win_driver, encoding="utf-8")
+            r_win = subprocess.run([node, "mut_win_driver.mjs"], cwd=d, capture_output=True, encoding="utf-8", timeout=30)
+            self.assertEqual(r_win.returncode, 0, r_win.stderr)
+            res_win = json.loads(r_win.stdout.strip().splitlines()[-1])
+            self.assertIn("ReferenceError", res_win["winErr"])
+
+    def test_m_c4_runtime_vae_clip_and_redaction_mutations_caught(self):
+        qfc = _load_plugin_mod("qf_capi", "qf_capi.py")
+        qfe = _load_plugin_mod("qf_engine", "qf_engine.py")
+        guidance_msg = (
+            f"[QF_GUIDANCE:INVALID_API_KEY] Bad {KEY} "
+            "(pricing: https://www.quantfunc.com/#pricing | account: https://www.quantfunc.com/account)"
+        ).encode("utf-8")
+
+        # 1. Dropping QF_ERR_AUTH branch in qf_engine._raise_vae_error prevents _AuthRuntimeError
+        vae_auth_anchor = (
+            'def _raise_vae_error(lib, fn_name, st, *, oom_prefix="QuantFunc native VAE", oom_include_fn=False):\n'
+            "    detail = last_err(lib)\n"
+            "    if st == QF_ERR_AUTH:"
+        )
+        vae_auth_mut = (
+            'def _raise_vae_error(lib, fn_name, st, *, oom_prefix="QuantFunc native VAE", oom_include_fn=False):\n'
+            "    detail = last_err(lib)\n"
+            "    if False:"
+        )
+        mut_vae_mod = self._exec_mutated(
+            "qf_engine.py",
+            lambda s: (self.assertIn(vae_auth_anchor, s), s.replace(vae_auth_anchor, vae_auth_mut, 1))[1],
+            "qf_engine_mut_mc4",
+        )
+        try:
+            class _VaeMutLib:
+                def qf_last_error(self):
+                    return guidance_msg
+
+                def qf_vae_decode(self, *_a):
+                    return qfc.QF_ERR_AUTH
+
+                def qf_vae_destroy(self, _h):
+                    return None
+
+            vh = mut_vae_mod.QFVaeEngineHandle(_VaeMutLib(), ctypes.c_void_p(0x5100))
+            try:
+                try:
+                    vh.decode(qfc.QFVaeDecodeParams())
+                except mut_vae_mod._AuthRuntimeError:
+                    self.fail("M-C4 escaped: mutated _raise_vae_error still raised _AuthRuntimeError")
+                except RuntimeError:
+                    pass
+            finally:
+                vh.destroy()
+        finally:
+            sys.modules.pop("qf_engine_mut_mc4", None)
+
+        # 2. Dropping QF_ERR_AUTH or redact_api_keys in qf_fast_clip.encode / _format_diag leaks secret or misses guidance
+        mut_fc_mod = self._exec_mutated(
+            "qf_fast_clip.py",
+            lambda s: (
+                s.replace("                if st == _qf_capi.QF_ERR_AUTH:", "                if False:", 1)
+                .replace("if callable(redact_fn) and detail:", "if False:", 1)
+            ),
+            "qf_fast_clip_mut_mc4",
+        )
+        try:
+            diag = mut_fc_mod._format_diag(
+                types.SimpleNamespace(qf_last_error=lambda: guidance_msg),
+                "QuantFuncFastCLIP: op",
+                qfc.QF_ERR_INTERNAL,
+            )
+            self.assertIn(KEY, diag, "M-C4 caught: dropping _format_diag redaction leaks key")
+            class _FakeArr:
+                shape = (1, 2)
+                dtype = 1
+                device = types.SimpleNamespace(type="cpu", index=None)
+                ndim = 2
+                _buf = (ctypes.c_uint8 * 64)()
+
+                def to(self, **_kw):
+                    return self
+
+                def contiguous(self):
+                    return self
+
+                def numel(self):
+                    return 2
+
+                def element_size(self):
+                    return 4
+
+                def data_ptr(self):
+                    return ctypes.addressof(self._buf)
+
+            mut_holder = mut_fc_mod._FastClipHandleHolder(
+                lib=types.SimpleNamespace(
+                    qf_last_error=lambda: guidance_msg,
+                    qf_clip_encode=lambda *_a: qfc.QF_ERR_AUTH,
+                    qf_clip_destroy=lambda _h: None,
+                ),
+                clip_handle=ctypes.c_void_p(0x5200),
+                info=qfc.QFClipInfo(hidden_size=2, num_layers=1, act_dtype=qfc.QF_DTYPE_FP32),
+                device_id=0,
+                unload_after_encode=False,
+            )
+            try:
+                fake_t = types.SimpleNamespace(
+                    float32=1,
+                    int32=2,
+                    device=lambda t, i=0: types.SimpleNamespace(type=t, index=i),
+                    empty=lambda *_a, **_kw: _FakeArr(),
+                )
+                with self.assertRaises(RuntimeError) as ctx:
+                    mut_holder.encode(input_ids_host=_FakeArr(), out_fp32=True, torch_mod=fake_t)
+                self.assertIn("qf_clip_encode failed", str(ctx.exception))
+            finally:
+                mut_holder.close()
+        finally:
+            sys.modules.pop("qf_fast_clip_mut_mc4", None)
+
+        # 3. Dropping st_run == _qfc.QF_ERR_AUTH in qf_h3_latent_upscaler degrades error to generic RuntimeError
+        mut_h3_mod = self._exec_mutated(
+            "qf_h3_latent_upscaler.py",
+            lambda s: s.replace("            if st_run == _qfc.QF_ERR_AUTH:", "            if False:", 1),
+            "qf_h3_upscaler_mut_mc4",
+        )
+        try:
+            class _Arr3:
+                shape = (1, 4, 2, 4, 4)
+                dtype = 1
+                device = types.SimpleNamespace(type="cpu", index=None)
+                _buf = (ctypes.c_uint8 * 512)()
+
+                def to(self, **_kw):
+                    return self
+
+                def contiguous(self):
+                    return self
+
+                def numel(self):
+                    return 128
+
+                def element_size(self):
+                    return 4
+
+                def data_ptr(self):
+                    return ctypes.addressof(self._buf)
+
+                def __sub__(self, _o):
+                    return self
+
+                def __truediv__(self, _o):
+                    return self
+
+            class _MutH3Lib:
+                def qf_auth_configure(self, _c):
+                    return qfc.QF_OK
+
+                def qf_last_error(self):
+                    return guidance_msg
+
+                def qf_default_upscaler_create_params(self):
+                    return qfc.QFUpscalerCreateParams(struct_size=ctypes.sizeof(qfc.QFUpscalerCreateParams))
+
+                def qf_default_upscaler_run_params(self):
+                    return qfc.QFUpscalerRunParams(struct_size=ctypes.sizeof(qfc.QFUpscalerRunParams))
+
+                def qf_upscaler_create(self, _p, out_h):
+                    out_h._obj.value = 0x5300
+                    return qfc.QF_OK
+
+                def qf_upscaler_run(self, *_a):
+                    return qfc.QF_ERR_AUTH
+
+                def qf_upscaler_destroy(self, _h):
+                    return None
+
+            with (
+                mock.patch.dict(os.environ, {"QF_UPSCALER_BACKEND": "auto", "QF_UPSCALER_DTYPE": "fp32"}),
+                mock.patch.object(qfe, "has_ready_so", return_value=True),
+                mock.patch.object(qfe, "load_lib", return_value=_MutH3Lib()),
+                mock.patch.object(qfe, "has_native_upscaler_api", return_value=True),
+                mock.patch.object(qfe, "reclaim_comfy_vram_for_stage", return_value=None),
+                mock.patch.object(mut_h3_mod, "_get_minimax_norm_stats", return_value=(0.0, 1.0)),
+            ):
+                fake_th = types.SimpleNamespace(
+                    float16=4,
+                    bfloat16=5,
+                    float32=1,
+                    device=lambda t, i=0: types.SimpleNamespace(type=t, index=i),
+                    empty=lambda *_a, **_kw: _Arr3(),
+                    no_grad=lambda: contextlib.nullcontext(),
+                    cuda=types.SimpleNamespace(is_available=lambda: True, get_device_capability=lambda _d: (8, 9)),
+                )
+                with self.assertRaisesRegex(RuntimeError, "qf_upscaler_run failed"):
+                    mut_h3_mod._try_native_upscale_video_latent(
+                        _Arr3(),
+                        8,
+                        8,
+                        "/tmp/u.st",
+                        sharpness=1,
+                        enable_chunking=False,
+                        chunk_frames=16,
+                        dev=types.SimpleNamespace(type="cuda", index=0),
+                        mm_mod=types.SimpleNamespace(soft_empty_cache=lambda: None),
+                        torch_mod=fake_th,
+                    )
+        finally:
+            sys.modules.pop("qf_h3_upscaler_mut_mc4", None)
+
+        # 4. Dropping QF_ERR_AUTH branch in qf_modelpatcher degrades begin/step/step_refs/step_av to generic RuntimeError
+        mp_auth_target = "if auth_code is not None and st == auth_code:"
+        mut_mp_mod = _load_modelpatcher_mod(
+            "qf_modelpatcher_mut_mc4",
+            qfe,
+            mutator=lambda s: (self.assertEqual(s.count(mp_auth_target), 3), s.replace(mp_auth_target, "if False:"))[1],
+        )
+
+        class _MutMpLib:
+            def qf_version(self):
+                return b"0.0.28"
+
+            def qf_last_error(self):
+                return guidance_msg
+
+            def qf_xfm_session_begin(self, *_a):
+                return qfc.QF_ERR_AUTH
+
+            def qf_xfm_step(self, *_a):
+                return qfc.QF_ERR_AUTH
+
+            def qf_xfm_step_refs(self, *_a):
+                return qfc.QF_ERR_AUTH
+
+            def qf_xfm_step_av(self, *_a):
+                return qfc.QF_ERR_AUTH
+
+        mut_mm = mut_mp_mod.QFImageSessionModel.__new__(mut_mp_mod.QFImageSessionModel)
+        mut_mm._qf = types.SimpleNamespace(
+            lib=_MutMpLib(),
+            xfm=0x7700,
+            device_id=None,
+            current_session=0x7701,
+            end_session_if_open=lambda: None,
+        )
+        mut_mm._num_steps = 1
+        mut_mm._stage_last_sigma = None
+        mut_mm._SUPPORTS_COND_SELECT = False
+        mut_mm._SUPPORTS_AUDIO_COND_SELECT = False
+        mut_mm._ctx_key_assigner = mut_mp_mod._CtxKeyAssigner()
+        mut_mm._clear_schedule_cache = lambda: None
+        mut_mm.device = None
+        mut_mm.current_patcher = None
+        mut_mm._qf_load_device = None
+        with mock.patch.object(mut_mp_mod.torch.cuda, "is_available", return_value=False):
+            for mut_call, exp_prefix in (
+                (lambda: mut_mm._open_native_session("FLUX2", (1, 8, 8), qfe.QF_DTYPE_BF16, 512, 512, {}), r"qf_xfm_session_begin \(FLUX2\) failed"),
+                (lambda: mut_mm._call_denoise_step(qfe.QFStepParams(), "FLUX2 qf_xfm_step", fn_name="qf_xfm_step"), "FLUX2 qf_xfm_step failed"),
+                (lambda: mut_mm._call_denoise_step(qfe.QFStepRefsParams(), "KONTEXT qf_xfm_step_refs", fn_name="qf_xfm_step_refs"), "KONTEXT qf_xfm_step_refs failed"),
+                (lambda: mut_mm._call_denoise_step_av(qfe.QFStepAvParams(), "LTX2 qf_xfm_step_av"), "LTX2 qf_xfm_step_av failed"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, exp_prefix) as mut_ctx:
+                    mut_call()
+                self.assertNotIsInstance(mut_ctx.exception, qfe._AuthRuntimeError)
 
 
 if __name__ == "__main__":

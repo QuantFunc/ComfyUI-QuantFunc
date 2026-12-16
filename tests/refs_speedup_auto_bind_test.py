@@ -10,7 +10,6 @@ Run:
 
 from __future__ import annotations
 
-import base64
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import gc

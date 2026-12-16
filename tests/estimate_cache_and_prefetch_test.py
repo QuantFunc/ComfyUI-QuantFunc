@@ -194,11 +194,11 @@ class EstimateCacheTests(unittest.TestCase):
 
         def fake_estimate_fail(_params_ptr, _est_ptr):
             calls[0] += 1
-            return plugin.qfe.QF_ERR_AUTH
+            return plugin.qfe.QF_ERR_IO
 
         fake_lib_fail = types.SimpleNamespace(
             qf_xfm_estimate_vram=fake_estimate_fail,
-            qf_last_error=lambda: b"auth rejected",
+            qf_last_error=lambda: b"io error",
         )
         with mock.patch.object(plugin.qfe, "_LIB", fake_lib_fail), \
              mock.patch.object(plugin.qfe, "_refuse_second_arch", lambda *_a, **_kw: None), \
@@ -208,6 +208,20 @@ class EstimateCacheTests(unittest.TestCase):
             self.assertIsNone(c1.bytes)
             self.assertIsNone(c2.bytes)
             self.assertEqual(calls[0], 2, "failed ColdNeed(None, err) must never be cached")
+            self.assertEqual(len(plugin._ESTIMATE_CACHE), 0)
+
+        fake_lib_auth = types.SimpleNamespace(
+            qf_xfm_estimate_vram=lambda _params_ptr, _est_ptr: plugin.qfe.QF_ERR_AUTH,
+            qf_last_error=lambda: (
+                b"[QF_GUIDANCE:API_KEY_REQUIRED] API key required "
+                b"(pricing: https://www.quantfunc.com/#pricing | account: https://www.quantfunc.com/account)"
+            ),
+        )
+        with mock.patch.object(plugin.qfe, "_LIB", fake_lib_auth), \
+             mock.patch.object(plugin.qfe, "_refuse_second_arch", lambda *_a, **_kw: None), \
+             mock.patch.object(plugin, "_read_auth", return_value=("", "https://srv.example")):
+            with self.assertRaisesRegex(RuntimeError, "API_KEY_REQUIRED"):
+                plugin._estimate_engine(str(self.weights), {"model_arch": "krea2"}, device_id=0)
             self.assertEqual(len(plugin._ESTIMATE_CACHE), 0)
 
         # Virtual / non-existent path skips cache without raising FileNotFoundError
@@ -1244,7 +1258,7 @@ class OsPageCachePrefetchTests(unittest.TestCase):
 
         # 1. Direct HDD (8:0 -> devices/pci/sdb) and NVMe (259:0 -> devices/pci/nvme0n1)
         sdb = _mk_dev("devices/pci/sdb", b"1\n")
-        nvme = _mk_dev("devices/pci/nvme0n1", b"0\n")
+        _mk_dev("devices/pci/nvme0n1", b"0\n")
         os.symlink("../../devices/pci/sdb", sys_root / "dev" / "block" / "8:0")
         os.symlink("../../devices/pci/nvme0n1", sys_root / "dev" / "block" / "259:0")
 
@@ -1313,7 +1327,7 @@ class OsPageCachePrefetchTests(unittest.TestCase):
         os.mkfifo(fifo_dev / "queue" / "rotational")
         os.symlink("../../devices/pci/fifodev", sys_root / "dev" / "block" / "8:6")
 
-        long_dev = _mk_dev("devices/pci/longdev", (b" " * 80) + b"1\n")
+        _mk_dev("devices/pci/longdev", (b" " * 80) + b"1\n")
         os.symlink("../../devices/pci/longdev", sys_root / "dev" / "block" / "8:7")
 
         def _probe_mm(maj, min_):

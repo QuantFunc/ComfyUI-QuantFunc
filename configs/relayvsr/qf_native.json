@@ -1,0 +1,55 @@
+{
+  "family": "relayvsr",
+  "display": "RelayVSR (x2 / x4 Sparse-Keyframe Video Upscaler)",
+  "notes": "RelayVSR sparse-keyframe 5B video super-resolution transformer paired with the RelayFlash conditional decoder for x2 and x4 upscaling and lossless audio passthrough.",
+  "require_header_check": true,
+  "required_tensor_hints": [
+    "lq_proj_in.conv1",
+    "positive_conditioning",
+    "patch_embedding"
+  ],
+  "file_hints": {
+    "transformer1": [
+      "*relayvsr*x2*",
+      "*relayvsr*x4*",
+      "*relay_vsr*"
+    ]
+  },
+  "exclude_file_hints": [
+    "*flash_vae*",
+    "*vae*",
+    "*lora*"
+  ],
+  "vsr_config": {
+    "supported_scales": [2, 4],
+    "default_scale": 4,
+    "align_multiple_by_scale": {
+      "2": 16,
+      "4": 8
+    },
+    "tile_align_multiple": 16,
+    "latent_channels": 48,
+    "cond_channels": 3,
+    "vae_arch": "relayvsr_flash",
+    "keyframe_stride": 15,
+    "default_sigma": 1.0,
+    "default_detail": 1.0,
+    "max_detail": 2.0,
+    "default_tile_h": 0,
+    "default_tile_w": 0,
+    "default_overlap": 64,
+    "low_vram_budget_mb": 4900,
+    "bytes_per_out_px": 96,
+    "default_color_mode": "none",
+    "default_fidelity_blend": 1.0,
+    "default_luminance_weight": 0.8,
+    "default_wavelet_levels": 5,
+    "conv1_in_by_scale": {
+      "2": 192,
+      "4": 768
+    },
+    "max_tile_index": 4096,
+    "max_resolution": 16384,
+    "min_resolution": 16
+  }
+}

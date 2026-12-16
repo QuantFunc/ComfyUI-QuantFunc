@@ -21,6 +21,8 @@ export const RESOLUTIONS = {
   "720p": 1280 * 720,
   "768p": 1344 * 768,
   "1080p": 1920 * 1080,
+  "2k": 2560 * 1440,
+  "4k": 3840 * 2160,
 };
 
 export const LAYOUT_STYLE_ID = "qf-resolution-preview-layout";

@@ -33,7 +33,9 @@ def _run():
 
     def eta_sampler(model, x, sigmas, extra_args=None, callback=None, disable=None,
                     eta=1.0, s_noise=1.0, noise_sampler=None, s_churn=0.0):
-        cap.clear(); cap.update(which="eta_body", eta=eta, s_churn=s_churn); return "ETA_ORIG"
+        cap.clear()
+        cap.update(which="eta_body", eta=eta, s_churn=s_churn)
+        return "ETA_ORIG"
 
     sig = fix.inspect.signature(eta_sampler)
     w_eta = fix._wrap(eta_sampler, "sample_x_eta", sig, sig.parameters)
@@ -59,7 +61,9 @@ def _run():
         euler_calls.update(model=model, sigmas=sigmas, extra_args=extra_args, disable=disable) or "EULER_SUB")
 
     def lcm_like(model, x, sigmas, extra_args=None, callback=None, disable=None, noise_sampler=None, s_noise=1.0):
-        cap.clear(); cap.update(which="lcm_body_RAN"); return "LCM_ORIG"   # must NOT be reached on QF-AV
+        cap.clear()
+        cap.update(which="lcm_body_RAN")
+        return "LCM_ORIG"   # must NOT be reached on QF-AV
 
     sig2 = fix.inspect.signature(lcm_like)
     w_lcm = fix._wrap(lcm_like, "sample_lcm", sig2, sig2.parameters)
@@ -79,7 +83,9 @@ def _run():
     #     euler-subbed, silently downgrading their 2nd-order predictor-corrector to 1st-order euler.)
     def heun_like(model, x, sigmas, extra_args=None, callback=None, disable=None,
                   s_churn=0.0, s_tmin=0.0, s_tmax=1e30, s_noise=1.0):
-        cap.clear(); cap.update(which="heun_body_RAN", s_churn=s_churn); return "HEUN_ORIG"
+        cap.clear()
+        cap.update(which="heun_body_RAN", s_churn=s_churn)
+        return "HEUN_ORIG"
     sig3 = fix.inspect.signature(heun_like)
     w_heun = fix._wrap(heun_like, "sample_heun", sig3, sig3.parameters)
     fix._resolve_qf_av = lambda m: m       # _ORIG_EULER is a lambda from arm (4) — must NOT be used here
@@ -91,7 +97,9 @@ def _run():
     #     (dpm_2_ancestral: 27KB no-audio) -> euler-SUBSTITUTED, NOT eta=0. Empirical override beats the proxy.
     assert "sample_dpm_2_ancestral" in fix._FORCE_EULER, "the measured breaker must be listed"
     def dpm2anc_like(model, x, sigmas, extra_args=None, callback=None, disable=None, eta=1.0, s_noise=1.0, noise_sampler=None):
-        cap.clear(); cap.update(which="dpm2anc_body_RAN"); return "DPM2ANC_ORIG"    # must NOT run on QF-AV
+        cap.clear()
+        cap.update(which="dpm2anc_body_RAN")
+        return "DPM2ANC_ORIG"    # must NOT run on QF-AV
     sig4 = fix.inspect.signature(dpm2anc_like)
     w_force = fix._wrap(dpm2anc_like, "sample_dpm_2_ancestral", sig4, sig4.parameters)  # name IS in _FORCE_EULER
     fix._resolve_qf_av = lambda m: m

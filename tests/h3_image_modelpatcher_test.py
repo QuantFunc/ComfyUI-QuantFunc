@@ -186,7 +186,6 @@ class H3ImageModelPatcherTest(unittest.TestCase):
         _write_st(self.default_st, {"video_patch_proj.weight": ("F32", [5376, 96])})
 
     def tearDown(self):
-        import shutil
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _build_model(self, weights_path=None, fill_value=2.0, indexed=False):

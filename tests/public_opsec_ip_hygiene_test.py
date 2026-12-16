@@ -30,10 +30,8 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import struct
 import subprocess
-import sys
 import tempfile
 import tokenize
 import unittest
@@ -512,15 +510,45 @@ CAS_DEFAULT_DOC_RE = re.compile(
     re.I,
 )
 BACKTICK_PY_RE = re.compile(r"`([A-Za-z0-9_./-]+\.py)`")
+AUTH_WEB_JS_FILES = (
+    "web/quantfunc_auth_guidance.js",
+    "web/quantfunc_api_key.js",
+)
+AUTH_OPSEC_RE = re.compile(
+    "(?:"
+    + "qf-" + "lic-" + "v2" + "|"
+    + "qf-" + "machine-" + "gpu-" + "v1" + "|"
+    + r"\.qf_" + "license" + "|"
+    + "qf_" + "license_" + "path" + "|"
+    + "6-" + "dig" + "it" + "|"
+    + "ac" + "count " + "uid" + "|"
+    + "uid-" + "bound" + "|"
+    + "not " + "api_" + "key" + "|"
+    + "ed" + "25519" + "|"
+    + "bin" + "ding_" + "epoch" + "|"
+    + "lea" + "se_" + "seq" + "|"
+    + "wrap" + "ped_" + "seed"
+    + ")",
+    re.I,
+)
 
 UI_SOURCE_FILES = (
     "__init__.py",
     "qf_cond_select.py",
     "qf_face_detect.py",
+    "qf_face_id.py",
     "qf_region_refine.py",
+    "qf_multigpu.py",
+    "qf_pssr.py",
+    "qf_openh3_regenerate.py",
+    "qf_vsr_common.py",
+    "qf_vsr_seedvr2.py",
+    "qf_vsr_relayvsr.py",
+    "qf_vsr_flashvsr.py",
     "qf_h3_progressive_sampler.py",
     "qf_h3_vae.py",
     "qf_fast_vae.py",
+    "qf_fast_clip.py",
     "qf_h3_flex_scheduler.py",
     "qf_h3_latent_upscaler.py",
     "qf_video_resolution.py",
@@ -657,14 +685,16 @@ def scan_five_channels(
 def _list_repo_files(root: Path) -> list[str]:
     if (root / ".git").exists():
         proc = subprocess.run(
-            ["git", "ls-files"],
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
             cwd=str(root),
             capture_output=True,
-            text=True,
-            encoding="utf-8",
             check=True,
         )
-        rels = set(proc.stdout.splitlines())
+        rels = {
+            f
+            for f in proc.stdout.decode("utf-8", "replace").split("\0")
+            if f and (root / f).is_file()
+        }
         if (root / _SELF_REL).is_file():
             rels.add(_SELF_REL)
         return sorted(rels)
@@ -758,6 +788,43 @@ def check_tier1(
     return errs
 
 
+_RUNTIME_DEPS_PACKAGING_DOCS = frozenset({
+    "docs/RUNTIME_DEPS_INSTALL.md",
+    "skills/quantfunc_install/SKILL.md",
+    "skills/quantfunc_update/SKILL.md",
+})
+_RUNTIME_DEPS_PACKAGING_HASHES = frozenset({
+    "3d95cd82d448c58fff35c3a3cbf124ce4e385adb3de5222cf3e776fd29e21bf9",
+    "6c98d71b59f181dca6e99e7a56b80d95d73aa0b1be9687da225b2cd478d983d9",
+    "eaa39896ef3ba6feaf79d4e1fc02475ba4cb7cab92d9f51965cb30cbd2dbe750",
+})
+
+
+def _pub_doc_paths(root: Path) -> list[str]:
+    """Return ordered public-facing documentation and root metadata paths relative to repo root."""
+    pub_docs = [
+        "README.md",
+        "README_zh.md",
+        "CHANGELOG.md",
+        "SECURITY.md",
+        "THIRD_PARTY_NOTICES.md",
+        "LICENSE",
+        ".gitignore",
+        "requirements.txt",
+        "example_workflows/assets/README.md",
+    ]
+    for sub in ("docs", "benchmarks"):
+        sub_dir = root / sub
+        if sub_dir.is_dir():
+            for dp in sorted(sub_dir.glob("*.md")):
+                pub_docs.append(dp.relative_to(root).as_posix())
+    skills_dir = root / "skills"
+    if skills_dir.is_dir():
+        for sp in sorted(skills_dir.rglob("*.md")):
+            pub_docs.append(sp.relative_to(root).as_posix())
+    return pub_docs
+
+
 def check_tier2(
     root: Path,
     *,
@@ -774,17 +841,23 @@ def check_tier2(
 ) -> list[str]:
     errs: list[str] = []
     allow = T2_ALLOW_UNDERSCORE_TOKENS if t2_allow is None else t2_allow
+    runtime_deps_idents = T2_IDENTS - _RUNTIME_DEPS_PACKAGING_HASHES
+    runtime_deps_substr = {
+        length: rem
+        for length, hset in T2_SUBSTR_BY_LEN.items()
+        if (rem := hset - _RUNTIME_DEPS_PACKAGING_HASHES)
+    }
 
-    def _scan_pub(label: str, text: str) -> None:
+    def _scan_pub(label: str, text: str, *, allow_runtime_deps_hashes: bool = False) -> None:
         hits = scan_five_channels(
             text,
-            idents=T2_IDENTS,
+            idents=runtime_deps_idents if allow_runtime_deps_hashes else T2_IDENTS,
             ngrams=T2_NGRAMS,
             cjk=T2_CJK,
             allow_underscore=allow,
             mask_safetensors=True,
             check_substr=True,
-            substr_by_len=T2_SUBSTR_BY_LEN,
+            substr_by_len=runtime_deps_substr if allow_runtime_deps_hashes else T2_SUBSTR_BY_LEN,
             substr_min_len=substr_min_len,
             substr_max_len=substr_max_len,
             enable_split_ngrams=enable_split_ngrams,
@@ -796,20 +869,7 @@ def check_tier2(
         if hits:
             errs.append(f"T2-scan {label}: {hits}")
 
-    pub_docs = [
-        "README.md",
-        "README_zh.md",
-        "CHANGELOG.md",
-        "SECURITY.md",
-        "LICENSE",
-        ".gitignore",
-        "requirements.txt",
-        "example_workflows/assets/README.md",
-    ]
-    docs_dir = root / "docs"
-    if docs_dir.is_dir():
-        for dp in sorted(docs_dir.glob("*.md")):
-            pub_docs.append(dp.relative_to(root).as_posix())
+    pub_docs = _pub_doc_paths(root)
 
     for rel in pub_docs:
         if rel in skip_docs:
@@ -818,7 +878,7 @@ def check_tier2(
         if not p.is_file():
             continue
         txt = p.read_text(encoding="utf-8")
-        _scan_pub(rel, txt)
+        _scan_pub(rel, txt, allow_runtime_deps_hashes=(rel in _RUNTIME_DEPS_PACKAGING_DOCS))
         if rel.endswith(".md") or rel == "LICENSE":
             for bad_url in FORBIDDEN_MARKETING_URLS:
                 if bad_url in txt:
@@ -894,6 +954,49 @@ def check_tier2(
         if ui_strs:
             _scan_pub(f"UI:{rel}", "\n".join(ui_strs))
 
+    for rel in AUTH_WEB_JS_FILES:
+        jp = root / rel
+        if not jp.is_file():
+            continue
+        jtxt = jp.read_text(encoding="utf-8")
+        _scan_pub(rel, jtxt)
+        for bad_url in FORBIDDEN_MARKETING_URLS:
+            if bad_url in jtxt:
+                errs.append(f"T2-forbidden-url {rel}")
+        if AUTH_OPSEC_RE.search(jtxt):
+            errs.append(f"T2-auth-opsec {rel}")
+
+    return errs
+
+
+def check_auth_opsec(root: Path) -> list[str]:
+    """Verify user-visible Python auth texts, docstrings, web JS, public docs, and region refine omit banned internals."""
+    errs: list[str] = []
+    for rel in (*AUTH_WEB_JS_FILES, "qf_api_key.py", "qf_region_refine.py", *_pub_doc_paths(root)):
+        p = root / rel
+        if not p.is_file():
+            continue
+        txt = p.read_text(encoding="utf-8")
+        if AUTH_OPSEC_RE.search(txt):
+            errs.append(f"AuthOpSec:{rel}")
+    eng_p = root / "qf_engine.py"
+    if eng_p.is_file():
+        eng_tree = ast.parse(eng_p.read_text(encoding="utf-8"))
+        for node in eng_tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name in (
+                "resolve_license_path",
+                "_format_license_auth_error",
+                "_sync_native_auth_config",
+                "enforce_multigpu_entitlement",
+            ):
+                doc = ast.get_docstring(node) or ""
+                if AUTH_OPSEC_RE.search(doc):
+                    errs.append(f"AuthOpSec:qf_engine.py:{node.name}.__doc__")
+                if node.name == "_format_license_auth_error":
+                    for s_expr in _extract_string_exprs(node):
+                        if AUTH_OPSEC_RE.search(s_expr):
+                            errs.append("AuthOpSec:qf_engine.py:_format_license_auth_error")
+                            break
     return errs
 
 
@@ -1064,12 +1167,16 @@ _FX = {
 
 def _make_minimal_public_tree(base: Path) -> Path:
     (base / "docs").mkdir(parents=True, exist_ok=True)
+    (base / "benchmarks").mkdir(parents=True, exist_ok=True)
     (base / "configs" / "demo").mkdir(parents=True, exist_ok=True)
     (base / "example_workflows").mkdir(parents=True, exist_ok=True)
     (base / "tests").mkdir(parents=True, exist_ok=True)
     (base / "qf_engine.py").write_text("# clean\n", encoding="utf-8")
     (base / "README.md").write_text("\n".join(CANONICAL_LINKS) + "\n", encoding="utf-8")
     (base / "README_zh.md").write_text("\n".join(CANONICAL_LINKS) + "\n", encoding="utf-8")
+    (base / "CHANGELOG.md").write_text("Clean release notes.\n", encoding="utf-8")
+    (base / "THIRD_PARTY_NOTICES.md").write_text("Clean notices.\n", encoding="utf-8")
+    (base / "benchmarks" / "README.md").write_text("Clean benchmarks.\n", encoding="utf-8")
     (base / "SECURITY.md").write_text(
         f"{SECURITY_EMAIL}\n{LEGAL_ENTITY}\n" + "\n".join(LEGAL_URLS) + "\nSee `qf_engine.py`.\n",
         encoding="utf-8",
@@ -1121,6 +1228,7 @@ class PublicOpsecIpHygieneTests(unittest.TestCase):
             *T3_SUBSTR_BY_LEN.values(),
             T2_IDENTS, T2_NGRAMS, T2_CJK,
             T3_IDENTS, T3_NGRAMS, T3_CJK,
+            _RUNTIME_DEPS_PACKAGING_HASHES,
         )
         for tbl in all_tables:
             self.assertGreater(len(tbl), 0)
@@ -1130,6 +1238,7 @@ class PublicOpsecIpHygieneTests(unittest.TestCase):
         self.assertEqual(check_tier1(PLUGIN_ROOT), [])
         self.assertEqual(check_tier2(PLUGIN_ROOT), [])
         self.assertEqual(check_tier3(PLUGIN_ROOT), [])
+        self.assertEqual(check_auth_opsec(PLUGIN_ROOT), [])
 
         # Explicit zero-self-leak check on this test file itself (strict T2 allowlist, zero exemption)
         self_src = (PLUGIN_ROOT / _SELF_REL).read_text(encoding="utf-8")
@@ -1330,6 +1439,109 @@ class PublicOpsecIpHygieneTests(unittest.TestCase):
             )
             errs = check_tier2(root)
             self.assertTrue(any("UI:qf_h3_vae.py" in e for e in errs), errs)
+
+        # 4. web/quantfunc_auth_guidance.js OpSec & T2 leak detection
+        with tempfile.TemporaryDirectory() as td:
+            root = _make_minimal_public_tree(Path(td))
+            (root / "web").mkdir()
+            (root / "web" / "quantfunc_auth_guidance.js").write_text(
+                f"// {canary}\nconst s = 'x" + ".qf_" + "lic" + "ense" + "';\n",
+                encoding="utf-8",
+            )
+            errs = check_tier2(root)
+            self.assertTrue(any("T2-scan web/quantfunc_auth_guidance.js" in e for e in errs), errs)
+            self.assertTrue(any("T2-auth-opsec web/quantfunc_auth_guidance.js" in e for e in errs), errs)
+
+    def test_pub_docs_tier2_and_check_auth_opsec_cover_all_docs_and_region_refine(self):
+        real_pub_docs = set(_pub_doc_paths(PLUGIN_ROOT))
+        for expected in (
+            "README.md",
+            "README_zh.md",
+            "CHANGELOG.md",
+            "SECURITY.md",
+            "THIRD_PARTY_NOTICES.md",
+            "LICENSE",
+            "docs/NETWORK.md",
+            "docs/USER_GUIDE.md",
+            "docs/RUNTIME_DEPS_INSTALL.md",
+            "skills/quantfunc_install/SKILL.md",
+            "skills/quantfunc_update/SKILL.md",
+            "benchmarks/README.md",
+        ):
+            self.assertIn(expected, real_pub_docs)
+
+        t2_canary = _u(_FX["under_a"])
+        auth_canary = "x" + ".qf_" + "lic" + "ense"
+
+        with tempfile.TemporaryDirectory() as td:
+            clean_root = _make_minimal_public_tree(Path(td))
+            (clean_root / "qf_region_refine.py").write_text("# clean region refine\n", encoding="utf-8")
+            self.assertEqual(check_tier2(clean_root), [])
+            self.assertEqual(check_auth_opsec(clean_root), [])
+
+        for doc_rel in ("THIRD_PARTY_NOTICES.md", "benchmarks/README.md"):
+            with self.subTest(t2_pub_doc=doc_rel):
+                with tempfile.TemporaryDirectory() as td:
+                    root = _make_minimal_public_tree(Path(td))
+                    with open(root / doc_rel, "a", encoding="utf-8") as fh:
+                        fh.write(f"\n{t2_canary}\n")
+                    errs = check_tier2(root)
+                    self.assertTrue(any(f"T2-scan {doc_rel}" in e for e in errs), errs)
+
+        auth_targets = (
+            "README.md",
+            "README_zh.md",
+            "CHANGELOG.md",
+            "SECURITY.md",
+            "LICENSE",
+            "docs/NETWORK.md",
+            "THIRD_PARTY_NOTICES.md",
+            "benchmarks/README.md",
+            "qf_region_refine.py",
+        )
+        for rel in auth_targets:
+            with self.subTest(auth_opsec_target=rel):
+                with tempfile.TemporaryDirectory() as td:
+                    root = _make_minimal_public_tree(Path(td))
+                    (root / "qf_region_refine.py").write_text("# clean\n", encoding="utf-8")
+                    with open(root / rel, "a", encoding="utf-8") as fh:
+                        fh.write(f"\n# {auth_canary}\n")
+                    errs = check_auth_opsec(root)
+                    self.assertIn(f"AuthOpSec:{rel}", errs, errs)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = _make_minimal_public_tree(Path(td))
+            sk = root / "skills" / "quantfunc_install" / "SKILL.md"
+            sk.parent.mkdir(parents=True, exist_ok=True)
+            sk.write_text("# clean skill\n", encoding="utf-8")
+            self.assertIn("skills/quantfunc_install/SKILL.md", _pub_doc_paths(root))
+            self.assertEqual(check_auth_opsec(root), [])
+            sk.write_text("# leak " + "ed" + "25519\n", encoding="utf-8")
+            self.assertIn("AuthOpSec:skills/quantfunc_install/SKILL.md", check_auth_opsec(root))
+
+        # Regression guards for the strict 3-file runtime-deps packaging hash scope:
+        # (i) Injecting the official runtime library token into docs/NETWORK.md MUST still be blocked by check_tier2;
+        # (ii) Injecting any other Tier 2 banned canary into skills/quantfunc_install/SKILL.md MUST still be blocked.
+        runtime_pkg_tok = _u("6375626c6173")
+        with tempfile.TemporaryDirectory() as td:
+            root = _make_minimal_public_tree(Path(td))
+            sk = root / "skills" / "quantfunc_install" / "SKILL.md"
+            sk.parent.mkdir(parents=True, exist_ok=True)
+            sk.write_text(f"# runtime deps\nUse {runtime_pkg_tok} wheel.\n", encoding="utf-8")
+            self.assertEqual(check_tier2(root), [])
+
+            with open(root / "docs" / "NETWORK.md", "a", encoding="utf-8") as fh:
+                fh.write(f"\n{runtime_pkg_tok}\n")
+            net_errs = check_tier2(root)
+            self.assertTrue(any("T2-scan docs/NETWORK.md" in e for e in net_errs), net_errs)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = _make_minimal_public_tree(Path(td))
+            sk = root / "skills" / "quantfunc_install" / "SKILL.md"
+            sk.parent.mkdir(parents=True, exist_ok=True)
+            sk.write_text(f"# runtime deps\n{t2_canary}\n", encoding="utf-8")
+            sk_errs = check_tier2(root)
+            self.assertTrue(any("T2-scan skills/quantfunc_install/SKILL.md" in e for e in sk_errs), sk_errs)
 
     # A19: Narrow multi-suffix .safetensors mask positive & smuggle negative controls
     def test_multi_suffix_safetensors_mask_and_smuggle(self):

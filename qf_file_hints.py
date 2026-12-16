@@ -121,22 +121,62 @@ def _strip_ckpt_prefix(key):
     return key
 
 
+def _no_dup_hook(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key in safetensors header: {k!r}")
+        out[k] = v
+    return out
+
+
+def _reject_const(val):
+    raise ValueError(f"non-standard JSON constant {val!r} in safetensors header")
+
+
+def _reject_nul_in_json_strings(obj, context):
+    """Recursively reject NUL characters inside parsed JSON string keys or values."""
+    if isinstance(obj, str):
+        if "\x00" in obj:
+            raise ValueError(f"JSON string contains NUL character in {context}")
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str) and "\x00" in k:
+                raise ValueError(f"JSON key contains NUL character in {context}")
+            _reject_nul_in_json_strings(v, context)
+    elif isinstance(obj, list):
+        for item in obj:
+            _reject_nul_in_json_strings(item, context)
+
+
+def strict_json_loads(text, *, context="JSON"):
+    """Parse JSON rejecting NUL bytes (including \\u0000 escapes), duplicate keys, and NaN/Inf."""
+    if "\x00" in text:
+        raise ValueError(f"NUL byte inside {context}")
+    obj = json.loads(text, object_pairs_hook=_no_dup_hook, parse_constant=_reject_const)
+    _reject_nul_in_json_strings(obj, context)
+    return obj
+
+
 def _open_regular_safetensors(path):
-    """Validate path points to a regular file before opening (prevents FIFO block/device DoS), then fstat check."""
+    """Open path non-blockingly and verify S_ISREG via fstat (prevents FIFO/device DoS)."""
     if not path or not isinstance(path, (str, bytes, os.PathLike)):
         raise ValueError(f"invalid checkpoint path: {path!r}")
-    st_pre = os.stat(path)
-    if not stat.S_ISREG(st_pre.st_mode):
-        raise ValueError(f"checkpoint path is not a regular file: {path!r}")
-    fh = open(path, "rb")
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags)
     try:
-        st_fd = os.fstat(fh.fileno())
+        st_fd = os.fstat(fd)
         if not stat.S_ISREG(st_fd.st_mode):
-            raise ValueError(f"checkpoint fd is not a regular file: {path!r}")
+            raise ValueError(f"checkpoint path is not a regular file: {path!r}")
+        fh = os.fdopen(fd, "rb")
+        fd = -1
         return fh, st_fd.st_size
-    except BaseException:
-        fh.close()
-        raise
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _read_safetensors_header_from_fh(fh, file_size, max_bytes=_MAX_SAFETENSORS_HEADER_BYTES):
@@ -159,13 +199,46 @@ def _read_safetensors_header_from_fh(fh, file_size, max_bytes=_MAX_SAFETENSORS_H
     raw = fh.read(hdr_len)
     if len(raw) != hdr_len:
         raise ValueError(f"truncated safetensors header ({len(raw)} < {hdr_len} bytes)")
+    if b"\x00" in raw:
+        raise ValueError("NUL byte inside safetensors header")
     try:
-        hdr = json.loads(raw.decode("utf-8"))
+        hdr = strict_json_loads(raw.decode("utf-8"), context="safetensors header")
     except (UnicodeDecodeError, ValueError) as exc:
         raise ValueError(f"invalid safetensors header JSON: {exc}") from exc
     if not isinstance(hdr, dict):
         raise ValueError("safetensors header must be a JSON object")
     return hdr, prefix_size + hdr_len
+
+
+def read_safetensors_header_entries(fh, file_size, *, path="", max_bytes=_MAX_SAFETENSORS_HEADER_BYTES):
+    """Parse safetensors header and validate tensor entries, returning ``(tensors, metadata, data_start)``."""
+    hdr, data_start = _read_safetensors_header_from_fh(fh, file_size, max_bytes=max_bytes)
+    payload_len = file_size - data_start
+    metadata = {}
+    tensors = {}
+    label = path or "<safetensors>"
+    for k, v in hdr.items():
+        if k == "__metadata__":
+            if isinstance(v, dict):
+                metadata = dict(v)
+            continue
+        if not isinstance(v, dict) or "dtype" not in v or "shape" not in v or "data_offsets" not in v:
+            raise ValueError(f"malformed tensor entry {k!r} in {label!r}")
+        shape = v["shape"]
+        if not isinstance(shape, list) or not all(isinstance(d, int) and not isinstance(d, bool) and d >= 0 for d in shape):
+            raise ValueError(f"invalid shape for {k!r} in {label!r}")
+        offs = v["data_offsets"]
+        if (
+            not isinstance(offs, list)
+            or len(offs) != 2
+            or any(isinstance(x, bool) or not isinstance(x, int) for x in offs)
+        ):
+            raise ValueError(f"invalid data_offsets for {k!r} in {label!r}")
+        lo, hi = int(offs[0]), int(offs[1])
+        if lo < 0 or hi < lo or hi > payload_len:
+            raise ValueError(f"out-of-range offsets for {k!r} in {label!r}")
+        tensors[str(k)] = {"dtype": str(v["dtype"]), "shape": [int(d) for d in shape], "data_offsets": (lo, hi)}
+    return tensors, metadata, data_start
 
 
 def read_safetensors_header_safe(path, max_bytes=_MAX_SAFETENSORS_HEADER_BYTES):

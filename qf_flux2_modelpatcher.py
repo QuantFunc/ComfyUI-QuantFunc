@@ -268,12 +268,11 @@ class QFFlux2Model(qfmp.QFImageSessionModel, _FLUX2_BASE):
     _CHECK_STEP_CHANNELS_AND_CTX = True
     _NO_COND_HINT = "wire a FLUX.2 text encoder node (Qwen3 or Mistral3)"
     _REFUSED_HINT = (
-        " (pooled_output, attention_mask, view_grid, token_masks, reference_views, controlnet, "
+        " (pooled_output, attention_mask_img_shape, view_grid, token_masks, reference_views, controlnet, "
         "noise_concat, concat_latent_image, concat_mask, and hooks are unsupported)"
     )
     _ENGINE_IGNORED_COND_KEYS = (
         "pooled_output",
-        "attention_mask",
         "attention_mask_img_shape",
         "view_grid",
         "token_masks",
@@ -314,6 +313,12 @@ class QFFlux2Model(qfmp.QFImageSessionModel, _FLUX2_BASE):
         self._begin_ref_latents = None
 
     def _check_conds(self, kwargs):
+        am = kwargs.get("attention_mask", None)
+        if am is not None and getattr(am, "ndim", 0) > 2:
+            raise RuntimeError(
+                f"qf_native {self._TAG}: spatial/regional 'attention_mask' conditioning "
+                f"(ndim={getattr(am, 'ndim', 0)}) is unsupported{self._REFUSED_HINT}."
+            )
         self._require_step_refs_support(kwargs)
 
     def concat_cond(self, **kwargs):

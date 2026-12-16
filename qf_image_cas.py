@@ -201,14 +201,14 @@ def _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod,
     c = p[:, :, 1:-1, 1:-1]
     u = p[:, :, :-2, 1:-1]
     d = p[:, :, 2:, 1:-1]
-    l = p[:, :, 1:-1, :-2]
+    left_p = p[:, :, 1:-1, :-2]
     r = p[:, :, 1:-1, 2:]
     mn = torch_mod.minimum(u, d)
-    torch_mod.minimum(mn, l, out=mn)
+    torch_mod.minimum(mn, left_p, out=mn)
     torch_mod.minimum(mn, r, out=mn)
     torch_mod.minimum(mn, c, out=mn)
     mx = torch_mod.maximum(u, d)
-    torch_mod.maximum(mx, l, out=mx)
+    torch_mod.maximum(mx, left_p, out=mx)
     torch_mod.maximum(mx, r, out=mx)
     torch_mod.maximum(mx, c, out=mx)
     contrast = mx - mn
@@ -221,11 +221,11 @@ def _cas_chunk(chunk, s, compute_dev, orig_device, orig_dtype, torch_mod, F_mod,
     del mx
     w = mn.clamp_(0.0, 1.0).sqrt_().mul_(_CAS_PEAK)
     del mn
-    cas_y = (u + d).add_(l).add_(r).mul_(w).add_(c)
+    cas_y = (u + d).add_(left_p).add_(r).mul_(w).add_(c)
     cas_y.div_(w.mul_(4.0).add_(1.0))
     del w
     delta_y = cas_y.sub_(c).mul_(gate).mul_(s).permute(0, 2, 3, 1)
-    del p, c, u, d, l, r, gate, cas_y
+    del p, c, u, d, left_p, r, gate, cas_y
     x.add_(delta_y).clamp_(0.0, 1.0)
     del delta_y
     if dst is not None:

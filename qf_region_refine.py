@@ -13,9 +13,9 @@ Design invariants:
       (a) Per-shot v1/v2 track isolation with boundary `seam_fade_head/tail = 0` guards;
       (b) Scale + local Laplacian sharpness C1 adaptive denoise ramp with chunk-max guard
           and `de_shine` decoupling;
-      (c) Pre-copy guarded `ref_images` + cross-shot self-anchoring (64D illumination-robust
-          signature, anti-swap ambiguity margin, 4D/5D latent rank normalization, per-track
-          `_reset_run_cond_state()` isolation, safe `ideogram46` skip);
+      (c) Pre-copy guarded `ref_images` + 5-layer identity matching (`qf_face_id` 256-D
+          OKLab Torso + ArcFace, anti-swap ambiguity margin, 4D/5D latent rank normalization,
+          per-track `_reset_inner_cond_state()` isolation, safe FL2VA/image skip);
       (d) Model-agnostic `temporal_chunk_spec` (H3 17k+5 / Wan 4k+1 / LTX 8k+1) + 6 GB
           low-VRAM budget clamp + `NestedTensor` dual-stream per-frame deterministic noise +
           tail-chunk replicate padding + raised-cosine overlap blend + 5-frame lighting lock.
@@ -23,25 +23,153 @@ Design invariants:
     and unconditionally restores them in `finally:`.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import copy
 import ctypes
+import importlib.util
 import inspect
 import json
 import logging
 import math
+import os
+import sys
+import threading
+import weakref
+from typing import NamedTuple
 
 import numpy as np
 
 _log = logging.getLogger(__name__)
 
-MASK_MODES = ("face_ellipse", "face_rect", "full_crop")
+MASK_MODES = ("face_ellipse", "face_rect", "full_crop", "anatomical_5pt")
+REFINE_MODES = ("auto", "refine", "redraw")
+_FACE_ID_CONTROL_OPTIONS = ("auto", "left_to_right", "by_track_order", "off")
 _ENHANCE_REQUIRED_SYMBOLS = (
     "qf_enhance_plan_regions",
     "qf_enhance_crop_regions",
     "qf_enhance_stitch_regions",
     "qf_enhance_progressive_step",
 )
+_FLOW_LOCK_REQUIRED_SYMBOL = "qf_enhance_flow_lock"
 _MISSING = object()
+_DEFAULT_VLM_POS_TEXT = "close-up natural portrait"
+_REF_TOKS = ("ref2va", "ref2av", "transformer_ref", "ref2v_")
+_FL_TOKS = ("fl2va", "fl2av", "fl2v_")
+_LORA_META_FIELDS = (
+    "source_file",
+    "ss_h3_training_mode",
+    "ss_sd_model_name",
+    "base_model",
+    "qf_lora_trunk",
+    "trunk",
+)
+
+
+class _RefineV2Policy(NamedTuple):
+    min_engine_version: tuple
+    refine_sigma_lo: float
+    refine_sigma_hi: float
+    redraw_denoise_floor: float
+    redraw_steps_floor: int
+    small_face_px: float
+    redraw_canvas_min: int
+    small_face_crop_factor: float
+    default_crop_factor: float
+    self_anchor_min_face_px: float
+    zoom_alpha_range_thresh: float
+    zoom_alpha_percentile: float
+    zoom_p85_diff_min: float
+    zoom_min_active_frames: int
+    zoom_min_side_active: int
+    flow_lock_min_frames: int
+    flow_lock_jitter_px: float
+    flow_lock_blend: float
+    flow_lock_fb_px: float
+    flow_lock_color_reject: float
+    flow_lock_pyr_levels: int
+    flow_lock_lk_radius: int
+    flow_lock_lk_iters: int
+    cfg_short_seq_tokens: int
+    cancel_drain_timeout_s: float
+    stitch_core_protect_ratio: float
+    crop_flag_hq_resample: int
+    stitch_flag_hq_resample: int
+    stitch_flag_oklab_color: int
+    stitch_flag_canvas_feather_core: int
+    stitch_flag_anatomical_5pt: int
+    flow_lock_flag_force_host: int
+    flow_lock_flag_fb_consistency: int
+    flow_lock_flag_src_is_host: int
+    flow_lock_flag_refined_is_host: int
+    flow_lock_flag_out_is_host: int
+    flow_lock_flag_weights_is_host: int
+    flow_eff_shift_cap: float
+    crop_flag_src_is_dev: int
+    crop_flag_out_is_dev: int
+    crop_flag_force_host: int
+    stitch_flag_base_is_dev: int
+    stitch_flag_refined_is_dev: int
+    stitch_flag_out_is_dev: int
+    stitch_flag_force_host: int
+    dev_stage_headroom_bytes: int
+
+
+def _refine_v2_policy():
+    """Return immutable v0.0.28 region-refinement policy constants (avoids bare module constants)."""
+    qfc, _, _ = _import_qf_modules()
+    if qfc is None:
+        qfc = _import_qf_capi_fallback()
+    if qfc is None:
+        raise RuntimeError("QuantFuncRegionRefine requires qf_capi")
+    return _RefineV2Policy(
+        min_engine_version=(0, 0, 28),
+        refine_sigma_lo=0.05,
+        refine_sigma_hi=0.45,
+        redraw_denoise_floor=0.58,
+        redraw_steps_floor=4,
+        small_face_px=48.0,
+        redraw_canvas_min=512,
+        small_face_crop_factor=1.65,
+        default_crop_factor=2.0,
+        self_anchor_min_face_px=64.0,
+        zoom_alpha_range_thresh=0.35,
+        zoom_alpha_percentile=85.0,
+        zoom_p85_diff_min=0.20,
+        zoom_min_active_frames=12,
+        zoom_min_side_active=5,
+        flow_lock_min_frames=4,
+        flow_lock_jitter_px=3.5,
+        flow_lock_blend=0.35,
+        flow_lock_fb_px=1.5,
+        flow_lock_color_reject=0.12,
+        flow_lock_pyr_levels=4,
+        flow_lock_lk_radius=3,
+        flow_lock_lk_iters=5,
+        cfg_short_seq_tokens=4096,
+        cancel_drain_timeout_s=0.45,
+        stitch_core_protect_ratio=0.55,
+        crop_flag_hq_resample=(1 << 0),
+        stitch_flag_hq_resample=(1 << 3),
+        stitch_flag_oklab_color=(1 << 4),
+        stitch_flag_canvas_feather_core=(1 << 5),
+        stitch_flag_anatomical_5pt=(1 << 6),
+        flow_lock_flag_force_host=int(qfc.QF_ENHANCE_FLOW_LOCK_FLAG_FORCE_HOST),
+        flow_lock_flag_fb_consistency=int(qfc.QF_ENHANCE_FLOW_LOCK_FLAG_FB_CONSISTENCY),
+        flow_lock_flag_src_is_host=int(qfc.QF_ENHANCE_FLOW_LOCK_FLAG_SRC_IS_HOST),
+        flow_lock_flag_refined_is_host=int(qfc.QF_ENHANCE_FLOW_LOCK_FLAG_REFINED_IS_HOST),
+        flow_lock_flag_out_is_host=int(qfc.QF_ENHANCE_FLOW_LOCK_FLAG_OUT_IS_HOST),
+        flow_lock_flag_weights_is_host=int(qfc.QF_ENHANCE_FLOW_LOCK_FLAG_WEIGHTS_IS_HOST),
+        flow_eff_shift_cap=2.5,
+        crop_flag_src_is_dev=int(qfc.QF_ENHANCE_CROP_FLAG_SRC_IS_DEV),
+        crop_flag_out_is_dev=int(qfc.QF_ENHANCE_CROP_FLAG_OUT_IS_DEV),
+        crop_flag_force_host=int(qfc.QF_ENHANCE_CROP_FLAG_FORCE_HOST),
+        stitch_flag_base_is_dev=int(qfc.QF_ENHANCE_STITCH_FLAG_BASE_IS_DEV),
+        stitch_flag_refined_is_dev=int(qfc.QF_ENHANCE_STITCH_FLAG_REFINED_IS_DEV),
+        stitch_flag_out_is_dev=int(qfc.QF_ENHANCE_STITCH_FLAG_OUT_IS_DEV),
+        stitch_flag_force_host=int(qfc.QF_ENHANCE_STITCH_FLAG_FORCE_HOST),
+        dev_stage_headroom_bytes=512 * 1024 * 1024,
+    )
 
 # -- Consistency & security policy constants (synchronized with tests/no_hardcoded_values_test.py::ALLOWED) --
 ADAPTIVE_SMALL_FACE_PX = 96.0
@@ -74,56 +202,25 @@ REF_IMAGES_MAX_TOTAL_PIXELS = 64 * 1024 * 1024
 REF_IMAGES_ALPHA_MIN = 0.1
 
 
-# -- Native enhance C-API bridge (prefers qf_capi/qf_engine exports when present) --
-
-class _FallbackQFEnhanceCropRegionsParams(ctypes.Structure):
-    _fields_ = [
-        ("struct_size", ctypes.c_uint32),
-        ("src_frames", ctypes.c_void_p),
-        ("src_frames_bytes", ctypes.c_size_t),
-        ("num_frames", ctypes.c_int32),
-        ("src_height", ctypes.c_int32),
-        ("src_width", ctypes.c_int32),
-        ("dtype", ctypes.c_int32),
-        ("crop_boxes", ctypes.POINTER(ctypes.c_float)),
-        ("roll_angles", ctypes.POINTER(ctypes.c_float)),
-        ("canvas_height", ctypes.c_int32),
-        ("canvas_width", ctypes.c_int32),
-        ("pad_to_frames", ctypes.c_int32),
-        ("out_crops", ctypes.c_void_p),
-        ("out_crops_capacity", ctypes.c_size_t),
-        ("flags", ctypes.c_uint32),
-        ("options_json", ctypes.c_char_p),
-    ]
+# -- Native enhance C-API bridge (requires qf_capi / qf_engine exports) --
 
 
-class _FallbackQFEnhanceStitchRegionsParams(ctypes.Structure):
-    _fields_ = [
-        ("struct_size", ctypes.c_uint32),
-        ("base_frames", ctypes.c_void_p),
-        ("base_frames_bytes", ctypes.c_size_t),
-        ("refined_crops", ctypes.c_void_p),
-        ("refined_crops_bytes", ctypes.c_size_t),
-        ("out_frames", ctypes.c_void_p),
-        ("out_frames_capacity", ctypes.c_size_t),
-        ("num_frames", ctypes.c_int32),
-        ("frame_height", ctypes.c_int32),
-        ("frame_width", ctypes.c_int32),
-        ("canvas_height", ctypes.c_int32),
-        ("canvas_width", ctypes.c_int32),
-        ("dtype", ctypes.c_int32),
-        ("crop_boxes", ctypes.POINTER(ctypes.c_float)),
-        ("region_rects_norm", ctypes.POINTER(ctypes.c_float)),
-        ("frame_weights", ctypes.POINTER(ctypes.c_float)),
-        ("roll_angles", ctypes.POINTER(ctypes.c_float)),
-        ("mask_dilation_px", ctypes.c_int32),
-        ("feather_px", ctypes.c_int32),
-        ("color_match", ctypes.c_float),
-        ("blend", ctypes.c_float),
-        ("de_shine_strength", ctypes.c_float),
-        ("flags", ctypes.c_uint32),
-        ("options_json", ctypes.c_char_p),
-    ]
+def _import_qf_capi_fallback():
+    """Load sibling qf_capi module directly for constants/structs when mocked callers omit qfc."""
+    mod = sys.modules.get("qf_capi")
+    if mod is not None:
+        return mod
+    src_file = globals().get("__file__")
+    if src_file:
+        plugin_dir = os.path.dirname(os.path.abspath(src_file))
+        if plugin_dir not in sys.path:
+            sys.path.insert(0, plugin_dir)
+    try:
+        import qf_capi as mod  # noqa: PLC0415
+
+        return mod
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _import_qf_modules():
@@ -142,6 +239,11 @@ def _import_qf_modules():
                 qfe = mod
             else:
                 qf_sol = mod
+    src_file = globals().get("__file__")
+    if src_file and (qfc is None or qfe is None or qf_sol is None):
+        plugin_dir = os.path.dirname(os.path.abspath(src_file))
+        if plugin_dir not in sys.path:
+            sys.path.insert(0, plugin_dir)
     if qfc is None:
         try:
             import qf_capi as qfc  # noqa: PLC0415
@@ -162,17 +264,238 @@ def _import_qf_modules():
 
 def _get_crop_stitch_structs():
     qfc, qfe, _ = _import_qf_modules()
-    crop_cls = (
-        getattr(qfc, "QFEnhanceCropRegionsParams", None)
-        or getattr(qfe, "QFEnhanceCropRegionsParams", None)
-        or _FallbackQFEnhanceCropRegionsParams
+    if qfc is None:
+        qfc = _import_qf_capi_fallback()
+    crop_cls = getattr(qfc, "QFEnhanceCropRegionsParams", None) or getattr(
+        qfe, "QFEnhanceCropRegionsParams", None
     )
-    stitch_cls = (
-        getattr(qfc, "QFEnhanceStitchRegionsParams", None)
-        or getattr(qfe, "QFEnhanceStitchRegionsParams", None)
-        or _FallbackQFEnhanceStitchRegionsParams
+    stitch_cls = getattr(qfc, "QFEnhanceStitchRegionsParams", None) or getattr(
+        qfe, "QFEnhanceStitchRegionsParams", None
     )
+    if crop_cls is None or stitch_cls is None:
+        raise RuntimeError("QuantFuncRegionRefine requires qf_capi QFEnhanceCropRegionsParams/StitchRegionsParams")
     return crop_cls, stitch_cls
+
+
+def _get_flow_lock_struct():
+    qfc, qfe, _ = _import_qf_modules()
+    if qfc is None:
+        qfc = _import_qf_capi_fallback()
+    fl_cls = getattr(qfc, "QFEnhanceFlowLockParams", None) or getattr(qfe, "QFEnhanceFlowLockParams", None)
+    if fl_cls is None:
+        raise RuntimeError("QuantFuncRegionRefine requires qf_capi QFEnhanceFlowLockParams")
+    return fl_cls
+
+
+def _engine_supports_enhance_v2(lib=None):
+    """Return True when loaded QuantFunc engine supports v0.0.28 enhance flags/options."""
+    if lib is None:
+        return False
+    min_ver = _refine_v2_policy().min_engine_version
+    _, qfe, _ = _import_qf_modules()
+    if qfe is not None and callable(getattr(qfe, "engine_version_tuple", None)):
+        ver = qfe.engine_version_tuple(lib)
+        if ver is not None:
+            return tuple(int(v) for v in ver[:3]) >= min_ver
+    return callable(getattr(lib, _FLOW_LOCK_REQUIRED_SYMBOL, None))
+
+
+def _has_native_flow_lock_api(lib=None):
+    """Return True when the native engine supports #83 qf_enhance_flow_lock safely."""
+    if not _engine_supports_enhance_v2(lib):
+        return False
+    _, qfe, _ = _import_qf_modules()
+    if qfe is not None and callable(getattr(qfe, "has_native_flow_lock_api", None)):
+        try:
+            return bool(qfe.has_native_flow_lock_api(lib))
+        except TypeError:
+            pass
+    return callable(getattr(lib, _FLOW_LOCK_REQUIRED_SYMBOL, None))
+
+
+_NATIVE_ENHANCE_DEV_FLAGS_CACHE: dict[int, bool] = {}
+_NATIVE_ENHANCE_DEV_FLAG_REFS: dict[int, object] = {}
+_NATIVE_ENHANCE_DEV_FLAGS_LOCK = threading.Lock()
+
+
+def _evict_dev_flags_cache_entry(lib_id, ref_obj):
+    with _NATIVE_ENHANCE_DEV_FLAGS_LOCK:
+        if _NATIVE_ENHANCE_DEV_FLAG_REFS.get(lib_id) is ref_obj:
+            _NATIVE_ENHANCE_DEV_FLAG_REFS.pop(lib_id, None)
+            _NATIVE_ENHANCE_DEV_FLAGS_CACHE.pop(lib_id, None)
+
+
+def _cached_dev_flags_support(lib):
+    if lib is None:
+        return False
+    with _NATIVE_ENHANCE_DEV_FLAGS_LOCK:
+        return _NATIVE_ENHANCE_DEV_FLAGS_CACHE.get(id(lib))
+
+
+def _record_dev_flags_support(lib, supported):
+    if lib is None:
+        return
+    key = id(lib)
+    val = bool(supported)
+    with _NATIVE_ENHANCE_DEV_FLAGS_LOCK:
+        _NATIVE_ENHANCE_DEV_FLAGS_CACHE[key] = val
+        existing_ref = _NATIVE_ENHANCE_DEV_FLAG_REFS.get(key)
+        if existing_ref is None or existing_ref() is not lib:
+            try:
+                _NATIVE_ENHANCE_DEV_FLAG_REFS[key] = weakref.ref(
+                    lib, lambda ref_obj, k=key: _evict_dev_flags_cache_entry(k, ref_obj)
+                )
+            except TypeError:
+                pass
+
+
+def _is_dev_flag_unsupported(err_msg):
+    msg = str(err_msg or "").lower()
+    tokens = (
+        "enh_cr_flg",
+        "enh_st_flg",
+        "enh_crop_flg",
+        "enh_stch_flg",
+        "enh_cr_jkey",
+        "enh_st_jkey",
+        "unknown flag",
+        "invalid flag",
+        "invalid crop flag",
+        "invalid stitch flag",
+        "v027 invalid stitch flags",
+        "unknown key in crop options_json",
+        "unknown key in stitch options_json",
+        "invalidarg",
+    )
+    return any(tok in msg for tok in tokens)
+
+
+def _resolve_enhance_gpu_env():
+    raw = os.environ.get("QF_ENHANCE_GPU", "auto").strip().lower()
+    if raw in ("0", "false", "off", "host"):
+        return "host"
+    if raw in ("1", "true", "on"):
+        return "on"
+    return "auto"
+
+
+def _is_cuda_tensor(val):
+    if val is None or isinstance(val, np.ndarray):
+        return False
+    dev = getattr(val, "device", None)
+    return getattr(dev, "type", None) == "cuda"
+
+
+def _tensor_cuda_device_id(val, default=0):
+    dev = getattr(val, "device", None)
+    idx = getattr(dev, "index", None) if getattr(dev, "type", None) == "cuda" else None
+    return int(default) if idx is None else int(idx)
+
+
+def _sync_cuda_stream_if_needed(*tensors):
+    dev_ids = {_tensor_cuda_device_id(t) for t in tensors if _is_cuda_tensor(t)}
+    if not dev_ids:
+        return
+    try:
+        import torch  # noqa: PLC0415
+
+        if torch.cuda.is_available():
+            for did in sorted(dev_ids):
+                torch.cuda.current_stream(did).synchronize()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _ensure_cuda_f32_contiguous(val):
+    import torch  # noqa: PLC0415
+
+    t = val.detach() if hasattr(val, "detach") else val
+    if getattr(t, "dtype", None) == torch.float32 and (not hasattr(t, "is_contiguous") or t.is_contiguous()):
+        return t
+    if getattr(t, "dtype", None) != torch.float32:
+        t = t.to(dtype=torch.float32)
+    return t.contiguous()
+
+
+def _to_cpu_f32_contiguous(val):
+    if isinstance(val, np.ndarray):
+        return np.ascontiguousarray(val, dtype=np.float32)
+    import torch  # noqa: PLC0415
+
+    t = val.detach() if hasattr(val, "detach") else val
+    arr = t.to(device="cpu", dtype=torch.float32).contiguous().numpy()
+    return np.ascontiguousarray(arr, dtype=np.float32)
+
+
+def _alloc_cuda_f32_like(ref_tensor, shape):
+    import torch  # noqa: PLC0415
+
+    shape_t = tuple(int(d) for d in shape)
+    if hasattr(ref_tensor, "new_empty"):
+        return ref_tensor.new_empty(shape_t, dtype=torch.float32)
+    return torch.empty(shape_t, dtype=torch.float32, device=ref_tensor.device)
+
+
+def _buf_ptr_and_bytes(buf):
+    if isinstance(buf, np.ndarray):
+        return int(buf.ctypes.data), int(buf.nbytes)
+    return int(buf.data_ptr()), int(buf.numel()) * int(buf.element_size())
+
+
+def _copy_buf(buf):
+    return buf.clone() if hasattr(buf, "clone") else buf.copy()
+
+
+def _write_inplace_from_host(dst_buf, host_np):
+    if isinstance(dst_buf, np.ndarray):
+        np.copyto(dst_buf, host_np)
+        return
+    import torch  # noqa: PLC0415
+
+    host_c = np.ascontiguousarray(host_np, dtype=np.float32)
+    if hasattr(dst_buf, "copy_"):
+        src_t = torch.from_numpy(host_c).to(device=dst_buf.device, dtype=dst_buf.dtype)
+        dst_buf.copy_(src_t)
+    else:
+        dst_buf[...] = host_c
+
+
+def _all_finite_buf(buf):
+    if isinstance(buf, np.ndarray):
+        return bool(np.all(np.isfinite(buf)))
+    if hasattr(buf, "isfinite"):
+        return bool(buf.isfinite().all())
+    import torch  # noqa: PLC0415
+
+    if isinstance(buf, torch.Tensor):
+        return bool(torch.all(torch.isfinite(buf)))
+    return bool(np.all(np.isfinite(_to_cpu_f32_contiguous(buf))))
+
+
+def _maybe_dump_pre_stitch_frame(assembled_crops, work_item):
+    dump_dir = os.environ.get("QF_FACE_REFINE_DUMP_PRE_STITCH_DIR", "").strip()
+    if not dump_dir or "\x00" in dump_dir or assembled_crops is None:
+        return
+    try:
+        n_f = int(assembled_crops.shape[0])
+        if n_f <= 0:
+            return
+        from PIL import Image  # noqa: PLC0415
+
+        frame0 = (
+            _to_cpu_f32_contiguous(assembled_crops[:1])[0]
+            if not isinstance(assembled_crops, np.ndarray)
+            else np.asarray(assembled_crops[0], dtype=np.float32)
+        )
+        u8 = np.clip(frame0[..., :3] * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+        os.makedirs(dump_dir, exist_ok=True)
+        span_s, span_e = work_item.get("span", (0, n_f))
+        seg_i = int(work_item.get("seg_idx", 0))
+        trk_i = int(work_item.get("t_idx", work_item.get("order_key", (0, 0, 0))[1]))
+        fname = f"seg{seg_i}_t{trk_i}_s{int(span_s)}_e{int(span_e)}_f0.png"
+        Image.fromarray(u8).save(os.path.join(os.path.realpath(dump_dir), fname))
+    except Exception as exc:  # noqa: BLE001
+        _log.debug("QuantFuncRegionRefine: pre-stitch dump skipped (%s)", exc)
 
 
 def _require_enhance_lib(lib=None):
@@ -239,6 +562,37 @@ def _pos_int(val):
     return int(val)
 
 
+def _safe_getattr(obj, attr, default=None):
+    """Read an attribute safely without triggering noisy ModelConfig __getattr__ fallback warnings."""
+    if obj is None:
+        return default
+    try:
+        cls = object.__getattribute__(obj, "__class__")
+        has_custom_getattr = any("__getattr__" in getattr(base, "__dict__", ()) for base in cls.__mro__)
+    except Exception:  # noqa: BLE001
+        has_custom_getattr = False
+    if not has_custom_getattr:
+        return getattr(obj, attr, default)
+    try:
+        inst_dict = object.__getattribute__(obj, "__dict__")
+        if isinstance(inst_dict, dict) and attr in inst_dict:
+            return inst_dict[attr]
+    except Exception:  # noqa: BLE001
+        pass
+    for base in cls.__mro__:
+        bd = getattr(base, "__dict__", None)
+        if bd is not None and attr in bd:
+            val = bd[attr]
+            getter = getattr(val, "__get__", None)
+            if callable(getter):
+                try:
+                    return getter(obj, cls)
+                except Exception:  # noqa: BLE001
+                    return default
+            return val
+    return default
+
+
 def probe_vae_compression(vae, model=None):
     """Probe (r_t, r_s) strictly via documented ComfyUI VAE & latent_format attributes.
 
@@ -251,11 +605,11 @@ def probe_vae_compression(vae, model=None):
       3. `vae.latent_dim` (<= 2 -> r_t = 1; == 3 -> `latent_format.temporal_downscale_ratio` -> 4)
     Never accesses `vae.spatial_downscale_ratio` or `vae.temporal_compression_decode()`.
     """
-    inner = getattr(model, "model", model) if model is not None else None
-    latent_format = getattr(inner, "latent_format", None) if inner is not None else None
+    inner = _safe_getattr(model, "model", model) if model is not None else None
+    latent_format = _safe_getattr(inner, "latent_format", None) if inner is not None else None
     if latent_format is None and inner is not None:
-        mc = getattr(inner, "model_config", None)
-        latent_format = getattr(mc, "latent_format", None) if mc is not None else None
+        mc = _safe_getattr(inner, "model_config", None)
+        latent_format = _safe_getattr(mc, "latent_format", None) if mc is not None else None
     lf_rs = _pos_int(getattr(latent_format, "spacial_downscale_ratio", None)) if latent_format is not None else None
 
     formula = getattr(vae, "downscale_index_formula", None)
@@ -414,20 +768,20 @@ def _model_head_dim(inner):
     if inner is None:
         return None
     for attr in ("head_dim", "_head_dim", "attention_head_dim"):
-        val = _pos_int(getattr(inner, attr, None))
+        val = _pos_int(_safe_getattr(inner, attr, None))
         if val is not None:
             return val
-    mc = getattr(inner, "model_config", None)
-    unet_cfg = getattr(mc, "unet_config", None) if mc is not None else None
+    mc = _safe_getattr(inner, "model_config", None)
+    unet_cfg = _safe_getattr(mc, "unet_config", None) if mc is not None else None
     if isinstance(unet_cfg, dict):
         for key in ("head_dim", "attention_head_dim"):
             val = _pos_int(unet_cfg.get(key))
             if val is not None:
                 return val
-    dm = getattr(inner, "diffusion_model", None)
+    dm = _safe_getattr(inner, "diffusion_model", None)
     if dm is not None:
         for attr in ("head_dim", "attention_head_dim"):
-            val = _pos_int(getattr(dm, attr, None))
+            val = _pos_int(_safe_getattr(dm, attr, None))
             if val is not None:
                 return val
     return None
@@ -704,8 +1058,22 @@ def _prepare_temporal_noise(latent_in, seed, latent_frame_offset=0, *, csample=N
     return _generate_stream_noise(latent_in, int(seed))
 
 
-def _invoke_sample_fn(sample_fn, work_model, latent_in, pos_cond, neg_cond, *, steps, denoise, cfg, seed, latent_frame_offset=0):
-    """Invoke sample_fn forwarding latent_frame_offset when accepted (backward-compatible with legacy stubs)."""
+def _invoke_sample_fn(
+    sample_fn,
+    work_model,
+    latent_in,
+    pos_cond,
+    neg_cond,
+    *,
+    steps,
+    denoise,
+    cfg,
+    seed,
+    latent_frame_offset=0,
+    repaint_mask=None,
+    refine_mode="refine",
+):
+    """Invoke sample_fn forwarding optional v2 kwargs when accepted (backward-compatible with stubs)."""
     kwargs = {
         "steps": steps,
         "denoise": denoise,
@@ -714,13 +1082,20 @@ def _invoke_sample_fn(sample_fn, work_model, latent_in, pos_cond, neg_cond, *, s
     }
     try:
         params = inspect.signature(sample_fn).parameters
-        accepts_offset = "latent_frame_offset" in params or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-        )
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        accepts_offset = "latent_frame_offset" in params or has_var_kw
+        accepts_repaint = "repaint_mask" in params or has_var_kw
+        accepts_mode = "refine_mode" in params or has_var_kw
     except (TypeError, ValueError):
         accepts_offset = False
+        accepts_repaint = False
+        accepts_mode = False
     if accepts_offset:
         kwargs["latent_frame_offset"] = int(latent_frame_offset)
+    if accepts_repaint and repaint_mask is not None:
+        kwargs["repaint_mask"] = repaint_mask
+    if accepts_mode:
+        kwargs["refine_mode"] = str(refine_mode)
     return sample_fn(work_model, latent_in, pos_cond, neg_cond, **kwargs)
 
 
@@ -737,23 +1112,23 @@ def _extract_model_sampling_shift(work_model):
             pass
     inner = _inner_model(work_model)
     if inner is not None:
-        ms_inner = getattr(inner, "model_sampling", None)
+        ms_inner = _safe_getattr(inner, "model_sampling", None)
         if ms_inner is not None:
             candidates.append(ms_inner)
-        mc_inner = getattr(inner, "model_config", None)
+        mc_inner = _safe_getattr(inner, "model_config", None)
         if mc_inner is not None:
             candidates.append(mc_inner)
     for obj in candidates:
-        raw_s = getattr(obj, "shift", None)
+        raw_s = _safe_getattr(obj, "shift", None)
         if isinstance(raw_s, (int, float)) and not isinstance(raw_s, bool) and math.isfinite(float(raw_s)):
             return float(raw_s)
-        ss = getattr(obj, "sampling_settings", None)
+        ss = _safe_getattr(obj, "sampling_settings", None)
         if isinstance(ss, dict):
             raw_ss = ss.get("shift")
             if isinstance(raw_ss, (int, float)) and not isinstance(raw_ss, bool) and math.isfinite(float(raw_ss)):
                 return float(raw_ss)
-        mc = getattr(obj, "model_config", None)
-        ss_mc = getattr(mc, "sampling_settings", None) if mc is not None else None
+        mc = _safe_getattr(obj, "model_config", None)
+        ss_mc = _safe_getattr(mc, "sampling_settings", None) if mc is not None else None
         if isinstance(ss_mc, dict):
             raw_ms = ss_mc.get("shift")
             if isinstance(raw_ms, (int, float)) and not isinstance(raw_ms, bool) and math.isfinite(float(raw_ms)):
@@ -761,23 +1136,166 @@ def _extract_model_sampling_shift(work_model):
     return 1.0
 
 
-def _build_low_denoise_sigmas(steps, denoise, shift=1.0):
-    """Build monotone decreasing sigma-space low-denoise schedule with bounded effective flow shift."""
+def _get_model_sampling_obj(work_model):
+    get_obj = getattr(work_model, "get_model_object", None)
+    if callable(get_obj):
+        try:
+            ms = get_obj("model_sampling")
+            if ms is not None:
+                return ms
+        except Exception:  # noqa: BLE001
+            pass
+    inner = _inner_model(work_model)
+    return getattr(inner, "model_sampling", None) if inner is not None else None
+
+
+def _is_flow_model_sampling(model_sampling):
+    """Return True for Rectified Flow / CONST schedulers, False for non-Flow EPS/V_PRED/EDM."""
+    if model_sampling is None:
+        return True
+    cls_names = " ".join(c.__name__ for c in type(model_sampling).__mro__).lower()
+    if "flow" in cls_names or "flux" in cls_names or "const" in cls_names or "samplingav" in cls_names:
+        return True
+    if "edm" in cls_names or "discrete" in cls_names or "eps" in cls_names or "v_pred" in cls_names:
+        return False
+    smax = getattr(model_sampling, "sigma_max", None)
+    if smax is not None:
+        try:
+            if float(smax) > 2.0:
+                return False
+        except (TypeError, ValueError):
+            pass
+    return True
+
+
+def _build_low_denoise_sigmas(steps, denoise, shift=1.0, *, mode="refine", model_sampling=None):
+    """Build de-inflated linear sigma schedule for refine ([0.05..0.45]) and redraw (>=0.58) modes."""
     import torch  # noqa: PLC0415
 
+    pol = _refine_v2_policy()
     n_steps = max(1, int(steps))
     d = max(1e-4, min(1.0, float(denoise)))
-    s = float(shift)
-    if s > 2.0:
-        s_eff = min(s, 3.0)
-        sigma_0 = min(0.60, (s_eff * d) / (1.0 + (s_eff - 1.0) * d))
+    if str(mode) == "redraw":
+        eff_d = max(pol.redraw_denoise_floor, d)
     else:
-        sigma_0 = d
-    if n_steps == 2:
+        eff_d = max(pol.refine_sigma_lo, min(pol.refine_sigma_hi, d))
+
+    if model_sampling is not None and not _is_flow_model_sampling(model_sampling):
+        pts_fn = getattr(model_sampling, "percent_to_sigma", None)
+        if callable(pts_fn):
+            # ComfyUI percent_to_sigma reverses percent internally (`percent = 1.0 - percent`),
+            # so target denoise fraction `eff_d` maps via `1.0 - eff_d`.
+            vals = [
+                float(pts_fn(1.0 - eff_d * float(n_steps - i) / float(n_steps)))
+                for i in range(n_steps)
+            ] + [0.0]
+            return torch.tensor(vals, dtype=torch.float32)
+
+    eff_shift = max(1.0, float(shift))
+    sigma_0 = eff_d
+    if n_steps == 2 and str(mode) != "redraw":
         vals = [sigma_0, sigma_0 * 0.48, 0.0]
-    else:
-        vals = [sigma_0 * (((n_steps - i) / float(n_steps)) ** 1.25) for i in range(n_steps)] + [0.0]
+        return torch.tensor(vals, dtype=torch.float32)
+    if eff_shift > 2.0 and (str(mode) == "redraw" or n_steps >= 3):
+        # Distilled flow trunks (e.g. H3 shift=12) collapse under small linear tail steps (0.145 -> 0);
+        # bounded concave shift retains mass away from ill-conditioned near-zero velocity intervals.
+        s_eff = min(eff_shift, pol.flow_eff_shift_cap)
+        vals = [
+            sigma_0 * (s_eff * (float(n_steps - i) / float(n_steps)))
+            / (1.0 + (s_eff - 1.0) * (float(n_steps - i) / float(n_steps)))
+            for i in range(n_steps)
+        ] + [0.0]
+        return torch.tensor(vals, dtype=torch.float32)
+    vals = [sigma_0 * float(n_steps - i) / float(n_steps) for i in range(n_steps)] + [0.0]
     return torch.tensor(vals, dtype=torch.float32)
+
+
+def _broadcast_repaint_mask(m_lat, target_shape, device, dtype):
+    import torch  # noqa: PLC0415
+    import torch.nn.functional as f_nn  # noqa: PLC0415
+
+    m = m_lat.to(device=device, dtype=dtype)
+    while m.ndim < len(target_shape):
+        m = m.unsqueeze(0)
+    if m.ndim == 5 and len(target_shape) == 5:
+        if tuple(m.shape[2:]) != tuple(target_shape[2:]):
+            m = f_nn.interpolate(m, size=tuple(int(d) for d in target_shape[2:]), mode="trilinear", align_corners=False)
+    elif m.ndim == 4 and len(target_shape) == 4:
+        if tuple(m.shape[2:]) != tuple(target_shape[2:]):
+            m = f_nn.interpolate(m, size=tuple(int(d) for d in target_shape[2:]), mode="bilinear", align_corners=False)
+    elif m.ndim == 5 and len(target_shape) == 4:
+        m = m.max(dim=2).values
+        if tuple(m.shape[2:]) != tuple(target_shape[2:]):
+            m = f_nn.interpolate(m, size=tuple(int(d) for d in target_shape[2:]), mode="bilinear", align_corners=False)
+    elif m.ndim == 4 and len(target_shape) == 5:
+        m = m.unsqueeze(2)
+        if tuple(m.shape[2:]) != tuple(target_shape[2:]):
+            m = f_nn.interpolate(m, size=tuple(int(d) for d in target_shape[2:]), mode="trilinear", align_corners=False)
+    return torch.clamp(m, 0.0, 1.0).expand(target_shape)
+
+
+def _make_repaint_euler_sampler(m_lat, model_sampling):
+    """Build a model-agnostic KSAMPLER executing zero-weight outer-loop RePaint without denoise_mask."""
+    import comfy.samplers as csamplers  # noqa: PLC0415
+    import comfy.utils as cutils  # noqa: PLC0415
+
+    def _repaint_euler_fn(model, x, sigmas, extra_args=None, callback=None, disable=None, **_kwargs):
+        extra = {} if extra_args is None else dict(extra_args)
+        s_in = x.new_ones([x.shape[0]])
+
+        inner1 = getattr(model, "inner_model", None)
+        inner2 = getattr(inner1, "inner_model", None) if inner1 is not None else None
+        latent_shapes = getattr(inner2, "latent_shapes", None)
+        if not latent_shapes:
+            latent_shapes = getattr(inner1, "latent_shapes", None)
+
+        li_raw = getattr(model, "latent_image", None)
+        nr_raw = getattr(model, "noise", None)
+        ms = model_sampling
+        if ms is None and inner1 is not None:
+            ms = getattr(inner1, "model_sampling", None)
+
+        def _noise_known(lat0, eps0, sig_next):
+            ns_fn = getattr(ms, "noise_scaling", None) if ms is not None else None
+            if callable(ns_fn):
+                try:
+                    return ns_fn(sig_next, eps0, lat0, max_denoise=False)
+                except TypeError:
+                    return ns_fn(sig_next, eps0, lat0)
+            s_val = sig_next
+            return s_val * eps0 + (1.0 - s_val) * lat0
+
+        n_steps = max(0, len(sigmas) - 1)
+        for i in range(n_steps):
+            sigma_hat = sigmas[i]
+            denoised = model(x, sigma_hat * s_in, **extra)
+            denom = sigma_hat if float(sigma_hat) != 0.0 else 1e-8
+            d = (x - denoised) / denom
+            if callback is not None:
+                callback({"x": x, "i": i, "sigma": sigmas[i], "sigma_hat": sigma_hat, "denoised": denoised})
+            dt = sigmas[i + 1] - sigma_hat
+            x = x + d * dt
+
+            allow_repaint = (i < n_steps - 2) or (float(sigmas[-1]) > 0.0)
+            if m_lat is not None and allow_repaint and float(sigmas[i + 1]) > 0.0 and li_raw is not None and nr_raw is not None:
+                li = li_raw.to(device=x.device, dtype=x.dtype)
+                nr = nr_raw.to(device=x.device, dtype=x.dtype)
+                if latent_shapes and len(latent_shapes) > 1:
+                    x_parts = list(cutils.unpack_latents(x, latent_shapes))
+                    li_parts = list(cutils.unpack_latents(li, latent_shapes))
+                    nr_parts = list(cutils.unpack_latents(nr, latent_shapes))
+                    v_lat = x_parts[0]
+                    v_known = _noise_known(li_parts[0], nr_parts[0], sigmas[i + 1])
+                    m_b = _broadcast_repaint_mask(m_lat, v_lat.shape, v_lat.device, v_lat.dtype)
+                    x_parts[0] = m_b * v_lat + (1.0 - m_b) * v_known
+                    x = cutils.pack_latents(x_parts)[0]
+                else:
+                    x_known = _noise_known(li, nr, sigmas[i + 1])
+                    m_b = _broadcast_repaint_mask(m_lat, x.shape, x.device, x.dtype)
+                    x = m_b * x + (1.0 - m_b) * x_known
+        return x
+
+    return csamplers.KSAMPLER(_repaint_euler_fn)
 
 
 def _run_euler_low_denoise(
@@ -791,8 +1309,10 @@ def _run_euler_low_denoise(
     cfg,
     seed,
     latent_frame_offset=0,
+    repaint_mask=None,
+    refine_mode="refine",
 ):
-    """Run deterministic low-denoise Euler sampling with temporal-offset-aligned noise."""
+    """Run deterministic low-denoise Euler sampling with de-inflated sigmas & optional KSAMPLER RePaint."""
     import comfy.sample as csample  # noqa: PLC0415
 
     noise = _prepare_temporal_noise(
@@ -803,14 +1323,31 @@ def _run_euler_low_denoise(
     )
     eff_neg = neg_cond if neg_cond is not None else []
     shift = _extract_model_sampling_shift(work_model)
+    model_sampling = _get_model_sampling_obj(work_model)
     sample_custom_fn = getattr(csample, "sample_custom", None)
-    if shift > 2.0 and callable(sample_custom_fn):
+    use_custom = (repaint_mask is not None or str(refine_mode) == "redraw" or shift > 2.0) and callable(
+        sample_custom_fn
+    )
+    if use_custom:
         import comfy.samplers as csamplers  # noqa: PLC0415
 
-        ksampler_fn = getattr(csamplers, "ksampler", None)
-        if callable(ksampler_fn):
-            sigmas = _build_low_denoise_sigmas(int(steps), float(denoise), shift=shift)
-            sampler_obj = ksampler_fn("euler")
+        sigmas = _build_low_denoise_sigmas(
+            int(steps),
+            float(denoise),
+            shift=shift,
+            mode=str(refine_mode),
+            model_sampling=model_sampling,
+        )
+        if repaint_mask is not None and hasattr(csamplers, "KSAMPLER"):
+            try:
+                sampler_obj = _make_repaint_euler_sampler(repaint_mask, model_sampling)
+            except Exception:  # noqa: BLE001
+                ksampler_fn = getattr(csamplers, "ksampler", None)
+                sampler_obj = ksampler_fn("euler") if callable(ksampler_fn) else None
+        else:
+            ksampler_fn = getattr(csamplers, "ksampler", None)
+            sampler_obj = ksampler_fn("euler") if callable(ksampler_fn) else None
+        if sampler_obj is not None:
             return sample_custom_fn(
                 work_model,
                 noise,
@@ -835,6 +1372,543 @@ def _run_euler_low_denoise(
         denoise=float(denoise),
         seed=int(seed),
     )
+
+
+# -- FL2VA / Ref2VA discrimination, strict 1:1 ref replacement, VLM alignment, and Multi-GPU rank views --
+
+def _collect_lora_meta_tokens(obj):
+    toks = []
+    if obj is None:
+        return toks
+    if isinstance(obj, dict):
+        for k in _LORA_META_FIELDS:
+            v = obj.get(k)
+            if isinstance(v, str) and v.strip():
+                s = os.path.basename(v.strip()).lower() if k == "source_file" else v.strip().lower()
+                toks.append(s)
+        return toks
+    for k in _LORA_META_FIELDS:
+        v = _safe_getattr(obj, k, None)
+        if isinstance(v, str) and v.strip():
+            s = os.path.basename(v.strip()).lower() if k == "source_file" else v.strip().lower()
+            toks.append(s)
+    meta = _safe_getattr(obj, "metadata", None)
+    if isinstance(meta, dict):
+        toks.extend(_collect_lora_meta_tokens(meta))
+    return toks
+
+
+def _classify_tokens_ref_or_fl(strings):
+    has_ref = False
+    has_fl = False
+    for raw in strings:
+        if not raw:
+            continue
+        low = str(raw).lower()
+        if any(tok in low for tok in _REF_TOKS):
+            has_ref = True
+        if any(tok in low for tok in _FL_TOKS):
+            has_fl = True
+    return has_ref, has_fl
+
+
+def _is_minimax_h3_fl2va_trunk(model, positive=None):
+    """Identify whether a MiniMax-H3 model is FL2VA vs Ref2VA strictly WITHOUT inspecting config_path/bundle_dir.
+
+    Decision hierarchy:
+      1. Attached native LoRA metadata (`_REF_TOKS` overrides base FL2VA trunk -> Ref2VA).
+      2. Model weights file basename (`os.path.basename`) + checkpoint metadata fields (`_REF_TOKS` vs `_FL_TOKS`).
+      3. Positive CONDITIONING metadata (`minimax_refs` -> Ref2VA; else `minimax_keyframes` -> FL2VA).
+      4. Default allow Ref2VA when no strong signal is present so renamed standalone models honor ref_images.
+    """
+    inner = _inner_model(model)
+
+    # 1. Inspect attached LoRAs first (a Ref2VA LoRA turns a base trunk into Ref2VA)
+    lora_strs = []
+    for owner in (model, inner):
+        if owner is None:
+            continue
+        for attr in ("_qf_attached_loras", "_qf_loras", "loras"):
+            raw_loras = _safe_getattr(owner, attr, None)
+            if isinstance(raw_loras, (list, tuple)):
+                for item in raw_loras:
+                    if isinstance(item, str):
+                        lora_strs.append(os.path.basename(item).lower())
+                    else:
+                        sf = _safe_getattr(item, "source_file", None) or (
+                            item.get("source_file") if isinstance(item, dict) else None
+                        )
+                        if sf:
+                            lora_strs.append(os.path.basename(str(sf)).lower())
+                        lora_strs.extend(_collect_lora_meta_tokens(item))
+    lora_ref, lora_fl = _classify_tokens_ref_or_fl(lora_strs)
+    if lora_ref:
+        return False
+
+    # 2. Inspect weights filename basename and checkpoint metadata ONLY (NEVER config_path / bundle_dir)
+    weight_strs = []
+    for owner in (model, inner):
+        if owner is None:
+            continue
+        mc = _safe_getattr(owner, "model_config", None)
+        for attr in ("weights_path", "ckpt_path", "model_path", "ckpt_name", "_qf_weights_name", "_h3_variant", "h3_mode"):
+            for target_obj in (owner, mc):
+                if target_obj is None:
+                    continue
+                val = _safe_getattr(target_obj, attr, None)
+                if isinstance(val, str) and val.strip():
+                    weight_strs.append(os.path.basename(val.strip()).lower())
+        for target_obj in (owner, mc, _safe_getattr(owner, "_qf", None)):
+            weight_strs.extend(_collect_lora_meta_tokens(target_obj))
+
+    w_ref, w_fl = _classify_tokens_ref_or_fl(weight_strs)
+    if w_ref:
+        return False
+    if w_fl or lora_fl:
+        return True
+
+    # 3. Fallback to upstream conditioning metadata
+    has_refs = False
+    has_kfs = False
+    for _t, meta in (positive or ()):
+        if not isinstance(meta, dict):
+            continue
+        if meta.get("minimax_refs"):
+            has_refs = True
+        if meta.get("minimax_keyframes"):
+            has_kfs = True
+    if has_refs:
+        return False
+    if has_kfs:
+        return True
+    return False
+
+
+def _single_ref_entry(anchor_lat):
+    entry = {"kind": "image", "latent": anchor_lat}
+    shape = getattr(anchor_lat, "shape", None)
+    if shape is not None and len(shape) >= 2:
+        entry["latent_h"] = int(shape[-2])
+        entry["latent_w"] = int(shape[-1])
+    return entry
+
+
+def _cond_has_token_tags(cond):
+    for _t, meta in (cond or ()):
+        if isinstance(meta, dict) and meta.get("minimax_token_tags") is not None:
+            return True
+    return False
+
+
+def _encode_clean_text_cond(clip, prompt_text):
+    """Encode pure text (no reference image items) for replacing VLM vision tokens on strip_refs=True."""
+    if clip is None:
+        return None
+    try:
+        toks = clip.tokenize(prompt_text)
+        sched_fn = getattr(clip, "encode_from_tokens_scheduled", None)
+        if callable(sched_fn):
+            out = sched_fn(toks)
+        else:
+            cond_t, pooled = clip.encode_from_tokens(toks, return_pooled=True)
+            meta = {"pooled_output": pooled} if pooled is not None else {}
+            out = [[cond_t, meta]]
+        if out and isinstance(out, list) and isinstance(out[0], (list, tuple)) and len(out[0]) >= 1:
+            return out
+    except Exception as exc:  # noqa: BLE001
+        _log.debug("QuantFuncRegionRefine: clean text encode fallback (%s)", exc)
+    return None
+
+
+def _replace_cond_cross_attn(cloned_cond, clean_override):
+    if not cloned_cond or not clean_override:
+        return cloned_cond
+    out = []
+    for idx, entry in enumerate(cloned_cond):
+        clean_entry = clean_override[idx % len(clean_override)]
+        meta = dict(entry[1]) if len(entry) > 1 and isinstance(entry[1], dict) else {}
+        clean_meta = clean_entry[1] if len(clean_entry) > 1 and isinstance(clean_entry[1], dict) else {}
+        if "pooled_output" in clean_meta:
+            meta["pooled_output"] = clean_meta["pooled_output"]
+        else:
+            meta.pop("pooled_output", None)
+        out.append([clean_entry[0], meta])
+    return out
+
+
+def _adapt_minimax_h3_conds(
+    model,
+    positive,
+    negative,
+    *,
+    vae=None,
+    anchor_crop=None,
+    preencoded_anchor_lat=None,
+    single_ref_reuse=False,
+    vlm_cond_override=None,
+    strip_refs=False,
+    replace_refs=False,
+    clean_text_pos_override=None,
+    clean_text_neg_override=None,
+):
+    """Shared Ref2VA/FL2VA conditioning isolation + strict 1:1 replacement for H3 Video and Image2D."""
+    inner = _inner_model(model)
+    is_fl2va = _is_minimax_h3_fl2va_trunk(model, positive)
+
+    raw_up_refs = [
+        r
+        for _t, m in (positive or ())
+        if isinstance(m, dict)
+        for r in (m.get("minimax_refs") or ())
+        if isinstance(r, dict)
+    ]
+    had_upstream_refs = len(raw_up_refs) > 0
+
+    if is_fl2va:
+        fl_drop = (
+            "minimax_keyframes",
+            "minimax_refs",
+            "minimax_token_tags",
+            "minimax_audio_cond_noise_aug",
+            "denoise_mask",
+            "concat_mask",
+            "concat_latent_image",
+            "noise_concat",
+            "cross_attn_controlnet",
+        )
+        pos = _clone_cond_list(positive, inner, extra_drop_keys=fl_drop)
+        neg = _clone_cond_list(negative, inner, extra_drop_keys=fl_drop) if negative is not None else None
+        return pos, neg
+
+    drop = [
+        "minimax_keyframes",
+        "minimax_audio_cond_noise_aug",
+        "denoise_mask",
+        "concat_mask",
+        "concat_latent_image",
+        "noise_concat",
+        "cross_attn_controlnet",
+    ]
+
+    # Single-reference 0 ms reuse bypass: keep upstream single image ref + cross_attn + minimax_token_tags untouched.
+    if (
+        not strip_refs
+        and single_ref_reuse
+        and sum(1 for r in raw_up_refs if r.get("kind") == "image") == 1
+        and vlm_cond_override is None
+    ):
+        pos = _clone_cond_list(positive, inner, extra_drop_keys=drop, meta_transform=_filter_image_only_minimax_refs)
+        neg = (
+            _clone_cond_list(negative, inner, extra_drop_keys=drop, meta_transform=_filter_image_only_minimax_refs)
+            if negative is not None
+            else None
+        )
+        if neg is not None:
+            neg = _mirror_image_refs_to_negative(pos, neg)
+        return pos, neg
+
+    anchor_lat = None
+    if preencoded_anchor_lat is not None:
+        anchor_lat = preencoded_anchor_lat
+    elif anchor_crop is not None and vae is not None and not strip_refs:
+        anchor_lat = _encode_anchor_latent(vae, anchor_crop, target_ndim=5)
+
+    # VLM override carries fresh matched cross_attn + <Picture 1> minimax_token_tags on pos & neg.
+    if vlm_cond_override is not None:
+        vlm_pos, vlm_neg = vlm_cond_override
+        pos = _clone_cond_list(vlm_pos, inner, extra_drop_keys=drop)
+        neg = (
+            _clone_cond_list(vlm_neg, inner, extra_drop_keys=drop)
+            if vlm_neg is not None
+            else (_clone_cond_list(negative, inner, extra_drop_keys=(*drop, "minimax_token_tags")) if negative is not None else None)
+        )
+        if anchor_lat is not None:
+            ref_one = _single_ref_entry(anchor_lat)
+            for _t, meta in pos:
+                meta["minimax_refs"] = [dict(ref_one)]
+        else:
+            for _t, meta in pos:
+                meta.pop("minimax_refs", None)
+        if neg is not None:
+            neg = _mirror_image_refs_to_negative(pos, neg)
+        return pos, neg
+
+    pos_had_tags = _cond_has_token_tags(positive)
+    neg_had_tags = _cond_has_token_tags(negative) if negative is not None else False
+    need_strip_tags = bool(
+        strip_refs
+        or (anchor_lat is not None and (had_upstream_refs or replace_refs))
+    )
+    if strip_refs:
+        drop.extend(("minimax_refs", "minimax_token_tags"))
+    elif need_strip_tags:
+        drop.append("minimax_token_tags")
+
+    pos = _clone_cond_list(positive, inner, extra_drop_keys=drop, meta_transform=_filter_image_only_minimax_refs)
+    neg = (
+        _clone_cond_list(negative, inner, extra_drop_keys=drop, meta_transform=_filter_image_only_minimax_refs)
+        if negative is not None
+        else None
+    )
+    if strip_refs:
+        if pos_had_tags and clean_text_pos_override:
+            pos = _replace_cond_cross_attn(pos, clean_text_pos_override)
+        if neg is not None and neg_had_tags and clean_text_neg_override:
+            neg = _replace_cond_cross_attn(neg, clean_text_neg_override)
+    if anchor_lat is not None and not strip_refs:
+        ref_one = _single_ref_entry(anchor_lat)
+        for _t, meta in pos:
+            # Strict 1:1 replacement: never append onto existing upstream scene/character refs!
+            meta["minimax_refs"] = [dict(ref_one)]
+    if neg is not None:
+        neg = _mirror_image_refs_to_negative(pos, neg)
+    return pos, neg
+
+
+def _extract_tags_max_end(cond):
+    max_end = 0
+    for _t, meta in (cond or ()):
+        if not isinstance(meta, dict):
+            continue
+        tags = meta.get("minimax_token_tags")
+        if tags is None:
+            continue
+        arr = np.asarray(tags).reshape(-1)
+        if arr.ndim == 1 and arr.size > 0:
+            # Find highest positive tag index + 1 (0/negative indicate non-vision tokens).
+            pos_idx = np.nonzero(arr > 0)[0]
+            if pos_idx.size > 0:
+                max_end = max(max_end, int(pos_idx[-1]) + 1)
+    return max_end
+
+
+def _encode_vlm_ref_pair(clip, ref_crop_hwc, cfg):
+    """Encode <Picture 1> once via workflow CLIPLoader using MiniMaxH3Tokenizer auto-prefix (no duplicate string).
+
+    Aligns both positive ('close-up natural portrait') and negative ('') text_vision_row_ranges
+    at index 0 when cfg > 1.0, stripping minimax_token_tags on both branches if empty-string encode fails.
+    """
+    import torch  # noqa: PLC0415
+
+    if clip is None or ref_crop_hwc is None:
+        return None
+    ref_np = np.ascontiguousarray(ref_crop_hwc[..., :3], dtype=np.float32)
+    ref_1hwc = torch.from_numpy(ref_np).unsqueeze(0)
+    ref_items = [{"type": "image", "data": ref_1hwc}]
+
+    def _encode_one(prompt_text):
+        toks = clip.tokenize(prompt_text, minimax_ref_items=ref_items)
+        sched_fn = getattr(clip, "encode_from_tokens_scheduled", None)
+        if callable(sched_fn):
+            return sched_fn(toks)
+        cond_t, pooled = clip.encode_from_tokens(toks, return_pooled=True)
+        meta = {"pooled_output": pooled} if pooled is not None else {}
+        return [[cond_t, meta]]
+
+    try:
+        vlm_pos = _encode_one(_DEFAULT_VLM_POS_TEXT)
+    except Exception as exc:  # noqa: BLE001
+        _log.debug("QuantFuncRegionRefine: VLM positive encode failed cleanly (%s); using latent-only refs", exc)
+        return None
+
+    vlm_neg = None
+    if float(cfg) > 1.0:
+        try:
+            vlm_neg = _encode_one("")
+            pos_len = int(vlm_pos[0][0].shape[1]) if vlm_pos and hasattr(vlm_pos[0][0], "shape") and vlm_pos[0][0].ndim >= 2 else 0
+            neg_len = int(vlm_neg[0][0].shape[1]) if vlm_neg and hasattr(vlm_neg[0][0], "shape") and vlm_neg[0][0].ndim >= 2 else 0
+            max_end = max(_extract_tags_max_end(vlm_pos), _extract_tags_max_end(vlm_neg))
+            if max_end > 0 and min(pos_len, neg_len) > 0 and max_end > min(pos_len, neg_len):
+                raise RuntimeError("MHP_TVR_OVF prevention: token_tags exceed min branch length")
+        except Exception as exc:  # noqa: BLE001
+            _log.debug("QuantFuncRegionRefine: negative <Picture 1> align fallback (%s); stripping token_tags", exc)
+            vlm_pos = [[t, {k: v for k, v in (m or {}).items() if k != "minimax_token_tags"}] for t, m in vlm_pos]
+            if vlm_pos and isinstance(vlm_pos[0][0], torch.Tensor):
+                vlm_neg = [[torch.zeros_like(vlm_pos[0][0]), {}]]
+            else:
+                vlm_neg = [[vlm_pos[0][0], {}]] if vlm_pos else None
+    return (vlm_pos, vlm_neg)
+
+
+def _extract_model_parallel_meta(model):
+    """Inspect existing parallel device pool and strategy on a loaded ComfyUI model patcher."""
+    inner = _inner_model(model)
+    qf = getattr(inner, "_qf", None) if inner is not None else None
+    devices = None
+    strategy = None
+    for obj in (model, inner, qf):
+        if obj is None:
+            continue
+        if devices is None:
+            for attr in ("parallel_devices", "devices"):
+                val = getattr(obj, attr, None)
+                if callable(val):
+                    try:
+                        val = val()
+                    except Exception:  # noqa: BLE001
+                        val = None
+                if isinstance(val, (list, tuple)) and len(val) >= 1:
+                    devices = [int(d) for d in val]
+                    break
+        if strategy is None:
+            for attr in ("parallel_strategy", "strategy"):
+                val = getattr(obj, attr, None)
+                if isinstance(val, str) and val.strip():
+                    s_low = val.strip().lower()
+                    strategy = "stage_split" if s_low == "pipeline_split" else s_low
+                    break
+        cfg = getattr(obj, "create_cfg", None)
+        if isinstance(cfg, dict) and isinstance(cfg.get("parallel"), dict):
+            par = cfg["parallel"]
+            if devices is None and isinstance(par.get("devices"), (list, tuple)) and par.get("devices"):
+                devices = [int(d) for d in par["devices"]]
+            if strategy is None and isinstance(par.get("strategy"), str):
+                s_low = par["strategy"].strip().lower()
+                strategy = "stage_split" if s_low == "pipeline_split" else s_low
+    if devices is None and qf is not None:
+        did = getattr(qf, "device_id", None)
+        if isinstance(did, int) and not isinstance(did, bool) and did >= 0:
+            devices = [int(did)]
+    return {"devices": devices, "strategy": strategy or "auto"}
+
+
+class _RankPinnedEngineView:
+    """Thread-local lightweight view over a shared QuantFunc native engine (0 duplicated weights)."""
+
+    def __init__(self, base_qf, *, rank, device_id):
+        self._base_qf = base_qf
+        self.rank = int(rank)
+        self.device_id = int(device_id)
+        self.spec = getattr(base_qf, "spec", None)
+        self.kind = getattr(base_qf, "kind", None)
+        self.current_session = None
+
+    @property
+    def lib(self):
+        return getattr(self._base_qf, "lib", None)
+
+    @property
+    def xfm(self):
+        return getattr(self._base_qf, "xfm", None)
+
+    def __getattr__(self, name):
+        return getattr(self._base_qf, name)
+
+    def end_session_if_open(self):
+        sess = self.current_session
+        if sess is None:
+            return (False, True)
+        end_for_rank = getattr(self._base_qf, "end_session_for_rank", None)
+        if callable(end_for_rank):
+            try:
+                end_for_rank(self.rank, sess)
+            except TypeError:
+                end_for_rank(self.rank)
+            self.current_session = None
+            return (True, True)
+        lib = self.lib
+        end_fn = getattr(lib, "qf_xfm_session_end", None) if lib is not None else None
+        if not callable(end_fn):
+            return (True, False)
+        st = end_fn(sess)
+        if st == 0:
+            self.current_session = None
+            return (True, True)
+        _log.warning("QuantFuncRegionRefine: qf_xfm_session_end returned status=%s on rank=%d", st, self.rank)
+        return (True, False)
+
+    def unload_vram(self, *_args, **_kwargs):
+        # Never unload shared multi-GPU transformer weights from a worker thread!
+        return None
+
+
+class _RankLocalVAEProxy:
+    """Thread-safe VAE proxy routing QuantFunc VAEs via parallel_rank_pin and serializing fallback VAEs."""
+
+    def __init__(self, base_vae, *, rank, device_id, vae_lock=None):
+        self._base_vae = base_vae
+        self._rank = int(rank)
+        self._device_id = int(device_id)
+        self._vae_lock = vae_lock
+        self._supports_rank_local = self._probe_rank_local(base_vae)
+
+    @staticmethod
+    def _probe_rank_local(vae):
+        if vae is None:
+            return False
+        if bool(getattr(vae, "_qf_supports_rank_local", False)):
+            return True
+        if callable(getattr(vae, "encode_rank_local", None)) or callable(getattr(vae, "decode_rank_local", None)):
+            return True
+        for mname in ("encode", "decode"):
+            fn = getattr(vae, mname, None)
+            if callable(fn):
+                try:
+                    if "parallel_rank_pin" in inspect.signature(fn).parameters:
+                        return True
+                except (TypeError, ValueError):
+                    pass
+        return False
+
+    def __getattr__(self, name):
+        return getattr(self._base_vae, name)
+
+    def encode(self, pixels):
+        if self._supports_rank_local:
+            enc_rl = getattr(self._base_vae, "encode_rank_local", None)
+            if callable(enc_rl):
+                return enc_rl(pixels, parallel_rank_pin=self._rank, device_id=self._device_id)
+            enc = getattr(self._base_vae, "encode")
+            try:
+                if "parallel_rank_pin" in inspect.signature(enc).parameters:
+                    return enc(pixels, parallel_rank_pin=self._rank)
+            except (TypeError, ValueError):
+                pass
+            return enc(pixels)
+        if self._vae_lock is not None:
+            with self._vae_lock:
+                return self._base_vae.encode(pixels)
+        return self._base_vae.encode(pixels)
+
+    def decode(self, samples):
+        if self._supports_rank_local:
+            dec_rl = getattr(self._base_vae, "decode_rank_local", None)
+            if callable(dec_rl):
+                return dec_rl(samples, parallel_rank_pin=self._rank, device_id=self._device_id)
+            dec = getattr(self._base_vae, "decode")
+            try:
+                if "parallel_rank_pin" in inspect.signature(dec).parameters:
+                    return dec(samples, parallel_rank_pin=self._rank)
+            except (TypeError, ValueError):
+                pass
+            return dec(samples)
+        if self._vae_lock is not None:
+            with self._vae_lock:
+                return self._base_vae.decode(samples)
+        return self._base_vae.decode(samples)
+
+
+def _drain_rank_streams(devices, native=None, *, torch_mod=None):
+    """Synchronize CUDA streams across all active devices BEFORE releasing buffers or emptying cache."""
+    if torch_mod is None:
+        try:
+            import torch as torch_mod  # noqa: PLC0415
+        except Exception:  # noqa: BLE001
+            torch_mod = None
+    sync_fn = getattr(native, "qf_sync_device", None) if native is not None else None
+    for dev in (devices or ()):
+        did = int(dev)
+        if callable(sync_fn):
+            try:
+                sync_fn(did)
+            except Exception:  # noqa: BLE001
+                pass
+        if torch_mod is not None and hasattr(torch_mod, "cuda"):
+            try:
+                if torch_mod.cuda.is_available():
+                    torch_mod.cuda.synchronize(did)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 # -- Cross-model ModelRefineAdapter registry (5 adapters covering all families) --
@@ -894,6 +1968,99 @@ class ModelRefineAdapter:
         """Return target anchor latent rank (4 or 5) if this adapter encodes anchor_crop, else None."""
         return None
 
+    def supports_rank_local(self, model):
+        """Return True iff `model` can safely execute pinned to a single GPU rank via clone_for_rank."""
+        inner = _inner_model(model)
+        if getattr(inner, "_qf_supports_rank_local", None) is False or getattr(
+            model, "_qf_supports_rank_local", None
+        ) is False:
+            return False
+        pmeta = _extract_model_parallel_meta(model)
+        if pmeta.get("strategy") == "stage_split":
+            return False
+        qf = getattr(inner, "_qf", None) if inner is not None else None
+        if qf is not None:
+            sup_fn = getattr(qf, "supports_rank_local", None)
+            if callable(sup_fn):
+                return bool(sup_fn())
+            lib = getattr(qf, "lib", None)
+            if lib is not None and not _engine_supports_enhance_v2(lib):
+                return False
+            return True
+        if inner is not None and (
+            callable(getattr(inner, "create_rank_pinned_view", None))
+            or callable(getattr(inner, "clone_for_rank", None))
+            or bool(getattr(inner, "_qf_supports_rank_local", False))
+        ):
+            return True
+        return False
+
+    def clone_for_rank(self, model, rank, device_id):
+        """Create a lightweight rank-pinned shallow clone sharing read-only transformer weights."""
+        if not self.supports_rank_local(model):
+            return None
+        inner = _inner_model(model)
+        if inner is not None and callable(getattr(inner, "clone_for_rank", None)):
+            return inner.clone_for_rank(rank, device_id)
+        if inner is not None and callable(getattr(inner, "create_rank_pinned_view", None)) and getattr(
+            model, "model", None
+        ) is None:
+            return inner.create_rank_pinned_view(int(rank))
+
+        clone_fn = getattr(model, "clone", None)
+        cloned = clone_fn() if callable(clone_fn) else copy.copy(model)
+        if cloned is model:
+            cloned = copy.copy(model)
+        base_inner = getattr(cloned, "model", None) or cloned
+        rank_inner = copy.copy(base_inner)
+
+        for attr, val in (
+            ("_sess", None),
+            ("_out_cache", None),
+            ("_frozen_av_template", None),
+            ("_frozen_av_has_audio", False),
+            ("_frozen_av_visual_sig", None),
+            ("_frozen_av_full_sig", None),
+            ("_kf_keep", []),
+            ("_av_conds", None),
+            ("_qf_rank_pin", int(rank)),
+            ("_qf_target_device_id", int(device_id)),
+        ):
+            try:
+                setattr(rank_inner, attr, copy.copy(val) if isinstance(val, list) else val)
+            except Exception:  # noqa: BLE001
+                pass
+
+        base_qf = getattr(base_inner, "_qf", None)
+        if base_qf is not None:
+            rank_inner._qf = _RankPinnedEngineView(base_qf, rank=rank, device_id=device_id)
+
+        orig_residency = getattr(base_inner, "residency_opts", None)
+        if callable(orig_residency):
+            def _pinned_residency_opts(_orig=orig_residency, _pin=int(rank)):
+                d = dict(_orig())
+                d["parallel_rank_pin"] = _pin
+                return d
+
+            rank_inner.residency_opts = _pinned_residency_opts
+
+        raw_opts = getattr(cloned, "model_options", None)
+        if isinstance(raw_opts, dict):
+            cloned.model_options = dict(raw_opts)
+
+        if getattr(model, "model", None) is not None:
+            cloned.model = rank_inner
+
+        try:
+            import torch  # noqa: PLC0415
+
+            cloned.load_device = torch.device(f"cuda:{int(device_id)}")
+        except Exception:  # noqa: BLE001
+            pass
+        cloned._qf_rank_pin = int(rank)
+        cloned._qf_target_device_id = int(device_id)
+        return cloned
+
     def refine_crop_sequence(
         self,
         work_model,
@@ -911,6 +2078,8 @@ class ModelRefineAdapter:
         anchor_crop=None,
         latent_frame_offset=0,
         preencoded_anchor_lat=None,
+        repaint_mask=None,
+        refine_mode="refine",
     ):
         """Pad tail chunks if needed, encode, adapt conditioning, sample, and decode sliced to [:num_frames]."""
         if sample_fn is None:
@@ -941,6 +2110,8 @@ class ModelRefineAdapter:
             cfg=cfg,
             seed=seed,
             latent_frame_offset=latent_frame_offset,
+            repaint_mask=repaint_mask,
+            refine_mode=refine_mode,
         )
         return _decode_latent_to_nhwc(vae, refined_lat, num_frames)
 
@@ -1002,37 +2173,28 @@ class MiniMaxH3RefineAdapter(ModelRefineAdapter):
         latent=None,
         anchor_crop=None,
         _preencoded_anchor_lat=None,
+        single_ref_reuse=False,
+        vlm_cond_override=None,
+        strip_refs=False,
+        replace_refs=False,
+        clean_text_pos_override=None,
+        clean_text_neg_override=None,
     ):
-        inner = _inner_model(model)
-        drop = (
-            "minimax_keyframes",
-            "minimax_audio_cond_noise_aug",
-            "denoise_mask",
-            "concat_mask",
-            "concat_latent_image",
-            "noise_concat",
-            "cross_attn_controlnet",
+        _ = (cfg, crops_tensor, latent)
+        return _adapt_minimax_h3_conds(
+            model,
+            positive,
+            negative,
+            vae=vae,
+            anchor_crop=anchor_crop,
+            preencoded_anchor_lat=_preencoded_anchor_lat,
+            single_ref_reuse=single_ref_reuse,
+            vlm_cond_override=vlm_cond_override,
+            strip_refs=strip_refs,
+            replace_refs=replace_refs,
+            clean_text_pos_override=clean_text_pos_override,
+            clean_text_neg_override=clean_text_neg_override,
         )
-        pos = _clone_cond_list(positive, inner, extra_drop_keys=drop, meta_transform=_filter_image_only_minimax_refs)
-        neg = (
-            _clone_cond_list(negative, inner, extra_drop_keys=drop, meta_transform=_filter_image_only_minimax_refs)
-            if negative is not None
-            else None
-        )
-        if _preencoded_anchor_lat is not None or (anchor_crop is not None and vae is not None):
-            anchor_lat = (
-                _preencoded_anchor_lat
-                if _preencoded_anchor_lat is not None
-                else _encode_anchor_latent(vae, anchor_crop, target_ndim=5)
-            )
-            if anchor_lat is not None:
-                for _t, meta in pos:
-                    refs = [dict(r) for r in (meta.get("minimax_refs") or [])]
-                    refs.append({"kind": "image", "latent": anchor_lat})
-                    meta["minimax_refs"] = refs
-        if neg is not None:
-            neg = _mirror_image_refs_to_negative(pos, neg)
-        return pos, neg
 
     def _build_placeholder_audio(self, video_lat, pad_frames):
         import torch  # noqa: PLC0415
@@ -1067,12 +2229,23 @@ class MiniMaxH3RefineAdapter(ModelRefineAdapter):
         anchor_crop=None,
         latent_frame_offset=0,
         preencoded_anchor_lat=None,
+        vlm_cond_override=None,
+        single_ref_reuse=False,
+        strip_refs=False,
+        replace_refs=False,
+        clean_text_pos_override=None,
+        clean_text_neg_override=None,
+        repaint_mask=None,
+        refine_mode="refine",
     ):
         if sample_fn is None:
             sample_fn = _run_euler_low_denoise
         _reset_inner_cond_state(work_model)
+        is_fl2va = _is_minimax_h3_fl2va_trunk(work_model, positive)
         pre_anchor = None
-        if preencoded_anchor_lat is not None:
+        if single_ref_reuse or strip_refs or is_fl2va:
+            self._anchor_lat_cache = None
+        elif preencoded_anchor_lat is not None:
             pre_anchor = preencoded_anchor_lat
         elif anchor_crop is None:
             self._anchor_lat_cache = None
@@ -1097,6 +2270,12 @@ class MiniMaxH3RefineAdapter(ModelRefineAdapter):
             latent=video_lat,
             anchor_crop=anchor_crop,
             _preencoded_anchor_lat=pre_anchor,
+            single_ref_reuse=single_ref_reuse,
+            vlm_cond_override=vlm_cond_override,
+            strip_refs=strip_refs,
+            replace_refs=replace_refs,
+            clean_text_pos_override=clean_text_pos_override,
+            clean_text_neg_override=clean_text_neg_override,
         )
         dummy_audio = self._build_placeholder_audio(video_lat, int(enc_input.shape[0]))
         av_lat = _make_nested_tensor((video_lat, dummy_audio))
@@ -1111,6 +2290,8 @@ class MiniMaxH3RefineAdapter(ModelRefineAdapter):
             cfg=cfg,
             seed=seed,
             latent_frame_offset=latent_frame_offset,
+            repaint_mask=repaint_mask,
+            refine_mode=refine_mode,
         )
         if bool(getattr(refined_av, "is_nested", False)):
             refined_video = refined_av.unbind()[0]
@@ -1308,6 +2489,8 @@ class LTX25RefineAdapter(ModelRefineAdapter):
         sample_fn=None,
         anchor_crop=None,
         latent_frame_offset=0,
+        repaint_mask=None,
+        refine_mode="refine",
     ):
         if sample_fn is None:
             sample_fn = _run_euler_low_denoise
@@ -1341,6 +2524,8 @@ class LTX25RefineAdapter(ModelRefineAdapter):
                 cfg=cfg,
                 seed=seed,
                 latent_frame_offset=latent_frame_offset,
+                repaint_mask=repaint_mask,
+                refine_mode=refine_mode,
             )
             if bool(getattr(refined, "is_nested", False)):
                 refined_video = refined.unbind()[0]
@@ -1358,6 +2543,8 @@ class LTX25RefineAdapter(ModelRefineAdapter):
                 cfg=cfg,
                 seed=seed,
                 latent_frame_offset=latent_frame_offset,
+                repaint_mask=repaint_mask,
+                refine_mode=refine_mode,
             )
         return _decode_latent_to_nhwc(vae, refined_video, num_frames)
 
@@ -1470,9 +2657,30 @@ class Image2DRefineAdapter(ModelRefineAdapter):
         latent=None,
         anchor_crop=None,
         _preencoded_anchor_lat=None,
+        single_ref_reuse=False,
+        vlm_cond_override=None,
+        strip_refs=False,
+        replace_refs=False,
+        clean_text_pos_override=None,
+        clean_text_neg_override=None,
     ):
         inner = _inner_model(model)
         fam = self._family_id(inner)
+        if fam == "minimax_h3_image":
+            return _adapt_minimax_h3_conds(
+                model,
+                positive,
+                negative,
+                vae=vae,
+                anchor_crop=anchor_crop,
+                preencoded_anchor_lat=_preencoded_anchor_lat,
+                single_ref_reuse=single_ref_reuse,
+                vlm_cond_override=vlm_cond_override,
+                strip_refs=strip_refs,
+                replace_refs=replace_refs,
+                clean_text_pos_override=clean_text_pos_override,
+                clean_text_neg_override=clean_text_neg_override,
+            )
 
         drop = [
             "reference_latents",
@@ -1502,9 +2710,7 @@ class Image2DRefineAdapter(ModelRefineAdapter):
             drop.extend(("guidance", "reference_latents_method"))
 
         def _meta_fix(meta):
-            if fam == "minimax_h3_image":
-                meta = _filter_image_only_minimax_refs(meta)
-            elif fam in ("qwen_image", "qwenimage21"):
+            if fam in ("qwen_image", "qwenimage21"):
                 # Keep context_attention_bias and attention_mask mutually exclusive.
                 if "context_attention_bias" in meta and "attention_mask" in meta:
                     meta.pop("attention_mask", None)
@@ -1519,21 +2725,10 @@ class Image2DRefineAdapter(ModelRefineAdapter):
             else None
         )
 
-        # Anchor injection: 5D for MiniMax-H3-Image, 4D for the 7 ref-latent 2D families,
+        # Anchor injection: 4D for the 7 ref-latent 2D families,
         # explicit safe skip for ideogram46 (avoids short-prompt refusal) and krea2.
-        if _preencoded_anchor_lat is not None or (anchor_crop is not None and vae is not None):
-            if fam == "minimax_h3_image":
-                anchor_lat = (
-                    _preencoded_anchor_lat
-                    if _preencoded_anchor_lat is not None
-                    else _encode_anchor_latent(vae, anchor_crop, target_ndim=5)
-                )
-                if anchor_lat is not None:
-                    for _t, meta in pos:
-                        refs = [dict(r) for r in (meta.get("minimax_refs") or [])]
-                        refs.append({"kind": "image", "latent": anchor_lat})
-                        meta["minimax_refs"] = refs
-            elif fam in self._REF_LATENTS_4D_FAMILIES:
+        if (not strip_refs) and (_preencoded_anchor_lat is not None or (anchor_crop is not None and vae is not None)):
+            if fam in self._REF_LATENTS_4D_FAMILIES:
                 anchor_lat = (
                     _preencoded_anchor_lat
                     if _preencoded_anchor_lat is not None
@@ -1546,8 +2741,6 @@ class Image2DRefineAdapter(ModelRefineAdapter):
                         for _t, meta in neg:
                             meta["reference_latents"] = [anchor_lat]
 
-        if fam == "minimax_h3_image" and neg is not None:
-            neg = _mirror_image_refs_to_negative(pos, neg)
         return pos, neg
 
     def anchor_latent_ndim(self, model):
@@ -1575,6 +2768,14 @@ class Image2DRefineAdapter(ModelRefineAdapter):
         anchor_crop=None,
         latent_frame_offset=0,
         preencoded_anchor_lat=None,
+        vlm_cond_override=None,
+        single_ref_reuse=False,
+        strip_refs=False,
+        replace_refs=False,
+        clean_text_pos_override=None,
+        clean_text_neg_override=None,
+        repaint_mask=None,
+        refine_mode="refine",
     ):
         import torch  # noqa: PLC0415
 
@@ -1584,8 +2785,11 @@ class Image2DRefineAdapter(ModelRefineAdapter):
 
         inner = _inner_model(work_model)
         fam = self._family_id(inner)
+        is_fl2va = fam == "minimax_h3_image" and _is_minimax_h3_fl2va_trunk(work_model, positive)
         pre_anchor = None
-        if preencoded_anchor_lat is not None:
+        if single_ref_reuse or strip_refs or is_fl2va:
+            pre_anchor = None
+        elif preencoded_anchor_lat is not None:
             pre_anchor = preencoded_anchor_lat
         elif anchor_crop is not None and vae is not None:
             if fam == "minimax_h3_image":
@@ -1609,8 +2813,19 @@ class Image2DRefineAdapter(ModelRefineAdapter):
                 latent=lat,
                 anchor_crop=anchor_crop,
                 _preencoded_anchor_lat=pre_anchor,
+                single_ref_reuse=single_ref_reuse,
+                vlm_cond_override=vlm_cond_override,
+                strip_refs=strip_refs,
+                replace_refs=replace_refs,
+                clean_text_pos_override=clean_text_pos_override,
+                clean_text_neg_override=clean_text_neg_override,
             )
             frame_seed = (int(seed) + fidx) & 0xFFFFFFFFFFFFFFFF
+            frame_rmask = (
+                repaint_mask[fidx : fidx + 1]
+                if (repaint_mask is not None and getattr(repaint_mask, "ndim", 0) >= 4 and int(repaint_mask.shape[0]) == n)
+                else repaint_mask
+            )
             refined_lat = _invoke_sample_fn(
                 sample_fn,
                 work_model,
@@ -1622,6 +2837,8 @@ class Image2DRefineAdapter(ModelRefineAdapter):
                 cfg=cfg,
                 seed=frame_seed,
                 latent_frame_offset=0,
+                repaint_mask=frame_rmask,
+                refine_mode=refine_mode,
             )
             dec = _decode_latent_to_nhwc(vae, refined_lat, 1)
             out_frames.append(dec)
@@ -1653,6 +2870,8 @@ class GenericVideoOrImageAdapter(ModelRefineAdapter):
         sample_fn=None,
         anchor_crop=None,
         latent_frame_offset=0,
+        repaint_mask=None,
+        refine_mode="refine",
     ):
         import torch  # noqa: PLC0415
 
@@ -1676,6 +2895,15 @@ class GenericVideoOrImageAdapter(ModelRefineAdapter):
                     anchor_crop=anchor_crop,
                 )
                 frame_seed = (int(seed) + fidx) & 0xFFFFFFFFFFFFFFFF
+                frame_rmask = (
+                    repaint_mask[fidx : fidx + 1]
+                    if (
+                        repaint_mask is not None
+                        and getattr(repaint_mask, "ndim", 0) >= 4
+                        and int(repaint_mask.shape[0]) == int(num_frames)
+                    )
+                    else repaint_mask
+                )
                 refined_lat = _invoke_sample_fn(
                     sample_fn,
                     work_model,
@@ -1687,6 +2915,8 @@ class GenericVideoOrImageAdapter(ModelRefineAdapter):
                     cfg=cfg,
                     seed=frame_seed,
                     latent_frame_offset=0,
+                    repaint_mask=frame_rmask,
+                    refine_mode=refine_mode,
                 )
                 out_frames.append(_decode_latent_to_nhwc(vae, refined_lat, 1))
             return torch.cat(out_frames, dim=0)
@@ -1704,6 +2934,8 @@ class GenericVideoOrImageAdapter(ModelRefineAdapter):
             sample_fn=sample_fn,
             anchor_crop=anchor_crop,
             latent_frame_offset=latent_frame_offset,
+            repaint_mask=repaint_mask,
+            refine_mode=refine_mode,
         )
 
 
@@ -1791,6 +3023,16 @@ def _validate_segment_arrays(seg_dict, *, seg_frames, label):
     else:
         areas = None
 
+    raw_kpts = seg_dict.get("kpts_norm")
+    kpts_norm = None
+    if raw_kpts is not None:
+        kpts_arr = np.ascontiguousarray(raw_kpts, dtype=np.float32)
+        if kpts_arr.shape != (k, int(seg_frames), 10):
+            raise ValueError(
+                f"QuantFuncRegionRefine: {label} kpts_norm shape {kpts_arr.shape} != expected ({k}, {seg_frames}, 10)"
+            )
+        kpts_norm = kpts_arr
+
     return {
         "num_tracks": k,
         "crop_boxes": boxes,
@@ -1798,6 +3040,7 @@ def _validate_segment_arrays(seg_dict, *, seg_frames, label):
         "frame_weights": weights,
         "roll_angles": rolls,
         "track_areas": areas,
+        "kpts_norm": kpts_norm,
     }
 
 
@@ -1905,44 +3148,115 @@ def _compute_segment_seam_fade(seg):
     return head, tail
 
 
-def _call_native_crop(lib, src_rgb_f32, track_boxes, track_rolls, *, canvas_h, canvas_w, pad_to_frames):
-    qf_ok = 0
-    qf_dtype_fp32 = 0
+def _call_native_crop(
+    lib,
+    src_rgb_f32,
+    track_boxes,
+    track_rolls,
+    *,
+    canvas_h,
+    canvas_w,
+    pad_to_frames,
+    use_v2=None,
+    out_to_dev=False,
+):
+    qfc, _, _ = _import_qf_modules()
+    if qfc is None:
+        qfc = _import_qf_capi_fallback()
+    if qfc is None:
+        raise RuntimeError("QuantFuncRegionRefine requires qf_capi")
+    qf_ok = int(qfc.QF_OK)
+    qf_dtype_fp32 = int(qfc.QF_DTYPE_FP32)
+    pol = _refine_v2_policy()
+    if use_v2 is None:
+        use_v2 = _engine_supports_enhance_v2(lib)
     crop_cls, _ = _get_crop_stitch_structs()
-    n_frames, src_h, src_w, _ = src_rgb_f32.shape
+    n_frames, src_h, src_w, _ = (int(d) for d in src_rgb_f32.shape)
     eff_n = int(pad_to_frames) if int(pad_to_frames) > n_frames else int(n_frames)
-    out_crops = np.empty((eff_n, int(canvas_h), int(canvas_w), 3), dtype=np.float32)
 
-    src_c = np.ascontiguousarray(src_rgb_f32, dtype=np.float32)
     boxes_c = np.ascontiguousarray(track_boxes, dtype=np.float32)
     rolls_c = np.ascontiguousarray(track_rolls, dtype=np.float32) if track_rolls is not None else None
-
-    params = crop_cls()
-    ctypes.memset(ctypes.byref(params), 0, ctypes.sizeof(params))
-    params.struct_size = ctypes.sizeof(params)
-    params.src_frames = ctypes.c_void_p(int(src_c.ctypes.data))
-    params.src_frames_bytes = int(src_c.nbytes)
-    params.num_frames = int(n_frames)
-    params.src_height = int(src_h)
-    params.src_width = int(src_w)
-    params.dtype = qf_dtype_fp32
+    base_flags = int(pol.crop_flag_hq_resample) if use_v2 else 0
     f_ptr = ctypes.POINTER(ctypes.c_float)
-    params.crop_boxes = boxes_c.ctypes.data_as(f_ptr)
-    params.roll_angles = rolls_c.ctypes.data_as(f_ptr) if rolls_c is not None else None
-    params.canvas_height = int(canvas_h)
-    params.canvas_width = int(canvas_w)
-    params.pad_to_frames = int(pad_to_frames) if int(pad_to_frames) > n_frames else 0
-    params.out_crops = ctypes.c_void_p(int(out_crops.ctypes.data))
-    params.out_crops_capacity = int(out_crops.nbytes)
-    params.flags = 0
-    params.options_json = None
 
+    def _fill_common(params, src_ptr, src_bytes, out_ptr, out_bytes, flags, opts_bytes):
+        ctypes.memset(ctypes.byref(params), 0, ctypes.sizeof(params))
+        params.struct_size = ctypes.sizeof(params)
+        params.src_frames = ctypes.c_void_p(int(src_ptr))
+        params.src_frames_bytes = int(src_bytes)
+        params.num_frames = int(n_frames)
+        params.src_height = int(src_h)
+        params.src_width = int(src_w)
+        params.dtype = qf_dtype_fp32
+        params.crop_boxes = boxes_c.ctypes.data_as(f_ptr)
+        params.roll_angles = rolls_c.ctypes.data_as(f_ptr) if rolls_c is not None else None
+        params.canvas_height = int(canvas_h)
+        params.canvas_width = int(canvas_w)
+        params.pad_to_frames = int(pad_to_frames) if int(pad_to_frames) > n_frames else 0
+        params.out_crops = ctypes.c_void_p(int(out_ptr))
+        params.out_crops_capacity = int(out_bytes)
+        params.flags = int(flags)
+        params.options_json = opts_bytes
+
+    src_is_cuda = _is_cuda_tensor(src_rgb_f32)
+    try_dev = bool(src_is_cuda and out_to_dev and _cached_dev_flags_support(lib) is not False)
+    if try_dev:
+        src_dev = _ensure_cuda_f32_contiguous(src_rgb_f32[..., :3])
+        out_crops_dev = _alloc_cuda_f32_like(src_dev, (eff_n, int(canvas_h), int(canvas_w), 3))
+        src_ptr, src_bytes = _buf_ptr_and_bytes(src_dev)
+        out_ptr, out_bytes = _buf_ptr_and_bytes(out_crops_dev)
+        dev_id = _tensor_cuda_device_id(src_dev)
+        opts_bytes = json.dumps({"device_id": int(dev_id)}, separators=(",", ":")).encode("utf-8")
+        dev_flags = base_flags | int(pol.crop_flag_src_is_dev) | int(pol.crop_flag_out_is_dev)
+        params = crop_cls()
+        _fill_common(params, src_ptr, src_bytes, out_ptr, out_bytes, dev_flags, opts_bytes)
+        _sync_cuda_stream_if_needed(src_dev, out_crops_dev)
+        try:
+            st = int(lib.qf_enhance_crop_regions(ctypes.pointer(params)))
+            _ = (src_dev, boxes_c, rolls_c, opts_bytes)
+            if st == qf_ok:
+                _record_dev_flags_support(lib, True)
+                return out_crops_dev
+            err_msg = _last_err_text(lib)
+            if _is_dev_flag_unsupported(err_msg):
+                _record_dev_flags_support(lib, False)
+            else:
+                raise RuntimeError(f"QuantFuncRegionRefine: qf_enhance_crop_regions failed (status {st}): {err_msg}")
+        except (RuntimeError, ValueError) as exc:
+            if _is_dev_flag_unsupported(exc):
+                _record_dev_flags_support(lib, False)
+            else:
+                raise
+
+    src_c = _to_cpu_f32_contiguous(src_rgb_f32[..., :3] if src_rgb_f32.shape[-1] != 3 else src_rgb_f32)
+    out_crops = np.empty((eff_n, int(canvas_h), int(canvas_w), 3), dtype=np.float32)
+    params = crop_cls()
+    _fill_common(params, src_c.ctypes.data, src_c.nbytes, out_crops.ctypes.data, out_crops.nbytes, base_flags, None)
     st = int(lib.qf_enhance_crop_regions(ctypes.pointer(params)))
+    _ = (src_c, boxes_c, rolls_c)
     if st != qf_ok:
         raise RuntimeError(
             f"QuantFuncRegionRefine: qf_enhance_crop_regions failed (status {st}): {_last_err_text(lib)}"
         )
     return out_crops
+
+
+def _encode_kpts_norm_for_stitch(kpts_norm, n_frames):
+    if kpts_norm is None:
+        return None
+    arr = np.asarray(kpts_norm, dtype=np.float32)
+    if arr.shape != (int(n_frames), 10):
+        return None
+    rows = []
+    any_valid = False
+    for f in range(int(n_frames)):
+        row = arr[f]
+        if bool(np.all(np.isfinite(row))) and float(np.min(row)) >= -0.5 and float(np.max(row)) <= 1.5:
+            rows.append([float(v) for v in row.tolist()])
+            any_valid = True
+        else:
+            rows.append(None)
+    return rows if any_valid else None
 
 
 def _call_native_stitch_inplace(
@@ -1959,16 +3273,26 @@ def _call_native_stitch_inplace(
     de_shine,
     seam_fade_head=0,
     seam_fade_tail=0,
+    kpts_norm=None,
+    use_v2=None,
 ):
-    qf_ok = 0
-    qf_dtype_fp32 = 0
-    flag_ellipse = 1 << 0
-    flag_full_crop = 1 << 1
-    flag_enable_deshine = 1 << 2
+    qfc, _, _ = _import_qf_modules()
+    if qfc is None:
+        qfc = _import_qf_capi_fallback()
+    if qfc is None:
+        raise RuntimeError("QuantFuncRegionRefine requires qf_capi")
+    qf_ok = int(qfc.QF_OK)
+    qf_dtype_fp32 = int(qfc.QF_DTYPE_FP32)
+    flag_ellipse = int(qfc.QF_ENHANCE_STITCH_FLAG_ELLIPSE_MASK)
+    flag_full_crop = int(qfc.QF_ENHANCE_STITCH_FLAG_FULL_CROP_MASK)
+    flag_enable_deshine = int(qfc.QF_ENHANCE_STITCH_FLAG_ENABLE_DESHINE)
+    pol = _refine_v2_policy()
+    if use_v2 is None:
+        use_v2 = _engine_supports_enhance_v2(lib)
     _, stitch_cls = _get_crop_stitch_structs()
 
-    n_frames, frame_h, frame_w, _ = out_buf_f32.shape
-    c_n, canvas_h, canvas_w, _ = refined_crops_f32.shape
+    n_frames, frame_h, frame_w, _ = (int(d) for d in out_buf_f32.shape)
+    c_n, canvas_h, canvas_w, _ = (int(d) for d in refined_crops_f32.shape)
     if c_n != n_frames:
         raise ValueError(
             f"QuantFuncRegionRefine: refined_crops frame count {c_n} != video num_frames {n_frames}"
@@ -1980,54 +3304,316 @@ def _call_native_stitch_inplace(
     rolls_c = np.ascontiguousarray(track_rolls, dtype=np.float32) if track_rolls is not None else None
 
     flags = 0
-    if mask_mode == "face_ellipse":
+    kpts_payload = _encode_kpts_norm_for_stitch(kpts_norm, n_frames) if (use_v2 and mask_mode == "anatomical_5pt") else None
+    if mask_mode == "anatomical_5pt":
+        if use_v2 and kpts_payload is not None:
+            flags |= pol.stitch_flag_anatomical_5pt
+        else:
+            flags |= flag_ellipse
+    elif mask_mode == "face_ellipse":
         flags |= flag_ellipse
     elif mask_mode == "full_crop":
         flags |= flag_full_crop
     if float(de_shine) > 0.0:
         flags |= flag_enable_deshine
 
+    opts_dict = {"seam_fade_head": int(seam_fade_head), "seam_fade_tail": int(seam_fade_tail)}
+    if use_v2:
+        flags |= pol.stitch_flag_hq_resample | pol.stitch_flag_canvas_feather_core
+        if float(color_match) > 0.0:
+            flags |= pol.stitch_flag_oklab_color
+        opts_dict["core_protect_ratio"] = float(pol.stitch_core_protect_ratio)
+        if kpts_payload is not None and (flags & pol.stitch_flag_anatomical_5pt):
+            opts_dict["kpts_norm"] = kpts_payload
+
     dilation_px = min(256, max(4, int(canvas_w) // 32))
     feather_px = min(256, max(8, int(canvas_w) // 16))
-    opts_bytes = json.dumps(
-        {"seam_fade_head": int(seam_fade_head), "seam_fade_tail": int(seam_fade_tail)},
-        separators=(",", ":"),
-    ).encode("utf-8")
-
-    params = stitch_cls()
-    ctypes.memset(ctypes.byref(params), 0, ctypes.sizeof(params))
-    params.struct_size = ctypes.sizeof(params)
-    buf_ptr = ctypes.c_void_p(int(out_buf_f32.ctypes.data))
-    params.base_frames = buf_ptr
-    params.base_frames_bytes = int(out_buf_f32.nbytes)
-    params.refined_crops = ctypes.c_void_p(int(refined_crops_f32.ctypes.data))
-    params.refined_crops_bytes = int(refined_crops_f32.nbytes)
-    params.out_frames = buf_ptr
-    params.out_frames_capacity = int(out_buf_f32.nbytes)
-    params.num_frames = int(n_frames)
-    params.frame_height = int(frame_h)
-    params.frame_width = int(frame_w)
-    params.canvas_height = int(canvas_h)
-    params.canvas_width = int(canvas_w)
-    params.dtype = qf_dtype_fp32
     f_ptr = ctypes.POINTER(ctypes.c_float)
-    params.crop_boxes = boxes_c.ctypes.data_as(f_ptr)
-    params.region_rects_norm = rects_c.ctypes.data_as(f_ptr)
-    params.frame_weights = weights_c.ctypes.data_as(f_ptr)
-    params.roll_angles = rolls_c.ctypes.data_as(f_ptr) if rolls_c is not None else None
-    params.mask_dilation_px = dilation_px
-    params.feather_px = feather_px
-    params.color_match = float(color_match)
-    params.blend = 1.0
-    params.de_shine_strength = float(de_shine)
-    params.flags = flags
-    params.options_json = opts_bytes
 
+    def _build_params(base_ptr, base_bytes, ref_ptr, ref_bytes, p_flags, opts_bytes):
+        params = stitch_cls()
+        ctypes.memset(ctypes.byref(params), 0, ctypes.sizeof(params))
+        params.struct_size = ctypes.sizeof(params)
+        buf_ptr = ctypes.c_void_p(int(base_ptr))
+        params.base_frames = buf_ptr
+        params.base_frames_bytes = int(base_bytes)
+        params.refined_crops = ctypes.c_void_p(int(ref_ptr))
+        params.refined_crops_bytes = int(ref_bytes)
+        params.out_frames = buf_ptr
+        params.out_frames_capacity = int(base_bytes)
+        params.num_frames = int(n_frames)
+        params.frame_height = int(frame_h)
+        params.frame_width = int(frame_w)
+        params.canvas_height = int(canvas_h)
+        params.canvas_width = int(canvas_w)
+        params.dtype = qf_dtype_fp32
+        params.crop_boxes = boxes_c.ctypes.data_as(f_ptr)
+        params.region_rects_norm = rects_c.ctypes.data_as(f_ptr)
+        params.frame_weights = weights_c.ctypes.data_as(f_ptr)
+        params.roll_angles = rolls_c.ctypes.data_as(f_ptr) if rolls_c is not None else None
+        params.mask_dilation_px = dilation_px
+        params.feather_px = feather_px
+        params.color_match = float(color_match)
+        params.blend = 1.0
+        params.de_shine_strength = float(de_shine)
+        params.flags = int(p_flags)
+        params.options_json = opts_bytes
+        return params
+
+    out_is_cuda = _is_cuda_tensor(out_buf_f32)
+    ref_is_cuda = _is_cuda_tensor(refined_crops_f32)
+    try_dev = bool((out_is_cuda or ref_is_cuda) and _cached_dev_flags_support(lib) is not False)
+    if try_dev:
+        out_dev = _ensure_cuda_f32_contiguous(out_buf_f32) if out_is_cuda else _to_cpu_f32_contiguous(out_buf_f32)
+        ref_dev = _ensure_cuda_f32_contiguous(refined_crops_f32) if ref_is_cuda else _to_cpu_f32_contiguous(refined_crops_f32)
+        dev_id = _tensor_cuda_device_id(out_dev if out_is_cuda else ref_dev)
+        opts_dev = dict(opts_dict)
+        opts_dev["device_id"] = int(dev_id)
+        opts_bytes_dev = json.dumps(opts_dev, separators=(",", ":")).encode("utf-8")
+        dev_flags = flags
+        if out_is_cuda:
+            dev_flags |= int(pol.stitch_flag_base_is_dev) | int(pol.stitch_flag_out_is_dev)
+        if ref_is_cuda:
+            dev_flags |= int(pol.stitch_flag_refined_is_dev)
+        out_ptr, out_bytes = _buf_ptr_and_bytes(out_dev)
+        ref_ptr, ref_bytes = _buf_ptr_and_bytes(ref_dev)
+        params = _build_params(out_ptr, out_bytes, ref_ptr, ref_bytes, dev_flags, opts_bytes_dev)
+        _sync_cuda_stream_if_needed(out_dev if out_is_cuda else None, ref_dev if ref_is_cuda else None)
+        try:
+            st = int(lib.qf_enhance_stitch_regions(ctypes.pointer(params)))
+            _ = (out_dev, ref_dev, boxes_c, rects_c, weights_c, rolls_c, opts_bytes_dev)
+            if st == qf_ok:
+                _record_dev_flags_support(lib, True)
+                if out_is_cuda and out_dev is not out_buf_f32:
+                    if hasattr(out_buf_f32, "copy_"):
+                        out_buf_f32.copy_(out_dev.to(dtype=out_buf_f32.dtype))
+                    else:
+                        out_buf_f32[...] = out_dev
+                return
+            err_msg = _last_err_text(lib)
+            if _is_dev_flag_unsupported(err_msg):
+                _record_dev_flags_support(lib, False)
+            else:
+                raise RuntimeError(f"QuantFuncRegionRefine: qf_enhance_stitch_regions failed (status {st}): {err_msg}")
+        except (RuntimeError, ValueError) as exc:
+            if _is_dev_flag_unsupported(exc):
+                _record_dev_flags_support(lib, False)
+            else:
+                raise
+
+    opts_bytes = json.dumps(opts_dict, separators=(",", ":")).encode("utf-8")
+    out_host = (
+        out_buf_f32
+        if (isinstance(out_buf_f32, np.ndarray) and out_buf_f32.dtype == np.float32 and out_buf_f32.flags["C_CONTIGUOUS"])
+        else _to_cpu_f32_contiguous(out_buf_f32)
+    )
+    ref_host = _to_cpu_f32_contiguous(refined_crops_f32)
+    params = _build_params(
+        out_host.ctypes.data,
+        out_host.nbytes,
+        ref_host.ctypes.data,
+        ref_host.nbytes,
+        flags,
+        opts_bytes,
+    )
     st = int(lib.qf_enhance_stitch_regions(ctypes.pointer(params)))
+    _ = (out_host, ref_host, boxes_c, rects_c, weights_c, rolls_c, opts_bytes)
     if st != qf_ok:
         raise RuntimeError(
             f"QuantFuncRegionRefine: qf_enhance_stitch_regions failed (status {st}): {_last_err_text(lib)}"
         )
+    if out_host is not out_buf_f32:
+        _write_inplace_from_host(out_buf_f32, out_host)
+
+
+def _resolve_flow_lock_env():
+    raw = os.environ.get("QF_ENHANCE_FLOW_LOCK", "auto").strip().lower()
+    if raw in ("on", "true", "1"):
+        return "on"
+    if raw in ("off", "false", "0", "disabled"):
+        return "off"
+    if raw == "host":
+        return "host"
+    return "auto"
+
+
+def _has_cuda_device():
+    try:
+        import torch  # noqa: PLC0415
+
+        return bool(torch.cuda.is_available() and int(torch.cuda.device_count()) > 0)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _box_center_jitter_max(boxes_arr):
+    arr = np.asarray(boxes_arr, dtype=np.float32)
+    if arr.ndim != 2 or int(arr.shape[0]) < 3:
+        return 0.0
+    cx = arr[:, 0] + 0.5 * arr[:, 2]
+    cy = arr[:, 1] + 0.5 * arr[:, 3]
+    ddx = cx[2:] - 2.0 * cx[1:-1] + cx[:-2]
+    ddy = cy[2:] - 2.0 * cy[1:-1] + cy[:-2]
+    return float(np.max(np.hypot(ddx, ddy))) if ddx.size > 0 else 0.0
+
+
+def _should_enable_flow_lock(span_len, eff_mode, span_boxes, env_mode, native):
+    """Gate #83 Flow Lock: zero tax on regular >=48px refine & legacy 57-sym engine."""
+    pol = _refine_v2_policy()
+    if int(span_len) <= 1 or env_mode == "off":
+        return False, False
+    has_api = _has_native_flow_lock_api(native)
+    if not has_api:
+        if env_mode == "host" and callable(getattr(native, _FLOW_LOCK_REQUIRED_SYMBOL, None)):
+            return True, True
+        return False, False
+    if env_mode == "host":
+        return True, True
+    if env_mode == "on":
+        return True, (not _has_cuda_device() and not bool(getattr(native, "_qf_test_allow_cuda_flow_lock", False)))
+    # "auto": only N >= 4 AND (redraw/<48px OR high box jitter) AND GPU-capable v0.0.28 #83
+    if int(span_len) < pol.flow_lock_min_frames:
+        return False, False
+    is_target = (str(eff_mode) == "redraw") or (_box_center_jitter_max(span_boxes) > pol.flow_lock_jitter_px)
+    if not is_target:
+        return False, False
+    has_gpu = _has_cuda_device() or bool(getattr(native, "_qf_test_allow_cuda_flow_lock", False))
+    if not has_gpu:
+        return False, False
+    return True, False
+
+
+def _call_native_flow_lock(
+    lib,
+    src_crops_f32,
+    refined_crops_f32,
+    frame_weights,
+    *,
+    shot_cut_frames=None,
+    device_id=0,
+    force_host=False,
+):
+    """Invoke #83 qf_enhance_flow_lock with disjoint output allocation and full capacity checks."""
+    qfc, _, _ = _import_qf_modules()
+    if qfc is None:
+        qfc = _import_qf_capi_fallback()
+    if qfc is None:
+        raise RuntimeError("QuantFuncRegionRefine requires qf_capi")
+    qf_ok = int(qfc.QF_OK)
+    qf_dtype_fp32 = int(qfc.QF_DTYPE_FP32)
+    pol = _refine_v2_policy()
+    fl_cls = _get_flow_lock_struct()
+    w_c = np.ascontiguousarray(frame_weights, dtype=np.float32) if frame_weights is not None else None
+    opts_bytes = (
+        json.dumps({"shot_cut_frames": [int(f) for f in shot_cut_frames]}, separators=(",", ":")).encode("utf-8")
+        if shot_cut_frames
+        else None
+    )
+
+    def _fill_fl(params, p_flags, p_dev_id, src_ptr, src_bytes, ref_ptr, ref_bytes, out_ptr, out_bytes):
+        ctypes.memset(ctypes.byref(params), 0, ctypes.sizeof(params))
+        params.struct_size = ctypes.sizeof(params)
+        params.flags = int(p_flags)
+        params.device_id = int(p_dev_id)
+        params.dtype = qf_dtype_fp32
+        params.num_frames = int(n_frames)
+        params.height = int(h)
+        params.width = int(w)
+        params.src_crops = ctypes.c_void_p(int(src_ptr))
+        params.src_crops_bytes = int(src_bytes)
+        params.refined_crops = ctypes.c_void_p(int(ref_ptr))
+        params.refined_crops_bytes = int(ref_bytes)
+        params.frame_weights = w_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if w_c is not None else None
+        params.frame_weights_bytes = int(w_c.nbytes) if w_c is not None else 0
+        params.out_crops = ctypes.c_void_p(int(out_ptr))
+        params.out_crops_capacity = int(out_bytes)
+        params.blend_strength = float(pol.flow_lock_blend)
+        params.fb_threshold_px = float(pol.flow_lock_fb_px)
+        params.color_reject_thresh = float(pol.flow_lock_color_reject)
+        params.pyramid_levels = int(pol.flow_lock_pyr_levels)
+        params.lk_window_radius = int(pol.flow_lock_lk_radius)
+        params.lk_iters = int(pol.flow_lock_lk_iters)
+        params.options_json = opts_bytes
+
+    src_is_cuda = _is_cuda_tensor(src_crops_f32)
+    ref_is_cuda = _is_cuda_tensor(refined_crops_f32)
+    same_cuda_dev = (
+        src_is_cuda
+        and ref_is_cuda
+        and _tensor_cuda_device_id(src_crops_f32, device_id) == _tensor_cuda_device_id(refined_crops_f32, device_id)
+    )
+    try_dev = bool(not force_host and same_cuda_dev and _cached_dev_flags_support(lib) is not False)
+    if try_dev:
+        src_dev = _ensure_cuda_f32_contiguous(src_crops_f32)
+        ref_dev = _ensure_cuda_f32_contiguous(refined_crops_f32)
+        n_frames, h, w, _ = (int(d) for d in ref_dev.shape)
+        out_dev = _alloc_cuda_f32_like(ref_dev, (n_frames, h, w, 3))
+        src_ptr, src_bytes = _buf_ptr_and_bytes(src_dev)
+        ref_ptr, ref_bytes = _buf_ptr_and_bytes(ref_dev)
+        out_ptr, out_bytes = _buf_ptr_and_bytes(out_dev)
+        dev_flags = pol.flow_lock_flag_fb_consistency | pol.flow_lock_flag_weights_is_host
+        params = fl_cls()
+        _fill_fl(
+            params,
+            dev_flags,
+            _tensor_cuda_device_id(ref_dev, default=device_id),
+            src_ptr,
+            src_bytes,
+            ref_ptr,
+            ref_bytes,
+            out_ptr,
+            out_bytes,
+        )
+        _sync_cuda_stream_if_needed(src_dev, ref_dev, out_dev)
+        try:
+            st = int(lib.qf_enhance_flow_lock(ctypes.pointer(params)))
+            _ = (src_dev, ref_dev, w_c, opts_bytes)
+            if st == qf_ok:
+                return out_dev
+            err_msg = _last_err_text(lib)
+            if not _is_dev_flag_unsupported(err_msg):
+                raise RuntimeError(
+                    f"QuantFuncRegionRefine: qf_enhance_flow_lock failed (status {st}): {err_msg}"
+                )
+        except (RuntimeError, ValueError) as exc:
+            if not _is_dev_flag_unsupported(exc):
+                raise
+
+    src_c = _to_cpu_f32_contiguous(src_crops_f32)
+    ref_c = _to_cpu_f32_contiguous(refined_crops_f32)
+    n_frames, h, w, _ = ref_c.shape
+    out_c = np.empty_like(ref_c)
+
+    flags = (
+        pol.flow_lock_flag_fb_consistency
+        | pol.flow_lock_flag_src_is_host
+        | pol.flow_lock_flag_refined_is_host
+        | pol.flow_lock_flag_out_is_host
+        | pol.flow_lock_flag_weights_is_host
+    )
+    if force_host:
+        flags |= pol.flow_lock_flag_force_host
+
+    params = fl_cls()
+    _fill_fl(
+        params,
+        flags,
+        -1 if force_host else int(device_id),
+        src_c.ctypes.data,
+        src_c.nbytes,
+        ref_c.ctypes.data,
+        ref_c.nbytes,
+        out_c.ctypes.data,
+        out_c.nbytes,
+    )
+
+    st = int(lib.qf_enhance_flow_lock(ctypes.pointer(params)))
+    _ = (src_c, ref_c, w_c, opts_bytes)
+    if st != qf_ok:
+        raise RuntimeError(
+            f"QuantFuncRegionRefine: qf_enhance_flow_lock failed (status {st}): {_last_err_text(lib)}"
+        )
+    return out_c
 
 
 # -- Pillars (b), (c), (d): adaptive denoise, identity anchor, chunking & lighting lock --
@@ -2220,171 +3806,6 @@ def _try_detect_ref_crops(ref_arr, detector_name=None):
         return None
 
 
-def _extract_appearance_signature_64d(crop_rgb_f32, alpha_mask=None):
-    """Extract a 64-D illumination-robust L2-normalized appearance signature (pure NumPy).
-
-    Layout (64 dims total):
-      - Hair/crown [0.05..0.32, 0.22..0.78]: 12 dims (4 rg + 4 yb + 4 Z-lum), weight 0.35
-      - Collar/shoulders [0.76..0.98, 0.15..0.85]: 16 dims (6 rg + 6 yb + 4 Z-lum), weight 0.35
-      - Inner face chroma [0.30..0.72, 0.28..0.72]: 8 dims (4 rg + 4 yb), weight 0.10
-      - 4x4 normalized (Gx, Gy) structural gradients: 28 dims (12 inner cells * 2 + 4 corners mag), weight 0.20
-    Masks all statistics with `alpha_mask` when provided; returns None for transparent inputs.
-    """
-    arr = np.asarray(crop_rgb_f32, dtype=np.float32)
-    if arr.ndim != 3 or int(arr.shape[0]) < 4 or int(arr.shape[1]) < 4 or int(arr.shape[2]) < 3:
-        return None
-
-    h, w = int(arr.shape[0]), int(arr.shape[1])
-    if alpha_mask is not None:
-        am = np.asarray(alpha_mask, dtype=bool)
-        if am.shape != (h, w) or float(np.mean(am)) < 0.05:
-            return None
-    else:
-        am = None
-
-    grid_n = 64
-    ys = np.linspace(0, h - 1, grid_n).astype(np.int32)
-    xs = np.linspace(0, w - 1, grid_n).astype(np.int32)
-    grid = arr[np.ix_(ys, xs)][..., :3]
-    mask = am[np.ix_(ys, xs)] if am is not None else np.ones((grid_n, grid_n), dtype=bool)
-    if int(np.count_nonzero(mask)) < 16:
-        return None
-
-    r = grid[..., 0]
-    g = grid[..., 1]
-    b = grid[..., 2]
-    rgb_sum = r + g + b + 1e-4
-    rg = (r - g) / rgb_sum
-    yb = (0.5 * (r + g) - b) / rgb_sum
-    lum = 0.299 * r + 0.587 * g + 0.114 * b
-    lum_valid = lum[mask]
-    lum_z = np.clip((lum - float(np.mean(lum_valid))) / (float(np.std(lum_valid)) + 0.05), -2.5, 2.5)
-
-    def _hist_block(y0f, y1f, x0f, x1f, b_rg, b_yb, b_z, weight):
-        r0 = int(round(y0f * grid_n))
-        r1 = max(r0 + 1, int(round(y1f * grid_n)))
-        c0 = int(round(x0f * grid_n))
-        c1 = max(c0 + 1, int(round(x1f * grid_n)))
-        m = mask[r0:r1, c0:c1]
-        dim = b_rg + b_yb + b_z
-        if int(np.count_nonzero(m)) == 0:
-            return np.zeros(dim, dtype=np.float32)
-        parts = []
-        h_rg, _ = np.histogram(rg[r0:r1, c0:c1][m], bins=b_rg, range=(-0.6, 0.6))
-        parts.append(h_rg.astype(np.float32))
-        h_yb, _ = np.histogram(yb[r0:r1, c0:c1][m], bins=b_yb, range=(-0.6, 0.6))
-        parts.append(h_yb.astype(np.float32))
-        if b_z > 0:
-            h_z, _ = np.histogram(lum_z[r0:r1, c0:c1][m], bins=b_z, range=(-2.5, 2.5))
-            parts.append(h_z.astype(np.float32))
-        vec = np.concatenate(parts, axis=0)
-        nrm = float(np.linalg.norm(vec))
-        if nrm > 1e-8:
-            vec = (vec / nrm) * math.sqrt(float(weight))
-        else:
-            vec = np.zeros(dim, dtype=np.float32)
-        return vec
-
-    hair_vec = _hist_block(0.05, 0.32, 0.22, 0.78, 4, 4, 4, 0.35)
-    collar_vec = _hist_block(0.76, 0.98, 0.15, 0.85, 6, 6, 4, 0.35)
-    face_vec = _hist_block(0.30, 0.72, 0.28, 0.72, 4, 4, 0, 0.10)
-
-    gx = np.zeros((grid_n, grid_n), dtype=np.float32)
-    gy = np.zeros((grid_n, grid_n), dtype=np.float32)
-    gx_ok = mask[:, 1:-1] & mask[:, :-2] & mask[:, 2:]
-    gy_ok = mask[1:-1, :] & mask[:-2, :] & mask[2:, :]
-    gx[:, 1:-1] = np.where(gx_ok, 0.5 * (lum_z[:, 2:] - lum_z[:, :-2]), 0.0)
-    gy[1:-1, :] = np.where(gy_ok, 0.5 * (lum_z[2:, :] - lum_z[:-2, :]), 0.0)
-
-    grad_vals = []
-    corners = ((0, 0), (0, 3), (3, 0), (3, 3))
-    for cy in range(4):
-        r0 = 8 + cy * 12
-        r1 = r0 + 12
-        for cx in range(4):
-            c0 = 8 + cx * 12
-            c1 = c0 + 12
-            cm = mask[r0:r1, c0:c1]
-            if int(np.count_nonzero(cm)) == 0:
-                if (cy, cx) in corners:
-                    grad_vals.append(0.0)
-                else:
-                    grad_vals.extend((0.0, 0.0))
-            else:
-                cgx = gx[r0:r1, c0:c1][cm]
-                cgy = gy[r0:r1, c0:c1][cm]
-                if (cy, cx) in corners:
-                    grad_vals.append(float(np.mean(np.sqrt(cgx * cgx + cgy * cgy))))
-                else:
-                    grad_vals.append(float(np.mean(cgx)))
-                    grad_vals.append(float(np.mean(cgy)))
-    grad_vec = np.asarray(grad_vals, dtype=np.float32)
-    g_nrm = float(np.linalg.norm(grad_vec))
-    if g_nrm > 1e-8:
-        grad_vec = (grad_vec / g_nrm) * math.sqrt(0.20)
-    else:
-        grad_vec = np.zeros(28, dtype=np.float32)
-
-    sig = np.concatenate([hair_vec, collar_vec, face_vec, grad_vec], axis=0).astype(np.float32)
-    total_nrm = float(np.linalg.norm(sig))
-    if total_nrm < 1e-6 or not np.all(np.isfinite(sig)):
-        return None
-    return (sig / total_nrm).astype(np.float32, copy=False)
-
-
-def _match_anchor_in_pool(query_sig, candidates, *, sim_thresh):
-    """Select best matching anchor candidate with distinct-person ambiguity margin guard."""
-    if query_sig is None or not candidates:
-        return None
-    scored = []
-    for cand in candidates:
-        csig = cand.get("sig")
-        if csig is None:
-            continue
-        sim = float(np.dot(query_sig, csig))
-        if math.isfinite(sim):
-            scored.append((sim, cand))
-    if not scored:
-        return None
-    scored.sort(key=lambda item: item[0], reverse=True)
-    best_sim, best_cand = scored[0]
-    if best_sim < float(sim_thresh):
-        return None
-    best_sig = best_cand["sig"]
-    second_sim = None
-    for sim, cand in scored[1:]:
-        inter_sim = float(np.dot(best_sig, cand["sig"]))
-        if inter_sim < ANCHOR_DISTINCT_SIM_CAP:
-            second_sim = sim
-            break
-    if second_sim is not None and (best_sim - second_sim) < ANCHOR_AMBIGUITY_MARGIN:
-        return None
-    return best_cand["crop"]
-
-
-def _build_external_anchor_pool(ref_arr, *, canvas_h, canvas_w, detector_name=None):
-    """Build external anchor pool from validated ref_images using cached detector or upper-center crop."""
-    if ref_arr is None:
-        return []
-    detected = _try_detect_ref_crops(ref_arr, detector_name=detector_name)
-    r_cnt = int(ref_arr.shape[0])
-    pool = []
-    for idx in range(r_cnt):
-        raw_crop = None
-        if isinstance(detected, (list, tuple)) and idx < len(detected) and detected[idx] is not None:
-            raw_crop = np.ascontiguousarray(detected[idx], dtype=np.float32)
-        if raw_crop is None or raw_crop.ndim != 3 or raw_crop.shape[0] < 4 or raw_crop.shape[1] < 4:
-            raw_crop = _upper_center_portrait_crop(ref_arr[idx])
-        crop_rgb = np.ascontiguousarray(raw_crop[..., :3], dtype=np.float32)
-        alpha_mask = (raw_crop[..., 3] > REF_IMAGES_ALPHA_MIN) if int(raw_crop.shape[-1]) >= 4 else None
-        sig = _extract_appearance_signature_64d(crop_rgb, alpha_mask=alpha_mask)
-        if sig is None:
-            continue
-        resized_crop = _resize_rgb_hwc(crop_rgb, canvas_h, canvas_w)
-        pool.append({"sig": sig, "crop": resized_crop})
-    return pool
-
-
 def _query_free_vram_bytes():
     """Return free GPU VRAM in bytes if available, else None."""
     try:
@@ -2554,6 +3975,13 @@ def _find_active_spans(alpha_arr, *, thresh=ADAPTIVE_SKIP_ALPHA, pad=4, merge_ga
     return padded
 
 
+def _resolve_span_mode(refine_mode, span_max_face_px):
+    pol = _refine_v2_policy()
+    if str(refine_mode) in ("refine", "redraw"):
+        return str(refine_mode)
+    return "redraw" if float(span_max_face_px) < pol.small_face_px else "refine"
+
+
 def _resolve_span_canvas_size(
     base_canvas,
     span_face_px,
@@ -2561,8 +3989,10 @@ def _resolve_span_canvas_size(
     *,
     adaptive_denoise,
     spatial_compression=8,
+    refine_mode="auto",
 ):
-    """Adapt crop canvas size to active face scale with a VAE spatial-compression safety floor."""
+    """Adapt crop canvas size: keep 384/320 on 48-79px refine (0 token tax); lift <48px/redraw to >=512."""
+    pol = _refine_v2_policy()
     base = int(base_canvas)
     min_canvas = 384 if int(spatial_compression) >= 16 else 320
     fpx = np.asarray(span_face_px, dtype=np.float32)
@@ -2571,6 +4001,11 @@ def _resolve_span_canvas_size(
     active_mask = strong_mask if bool(np.any(strong_mask)) else (alpha >= ADAPTIVE_SKIP_ALPHA)
     active_px = fpx[active_mask] if bool(np.any(active_mask)) else fpx
     span_max_face_px = float(np.max(active_px)) if active_px.size > 0 else float(base)
+
+    eff_mode = _resolve_span_mode(refine_mode, span_max_face_px)
+    if eff_mode == "redraw":
+        return max(base, pol.redraw_canvas_min), span_max_face_px
+
     if not adaptive_denoise or base <= min_canvas:
         return base, span_max_face_px
     if span_max_face_px < 80.0:
@@ -2580,22 +4015,188 @@ def _resolve_span_canvas_size(
     return base, span_max_face_px
 
 
+def _tighten_small_face_crop_geometry(span_boxes, span_rects, span_kpts_norm, *, target_cf=None):
+    """Concentrically tighten square crop boxes toward crop_factor=1.65 for small-face redraw tokens."""
+    pol = _refine_v2_policy()
+    cf = pol.small_face_crop_factor if target_cf is None else float(target_cf)
+    boxes = np.array(span_boxes, dtype=np.float32, copy=True)
+    rects = np.array(span_rects, dtype=np.float32, copy=True)
+    kpts = np.array(span_kpts_norm, dtype=np.float32, copy=True) if span_kpts_norm is not None else None
+    n = int(boxes.shape[0])
+    for t in range(n):
+        bx, by, bw, bh = (float(v) for v in boxes[t])
+        if bw <= 1e-3 or bh <= 1e-3:
+            continue
+        rx, ry, rw, rh = (float(v) for v in rects[t])
+        fw = max(1.0, rw * bw)
+        fh = max(1.0, rh * bh)
+        target_side = max(fw, fh) * cf
+        if target_side >= bw - 1.0:
+            continue
+        scale = max(0.25, min(1.0, target_side / bw))
+        cx_c = bx + 0.5 * bw
+        cy_c = by + 0.5 * bh
+        new_bw = bw * scale
+        new_bh = bh * scale
+        boxes[t, 0] = cx_c - 0.5 * new_bw
+        boxes[t, 1] = cy_c - 0.5 * new_bh
+        boxes[t, 2] = new_bw
+        boxes[t, 3] = new_bh
+        rects[t, 0] = 0.5 + (rx - 0.5) / scale
+        rects[t, 1] = 0.5 + (ry - 0.5) / scale
+        rects[t, 2] = rw / scale
+        rects[t, 3] = rh / scale
+        if kpts is not None:
+            row = kpts[t]
+            if bool(np.all(np.isfinite(row))):
+                kpts[t, 0::2] = 0.5 + (row[0::2] - 0.5) / scale
+                kpts[t, 1::2] = 0.5 + (row[1::2] - 0.5) / scale
+    return (
+        np.ascontiguousarray(boxes, dtype=np.float32),
+        np.ascontiguousarray(rects, dtype=np.float32),
+        np.ascontiguousarray(kpts, dtype=np.float32) if kpts is not None else None,
+    )
+
+
+def _build_repaint_latent_mask(rects_norm, lat_h, lat_w, target_frames=1):
+    """Build soft float32 inner-face edit mask [T_or_B, 1, lat_h, lat_w] for zero-weight outer RePaint."""
+    import torch  # noqa: PLC0415
+    import torch.nn.functional as f_nn  # noqa: PLC0415
+
+    lh = max(1, int(lat_h))
+    lw = max(1, int(lat_w))
+    r_arr = np.asarray(rects_norm, dtype=np.float32)
+    n = max(1, int(r_arr.shape[0]))
+    masks = torch.zeros((n, 1, lh, lw), dtype=torch.float32)
+    for t in range(n):
+        rx, ry, rw, rh = (float(v) for v in r_arr[t])
+        pad_x = 0.18 * rw
+        pad_y = 0.18 * rh
+        x0 = max(0, min(lw - 1, int(math.floor((rx - pad_x) * lw))))
+        y0 = max(0, min(lh - 1, int(math.floor((ry - pad_y) * lh))))
+        x1 = max(x0 + 1, min(lw, int(math.ceil((rx + rw + pad_x) * lw))))
+        y1 = max(y0 + 1, min(lh, int(math.ceil((ry + rh + pad_y) * lh))))
+        masks[t, 0, y0:y1, x0:x1] = 1.0
+    if lh >= 3 and lw >= 3:
+        # Two smooth 3x3 passes keep facial cheeks/eye corners strictly 1.0 and taper across >=2 DiT patches.
+        masks = f_nn.avg_pool2d(masks, kernel_size=3, stride=1, padding=1)
+        masks = f_nn.avg_pool2d(masks, kernel_size=3, stride=1, padding=1)
+        masks = torch.clamp(masks, 0.0, 1.0)
+    if int(target_frames) > 1 and n > 1:
+        # Reshape into 5D [1, 1, N, lh, lw] and resample temporally to target_frames.
+        m5 = masks.permute(1, 0, 2, 3).unsqueeze(0)
+        if n != int(target_frames):
+            m5 = f_nn.interpolate(m5, size=(int(target_frames), lh, lw), mode="trilinear", align_corners=False)
+        return torch.clamp(m5, 0.0, 1.0)
+    if int(target_frames) > 1:
+        return masks[:1].unsqueeze(2).expand(1, 1, int(target_frames), lh, lw).clone()
+    return masks
+
+
+def _split_zoom_alpha_span(span_s, span_e, active_alpha, frame_weights, chunk_spec):
+    """Split a long push-in/pull-out span along native model period (p_period) with p_init frame overlap."""
+    pol = _refine_v2_policy()
+    p_period, p_init, _p_lat = (int(chunk_spec[0]), int(chunk_spec[1]), int(chunk_spec[2]))
+    span_len = int(span_e) - int(span_s)
+    if p_period <= 1 or span_len < 2 * p_period + p_init:
+        return [{"span": (int(span_s), int(span_e)), "ov_start": None, "ov_len": 0, "role": "single", "use_p85": False}]
+
+    sub_a = np.asarray(active_alpha[span_s:span_e], dtype=np.float32)
+    vis = np.asarray(frame_weights[span_s:span_e], dtype=np.float32) > 1e-4
+    act_mask = vis & (sub_a >= ADAPTIVE_SKIP_ALPHA)
+    act_vals = sub_a[act_mask]
+    min_act_tot = max(2 * p_period + p_init, pol.zoom_min_active_frames)
+    if act_vals.size < min_act_tot or (float(np.max(act_vals)) - float(np.min(act_vals))) <= pol.zoom_alpha_range_thresh:
+        return [{"span": (int(span_s), int(span_e)), "ov_start": None, "ov_len": 0, "role": "single", "use_p85": False}]
+
+    min_left_act = max(p_period, pol.zoom_min_side_active)
+    min_right_act = max(p_period + p_init, pol.zoom_min_side_active)
+    best_cut = None
+    best_score = -1.0
+    max_k = (span_len - p_period - p_init) // p_period
+    for k in range(1, max_k + 1):
+        cut = k * p_period
+        if cut < p_period or (span_len - cut) < (p_period + p_init):
+            continue
+        la = sub_a[:cut][act_mask[:cut]]
+        ra = sub_a[cut:][act_mask[cut:]]
+        if la.size < min_left_act or ra.size < min_right_act:
+            continue
+        dp85 = abs(
+            float(np.percentile(la, pol.zoom_alpha_percentile))
+            - float(np.percentile(ra, pol.zoom_alpha_percentile))
+        )
+        if dp85 < pol.zoom_p85_diff_min:
+            continue
+        score = dp85 + 0.1 * float(min(la.size, ra.size)) / float(span_len)
+        if score > best_score:
+            best_score = score
+            best_cut = cut
+
+    if best_cut is None:
+        return [{"span": (int(span_s), int(span_e)), "ov_start": None, "ov_len": 0, "role": "single", "use_p85": False}]
+
+    ov_start = int(span_s) + int(best_cut)
+    return [
+        {
+            "span": (int(span_s), ov_start + p_init),
+            "ov_start": ov_start,
+            "ov_len": p_init,
+            "role": "left",
+            "use_p85": True,
+        },
+        {
+            "span": (ov_start, int(span_e)),
+            "ov_start": ov_start,
+            "ov_len": p_init,
+            "role": "right",
+            "use_p85": True,
+        },
+    ]
+
+
 def _apply_mild_unsharp_3x3(crops_np, strength=0.15):
     """Apply fast separable 3x3 unsharp mask to [N, H, W, 3] float32 crops prior to downsampling stitch."""
     s = float(strength)
-    if s <= 0.0 or crops_np.ndim != 4 or int(crops_np.shape[1]) < 3 or int(crops_np.shape[2]) < 3:
+    if s <= 0.0 or getattr(crops_np, "ndim", 0) != 4 or int(crops_np.shape[1]) < 3 or int(crops_np.shape[2]) < 3:
         return crops_np
-    p = np.pad(crops_np, ((0, 0), (1, 1), (1, 1), (0, 0)), mode="edge")
-    h_blur = 0.25 * p[:, :, :-2, :] + 0.50 * p[:, :, 1:-1, :] + 0.25 * p[:, :, 2:, :]
-    blur = 0.25 * h_blur[:, :-2, :, :] + 0.50 * h_blur[:, 1:-1, :, :] + 0.25 * h_blur[:, 2:, :, :]
-    return np.ascontiguousarray(np.clip(crops_np + s * (crops_np - blur), 0.0, 1.0), dtype=np.float32)
+    if isinstance(crops_np, np.ndarray):
+        p = np.pad(crops_np, ((0, 0), (1, 1), (1, 1), (0, 0)), mode="edge")
+        h_blur = 0.25 * p[:, :, :-2, :] + 0.50 * p[:, :, 1:-1, :] + 0.25 * p[:, :, 2:, :]
+        blur = 0.25 * h_blur[:, :-2, :, :] + 0.50 * h_blur[:, 1:-1, :, :] + 0.25 * h_blur[:, 2:, :, :]
+        return np.ascontiguousarray(np.clip(crops_np + s * (crops_np - blur), 0.0, 1.0), dtype=np.float32)
+
+    import torch.nn.functional as f_nn  # noqa: PLC0415
+
+    t_nchw = crops_np.permute(0, 3, 1, 2).contiguous()
+    p = f_nn.pad(t_nchw, (1, 1, 1, 1), mode="replicate")
+    h_blur = 0.25 * p[:, :, :, :-2] + 0.50 * p[:, :, :, 1:-1] + 0.25 * p[:, :, :, 2:]
+    blur = 0.25 * h_blur[:, :, :-2, :] + 0.50 * h_blur[:, :, 1:-1, :] + 0.25 * h_blur[:, :, 2:, :]
+    blur_nhwc = blur.permute(0, 2, 3, 1)
+    return (crops_np + s * (crops_np - blur_nhwc)).clamp(0.0, 1.0).contiguous()
 
 
 def _apply_low_freq_lighting_lock(refined_crops, src_crops, track_rects):
     """Suppress single-frame exposure flicker via 5-frame reflective Gaussian residual smoothing."""
-    seg_len, canvas_h, canvas_w, _ = refined_crops.shape
+    seg_len, canvas_h, canvas_w, _ = (int(d) for d in refined_crops.shape)
     if seg_len <= 1:
         return refined_crops
+    if isinstance(refined_crops, np.ndarray) and isinstance(src_crops, np.ndarray):
+        delta = np.zeros((seg_len, 3), dtype=np.float32)
+        for t in range(seg_len):
+            rx, ry, rw, rh = (float(v) for v in track_rects[t])
+            x0 = max(0, min(canvas_w - 1, int(math.floor(rx * canvas_w))))
+            y0 = max(0, min(canvas_h - 1, int(math.floor(ry * canvas_h))))
+            x1 = max(x0 + 1, min(canvas_w, int(math.ceil((rx + rw) * canvas_w))))
+            y1 = max(y0 + 1, min(canvas_h, int(math.ceil((ry + rh) * canvas_h))))
+            diff_roi = refined_crops[t, y0:y1, x0:x1, :] - src_crops[t, y0:y1, x0:x1, :]
+            delta[t] = np.mean(diff_roi, axis=(0, 1))
+        delta_sm = _smooth_reflect_1d(delta, COLOR_LOCK_SMOOTH_WINDOW)
+        corr = (delta_sm - delta).reshape(seg_len, 1, 1, 3)
+        return np.ascontiguousarray(np.clip(refined_crops + corr, 0.0, 1.0), dtype=np.float32)
+
+    import torch  # noqa: PLC0415
+
     delta = np.zeros((seg_len, 3), dtype=np.float32)
     for t in range(seg_len):
         rx, ry, rw, rh = (float(v) for v in track_rects[t])
@@ -2604,10 +4205,16 @@ def _apply_low_freq_lighting_lock(refined_crops, src_crops, track_rects):
         x1 = max(x0 + 1, min(canvas_w, int(math.ceil((rx + rw) * canvas_w))))
         y1 = max(y0 + 1, min(canvas_h, int(math.ceil((ry + rh) * canvas_h))))
         diff_roi = refined_crops[t, y0:y1, x0:x1, :] - src_crops[t, y0:y1, x0:x1, :]
-        delta[t] = np.mean(diff_roi, axis=(0, 1))
+        m_t = diff_roi.mean(dim=(0, 1)) if hasattr(diff_roi, "mean") else np.mean(diff_roi, axis=(0, 1))
+        delta[t] = (
+            np.asarray(m_t, dtype=np.float32) if isinstance(m_t, np.ndarray) else _to_cpu_f32_contiguous(m_t)
+        )
     delta_sm = _smooth_reflect_1d(delta, COLOR_LOCK_SMOOTH_WINDOW)
     corr = (delta_sm - delta).reshape(seg_len, 1, 1, 3)
-    return np.ascontiguousarray(np.clip(refined_crops + corr, 0.0, 1.0), dtype=np.float32)
+    corr_t = torch.from_numpy(np.ascontiguousarray(corr, dtype=np.float32)).to(
+        device=refined_crops.device, dtype=torch.float32
+    )
+    return (refined_crops + corr_t).clamp(0.0, 1.0).contiguous()
 
 
 def _validate_scalar_range(val, name, lo, hi, *, as_int=False):
@@ -2626,6 +4233,549 @@ def _validate_scalar_range(val, name, lo, hi, *, as_int=False):
     if out < lo or out > hi:
         raise ValueError(f"QuantFuncRegionRefine: {name}={out!r} must be in [{lo}, {hi}]")
     return out
+
+
+def _sibling_import(name):
+    """Import sibling QuantFunc module cleanly whether loaded as a package or standalone file."""
+    if __package__:
+        pkg_existing = sys.modules.get(f"{__package__}.{name}")
+        if pkg_existing is not None:
+            return pkg_existing
+        try:
+            return __import__(f"{__package__}.{name}", fromlist=[name])
+        except Exception:  # noqa: BLE001
+            pass
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
+    try:
+        return __import__(name)
+    except Exception:  # noqa: BLE001
+        pass
+    file_path = globals().get("__file__")
+    if not file_path:
+        return None
+    sib_path = os.path.join(os.path.dirname(os.path.abspath(file_path)), f"{name}.py")
+    if os.path.isfile(sib_path):
+        try:
+            spec = importlib.util.spec_from_file_location(name, sib_path)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[name] = mod
+                spec.loader.exec_module(mod)
+                return mod
+        except Exception:  # noqa: BLE001
+            sys.modules.pop(name, None)
+    return None
+
+
+def _face_id_model_choices():
+    try:
+        qfid = _sibling_import("qf_face_id")
+        if qfid is not None and callable(getattr(qfid, "face_id_model_choices", None)):
+            return qfid.face_id_model_choices()
+    except Exception:  # noqa: BLE001
+        pass
+    return list(_FACE_ID_CONTROL_OPTIONS)
+
+
+def _import_face_id_module():
+    return _sibling_import("qf_face_id")
+
+
+def _import_multigpu_modules():
+    return _sibling_import("qf_multigpu"), _sibling_import("qf_engine")
+
+
+def _enforce_multigpu_entitlement_direct(native, world_size, device_id=0, api_key_override=None):
+    """Fail-closed section 8.7 multi-GPU entitlement probe when qf_engine helper is absent."""
+    eff_world = int(world_size)
+    if eff_world <= 1:
+        return
+    is_real_cdll = isinstance(native, ctypes.CDLL)
+    qfc = _import_qf_capi_fallback()
+    if qfc is None:
+        if is_real_cdll:
+            raise RuntimeError("QuantFuncRegionRefine requires qf_capi for multi-GPU authorization")
+        return
+    ak = _sibling_import("qf_api_key")
+    plat = "windows" if sys.platform == "win32" else ("darwin" if sys.platform == "darwin" else "linux")
+    pkg_dir = os.path.dirname(os.path.abspath(__file__))
+
+    def _emit_or_fmt_auth(detail):
+        hint = f"bin/{plat}/config.json"
+        if ak is not None and callable(getattr(ak, "format_license_auth_error", None)):
+            return ak.format_license_auth_error(detail, keyfile_hint=hint, emit_event=True)
+        return (
+            f"QuantFunc API key or subscription missing/rejected: enter a valid key (qf_...) in the loader's "
+            f"api_key field, set QUANTFUNC_API_KEY, update {hint}, or manage your account at "
+            f"https://www.quantfunc.com/account ({detail})."
+        )
+
+    def _last_err_text():
+        fn = getattr(native, "qf_last_error", None)
+        if not callable(fn):
+            return "(none)"
+        try:
+            raw = fn()
+            txt = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw or "")
+            return txt.strip() or "(none)"
+        except Exception:  # noqa: BLE001
+            return "(none)"
+
+    auth_fn = getattr(native, "qf_auth_configure", None)
+    if callable(auth_fn):
+        raw_kf = os.environ.get("QF_NATIVE_KEYFILE", "").strip() or os.path.join(pkg_dir, "bin", plat, "config.json")
+        u_doc, d_doc = {}, {}
+        for path, target in (
+            (raw_kf, u_doc),
+            (os.path.join(os.path.dirname(raw_kf), "config.default.json"), d_doc),
+        ):
+            if os.path.isfile(path):
+                try:
+                    with open(path, encoding="utf-8") as fh:
+                        loaded = json.load(fh)
+                    if isinstance(loaded, dict):
+                        target.update(loaded)
+                except (OSError, ValueError):
+                    pass
+        ov_key = None
+        if isinstance(api_key_override, str) and api_key_override.strip():
+            ov_s = api_key_override.strip()
+            if (
+                ak is not None
+                and ov_s.startswith(getattr(ak, "REF_PREFIX", "qfk:"))
+                and callable(getattr(ak, "field_key", None))
+            ):
+                ov_key = ak.field_key(ov_s)
+            else:
+                ov_key = ov_s
+        eff_key = ov_key or os.environ.get("QUANTFUNC_API_KEY", "").strip() or (
+            str(u_doc.get("api_key") or d_doc.get("api_key") or "").strip()
+        )
+        eff_url = (
+            os.environ.get("QF_SERVER_URL", "").strip()
+            or str(u_doc.get("server_url") or d_doc.get("server_url") or "").strip()
+            or "https://service.quantfunc.com"
+        )
+        eff_cache = os.environ.get("QF_CACHE_DIR", "").strip() or os.path.join(pkg_dir, "cache")
+        try:
+            os.makedirs(eff_cache, exist_ok=True)
+        except OSError:
+            pass
+        b_url = eff_url.encode("utf-8")
+        b_key = eff_key.encode("utf-8")
+        b_cache = eff_cache.encode("utf-8")
+        acfg = qfc.QFAuthConfig(
+            struct_size=ctypes.sizeof(qfc.QFAuthConfig),
+            server_url=b_url,
+            api_key=b_key,
+            cache_dir=b_cache,
+            device_id=max(0, int(device_id)),
+        )
+        acfg._keep = [b_url, b_key, b_cache]
+        st_ac = int(auth_fn(ctypes.byref(acfg)))
+        if st_ac != qfc.QF_OK:
+            detail = _last_err_text()
+            if st_ac == qfc.QF_ERR_AUTH:
+                raise RuntimeError(_emit_or_fmt_auth(detail))
+            raise RuntimeError(f"qf_auth_configure failed (status {st_ac}): {detail}")
+    elif is_real_cdll:
+        raise RuntimeError("QuantFunc engine library is missing qf_auth_configure")
+
+    plan_fn = getattr(native, "qf_upscale_plan_tiles", None)
+    if not callable(plan_fn):
+        if is_real_cdll:
+            raise RuntimeError("QuantFunc engine library is missing qf_upscale_plan_tiles for multi-GPU authorization")
+        return
+    def_fn = getattr(native, "qf_default_upscale_tile_plan_params", None)
+    p = def_fn() if callable(def_fn) else qfc.QFUpscaleTilePlanParams(struct_size=ctypes.sizeof(qfc.QFUpscaleTilePlanParams))
+    if getattr(p, "struct_size", 0) == 0:
+        p.struct_size = ctypes.sizeof(qfc.QFUpscaleTilePlanParams)
+    out_tiles = ctypes.c_int32(0)
+    p.full_height = 64
+    p.full_width = 64
+    p.num_frames = 1
+    p.scale_factor = 2
+    p.align_multiple = 16
+    p.rank = 0
+    p.world_size = eff_world
+    p.flags = int(getattr(p, "flags", 0) or 0) | qfc.QF_UPSCALE_TILE_FLAG_ENABLE_RANK_SHARD
+    p.out_tiles = None
+    p.out_tiles_cap = 0
+    p.out_num_tiles = ctypes.pointer(out_tiles)
+    st = int(plan_fn(ctypes.byref(p)))
+    if st != qfc.QF_OK:
+        detail = _last_err_text()
+        if st == qfc.QF_ERR_AUTH:
+            raise RuntimeError(_emit_or_fmt_auth(detail))
+        raise RuntimeError(f"QuantFunc multi-GPU authorization failed (status {st}): {detail}")
+
+
+def _extract_upstream_minimax_refs(positive):
+    all_refs = []
+    img_refs = []
+    for _t, meta in (positive or ()):
+        if not isinstance(meta, dict):
+            continue
+        for r in (meta.get("minimax_refs") or ()):
+            if isinstance(r, dict):
+                all_refs.append(r)
+                if r.get("kind") == "image":
+                    img_refs.append(r)
+    return all_refs, img_refs
+
+
+def _processing_interrupted():
+    try:
+        import comfy.model_management as mm  # noqa: PLC0415
+
+        fn = getattr(mm, "processing_interrupted", None)
+        return bool(callable(fn) and fn())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _is_cuda_oom_error(exc):
+    try:
+        import torch  # noqa: PLC0415
+
+        oom_cls = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
+        if oom_cls is not None and isinstance(exc, oom_cls):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    msg = str(exc).lower()
+    return "out of memory" in msg or "cuda error: out of memory" in msg or "oom" in msg
+
+
+def _execute_span_inference(
+    *,
+    work_item,
+    work_model,
+    vae,
+    adapter,
+    positive,
+    negative,
+    native,
+    use_v2_native,
+    steps_i,
+    denoise_f,
+    cfg_f,
+    adaptive_denoise,
+    deshine_f,
+    r_s_vae,
+    chunk_i,
+    overlap_i,
+    chunk_spec,
+    free_vram_bytes,
+    flow_lock_env,
+    exec_device_id,
+    anchor_lat_cache=None,
+    cancel_event=None,
+):
+    """Run crop + temporal chunk VAE/DiT + lighting lock + optional Flow Lock + ramp blend for one sub-span."""
+    import torch  # noqa: PLC0415
+
+    pol = _refine_v2_policy()
+    seg_src = work_item["seg_src"]
+    span_s, span_e = work_item["span"]
+    span_len = span_e - span_s
+    span_src_slice = seg_src[span_s:span_e]
+    span_boxes = work_item["span_boxes"]
+    span_rects = work_item["span_rects"]
+    span_weights = np.ascontiguousarray(work_item["t_weights"][span_s:span_e], dtype=np.float32)
+    t_rolls = work_item["t_rolls"]
+    span_rolls = (
+        np.ascontiguousarray(t_rolls[span_s:span_e], dtype=np.float32) if t_rolls is not None else None
+    )
+    span_alpha = work_item["alpha_arr"][span_s:span_e]
+    alpha_arr = work_item["alpha_arr"]
+    span_canvas_h = work_item["span_canvas_h"]
+    span_canvas_w = work_item["span_canvas_w"]
+    span_max_face_px = work_item["span_max_face_px"]
+    eff_mode = work_item["eff_mode"]
+    eff_steps = work_item["eff_steps"]
+    matched_anchor = work_item["matched_anchor"]
+    anchor_ndim = work_item["anchor_ndim"]
+    single_ref_reuse = work_item["single_ref_reuse"]
+    vlm_cond_override = work_item["vlm_cond_override"]
+    strip_refs = work_item["strip_refs"]
+    replace_refs = work_item["replace_refs"]
+    clean_text_pos_override = work_item.get("clean_text_pos_override")
+    clean_text_neg_override = work_item.get("clean_text_neg_override")
+    use_p85 = work_item["use_p85"]
+    span_seed = work_item["span_seed"]
+
+    if (cancel_event is not None and cancel_event.is_set()) or _processing_interrupted():
+        raise InterruptedError("QuantFuncRegionRefine: cancelled prior to crop")
+
+    span_anchor = matched_anchor
+    span_anchor_key = (
+        (id(matched_anchor), span_canvas_h, span_canvas_w, id(vae), int(exec_device_id))
+        if (matched_anchor is not None and anchor_ndim is not None and not single_ref_reuse and not strip_refs)
+        else None
+    )
+    span_pre_anchor = (
+        anchor_lat_cache.get(span_anchor_key)
+        if (anchor_lat_cache is not None and span_anchor_key is not None)
+        else None
+    )
+    if (
+        span_pre_anchor is None
+        and span_anchor is not None
+        and (int(span_anchor.shape[0]) != span_canvas_h or int(span_anchor.shape[1]) != span_canvas_w)
+    ):
+        span_anchor = _resize_rgb_hwc(span_anchor, span_canvas_h, span_canvas_w)
+
+    seg_src_cuda = work_item.get("seg_src_cuda")
+    span_src_dev = (
+        seg_src_cuda[span_s:span_e]
+        if (seg_src_cuda is not None and _cached_dev_flags_support(native) is not False)
+        else None
+    )
+    src_crops = _call_native_crop(
+        native,
+        span_src_dev if span_src_dev is not None else span_src_slice,
+        span_boxes,
+        span_rolls,
+        canvas_h=span_canvas_h,
+        canvas_w=span_canvas_w,
+        pad_to_frames=0,
+        use_v2=use_v2_native,
+        out_to_dev=(span_src_dev is not None),
+    )
+    use_dev_crops = _is_cuda_tensor(src_crops)
+    crop_buf_bytes = int(span_len) * int(span_canvas_h) * int(span_canvas_w) * 3 * 4
+    if use_dev_crops and (
+        free_vram_bytes is not None
+        and int(free_vram_bytes) < crop_buf_bytes * 2 + int(pol.dev_stage_headroom_bytes)
+    ):
+        src_crops = _to_cpu_f32_contiguous(src_crops)
+        use_dev_crops = False
+    assembled = _alloc_cuda_f32_like(src_crops, src_crops.shape) if use_dev_crops else np.empty_like(src_crops)
+    frame_ran_diff = np.zeros(span_len, dtype=bool)
+    span_chunks = _plan_temporal_chunks(
+        span_len, chunk_i, overlap_i, chunk_spec, free_vram_bytes=free_vram_bytes
+    )
+    p_period, _p_init, p_lat = (int(chunk_spec[0]), int(chunk_spec[1]), int(chunk_spec[2]))
+    span_lat_base = (span_s // p_period) * p_lat if p_period > 1 else 0
+    prev_e = 0
+
+    for chunk_idx, (cw_s, cw_e, local_lat_offset) in enumerate(span_chunks):
+        if (cancel_event is not None and cancel_event.is_set()) or _processing_interrupted():
+            raise InterruptedError("QuantFuncRegionRefine: cancelled during chunk loop")
+        chunk_len = cw_e - cw_s
+        w_s = span_s + cw_s
+        w_e = span_s + cw_e
+        t_lat_offset = span_lat_base + local_lat_offset
+        if use_p85:
+            chunk_vis = (span_weights[cw_s:cw_e] > 1e-4)
+            chunk_alphas = alpha_arr[w_s:w_e][chunk_vis] if bool(np.any(chunk_vis)) else alpha_arr[w_s:w_e]
+            alpha_chunk = float(np.percentile(chunk_alphas, pol.zoom_alpha_percentile)) if adaptive_denoise else 1.0
+        else:
+            alpha_chunk = float(np.max(alpha_arr[w_s:w_e])) if adaptive_denoise else 1.0
+
+        explicit_redraw = (str(work_item.get("refine_mode", "")) == "redraw")
+        skip_chunk = (
+            (adaptive_denoise and not explicit_redraw and (
+                alpha_chunk < ADAPTIVE_SKIP_ALPHA or denoise_f * alpha_chunk < 0.02
+            ))
+            or (explicit_redraw and not bool(np.any(span_weights[cw_s:cw_e] > 1e-4)))
+        )
+        if skip_chunk:
+            chunk_refined = src_crops[cw_s:cw_e]
+        else:
+            frame_ran_diff[cw_s:cw_e] = True
+            if span_pre_anchor is None and span_anchor_key is not None:
+                span_pre_anchor = _encode_anchor_latent(vae, span_anchor, target_ndim=anchor_ndim)
+                if span_pre_anchor is not None and anchor_lat_cache is not None:
+                    anchor_lat_cache[span_anchor_key] = span_pre_anchor
+            if eff_mode == "redraw":
+                base_d = denoise_f * alpha_chunk if adaptive_denoise else denoise_f
+                chunk_denoise = max(pol.redraw_denoise_floor, base_d)
+                rs_eff = max(1, int(r_s_vae))
+                lat_h = max(1, span_canvas_h // rs_eff)
+                lat_w = max(1, span_canvas_w // rs_eff)
+                _rt_eff = max(1, int(chunk_spec[0])) if int(chunk_spec[0]) > 1 else 1
+                chunk_rects = list(span_rects[cw_s:cw_e])
+                pad_n = int(chunk_len)
+                align_fn = getattr(adapter, "align_geometry", None)
+                if callable(align_fn):
+                    aligned_geom = align_fn(work_model, vae, span_canvas_h, chunk_len)
+                    if isinstance(aligned_geom, (tuple, list)) and len(aligned_geom) >= 3:
+                        pad_n = max(int(chunk_len), int(aligned_geom[2]))
+                if chunk_rects and pad_n > len(chunk_rects):
+                    chunk_rects.extend([chunk_rects[-1]] * (pad_n - len(chunk_rects)))
+                chunk_repaint = _build_repaint_latent_mask(chunk_rects, lat_h, lat_w, target_frames=pad_n)
+            else:
+                chunk_denoise = max(0.04, denoise_f * alpha_chunk) if adaptive_denoise else denoise_f
+                chunk_repaint = None
+
+            chunk_t = (
+                _ensure_cuda_f32_contiguous(src_crops[cw_s:cw_e])
+                if use_dev_crops
+                else torch.from_numpy(np.ascontiguousarray(src_crops[cw_s:cw_e], dtype=np.float32))
+            )
+            extra_kw = {}
+            if span_pre_anchor is not None:
+                extra_kw["preencoded_anchor_lat"] = span_pre_anchor
+            try:
+                sig_p = inspect.signature(adapter.refine_crop_sequence).parameters
+                if "vlm_cond_override" in sig_p and vlm_cond_override is not None:
+                    extra_kw["vlm_cond_override"] = vlm_cond_override
+                if "single_ref_reuse" in sig_p and single_ref_reuse:
+                    extra_kw["single_ref_reuse"] = True
+                if "strip_refs" in sig_p and strip_refs:
+                    extra_kw["strip_refs"] = True
+                if "replace_refs" in sig_p and replace_refs:
+                    extra_kw["replace_refs"] = True
+                if "clean_text_pos_override" in sig_p and clean_text_pos_override is not None:
+                    extra_kw["clean_text_pos_override"] = clean_text_pos_override
+                if "clean_text_neg_override" in sig_p and clean_text_neg_override is not None:
+                    extra_kw["clean_text_neg_override"] = clean_text_neg_override
+                if "repaint_mask" in sig_p and chunk_repaint is not None:
+                    extra_kw["repaint_mask"] = chunk_repaint
+                if "refine_mode" in sig_p:
+                    extra_kw["refine_mode"] = eff_mode
+            except (TypeError, ValueError):
+                pass
+
+            refined_t = adapter.refine_crop_sequence(
+                work_model,
+                vae,
+                chunk_t,
+                positive,
+                negative,
+                num_frames=chunk_len,
+                steps=eff_steps,
+                denoise=chunk_denoise,
+                cfg=cfg_f,
+                seed=span_seed,
+                anchor_crop=span_anchor,
+                latent_frame_offset=t_lat_offset,
+                **extra_kw,
+            )
+            if use_dev_crops:
+                ref_slice = refined_t[:chunk_len, ..., :3].detach()
+                if not _is_cuda_tensor(ref_slice) or ref_slice.device != assembled.device:
+                    ref_slice = ref_slice.to(device=assembled.device, dtype=torch.float32)
+                elif ref_slice.dtype != torch.float32:
+                    ref_slice = ref_slice.to(dtype=torch.float32)
+                chunk_refined = ref_slice.clamp(0.0, 1.0).contiguous()
+                if not _all_finite_buf(chunk_refined):
+                    raise RuntimeError("QuantFuncRegionRefine: refined crops contain non-finite values")
+                if tuple(int(d) for d in chunk_refined.shape[1:3]) != tuple(int(d) for d in assembled.shape[1:3]):
+                    import torch.nn.functional as f_nn  # noqa: PLC0415
+
+                    tgt_h, tgt_w = int(assembled.shape[1]), int(assembled.shape[2])
+                    ref_nchw = chunk_refined.permute(0, 3, 1, 2).contiguous()
+                    chunk_refined = (
+                        f_nn.interpolate(ref_nchw, size=(tgt_h, tgt_w), mode="bilinear", align_corners=False)
+                        .permute(0, 2, 3, 1)
+                        .clamp(0.0, 1.0)
+                        .contiguous()
+                    )
+            else:
+                chunk_refined = np.ascontiguousarray(
+                    refined_t[:chunk_len, ..., :3].detach().to(device="cpu", dtype=torch.float32).clamp(0.0, 1.0).numpy(),
+                    dtype=np.float32,
+                )
+                if not np.all(np.isfinite(chunk_refined)):
+                    raise RuntimeError("QuantFuncRegionRefine: refined crops contain non-finite values")
+                if chunk_refined.shape[1:3] != assembled.shape[1:3]:
+                    import torch.nn.functional as f_nn  # noqa: PLC0415
+
+                    tgt_h, tgt_w = int(assembled.shape[1]), int(assembled.shape[2])
+                    ref_nchw = torch.from_numpy(chunk_refined).permute(0, 3, 1, 2).contiguous()
+                    resized_nhwc = (
+                        f_nn.interpolate(ref_nchw, size=(tgt_h, tgt_w), mode="bilinear", align_corners=False)
+                        .permute(0, 2, 3, 1)
+                        .clamp(0.0, 1.0)
+                    )
+                    chunk_refined = np.ascontiguousarray(resized_nhwc.numpy(), dtype=np.float32)
+            del chunk_t, refined_t
+
+        if chunk_idx == 0:
+            assembled[cw_s:cw_e] = chunk_refined
+        else:
+            ov = prev_e - cw_s
+            if ov > 0:
+                k_idx = np.arange(ov, dtype=np.float32)
+                w_cos_np = (0.5 * (1.0 - np.cos(math.pi * (k_idx + 0.5) / float(ov)))).reshape(ov, 1, 1, 1)
+                if use_dev_crops:
+                    w_cos = torch.from_numpy(w_cos_np).to(device=assembled.device, dtype=torch.float32)
+                    assembled[cw_s:prev_e] = (1.0 - w_cos) * assembled[cw_s:prev_e] + w_cos * chunk_refined[:ov]
+                else:
+                    assembled[cw_s:prev_e] = (1.0 - w_cos_np) * assembled[cw_s:prev_e] + w_cos_np * chunk_refined[:ov]
+                if cw_e > prev_e:
+                    assembled[prev_e:cw_e] = chunk_refined[ov:]
+            else:
+                assembled[cw_s:cw_e] = chunk_refined
+        prev_e = cw_e
+
+    if span_len >= 2:
+        assembled = _apply_low_freq_lighting_lock(assembled, src_crops, span_rects)
+
+    flow_on, flow_host = _should_enable_flow_lock(span_len, eff_mode, span_boxes, flow_lock_env, native)
+    if flow_on and bool(np.any(frame_ran_diff)):
+        flow_out = _call_native_flow_lock(
+            native,
+            src_crops,
+            assembled,
+            span_weights,
+            device_id=exec_device_id,
+            force_host=flow_host,
+        )
+        if use_dev_crops and isinstance(flow_out, np.ndarray):
+            assembled = torch.from_numpy(flow_out).to(device=src_crops.device, dtype=torch.float32)
+        else:
+            assembled = flow_out
+
+    if eff_mode != "redraw" and span_max_face_px < 80.0 and bool(np.any(frame_ran_diff)):
+        if bool(np.all(frame_ran_diff)):
+            assembled = _apply_mild_unsharp_3x3(assembled, strength=0.15)
+        elif use_dev_crops:
+            mask_idx = torch.as_tensor(frame_ran_diff, device=assembled.device, dtype=torch.bool)
+            assembled[mask_idx] = _apply_mild_unsharp_3x3(assembled[mask_idx], strength=0.15)
+        else:
+            assembled[frame_ran_diff] = _apply_mild_unsharp_3x3(assembled[frame_ran_diff], strength=0.15)
+
+    _maybe_dump_pre_stitch_frame(assembled, work_item)
+
+    if adaptive_denoise and str(work_item.get("refine_mode", "")) != "redraw":
+        if deshine_f == 0.0:
+            m_blend_1d = _smoothstep(span_alpha, ADAPTIVE_SKIP_ALPHA, ADAPTIVE_STITCH_RAMP_TOP).astype(
+                np.float32, copy=False
+            )
+            m_blend_1d[~frame_ran_diff] = 0.0
+            blended_out = assembled if use_dev_crops else np.ascontiguousarray(assembled, dtype=np.float32)
+            stitch_weights = np.ascontiguousarray(span_weights * m_blend_1d, dtype=np.float32)
+        else:
+            m_blend = _smoothstep(span_alpha, 0.0, ADAPTIVE_STITCH_RAMP_TOP).reshape(span_len, 1, 1, 1)
+            if use_dev_crops:
+                m_blend_t = torch.from_numpy(np.ascontiguousarray(m_blend, dtype=np.float32)).to(
+                    device=assembled.device, dtype=torch.float32
+                )
+                blended_out = ((1.0 - m_blend_t) * src_crops + m_blend_t * assembled).clamp(0.0, 1.0).contiguous()
+            else:
+                blended_out = np.ascontiguousarray(
+                    np.clip((1.0 - m_blend) * src_crops + m_blend * assembled, 0.0, 1.0),
+                    dtype=np.float32,
+                )
+            stitch_weights = span_weights
+    else:
+        blended_out = assembled if use_dev_crops else np.ascontiguousarray(assembled, dtype=np.float32)
+        stitch_weights = span_weights
+
+    return {
+        "blended_np": blended_out,
+        "stitch_weights": stitch_weights,
+        "span_boxes": span_boxes,
+        "span_rects": span_rects,
+        "span_rolls": span_rolls,
+        "span_kpts": work_item["span_kpts"],
+    }
 
 
 class QuantFuncRegionRefine:
@@ -2775,6 +4925,48 @@ class QuantFuncRegionRefine:
                         "tooltip": "Temporal overlap budget in frames for smooth chunk blending (must be < chunk_frames).",
                     },
                 ),
+                "clip": (
+                    "CLIP",
+                    {
+                        "tooltip": (
+                            "Optional workflow CLIPLoader output reused on-demand in <48px redraw mode "
+                            "to encode aligned <Picture 1> vision tokens (zero duplicate loader)."
+                        ),
+                    },
+                ),
+                "parallel_config": (
+                    "QF_PARALLEL_CONFIG",
+                    {
+                        "tooltip": (
+                            "Optional QuantFuncMultiGPUConfig for Layer-A Track-Parallel / Layer-B StageSplit "
+                            "execution (zero overhead when disconnected or world==1)."
+                        ),
+                    },
+                ),
+                "refine_mode": (
+                    list(REFINE_MODES),
+                    {
+                        "default": "auto",
+                        "tooltip": (
+                            "Refinement mode: 'auto' keeps fast 2-step 384/320 refine on >=48px faces and switches to "
+                            "4-step RePaint redraw (>=512 canvas) on <48px faces; 'refine'/'redraw' force selection."
+                        ),
+                    },
+                ),
+                "face_id_model": (
+                    _face_id_model_choices(),
+                    {
+                        "default": "auto",
+                        "tooltip": (
+                            "Identity matching mode or local ONNX (ComfyUI/models/insightface/): "
+                            "'auto' (w600k_mbf.onnx + 256-D OKLab Torso fallback), 'left_to_right', "
+                            "'by_track_order', or 'off'. InsightFace code is MIT, while default "
+                            "pretrained w600k_mbf.onnx weights are strictly Non-Commercial Research Only; "
+                            "for commercial use, obtain upstream licensing, substitute licensed weights, "
+                            "or use the built-in 256-D OKLab Torso / order modes."
+                        ),
+                    },
+                ),
             },
         }
 
@@ -2785,7 +4977,7 @@ class QuantFuncRegionRefine:
     DESCRIPTION = (
         "Standalone region refinement node across video and image models using the workflow's "
         "loaded MODEL, VAE, and conditioning, with multi-shot isolation, adaptive denoise, "
-        "identity anchoring, and temporal chunking."
+        "5-layer identity anchoring, Zoom Alpha native-period splitting, Flow Lock, and multi-GPU execution."
     )
 
     def refine(
@@ -2809,6 +5001,10 @@ class QuantFuncRegionRefine:
         identity_anchor=True,
         chunk_frames=DEFAULT_CHUNK_FRAMES,
         overlap_frames=DEFAULT_OVERLAP_FRAMES,
+        clip=None,
+        parallel_config=None,
+        refine_mode="auto",
+        face_id_model="auto",
     ):
         # Validate optional ref_images strictly before any copy or model work (DoS/OOM guard).
         ref_arr = _validate_ref_images_tensor(ref_images) if ref_images is not None else None
@@ -2844,6 +5040,50 @@ class QuantFuncRegionRefine:
             raise ValueError(
                 f"QuantFuncRegionRefine: mask_mode must be one of {list(MASK_MODES)}, got {mask_mode!r}"
             )
+        if not isinstance(refine_mode, str) or refine_mode not in REFINE_MODES:
+            raise ValueError(
+                f"QuantFuncRegionRefine: refine_mode must be one of {list(REFINE_MODES)}, got {refine_mode!r}"
+            )
+        qfid_mod = _import_face_id_module()
+        if not isinstance(face_id_model, str) or not face_id_model.strip():
+            raise ValueError(f"QuantFuncRegionRefine: face_id_model must be a non-empty string, got {face_id_model!r}")
+        if face_id_model not in _FACE_ID_CONTROL_OPTIONS:
+            if qfid_mod is not None and callable(getattr(qfid_mod, "validate_face_id_model_name", None)):
+                qfid_mod.validate_face_id_model_name(face_id_model)
+            else:
+                raise ValueError(
+                    f"QuantFuncRegionRefine: unsupported face_id_model={face_id_model!r} without qf_face_id module"
+                )
+
+        # Layer C multi-GPU validation & fail-closed guards (zero overhead when world==1 / None).
+        qfm_mod, qfe_mod = _import_multigpu_modules()
+        norm_parallel = None
+        if parallel_config is not None and qfm_mod is not None:
+            norm_parallel = qfm_mod.normalize_parallel_config(parallel_config)
+
+        model_par = _extract_model_parallel_meta(model)
+        mod_devs = model_par.get("devices")
+        req_devs = list(norm_parallel["devices"]) if (norm_parallel is not None and norm_parallel.get("devices")) else None
+
+        if req_devs is not None and mod_devs is not None and len(mod_devs) >= 1 and set(req_devs) != set(mod_devs):
+            if len(req_devs) >= 2 or len(mod_devs) >= 2:
+                raise RuntimeError(
+                    f"QuantFuncRegionRefine: parallel_config devices {req_devs!r} conflict with loaded model "
+                    f"device pool {mod_devs!r}; refusing to silently load duplicate model weights."
+                )
+
+        disable_mgpu = os.environ.get("QF_ENHANCE_DISABLE_MULTIGPU", "0").strip() == "1"
+        if disable_mgpu:
+            eff_devices = []
+        elif req_devs is not None:
+            eff_devices = list(req_devs)
+        elif mod_devs is not None and len(mod_devs) >= 2:
+            eff_devices = list(mod_devs)
+        else:
+            eff_devices = []
+
+        if len(eff_devices) >= 2 and qfm_mod is not None:
+            qfm_mod.refuse_heterogeneous_devices(eff_devices)
 
         import torch  # noqa: PLC0415
 
@@ -2865,8 +5105,13 @@ class QuantFuncRegionRefine:
         if total_tracks == 0:
             return (images,)
 
-        # Require native 57-symbol engine API before allocating or running model stages.
+        # Require native engine API before allocating or running model stages.
         native = _require_enhance_lib()
+        use_v2_native = _engine_supports_enhance_v2(native)
+        if len(eff_devices) >= 2 and qfm_mod is not None and qfe_mod is not None and callable(getattr(qfe_mod, "engine_version_tuple", None)):
+            eng_ver = qfe_mod.engine_version_tuple(native)
+            if eng_ver is not None:
+                qfm_mod.assert_multigpu_engine_version(eng_ver)
 
         orig_device = images.device
         orig_dtype = images.dtype
@@ -2897,7 +5142,8 @@ class QuantFuncRegionRefine:
                     seg_src, t_boxes, t_rects, src_h=src_h, src_w=src_w, frame_weights=t_weights
                 )
                 vis_mask = (np.asarray(t_weights, dtype=np.float32) > 1e-4).astype(np.float32)
-                if not adaptive_denoise:
+                explicit_redraw = (str(refine_mode) == "redraw")
+                if not adaptive_denoise or explicit_redraw:
                     alpha_eff = vis_mask
                 else:
                     alpha_eff = np.ascontiguousarray(alpha * vis_mask, dtype=np.float32)
@@ -2905,7 +5151,7 @@ class QuantFuncRegionRefine:
                 needs_diff = bool(
                     run_diffusion
                     and (
-                        (not adaptive_denoise and bool(np.any(vis_mask > 0.0)))
+                        ((not adaptive_denoise or explicit_redraw) and bool(np.any(vis_mask > 0.0)))
                         or (adaptive_denoise and max_alpha >= ADAPTIVE_SKIP_ALPHA and denoise_f * max_alpha >= 0.02)
                     )
                 )
@@ -2930,13 +5176,34 @@ class QuantFuncRegionRefine:
         if not any_needs_diffusion and run_diffusion and deshine_f <= 0.0:
             return (images,)
 
+        pol = _refine_v2_policy()
+        free_vram_bytes = _query_free_vram_bytes()
+        frame_bytes_f32 = int(n_frames) * int(src_h) * int(src_w) * 3 * 4
+        use_cuda_out = bool(
+            _is_cuda_tensor(images)
+            and len(eff_devices) <= 1
+            and _resolve_enhance_gpu_env() != "host"
+            and _cached_dev_flags_support(native) is not False
+            and (
+                free_vram_bytes is None
+                or int(free_vram_bytes) >= frame_bytes_f32 + int(pol.dev_stage_headroom_bytes)
+            )
+        )
+        src_cuda_f32 = _ensure_cuda_f32_contiguous(images[..., :3]) if use_cuda_out else None
+
         out_buf_f32 = None
 
         def _ensure_out_buf():
             nonlocal out_buf_f32
             if out_buf_f32 is None:
-                out_buf_f32 = np.array(src_rgb_f32, dtype=np.float32, copy=True, order="C")
+                if src_cuda_f32 is not None and _cached_dev_flags_support(native) is not False:
+                    out_buf_f32 = src_cuda_f32.clone().contiguous()
+                else:
+                    out_buf_f32 = np.array(src_rgb_f32, dtype=np.float32, copy=True, order="C")
             return out_buf_f32
+
+        flow_lock_env = _resolve_flow_lock_env()
+        vlm_env = os.environ.get("QF_ENHANCE_REF_VLM_ENCODE", "auto").strip().lower()
 
         modified = False
         if any_needs_diffusion:
@@ -2944,73 +5211,69 @@ class QuantFuncRegionRefine:
             canvas_h, canvas_w, _ = adapter.align_geometry(model, vae, canvas_i, n_frames)
             _r_t_vae, r_s_vae = probe_vae_compression(vae, model)
             chunk_spec = adapter.temporal_chunk_spec(model, vae)
-            free_vram_bytes = _query_free_vram_bytes()
 
             det_name = None
             raw_meta = region_track.get("meta")
             if isinstance(raw_meta, dict) and isinstance(raw_meta.get("detector"), str):
                 det_name = raw_meta.get("detector")
 
-            ext_pool = []
-            self_pool = []
-            query_sigs = {}
-            if identity_anchor:
-                ext_pool = _build_external_anchor_pool(
-                    ref_arr, canvas_h=canvas_h, canvas_w=canvas_w, detector_name=det_name
-                )
-                need_track_crops = bool(ext_pool or total_tracks >= 2)
-                if not need_track_crops:
-                    for seg_idx, seg in enumerate(segments):
-                        if seg["num_tracks"] == 0 or (seg["frame_end"] - seg["frame_start"]) < 2:
-                            continue
-                        for t_idx in range(seg["num_tracks"]):
-                            tm = track_meta[(seg_idx, t_idx)]
-                            t_star = tm["t_star"]
-                            if (
-                                float(tm["face_px"][t_star]) >= ANCHOR_MIN_FACE_PX
-                                and float(tm["sharpness"][t_star]) >= ANCHOR_MIN_SHARP
-                            ):
-                                need_track_crops = True
-                                break
-                        if need_track_crops:
-                            break
-                if need_track_crops:
-                    for seg_idx, seg in enumerate(segments):
-                        if seg["num_tracks"] == 0:
-                            continue
-                        s, e = seg["frame_start"], seg["frame_end"]
-                        seg_src = src_rgb_f32[s:e]
-                        for t_idx in range(seg["num_tracks"]):
-                            tm = track_meta[(seg_idx, t_idx)]
-                            t_star = tm["t_star"]
-                            t_boxes = seg["crop_boxes"][t_idx]
-                            t_rolls = seg["roll_angles"][t_idx] if seg["roll_angles"] is not None else None
-                            best_crop = _call_native_crop(
-                                native,
-                                seg_src[t_star : t_star + 1],
-                                t_boxes[t_star : t_star + 1],
-                                t_rolls[t_star : t_star + 1] if t_rolls is not None else None,
-                                canvas_h=canvas_h,
-                                canvas_w=canvas_w,
-                                pad_to_frames=0,
-                            )[0]
-                            q_sig = _extract_appearance_signature_64d(best_crop)
-                            query_sigs[(seg_idx, t_idx)] = q_sig
-                            if (
-                                q_sig is not None
-                                and float(tm["face_px"][t_star]) >= ANCHOR_MIN_FACE_PX
-                                and float(tm["sharpness"][t_star]) >= ANCHOR_MIN_SHARP
-                            ):
-                                self_pool.append({
-                                    "track_key": (seg_idx, t_idx),
-                                    "face_px": float(tm["face_px"][t_star]),
-                                    "sig": q_sig,
-                                    "crop": best_crop,
-                                })
+            inner_m = _inner_model(model)
+            is_h3_ref_family = isinstance(adapter, MiniMaxH3RefineAdapter) or (
+                isinstance(adapter, Image2DRefineAdapter)
+                and adapter._family_id(inner_m) == "minimax_h3_image"
+            )
+            is_fl2va_trunk = _is_minimax_h3_fl2va_trunk(model, positive) if is_h3_ref_family else False
+            all_up_refs, up_img_refs = _extract_upstream_minimax_refs(positive)
+            upstream_single_ref_only = len(all_up_refs) == 1 and len(up_img_refs) == 1
+
+            # 5-layer identity matching via qf_face_id (handles group photos, multi-angle banks,
+            # 256-D Torso + ArcFace Hungarian, 0 ms single-ref reuse bypass, and >=64px self-anchoring).
+            id_matches = {}
+            id_stats = {"num_banks": 0}
+            if identity_anchor and qfid_mod is not None:
+                tracks_for_id = []
+                for seg_idx, seg in enumerate(segments):
+                    if seg["num_tracks"] == 0:
+                        continue
+                    s, e = seg["frame_start"], seg["frame_end"]
+                    seg_src = src_rgb_f32[s:e]
+                    seg_kpts = seg.get("kpts_norm")
+                    for t_idx in range(seg["num_tracks"]):
+                        tm = track_meta[(seg_idx, t_idx)]
+                        tracks_for_id.append({
+                            "key": (seg_idx, t_idx),
+                            "seg_src": seg_src,
+                            "crop_boxes": seg["crop_boxes"][t_idx],
+                            "region_rects_norm": seg["region_rects_norm"][t_idx],
+                            "frame_weights": seg["frame_weights"][t_idx],
+                            "face_px": tm["face_px"],
+                            "sharpness": tm["sharpness"],
+                            "kpts_norm": seg_kpts[t_idx] if seg_kpts is not None else None,
+                            "t_star": tm["t_star"],
+                        })
+                if tracks_for_id:
+                    id_res = qfid_mod.match_tracks_to_references(
+                        tracks=tracks_for_id,
+                        ref_arr=ref_arr,
+                        face_id_model=face_id_model,
+                        identity_anchor=identity_anchor,
+                        canvas_h=canvas_h,
+                        canvas_w=canvas_w,
+                        detector_name=det_name,
+                        upstream_single_ref_only=upstream_single_ref_only,
+                    )
+                    id_matches = id_res.get("matches", {})
+                    id_stats = id_res.get("stats", {"num_banks": 0})
 
             anchor_lat_cache = {}
             try:
                 with _temporary_dense_model(model) as work_model:
+                    # 1) Build canonical sub-span work items & collect de-shine-only tracks
+                    work_items = []
+                    vlm_cond_cache = {}
+                    clean_text_cond_cache = {}
+                    anchor_ndim_base = adapter.anchor_latent_ndim(work_model)
+
                     for seg_idx, seg in enumerate(segments):
                         if seg["num_tracks"] == 0:
                             continue
@@ -3018,7 +5281,13 @@ class QuantFuncRegionRefine:
                         seg_len = e - s
                         sf_head, sf_tail = _compute_segment_seam_fade(seg)
                         seg_src = src_rgb_f32[s:e]
-                        p_period, _p_init, p_lat = (int(chunk_spec[0]), int(chunk_spec[1]), int(chunk_spec[2]))
+                        seg_src_cuda = (
+                            src_cuda_f32[s:e]
+                            if (src_cuda_f32 is not None and _cached_dev_flags_support(native) is not False)
+                            else None
+                        )
+                        p_period, _p_init, _p_lat = (int(chunk_spec[0]), int(chunk_spec[1]), int(chunk_spec[2]))
+                        seg_kpts = seg.get("kpts_norm")
 
                         for t_idx in range(seg["num_tracks"]):
                             tm = track_meta[(seg_idx, t_idx)]
@@ -3026,23 +5295,31 @@ class QuantFuncRegionRefine:
                             t_rects = seg["region_rects_norm"][t_idx]
                             t_weights = seg["frame_weights"][t_idx]
                             t_rolls = seg["roll_angles"][t_idx] if seg["roll_angles"] is not None else None
+                            t_kpts = seg_kpts[t_idx] if seg_kpts is not None else None
 
                             if not tm["needs_diff"]:
                                 if deshine_f == 0.0:
                                     continue
+                                deshine_src = (
+                                    seg_src_cuda
+                                    if (seg_src_cuda is not None and _cached_dev_flags_support(native) is not False)
+                                    else seg_src
+                                )
                                 crops_np = _call_native_crop(
                                     native,
-                                    seg_src,
+                                    deshine_src,
                                     t_boxes,
                                     t_rolls,
                                     canvas_h=canvas_h,
                                     canvas_w=canvas_w,
                                     pad_to_frames=0,
+                                    use_v2=use_v2_native,
+                                    out_to_dev=_is_cuda_tensor(deshine_src),
                                 )
                                 _call_native_stitch_inplace(
                                     native,
                                     _ensure_out_buf()[s:e],
-                                    np.ascontiguousarray(crops_np[:seg_len], dtype=np.float32),
+                                    crops_np[:seg_len] if _is_cuda_tensor(crops_np) else np.ascontiguousarray(crops_np[:seg_len], dtype=np.float32),
                                     t_boxes,
                                     t_rects,
                                     t_weights,
@@ -3052,42 +5329,25 @@ class QuantFuncRegionRefine:
                                     de_shine=deshine_f,
                                     seam_fade_head=sf_head,
                                     seam_fade_tail=sf_tail,
+                                    kpts_norm=t_kpts,
+                                    use_v2=use_v2_native,
                                 )
                                 modified = True
                                 continue
 
-                            matched_anchor = None
-                            if identity_anchor:
-                                q_sig = query_sigs.get((seg_idx, t_idx))
-                                if ext_pool:
-                                    matched_anchor = _match_anchor_in_pool(
-                                        q_sig, ext_pool, sim_thresh=ANCHOR_EXT_SIM_THRESH
-                                    )
-                                if matched_anchor is None and self_pool:
-                                    med_px = float(np.median(tm["face_px"]))
-                                    eligible_self = [
-                                        c
-                                        for c in self_pool
-                                        if c["track_key"] != (seg_idx, t_idx)
-                                        and c["face_px"] >= ANCHOR_MIN_SCALE_GAIN * med_px
-                                    ]
-                                    matched_anchor = _match_anchor_in_pool(
-                                        q_sig, eligible_self, sim_thresh=ANCHOR_SELF_SIM_THRESH
-                                    )
-                                    if matched_anchor is None and seg_len >= 2:
-                                        active_px = tm["face_px"][t_weights > 0.5]
-                                        if active_px.size == 0:
-                                            active_px = tm["face_px"]
-                                        p25_px = float(np.percentile(active_px, 25))
-                                        t_star = tm["t_star"]
-                                        if (
-                                            float(tm["face_px"][t_star]) >= ANCHOR_MIN_SCALE_GAIN * p25_px
-                                            and float(tm["sharpness"][t_star]) >= ANCHOR_MIN_SHARP
-                                        ):
-                                            for c in self_pool:
-                                                if c["track_key"] == (seg_idx, t_idx):
-                                                    matched_anchor = c["crop"]
-                                                    break
+                            id_entry = id_matches.get((seg_idx, t_idx), {})
+                            matched_anchor = id_entry.get("anchor_crop") if identity_anchor else None
+                            matched_ext = bool(id_entry.get("matched_external", False))
+                            single_ref_reuse = bool(id_entry.get("single_ref_reuse", False))
+                            bank_id = id_entry.get("bank_id")
+                            strip_refs = bool(
+                                is_h3_ref_family
+                                and identity_anchor
+                                and not matched_ext
+                                and (len(all_up_refs) > 0 or ref_arr is not None)
+                                and id_stats.get("num_banks", 0) >= 1
+                            )
+                            replace_refs = bool(is_h3_ref_family and matched_ext)
 
                             alpha_arr = tm["alpha"]
                             active_alpha = np.ascontiguousarray(
@@ -3126,224 +5386,441 @@ class QuantFuncRegionRefine:
                             if not active_spans:
                                 continue
 
+                            # Expand Zoom-Alpha push-in/pull-out spans aligned to model period with p_init overlap.
+                            expanded_spans = []
+                            for raw_s, raw_e in active_spans:
+                                if adaptive_denoise:
+                                    parts = _split_zoom_alpha_span(raw_s, raw_e, active_alpha, t_weights, chunk_spec)
+                                else:
+                                    parts = [{"span": (raw_s, raw_e), "ov_start": None, "ov_len": 0, "role": "single", "use_p85": False}]
+                                zoom_gid = (seg_idx, t_idx, raw_s, raw_e) if len(parts) > 1 else None
+                                for part in parts:
+                                    part["zoom_gid"] = zoom_gid
+                                    expanded_spans.append(part)
+
                             track_seed = (seed_i + (seg_idx * 31 + t_idx) * 1009) & 0xFFFFFFFFFFFFFFFF
-                            anchor_ndim = (
-                                adapter.anchor_latent_ndim(work_model) if matched_anchor is not None else None
-                            )
-                            for span_s, span_e in active_spans:
-                                span_len = span_e - span_s
-                                span_src = seg_src[span_s:span_e]
-                                span_boxes = np.ascontiguousarray(t_boxes[span_s:span_e], dtype=np.float32)
-                                span_rects = np.ascontiguousarray(t_rects[span_s:span_e], dtype=np.float32)
-                                span_weights = np.ascontiguousarray(t_weights[span_s:span_e], dtype=np.float32)
-                                span_rolls = (
-                                    np.ascontiguousarray(t_rolls[span_s:span_e], dtype=np.float32)
-                                    if t_rolls is not None
-                                    else None
-                                )
+                            anchor_ndim = anchor_ndim_base if (matched_anchor is not None and not strip_refs) else None
+
+                            for sub_idx, sp_desc in enumerate(expanded_spans):
+                                span_s, span_e = sp_desc["span"]
                                 span_alpha = active_alpha[span_s:span_e]
                                 span_face_px = face_px_arr[span_s:span_e]
-
                                 span_canvas_req, span_max_face_px = _resolve_span_canvas_size(
                                     canvas_i,
                                     span_face_px,
                                     span_alpha,
                                     adaptive_denoise=adaptive_denoise,
                                     spatial_compression=r_s_vae,
+                                    refine_mode=refine_mode,
                                 )
+                                eff_mode = _resolve_span_mode(refine_mode, span_max_face_px)
+                                span_len = span_e - span_s
                                 span_canvas_h, span_canvas_w, _ = adapter.align_geometry(
                                     model, vae, span_canvas_req, span_len
                                 )
-                                span_anchor = matched_anchor
-                                span_anchor_key = (
-                                    (id(matched_anchor), span_canvas_h, span_canvas_w, id(vae))
-                                    if (matched_anchor is not None and anchor_ndim is not None)
+                                eff_steps = max(steps_i, pol.redraw_steps_floor) if eff_mode == "redraw" else steps_i
+
+                                span_boxes = np.ascontiguousarray(t_boxes[span_s:span_e], dtype=np.float32)
+                                span_rects = np.ascontiguousarray(t_rects[span_s:span_e], dtype=np.float32)
+                                span_kpts = (
+                                    np.ascontiguousarray(t_kpts[span_s:span_e], dtype=np.float32)
+                                    if t_kpts is not None
                                     else None
                                 )
-                                span_pre_anchor = (
-                                    anchor_lat_cache.get(span_anchor_key)
-                                    if span_anchor_key is not None
-                                    else None
-                                )
-                                if (
-                                    span_pre_anchor is None
-                                    and span_anchor is not None
-                                    and (
-                                        int(span_anchor.shape[0]) != span_canvas_h
-                                        or int(span_anchor.shape[1]) != span_canvas_w
+                                if eff_mode == "redraw":
+                                    span_boxes, span_rects, span_kpts = _tighten_small_face_crop_geometry(
+                                        span_boxes, span_rects, span_kpts
                                     )
-                                ):
-                                    span_anchor = _resize_rgb_hwc(span_anchor, span_canvas_h, span_canvas_w)
 
-                                src_crops_np = _call_native_crop(
-                                    native,
-                                    span_src,
-                                    span_boxes,
-                                    span_rolls,
-                                    canvas_h=span_canvas_h,
-                                    canvas_w=span_canvas_w,
-                                    pad_to_frames=0,
+                                # Pre-encode VLM <Picture 1> ONCE per unique matched external bank_id on main thread.
+                                vlm_override = None
+                                should_vlm = (
+                                    is_h3_ref_family
+                                    and not is_fl2va_trunk
+                                    and not single_ref_reuse
+                                    and matched_ext
+                                    and matched_anchor is not None
+                                    and clip is not None
+                                    and vlm_env != "off"
+                                    and (vlm_env == "always" or eff_mode == "redraw")
                                 )
-                                assembled_np = np.empty_like(src_crops_np)
-                                frame_ran_diff = np.zeros(span_len, dtype=bool)
-                                span_chunks = _plan_temporal_chunks(
-                                    span_len, chunk_i, overlap_i, chunk_spec, free_vram_bytes=free_vram_bytes
-                                )
-                                span_lat_base = (span_s // p_period) * p_lat if p_period > 1 else 0
-                                prev_e = 0
+                                if should_vlm:
+                                    bkey = bank_id if bank_id is not None else (seg_idx, t_idx)
+                                    if bkey not in vlm_cond_cache:
+                                        vlm_cond_cache[bkey] = _encode_vlm_ref_pair(clip, matched_anchor, cfg_f)
+                                    vlm_override = vlm_cond_cache[bkey]
 
-                                for chunk_idx, (cw_s, cw_e, local_lat_offset) in enumerate(span_chunks):
-                                    chunk_len = cw_e - cw_s
-                                    w_s = span_s + cw_s
-                                    w_e = span_s + cw_e
-                                    t_lat_offset = span_lat_base + local_lat_offset
-                                    alpha_chunk = float(np.max(alpha_arr[w_s:w_e])) if adaptive_denoise else 1.0
-                                    skip_chunk = adaptive_denoise and (
-                                        alpha_chunk < ADAPTIVE_SKIP_ALPHA or denoise_f * alpha_chunk < 0.02
+                                clean_text_pos_override = None
+                                clean_text_neg_override = None
+                                should_clean_text = (
+                                    strip_refs
+                                    and is_h3_ref_family
+                                    and not is_fl2va_trunk
+                                    and clip is not None
+                                    and vlm_env != "off"
+                                    and (vlm_env == "always" or eff_mode == "redraw")
+                                )
+                                if should_clean_text:
+                                    if _cond_has_token_tags(positive):
+                                        if "pos" not in clean_text_cond_cache:
+                                            clean_text_cond_cache["pos"] = _encode_clean_text_cond(
+                                                clip, _DEFAULT_VLM_POS_TEXT
+                                            )
+                                        clean_text_pos_override = clean_text_cond_cache["pos"]
+                                    if negative is not None and _cond_has_token_tags(negative):
+                                        if "neg" not in clean_text_cond_cache:
+                                            clean_text_cond_cache["neg"] = _encode_clean_text_cond(clip, "")
+                                        clean_text_neg_override = clean_text_cond_cache["neg"]
+
+                                span_seed = (
+                                    track_seed
+                                    if len(expanded_spans) == 1
+                                    else ((track_seed + sub_idx * 17) & 0xFFFFFFFFFFFFFFFF)
+                                )
+                                cost = float(max(1, eff_steps) * max(1, span_len) * span_canvas_h * span_canvas_w)
+                                work_items.append({
+                                    "order_key": (seg_idx, t_idx, sub_idx),
+                                    "seg_idx": seg_idx,
+                                    "t_idx": t_idx,
+                                    "seg_start": s,
+                                    "seg_len": seg_len,
+                                    "sf_head": sf_head,
+                                    "sf_tail": sf_tail,
+                                    "seg_src": seg_src,
+                                    "seg_src_cuda": seg_src_cuda,
+                                    "t_weights": t_weights,
+                                    "t_rolls": t_rolls,
+                                    "alpha_arr": alpha_arr,
+                                    "span": (span_s, span_e),
+                                    "ov_start": sp_desc["ov_start"],
+                                    "ov_len": sp_desc["ov_len"],
+                                    "role": sp_desc["role"],
+                                    "use_p85": sp_desc["use_p85"],
+                                    "zoom_gid": sp_desc["zoom_gid"],
+                                    "span_boxes": span_boxes,
+                                    "span_rects": span_rects,
+                                    "span_kpts": span_kpts,
+                                    "span_canvas_h": span_canvas_h,
+                                    "span_canvas_w": span_canvas_w,
+                                    "span_max_face_px": span_max_face_px,
+                                    "refine_mode": str(refine_mode),
+                                    "eff_mode": eff_mode,
+                                    "eff_steps": eff_steps,
+                                    "matched_anchor": matched_anchor,
+                                    "anchor_ndim": anchor_ndim,
+                                    "single_ref_reuse": single_ref_reuse,
+                                    "vlm_cond_override": vlm_override,
+                                    "strip_refs": strip_refs,
+                                    "replace_refs": replace_refs,
+                                    "clean_text_pos_override": clean_text_pos_override,
+                                    "clean_text_neg_override": clean_text_neg_override,
+                                    "span_seed": span_seed,
+                                    "cost": cost,
+                                })
+
+                    # 2) Execute work items via 3-Layer Multi-GPU routing (Layer C / Layer B / Layer A)
+                    completed_results = {}
+                    world = len(eff_devices)
+                    supports_rl = adapter.supports_rank_local(work_model) if world >= 2 else False
+                    exec_did0 = int(eff_devices[0]) if eff_devices else 0
+                    rank0_pinned_model = None
+                    rank0_shortcircuit = False
+                    if world >= 2 and len(work_items) == 1 and supports_rl and cfg_f <= 1.0:
+                        wi0 = work_items[0]
+                        span_len0 = wi0["span"][1] - wi0["span"][0]
+                        rs_eff0 = max(1, int(r_s_vae))
+                        rt_eff0 = max(1, int(chunk_spec[0]))
+                        lat_t0 = 1 if span_len0 <= 1 else max(1, 1 + (span_len0 - 1 + rt_eff0 - 1) // rt_eff0)
+                        s_crop = (wi0["span_canvas_h"] // max(1, rs_eff0 * 2)) * (
+                            wi0["span_canvas_w"] // max(1, rs_eff0 * 2)
+                        ) * lat_t0
+                        if s_crop < pol.cfg_short_seq_tokens:
+                            pinned0 = adapter.clone_for_rank(work_model, 0, exec_did0)
+                            if pinned0 is not None:
+                                rank0_pinned_model = pinned0
+                                rank0_shortcircuit = True
+
+                    if world >= 2 and len(work_items) >= 1 and not rank0_shortcircuit:
+                        inner_auth_m = _inner_model(work_model)
+                        qf_auth_obj = getattr(inner_auth_m, "_qf", None)
+                        raw_api_key = getattr(qf_auth_obj, "_api_key", None)
+                        if not (isinstance(raw_api_key, str) and raw_api_key.strip()):
+                            raw_api_key = getattr(inner_auth_m, "_api_key", None)
+                        explicit_api_key = raw_api_key.strip() if isinstance(raw_api_key, str) and raw_api_key.strip() else None
+                        if qfe_mod is not None and callable(getattr(qfe_mod, "enforce_multigpu_entitlement", None)):
+                            qfe_mod.enforce_multigpu_entitlement(
+                                native, world, device_id=exec_did0, api_key_override=explicit_api_key
+                            )
+                        else:
+                            _enforce_multigpu_entitlement_direct(
+                                native, world, device_id=exec_did0, api_key_override=explicit_api_key
+                            )
+
+                    if world >= 2 and len(work_items) >= 2 and supports_rl:
+                        # Layer A: Model-agnostic Crop/Track-Parallel LPT ThreadPoolExecutor
+                        lpt_queue = sorted(work_items, key=lambda wi: wi["cost"], reverse=True)
+                        q_lock = threading.Lock()
+                        vae_lock = threading.Lock()
+                        cancel_event = threading.Event()
+                        oom_fallback_items = []
+                        worker_errors = []
+
+                        def _pop_next_item():
+                            with q_lock:
+                                return lpt_queue.pop(0) if lpt_queue else None
+
+                        def _drain_pending_into_fallback():
+                            with q_lock:
+                                while lpt_queue:
+                                    oom_fallback_items.append(lpt_queue.pop(0))
+
+                        def _run_rank_worker(rank_idx):
+                            did = int(eff_devices[rank_idx])
+                            rank_model = adapter.clone_for_rank(work_model, rank_idx, did)
+                            if rank_model is None:
+                                rank_model = work_model
+                            rank_adapter = select_refine_adapter(rank_model, vae, n_frames)
+                            rank_vae = _RankLocalVAEProxy(vae, rank=rank_idx, device_id=did, vae_lock=vae_lock)
+                            rank_cache = {}
+                            try:
+                                while not cancel_event.is_set():
+                                    if _processing_interrupted():
+                                        cancel_event.set()
+                                        _drain_rank_streams(eff_devices, native, torch_mod=torch)
+                                        break
+                                    wi = _pop_next_item()
+                                    if wi is None:
+                                        break
+                                    try:
+                                        res = _execute_span_inference(
+                                            work_item=wi,
+                                            work_model=rank_model,
+                                            vae=rank_vae,
+                                            adapter=rank_adapter,
+                                            positive=positive,
+                                            negative=negative,
+                                            native=native,
+                                            use_v2_native=use_v2_native,
+                                            steps_i=steps_i,
+                                            denoise_f=denoise_f,
+                                            cfg_f=cfg_f,
+                                            adaptive_denoise=adaptive_denoise,
+                                            deshine_f=deshine_f,
+                                            r_s_vae=r_s_vae,
+                                            chunk_i=chunk_i,
+                                            overlap_i=overlap_i,
+                                            chunk_spec=chunk_spec,
+                                            free_vram_bytes=free_vram_bytes,
+                                            flow_lock_env=flow_lock_env,
+                                            exec_device_id=did,
+                                            anchor_lat_cache=rank_cache,
+                                            cancel_event=cancel_event,
+                                        )
+                                        completed_results[wi["order_key"]] = res
+                                    except InterruptedError as exc:
+                                        cancel_event.set()
+                                        _drain_rank_streams(eff_devices, native, torch_mod=torch)
+                                        worker_errors.append(exc)
+                                        break
+                                    except Exception as exc:  # noqa: BLE001
+                                        if rank_idx > 0 and _is_cuda_oom_error(exc):
+                                            _log.warning(
+                                                "QuantFuncRegionRefine: OOM on secondary rank=%d (cuda:%d); "
+                                                "draining streams, clearing caches, and handing remaining tasks to Rank 0.",
+                                                rank_idx,
+                                                did,
+                                            )
+                                            _drain_rank_streams(eff_devices, native, torch_mod=torch)
+                                            with q_lock:
+                                                oom_fallback_items.append(wi)
+                                            _drain_pending_into_fallback()
+                                            for clr_d in eff_devices:
+                                                try:
+                                                    if torch.cuda.is_available():
+                                                        with torch.cuda.device(int(clr_d)):
+                                                            torch.cuda.empty_cache()
+                                                except Exception:  # noqa: BLE001
+                                                    pass
+                                            break
+                                        _drain_rank_streams(eff_devices, native, torch_mod=torch)
+                                        cancel_event.set()
+                                        worker_errors.append(exc)
+                                        break
+                            finally:
+                                _drain_rank_streams((did,), native, torch_mod=torch)
+                                rank_inner = _inner_model(rank_model)
+                                r_qf = getattr(rank_inner, "_qf", None) if rank_inner is not None else None
+                                if r_qf is not None and callable(getattr(r_qf, "end_session_if_open", None)):
+                                    try:
+                                        r_qf.end_session_if_open()
+                                    except Exception:  # noqa: BLE001
+                                        pass
+                                rank_cache.clear()
+                                if hasattr(rank_adapter, "_anchor_lat_cache"):
+                                    rank_adapter._anchor_lat_cache = None
+
+                        with ThreadPoolExecutor(max_workers=world) as pool:
+                            futures = [pool.submit(_run_rank_worker, r) for r in range(world)]
+                            for fut in futures:
+                                fut.result()
+
+                        if cancel_event.is_set() or worker_errors:
+                            _drain_rank_streams(eff_devices, native, torch_mod=torch)
+                            if worker_errors:
+                                raise worker_errors[0]
+                            raise InterruptedError("QuantFuncRegionRefine: cancelled during multi-GPU execution")
+
+                        if oom_fallback_items:
+                            did0 = int(eff_devices[0])
+                            r0_model = adapter.clone_for_rank(work_model, 0, did0) or work_model
+                            r0_adapter = select_refine_adapter(r0_model, vae, n_frames)
+                            r0_vae = _RankLocalVAEProxy(vae, rank=0, device_id=did0, vae_lock=vae_lock)
+                            for wi in sorted(oom_fallback_items, key=lambda x: x["order_key"]):
+                                if wi["order_key"] not in completed_results:
+                                    completed_results[wi["order_key"]] = _execute_span_inference(
+                                        work_item=wi,
+                                        work_model=r0_model,
+                                        vae=r0_vae,
+                                        adapter=r0_adapter,
+                                        positive=positive,
+                                        negative=negative,
+                                        native=native,
+                                        use_v2_native=use_v2_native,
+                                        steps_i=steps_i,
+                                        denoise_f=denoise_f,
+                                        cfg_f=cfg_f,
+                                        adaptive_denoise=adaptive_denoise,
+                                        deshine_f=deshine_f,
+                                        r_s_vae=r_s_vae,
+                                        chunk_i=chunk_i,
+                                        overlap_i=overlap_i,
+                                        chunk_spec=chunk_spec,
+                                        free_vram_bytes=free_vram_bytes,
+                                        flow_lock_env=flow_lock_env,
+                                        exec_device_id=did0,
+                                        anchor_lat_cache=anchor_lat_cache,
                                     )
-                                    if skip_chunk:
-                                        chunk_refined_np = src_crops_np[cw_s:cw_e]
-                                    else:
-                                        frame_ran_diff[cw_s:cw_e] = True
-                                        if span_pre_anchor is None and span_anchor_key is not None:
-                                            span_pre_anchor = _encode_anchor_latent(
-                                                vae, span_anchor, target_ndim=anchor_ndim
-                                            )
-                                            if span_pre_anchor is not None:
-                                                anchor_lat_cache[span_anchor_key] = span_pre_anchor
-                                        chunk_denoise = (
-                                            max(0.04, denoise_f * alpha_chunk) if adaptive_denoise else denoise_f
-                                        )
-                                        chunk_t = torch.from_numpy(
-                                            np.ascontiguousarray(src_crops_np[cw_s:cw_e], dtype=np.float32)
-                                        )
-                                        extra_ref_kw = (
-                                            {"preencoded_anchor_lat": span_pre_anchor}
-                                            if span_pre_anchor is not None
-                                            else {}
-                                        )
-                                        refined_t = adapter.refine_crop_sequence(
-                                            work_model,
-                                            vae,
-                                            chunk_t,
-                                            positive,
-                                            negative,
-                                            num_frames=chunk_len,
-                                            steps=steps_i,
-                                            denoise=chunk_denoise,
-                                            cfg=cfg_f,
-                                            seed=track_seed,
-                                            anchor_crop=span_anchor,
-                                            latent_frame_offset=t_lat_offset,
-                                            **extra_ref_kw,
-                                        )
-                                        chunk_refined_np = np.ascontiguousarray(
-                                            refined_t[:chunk_len, ..., :3]
-                                            .detach()
-                                            .to(device="cpu", dtype=torch.float32)
-                                            .clamp(0.0, 1.0)
-                                            .numpy(),
-                                            dtype=np.float32,
-                                        )
-                                        if not np.all(np.isfinite(chunk_refined_np)):
-                                            raise RuntimeError(
-                                                "QuantFuncRegionRefine: refined crops contain non-finite values"
-                                            )
-                                        if chunk_refined_np.shape[1:3] != assembled_np.shape[1:3]:
-                                            import torch.nn.functional as f_nn  # noqa: PLC0415
+                    else:
+                        # Layer C (world<=1) OR Layer B (M==1 or StageSplit / UlyssesSp)
+                        exec_model = work_model
+                        exec_vae = vae
+                        exec_adapter = adapter
+                        exec_did = exec_did0
 
-                                            tgt_h, tgt_w = int(assembled_np.shape[1]), int(assembled_np.shape[2])
-                                            ref_nchw = (
-                                                torch.from_numpy(chunk_refined_np)
-                                                .permute(0, 3, 1, 2)
-                                                .contiguous()
-                                            )
-                                            resized_nhwc = (
-                                                f_nn.interpolate(
-                                                    ref_nchw,
-                                                    size=(tgt_h, tgt_w),
-                                                    mode="bilinear",
-                                                    align_corners=False,
-                                                )
-                                                .permute(0, 2, 3, 1)
-                                                .clamp(0.0, 1.0)
-                                            )
-                                            chunk_refined_np = np.ascontiguousarray(
-                                                resized_nhwc.numpy(), dtype=np.float32
-                                            )
-                                        del chunk_t, refined_t
+                        if rank0_shortcircuit and rank0_pinned_model is not None:
+                            exec_model = rank0_pinned_model
+                            exec_vae = _RankLocalVAEProxy(vae, rank=0, device_id=exec_did)
+                            exec_adapter = select_refine_adapter(exec_model, exec_vae, n_frames)
 
-                                    if chunk_idx == 0:
-                                        assembled_np[cw_s:cw_e] = chunk_refined_np
-                                    else:
-                                        ov = prev_e - cw_s
-                                        if ov > 0:
-                                            k_idx = np.arange(ov, dtype=np.float32)
-                                            w_cos = (
-                                                0.5 * (1.0 - np.cos(math.pi * (k_idx + 0.5) / float(ov)))
-                                            ).reshape(ov, 1, 1, 1)
-                                            assembled_np[cw_s:prev_e] = (
-                                                (1.0 - w_cos) * assembled_np[cw_s:prev_e]
-                                                + w_cos * chunk_refined_np[:ov]
-                                            )
-                                            if cw_e > prev_e:
-                                                assembled_np[prev_e:cw_e] = chunk_refined_np[ov:]
-                                        else:
-                                            assembled_np[cw_s:cw_e] = chunk_refined_np
-                                    prev_e = cw_e
-
-                                if span_len >= 2:
-                                    assembled_np = _apply_low_freq_lighting_lock(assembled_np, src_crops_np, span_rects)
-
-                                if span_max_face_px < 80.0 and bool(np.any(frame_ran_diff)):
-                                    if bool(np.all(frame_ran_diff)):
-                                        assembled_np = _apply_mild_unsharp_3x3(assembled_np, strength=0.15)
-                                    else:
-                                        assembled_np[frame_ran_diff] = _apply_mild_unsharp_3x3(
-                                            assembled_np[frame_ran_diff], strength=0.15
-                                        )
-
-                                if adaptive_denoise:
-                                    if deshine_f == 0.0:
-                                        m_blend_1d = _smoothstep(
-                                            span_alpha, ADAPTIVE_SKIP_ALPHA, ADAPTIVE_STITCH_RAMP_TOP
-                                        ).astype(np.float32, copy=False)
-                                        m_blend_1d[~frame_ran_diff] = 0.0
-                                        blended_np = np.ascontiguousarray(assembled_np, dtype=np.float32)
-                                        stitch_weights = np.ascontiguousarray(span_weights * m_blend_1d, dtype=np.float32)
-                                    else:
-                                        m_blend = _smoothstep(span_alpha, 0.0, ADAPTIVE_STITCH_RAMP_TOP).reshape(
-                                            span_len, 1, 1, 1
-                                        )
-                                        blended_np = np.ascontiguousarray(
-                                            np.clip((1.0 - m_blend) * src_crops_np + m_blend * assembled_np, 0.0, 1.0),
-                                            dtype=np.float32,
-                                        )
-                                        stitch_weights = span_weights
-                                else:
-                                    blended_np = np.ascontiguousarray(assembled_np, dtype=np.float32)
-                                    stitch_weights = span_weights
-
-                                span_sf_head = sf_head if span_s == 0 else 0
-                                span_sf_tail = sf_tail if span_e == seg_len else 0
-                                _call_native_stitch_inplace(
-                                    native,
-                                    _ensure_out_buf()[s + span_s : s + span_e],
-                                    blended_np,
-                                    span_boxes,
-                                    span_rects,
-                                    stitch_weights,
-                                    span_rolls,
-                                    mask_mode=mask_mode,
-                                    color_match=cmatch_f,
-                                    de_shine=deshine_f,
-                                    seam_fade_head=span_sf_head,
-                                    seam_fade_tail=span_sf_tail,
-                                )
-                                modified = True
-                                del src_crops_np, assembled_np, blended_np
+                        for wi in work_items:
+                            completed_results[wi["order_key"]] = _execute_span_inference(
+                                work_item=wi,
+                                work_model=exec_model,
+                                vae=exec_vae,
+                                adapter=exec_adapter,
+                                positive=positive,
+                                negative=negative,
+                                native=native,
+                                use_v2_native=use_v2_native,
+                                steps_i=steps_i,
+                                denoise_f=denoise_f,
+                                cfg_f=cfg_f,
+                                adaptive_denoise=adaptive_denoise,
+                                deshine_f=deshine_f,
+                                r_s_vae=r_s_vae,
+                                chunk_i=chunk_i,
+                                overlap_i=overlap_i,
+                                chunk_spec=chunk_spec,
+                                free_vram_bytes=free_vram_bytes,
+                                flow_lock_env=flow_lock_env,
+                                exec_device_id=exec_did,
+                                anchor_lat_cache=anchor_lat_cache,
+                            )
                             if free_vram_bytes is not None and int(free_vram_bytes) < 16 * 1024**3:
                                 _soft_empty_comfy_cache()
+
+                    # 3) Stitch all completed spans strictly in canonical (seg, track, sub_span) order
+                    #    preserving pre_span_out before left stitch so cross-span cosine blend never loses prior tracks!
+                    zoom_overlap_state = {}
+                    for wi in sorted(work_items, key=lambda x: x["order_key"]):
+                        res = completed_results[wi["order_key"]]
+                        s = wi["seg_start"]
+                        seg_len = wi["seg_len"]
+                        span_s, span_e = wi["span"]
+                        span_sf_head = wi["sf_head"] if span_s == 0 else 0
+                        span_sf_tail = wi["sf_tail"] if span_e == seg_len else 0
+                        out_slice = _ensure_out_buf()[s + span_s : s + span_e]
+                        zgid = wi["zoom_gid"]
+                        role = wi["role"]
+                        ov_s = wi["ov_start"]
+                        ov_l = wi["ov_len"]
+
+                        if zgid is not None and role == "left" and ov_s is not None and ov_l > 0:
+                            full_buf = _ensure_out_buf()
+                            pre_span_out = _copy_buf(full_buf[s + ov_s : s + ov_s + ov_l])
+                            _call_native_stitch_inplace(
+                                native,
+                                out_slice,
+                                res["blended_np"],
+                                res["span_boxes"],
+                                res["span_rects"],
+                                res["stitch_weights"],
+                                res["span_rolls"],
+                                mask_mode=mask_mode,
+                                color_match=cmatch_f,
+                                de_shine=deshine_f,
+                                seam_fade_head=span_sf_head,
+                                seam_fade_tail=span_sf_tail,
+                                kpts_norm=res["span_kpts"],
+                                use_v2=use_v2_native,
+                            )
+                            out_left = _copy_buf(full_buf[s + ov_s : s + ov_s + ov_l])
+                            zoom_overlap_state[zgid] = (pre_span_out, out_left, ov_s, ov_l, s)
+                        elif zgid is not None and role == "right" and zgid in zoom_overlap_state:
+                            pre_span_out, out_left, prev_ov_s, prev_ov_l, prev_s = zoom_overlap_state.pop(zgid)
+                            full_buf = _ensure_out_buf()
+                            # Restore pre-left snapshot (keeps prior tracks 0..t-1 intact, zero left outer halo!).
+                            full_buf[prev_s + prev_ov_s : prev_s + prev_ov_s + prev_ov_l] = pre_span_out
+                            _call_native_stitch_inplace(
+                                native,
+                                out_slice,
+                                res["blended_np"],
+                                res["span_boxes"],
+                                res["span_rects"],
+                                res["stitch_weights"],
+                                res["span_rolls"],
+                                mask_mode=mask_mode,
+                                color_match=cmatch_f,
+                                de_shine=deshine_f,
+                                seam_fade_head=span_sf_head,
+                                seam_fade_tail=span_sf_tail,
+                                kpts_norm=res["span_kpts"],
+                                use_v2=use_v2_native,
+                            )
+                            out_right = full_buf[prev_s + prev_ov_s : prev_s + prev_ov_s + prev_ov_l]
+                            for idx_ov in range(prev_ov_l):
+                                w_cos = 0.5 * (1.0 - math.cos(math.pi * float(idx_ov + 1) / float(prev_ov_l + 1)))
+                                full_buf[prev_s + prev_ov_s + idx_ov] = (
+                                    (1.0 - w_cos) * out_left[idx_ov] + w_cos * out_right[idx_ov]
+                                )
+                        else:
+                            _call_native_stitch_inplace(
+                                native,
+                                out_slice,
+                                res["blended_np"],
+                                res["span_boxes"],
+                                res["span_rects"],
+                                res["stitch_weights"],
+                                res["span_rolls"],
+                                mask_mode=mask_mode,
+                                color_match=cmatch_f,
+                                de_shine=deshine_f,
+                                seam_fade_head=span_sf_head,
+                                seam_fade_tail=span_sf_tail,
+                                kpts_norm=res["span_kpts"],
+                                use_v2=use_v2_native,
+                            )
+                        modified = True
             finally:
                 anchor_lat_cache.clear()
                 if hasattr(adapter, "_anchor_lat_cache"):
@@ -3361,18 +5838,36 @@ class QuantFuncRegionRefine:
                 seg_len = e - s
                 sf_head, sf_tail = _compute_segment_seam_fade(seg)
                 seg_src = src_rgb_f32[s:e]
+                seg_src_cuda = (
+                    src_cuda_f32[s:e]
+                    if (src_cuda_f32 is not None and _cached_dev_flags_support(native) is not False)
+                    else None
+                )
+                seg_kpts = seg.get("kpts_norm")
                 for t_idx in range(seg["num_tracks"]):
                     t_rolls = seg["roll_angles"][t_idx] if seg["roll_angles"] is not None else None
+                    t_kpts = seg_kpts[t_idx] if seg_kpts is not None else None
+                    deshine_src = (
+                        seg_src_cuda
+                        if (seg_src_cuda is not None and _cached_dev_flags_support(native) is not False)
+                        else seg_src
+                    )
                     crops_np = _call_native_crop(
                         native,
-                        seg_src,
+                        deshine_src,
                         seg["crop_boxes"][t_idx],
                         t_rolls,
                         canvas_h=canvas_h,
                         canvas_w=canvas_w,
                         pad_to_frames=0,
+                        use_v2=use_v2_native,
+                        out_to_dev=_is_cuda_tensor(deshine_src),
                     )
-                    refined_np = np.ascontiguousarray(crops_np[:seg_len], dtype=np.float32)
+                    refined_np = (
+                        crops_np[:seg_len]
+                        if _is_cuda_tensor(crops_np)
+                        else np.ascontiguousarray(crops_np[:seg_len], dtype=np.float32)
+                    )
                     _call_native_stitch_inplace(
                         native,
                         _ensure_out_buf()[s:e],
@@ -3386,13 +5881,18 @@ class QuantFuncRegionRefine:
                         de_shine=deshine_f,
                         seam_fade_head=sf_head,
                         seam_fade_tail=sf_tail,
+                        kpts_norm=t_kpts,
+                        use_v2=use_v2_native,
                     )
                     modified = True
 
         if not modified or out_buf_f32 is None:
             return (images,)
 
-        out_rgb = torch.from_numpy(out_buf_f32).to(device=orig_device, dtype=orig_dtype)
+        if isinstance(out_buf_f32, torch.Tensor):
+            out_rgb = out_buf_f32.to(device=orig_device, dtype=orig_dtype)
+        else:
+            out_rgb = torch.from_numpy(out_buf_f32).to(device=orig_device, dtype=orig_dtype)
         if channels == 4:
             out_img = torch.cat([out_rgb, images[..., 3:4].clone()], dim=-1)
         else:

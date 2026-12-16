@@ -193,7 +193,7 @@ _comfy_stub = SimpleNamespace(
 _mixin_namespace = {
     "ctypes": ctypes, "json": json, "math": math, "os": os, "torch": torch, "weakref": weakref,
     "ContextVar": ContextVar, "NamedTuple": __import__("typing").NamedTuple,
-    "time": SimpleNamespace(sleep=lambda _seconds: None),
+    "time": SimpleNamespace(sleep=lambda _seconds: None, monotonic=lambda: 0.0),
     "comfy": _comfy_stub, "qfe": qfe, "qf_sol": qf_sol,
     "_CAT_KEEP_DEFAULT": 0.80,
     "_QF_RUN_ID": ContextVar("quantfunc_run_id", default=None),
@@ -453,7 +453,7 @@ _h3_namespace = {
     "ctypes": ctypes,
     "json": json,
     "math": math,
-    "time": SimpleNamespace(sleep=lambda _seconds: None),
+    "time": SimpleNamespace(sleep=lambda _seconds: None, monotonic=lambda: 0.0),
     "torch": torch,
     "comfy": _comfy_stub,
     "qfe": qfe,
@@ -483,7 +483,7 @@ except ImportError:
 _h3_namespace["_h3_nodes"] = lambda: _H3_NODES
 _h3_namespace["_H3_PATCH"] = (1, 2, 2)
 _h3_namespace["_H3_PAYLOAD_COND_CACHE"] = {}
-for _h3_fn in ("_h3_frames_from_latent_t", "_validate_audio_cond_noise_aug",
+for _h3_fn in ("_h3_frames_from_latent_t", "_validate_cond_noise_aug", "_validate_audio_cond_noise_aug",
                "_payload_has_audio_refs", "_payload_sigs",
                "_h3_payload_numel", "_make_h3_payload_cond"):
     _h3_namespace[_h3_fn] = _module_function(H3_SOURCE, _h3_fn, _h3_namespace)
@@ -1282,9 +1282,14 @@ class H3TwoStageContract(unittest.TestCase):
             self.assertEqual(_h3_namespace["_make_h3_payload_cond"]({}).size(), [1])
             self.assertEqual(_h3_namespace["_make_h3_payload_cond"]({"text_token_tags": torch.zeros(1)}).size(), [1])
 
-        # 6. F2d mutation arms: (a) dropping bool rejection in _validate_audio_cond_noise_aug; (b) dropping old-engine aug!=1.0 guard
+        # 6. F2d mutation arms: (a) dropping bool rejection in _validate_cond_noise_aug; (b) dropping old-engine aug!=1.0 guard
+        h3_body = ast.parse(H3_SOURCE).body
         val_ast = next(
-            n for n in ast.parse(H3_SOURCE).body
+            n for n in h3_body
+            if isinstance(n, ast.FunctionDef) and n.name == "_validate_cond_noise_aug"
+        )
+        aud_val_ast = next(
+            n for n in h3_body
             if isinstance(n, ast.FunctionDef) and n.name == "_validate_audio_cond_noise_aug"
         )
         mut_val = copy.deepcopy(val_ast)
@@ -1295,7 +1300,7 @@ class H3TwoStageContract(unittest.TestCase):
         ]
         self.assertLess(len(mut_val.body), orig_vlen)
         ns_mv = {"torch": torch, "math": math}
-        exec(compile(ast.Module(body=[mut_val], type_ignores=[]), "mut_f2d_bool", "exec"), ns_mv)
+        exec(compile(ast.Module(body=[mut_val, copy.deepcopy(aud_val_ast)], type_ignores=[]), "mut_f2d_bool", "exec"), ns_mv)
         with self.assertRaises(RuntimeError):
             _h3_namespace["_validate_audio_cond_noise_aug"](True)
         # Under mutation, True silently coerces to 1.0 instead of raising RuntimeError!

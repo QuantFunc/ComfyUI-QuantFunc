@@ -1,0 +1,52 @@
+{
+  "family": "seedvr2",
+  "display": "SeedVR2 (3B / 7B Video & Image Upscaler)",
+  "notes": "SeedVR2 one-step video and image diffusion upscaler (3B and 7B variants) with causal 3D VAE and full-frame color matching. Supports video frames with lossless audio passthrough as well as RGBA single images.",
+  "require_header_check": true,
+  "required_tensor_hints": [
+    "vid_in.proj",
+    "txt_in",
+    "vid_out.proj"
+  ],
+  "file_hints": {
+    "transformer1": [
+      "*seedvr2*3b*",
+      "*seedvr2*7b*",
+      "*seedvr2*ema*",
+      "*seedvr2*sharp*"
+    ]
+  },
+  "exclude_file_hints": [
+    "*vae*",
+    "*lora*"
+  ],
+  "vsr_config": {
+    "align_multiple": 16,
+    "spatial_scale": 8,
+    "temporal_scale": 4,
+    "latent_channels": 16,
+    "cond_channels": 17,
+    "txt_in_dim": 5120,
+    "vae_arch": "seedvr2_causal3d",
+    "vae_scaling_factor": 0.9152,
+    "default_sigma": 1.0,
+    "default_tile_h": 1024,
+    "default_tile_w": 1024,
+    "default_overlap": 64,
+    "vae_tile_size": 512,
+    "vae_overlap": 64,
+    "low_vram_budget_mb": 4900,
+    "default_vram_budget_mb": 0,
+    "bytes_per_out_px": 128,
+    "default_color_mode": "lab",
+    "default_fidelity_blend": 0.85,
+    "default_luminance_weight": 0.8,
+    "default_wavelet_levels": 5,
+    "min_video_frames": 5,
+    "frame_stride": 4,
+    "base_frames": 1,
+    "max_tile_index": 4096,
+    "max_resolution": 16384,
+    "min_resolution": 64
+  }
+}

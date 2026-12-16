@@ -1,0 +1,324 @@
+{
+  "id": "qf-pssr-video-upscale-v1",
+  "revision": 0,
+  "last_node_id": 7,
+  "last_link_id": 8,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [40, 40],
+      "size": [500, 700],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {},
+      "widgets_values": [
+        "### QuantFunc PSSR Video & Image Upscaler (Fast / Quality Dual-Mode)\n\n#### Usage (English)\n1. Select your PSSR Base 30-layer checkpoint (`base_model`), optional Draft 10-layer checkpoint (`draft_model`, or `none` for fast mode), Wan 2.1 causal video VAE (`vae_name`), and `empty_prompt_context.safetensors` (`empty_context_file`, or `auto`) in **QuantFunc PSSR Loader**.\n2. Choose `mode` in **QuantFunc PSSR Video Upscale**:\n   - `fast (base_only)`: single-pass Base inference for maximum speed (set `detail_restore = 0.0`).\n   - `quality (base+draft refine)`: Base + 3 Draft refinement passes (requires a Draft checkpoint in the loader) with optional `detail_restore` and `temporal_affine` color matching.\n3. Connect video frames via `LoadVideo` -> `GetVideoComponents` (or RGBA/RGB images via `LoadImage`); audio passes through losslessly.\n4. Optionally wire **QuantFunc Multi-GPU Config** into `parallel_config` to distribute spatial tiles across multiple matched GPUs.\n\n---\n\n#### 用法说明（中文）\n1. 在 **QuantFunc PSSR Loader** 中选择 PSSR Base 30 层权重（`base_model`）、可选 Draft 10 层精修权重（`draft_model`，Fast 模式可选 `none`）、Wan 2.1 视频 VAE（`vae_name`）以及空提示词上下文 `empty_prompt_context.safetensors`（`empty_context_file`，默认 `auto` 自动定位，也可连入外部 UMT5 `CONDITIONING`）。\n2. 在 **QuantFunc PSSR Video Upscale** 中选择工作模式 `mode`：\n   - `fast (base_only)`：单步 Base 极速超分（需保持 `detail_restore = 0.0`）。\n   - `quality (base+draft refine)`：Base + Draft 3 步迭代细节精修（需在加载器中挂载 Draft 权重），支持开启 `detail_restore` 与 `temporal_affine` 时序色彩稳定。\n3. 通过 `LoadVideo` -> `GetVideoComponents` 接入视频，或直接接入单张 RGBA 图像；原始音轨将无损透传输出。\n4. 多卡环境可将 **QuantFunc Multi-GPU Config** 纯连线接入 `parallel_config` 端口，实现多卡分块并行。"
+      ],
+      "widgets_values_named": {
+        "text": "### QuantFunc PSSR Video & Image Upscaler (Fast / Quality Dual-Mode)\n\n#### Usage (English)\n1. Select your PSSR Base 30-layer checkpoint (`base_model`), optional Draft 10-layer checkpoint (`draft_model`, or `none` for fast mode), Wan 2.1 causal video VAE (`vae_name`), and `empty_prompt_context.safetensors` (`empty_context_file`, or `auto`) in **QuantFunc PSSR Loader**.\n2. Choose `mode` in **QuantFunc PSSR Video Upscale**:\n   - `fast (base_only)`: single-pass Base inference for maximum speed (set `detail_restore = 0.0`).\n   - `quality (base+draft refine)`: Base + 3 Draft refinement passes (requires a Draft checkpoint in the loader) with optional `detail_restore` and `temporal_affine` color matching.\n3. Connect video frames via `LoadVideo` -> `GetVideoComponents` (or RGBA/RGB images via `LoadImage`); audio passes through losslessly.\n4. Optionally wire **QuantFunc Multi-GPU Config** into `parallel_config` to distribute spatial tiles across multiple matched GPUs.\n\n---\n\n#### 用法说明（中文）\n1. 在 **QuantFunc PSSR Loader** 中选择 PSSR Base 30 层权重（`base_model`）、可选 Draft 10 层精修权重（`draft_model`，Fast 模式可选 `none`）、Wan 2.1 视频 VAE（`vae_name`）以及空提示词上下文 `empty_prompt_context.safetensors`（`empty_context_file`，默认 `auto` 自动定位，也可连入外部 UMT5 `CONDITIONING`）。\n2. 在 **QuantFunc PSSR Video Upscale** 中选择工作模式 `mode`：\n   - `fast (base_only)`：单步 Base 极速超分（需保持 `detail_restore = 0.0`）。\n   - `quality (base+draft refine)`：Base + Draft 3 步迭代细节精修（需在加载器中挂载 Draft 权重），支持开启 `detail_restore` 与 `temporal_affine` 时序色彩稳定。\n3. 通过 `LoadVideo` -> `GetVideoComponents` 接入视频，或直接接入单张 RGBA 图像；原始音轨将无损透传输出。\n4. 多卡环境可将 **QuantFunc Multi-GPU Config** 纯连线接入 `parallel_config` 端口，实现多卡分块并行。"
+      }
+    },
+    {
+      "id": 2,
+      "type": "LoadVideo",
+      "pos": [580, 40],
+      "size": [320, 320],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [1],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadVideo"
+      },
+      "widgets_values": [
+        "example_input.mp4",
+        "image"
+      ],
+      "widgets_values_named": {
+        "file": "example_input.mp4",
+        "upload": "image"
+      }
+    },
+    {
+      "id": 3,
+      "type": "GetVideoComponents",
+      "pos": [580, 400],
+      "size": [280, 120],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 1
+        }
+      ],
+      "outputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "links": [2],
+          "slot_index": 0
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "links": [3],
+          "slot_index": 1
+        },
+        {
+          "name": "fps",
+          "type": "FLOAT",
+          "links": [4],
+          "slot_index": 2
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "GetVideoComponents"
+      }
+    },
+    {
+      "id": 4,
+      "type": "QuantFuncPSSRLoader",
+      "pos": [580, 560],
+      "size": [420, 290],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "parallel_config",
+          "shape": 7,
+          "type": "QF_PARALLEL_CONFIG",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "pssr_pipe",
+          "type": "PSSR_PIPELINE",
+          "links": [5],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "QuantFuncPSSRLoader"
+      },
+      "widgets_values": [
+        "pssr_base_30l_bf16.safetensors",
+        "none",
+        "Wan2.1_VAE.safetensors",
+        "auto",
+        "auto",
+        "auto",
+        0,
+        false
+      ],
+      "widgets_values_named": {
+        "base_model": "pssr_base_30l_bf16.safetensors",
+        "draft_model": "none",
+        "vae_name": "Wan2.1_VAE.safetensors",
+        "empty_context_file": "auto",
+        "offload_mode": "auto",
+        "attention_backend": "auto",
+        "vram_budget_mb": 0,
+        "pinned_memory": false
+      }
+    },
+    {
+      "id": 5,
+      "type": "QuantFuncPSSRUpscale",
+      "pos": [1060, 240],
+      "size": [420, 420],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "pssr_pipe",
+          "type": "PSSR_PIPELINE",
+          "link": 5
+        },
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 2
+        },
+        {
+          "name": "conditioning",
+          "shape": 7,
+          "type": "CONDITIONING",
+          "link": null
+        },
+        {
+          "name": "audio",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": 3
+        },
+        {
+          "name": "parallel_config",
+          "shape": 7,
+          "type": "QF_PARALLEL_CONFIG",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "links": [6],
+          "slot_index": 0
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "links": [7],
+          "slot_index": 1
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "QuantFuncPSSRUpscale"
+      },
+      "widgets_values": [
+        "fast (base_only)",
+        2.0,
+        "auto_from_scale",
+        0,
+        0,
+        1024,
+        64,
+        33,
+        16,
+        "temporal_affine",
+        0.0,
+        0.3,
+        true
+      ],
+      "widgets_values_named": {
+        "mode": "fast (base_only)",
+        "scale": 2.0,
+        "target_preset": "auto_from_scale",
+        "target_width": 0,
+        "target_height": 0,
+        "tile_size": 1024,
+        "tile_overlap": 64,
+        "window_frames": 33,
+        "window_overlap": 16,
+        "color_match": "temporal_affine",
+        "detail_restore": 0.0,
+        "static_stabilize": 0.3,
+        "single_pass_decode": true
+      }
+    },
+    {
+      "id": 6,
+      "type": "CreateVideo",
+      "pos": [1540, 240],
+      "size": [280, 140],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 6
+        },
+        {
+          "name": "fps",
+          "type": "FLOAT",
+          "widget": {
+            "name": "fps"
+          },
+          "link": 4
+        },
+        {
+          "name": "audio",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": 7
+        }
+      ],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [8],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CreateVideo"
+      },
+      "widgets_values": [
+        24
+      ],
+      "widgets_values_named": {
+        "fps": 24
+      }
+    },
+    {
+      "id": 7,
+      "type": "SaveVideo",
+      "pos": [1880, 240],
+      "size": [360, 420],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 8
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveVideo"
+      },
+      "widgets_values": [
+        "video/QuantFunc_PSSR_VideoUpscale",
+        "auto",
+        "auto"
+      ],
+      "widgets_values_named": {
+        "filename_prefix": "video/QuantFunc_PSSR_VideoUpscale",
+        "format": "auto",
+        "codec": "auto"
+      }
+    }
+  ],
+  "links": [
+    [1, 2, 0, 3, 0, "VIDEO"],
+    [2, 3, 0, 5, 1, "IMAGE"],
+    [3, 3, 1, 5, 3, "AUDIO"],
+    [4, 3, 2, 6, 1, "FLOAT"],
+    [5, 4, 0, 5, 0, "PSSR_PIPELINE"],
+    [6, 5, 0, 6, 0, "IMAGE"],
+    [7, 5, 1, 6, 2, "AUDIO"],
+    [8, 6, 0, 7, 0, "VIDEO"]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.85,
+      "offset": [0, 0]
+    }
+  },
+  "version": 0.4
+}

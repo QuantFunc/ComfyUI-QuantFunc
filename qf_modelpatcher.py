@@ -40,6 +40,32 @@ _QF_RUN_ID = ContextVar("quantfunc_run_id", default=None)
 _QF_ENGINE_CACHE_ACQUISITION = ContextVar("quantfunc_engine_cache_acquisition", default=None)
 LOADER_SIG = ContextVar("quantfunc_loader_sig", default=None)
 LOADER_API_KEY = ContextVar("quantfunc_loader_api_key", default=None)
+LOADER_PARALLEL_CONFIG = ContextVar("quantfunc_loader_parallel_config", default=None)
+
+
+def _resolve_parallel_for_build(parallel_config, create_extra):
+    """Normalize parallel_config and merge non-empty engine 'parallel' spec into create_cfg."""
+    if parallel_config is None:
+        return None, create_extra
+    from . import qf_multigpu as _qfmg  # noqa: PLC0415
+
+    ver_fn = getattr(qfe, "_detect_engine_version", None)
+    lib = getattr(qfe, "_LIB", None)
+    eng_ver = ver_fn(lib) if (lib is not None and callable(ver_fn)) else None
+    _, default_dev_id = current_torch_device()
+    primary_dev, merged = _qfmg.inject_parallel_into_create_config(
+        create_extra,
+        parallel_config,
+        role="transformer",
+        engine_version=eng_ver,
+        default_device_id=default_dev_id,
+    )
+    has_devs = isinstance(parallel_config, dict) and bool(parallel_config.get("devices"))
+    has_explicit_primary = (
+        isinstance(parallel_config, dict)
+        and parallel_config.get("primary_device") is not None
+    )
+    return (primary_dev if (has_devs or has_explicit_primary or "parallel" in merged) else None), merged
 
 # Symbolic kNoCtxKey: 0 disables engine step caches safely when ComfyUI provides no uuid.
 _KNO_CTX_KEY = 0
@@ -476,6 +502,7 @@ class QFSessionModelMixin:
     _ENGINE_IGNORED_COND_KEYS = ()
     _TAG = ""
     _REFUSED_HINT = ""
+    _qf_supports_rank_local = True
 
     def _init_session_state(self, engine, *, arm_concat_channels=None):
         self.diffusion_model = _QFStub()
@@ -494,7 +521,85 @@ class QFSessionModelMixin:
         self._sched_cache_key = None
         self._sched_cache_vals = None
         self._sched_src_ref = None
+        self._qf_rank_pin = None
+        self._qf_target_device_id = None
+        self._qf_parallel_cfg = None
+        self._qf_refine_step_pct = None
+        self._qf_refine_algo = None
+        self._qf_refine_step_anchor = None
+        self._qf_sess_t0 = None
         self._reset_run_cond_state()
+
+    def set_parallel_config(self, parallel_config):
+        """Attach normalized QF_PARALLEL_CONFIG dictionary (pure-wire socket or None)."""
+        if parallel_config is None:
+            self._qf_parallel_cfg = None
+            return
+        if not isinstance(parallel_config, dict):
+            raise TypeError(f"parallel_config must be a dict or None, got {type(parallel_config).__name__}")
+        self._qf_parallel_cfg = dict(parallel_config)
+
+    def _parallel_devices(self):
+        cfg = getattr(self, "_qf_parallel_cfg", None)
+        if not isinstance(cfg, dict):
+            return []
+        devs = cfg.get("devices") or []
+        return [int(d) for d in devs if isinstance(d, int) and not isinstance(d, bool)]
+
+    def _parallel_strategy(self):
+        cfg = getattr(self, "_qf_parallel_cfg", None)
+        if not isinstance(cfg, dict):
+            return ""
+        return str(cfg.get("strategy") or "").strip().lower()
+
+    def _can_cfg_parallel_b2(self, batch, sig_vals, *, symmetric=True):
+        """True only for symmetric B=2 CfgParallel/HybridCfgSp; asymmetric branches fall back to B=1."""
+        if batch != 2 or not symmetric:
+            return False
+        if self._parallel_strategy() not in ("cfg_parallel", "hybrid_cfg_sp"):
+            return False
+        if len(self._parallel_devices()) < 2:
+            return False
+        return len(sig_vals) < 2 or abs(float(sig_vals[0]) - float(sig_vals[1])) <= 1e-6
+
+    def set_refine_options(self, refine_step_pct=None, refine_algo=None, refine_step_anchor=None):
+        """Configure step-level precision refine options (seq=92)."""
+        norm = qfe.normalize_refine_options(
+            {
+                "refine_step_pct": refine_step_pct,
+                "refine_algo": refine_algo,
+                "refine_step_anchor": refine_step_anchor,
+            }
+        )
+        self._qf_refine_step_pct = norm.get("refine_step_pct")
+        self._qf_refine_algo = norm.get("refine_algo")
+        self._qf_refine_step_anchor = norm.get("refine_step_anchor")
+
+    def _effective_refine_opts(self):
+        pct = getattr(self, "_qf_refine_step_pct", None)
+        algo = getattr(self, "_qf_refine_algo", None)
+        anc = getattr(self, "_qf_refine_step_anchor", None)
+        if pct is None:
+            raw_pct = os.environ.get("QF_REFINE_STEP_PCT", "").strip()
+            if raw_pct:
+                pct = float(raw_pct)
+        if algo is None:
+            raw_algo = os.environ.get("QF_REFINE_ALGO", "").strip()
+            if raw_algo:
+                algo = raw_algo
+        if anc is None:
+            raw_anc = os.environ.get("QF_REFINE_STEP_ANCHOR", "").strip()
+            if raw_anc:
+                anc = raw_anc
+        if pct is None and algo is None and anc is None:
+            return {}
+        return qfe.normalize_refine_options(
+            {
+                "refine_step_pct": pct,
+                "refine_algo": algo,
+                "refine_step_anchor": anc,
+            }
+        )
 
     def _clear_schedule_cache(self):
         d = vars(self)
@@ -635,6 +740,10 @@ class QFSessionModelMixin:
         return tuple(kept)
 
     def _resolve_stage_cuda_device(self):
+        target_did = getattr(self, "_qf_target_device_id", None)
+        if isinstance(target_did, int) and not isinstance(target_did, bool) and target_did >= 0:
+            if torch.cuda.is_available():
+                return torch.device("cuda", target_did)
         dev = getattr(self, "device", None)
         if getattr(dev, "type", None) == "cuda":
             return dev
@@ -752,6 +861,9 @@ class QFSessionModelMixin:
         bpx.max_context_dims = (ctypes.c_int32 * 3)(*(int(v) for v in max_context_dims))
         self._max_ctx_seq = 0
         bpx.cond_dtype = cond_dtype
+        validate_sess_fn = getattr(qfe, "validate_session_options", None)
+        if callable(validate_sess_fn):
+            opts = validate_sess_fn(opts)
         bpx._opts = json.dumps(opts).encode("utf-8")
         bpx.options_json = bpx._opts
         session = ctypes.c_void_p()
@@ -785,18 +897,31 @@ class QFSessionModelMixin:
             sync_fn = getattr(qfe, "_sync_host_reserved_vram_env", None)
             if callable(sync_fn):
                 sync_fn()
+            auth_code = getattr(qfe, "QF_ERR_AUTH", None)
             st = lib.qf_xfm_session_begin(self._qf.xfm, ctypes.byref(bpx), ctypes.byref(session))
             if allow_busy_retry and st != qfe.QF_OK and (
+                    auth_code is None or st != auth_code) and (
                     st == qfe.QF_ERR_BUSY or "busy" in (qfe.last_err(lib) or "").lower()):
                 time.sleep(_BUSY_BEGIN_RETRY_S)
                 self._qf.end_session_if_open()
                 st = lib.qf_xfm_session_begin(self._qf.xfm, ctypes.byref(bpx), ctypes.byref(session))
             if st != qfe.QF_OK:
-                raise RuntimeError(f"qf_xfm_session_begin ({tag}) failed: {qfe.last_err(lib)}")
+                err = qfe.last_err(lib)
+                if auth_code is not None and st == auth_code:
+                    fmt_auth = getattr(qfe, "_format_license_auth_error", None)
+                    if callable(fmt_auth):
+                        key_hint = (
+                            f"bin/{getattr(qfe, '_BIN_SUBDIR', 'linux')}"
+                            f"/{getattr(qfe, '_KEYFILE_BASENAME', 'config.json')}"
+                        )
+                        auth_cls = getattr(qfe, "_AuthRuntimeError", RuntimeError)
+                        raise auth_cls(fmt_auth(err, key_hint, emit_event=True))
+                raise RuntimeError(f"qf_xfm_session_begin ({tag}) failed: {err}")
         finally:
             if _active_cm is not None:
                 _active_cm.__exit__(None, None, None)
         self._qf.current_session = session
+        self._qf_sess_t0 = time.monotonic()
         self._qf_pending_warm_bytes = 0
         self._qf_evicted_since_last_session = False
         if after_begin is not None:
@@ -810,9 +935,14 @@ class QFSessionModelMixin:
         try:
             if self._qf.current_session is not None:
                 try:
+                    t0 = getattr(self, "_qf_sess_t0", None)
+                    elapsed_suffix = ""
+                    if t0 is not None and os.environ.get("QF_TERMINAL_BENCH_HINT", "1").strip() != "0":
+                        elapsed_suffix = f" in {max(0.0, time.monotonic() - t0):.2f}s"
                     qfe.info(f"[qf_native] {tag} SESSION CLOSED after {self._step_i} sampler steps, "
-                             f"{self._sess_denoise} {step_fn_name} calls", flush=True)
+                             f"{self._sess_denoise} {step_fn_name} calls{elapsed_suffix}", flush=True)
                 finally:
+                    self._qf_sess_t0 = None
                     self._qf.end_session_if_open()
         finally:
             self._qf_pending_warm_bytes = 0
@@ -880,6 +1010,7 @@ class QFSessionModelMixin:
     _SESSION_DIALS = (
         "_step_cache", "_block_cache", "_attn_backend", "_sol_tau",
         "_sol_options", "_video_enhance", "_cond_select_options", "_loader_refs_speedup",
+        "_qf_parallel_cfg", "_qf_refine_step_pct", "_qf_refine_algo", "_qf_refine_step_anchor",
     )
 
     def _effective_cat_ratio(self, quality_enhance):
@@ -961,6 +1092,14 @@ class QFSessionModelMixin:
             o["step_cache_thresh"] = te
         if tf > 0.0:
             o["block_cache_thresh"] = tf
+        rpin = getattr(self, "_qf_rank_pin", None)
+        if rpin is not None:
+            o["parallel_rank_pin"] = int(rpin)
+        ref_fn = getattr(self, "_effective_refine_opts", None)
+        if callable(ref_fn):
+            ref_opts = ref_fn()
+            if ref_opts:
+                o.update(ref_opts)
         o.update(self.dial_opts())
         return o
 
@@ -1174,6 +1313,16 @@ class QFSessionModelMixin:
             clr = getattr(self, "_clear_schedule_cache", None)
             if callable(clr):
                 clr()
+            auth_code = getattr(qfe, "QF_ERR_AUTH", None)
+            if auth_code is not None and st == auth_code:
+                fmt_auth = getattr(qfe, "_format_license_auth_error", None)
+                if callable(fmt_auth):
+                    key_hint = (
+                        f"bin/{getattr(qfe, '_BIN_SUBDIR', 'linux')}"
+                        f"/{getattr(qfe, '_KEYFILE_BASENAME', 'config.json')}"
+                    )
+                    auth_cls = getattr(qfe, "_AuthRuntimeError", RuntimeError)
+                    raise auth_cls(fmt_auth(err, key_hint, emit_event=True))
             raise RuntimeError(f"{fail_prefix} failed: {err}")
 
     def _call_denoise_step_av(self, mp, fail_prefix):
@@ -1218,6 +1367,16 @@ class QFSessionModelMixin:
             clr = getattr(self, "_clear_schedule_cache", None)
             if callable(clr):
                 clr()
+            auth_code = getattr(qfe, "QF_ERR_AUTH", None)
+            if auth_code is not None and st == auth_code:
+                fmt_auth = getattr(qfe, "_format_license_auth_error", None)
+                if callable(fmt_auth):
+                    key_hint = (
+                        f"bin/{getattr(qfe, '_BIN_SUBDIR', 'linux')}"
+                        f"/{getattr(qfe, '_KEYFILE_BASENAME', 'config.json')}"
+                    )
+                    auth_cls = getattr(qfe, "_AuthRuntimeError", RuntimeError)
+                    raise auth_cls(fmt_auth(err, key_hint, emit_event=True))
             raise RuntimeError(f"{fail_prefix} failed: {err}")
 
     def build_step_params(self, xi, oi, ci, step_index, ctx_key, sig_i, dev):
@@ -1850,7 +2009,7 @@ def tag_lora_rebuild(patcher, lora_entries, rebuild):
 
 
 def family_build(deps, weights_path, create_extra, supported_model, unet_config, make_model, label,
-                 pinned_memory=False):
+                 pinned_memory=False, parallel_config=None):
     """Shared builder for all 13 model families: single transformer handle per weight recipe, unified in-place LoRA."""
     get_engine = deps["get_engine"]
     bind_pipeline_model = deps["bind_pipeline_model"]
@@ -1861,10 +2020,22 @@ def family_build(deps, weights_path, create_extra, supported_model, unet_config,
     retire_engine = deps.get("retire_engine")
     loader_sig = LOADER_SIG.get()
     api_key = LOADER_API_KEY.get()
+    par_cv = globals().get("LOADER_PARALLEL_CONFIG")
+    eff_par = parallel_config if parallel_config is not None else (par_cv.get() if par_cv is not None else None)
 
     def build(lora_entries):
-        create_cfg = dict(create_extra or {}, **({"pinned_memory": True} if pinned_memory else {})) or None
+        create_cfg_base = create_extra
+        par_fn = globals().get("_resolve_parallel_for_build")
+        par_dev_id = None
+        if par_fn is not None and eff_par is not None:
+            par_dev_id, create_cfg_base = par_fn(eff_par, create_extra)
+        create_cfg = dict(create_cfg_base or {}, **({"pinned_memory": True} if pinned_memory else {})) or None
         device, device_id = current_torch_device()
+        if par_dev_id is not None and int(par_dev_id) != int(device_id):
+            device_id = int(par_dev_id)
+            _torch = globals().get("torch")
+            if _torch is not None and _torch.cuda.is_available():
+                device = _torch.device("cuda", device_id)
         factory, register_model = make_engine_factory(
             lambda: get_engine(weights_path, create_cfg=create_cfg, device_id=device_id, api_key=api_key),
             bind_pipeline_model)
@@ -1875,18 +2046,30 @@ def family_build(deps, weights_path, create_extra, supported_model, unet_config,
         model_config = supported_model(dict(unet_config))
         ensure_model_config_attrs(model_config)
         budget_mb = int((create_cfg or {}).get("vram_budget_mb") or 0)
+        par_frag = None
+        if eff_par is not None:
+            try:
+                from . import qf_multigpu as _qfmg  # noqa: PLC0415
+            except Exception:  # noqa: BLE001
+                _qfmg = None
+            if _qfmg is not None and callable(getattr(_qfmg, "parallel_cache_key_fragment", None)):
+                par_frag = _qfmg.parallel_cache_key_fragment(eff_par, role="transformer")
         rk = (recipe_key_fn(weights_path, create_cfg=create_cfg, device_id=device_id)
               if callable(recipe_key_fn)
               else (weights_path, int(device_id),
                     globals()["json"].dumps(create_cfg or {}, sort_keys=True)
                     if "json" in globals()
-                    else repr(sorted((create_cfg or {}).items()))))
+                    else repr(sorted((create_cfg or {}).items())),
+                    par_frag))
         engine = QFLazyEngine(factory, api_key=api_key, read_auth=read_auth,
                               peek_cached=peek_fn, estimate_cold=est_fn,
                               vram_budget_bytes=max(0, budget_mb) << 20,
                               recipe_key=rk, retire=retire_engine)
         model = make_model(model_config, engine, device)
         model._qf_loader_sig = loader_sig
+        set_par_fn = getattr(model, "set_parallel_config", None)
+        if eff_par is not None and callable(set_par_fn):
+            set_par_fn(eff_par)
         register_model(model)
         patcher = QFModelPatcher(model, load_device=device, offload_device=comfy.model_management.unet_offload_device())
         qfe.info(label)
@@ -2189,14 +2372,37 @@ class QFModelPatcher(comfy.model_patcher.ModelPatcher):
 
         raw_needed = max(comfy_free_target, stage_need)
         needed = qfe.compute_stage_vram_target_bytes(raw_needed, total_vram, is_vae=False)
-        if needed <= 0:
+        par_devs = getattr(inner, "_parallel_devices", lambda: [])() if inner is not None else []
+        if needed <= 0 and len(par_devs) <= 1:
             return 0
-        return qfe.reclaim_comfy_vram_for_stage(
-            needed,
-            cuda_dev,
-            keep_patchers=tuple(keep_list),
-            force_full_evict_idle_non_kept=True,
-        )
+        freed = 0
+        if needed > 0:
+            freed = qfe.reclaim_comfy_vram_for_stage(
+                needed,
+                cuda_dev,
+                keep_patchers=tuple(keep_list),
+                force_full_evict_idle_non_kept=True,
+            )
+        if len(par_devs) > 1:
+            prim_idx = getattr(cuda_dev, "index", None)
+            sec_need = max(needed, int(stage_need or 0))
+            for dev_idx in par_devs:
+                if prim_idx is not None and int(dev_idx) == int(prim_idx):
+                    continue
+                try:
+                    sec_dev = torch.device("cuda", int(dev_idx))
+                    sec_total = qfe.cuda_total_vram_bytes(sec_dev)
+                    sec_target = qfe.compute_stage_vram_target_bytes(sec_need, sec_total, is_vae=False)
+                    if sec_target > 0:
+                        freed += qfe.reclaim_comfy_vram_for_stage(
+                            sec_target,
+                            sec_dev,
+                            keep_patchers=tuple(keep_list),
+                            force_full_evict_idle_non_kept=True,
+                        )
+                except Exception:  # noqa: BLE001
+                    pass
+        return freed
 
     @staticmethod
     def _prepare_sampling_evict(executor, *args, **kwargs):

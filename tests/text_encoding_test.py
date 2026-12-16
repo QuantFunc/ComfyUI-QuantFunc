@@ -814,7 +814,10 @@ def _child(job):
         out[f"family {fam}"] = _outcome(mod._family_preset, fam)
     for rel in job["keyfiles"]:
         os.environ[mod.qfe._ENV_KEYFILE_OVERRIDE] = os.path.join(job["root"], rel)
-        out[f"keyfile {rel}"] = _outcome(lambda: bool(mod._read_auth()[0]))   # the key itself never leaves the child
+        out[f"keyfile {rel}"] = _outcome(lambda: (not mod._read_auth()[0], mod._read_auth()[1]))
+    for path in job.get("synth_keyfiles", []):
+        os.environ[mod.qfe._ENV_KEYFILE_OVERRIDE] = path
+        out[f"synth-keyfile {os.path.basename(path)}"] = _outcome(lambda: bool(mod._read_auth()[0]))   # the key itself never leaves the child
     mod._CONFIGS_DIR = job["mal_configs"]
     for d in job["mal_presets"]:
         out[f"malformed-manifest {d}"] = _outcome(lambda n: mod._load_model_config(n)[1]["family"], d)
@@ -842,8 +845,9 @@ def _shipped(root):
         kf = os.path.join(root, "bin", plat, "config.default.json")
         if os.path.isfile(kf):
             with open(kf, encoding="utf-8") as f:
-                if json.load(f).get("api_key"):
-                    keyfiles.append(f"bin/{plat}/config.default.json")
+                if json.load(f).get("api_key", "") != "":
+                    raise AssertionError(f"{kf} must ship an empty default api_key")
+            keyfiles.append(f"bin/{plat}/config.default.json")
     return presets, families, keyfiles
 
 
@@ -955,10 +959,29 @@ def main():
     tmp = tempfile.mkdtemp(prefix="qf-textio-")
     try:
         mal_job, mal_expect = _malformed(tmp)
-        job = dict(root=_ROOT, presets=presets, families=sorted(set(families.values())), keyfiles=keyfiles, **mal_job)
+        synth_kf = os.path.join(tmp, "synth_utf8_config.json")
+        with open(synth_kf, "w", encoding="utf-8") as sfh:
+            json.dump(
+                {
+                    "server_url": "https://service.quantfunc.com",
+                    "api_key": "qf_" + "a" * 64,
+                    "_note": "\u7f16\u7801",
+                },
+                sfh,
+                ensure_ascii=False,
+            )
+        job = dict(
+            root=_ROOT,
+            presets=presets,
+            families=sorted(set(families.values())),
+            keyfiles=keyfiles,
+            synth_keyfiles=[synth_kf],
+            **mal_job,
+        )
         expect = {f"manifest {d}": ("ok", families[d]) for d in presets}
         expect.update({f"family {f}": ("ok", next(d for d in presets if families[d] == f)) for f in job["families"]})
-        expect.update({f"keyfile {k}": ("ok", True) for k in keyfiles})
+        expect.update({f"keyfile {k}": ("ok", [True, "https://service.quantfunc.com"]) for k in keyfiles})
+        expect[f"synth-keyfile {os.path.basename(synth_kf)}"] = ("ok", True)
         expect.update(mal_expect)
         modes, skipped = _modes(tmp)
         for label, flags, overrides, need in modes:

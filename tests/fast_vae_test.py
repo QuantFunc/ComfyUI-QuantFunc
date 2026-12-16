@@ -437,6 +437,19 @@ class _FakeV027VaeLib:
             self.last_error_text = "CA_VD_CLR: decode rejects RGB_NEG1_1"
             return qfe.QF_ERR_INVALID_ARG
         dec_opts = json.loads(p.options_json.decode("utf-8")) if p.options_json else None
+        spec = self.handles[hid]["spec"]
+        if dec_opts is not None and spec.family in ("ltx25_video_na", "ltx25_video_conv"):
+            allowed_ltx_keys = {
+                "parallel_rank_pin",
+                "seed",
+                "num_inference_steps",
+                "decode_timestep",
+                "decode_noise_scale",
+            }
+            bad_keys = sorted(k for k in dec_opts if k not in allowed_ltx_keys)
+            if bad_keys:
+                self.last_error_text = f"QF:LTX_OPT_UNK unknown key in ltx25 decode options_json: {bad_keys[0]}"
+                return qfe.QF_ERR_INVALID_ARG
         self.decode_records.append(
             {
                 "handle": hid,
@@ -628,7 +641,8 @@ def test_detect_all_supported_families_and_rejections(tmp_path):
     reject_cases = [
         ("fp8.safetensors", {"decoder.conv1.weight": ("F8_E4M3", [8, 16, 3, 3, 3])}, "VF_REJ_FP8"),
         ("aud.safetensors", {"pre_block.attn.zero_k_bias": ("F32", [8])}, "VF_REJ_AUD"),
-        ("ltx.safetensors", {"decoder.conv_in_x_t.weight": ("BF16", [8, 4])}, "VF_REJ_LTX"),
+        ("cogvideox.safetensors", {"decoder.conv_in.conv.weight": ("BF16", [8, 4])}, "VF_REJ_COG"),
+        ("aud_novoc.safetensors", {"audio_vae.decoder.conv_in.conv.weight": ("F32", [8, 4])}, "VF_REJ_AUD"),
         ("seedvr2.safetensors", {"decoder.up_blocks.2.upsamplers.0.upscale_conv.weight": ("F32", [4, 4, 3, 3])}, "VF_REJ_SEEDVR2"),
         ("svd.safetensors", {"decoder.mid.block_1.mix_factor": ("F32", [1])}, "VF_REJ_SVD"),
         ("hv64.safetensors", {"decoder.conv_in.weight": ("BF16", [8, 64, 3, 3])}, "VF_REJ_HUNYUAN"),
@@ -714,9 +728,10 @@ def test_loader_lifecycle_node_contract_and_m15(tmp_path):
     assert "QuantFuncFastVAELoader".startswith("QuantFunc") and "QuantFuncFastVAELoader".endswith("Loader")
 
     spec_in = qfv.QuantFuncFastVAE.INPUT_TYPES()
-    assert list(spec_in.keys()) == ["required"]
+    assert list(spec_in.keys()) == ["required", "optional"]
     assert list(spec_in["required"].keys()) == ["vae_name"]
-    assert "optional" not in spec_in
+    assert list(spec_in["optional"].keys()) == ["parallel_config"]
+    assert spec_in["optional"]["parallel_config"][0] == "QF_PARALLEL_CONFIG"
     for bucket in ("required", "optional", "hidden"):
         bucket_map = spec_in.get(bucket, {})
         for forbidden_key in ("api_key", "backend", "precision", "attention_mode"):
@@ -835,13 +850,16 @@ def test_native_decode_encode_rgba_and_m18_no_double_scale(tmp_path):
             assert rec["dims"][-1] == 4  # padded 3ch -> 4ch RGBA
             assert (rec["flags"] & qfv._capi_spec().enc_flag_apply_norm) == 0
 
-    # M18 mutation check: forcing APPLY_LATENT_DENORM on decode MUST fail the zero-double-scale check
+    # M18 mutation check: forcing APPLY_LATENT_DENORM unconditionally on decode MUST fail the zero-double-scale check
     src = Path(_PLUGIN_DIR, "qf_fast_vae.py").read_text(encoding="utf-8")
-    target_line = "        flags = 0\n        if z_in.device.type == \"cpu\":"
+    target_line = (
+        '        flags = spec_c.dec_flag_apply_denorm if self.family in ("ltx25_video_na", "ltx25_video_conv") else 0\n'
+        '        if z_in.device.type == "cpu":'
+    )
     assert target_line in src
     mut_src = src.replace(
         target_line,
-        "        flags = spec_c.dec_flag_apply_denorm\n        if z_in.device.type == \"cpu\":",
+        '        flags = spec_c.dec_flag_apply_denorm\n        if z_in.device.type == "cpu":',
         1,
     )
     mut_mod = types.ModuleType(f"{_PKG.__name__}.qf_fast_vae_m18")
@@ -1027,7 +1045,7 @@ def test_attention_mode_passthrough_validation_and_workflow_compat(tmp_path):
                 assert node.get("size", [0, 0])[1] == 58, (
                     f"{wf_path.name}: QuantFuncFastVAE single-dropdown height must be 58, got {node.get('size')!r}"
                 )
-    assert fast_vae_nodes_seen == 37
+    assert fast_vae_nodes_seen == 41
 
     # 3. Legacy 3-argument invocation defaults attention_mode to "auto" and forwards through create + decode
     lib = _FakeV027VaeLib(version=b"0.0.27", arch_code=89)
@@ -1376,6 +1394,122 @@ def test_h3_delegation_forwards_attention_mode_and_backend_without_env_mutation(
             attention_mode="sdpa",
             backend="native",
         )
+
+
+def test_ltx25_3vae_detection_and_parallel_rank_pin(tmp_path):
+    p_v_na = _write_safetensors(
+        tmp_path / "ltx25_video_na.safetensors",
+        {
+            "decoder.conv_in_x_t.weight": ("BF16", [8, 128, 3, 3]),
+            "decoder.conv_in.weight": ("BF16", [128, 128, 3, 3]),
+            "encoder.conv_in.weight": ("BF16", [128, 3, 3, 3]),
+        },
+    )
+    spec_na = qfv.detect_fast_vae_checkpoint(p_v_na)
+    assert (spec_na.family, spec_na.vae_arch, spec_na.latent_channels) == ("ltx25_video_na", "ltx25_video", 128)
+    assert (spec_na.spatial_downscale_ratio, spec_na.temporal_downscale_ratio) == (32, 8)
+    assert spec_na.has_encoder is True
+
+    p_v_conv = _write_safetensors(
+        tmp_path / "ltx25_video_conv.safetensors",
+        {
+            "decoder.up_blocks.0.res_blocks.0.conv1.conv.weight": ("BF16", [8, 8, 3, 3, 3]),
+            "decoder.conv_in.conv.weight": ("BF16", [128, 128, 3, 3, 3]),
+        },
+    )
+    spec_conv = qfv.detect_fast_vae_checkpoint(p_v_conv)
+    assert (spec_conv.family, spec_conv.vae_arch, spec_conv.spatial_downscale_ratio) == (
+        "ltx25_video_conv", "ltx25_video", 32
+    )
+
+    p_aud_base = _write_safetensors(
+        tmp_path / "ltx25_audio_24k.safetensors",
+        {
+            "audio_vae.decoder.conv_in.conv.weight": ("BF16", [64, 8, 3, 3]),
+            "vocoder.resblocks.0.convs1.0.weight": ("BF16", [16, 16, 3]),
+        },
+    )
+    spec_aud_base = qfv.detect_fast_vae_checkpoint(p_aud_base)
+    assert (spec_aud_base.family, spec_aud_base.latent_channels, spec_aud_base.latent_dim) == (
+        "ltx25_audio", 8, 2
+    )
+    assert spec_aud_base.not_video is True
+    assert spec_aud_base.audio_info["output_sample_rate"] == 24000
+    assert spec_aud_base.audio_info["has_bwe"] is False
+
+    p_aud_bwe = _write_safetensors(
+        tmp_path / "ltx25_audio_48k.safetensors",
+        {
+            "audio_vae.decoder.conv_in.conv.weight": ("BF16", [64, 8, 3, 3]),
+            "vocoder.resblocks.0.convs1.0.weight": ("BF16", [16, 16, 3]),
+            "vocoder.bwe_proj.weight": ("BF16", [16, 16]),
+        },
+    )
+    spec_aud_bwe = qfv.detect_fast_vae_checkpoint(p_aud_bwe)
+    assert spec_aud_bwe.audio_info["has_bwe"] is True
+    assert spec_aud_bwe.audio_info["output_sample_rate"] == 48000
+
+    # Verify native LTX-2.5 Video VAEs (na + conv) strictly omit attention_mode on qf_vae_decode (QF:LTX_OPT_UNK guard)
+    lib = _FakeV027VaeLib(version=b"0.0.28", arch_code=89)
+    with (
+        mock.patch.object(qfe, "has_ready_so", return_value=True),
+        mock.patch.object(qfe, "load_lib", return_value=lib),
+        mock.patch.object(cmm, "load_models_gpu", lambda *a, **k: None),
+        mock.patch.object(cmm, "soft_empty_cache", lambda: None),
+    ):
+        for v_path in (p_v_na, p_v_conv):
+            vae = qfv.load_fast_comfy_vae(
+                v_path, device=torch.device("cuda:0"), backend="native", attention_mode="sparse", lazy=True
+            )
+            vae.first_stage_model.decode(torch.zeros((1, 128, 2, 2, 2), dtype=torch.float32))
+            assert (lib.decode_records[-1]["flags"] & qfe._QF_VAE_FLAG_APPLY_LATENT_DENORM) != 0
+            assert lib.decode_records[-1]["options_json"] is None
+            vae.first_stage_model.decode(torch.zeros((1, 128, 2, 2, 2), dtype=torch.float32), parallel_rank_pin=1)
+            assert lib.decode_records[-1]["options_json"] == {"parallel_rank_pin": 1}
+        vae_na = qfv.load_fast_comfy_vae(p_v_na, device=torch.device("cuda:0"), backend="native", lazy=True)
+        vae_na.first_stage_model.encode(torch.zeros((1, 3, 9, 64, 64), dtype=torch.float32))
+        assert lib.encode_records[-1]["options_json"] is None
+        vae_na.first_stage_model.encode(torch.zeros((1, 3, 9, 64, 64), dtype=torch.float32), parallel_rank_pin=1)
+        assert lib.encode_records[-1]["options_json"] == {"parallel_rank_pin": 1}
+        with pytest.raises(ValueError, match="parallel_rank_pin"):
+            vae_na.first_stage_model.decode(torch.zeros((1, 128, 2, 2, 2), dtype=torch.float32), parallel_rank_pin=-1)
+
+        # Negative/mutation check: strict C++ mock rejects attention_mode if ever injected into LTX-2.5 decode
+        bad_params = qfe._QFVaeDecodeParams(struct_size=ctypes.sizeof(qfe._QFVaeDecodeParams))
+        bad_params.options_json = json.dumps({"attention_mode": "auto"}).encode("utf-8")
+        with pytest.raises(RuntimeError, match="LTX_OPT_UNK"):
+            vae_na.first_stage_model._qf.decode(bad_params)
+
+
+def test_fast_vae_auth_error_fail_closed_no_stock_fallback(tmp_path):
+    """QF_ERR_AUTH under backend='auto' (require_native=False) must fail closed and never fall back to stock VAE."""
+    t_f2, r_f2 = _flux2_diffusers_tensors()
+    p_f2 = _write_safetensors(tmp_path / "flux2_auth_fc.safetensors", t_f2, raw_payloads=r_f2)
+    lib_auth = _FakeV027VaeLib(version=b"0.0.28", arch_code=89, create_rc=qfe.QF_ERR_AUTH)
+    lib_auth.last_error_text = (
+        "[QF_GUIDANCE:TRIAL_EXPIRED_SUBSCRIBE_REQUIRED] Trial ended "
+        "(pricing: https://www.quantfunc.com/#pricing | account: https://www.quantfunc.com/account)"
+    )
+
+    with (
+        mock.patch.object(qfe, "has_ready_so", return_value=True),
+        mock.patch.object(qfe, "load_lib", return_value=lib_auth),
+        mock.patch.object(cmm, "load_models_gpu", lambda *a, **k: None),
+        mock.patch.object(
+            qfv,
+            "_load_stock_comfy_vae",
+            side_effect=AssertionError("QF_ERR_AUTH must never fall back to stock VAE"),
+        ),
+    ):
+        with pytest.raises(RuntimeError, match="TRIAL_EXPIRED_SUBSCRIBE_REQUIRED"):
+            qfv.load_fast_comfy_vae(p_f2, device=torch.device("cuda:0"), backend="auto", lazy=False)
+
+        vae_lazy = qfv.load_fast_comfy_vae(p_f2, device=torch.device("cuda:0"), backend="auto", lazy=True)
+        z_f2 = torch.zeros((1, 128, 2, 2), dtype=torch.float32)
+        with pytest.raises(RuntimeError, match="TRIAL_EXPIRED_SUBSCRIBE_REQUIRED"):
+            vae_lazy.decode(z_f2)
+        with pytest.raises(RuntimeError, match="TRIAL_EXPIRED_SUBSCRIBE_REQUIRED"):
+            vae_lazy.first_stage_model.decode(z_f2)
 
 
 if __name__ == "__main__":

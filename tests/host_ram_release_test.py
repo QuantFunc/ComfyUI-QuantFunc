@@ -8,8 +8,6 @@ ComfyUI's own release, once the available RAM is less than ComfyUI's headroom pl
 capacity_bytes), and only for handles whose every consumer is gone. Run with COMFY_ROOT and its Python environment (CPU
 mode).
 """
-import ast
-import copy
 import gc
 import inspect
 import logging

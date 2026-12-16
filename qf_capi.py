@@ -227,18 +227,41 @@ __all__ = [
 # __all__ so older host libraries (25..53 symbols) load cleanly without ABI drift.
 
 QF_ENHANCE_PLAN_FLAG_ALIGN_ROLL = 1 << 0
+QF_ENHANCE_PLAN_FLAG_V2_TRACKER = 1 << 1
+QF_ENHANCE_PLAN_FLAGS_KNOWN_MASK = 0x03
+
+QF_ENHANCE_CROP_FLAG_HQ_RESAMPLE = 1 << 0
+QF_ENHANCE_CROP_FLAG_SRC_IS_DEV = 1 << 8
+QF_ENHANCE_CROP_FLAG_OUT_IS_DEV = 1 << 9
+QF_ENHANCE_CROP_FLAG_FORCE_HOST = 1 << 10
+QF_ENHANCE_CROP_FLAGS_KNOWN_MASK = 0x0701
+
 QF_ENHANCE_STITCH_FLAG_ELLIPSE_MASK = 1 << 0
 QF_ENHANCE_STITCH_FLAG_FULL_CROP_MASK = 1 << 1
 QF_ENHANCE_STITCH_FLAG_ENABLE_DESHINE = 1 << 2
-QF_ENHANCE_STITCH_FLAGS_KNOWN_MASK = 0x07
+QF_ENHANCE_STITCH_FLAG_HQ_RESAMPLE = 1 << 3
+QF_ENHANCE_STITCH_FLAG_OKLAB_COLOR_MATCH = 1 << 4
+QF_ENHANCE_STITCH_FLAG_CANVAS_FEATHER_CORE = 1 << 5
+QF_ENHANCE_STITCH_FLAG_ANATOMICAL_5PT_MASK = 1 << 6
+QF_ENHANCE_STITCH_FLAG_BASE_IS_DEV = 1 << 8
+QF_ENHANCE_STITCH_FLAG_REFINED_IS_DEV = 1 << 9
+QF_ENHANCE_STITCH_FLAG_CROPS_IS_DEV = 1 << 9
+QF_ENHANCE_STITCH_FLAG_OUT_IS_DEV = 1 << 10
+QF_ENHANCE_STITCH_FLAG_FORCE_HOST = 1 << 11
+QF_ENHANCE_STITCH_FLAGS_KNOWN_MASK = 0x0F7F
 
 QF_ENHANCE_PROGRESSIVE_MODE_SOLVE_SIGMAS = 0
 QF_ENHANCE_PROGRESSIVE_MODE_HANDOFF_AV = 1
+
+QF_ENHANCE_PROG_FLAG_FREEZE_AUDIO = 1 << 1
 
 QF_ENHANCE_CURVE_SIMPLE = 0
 QF_ENHANCE_CURVE_CURVED_4STEP = 1
 QF_ENHANCE_CURVE_FLEX_STD = 2
 QF_ENHANCE_CURVE_FLEX_SHARP = 3
+QF_ENHANCE_CURVE_OPENH3_REGEN = 4
+QF_ENHANCE_CURVE_OPENH3_REGEN_IC = 5
+QF_ENHANCE_CURVE_PSSR_FLOW = 6
 
 
 class QFRegionDet(ctypes.Structure):
@@ -370,3 +393,677 @@ _OPTIONAL_ENHANCE_CAPI_SIGNATURES = (
     ("qf_enhance_stitch_regions", ctypes.c_int, [ctypes.POINTER(QFEnhanceStitchRegionsParams)]),
     ("qf_enhance_progressive_step", ctypes.c_int, [ctypes.POINTER(QFEnhanceProgressiveStepParams)]),
 )
+
+
+# -- Optional v0.0.28 ABI v17 incremental C-API (symbols 58..85) -------------
+# Kept outside frozen 25-symbol _CAPI_SIGNATURES and 35-symbol __all__ so older
+# host libraries (<0.0.28, 25..57 symbols) continue loading cleanly.
+
+QF_DTYPE_UINT8 = 9
+
+QF_VAE_LAYOUT_BCTHW = 0
+QF_VAE_LAYOUT_BTHWC = 1
+QF_VAE_COLOR_RAW = 0
+QF_VAE_COLOR_RGB_01 = 1
+
+QF_VAE_FLAG_APPLY_LATENT_DENORM = 1 << 0
+QF_VAE_FLAG_LATENT_IS_HOST = 1 << 1
+QF_VAE_FLAG_OUTPUT_IS_HOST = 1 << 2
+
+QF_AUDIO_VAE_FLAG_INPUT_IS_HOST = 1 << 0
+QF_AUDIO_VAE_FLAG_OUTPUT_IS_HOST = 1 << 1
+QF_AUDIO_VAE_FLAGS_KNOWN_MASK = 0x03
+
+QF_AUDIO_VAE_EX_FLAG_INPUT_IS_HOST = 1 << 0
+QF_AUDIO_VAE_EX_FLAG_OUTPUT_IS_HOST = 1 << 1
+QF_AUDIO_VAE_EX_FLAGS_KNOWN_MASK = 0x03
+
+QF_UPSCALER_FLAG_INPUT_IS_HOST = 1 << 0
+QF_UPSCALER_FLAG_OUTPUT_IS_HOST = 1 << 1
+QF_UPSCALER_FLAGS_KNOWN_MASK = 0x03
+
+QF_VSR_POST_OP_LANCZOS4_RESIZE = 0
+QF_VSR_POST_OP_STATIC_LATENT_STABILIZE = 1
+QF_VSR_POST_OP_TEMPORAL_BLEND_AFFINE = 2
+QF_VSR_POST_OP_YUV_FFT_DETAIL_FUSE = 3
+QF_VSR_POST_FLAG_INPUT_IS_HOST = 1 << 0
+QF_VSR_POST_FLAG_OUTPUT_IS_HOST = 1 << 1
+QF_VSR_POST_FLAGS_KNOWN_MASK = 0x03
+QF_VSR_POST_MAX_ELEMENTS = 256 * 1024 * 1024
+
+QF_VSR_STEP_FLAG_COND_IS_HOST = 1 << 0
+QF_VSR_STEP_FLAG_RESET_CACHE = 1 << 1
+QF_VSR_STEP_FLAG_USE_NEG_COND = 1 << 2
+QF_VSR_STEP_FLAGS_KNOWN_MASK = 0x07
+
+QF_VAE_COND_FLAG_IS_HOST = 1 << 0
+QF_VAE_COND_FLAG_RESET_STREAM_MEM = 1 << 1
+QF_VAE_COND_FLAG_STREAM_CONTINUE = 1 << 2
+QF_VAE_COND_FLAGS_KNOWN_MASK = 0x07
+
+QF_VSR_COLOR_NONE = 0
+QF_VSR_COLOR_WAVELET = 1
+QF_VSR_COLOR_LAB = 2
+QF_VSR_COLOR_OKLAB = 3
+QF_VSR_COLOR_ADAIN = 4
+QF_VSR_COLOR_FLAG_SRC_IS_HOST = 1 << 0
+QF_VSR_COLOR_FLAG_REF_IS_HOST = 1 << 1
+QF_VSR_COLOR_FLAG_DST_IS_HOST = 1 << 2
+QF_VSR_COLOR_FLAG_LAYOUT_BTHWC = 1 << 3
+QF_VSR_COLOR_FLAGS_KNOWN_MASK = 0x0F
+
+QF_UPSCALE_TILE_FLAG_ENABLE_RANK_SHARD = 1 << 0
+QF_UPSCALE_TILE_FLAGS_KNOWN_MASK = 0x01
+QF_UPSCALE_MAX_PLANNED_TILES = 4096
+
+QF_ENHANCE_FLOW_LOCK_FLAG_FORCE_HOST = 1 << 0
+QF_ENHANCE_FLOW_LOCK_FLAG_FB_CONSISTENCY = 1 << 1
+QF_ENHANCE_FLOW_LOCK_FLAG_SRC_IS_HOST = 1 << 2
+QF_ENHANCE_FLOW_LOCK_FLAG_REFINED_IS_HOST = 1 << 3
+QF_ENHANCE_FLOW_LOCK_FLAG_OUT_IS_HOST = 1 << 4
+QF_ENHANCE_FLOW_LOCK_FLAG_WEIGHTS_IS_HOST = 1 << 5
+QF_ENHANCE_FLOW_LOCK_FLAGS_KNOWN_MASK = 0x3F
+
+QF_MAX_REPORTED_GPUS = 16
+
+
+class QFVaeDecodeParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("latent_in", ctypes.c_void_p),
+        ("pixels_out", ctypes.c_void_p),
+        ("pixels_out_capacity", ctypes.c_uint64),
+        ("dims", ctypes.c_int32 * 5),
+        ("latent_dtype", ctypes.c_int32),
+        ("out_dtype", ctypes.c_int32),
+        ("out_layout", ctypes.c_int32),
+        ("color_space", ctypes.c_int32),
+        ("temporal_mode", ctypes.c_int32),
+        ("flags", ctypes.c_uint32),
+        ("t_global_offset", ctypes.c_int32),
+        ("tile_h", ctypes.c_int32),
+        ("tile_w", ctypes.c_int32),
+        ("tile_overlap", ctypes.c_int32),
+        ("tile_t", ctypes.c_int32),
+        ("producer_stream", ctypes.c_size_t),
+        ("options_json", ctypes.c_char_p),
+    ]
+
+
+class QFVaeEncodeParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("pixels_in", ctypes.c_void_p),
+        ("latent_out", ctypes.c_void_p),
+        ("latent_out_capacity", ctypes.c_uint64),
+        ("dims", ctypes.c_int32 * 5),
+        ("pixels_dtype", ctypes.c_int32),
+        ("out_dtype", ctypes.c_int32),
+        ("in_layout", ctypes.c_int32),
+        ("color_space", ctypes.c_int32),
+        ("flags", ctypes.c_uint32),
+        ("tile_h", ctypes.c_int32),
+        ("tile_w", ctypes.c_int32),
+        ("tile_overlap", ctypes.c_int32),
+        ("producer_stream", ctypes.c_size_t),
+        ("options_json", ctypes.c_char_p),
+    ]
+
+
+class QFAudioVaeCreateParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("weights_path", ctypes.c_char_p),
+        ("device_id", ctypes.c_int32),
+        ("config_json", ctypes.c_char_p),
+    ]
+
+
+class QFAudioVaeEncodeParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("pcm_in", ctypes.c_void_p),
+        ("latent_out", ctypes.c_void_p),
+        ("latent_out_capacity", ctypes.c_uint64),
+        ("batch", ctypes.c_int32),
+        ("channels", ctypes.c_int32),
+        ("num_samples", ctypes.c_int32),
+        ("sample_rate", ctypes.c_int32),
+        ("flags", ctypes.c_uint32),
+        ("producer_stream", ctypes.c_size_t),
+        ("options_json", ctypes.c_char_p),
+    ]
+
+
+class QFAudioVaeDecodeParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("latent_in", ctypes.c_void_p),
+        ("pcm_out", ctypes.c_void_p),
+        ("pcm_out_capacity", ctypes.c_uint64),
+        ("batch", ctypes.c_int32),
+        ("channels", ctypes.c_int32),
+        ("latent_steps", ctypes.c_int32),
+        ("sample_rate", ctypes.c_int32),
+        ("flags", ctypes.c_uint32),
+        ("producer_stream", ctypes.c_size_t),
+        ("options_json", ctypes.c_char_p),
+    ]
+
+
+class QFAudioVaeInfo(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("arch", ctypes.c_char * 32),
+        ("latent_channels", ctypes.c_int32),
+        ("latent_freq_bins", ctypes.c_int32),
+        ("audio_channels", ctypes.c_int32),
+        ("input_sample_rate", ctypes.c_int32),
+        ("output_sample_rate", ctypes.c_int32),
+        ("mel_hop_length", ctypes.c_int32),
+        ("latent_downsample_factor", ctypes.c_int32),
+        ("has_encoder", ctypes.c_uint32),
+        ("has_bwe", ctypes.c_uint32),
+    ]
+
+
+class QFAudioVaeDecodeExParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("latent_in", ctypes.c_void_p),
+        ("latent_in_bytes", ctypes.c_uint64),
+        ("pcm_out", ctypes.c_void_p),
+        ("pcm_out_capacity", ctypes.c_uint64),
+        ("latent_dims", ctypes.c_int32 * 4),
+        ("latent_dtype", ctypes.c_int32),
+        ("flags", ctypes.c_uint32),
+        ("producer_stream", ctypes.c_size_t),
+        ("options_json", ctypes.c_char_p),
+    ]
+
+
+class QFAudioVaeEncodeExParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("pcm_in", ctypes.c_void_p),
+        ("pcm_in_bytes", ctypes.c_uint64),
+        ("latent_out", ctypes.c_void_p),
+        ("latent_out_capacity", ctypes.c_uint64),
+        ("batch", ctypes.c_int32),
+        ("in_channels", ctypes.c_int32),
+        ("num_samples", ctypes.c_int32),
+        ("input_sample_rate", ctypes.c_int32),
+        ("out_dtype", ctypes.c_int32),
+        ("flags", ctypes.c_uint32),
+        ("producer_stream", ctypes.c_size_t),
+        ("options_json", ctypes.c_char_p),
+    ]
+
+
+class QFUpscalerCreateParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("weights_path", ctypes.c_char_p),
+        ("device_id", ctypes.c_int32),
+        ("config_json", ctypes.c_char_p),
+    ]
+
+
+class QFUpscalerRunParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("latent_in", ctypes.c_void_p),
+        ("latent_in_bytes", ctypes.c_uint64),
+        ("latent_out", ctypes.c_void_p),
+        ("latent_out_capacity", ctypes.c_uint64),
+        ("in_dims", ctypes.c_int32 * 5),
+        ("target_latent_t", ctypes.c_int32),
+        ("target_latent_h", ctypes.c_int32),
+        ("target_latent_w", ctypes.c_int32),
+        ("scale_override", ctypes.c_float),
+        ("in_dtype", ctypes.c_int32),
+        ("out_dtype", ctypes.c_int32),
+        ("sharpness", ctypes.c_int32),
+        ("tile_h", ctypes.c_int32),
+        ("tile_w", ctypes.c_int32),
+        ("tile_overlap", ctypes.c_int32),
+        ("chunk_t", ctypes.c_int32),
+        ("flags", ctypes.c_uint32),
+        ("producer_stream", ctypes.c_size_t),
+        ("options_json", ctypes.c_char_p),
+    ]
+
+
+class QFStepRoi(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("target_patch_y0", ctypes.c_int32),
+        ("target_patch_x0", ctypes.c_int32),
+        ("target_full_ph", ctypes.c_int32),
+        ("target_full_pw", ctypes.c_int32),
+        ("ref_patch_y0", ctypes.c_int32),
+        ("ref_patch_x0", ctypes.c_int32),
+        ("ref_patch_h", ctypes.c_int32),
+        ("ref_patch_w", ctypes.c_int32),
+    ]
+
+
+class QFEnhanceVsrPostprocessParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("op_mode", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("device_id", ctypes.c_int32),
+        ("xfm_ctx", ctypes.c_void_p),
+        ("producer_stream", ctypes.c_size_t),
+        ("src_a", ctypes.c_void_p),
+        ("src_a_bytes", ctypes.c_uint64),
+        ("src_b", ctypes.c_void_p),
+        ("src_b_bytes", ctypes.c_uint64),
+        ("dst", ctypes.c_void_p),
+        ("dst_capacity", ctypes.c_uint64),
+        ("dims_a", ctypes.c_int32 * 5),
+        ("dims_b", ctypes.c_int32 * 5),
+        ("dtype", ctypes.c_int32),
+        ("options_json", ctypes.c_char_p),
+    ]
+
+
+class QFStepVsrParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("base", QFStepParams),
+        ("cond_tensor", ctypes.c_void_p),
+        ("cond_tensor_bytes", ctypes.c_uint64),
+        ("cond_dims", ctypes.c_int32 * 5),
+        ("cond_dtype", ctypes.c_int32),
+        ("stream_chunk_index", ctypes.c_int32),
+        ("tile_index", ctypes.c_int32),
+        ("vsr_flags", ctypes.c_uint32),
+        ("topk_ratio", ctypes.c_float),
+        ("kv_ratio", ctypes.c_float),
+        ("local_range", ctypes.c_int32),
+        ("upscale_factor", ctypes.c_int32),
+        ("options_json", ctypes.c_char_p),
+    ]
+
+
+class QFVaeDecodeCondParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("base", QFVaeDecodeParams),
+        ("cond_pixels", ctypes.c_void_p),
+        ("cond_pixels_bytes", ctypes.c_uint64),
+        ("cond_dims", ctypes.c_int32 * 5),
+        ("cond_dtype", ctypes.c_int32),
+        ("cond_layout", ctypes.c_int32),
+        ("cond_color_space", ctypes.c_int32),
+        ("tile_index", ctypes.c_int32),
+        ("detail", ctypes.c_float),
+        ("cond_flags", ctypes.c_uint32),
+    ]
+
+
+class QFVsrColorFixParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("vae_ctx", ctypes.c_void_p),
+        ("xfm_ctx", ctypes.c_void_p),
+        ("src_frames", ctypes.c_void_p),
+        ("src_frames_bytes", ctypes.c_uint64),
+        ("ref_frames", ctypes.c_void_p),
+        ("ref_frames_bytes", ctypes.c_uint64),
+        ("dst_frames", ctypes.c_void_p),
+        ("dst_frames_cap", ctypes.c_uint64),
+        ("dims", ctypes.c_int32 * 5),
+        ("dtype", ctypes.c_int32),
+        ("color_space", ctypes.c_int32),
+        ("mode", ctypes.c_int32),
+        ("luminance_weight", ctypes.c_float),
+        ("fidelity_blend", ctypes.c_float),
+        ("wavelet_levels", ctypes.c_int32),
+        ("flags", ctypes.c_uint32),
+        ("producer_stream", ctypes.c_size_t),
+    ]
+
+
+class QFUpscaleTileRect(ctypes.Structure):
+    _fields_ = [
+        ("in_x0", ctypes.c_int32),
+        ("in_y0", ctypes.c_int32),
+        ("in_x1", ctypes.c_int32),
+        ("in_y1", ctypes.c_int32),
+        ("pad_right", ctypes.c_int32),
+        ("pad_bottom", ctypes.c_int32),
+        ("out_x0", ctypes.c_int32),
+        ("out_y0", ctypes.c_int32),
+        ("out_x1", ctypes.c_int32),
+        ("out_y1", ctypes.c_int32),
+        ("feather_left", ctypes.c_int32),
+        ("feather_top", ctypes.c_int32),
+        ("feather_right", ctypes.c_int32),
+        ("feather_bottom", ctypes.c_int32),
+        ("tile_index", ctypes.c_int32),
+    ]
+
+
+class QFUpscaleTilePlanParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("full_height", ctypes.c_int32),
+        ("full_width", ctypes.c_int32),
+        ("num_frames", ctypes.c_int32),
+        ("scale_factor", ctypes.c_int32),
+        ("target_full_height", ctypes.c_int32),
+        ("target_full_width", ctypes.c_int32),
+        ("align_multiple", ctypes.c_int32),
+        ("tile_h", ctypes.c_int32),
+        ("tile_w", ctypes.c_int32),
+        ("overlap_h", ctypes.c_int32),
+        ("overlap_w", ctypes.c_int32),
+        ("vram_budget_bytes", ctypes.c_uint64),
+        ("bytes_per_out_px", ctypes.c_uint64),
+        ("rank", ctypes.c_int32),
+        ("world_size", ctypes.c_int32),
+        ("flags", ctypes.c_uint32),
+        ("out_tiles", ctypes.POINTER(QFUpscaleTileRect)),
+        ("out_tiles_cap", ctypes.c_int32),
+        ("out_num_tiles", ctypes.POINTER(ctypes.c_int32)),
+        ("out_eff_tile_h", ctypes.POINTER(ctypes.c_int32)),
+        ("out_eff_tile_w", ctypes.POINTER(ctypes.c_int32)),
+    ]
+
+
+class QFEnhanceFlowLockParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("device_id", ctypes.c_int32),
+        ("dtype", ctypes.c_int32),
+        ("num_frames", ctypes.c_int32),
+        ("height", ctypes.c_int32),
+        ("width", ctypes.c_int32),
+        ("src_crops", ctypes.c_void_p),
+        ("src_crops_bytes", ctypes.c_size_t),
+        ("refined_crops", ctypes.c_void_p),
+        ("refined_crops_bytes", ctypes.c_size_t),
+        ("frame_weights", ctypes.POINTER(ctypes.c_float)),
+        ("frame_weights_bytes", ctypes.c_size_t),
+        ("out_crops", ctypes.c_void_p),
+        ("out_crops_capacity", ctypes.c_size_t),
+        ("blend_strength", ctypes.c_float),
+        ("fb_threshold_px", ctypes.c_float),
+        ("color_reject_thresh", ctypes.c_float),
+        ("pyramid_levels", ctypes.c_int32),
+        ("lk_window_radius", ctypes.c_int32),
+        ("lk_iters", ctypes.c_int32),
+        ("options_json", ctypes.c_char_p),
+    ]
+
+
+class QFGpuHwEntry(ctypes.Structure):
+    _fields_ = [
+        ("physical_index", ctypes.c_int32),
+        ("sm_arch", ctypes.c_int32),
+        ("gpu_class", ctypes.c_uint32),
+        ("device_name", ctypes.c_char * 128),
+        ("uuid_str", ctypes.c_char * 40),
+    ]
+
+
+class QFHardwareIdsInfo(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("queried_device_id", ctypes.c_int32),
+        ("visible_gpu_count", ctypes.c_int32),
+        ("physical_gpu_count", ctypes.c_int32),
+        ("used_nvml", ctypes.c_uint32),
+        ("matched_physical_index", ctypes.c_int32),
+        ("machine_gpu_uuid", ctypes.c_char * 40),
+        ("machine_fingerprint_sha256", ctypes.c_char * 65),
+        ("entry_count", ctypes.c_uint32),
+        ("entries", QFGpuHwEntry * QF_MAX_REPORTED_GPUS),
+    ]
+
+
+class QFLicenseTierInfo(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("valid", ctypes.c_uint32),
+        ("in_grace_period", ctypes.c_uint32),
+        ("days_until_hard_cutoff", ctypes.c_int32),
+        ("gpu_count_bound", ctypes.c_uint32),
+        ("allow_pro_cards", ctypes.c_uint32),
+        ("binding_epoch", ctypes.c_uint64),
+        ("lease_seq", ctypes.c_uint64),
+        ("last_verified_at", ctypes.c_int64),
+        ("soft_refresh_at", ctypes.c_int64),
+        ("hard_expire_at", ctypes.c_int64),
+        ("entitlement_end_at", ctypes.c_int64),
+        ("feature_mask", ctypes.c_uint64),
+        ("model_allow_mask", ctypes.c_uint64),
+        ("tier", ctypes.c_char * 16),
+        ("mode", ctypes.c_char * 24),
+        ("status_code", ctypes.c_char * 48),
+    ]
+
+
+_OPTIONAL_AUDIO_CAPI_SIGNATURES = (
+    ("qf_default_audio_vae_create_params", QFAudioVaeCreateParams, []),
+    ("qf_default_audio_vae_encode_params", QFAudioVaeEncodeParams, []),
+    ("qf_default_audio_vae_decode_params", QFAudioVaeDecodeParams, []),
+    ("qf_audio_vae_estimate_vram", ctypes.c_int, [ctypes.POINTER(QFAudioVaeCreateParams), ctypes.POINTER(QFVramEstimate)]),
+    ("qf_audio_vae_create", ctypes.c_int, [ctypes.POINTER(QFAudioVaeCreateParams), ctypes.POINTER(_V)]),
+    ("qf_audio_vae_destroy", None, [_V]),
+    ("qf_audio_vae_encode", ctypes.c_int, [_V, ctypes.POINTER(QFAudioVaeEncodeParams)]),
+    ("qf_audio_vae_decode", ctypes.c_int, [_V, ctypes.POINTER(QFAudioVaeDecodeParams)]),
+    ("qf_audio_vae_unload_vram", ctypes.c_int, [_V, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)]),
+    ("qf_audio_vae_resident_vram_bytes", ctypes.c_int, [_V, ctypes.POINTER(ctypes.c_uint64)]),
+)
+
+_OPTIONAL_AUDIO_EX_CAPI_SIGNATURES = (
+    ("qf_default_audio_vae_decode_ex_params", QFAudioVaeDecodeExParams, []),
+    ("qf_default_audio_vae_encode_ex_params", QFAudioVaeEncodeExParams, []),
+    ("qf_audio_vae_query_info", ctypes.c_int, [_V, ctypes.POINTER(QFAudioVaeInfo)]),
+    (
+        "qf_audio_vae_query_output_shape",
+        ctypes.c_int,
+        [
+            _V,
+            ctypes.POINTER(QFAudioVaeDecodeExParams),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.POINTER(ctypes.c_uint64),
+        ],
+    ),
+    ("qf_audio_vae_decode_ex", ctypes.c_int, [_V, ctypes.POINTER(QFAudioVaeDecodeExParams)]),
+    ("qf_audio_vae_encode_ex", ctypes.c_int, [_V, ctypes.POINTER(QFAudioVaeEncodeExParams)]),
+)
+
+_OPTIONAL_UPSCALER_CAPI_SIGNATURES = (
+    ("qf_default_upscaler_create_params", QFUpscalerCreateParams, []),
+    ("qf_default_upscaler_run_params", QFUpscalerRunParams, []),
+    ("qf_upscaler_estimate_vram", ctypes.c_int, [ctypes.POINTER(QFUpscalerCreateParams), ctypes.POINTER(QFVramEstimate)]),
+    ("qf_upscaler_create", ctypes.c_int, [ctypes.POINTER(QFUpscalerCreateParams), ctypes.POINTER(_V)]),
+    ("qf_upscaler_destroy", None, [_V]),
+    ("qf_upscaler_run", ctypes.c_int, [_V, ctypes.POINTER(QFUpscalerRunParams)]),
+    ("qf_upscaler_unload_vram", ctypes.c_int, [_V, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)]),
+    ("qf_upscaler_resident_vram_bytes", ctypes.c_int, [_V, ctypes.POINTER(ctypes.c_uint64)]),
+)
+
+_OPTIONAL_OPENH3_CAPI_SIGNATURES = (
+    ("qf_xfm_set_sharp_branches", ctypes.c_int, [_V, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_float]),
+    ("qf_xfm_set_step_roi", ctypes.c_int, [_V, ctypes.POINTER(QFStepRoi)]),
+    ("qf_enhance_vsr_postprocess", ctypes.c_int, [ctypes.POINTER(QFEnhanceVsrPostprocessParams)]),
+)
+
+_OPTIONAL_VSR_CAPI_SIGNATURES = (
+    ("qf_default_step_vsr_params", QFStepVsrParams, []),
+    ("qf_xfm_step_vsr", ctypes.c_int, [_V, ctypes.POINTER(QFStepVsrParams)]),
+    ("qf_default_vae_decode_cond_params", QFVaeDecodeCondParams, []),
+    ("qf_vae_decode_cond", ctypes.c_int, [_V, ctypes.POINTER(QFVaeDecodeCondParams)]),
+    ("qf_default_vsr_color_fix_params", QFVsrColorFixParams, []),
+    ("qf_vsr_color_fix", ctypes.c_int, [ctypes.POINTER(QFVsrColorFixParams)]),
+    ("qf_default_upscale_tile_plan_params", QFUpscaleTilePlanParams, []),
+    ("qf_upscale_plan_tiles", ctypes.c_int, [ctypes.POINTER(QFUpscaleTilePlanParams)]),
+)
+
+_OPTIONAL_FLOW_LOCK_CAPI_SIGNATURES = (
+    ("qf_enhance_flow_lock", ctypes.c_int, [ctypes.POINTER(QFEnhanceFlowLockParams)]),
+)
+
+_OPTIONAL_TRUST_CAPI_SIGNATURES = (
+    ("qf_query_hardware_ids", ctypes.c_int, [ctypes.c_int32, ctypes.POINTER(QFHardwareIdsInfo)]),
+    ("qf_get_license_tier_info", ctypes.c_int, [ctypes.c_int32, ctypes.c_char_p, ctypes.POINTER(QFLicenseTierInfo)]),
+)
+
+# -- Optional Universal Fast CLIP Text Encoder C-API (symbols #86..#94, T19-T7) --
+
+QF_CLIP_ATTN_AUTO = 0
+QF_CLIP_ATTN_INT8 = 1
+QF_CLIP_ATTN_FP16 = 2
+QF_CLIP_ATTN_INT4 = 3
+
+QF_CLIP_SPARSE_OFF = 0
+QF_CLIP_SPARSE_BALANCED = 1
+QF_CLIP_SPARSE_FAST = 2
+
+QF_CLIP_FMT_UNKNOWN = 0
+QF_CLIP_FMT_NVFP4 = 1
+QF_CLIP_FMT_INT8_CONVROT = 2
+QF_CLIP_FMT_A8W4 = 3
+
+QF_CLIP_ARCH_UNKNOWN = 0
+QF_CLIP_ARCH_QWEN3 = 1
+QF_CLIP_ARCH_QWEN25_VL = 2
+QF_CLIP_ARCH_MISTRAL = 3
+QF_CLIP_ARCH_LLAMA = 4
+QF_CLIP_ARCH_GEMMA4 = 5
+QF_CLIP_ARCH_UMT5 = 6
+QF_CLIP_ARCH_GEMMA3 = 7
+
+QF_CLIP_CFG_FLAG_RESPECT_FULL_PREC_MM = 1 << 0
+QF_CLIP_CFG_FLAG_KNOWN_MASK = 0x1
+
+QF_CLIP_FLAG_FINAL_NORM_TAPS = 1 << 0
+QF_CLIP_FLAG_OUTPUT_FP32 = 1 << 1
+QF_CLIP_FLAG_RETURN_POOLED = 1 << 2
+QF_CLIP_FLAG_FORCE_DENSE = 1 << 3
+QF_CLIP_FLAG_HAS_MROPE_3D = 1 << 4
+QF_CLIP_FLAG_OUTPUT_ALL_STACK = 1 << 5
+QF_CLIP_FLAG_TRUNCATE_RIGHT_PAD = 1 << 6
+QF_CLIP_FLAG_KNOWN_MASK = 0x7F
+
+
+class QFClipConfig(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("device_id", ctypes.c_int32),
+        ("attn_mode", ctypes.c_uint32),
+        ("sparse_mode", ctypes.c_uint32),
+        ("vram_budget_mb", ctypes.c_uint32),
+        ("graph_mode", ctypes.c_uint32),
+        ("arch_hint", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("config_json_utf8", ctypes.c_char_p),
+    ]
+
+
+class QFClipInfo(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("arch", ctypes.c_uint32),
+        ("weight_fmt", ctypes.c_uint32),
+        ("hidden_size", ctypes.c_uint32),
+        ("num_layers", ctypes.c_uint32),
+        ("num_q_heads", ctypes.c_uint32),
+        ("num_kv_heads", ctypes.c_uint32),
+        ("head_dim", ctypes.c_uint32),
+        ("vocab_size", ctypes.c_uint32),
+        ("act_dtype", ctypes.c_uint32),
+        ("has_vision_tower", ctypes.c_uint32),
+        ("supports_current_sm", ctypes.c_uint32),
+        ("estimated_weight_bytes", ctypes.c_uint64),
+    ]
+
+
+class QFClipEncodeParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("batch_size", ctypes.c_int32),
+        ("seq_len", ctypes.c_int32),
+        ("input_ids_host", ctypes.POINTER(ctypes.c_int32)),
+        ("inputs_embeds_dev", ctypes.c_void_p),
+        ("inputs_embeds_dtype", ctypes.c_uint32),
+        ("attention_mask_host", ctypes.POINTER(ctypes.c_int32)),
+        ("position_ids_host", ctypes.POINTER(ctypes.c_int32)),
+        ("visual_pos_mask_host", ctypes.POINTER(ctypes.c_uint8)),
+        ("deepstack_embeds_dev", ctypes.POINTER(ctypes.c_void_p)),
+        ("num_deepstack", ctypes.c_int32),
+        ("num_visual_tokens", ctypes.c_int32),
+        ("tap_layers_host", ctypes.POINTER(ctypes.c_int32)),
+        ("num_taps", ctypes.c_int32),
+        ("single_int_pre_norm", ctypes.c_int32),
+        ("out_hidden_dev", ctypes.c_void_p),
+        ("out_hidden_bytes", ctypes.c_size_t),
+        ("out_pooled_dev", ctypes.c_void_p),
+        ("out_pooled_bytes", ctypes.c_size_t),
+        ("stream_native", ctypes.c_void_p),
+    ]
+
+
+_OPTIONAL_CLIP_CAPI_SIGNATURES = (
+    ("qf_clip_probe", ctypes.c_int, [ctypes.c_char_p, ctypes.POINTER(QFClipConfig), ctypes.POINTER(QFClipInfo)]),
+    ("qf_clip_create", ctypes.c_int, [ctypes.c_char_p, ctypes.POINTER(QFClipConfig), ctypes.POINTER(_V)]),
+    ("qf_clip_destroy", None, [_V]),
+    ("qf_clip_get_info", ctypes.c_int, [_V, ctypes.POINTER(QFClipInfo)]),
+    ("qf_clip_encode", ctypes.c_int, [_V, ctypes.POINTER(QFClipEncodeParams)]),
+    (
+        "qf_clip_set_runtime_options",
+        ctypes.c_int,
+        [_V, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32],
+    ),
+    ("qf_clip_unload_vram", ctypes.c_int, [_V, ctypes.POINTER(ctypes.c_uint64)]),
+    ("qf_clip_resident_vram_bytes", ctypes.c_int, [_V, ctypes.POINTER(ctypes.c_uint64)]),
+    ("qf_clip_get_stats", ctypes.c_int, [_V, ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]),
+)
+
+ALL_OPTIONAL_V028_CAPI_SIGNATURES = (
+    _OPTIONAL_AUDIO_EX_CAPI_SIGNATURES
+    + _OPTIONAL_UPSCALER_CAPI_SIGNATURES
+    + _OPTIONAL_OPENH3_CAPI_SIGNATURES
+    + _OPTIONAL_VSR_CAPI_SIGNATURES
+    + _OPTIONAL_FLOW_LOCK_CAPI_SIGNATURES
+    + _OPTIONAL_TRUST_CAPI_SIGNATURES
+    + _OPTIONAL_CLIP_CAPI_SIGNATURES
+)
+
+
+def bind_optional_signatures(lib, signatures, *, cache_attr=None):
+    """Non-intrusively probe and bind an optional C-API group without breaking <0.0.28 libraries."""
+    if lib is None:
+        return False
+    fns = []
+    for name, restype, argtypes in signatures:
+        fn = getattr(lib, name, None)
+        if fn is None or not callable(fn):
+            if cache_attr:
+                try:
+                    setattr(lib, cache_attr, False)
+                except (AttributeError, TypeError):
+                    pass
+            return False
+        fns.append((fn, restype, argtypes))
+    for fn, restype, argtypes in fns:
+        try:
+            fn.restype = restype
+            fn.argtypes = argtypes
+        except (AttributeError, TypeError):
+            pass
+    if cache_attr:
+        try:
+            setattr(lib, cache_attr, True)
+        except (AttributeError, TypeError):
+            pass
+    return True

@@ -1,0 +1,95 @@
+{
+  "family": "pssr",
+  "display": "PSSR (Video Super-Resolution: Fast Base & Quality Base+Draft)",
+  "notes": "PSSR video super-resolution supporting Fast one-step Base inference and Quality Base+Draft iterative detail refinement with temporal affine color stabilization and lossless audio passthrough.",
+  "require_header_check": true,
+  "required_tensor_hints": [
+    "patch_embedding.weight",
+    "blocks.0.self_attn.q.weight",
+    "time_embedding.0.weight"
+  ],
+  "file_hints": {
+    "transformer1": [
+      "*pssr*"
+    ]
+  },
+  "exclude_file_hints": [
+    "*draft*",
+    "*vae*",
+    "*umt5*",
+    "*t5*",
+    "*caption*",
+    "*empty_context*",
+    "*empty_prompt*",
+    "*lora*",
+    "*wan21*",
+    "*wan2.1*"
+  ],
+  "pssr_config": {
+    "align_multiple": 16,
+    "spatial_scale": 8,
+    "temporal_scale": 4,
+    "latent_channels": 16,
+    "cond_channels": 16,
+    "in_dim": 32,
+    "out_dim": 16,
+    "dim": 1536,
+    "ffn_dim": 8960,
+    "num_heads": 12,
+    "num_base_layers": 30,
+    "num_draft_layers": 10,
+    "text_dim": 4096,
+    "max_text_tokens": 512,
+    "freq_dim": 256,
+    "patch_size": [1, 2, 2],
+    "base_nominal_time": 699,
+    "draft_nominal_times": [599, 499, 399],
+    "flow_shift": 5.0,
+    "fast_total_steps": 1,
+    "quality_total_steps": 4,
+    "default_window_frames": 33,
+    "default_window_overlap": 16,
+    "min_window_frames": 5,
+    "max_window_frames": 1025,
+    "window_stride": 4,
+    "default_tile_size": 0,
+    "default_tile_overlap": 64,
+    "min_tile_size": 128,
+    "max_tile_size": 4096,
+    "default_scale": 2.0,
+    "scale_choices": [1.0, 1.5, 2.0],
+    "default_detail_restore": 0.0,
+    "default_static_stabilize": 0.3,
+    "max_static_stabilize": 0.95,
+    "static_thresh_lo": 0.04,
+    "static_thresh_hi": 0.14,
+    "static_radius": 2,
+    "fft_cutoff": 0.2,
+    "fft_order": 2,
+    "fft_eps": 1e-6,
+    "low_vram_budget_mb": 5600,
+    "bytes_per_out_px": 128,
+    "vae_arch": "wan21_causal3d",
+    "empty_context_key": "context",
+    "empty_context_filename": "empty_prompt_context.safetensors",
+    "min_resolution": 64,
+    "max_resolution": 16384,
+    "presets": {
+      "1080p": [1920, 1080],
+      "2k": [2560, 1440],
+      "4k": [3840, 2160]
+    },
+    "vae_latents_mean": [
+      -0.7571, -0.7089, -0.9113, 0.1075,
+      -0.1745, 0.9653, -0.1517, 1.5508,
+      0.4134, -0.0715, 0.5517, -0.3632,
+      -0.1922, -0.9497, 0.2503, -0.2921
+    ],
+    "vae_latents_std": [
+      2.8184, 1.4541, 2.3275, 2.6558,
+      1.2196, 1.7708, 2.6052, 2.0743,
+      3.2687, 2.1526, 2.8652, 1.5579,
+      1.6382, 1.1253, 2.8251, 1.9160
+    ]
+  }
+}

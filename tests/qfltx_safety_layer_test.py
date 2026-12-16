@@ -231,7 +231,8 @@ def _t_extra_conds(src):
         me = mk(_qf=eng, _ENGINE_IGNORED_COND_KEYS=keys, _max_ctx_seq=0)
         try:
             fn(me, **{k: object()})
-            print(f"  [FAIL] extra_conds({k}=..) did NOT raise"); bad += 1
+            print(f"  [FAIL] extra_conds({k}=..) did NOT raise")
+            bad += 1
         except RuntimeError:
             pass
     # (2) a non-reject key (cross_attn only) must NOT raise and must emit c_crossattn.
@@ -240,7 +241,8 @@ def _t_extra_conds(src):
                     _post_connector_seq=lambda s: int(s))
     out = fn(me, cross_attn=torch.zeros(1, 3, 8))
     if "c_crossattn" not in out or not isinstance(out["c_crossattn"], _CONDRegular):
-        print(f"  [FAIL] extra_conds(cross_attn) did not emit c_crossattn: {out}"); bad += 1
+        print(f"  [FAIL] extra_conds(cross_attn) did not emit c_crossattn: {out}")
+        bad += 1
     # (3) documented-accepted keys (frame_rate / attention_mask / latent_image) must NOT raise.
     for k in ("frame_rate", "attention_mask", "latent_image"):
         eng = _MockEngine()
@@ -249,14 +251,16 @@ def _t_extra_conds(src):
         try:
             fn(me, **{k: object(), "cross_attn": torch.zeros(1, 3, 8)})
         except RuntimeError:
-            print(f"  [FAIL] extra_conds({k}=..) wrongly raised (accepted infra)"); bad += 1
+            print(f"  [FAIL] extra_conds({k}=..) wrongly raised (accepted infra)")
+            bad += 1
     # (4) run-start session close is invoked (idempotent no-op when nothing open).
     eng = _MockEngine(open_session=object())
     me = mk(_qf=eng, _ENGINE_IGNORED_COND_KEYS=keys, _max_ctx_seq=0,
                     _post_connector_seq=lambda s: int(s))
     fn(me, cross_attn=torch.zeros(1, 3, 8))
     if eng.end_calls != 1 or eng.current_session is not None:
-        print(f"  [FAIL] extra_conds did not close a stale session (calls={eng.end_calls})"); bad += 1
+        print(f"  [FAIL] extra_conds did not close a stale session (calls={eng.end_calls})")
+        bad += 1
     # (5) frame_rate is CONSUMED, and resolved by COMFY's own model code (the stub's LTXV.extra_conds): the cond's
     #     value passes through unchanged, a graph without one gets comfy's value (the stub's sentinel, not a local 25).
     #     It is the engine session's fps (_call_fps); the old local 25 drove every 24-fps graph off (dead audio).
@@ -274,7 +278,8 @@ def _t_extra_conds(src):
                 _post_connector_seq=lambda s: int(s))
         try:
             out = fn(me, cross_attn=torch.zeros(1, 3, 8))
-            print(f"  [FAIL] unresolvable comfy frame_rate was NOT refused (emitted {out.get('frame_rate')!r})"); bad += 1
+            print(f"  [FAIL] unresolvable comfy frame_rate was NOT refused (emitted {out.get('frame_rate')!r})")
+            bad += 1
         except RuntimeError:
             pass
     finally:
@@ -295,23 +300,28 @@ def _t_call_fps(src):
     for fr in (24.0, 25.0, 30.0):                     # each reaches the session unchanged
         fn(me, {"frame_rate": fr}, True)
         if me._fps != fr:
-            print(f"  [FAIL] opening a session with frame_rate {fr} set fps {me._fps}"); bad += 1
+            print(f"  [FAIL] opening a session with frame_rate {fr} set fps {me._fps}")
+            bad += 1
     fn(me, {"frame_rate": 24.0}, True)
     if me._fps != 24.0:
-        print(f"  [FAIL] opening a session did not adopt frame_rate 24 (fps={me._fps})"); bad += 1
+        print(f"  [FAIL] opening a session did not adopt frame_rate 24 (fps={me._fps})")
+        bad += 1
     try:
         fn(me, {"frame_rate": 24.0}, False)          # same run, same frame rate: fine
     except RuntimeError:
-        print("  [FAIL] an equal frame_rate on an open session was refused"); bad += 1
+        print("  [FAIL] an equal frame_rate on an open session was refused")
+        bad += 1
     try:
         fn(me, {"frame_rate": 25.0}, False)
-        print("  [FAIL] a different frame_rate on an open session was NOT refused"); bad += 1
+        print("  [FAIL] a different frame_rate on an open session was NOT refused")
+        bad += 1
     except RuntimeError:
         pass
     for opening in (True, False):                     # a call without frame_rate: refused, never a default
         try:
             fn(_mock_self(_fps=24.0), {}, opening)
-            print(f"  [FAIL] a call without frame_rate was NOT refused (opening={opening})"); bad += 1
+            print(f"  [FAIL] a call without frame_rate was NOT refused (opening={opening})")
+            bad += 1
         except RuntimeError:
             pass
     # order across QFAVSessionModel._apply_model -> QFLTXAVModel._av_prepare_session: _call_fps before _begin
@@ -336,7 +346,8 @@ def _t_call_fps(src):
             or not any("QFAVSessionModel" in b for b in ltxav_bases) or ltxav_overrides_apply
             or prep_names != ["_call_fps", "_begin"]):
         print(f"  [FAIL] QFLTXAVModel._av_prepare_session does not enforce _call_fps before _begin "
-              f"(av={av_calls}, prep={prep_names}, bases={sorted(ltxav_bases)})"); bad += 1
+              f"(av={av_calls}, prep={prep_names}, bases={sorted(ltxav_bases)})")
+        bad += 1
     # _begin hands the engine exactly self._fps (options_json "fps") - where the old code put its local 25
     beg = ast.parse(_extract_method(src, "QFLTXModel", "_begin"))
     fps_vals = [v for d in ast.walk(beg) if isinstance(d, ast.Dict)
@@ -347,7 +358,8 @@ def _t_call_fps(src):
             and not any(isinstance(n, ast.Constant) and isinstance(n.value, (int, float))
                         for n in ast.walk(fps_vals[0]))):
         print("  [FAIL] QFLTXModel._begin does not send exactly self._fps as the session fps "
-              f"({[ast.unparse(v) for v in fps_vals]})"); bad += 1
+              f"({[ast.unparse(v) for v in fps_vals]})")
+        bad += 1
     print(f"  _call_fps: {'OK' if bad == 0 else 'FAIL'} (opening adopts 24/25/30 unchanged; open session keeps it and "
           "refuses another; no frame_rate -> refused; called before _begin, which sends self._fps)")
     return bad
@@ -368,23 +380,31 @@ def _t_max_ctx_seq(src):
     _ident = lambda s: int(s)   # identity probe: isolates the max/order/untouched arithmetic  # noqa: E731
     bad = 0
     # (a) pos S=10 then neg S=20 → accumulator == 20 (max, not the last value).
-    eng = _MockEngine(); me = mk(_qf=eng, _ENGINE_IGNORED_COND_KEYS=keys, _max_ctx_seq=0,
+    eng = _MockEngine()
+    me = mk(_qf=eng, _ENGINE_IGNORED_COND_KEYS=keys, _max_ctx_seq=0,
                                          _post_connector_seq=_ident)
-    fn(me, cross_attn=torch.zeros(1, 10, 8)); fn(me, cross_attn=torch.zeros(1, 20, 8))
+    fn(me, cross_attn=torch.zeros(1, 10, 8))
+    fn(me, cross_attn=torch.zeros(1, 20, 8))
     if me._max_ctx_seq != 20:
-        print(f"  [FAIL] pos(10)+neg(20) → _max_ctx_seq={me._max_ctx_seq}, expected 20"); bad += 1
+        print(f"  [FAIL] pos(10)+neg(20) → _max_ctx_seq={me._max_ctx_seq}, expected 20")
+        bad += 1
     # (b) reverse order neg S=20 then pos S=10 → still 20 (a smaller later must NOT shrink it).
-    eng = _MockEngine(); me = mk(_qf=eng, _ENGINE_IGNORED_COND_KEYS=keys, _max_ctx_seq=0,
+    eng = _MockEngine()
+    me = mk(_qf=eng, _ENGINE_IGNORED_COND_KEYS=keys, _max_ctx_seq=0,
                                          _post_connector_seq=_ident)
-    fn(me, cross_attn=torch.zeros(1, 20, 8)); fn(me, cross_attn=torch.zeros(1, 10, 8))
+    fn(me, cross_attn=torch.zeros(1, 20, 8))
+    fn(me, cross_attn=torch.zeros(1, 10, 8))
     if me._max_ctx_seq != 20:
-        print(f"  [FAIL] neg(20)+pos(10) → _max_ctx_seq={me._max_ctx_seq}, expected 20 (order-independent)"); bad += 1
+        print(f"  [FAIL] neg(20)+pos(10) → _max_ctx_seq={me._max_ctx_seq}, expected 20 (order-independent)")
+        bad += 1
     # (c) a cross_attn-less call must leave the accumulator UNTOUCHED (the _begin safe-fallback path).
-    eng = _MockEngine(); me = mk(_qf=eng, _ENGINE_IGNORED_COND_KEYS=keys, _max_ctx_seq=7,
+    eng = _MockEngine()
+    me = mk(_qf=eng, _ENGINE_IGNORED_COND_KEYS=keys, _max_ctx_seq=7,
                                          _post_connector_seq=_ident)
     fn(me)
     if me._max_ctx_seq != 7:
-        print(f"  [FAIL] cross_attn-less call changed _max_ctx_seq to {me._max_ctx_seq}, expected 7"); bad += 1
+        print(f"  [FAIL] cross_attn-less call changed _max_ctx_seq to {me._max_ctx_seq}, expected 7")
+        bad += 1
     print(f"  max_ctx_seq: {'OK' if bad == 0 else 'FAIL'} (accumulates max across pos+neg, order-independent; "
           "cross_attn-less untouched)")
     return bad
@@ -410,11 +430,13 @@ def _t_shared_interrupt_helper(src):
     raws.update({f: sum(raw_call in ln for ln in _code_lines(s)) for f, s in fam_srcs.items()})
     if raws["qf_modelpatcher.py (shared)"] != 1:
         print(f"  [FAIL] the shared substrate has {raws['qf_modelpatcher.py (shared)']} raw interrupt-poll "
-              "call lines, expected exactly 1 (inside _interrupt_poll_end_session_on_raise)"); bad += 1
+              "call lines, expected exactly 1 (inside _interrupt_poll_end_session_on_raise)")
+        bad += 1
     for fam_file in fam_srcs:
         if raws[fam_file] != 0:
             print(f"  [FAIL] {fam_file} has {raws[fam_file]} raw interrupt-poll call lines, expected 0 "
-                  "(a family module must route through the shared helper)"); bad += 1
+                  "(a family module must route through the shared helper)")
+            bad += 1
     helper_call = "_interrupt_poll_end_session_on_raise(self._qf)"
     # The image and AV families step through qf_modelpatcher.QFImageSessionModel and QFAVSessionModel:
     # both shared seams must call the interrupt helper, and every family derives from them without
@@ -430,31 +452,39 @@ def _t_shared_interrupt_helper(src):
     for fam_file, fam_src in fam_srcs.items():
         if "(qfmp.QFImageSessionModel," in fam_src:
             if "def _apply_model" in fam_src and "super()._apply_model(" not in fam_src:
-                print(f"  [FAIL] {fam_file} overrides the image seam's _apply_model without delegating to it"); bad += 1
+                print(f"  [FAIL] {fam_file} overrides the image seam's _apply_model without delegating to it")
+                bad += 1
         elif "(qfmp.QFAVSessionModel," in fam_src:
             if "def _apply_model" in fam_src and "super()._apply_model(" not in fam_src:
-                print(f"  [FAIL] {fam_file} overrides the AV seam's _apply_model without delegating to it"); bad += 1
+                print(f"  [FAIL] {fam_file} overrides the AV seam's _apply_model without delegating to it")
+                bad += 1
             if "self._execute_av_group_step(" not in fam_src:
-                print(f"  [FAIL] {fam_file} does not route steps through _execute_av_group_step"); bad += 1
+                print(f"  [FAIL] {fam_file} does not route steps through _execute_av_group_step")
+                bad += 1
         elif sum(helper_call in ln for ln in _code_lines(fam_src)) < 1:
-            print(f"  [FAIL] {fam_file} does not call the shared interrupt helper"); bad += 1
+            print(f"  [FAIL] {fam_file} does not call the shared interrupt helper")
+            bad += 1
     # FUNCTIONAL — the real helper body: interrupt → end + re-raise; no interrupt → no-op.
     helper = _bind_shared_helper(_make_comfy(interrupt_raises=True))
     eng = _MockEngine(open_session=object())
     try:
         helper(eng)
-        print("  [FAIL] helper did not re-raise the interrupt"); bad += 1
+        print("  [FAIL] helper did not re-raise the interrupt")
+        bad += 1
     except _InterruptExc:
         if eng.end_calls != 1 or eng.current_session is not None:
             print(f"  [FAIL] helper interrupt path: end_calls={eng.end_calls} "
-                  f"session={eng.current_session} (expected 1 / None)"); bad += 1
+                  f"session={eng.current_session} (expected 1 / None)")
+            bad += 1
     except BaseException as e:   # noqa: BLE001
-        print(f"  [FAIL] helper raised the wrong type: {type(e).__name__}"); bad += 1
+        print(f"  [FAIL] helper raised the wrong type: {type(e).__name__}")
+        bad += 1
     helper2 = _bind_shared_helper(_make_comfy(interrupt_raises=False))
     eng2 = _MockEngine(open_session=object())
     helper2(eng2)
     if eng2.end_calls != 0:
-        print(f"  [FAIL] helper no-interrupt path called end_session ({eng2.end_calls} times)"); bad += 1
+        print(f"  [FAIL] helper no-interrupt path called end_session ({eng2.end_calls} times)")
+        bad += 1
     print(f"  shared_interrupt_helper: {'OK' if bad == 0 else 'FAIL'} (one raw poll site; every family via "
           "helper; ends+re-raises on BaseException interrupt; no-op otherwise)")
     return bad
@@ -467,15 +497,19 @@ def _t_scale_latent_inpaint(src):
     (the old loud-fail override would break i2v). Positive control: the H3 seam still overrides it."""
     def overrides(text, cls):
         try:
-            _extract_method(text, cls, "scale_latent_inpaint"); return True
+            _extract_method(text, cls, "scale_latent_inpaint")
+            return True
         except AssertionError:
             return False
     for cls in ("QFLTXModel", "QFLTXAVModel"):
         if overrides(src, cls):
-            print(f"  [FAIL] {cls} overrides scale_latent_inpaint (must be inherited)"); return 1
+            print(f"  [FAIL] {cls} overrides scale_latent_inpaint (must be inherited)")
+            return 1
     if not overrides(open(_OTHER_FAMILY_SRCS["qf_h3_modelpatcher.py"], encoding="utf-8", errors="replace").read(), "QFH3Model"):
-        print("  [FAIL] positive control: QFH3Model no longer overrides scale_latent_inpaint"); return 1
-    print("  scale_latent_inpaint: OK (inherited by LTX/LTXAV, overridden by H3)"); return 0
+        print("  [FAIL] positive control: QFH3Model no longer overrides scale_latent_inpaint")
+        return 1
+    print("  scale_latent_inpaint: OK (inherited by LTX/LTXAV, overridden by H3)")
+    return 0
 
 
 def _t_derive_geometry(src):
@@ -510,24 +544,29 @@ def _t_derive_geometry(src):
         fn(me, x, {"sample_sigmas": full})
         want_frames = (Flat - 1) * kT + 1
         if me._num_frames != want_frames:
-            print(f"  [FAIL] _derive_geometry: num_frames {me._num_frames} != {want_frames}"); bad += 1
+            print(f"  [FAIL] _derive_geometry: num_frames {me._num_frames} != {want_frames}")
+            bad += 1
         if me._num_steps != steps:
-            print(f"  [FAIL] _derive_geometry: num_steps {me._num_steps} != {steps}"); bad += 1
+            print(f"  [FAIL] _derive_geometry: num_steps {me._num_steps} != {steps}")
+            bad += 1
     except RuntimeError as e:
-        print(f"  [FAIL] _derive_geometry raised on a FULL-range schedule: {e}"); bad += 1
+        print(f"  [FAIL] _derive_geometry raised on a FULL-range schedule: {e}")
+        bad += 1
     # 1b) another temporal scale: the frame count must follow the model's latent_format, not a number in the seam.
     lf4 = types.SimpleNamespace(temporal_downscale_ratio=kT // 2, spacial_downscale_ratio=lf.spacial_downscale_ratio)
     me4 = _mock_self(_num_frames=0, _num_steps=0, model_sampling=ms, latent_format=lf4)
     fn(me4, x, {"sample_sigmas": full})
     if me4._num_frames != (Flat - 1) * (kT // 2) + 1:
         print(f"  [FAIL] _derive_geometry ignored the model's latent_format: num_frames {me4._num_frames} at "
-              f"temporal scale {kT // 2}"); bad += 1
+              f"temporal scale {kT // 2}")
+        bad += 1
 
     # 2) no schedule at all -> refuse (the seam cannot invent a step count).
     for name, to in (("missing", {}), ("too-short", {"sample_sigmas": [1.0]})):
         try:
             fn(_mock_self(_num_frames=0, _num_steps=0, model_sampling=ms), x, to)
-            print(f"  [FAIL] _derive_geometry did NOT raise on a {name} sigma schedule"); bad += 1
+            print(f"  [FAIL] _derive_geometry did NOT raise on a {name} sigma schedule")
+            bad += 1
         except RuntimeError:
             pass
 
@@ -543,12 +582,15 @@ def _t_derive_geometry(src):
         try:
             fn(me, x, {"sample_sigmas": sig})
             if me._num_steps != len(sig) - 1:
-                print(f"  [FAIL] _derive_geometry: {name} num_steps {me._num_steps} != {len(sig) - 1}"); bad += 1
+                print(f"  [FAIL] _derive_geometry: {name} num_steps {me._num_steps} != {len(sig) - 1}")
+                bad += 1
         except RuntimeError as e:
-            print(f"  [FAIL] _derive_geometry refused a {name} schedule: {e}"); bad += 1
+            print(f"  [FAIL] _derive_geometry refused a {name} schedule: {e}")
+            bad += 1
     try:
         fn(_mock_self(_num_frames=0, _num_steps=0, model_sampling=ms), x, {"sample_sigmas": [0.3, 0.6, 1.0]})
-        print("  [FAIL] _derive_geometry did NOT raise on a non-decreasing schedule"); bad += 1
+        print("  [FAIL] _derive_geometry did NOT raise on a non-decreasing schedule")
+        bad += 1
     except RuntimeError:
         pass
 
@@ -618,36 +660,44 @@ def _t_begin_audio_receipt(src):
     me, sent = _mk(audio=[0.5] * 101)
     fn(me, x, vemb)
     if len(_receipts()) != 1 or not _receipts()[0].endswith("101 rows"):
-        print(f"  [FAIL] _begin receipts (want one '... 101 rows'): {_receipts()}"); bad += 1
+        print(f"  [FAIL] _begin receipts (want one '... 101 rows'): {_receipts()}")
+        bad += 1
     if len(sent.get("audio_frame_t_scales") or []) != 101:
-        print(f"  [FAIL] _begin did not SEND the 101-row audio scale: keys={sorted(sent)}"); bad += 1
+        print(f"  [FAIL] _begin did not SEND the 101-row audio scale: keys={sorted(sent)}")
+        bad += 1
     # (2) TWO begins on the SAME mock self => TWO lines.
     log.clear()
     me2, _ = _mk(audio=[0.5] * 101)
     fn(me2, x, vemb)
     fn(me2, x, vemb)
     if len(_receipts()) != 2:
-        print(f"  [FAIL] two begins logged {len(_receipts())} receipt(s), want 2: {_receipts()}"); bad += 1
+        print(f"  [FAIL] two begins logged {len(_receipts())} receipt(s), want 2: {_receipts()}")
+        bad += 1
     # (3) no pending audio-mask key => silent AND no audio_frame_t_scales sent.
     log.clear()
     me, sent = _mk(audio=None, video=[0.5] * 13)
     fn(me, x, vemb)
     if _receipts():
-        print(f"  [FAIL] a no-audio-mask begin logged a receipt: {_receipts()}"); bad += 1
+        print(f"  [FAIL] a no-audio-mask begin logged a receipt: {_receipts()}")
+        bad += 1
     if "audio_frame_t_scales" in sent:
-        print("  [FAIL] a no-audio-mask begin still SENT audio_frame_t_scales"); bad += 1
+        print("  [FAIL] a no-audio-mask begin still SENT audio_frame_t_scales")
+        bad += 1
     if len(sent.get("frame_t_scales") or []) != 13:
-        print(f"  [FAIL] _begin did not SEND canonical frame_t_scales: keys={sorted(sent)}"); bad += 1
+        print(f"  [FAIL] _begin did not SEND canonical frame_t_scales: keys={sorted(sent)}")
+        bad += 1
     # (4) a REFUSED begin raises BEFORE the receipt (the line sits after the raise) => no line.
     log.clear()
     me, _ = _mk(audio=[0.5] * 101, accept=False)
     try:
         fn(me, x, vemb)
-        print("  [FAIL] a refused begin did NOT raise"); bad += 1
+        print("  [FAIL] a refused begin did NOT raise")
+        bad += 1
     except RuntimeError:
         pass
     if _receipts():
-        print(f"  [FAIL] a refused begin logged a receipt: {_receipts()}"); bad += 1
+        print(f"  [FAIL] a refused begin logged a receipt: {_receipts()}")
+        bad += 1
     print(f"  begin_audio_receipt: {'OK' if bad == 0 else 'FAIL'} (one line per begin; log == payload; silent "
           "without the key; silent on a refused begin)")
     return bad
@@ -662,7 +712,8 @@ def main():
         try:
             bad += t(src)
         except Exception as e:   # noqa: BLE001 — a harness error is a FAIL, not a crash-through
-            print(f"  [FAIL] {t.__name__} errored: {type(e).__name__}: {e}"); bad += 1
+            print(f"  [FAIL] {t.__name__} errored: {type(e).__name__}: {e}")
+            bad += 1
     print("QFLTX_SAFETY_LAYER:", "PASS" if bad == 0 else f"FAIL ({bad} wrong)")
     return 0 if bad == 0 else 1
 

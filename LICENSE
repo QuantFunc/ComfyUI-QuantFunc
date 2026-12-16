@@ -15,7 +15,7 @@ The authoritative terms for the open plugin source are those published by
 MYNDEER LLC at:
 
     https://www.quantfunc.com/terms
-    https://www.modelscope.cn/models/QuantFunc/Plugin
+    https://releases.quantfunc.com
 
 The open source is provided deliberately: everything in this plugin that touches
 your machine, your files, and the network is auditable Python. See docs/NETWORK.md
@@ -32,13 +32,28 @@ plugin is PROPRIETARY and closed-source. This includes (non-exhaustively):
 
 These binaries are NOT covered by the open-source terms in section 1. They are
 licensed separately under the QuantFunc End User License Agreement (EULA).
-Network and offline behavior:
-  - Running official / standard quantized formats (INT8 ConvRot, A8W4 ConvRot,
-    SM120 NVFP4, dense BF16/FP16) operates 100% offline with no API key and no
-    network access required.
-  - QuantFunc INT4 checkpoints perform a single on-demand HTTPS metadata
-    download on first load and cache it locally; all subsequent loads and
-    inference runs execute 100% offline with zero background heartbeats.
+Network, licensing, and offline policy:
+  - Single-GPU official weights (INT8 ConvRot, A8W4 ConvRot, SM120 NVFP4, dense
+    BF16/FP16), community-standard 4-bit / legacy free QuantFunc INT4 releases
+    (LTX-2.5, Krea-2), and 4-bit builds of strictly non-commercial upstream
+    models (Ideogram 4.6 dev, Bria FIBO 2.0, Qwen-Image-2.1, FLUX.2 [dev] &
+    [klein] 9B) operate permanently free ($0) and 100% offline with zero
+    network checks, zero API key, zero hostname collection, and zero
+    subscription required (subject to each upstream model's license terms).
+  - QuantFunc Pro 4-bit models and Multi-GPU parallel inference
+    (QuantFuncMultiGPUConfig / world_size > 1) include an automatic 7-day
+    API-key-free GPU-hardware-bound free trial on new machines and periodic
+    online subscription renewal with offline operation across Free ($0),
+    Personal ($12/mo or $120/yr; 1 weighted seat, up to 2 consumer GPUs),
+    Studio ($69/mo or $690/yr; 6 weighted seats, up to 4 GPUs including 4-SM
+    workstation/pro cards & 30-day offline slot lock), Team ($219/mo or
+    $2,190/yr; 20 weighted seats, up to 8 GPUs), and Enterprise (Custom)
+    plans (1 seat covers up to 2 GPUs; seats consumed = max(1, ceil(gpus/2))),
+    with self-service device unbinding via https://www.quantfunc.com/account,
+    ephemeral cloud container leases via QF_LICENSE_MODE=cloud_lease, optional
+    sanitized OS hostname (machine_name, <= 128 bytes) display strictly on
+    network-authenticated flows for device identification, and zero
+    background inference telemetry.
 See docs/NETWORK.md for the full network and offline policy.
 
 You may not reverse-engineer, decompile, disassemble, or redistribute the engine

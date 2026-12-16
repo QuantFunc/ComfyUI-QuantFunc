@@ -345,7 +345,16 @@ def _make_nested(tensors):
         return _FallbackNested(tensors)
 
 
-def _upscale_video_x0(video_storage, target_h, target_w, *, upscale_method, upscale_model, sharpness):
+def _upscale_video_x0(
+    video_storage,
+    target_h,
+    target_w,
+    *,
+    upscale_method,
+    upscale_model,
+    sharpness,
+    parallel_config=None,
+):
     """Upscale 5D [B, C, T, H, W] video latent via neural FP32 3D/2D upscaler or classic interpolation."""
     _, _, qfh3up = _import_qf_modules()
     in_h, in_w = int(video_storage.shape[-2]), int(video_storage.shape[-1])
@@ -364,6 +373,15 @@ def _upscale_video_x0(video_storage, target_h, target_w, *, upscale_method, upsc
         model_path = qfh3up.resolve_latent_upscale_model_path(upscale_model, fp)
 
     if model_path is not None:
+        if parallel_config is not None:
+            return qfh3up.upscale_video_latent(
+                video_storage,
+                int(target_h),
+                int(target_w),
+                model_path,
+                sharpness=int(sharpness),
+                parallel_config=parallel_config,
+            )
         return qfh3up.upscale_video_latent(
             video_storage, int(target_h), int(target_w), model_path, sharpness=int(sharpness)
         )
@@ -519,7 +537,7 @@ class QuantFuncH3ProgressiveSampler:
                 "upscale_method": (
                     _upscale_method_choices(),
                     {
-                        "default": "bilinear",
+                        "default": "nearest-exact",
                         "tooltip": "Classic interpolation fallback when upscale_model is 'none'.",
                     },
                 ),
@@ -540,6 +558,12 @@ class QuantFuncH3ProgressiveSampler:
                         "max": 6,
                         "step": 1,
                         "tooltip": "Neural upscaler sharpness tier (1 = most natural default, 6 = sharpest).",
+                    },
+                ),
+                "parallel_config": (
+                    "QF_PARALLEL_CONFIG",
+                    {
+                        "tooltip": "Optional Multi-GPU configuration wired from QuantFunc Multi-GPU Config.",
                     },
                 ),
             },
@@ -565,9 +589,10 @@ class QuantFuncH3ProgressiveSampler:
         latent_high_template,
         noise_seed=0,
         split_step=1,
-        upscale_method="bilinear",
+        upscale_method="nearest-exact",
         upscale_model="none",
         sharpness=1,
+        parallel_config=None,
     ):
         import torch  # noqa: PLC0415
         import comfy.model_management as mm  # noqa: PLC0415
@@ -674,6 +699,7 @@ class QuantFuncH3ProgressiveSampler:
             upscale_method=upscale_method,
             upscale_model=upscale_model,
             sharpness=sharp,
+            parallel_config=parallel_config,
         )
         if latent_format is not None and callable(getattr(latent_format, "process_in", None)):
             vid_x0_high = latent_format.process_in(vid_x0_high_storage)

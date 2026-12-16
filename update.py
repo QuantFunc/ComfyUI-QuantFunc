@@ -15,6 +15,7 @@ Two-phase architecture (pure stdlib in Phase 1; zero heavy imports before Phase 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 import contextlib
 import dataclasses
 import importlib.util
@@ -25,6 +26,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -35,15 +37,14 @@ _PHASE_ENV_VAR = "_QF_UPDATE_PHASE"
 _PHASE_ENGINE = "engine"
 _ENV_ENGINE_BASE_URL = "QF_ENGINE_BASE_URL"
 _ENV_ALLOW_PRIVATE_MIRROR = "QF_ALLOW_PRIVATE_MIRROR"
+_ENV_ENGINE_MIRROR = "QF_ENGINE_MIRROR"
 _ENV_SO_OVERRIDE = "QF_NATIVE_SO_PATH"
 _ENGINE_LOCAL_BUILD_LOCK = ".dev_lib_lock"
 _ENGINE_PLUGIN_VERSION_FILE = "version.json"
 
-_VALID_SOURCES = ("auto", "modelscope", "github")
-_ENGINE_SOURCES = {
-    "modelscope": "https://www.modelscope.cn/models/QuantFunc/Plugin/resolve/master",
-    "github": "https://github.com/QuantFunc/ComfyUI-QuantFunc/releases/download/engine-artifacts",
-}
+_VALID_SOURCES = ("auto", "r2", "cn")
+_RETIRED_SOURCES = ("github", "modelscope")
+_VALID_MIRRORS = ("auto", "global", "cn")
 _ENGINE_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$", re.ASCII)
 _CUDA_ARG_RE = re.compile(r"^(?:cu(12|13)\d{0,2}|(12|13)(?:\.\d+){0,2})$", re.ASCII)
 _NUMERIC_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]+|\d+)$", re.ASCII)
@@ -263,9 +264,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--source",
-        choices=_VALID_SOURCES,
         default="auto",
-        help="Official release source: auto (ModelScope with GitHub fallback), modelscope, or github.",
+        help="Official release source override: auto (default, follows --mirror), r2 (Cloudflare R2), or cn (CN mirror when enabled).",
+    )
+    parser.add_argument(
+        "--mirror",
+        choices=_VALID_MIRRORS,
+        default=None,
+        help="Mirror priority preset for --source auto: auto (follows QF_ENGINE_MIRROR, default global), global (R2), or cn (CN mirror then R2).",
+    )
+    parser.add_argument(
+        "--print-gpu-id",
+        action="store_true",
+        default=False,
+        help="Print whole-machine hardware GPU UUID/fingerprint (without downloading or writing disk) and exit.",
     )
     parser.add_argument(
         "--base-url",
@@ -326,8 +338,29 @@ def _preflight_validate_args(
     if isinstance(args.device, bool) or not isinstance(args.device, int) or args.device < 0:
         raise ValueError(f"--device must be a non-negative integer, got {args.device!r}")
 
-    if args.source not in _VALID_SOURCES:
+    raw_source = "" if args.source is None else str(args.source).strip().lower()
+    if raw_source in _RETIRED_SOURCES:
+        raise ValueError(
+            f"Engine source {args.source!r} was retired in Engine 0.0.28; official engine binaries are now hosted on "
+            f"Cloudflare R2 (https://releases.quantfunc.com/engine). Use '--source auto' (default) or '--source r2', "
+            f"or pass '--base-url <https://...>' for a custom mirror."
+        )
+    if raw_source not in _VALID_SOURCES:
         raise ValueError(f"Unsupported --source {args.source!r}; expected one of {_VALID_SOURCES}")
+
+    arg_mirror = "" if args.mirror is None else str(args.mirror).strip().lower()
+    if arg_mirror and arg_mirror not in _VALID_MIRRORS:
+        raise ValueError(f"Unsupported --mirror {args.mirror!r}; expected one of {_VALID_MIRRORS}")
+    env_mirror = env_map.get(_ENV_ENGINE_MIRROR, "").strip().lower()
+    if env_mirror and env_mirror not in _VALID_MIRRORS:
+        raise ValueError(f"Unsupported {_ENV_ENGINE_MIRROR} {env_mirror!r}; expected one of {_VALID_MIRRORS}")
+    if arg_mirror in ("global", "cn"):
+        mirror = arg_mirror
+    elif env_mirror in ("global", "cn"):
+        mirror = env_mirror
+    else:
+        mirror = "global"
+    mirror_explicit = bool(args.mirror is not None or env_mirror)
 
     cuda_major = _normalize_cuda_major(args.cuda) if args.cuda is not None else None
     sm = _normalize_sm(args.sm) if args.sm is not None else None
@@ -361,10 +394,56 @@ def _preflight_validate_args(
         "cuda_major": cuda_major,
         "sm": sm,
         "version": version,
-        "source": args.source,
+        "source": raw_source,
+        "mirror": mirror,
+        "mirror_explicit": mirror_explicit,
         "base_url": base_url,
         "allow_private_mirror": allow_private_mirror,
     }
+
+
+def _ps_quote(arg: str) -> str:
+    return "'" + str(arg).replace("'", "''") + "'"
+
+
+def format_portable_update_command(repo_root: Path, *, engine_only: bool = True, extra_args: Sequence[str] | list[str] = ()) -> dict[str, str]:
+    """Build portable POSIX shell, Windows cmd.exe, and PowerShell commands using sys.executable (handles spaces/CJK/quotes)."""
+    exe = sys.executable or "python3"
+    script = str(Path(repo_root) / "update.py")
+    argv = [exe, script]
+    if engine_only:
+        argv.append("--engine-only")
+    argv.extend(str(x) for x in extra_args)
+    posix_cmd = " ".join(shlex.quote(a) for a in argv)
+    win_cmd = subprocess.list2cmdline(argv)
+    ps_cmd = "& " + " ".join(_ps_quote(a) for a in argv)
+    return {
+        "posix": _console_safe(posix_cmd),
+        "windows_cmd": _console_safe(win_cmd),
+        "windows_powershell": _console_safe(ps_cmd),
+    }
+
+
+def _run_print_gpu_id(repo_root: Path, device_idx: int) -> dict[str, object]:
+    """Query whole-machine hardware ID via native engine (#84 qf_query_hardware_ids)."""
+    engine_mod = _load_qf_engine(repo_root)
+    query_fn = getattr(engine_mod, "query_hardware_ids", None)
+    if not callable(query_fn):
+        raise RuntimeError("qf_engine.query_hardware_ids (#84) requires QuantFunc Engine >= 0.0.28")
+    hw = dict(query_fn(device_id=device_idx))
+    tier_fn = getattr(engine_mod, "get_license_tier_info", None)
+    tier_info = None
+    if callable(tier_fn):
+        try:
+            lp_fn = getattr(engine_mod, "resolve_license_path", None)
+            lp = lp_fn() if callable(lp_fn) else None
+            tier_info = dict(tier_fn(device_id=device_idx, license_path=lp))
+        except Exception:  # noqa: BLE001
+            tier_info = None
+    hw["status"] = "ok"
+    if tier_info is not None:
+        hw["license"] = tier_info
+    return hw
 
 
 def _run_git(
@@ -602,6 +681,8 @@ def _build_reexec_argv(script_path: Path, args: argparse.Namespace) -> list[str]
         cmd.append("--json")
     if args.source is not None:
         cmd.extend(["--source", str(args.source)])
+    if getattr(args, "mirror", None) is not None:
+        cmd.extend(["--mirror", str(args.mirror)])
     if args.base_url is not None:
         cmd.extend(["--base-url", str(args.base_url)])
     if args.allow_private_mirror:
@@ -901,15 +982,65 @@ def _run_dry_run_engine(
     installed_ver = installed.get("version") if isinstance(installed, dict) else None
 
     base_url = validated["base_url"]
+    norm_mirror = validated.get("mirror", "global")
+    manifest_ver = None
+    manifest_doc = None
+    active_fn = getattr(engine_mod, "_active_static_manifest", None)
+    if callable(active_fn):
+        try:
+            manifest_doc = active_fn(None, requested_version=validated["version"], base_url=base_url)
+        except Exception:  # noqa: BLE001
+            manifest_doc = None
+    if isinstance(manifest_doc, dict) and isinstance(manifest_doc.get("engine_version"), str):
+        manifest_ver = manifest_doc["engine_version"]
+
+    norm_source = str(validated["source"])
+    sources: list[str] = []
     if isinstance(base_url, str):
         sources = [base_url]
-    elif args.source == "auto":
-        sources = [_ENGINE_SOURCES["modelscope"], _ENGINE_SOURCES["github"]]
-    else:
-        sources = [_ENGINE_SOURCES[args.source]]
+    elif isinstance(manifest_doc, dict) and callable(getattr(engine_mod, "resolve_manifest_download_plan", None)):
+        sets = manifest_doc.get("sets") or {}
+        gpu_set = next((k for k, sms in sets.items() if int(sm) in sms), None)
+        if gpu_set is not None:
+            plan = engine_mod.resolve_manifest_download_plan(
+                manifest_doc,
+                plat_key="win32" if plat_subdir == "windows" else plat_subdir,
+                major=int(cuda_major),
+                gpu_set=gpu_set,
+                source=norm_source,
+                mirror=norm_mirror,
+                base_url=base_url,
+                allow_private_mirror=bool(validated["allow_private_mirror"]),
+            )
+            sources = [u for _, u, _ in plan["host"]["urls"]]
+    if not sources:
+        if norm_source == "cn":
+            raise ValueError(
+                "Engine source 'cn' is not enabled in any active local manifest (sources.cn_base is null); "
+                "use '--source auto' or '--source r2'."
+            )
+        resolve_fn = getattr(engine_mod, "_resolve_engine_sources", None)
+        if callable(resolve_fn):
+            sources = [
+                u
+                for _, u, _ in resolve_fn(
+                    source=norm_source,
+                    mirror=norm_mirror,
+                    base_url=base_url,
+                    allow_private_mirror=bool(validated["allow_private_mirror"]),
+                )
+            ]
+        else:
+            src_map = getattr(engine_mod, "_ENGINE_SOURCES", None)
+            if isinstance(src_map, dict):
+                if norm_source == "auto":
+                    order = ("cn", "r2") if norm_mirror == "cn" else ("r2",)
+                    sources = [src_map[k] for k in order if isinstance(src_map.get(k), str) and src_map[k]]
+                elif isinstance(src_map.get(norm_source), str) and src_map[norm_source]:
+                    sources = [src_map[norm_source]]
 
     bin_dir = repo_root / "bin" / plat_subdir
-    target_ver = validated["version"]
+    target_ver = validated["version"] or manifest_ver
     return {
         "status": "dry_run",
         "plugin_version": plugin_version,
@@ -919,13 +1050,15 @@ def _run_dry_run_engine(
         "sm": int(sm),
         "installed_version": installed_ver,
         "target_version": target_ver,
-        "source": args.source,
+        "source": norm_source,
+        "mirror": norm_mirror,
         "sources": sources,
         "allow_private_mirror": bool(validated["allow_private_mirror"]),
         "force": bool(args.force),
         "bin_dir": str(bin_dir),
+        "portable_command": format_portable_update_command(repo_root, engine_only=True),
         "detail": (
-            f"Planned engine update (CUDA {cuda_major}, SM {sm}, "
+            f"Planned engine update (CUDA {cuda_major}, SM {sm}, mirror={norm_mirror}, "
             f"target={target_ver or 'latest'}, installed={installed_ver or 'none'})"
         ),
     }
@@ -962,8 +1095,10 @@ def _run_engine_phase(
             explicit_non_default = set()
             if validated["version"] is not None:
                 explicit_non_default.add("version")
-            if args.source != "auto":
+            if validated["source"] != "auto":
                 explicit_non_default.add("source")
+            if validated.get("mirror_explicit"):
+                explicit_non_default.add("mirror")
             if validated["base_url"] is not None:
                 explicit_non_default.add("base_url")
             if validated["allow_private_mirror"]:
@@ -977,7 +1112,8 @@ def _run_engine_phase(
                 {
                     "device_idx": args.device,
                     "version": validated["version"],
-                    "source": args.source,
+                    "source": validated["source"],
+                    "mirror": validated.get("mirror", "global"),
                     "base_url": validated["base_url"],
                     "allow_private_mirror": bool(validated["allow_private_mirror"]),
                     "cuda_major": validated["cuda_major"],
@@ -999,8 +1135,10 @@ def _run_engine_phase(
             explicit_non_default.add("force")
         if validated["version"] is not None:
             explicit_non_default.add("version")
-        if args.source != "auto":
+        if validated["source"] != "auto":
             explicit_non_default.add("source")
+        if validated.get("mirror_explicit"):
+            explicit_non_default.add("mirror")
         if validated["base_url"] is not None:
             explicit_non_default.add("base_url")
         if validated["allow_private_mirror"]:
@@ -1015,7 +1153,8 @@ def _run_engine_phase(
                 "device_idx": args.device,
                 "force": bool(args.force),
                 "version": validated["version"],
-                "source": args.source,
+                "source": validated["source"],
+                "mirror": validated.get("mirror", "global"),
                 "base_url": validated["base_url"],
                 "allow_private_mirror": bool(validated["allow_private_mirror"]),
                 "cuda_major": validated["cuda_major"],
@@ -1027,9 +1166,11 @@ def _run_engine_phase(
         try:
             installed = install_fn(**call_kw)
         except PermissionError as exc:
+            cmds = format_portable_update_command(repo_root, engine_only=True)
             raise RuntimeError(
                 f"Engine files are locked by another process ({exc}). "
-                f"Close ComfyUI completely and re-run: python update.py --engine-only"
+                f"Close ComfyUI completely and re-run: python update.py --engine-only "
+                f"(portable: {cmds['windows_cmd'] if platform.system() == 'Windows' else cmds['posix']})"
             ) from exc
 
         if isinstance(installed, dict):
@@ -1074,9 +1215,15 @@ def _print_engine_summary(engine_info: dict[str, object]) -> None:
     parts = [f"[update] engine: {status}"]
     if ver:
         parts.append(f"version={ver}")
+    req_plugin = engine_info.get("required_plugin_version")
+    if status == "plugin_update_required" and req_plugin:
+        parts.append(f"required_plugin>={req_plugin}")
     if detail:
         parts.append(f"({detail})")
     _write_line(" ".join(parts))
+    rel_notes = engine_info.get("release_notes_url")
+    if isinstance(rel_notes, str) and rel_notes:
+        _write_line(f"[update] release_notes: {rel_notes}")
 
 
 def _emit_error(
@@ -1116,6 +1263,23 @@ def main(argv: list[str] | None = None) -> int:
 
     script_path = Path(__file__).resolve()
     repo_root = script_path.parent
+    if getattr(args, "print_gpu_id", False):
+        if args.git_only:
+            return _emit_error(args, mode, "Cannot combine --git-only with --print-gpu-id")
+        try:
+            hw_info = _run_print_gpu_id(repo_root, int(args.device))
+        except Exception as exc:  # noqa: BLE001
+            return _emit_error(args, mode, str(exc))
+        if args.json:
+            _emit_json({"ok": True, "mode": "print_gpu_id", "git": None, "engine": hw_info, "error": None})
+        else:
+            _write_line(f"machine_gpu_uuid: {hw_info.get('machine_gpu_uuid', '')}")
+            _write_line(f"machine_fingerprint_sha256: {hw_info.get('machine_fingerprint_sha256', '')}")
+            _write_line(
+                f"physical_gpu_count: {hw_info.get('physical_gpu_count', 0)}  "
+                f"visible_gpu_count: {hw_info.get('visible_gpu_count', 0)}"
+            )
+        return 0
     in_engine_phase = bool(args.engine_only or os.environ.get(_PHASE_ENV_VAR) == _PHASE_ENGINE)
 
     # 2. Phase 2: engine-only (or re-exec'd child with _QF_UPDATE_PHASE=engine).

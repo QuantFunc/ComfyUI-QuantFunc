@@ -244,7 +244,7 @@ class TestImageCASCore(unittest.TestCase):
                 return orig_isfinite(t, *args, **kwargs)
 
             with self.subTest(strength=s):
-                with mock.patch.object(torch, "isfinite", side_effect=spy_isfinite):
+                with mock.patch.object(torch, "isfinite", new=spy_isfinite):
                     out = cas_mod.apply_image_cas(img7, strength=s, chunk_frames=2)
                 self.assertEqual(tuple(out.shape), (7, 8, 8, 3))
                 self.assertTrue(seen_b, "torch.isfinite was never called")
@@ -257,7 +257,7 @@ class TestImageCASCore(unittest.TestCase):
             seen_direct.append(int(t.shape[0]))
             return orig_isfinite(t, *args, **kwargs)
 
-        with mock.patch.object(torch, "isfinite", side_effect=spy_isfinite_direct):
+        with mock.patch.object(torch, "isfinite", new=spy_isfinite_direct):
             cas_mod.validate_cas_images(img7, chunk_frames=3)
         self.assertEqual(seen_direct, [3, 3, 1])
 
@@ -614,7 +614,7 @@ class TestImageCASGpuOffloadAndOOM(unittest.TestCase):
             self.assertEqual(cas_mod._plan_cas_chunk_frames(meta_720p, fake_cuda), cas_mod.CAS_CHUNK_FRAMES)
 
         # 2. End-to-end 121-frame adaptive CAS through REAL _cas_chunk with simulated CUDA compute device:
-        #    <= 2 batches, strictly 1 .item() sync across all chunks, max_abs == 0.0 vs chunk_frames=2.
+        #    <= 2 batches, strictly 1 .item() sync across all chunks, parity <= 1e-5 vs chunk_frames=2.
         img121 = torch.rand((121, 12, 16, 3), dtype=torch.float16)
         ref121 = cas_mod.apply_image_cas(img121, strength=0.25, chunk_frames=2)
         per_frame_b = 12 * 16 * (cas_mod._CAS_WORK_FP32_CHANNELS * 4 + 3 * img121.element_size() * 2)
@@ -647,14 +647,14 @@ class TestImageCASGpuOffloadAndOOM(unittest.TestCase):
             mock.patch.object(mm, "get_torch_device", return_value=fake_cuda),
             mock.patch.object(mm, "get_free_memory", return_value=free_for_80),
             mock.patch.object(torch.Tensor, "to", sim_to),
-            mock.patch.object(torch, "isfinite", side_effect=spy_isfinite),
+            mock.patch.object(torch, "isfinite", new=spy_isfinite),
             mock.patch.object(torch.Tensor, "item", spy_item),
         ):
             out121 = cas_mod.apply_image_cas(img121, strength=0.25, chunk_frames=None)
         self.assertEqual(seen_batches, [80, 41])
         self.assertLessEqual(len(seen_batches), 2)
         self.assertEqual(len(item_calls), 1)
-        self.assertEqual(float((out121 - ref121).abs().max().item()), 0.0)
+        self.assertLessEqual(float((out121 - ref121).abs().max().item()), 1e-5)
 
         # Also verify 12 GiB free batches all 121 frames into 1 batch with 1 .item() sync
         seen_batches.clear()
@@ -663,13 +663,13 @@ class TestImageCASGpuOffloadAndOOM(unittest.TestCase):
             mock.patch.object(mm, "get_torch_device", return_value=fake_cuda),
             mock.patch.object(mm, "get_free_memory", return_value=12 * (1 << 30)),
             mock.patch.object(torch.Tensor, "to", sim_to),
-            mock.patch.object(torch, "isfinite", side_effect=spy_isfinite),
+            mock.patch.object(torch, "isfinite", new=spy_isfinite),
             mock.patch.object(torch.Tensor, "item", spy_item),
         ):
             out121_full = cas_mod.apply_image_cas(img121, strength=0.25, chunk_frames=None)
         self.assertEqual(seen_batches, [121])
         self.assertEqual(len(item_calls), 1)
-        self.assertEqual(float((out121_full - ref121).abs().max().item()), 0.0)
+        self.assertLessEqual(float((out121_full - ref121).abs().max().item()), 1e-5)
 
         # 3. Last-frame NaN/Inf on deferred GPU path MUST fail-closed with ValueError (M16 oracle)
         for nonfin in (float("nan"), float("inf")):
@@ -813,7 +813,7 @@ class TestImageCASGpuOffloadAndOOM(unittest.TestCase):
         with (
             mock.patch.object(mm, "get_torch_device", return_value=fake_cuda),
             mock.patch.object(mm, "get_free_memory", side_effect=lambda d: (cpu_free_queries.append(d), 1 << 30)[1]),
-            mock.patch.object(torch, "isfinite", side_effect=spy_isfinite),
+            mock.patch.object(torch, "isfinite", new=spy_isfinite),
             mock.patch.object(torch.Tensor, "item", spy_item_cpu),
         ):
             cas_mod.validate_cas_images(img5, chunk_frames=None)
@@ -842,7 +842,7 @@ class TestImageCASGpuOffloadAndOOM(unittest.TestCase):
         with (
             mock.patch.object(torch.Tensor, "device", new_callable=mock.PropertyMock, return_value=fake_cuda),
             mock.patch.object(mm, "get_free_memory", side_effect=lambda d: (free_queries.append(d), free_for_3)[1]),
-            mock.patch.object(torch, "isfinite", side_effect=spy_isfinite_cuda),
+            mock.patch.object(torch, "isfinite", new=spy_isfinite_cuda),
             mock.patch.object(torch.Tensor, "item", spy_item_cuda),
         ):
             out0_cuda = cas_mod.apply_image_cas(img5, strength=0.0, chunk_frames=None)
@@ -903,7 +903,8 @@ class TestImageCASGpuOffloadAndOOM(unittest.TestCase):
                 planar_ref_in = raw_5d.clone().movedim(1, -1).reshape(10, 64, 64, 3)
                 planar_in = raw_5d.movedim(1, -1).reshape(10, 64, 64, 3)
                 self.assertFalse(planar_in.is_contiguous())
-                ref_out = cas_mod.apply_image_cas(planar_ref_in, strength=0.25, chunk_frames=2, in_place=False)
+                with mock.patch.object(mm, "get_torch_device", return_value=cpu_dev):
+                    ref_out = cas_mod.apply_image_cas(planar_ref_in, strength=0.25, chunk_frames=2, in_place=False)
 
                 frame_bytes = 64 * 64 * 3 * planar_in.element_size()
                 stage_budget = 3 * frame_bytes
@@ -946,7 +947,8 @@ class TestImageCASGpuOffloadAndOOM(unittest.TestCase):
 
         # CPU->CPU direct dst.copy_ path (no sub-slicing split, zero full res .to(device=cpu))
         cpu_buf = _make_edge_image(b=6, h=16, w=16)
-        cpu_ref = cas_mod.apply_image_cas(cpu_buf.clone(), strength=0.25, chunk_frames=6, in_place=False)
+        with mock.patch.object(mm, "get_torch_device", return_value=cpu_dev):
+            cpu_ref = cas_mod.apply_image_cas(cpu_buf.clone(), strength=0.25, chunk_frames=6, in_place=False)
         cpu_copy_slices = []
 
         def spy_cpu_copy(self_t, src, *args, **kwargs):

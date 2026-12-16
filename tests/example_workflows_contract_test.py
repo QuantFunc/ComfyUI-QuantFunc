@@ -73,6 +73,17 @@ EXPECTED_WORKFLOWS = {
     "QuantFunc-FaceRefine-Image.json",
 }
 
+VSR_WORKFLOWS = {
+    "QuantFunc-PSSR-VideoUpscale.json",
+    "QuantFunc-OpenH3-Regenerate-2K-IC.json",
+    "QuantFunc-OpenH3-Regenerate-4K.json",
+    "QuantFunc-Upscale-SeedVR2-4K.json",
+    "QuantFunc-Upscale-RelayVSR-4K.json",
+    "QuantFunc-Upscale-FlashVSR-4K.json",
+}
+
+ALL_SHIPPED_WORKFLOWS = EXPECTED_WORKFLOWS | VSR_WORKFLOWS
+
 H3_FLEX_SCHEDULER_TYPE = "QuantFuncH3FlexScheduler"
 H3_FLEX_DEFAULT_STEPS = "6"
 H3_PROGRESSIVE_SAMPLER_TYPE = "QuantFuncH3ProgressiveSampler"
@@ -131,8 +142,12 @@ REGION_REFINE_WIDGET_KEYS = (
     "identity_anchor",
     "chunk_frames",
     "overlap_frames",
+    "refine_mode",
+    "face_id_model",
 )
-REGION_REFINE_DEFAULT_WIDGETS = [512, 2, 0.35, 0.0, 0.85, "face_ellipse", 1.0, 0, "randomize", True, True, 260, 9]
+REGION_REFINE_DEFAULT_WIDGETS = [
+    512, 2, 0.35, 0.0, 0.85, "face_ellipse", 1.0, 0, "randomize", True, True, 260, 9, "auto", "auto",
+]
 FACE_REFINE_WORKFLOW_SPECS = {
     "QuantFunc-FaceRefine-Video.json": {
         "kind": "video",
@@ -772,7 +787,11 @@ def load_loader_schemas():
             if isinstance(part_key, ast.Constant) and part_key.value in ("required", "optional"):
                 for k_node, v_node in zip(part_dict.keys, part_dict.values):
                     wname = k_node.value
+                    if wname == "parallel_config":
+                        continue
                     wspec = _normalize_widget_spec(_eval_ast_spec(v_node, constants, family_presets))
+                    if wspec.get("kind") == "QF_PARALLEL_CONFIG":
+                        continue
                     widgets.append((wname, wspec))
         schemas[cls_node.name] = {
             "family": family,
@@ -1089,7 +1108,7 @@ def _validate_qi21(name, doc, loaders):
         raise ValueError(f"{name}: QI-2.1 workflow missing active KSampler")
     loader_ids = {n["id"] for n, _ in qi_loaders if n.get("mode", 0) == 0}
     sampler_ids = {n["id"] for n in samplers}
-    model_edges = {(l[1], l[3]) for l in doc["links"] if l[5] == "MODEL"}
+    model_edges = {(lnk[1], lnk[3]) for lnk in doc["links"] if lnk[5] == "MODEL"}
     loras = [n for n in doc["nodes"] if n.get("type") == "QuantFuncNativeLoRA"]
 
     if name in QI21_BASE_ALPHA_WORKFLOWS:
@@ -1224,7 +1243,7 @@ def _validate_video_resolution_wiring(name, doc):
         )
 
     exp_w, exp_h, exp_s1w, exp_s1h = compute_video_resolution(wv[0], wv[1], wv[2])
-    links_by_id = {l[0]: l for l in doc["links"]}
+    links_by_id = {lnk[0]: lnk for lnk in doc["links"]}
 
     def _assert_wire(src_node, src_slot, dst_node, input_name, expected_type="INT"):
         dst_inputs = dst_node.get("inputs") or []
@@ -1500,6 +1519,20 @@ def _validate_ltx25(name, doc, loaders):
     for stale in ("`pinned_memory` is ON by default.", "`pinned_memory` 默认开启。"):
         if stale in note_text:
             raise ValueError(f"{name}: LTX-2.5 MarkdownNote id=1 contains stale pinned_memory default ON {stale!r}")
+    if any(n.get("type") in ("VAELoader", "QuantFuncH3VAE") for n in doc["nodes"]):
+        raise ValueError(f"{name}: LTX-2.5 workflow must use QuantFuncFastVAE instead of stock VAELoader/QuantFuncH3VAE")
+    qf_vaes = [n for n in doc["nodes"] if n.get("type") == "QuantFuncFastVAE"]
+    if len(qf_vaes) != 2:
+        raise ValueError(f"{name}: LTX-2.5 workflow expected 2 QuantFuncFastVAE nodes (video + audio), got {len(qf_vaes)}")
+    vae_files = []
+    for vn in qf_vaes:
+        _validate_quantfunc_fast_vae_node(name, doc, vn)
+        vae_files.append(vn["widgets_values"][0])
+    if set(vae_files) != {"ltx-2.5-video-vae-bf16.safetensors", "ltx-2.5-audio-vae-bf16.safetensors"}:
+        raise ValueError(f"{name}: LTX-2.5 QuantFuncFastVAE files mismatch: {vae_files!r}")
+    for tok in ("QuantFuncFastVAE", "ltx-2.5-video-vae-bf16.safetensors", "ltx-2.5-audio-vae-bf16.safetensors"):
+        if tok not in note_text:
+            raise ValueError(f"{name}: LTX-2.5 MarkdownNote id=1 missing FastVAE token {tok!r}")
     _validate_video_resolution_wiring(name, doc)
 
 
@@ -1622,7 +1655,7 @@ def _validate_h3_lora_and_model_chain(
         if not isinstance(models, list) or models != expected_entry:
             raise ValueError(f"{name}: QuantFuncNativeLoRA properties.models={models!r} != {expected_entry!r}")
 
-    model_edges = [(l[1], l[3]) for l in doc["links"] if l[5] == "MODEL"]
+    model_edges = [(lnk[1], lnk[3]) for lnk in doc["links"] if lnk[5] == "MODEL"]
     loader_id, lora_id = loader_node["id"], lora["id"]
     loader_out = [dst for src, dst in model_edges if src == loader_id]
     if loader_out != [lora_id]:
@@ -1789,7 +1822,7 @@ def _validate_minimax_h3(name, raw_text, doc, loaders):
     cvs = [n for n in doc["nodes"] if n.get("type") == "CreateVideo" and n.get("mode", 0) == 0]
     if len(vdecs) != 1 or len(cvs) != 1:
         raise ValueError(f"{name}: expected unique active VAEDecode and CreateVideo nodes")
-    links_by_id = {l[0]: l for l in doc["links"]}
+    links_by_id = {lnk[0]: lnk for lnk in doc["links"]}
     cv_img_inp = next((i for i in (cvs[0].get("inputs") or []) if i.get("name") == "images"), None)
     cv_img_lid = cv_img_inp.get("link") if cv_img_inp else None
     if cv_img_lid not in links_by_id or links_by_id[cv_img_lid][1] != vdecs[0]["id"] or links_by_id[cv_img_lid][5] != "IMAGE":
@@ -1867,7 +1900,7 @@ def _validate_minimax_h3_lightx2v_4step(name, doc, h3_loaders, note_text):
 
     splits = [n for n in doc["nodes"] if n.get("type") == "SplitSigmas"]
     upscales = [n for n in doc["nodes"] if n.get("type") == "QuantFuncH3LatentUpscale"]
-    sigmas_edges = {(l[1], l[2], l[3]) for l in doc["links"] if l[5] == "SIGMAS"}
+    sigmas_edges = {(lnk[1], lnk[2], lnk[3]) for lnk in doc["links"] if lnk[5] == "SIGMAS"}
     if not sspec["double_sampling"]:
         if splits or upscales or prog_nodes:
             raise ValueError(
@@ -1900,7 +1933,7 @@ def _validate_minimax_h3_lightx2v_4step(name, doc, h3_loaders, note_text):
 
         s1 = next(n for n in doc["nodes"] if n.get("type") == sspec["stage1_type"] and n.get("mode", 0) == 0)
         s2 = next(n for n in doc["nodes"] if n.get("type") == sspec["stage2_type"] and n.get("mode", 0) == 0)
-        links_by_id = {l[0]: l for l in doc["links"]}
+        links_by_id = {lnk[0]: lnk for lnk in doc["links"]}
         nodes_by_id = {n["id"]: n for n in doc["nodes"]}
         ps_in = {inp.get("name"): inp.get("link") for inp in (ps.get("inputs") or [])}
         for req_slot, exp_src_id, exp_src_slot, exp_ltype in (
@@ -1910,10 +1943,10 @@ def _validate_minimax_h3_lightx2v_4step(name, doc, h3_loaders, note_text):
             lid = ps_in.get(req_slot)
             if lid not in links_by_id:
                 raise ValueError(f"{name}: {H3_PROGRESSIVE_SAMPLER_TYPE}.{req_slot} is unwired")
-            l = links_by_id[lid]
-            if l[1] != exp_src_id or l[2] != exp_src_slot or l[5] != exp_ltype:
+            lnk = links_by_id[lid]
+            if lnk[1] != exp_src_id or lnk[2] != exp_src_slot or lnk[5] != exp_ltype:
                 raise ValueError(
-                    f"{name}: {H3_PROGRESSIVE_SAMPLER_TYPE}.{req_slot} must wire from node {exp_src_id}:{exp_src_slot} ({exp_ltype}), got {l!r}"
+                    f"{name}: {H3_PROGRESSIVE_SAMPLER_TYPE}.{req_slot} must wire from node {exp_src_id}:{exp_src_slot} ({exp_ltype}), got {lnk!r}"
                 )
         gl_lid, gh_lid = ps_in.get("guider_low"), ps_in.get("guider_high")
         if gl_lid not in links_by_id or gh_lid not in links_by_id:
@@ -2022,8 +2055,12 @@ def _validate_minimax_h3_lightx2v_4step(name, doc, h3_loaders, note_text):
     ]
     if not sspec["double_sampling"]:
         stale_4step_note.extend(["2+2", "2 steps at", "remaining 2 steps", "跑 2 步", "剩余 2 步"])
+    stale_check_note = (
+        note_text.replace("`refine_mode` 默认 `auto`", "`refine_mode` [auto-exempt]")
+        .replace("`face_id_model` 默认 `auto`", "`face_id_model` [auto-exempt]")
+    )
     for stale_tok in stale_4step_note:
-        if stale_tok in note_text:
+        if stale_tok in stale_check_note:
             raise ValueError(f"{name}: MarkdownNote id=1 contains stale {stale_tok!r}")
 
 
@@ -2126,7 +2163,7 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
 
     splits = [n for n in doc["nodes"] if n.get("type") == "SplitSigmas"]
     upscales = [n for n in doc["nodes"] if n.get("type") == "QuantFuncH3LatentUpscale"]
-    sigmas_edges = {(l[1], l[2], l[3]) for l in doc["links"] if l[5] == "SIGMAS"}
+    sigmas_edges = {(lnk[1], lnk[2], lnk[3]) for lnk in doc["links"] if lnk[5] == "SIGMAS"}
     if not spec["double_sampling"]:
         if splits or upscales or prog_nodes:
             raise ValueError(
@@ -2224,7 +2261,7 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
         ):
             raise ValueError(f"{name}: PrimitiveInt id={prim['id']} widgets_values_named={pwvn!r} out of sync")
 
-        links_by_id = {l[0]: l for l in doc["links"]}
+        links_by_id = {lnk[0]: lnk for lnk in doc["links"]}
         nodes_by_id = {n["id"]: n for n in doc["nodes"]}
         for label, target in (("Stage 1", s1), ("Stage 2", s2)):
             slot = next(
@@ -2251,10 +2288,10 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
             lid = ps_in.get(req_slot)
             if lid not in links_by_id:
                 raise ValueError(f"{name}: {H3_PROGRESSIVE_SAMPLER_TYPE}.{req_slot} is unwired")
-            l = links_by_id[lid]
-            if l[1] != exp_src_id or l[2] != exp_src_slot or l[5] != exp_ltype:
+            lnk = links_by_id[lid]
+            if lnk[1] != exp_src_id or lnk[2] != exp_src_slot or lnk[5] != exp_ltype:
                 raise ValueError(
-                    f"{name}: {H3_PROGRESSIVE_SAMPLER_TYPE}.{req_slot} must wire from node {exp_src_id}:{exp_src_slot} ({exp_ltype}), got {l!r}"
+                    f"{name}: {H3_PROGRESSIVE_SAMPLER_TYPE}.{req_slot} must wire from node {exp_src_id}:{exp_src_slot} ({exp_ltype}), got {lnk!r}"
                 )
         gl_lid, gh_lid = ps_in.get("guider_low"), ps_in.get("guider_high")
         if gl_lid not in links_by_id or gh_lid not in links_by_id:
@@ -2357,8 +2394,12 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
     for tok in ("saved as `int8`", "saved as `balanced`", "本工作流预置 **`int8`**", "本工作流预置 **`balanced`**"):
         if tok not in note_text:
             raise ValueError(f"{name}: MarkdownNote id=1 missing preset token {tok!r}")
+    stale_check_note = (
+        note_text.replace("`refine_mode` 默认 `auto`", "`refine_mode` [auto-exempt]")
+        .replace("`face_id_model` 默认 `auto`", "`face_id_model` [auto-exempt]")
+    )
     for stale in ("default `auto`", "kept `off` by default", "saved as `fast`", "默认 `auto`", "默认关闭（**`off`**）", "本工作流预置 **`fast`**"):
-        if stale in note_text:
+        if stale in stale_check_note:
             raise ValueError(f"{name}: MarkdownNote id=1 contains stale default {stale!r}")
 
 
@@ -2903,7 +2944,7 @@ def _validate_moss_image(name, doc, loaders):
 def _validate_visual_ref_slots(name, doc, cond_slots, *, require_parity=False, aggregate_nodes=False):
     """Verify conditioning node visual reference slots wire to LoadImage and (for double-sampling) Stage 2 matches Stage 1."""
     nodes_by_id = {n["id"]: n for n in doc["nodes"]}
-    links_by_id = {l[0]: l for l in doc["links"]}
+    links_by_id = {lnk[0]: lnk for lnk in doc["links"]}
     stage_ref_srcs = []
     for cond_type, slot_names in cond_slots:
         cond_nodes = [n for n in doc["nodes"] if n.get("type") == cond_type and n.get("mode", 0) == 0]
@@ -3012,8 +3053,8 @@ def _validate_standalone_cond_select(name, doc, spec):
             raise ValueError(f"{name}: {COND_SELECT_NODE_TYPE} widgets_values_named[{key!r}]={got!r} != {exp!r}")
 
     nodes_by_id = {n["id"]: n for n in doc["nodes"]}
-    links_by_id = {l[0]: l for l in doc["links"]}
-    model_edges = [(l[1], l[3]) for l in doc["links"] if l[5] == "MODEL"]
+    links_by_id = {lnk[0]: lnk for lnk in doc["links"]}
+    model_edges = [(lnk[1], lnk[3]) for lnk in doc["links"] if lnk[5] == "MODEL"]
     cs_id = cs["id"]
 
     exp_up_mode = spec.get("upstream_mode", 0)
@@ -3102,7 +3143,7 @@ def _validate_cond_select(name, doc):
 
 
 def _validate_fd_rr_nodes(name, doc, fd, rr, expected_fd_wv):
-    """Validate QuantFuncFaceDetect (9 widgets) & QuantFuncRegionRefine (13 widgets, no enabled) parity + zero overlap."""
+    """Validate QuantFuncFaceDetect (9 widgets) & QuantFuncRegionRefine (15 widgets, no enabled) parity + zero overlap."""
     for node, ntype, expected_title, keys, expected_wv in (
         (fd, FACE_DETECT_NODE_TYPE, FACE_DETECT_TITLE, FACE_DETECT_WIDGET_KEYS, expected_fd_wv),
         (rr, REGION_REFINE_NODE_TYPE, REGION_REFINE_TITLE, REGION_REFINE_WIDGET_KEYS, REGION_REFINE_DEFAULT_WIDGETS),
@@ -3211,7 +3252,7 @@ def _validate_embedded_muted_face_refine(name, doc, loaders, fd_nodes, rr_nodes)
     _check_node_no_overlap(name, doc, sv_ref)
 
     nodes_by_id = {n["id"]: n for n in doc["nodes"]}
-    links_by_id = {l[0]: l for l in doc["links"]}
+    links_by_id = {lnk[0]: lnk for lnk in doc["links"]}
 
     def _in_src(node, slot_name, expected_ltype):
         inp = next((i for i in (node.get("inputs") or []) if i.get("name") == slot_name), None)
@@ -3222,10 +3263,10 @@ def _validate_embedded_muted_face_refine(name, doc, loaders, fd_nodes, rr_nodes)
             return None
         if lid not in links_by_id:
             raise ValueError(f"{name}: {node['type']}.{slot_name} dangling link {lid!r}")
-        l = links_by_id[lid]
-        if l[5] != expected_ltype:
-            raise ValueError(f"{name}: {node['type']}.{slot_name} link type {l[5]!r} != {expected_ltype!r}")
-        return nodes_by_id[l[1]], l[2]
+        lnk = links_by_id[lid]
+        if lnk[5] != expected_ltype:
+            raise ValueError(f"{name}: {node['type']}.{slot_name} link type {lnk[5]!r} != {expected_ltype!r}")
+        return nodes_by_id[lnk[1]], lnk[2]
 
     # Reuse existing VAEDecode, QuantFuncNativeLoRA (mode=4), QuantFuncFastVAE, pos conditioning, VAEDecodeAudio
     fd_img = _in_src(fd, "images", "IMAGE")
@@ -3412,7 +3453,7 @@ def _validate_face_detect_region_refine(name, doc, loaders=None):
         ))
 
     nodes_by_id = {n["id"]: n for n in doc["nodes"]}
-    links_by_id = {l[0]: l for l in doc["links"]}
+    links_by_id = {lnk[0]: lnk for lnk in doc["links"]}
 
     def _in_src(node, slot_name, expected_ltype):
         inp = next((i for i in (node.get("inputs") or []) if i.get("name") == slot_name), None)
@@ -3423,10 +3464,10 @@ def _validate_face_detect_region_refine(name, doc, loaders=None):
             return None
         if lid not in links_by_id:
             raise ValueError(f"{name}: {node['type']}.{slot_name} dangling link {lid!r}")
-        l = links_by_id[lid]
-        if l[5] != expected_ltype:
-            raise ValueError(f"{name}: {node['type']}.{slot_name} link type {l[5]!r} != {expected_ltype!r}")
-        return nodes_by_id[l[1]], l[2]
+        lnk = links_by_id[lid]
+        if lnk[5] != expected_ltype:
+            raise ValueError(f"{name}: {node['type']}.{slot_name} link type {lnk[5]!r} != {expected_ltype!r}")
+        return nodes_by_id[lnk[1]], lnk[2]
 
     fd_img = _in_src(fd, "images", "IMAGE")
     if fd_img is None or fd_img[0].get("type") != spec["src_type"] or fd_img[0].get("mode", 0) != 0:
@@ -3588,26 +3629,178 @@ def validate_workflow(name, raw_text, loader_schemas):
     return doc
 
 
+_VSR_WORKFLOW_CONTRACTS = {
+    "QuantFunc-PSSR-VideoUpscale.json": {
+        "loader_type": "QuantFuncPSSRLoader",
+        "loader_keys": [
+            "base_model", "draft_model", "vae_name", "empty_context_file",
+            "offload_mode", "attention_backend", "vram_budget_mb", "pinned_memory",
+        ],
+        "upscale_type": "QuantFuncPSSRUpscale",
+        "upscale_keys": [
+            "mode", "scale", "target_preset", "target_width", "target_height",
+            "tile_size", "tile_overlap", "window_frames", "window_overlap",
+            "color_match", "detail_restore", "static_stabilize", "single_pass_decode",
+        ],
+        "note_tokens": ("Usage (English)", "用法说明（中文）", "QuantFunc PSSR Loader", "PSSR"),
+    },
+    "QuantFunc-Upscale-SeedVR2-4K.json": {
+        "loader_type": "QuantFuncSeedVR2Loader",
+        "loader_keys": ["dit_name", "vae_name", "variant", "attention_backend", "offload_mode", "vram_budget_mb"],
+        "upscale_type": "QuantFuncSeedVR2Upscale",
+        "upscale_keys": [
+            "target_resolution", "batch_size", "seed", "control_after_generate",
+            "noise_scale", "color_correction", "fidelity_blend", "tile_size", "tile_overlap",
+        ],
+        "note_tokens": ("Usage (English)", "用法说明（中文）", "QuantFunc SeedVR2 Loader", "SeedVR2"),
+    },
+    "QuantFunc-Upscale-RelayVSR-4K.json": {
+        "loader_type": "QuantFuncRelayVSRLoader",
+        "loader_keys": ["dit_name", "vae_name", "upscale_factor", "attention_backend", "offload_mode", "vram_budget_mb"],
+        "upscale_type": "QuantFuncRelayVSRUpscale",
+        "upscale_keys": [
+            "detail", "seed", "control_after_generate",
+            "noise_scale", "color_correction", "fidelity_blend", "tile_size", "tile_overlap",
+        ],
+        "note_tokens": ("Usage (English)", "用法说明（中文）", "QuantFunc RelayVSR Loader", "RelayVSR"),
+    },
+    "QuantFunc-Upscale-FlashVSR-4K.json": {
+        "loader_type": "QuantFuncFlashVSRLoader",
+        "loader_keys": [
+            "dit_name", "lq_proj_name", "vae_or_tcdecoder_name", "prompt_emb_name",
+            "lq_proj_mode", "mode", "upscale_factor", "attention_backend", "offload_mode", "vram_budget_mb",
+        ],
+        "upscale_type": "QuantFuncFlashVSRUpscale",
+        "upscale_keys": [
+            "topk_ratio", "kv_ratio", "local_range", "seed", "control_after_generate",
+            "noise_scale", "color_correction", "fidelity_blend", "tile_size", "tile_overlap",
+        ],
+        "note_tokens": ("Usage (English)", "用法说明（中文）", "QuantFunc FlashVSR Loader", "FlashVSR"),
+    },
+    "QuantFunc-OpenH3-Regenerate-2K-IC.json": {
+        "h3_variant": "regenerate_2k_ic",
+        "target_resolution": "2k",
+        "tile_mode": "auto",
+        "note_tokens": ("Usage (English)", "用法说明（中文）", "QuantFunc H3 Loader", "QuantFunc Universal Fast VAE", "Open-H3-Regenerate-2K-IC"),
+    },
+    "QuantFunc-OpenH3-Regenerate-4K.json": {
+        "h3_variant": "regenerate_2k",
+        "target_resolution": "4k",
+        "tile_mode": "tiled",
+        "note_tokens": ("Usage (English)", "用法说明（中文）", "QuantFunc H3 Loader", "QuantFunc Universal Fast VAE", "3840x2160"),
+    },
+}
+
+
+def validate_vsr_workflow(name, raw_text, loader_schemas):
+    """Validate Track 3/4 PSSR, OpenH3-Regenerate, and Top-3 VSR shipped workflows."""
+    if name not in _VSR_WORKFLOW_CONTRACTS:
+        raise ValueError(f"{name}: unknown VSR workflow")
+    doc = json.loads(raw_text, object_pairs_hook=_no_duplicate_keys_hook)
+    if not isinstance(doc, dict):
+        raise ValueError(f"{name}: top-level JSON must be an object")
+    _check_topology(name, doc)
+    _check_hygiene(name, raw_text, doc)
+    spec = _VSR_WORKFLOW_CONTRACTS[name]
+    note = next((n for n in doc["nodes"] if n.get("id") == 1 and n.get("type") == "MarkdownNote"), None)
+    if note is None or not isinstance(note.get("widgets_values"), list) or not note["widgets_values"]:
+        raise ValueError(f"{name}: missing bilingual MarkdownNote id=1")
+    ntext = note["widgets_values"][0]
+    if isinstance(note.get("widgets_values_named"), dict) and "text" in note["widgets_values_named"]:
+        if note["widgets_values_named"]["text"] != ntext:
+            raise ValueError(f"{name}: MarkdownNote id=1 widgets_values_named['text'] drift")
+    for tok in spec["note_tokens"]:
+        if tok not in ntext:
+            raise ValueError(f"{name}: MarkdownNote id=1 missing {tok!r}")
+
+    if "h3_variant" in spec:
+        h3_nodes = [n for n in doc["nodes"] if n.get("type") == "QuantFuncH3Loader"]
+        if len(h3_nodes) != 1:
+            raise ValueError(f"{name}: expected 1 QuantFuncH3Loader, got {len(h3_nodes)}")
+        lnode = h3_nodes[0]
+        h3_schema = loader_schemas["QuantFuncH3Loader"]
+        exp_len = len(h3_schema["widgets"])
+        wv = lnode.get("widgets_values")
+        if not isinstance(wv, list) or len(wv) != exp_len:
+            raise ValueError(f"{name}: QuantFuncH3Loader widgets_values len={len(wv) if isinstance(wv, list) else None} != {exp_len}")
+        by_name = {k: wv[idx] for idx, (k, _) in enumerate(h3_schema["widgets"])}
+        if by_name.get("pinned_memory") is not False:
+            raise ValueError(f"{name}: QuantFuncH3Loader pinned_memory={by_name.get('pinned_memory')!r} != False")
+        if by_name.get("attention_backend") != "int8" or by_name.get("sparse_attn") != "balanced":
+            raise ValueError(f"{name}: unexpected H3 loader dials {by_name!r}")
+        qf_vaes = [n for n in doc["nodes"] if n.get("type") == "QuantFuncFastVAE"]
+        if len(qf_vaes) != 1:
+            raise ValueError(f"{name}: expected 1 QuantFuncFastVAE, got {len(qf_vaes)}")
+        _validate_quantfunc_fast_vae_node(name, doc, qf_vaes[0], "fast_h3_vae_v2_24l.safetensors")
+        ksel = next((n for n in doc["nodes"] if n.get("type") == "KSamplerSelect"), None)
+        if ksel is None or (ksel.get("widgets_values") or [None])[0] != "euler":
+            raise ValueError(f"{name}: OpenH3 workflow must wire KSamplerSelect='euler'")
+        regens = [n for n in doc["nodes"] if n.get("type") == "QuantFuncOpenH3Regenerate"]
+        if len(regens) != 1:
+            raise ValueError(f"{name}: expected 1 QuantFuncOpenH3Regenerate, got {len(regens)}")
+        rnode = regens[0]
+        rwvn = rnode.get("widgets_values_named") or {}
+        if len(rnode.get("widgets_values") or []) != 20 or len(rwvn) != 20:
+            raise ValueError(f"{name}: QuantFuncOpenH3Regenerate malformed widgets")
+        if rwvn.get("variant") != spec["h3_variant"]:
+            raise ValueError(f"{name}: OpenH3 variant={rwvn.get('variant')!r} != {spec['h3_variant']!r}")
+        if rwvn.get("target_resolution") != spec["target_resolution"]:
+            raise ValueError(f"{name}: OpenH3 target_resolution={rwvn.get('target_resolution')!r} != {spec['target_resolution']!r}")
+        if rwvn.get("tile_mode") != spec["tile_mode"]:
+            raise ValueError(f"{name}: OpenH3 tile_mode={rwvn.get('tile_mode')!r} != {spec['tile_mode']!r}")
+        return doc
+
+    for role_key, keys_key in (("loader_type", "loader_keys"), ("upscale_type", "upscale_keys")):
+        ntype = spec[role_key]
+        exp_keys = spec[keys_key]
+        hits = [n for n in doc["nodes"] if n.get("type") == ntype]
+        if len(hits) != 1 or hits[0].get("mode", 0) != 0:
+            raise ValueError(f"{name}: expected 1 active {ntype}, got {len(hits)}")
+        node = hits[0]
+        wv = node.get("widgets_values")
+        wvn = node.get("widgets_values_named")
+        if not isinstance(wv, list) or len(wv) != len(exp_keys):
+            raise ValueError(f"{name}: {ntype} widgets_values len={len(wv) if isinstance(wv, list) else None} != {len(exp_keys)}")
+        if not isinstance(wvn, dict) or list(wvn.keys()) != exp_keys:
+            raise ValueError(f"{name}: {ntype} widgets_values_named keys={list(wvn) if isinstance(wvn, dict) else None} != {exp_keys!r}")
+        for idx, k in enumerate(exp_keys):
+            if wvn[k] != wv[idx]:
+                raise ValueError(f"{name}: {ntype}.{k} mismatch {wvn[k]!r} != {wv[idx]!r}")
+        if "pinned_memory" in wvn and wvn["pinned_memory"] is not False:
+            raise ValueError(f"{name}: {ntype}.pinned_memory={wvn['pinned_memory']!r} != False")
+        if "control_after_generate" in wvn and wvn["control_after_generate"] != "randomize":
+            raise ValueError(f"{name}: {ntype}.control_after_generate={wvn['control_after_generate']!r} != 'randomize'")
+    return doc
+
+
 class ExampleWorkflowsContractTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.schemas = load_loader_schemas()
-        cls.raw_workflows = {
+        all_on_disk = {
             p.name: p.read_text(encoding="utf-8")
             for p in sorted(WORKFLOW_DIR.glob("*.json"))
         }
+        cls.all_raw_workflows = all_on_disk
+        cls.raw_workflows = {k: v for k, v in all_on_disk.items() if k in EXPECTED_WORKFLOWS}
+        cls.vsr_raw_workflows = {k: v for k, v in all_on_disk.items() if k in VSR_WORKFLOWS}
 
     def _widget_index(self, cls_name, wname):
         return [k for k, _ in self.schemas[cls_name]["widgets"]].index(wname)
 
     def _mutate_doc(self, wf_name, mutator):
-        doc = copy.deepcopy(json.loads(self.raw_workflows[wf_name]))
+        raw = self.all_raw_workflows[wf_name] if wf_name in self.all_raw_workflows else self.raw_workflows[wf_name]
+        doc = copy.deepcopy(json.loads(raw))
         mutator(doc)
         return json.dumps(doc, indent=2, ensure_ascii=False)
 
     def test_exact_36_example_workflows_exist_and_schemas_loaded(self):
+        self.assertEqual(len(self.all_raw_workflows), 44)
+        self.assertEqual(set(self.all_raw_workflows), ALL_SHIPPED_WORKFLOWS)
         self.assertEqual(len(self.raw_workflows), 38)
         self.assertEqual(set(self.raw_workflows), EXPECTED_WORKFLOWS)
+        self.assertEqual(len(self.vsr_raw_workflows), 6)
+        self.assertEqual(set(self.vsr_raw_workflows), VSR_WORKFLOWS)
         self.assertEqual(
             set(self.schemas),
             {
@@ -3673,8 +3866,8 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         self.assertEqual(legacy_h3_vae_count, 0, "shipped example workflows must use QuantFuncFastVAE, not QuantFuncH3VAE")
         self.assertEqual(
             fast_vae_workflows,
-            EXPECTED_WORKFLOWS - {"QuantFunc-LTX25-t2v.json"},
-            "37/38 shipped workflows (all except LTX-2.5) must wire QuantFuncFastVAE",
+            EXPECTED_WORKFLOWS,
+            "all 38/38 shipped DiT/FaceRefine workflows (incl. LTX-2.5 3-VAE) must wire QuantFuncFastVAE",
         )
         self.assertEqual(len(minimax_h3_vae_files), 10)
         video_vaes = [(w, v) for w, v in minimax_h3_vae_files if "Image-" not in w]
@@ -3690,6 +3883,32 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         self.assertEqual(len(set(h3_prefixes)), 8, f"Duplicate MiniMax-H3 SaveVideo prefixes: {h3_prefixes!r}")
         self.assertEqual(len(img_prefixes), 4)
         self.assertEqual(len(set(img_prefixes)), 4, f"Duplicate MOSS/H3-Image SaveImage prefixes: {img_prefixes!r}")
+
+    def test_all_6_vsr_and_openh3_workflows_pass_contract(self):
+        for wf_name, raw_text in sorted(self.vsr_raw_workflows.items()):
+            with self.subTest(workflow=wf_name):
+                doc = validate_vsr_workflow(wf_name, raw_text, self.schemas)
+                self.assertIsInstance(doc, dict)
+
+        # Negative mutation arms proving fail-closed VSR/OpenH3 contract enforcement:
+        with self.assertRaisesRegex(ValueError, "api_key"):
+            def m_seedvr2_key(doc):
+                n = next(x for x in doc["nodes"] if x["type"] == "QuantFuncSeedVR2Loader")
+                n["widgets_values_named"]["api_key"] = ""
+            validate_vsr_workflow("QuantFunc-Upscale-SeedVR2-4K.json", self._mutate_doc("QuantFunc-Upscale-SeedVR2-4K.json", m_seedvr2_key), self.schemas)
+
+        with self.assertRaisesRegex(ValueError, "pinned_memory"):
+            def m_pssr_pin(doc):
+                n = next(x for x in doc["nodes"] if x["type"] == "QuantFuncPSSRLoader")
+                n["widgets_values"][7] = True
+                n["widgets_values_named"]["pinned_memory"] = True
+            validate_vsr_workflow("QuantFunc-PSSR-VideoUpscale.json", self._mutate_doc("QuantFunc-PSSR-VideoUpscale.json", m_pssr_pin), self.schemas)
+
+        with self.assertRaisesRegex(ValueError, "target_resolution"):
+            def m_openh3_res(doc):
+                n = next(x for x in doc["nodes"] if x["type"] == "QuantFuncOpenH3Regenerate")
+                n["widgets_values_named"]["target_resolution"] = "1080p"
+            validate_vsr_workflow("QuantFunc-OpenH3-Regenerate-4K.json", self._mutate_doc("QuantFunc-OpenH3-Regenerate-4K.json", m_openh3_res), self.schemas)
 
     def test_loader_plugin_defaults_all_pinned_memory_false(self):
         src = (PLUGIN / "__init__.py").read_text(encoding="utf-8")
@@ -3811,11 +4030,11 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncQwenImage21Loader")
             out_links = list(lora["outputs"][0].get("links") or [])
             doc["nodes"] = [n for n in doc["nodes"] if n["id"] != lora["id"]]
-            doc["links"] = [l for l in doc["links"] if l[3] != lora["id"]]
-            for l in doc["links"]:
-                if l[1] == lora["id"]:
-                    l[1] = loader["id"]
-                    l[2] = 0
+            doc["links"] = [lnk for lnk in doc["links"] if lnk[3] != lora["id"]]
+            for lnk in doc["links"]:
+                if lnk[1] == lora["id"]:
+                    lnk[1] = loader["id"]
+                    lnk[2] = 0
             loader["outputs"][0]["links"] = out_links
 
         with self.assertRaisesRegex(ValueError, "missing QuantFuncNativeLoRA"):
@@ -3845,7 +4064,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             old_link = ks["inputs"][0]["link"]
             lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
             lora["outputs"][0]["links"] = [x for x in (lora["outputs"][0].get("links") or []) if x != old_link]
-            doc["links"] = [l for l in doc["links"] if l[0] != old_link]
+            doc["links"] = [lnk for lnk in doc["links"] if lnk[0] != old_link]
             doc["links"].append([99, loader["id"], 0, ks["id"], 0, "MODEL"])
             doc["last_link_id"] = 99
             loader["outputs"][0]["links"].append(99)
@@ -4171,9 +4390,9 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 def mut_missing_loader(doc):
                     loader = next(n for n in doc["nodes"] if n["type"] == "QuantFuncH3Loader")
                     lid = loader["id"]
-                    drop_lids = {l[0] for l in doc["links"] if l[1] == lid or l[3] == lid}
+                    drop_lids = {lnk[0] for lnk in doc["links"] if lnk[1] == lid or lnk[3] == lid}
                     doc["nodes"] = [n for n in doc["nodes"] if n["id"] != lid]
-                    doc["links"] = [l for l in doc["links"] if l[0] not in drop_lids]
+                    doc["links"] = [lnk for lnk in doc["links"] if lnk[0] not in drop_lids]
                     for n in doc["nodes"]:
                         for inp in n.get("inputs") or []:
                             if inp.get("link") in drop_lids:
@@ -4218,10 +4437,10 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
                     out_links = list(lora["outputs"][0]["links"])
                     doc["nodes"] = [n for n in doc["nodes"] if n["id"] != lora["id"]]
-                    doc["links"] = [l for l in doc["links"] if l[3] != lora["id"]]
-                    for l in doc["links"]:
-                        if l[1] == lora["id"]:
-                            l[1] = loader["id"]
+                    doc["links"] = [lnk for lnk in doc["links"] if lnk[3] != lora["id"]]
+                    for lnk in doc["links"]:
+                        if lnk[1] == lora["id"]:
+                            lnk[1] = loader["id"]
                     loader["outputs"][0]["links"] = out_links
 
                 with self.assertRaisesRegex(ValueError, "QuantFuncNativeLoRA"):
@@ -4246,9 +4465,9 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     lora2["inputs"][0]["link"] = lid
                     lora2["outputs"][0]["links"] = out_lids
                     lora["outputs"][0]["links"] = [lid]
-                    for l in doc["links"]:
-                        if l[0] in out_lids:
-                            l[1] = nid
+                    for lnk in doc["links"]:
+                        if lnk[0] in out_lids:
+                            lnk[1] = nid
                     doc["links"].append([lid, lora["id"], 0, nid, 0, "MODEL"])
                     doc["nodes"].append(lora2)
                     doc["last_node_id"] = nid
@@ -4304,11 +4523,11 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     validate_workflow(wf, self._mutate_doc(wf, mut_lora_trunc), self.schemas)
 
             for bad_models_case, mut_fn in (
-                ("missing_models", lambda l: l["properties"].pop("models", None)),
-                ("wrong_url", lambda l: l["properties"]["models"][0].__setitem__("url", "https://example.com/bad.safetensors")),
-                ("wrong_dir", lambda l: l["properties"]["models"][0].__setitem__("directory", "diffusion_models")),
-                ("wrong_name", lambda l: l["properties"]["models"][0].__setitem__("name", "other.safetensors")),
-                ("extra_entry", lambda l: l["properties"]["models"].append(dict(l["properties"]["models"][0]))),
+                ("missing_models", lambda nd: nd["properties"].pop("models", None)),
+                ("wrong_url", lambda nd: nd["properties"]["models"][0].__setitem__("url", "https://example.com/bad.safetensors")),
+                ("wrong_dir", lambda nd: nd["properties"]["models"][0].__setitem__("directory", "diffusion_models")),
+                ("wrong_name", lambda nd: nd["properties"]["models"][0].__setitem__("name", "other.safetensors")),
+                ("extra_entry", lambda nd: nd["properties"]["models"].append(dict(nd["properties"]["models"][0]))),
             ):
                 with self.subTest(case=f"lora_{bad_models_case}", wf=wf):
                     def mut_lora_models(doc, fn=mut_fn):
@@ -4346,9 +4565,9 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     orig_lid = loader["outputs"][0]["links"][0]
                     extra_slot = len(lora["inputs"])
                     lora["inputs"].append({"name": "model_extra", "type": "MODEL", "link": orig_lid})
-                    for l in doc["links"]:
-                        if l[0] == orig_lid:
-                            l[4] = extra_slot
+                    for lnk in doc["links"]:
+                        if lnk[0] == orig_lid:
+                            lnk[4] = extra_slot
                     nid = doc["last_node_id"] + 1
                     lid_out = doc["last_link_id"] + 1
                     lid_in = lid_out + 1
@@ -4379,7 +4598,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
 
             with self.subTest(case="guider_duplicate", wf=wf):
                 def mut_guider_dup(doc):
-                    lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
+                    next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
                     g = next(n for n in doc["nodes"] if n["type"] == "BasicGuider")
                     nid = doc["last_node_id"] + 1
                     g2 = copy.deepcopy(g)
@@ -4388,7 +4607,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     new_links = []
                     next_lid = doc["last_link_id"]
                     nodes_by_id = {n["id"]: n for n in doc["nodes"]}
-                    links_by_id = {l[0]: l for l in doc["links"]}
+                    links_by_id = {lnk[0]: lnk for lnk in doc["links"]}
                     for i_idx, inp in enumerate(g2["inputs"]):
                         old_lid = inp.get("link")
                         if old_lid is not None:
@@ -4423,9 +4642,9 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                         lid = m_inp["link"]
                         lora["outputs"][0]["links"] = [x for x in lora["outputs"][0]["links"] if x != lid]
                         loader["outputs"][0]["links"].append(lid)
-                        for l in doc["links"]:
-                            if l[0] == lid:
-                                l[1] = loader["id"]
+                        for lnk in doc["links"]:
+                            if lnk[0] == lid:
+                                lnk[1] = loader["id"]
 
                     with self.assertRaisesRegex(ValueError, "bypass|wire.*QuantFuncNativeLoRA|MODEL"):
                         validate_workflow(wf, self._mutate_doc(wf, mut_direct), self.schemas)
@@ -4497,9 +4716,9 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 def mut_fs_delete(doc):
                     fs = next(n for n in doc["nodes"] if n["type"] == H3_FLEX_SCHEDULER_TYPE)
                     fs_id = fs["id"]
-                    drop_lids = {l[0] for l in doc["links"] if l[1] == fs_id or l[3] == fs_id}
+                    drop_lids = {lnk[0] for lnk in doc["links"] if lnk[1] == fs_id or lnk[3] == fs_id}
                     doc["nodes"] = [n for n in doc["nodes"] if n["id"] != fs_id]
-                    doc["links"] = [l for l in doc["links"] if l[0] not in drop_lids]
+                    doc["links"] = [lnk for lnk in doc["links"] if lnk[0] not in drop_lids]
                     for n in doc["nodes"]:
                         for out in n.get("outputs") or []:
                             out["links"] = [x for x in (out.get("links") or []) if x not in drop_lids]
@@ -4515,9 +4734,9 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 def mut_guider_delete(doc):
                     guider = [n for n in doc["nodes"] if n["type"] == "BasicGuider"][1]
                     gid = guider["id"]
-                    drop_lids = {l[0] for l in doc["links"] if l[1] == gid or l[3] == gid}
+                    drop_lids = {lnk[0] for lnk in doc["links"] if lnk[1] == gid or lnk[3] == gid}
                     doc["nodes"] = [n for n in doc["nodes"] if n["id"] != gid]
-                    doc["links"] = [l for l in doc["links"] if l[0] not in drop_lids]
+                    doc["links"] = [lnk for lnk in doc["links"] if lnk[0] not in drop_lids]
                     for n in doc["nodes"]:
                         for out in n.get("outputs") or []:
                             out["links"] = [x for x in (out.get("links") or []) if x not in drop_lids]
@@ -4553,11 +4772,11 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     ih = next(i for i, inp in enumerate(ps["inputs"]) if inp["name"] == "guider_high")
                     ll, lh = ps["inputs"][il]["link"], ps["inputs"][ih]["link"]
                     ps["inputs"][il]["link"], ps["inputs"][ih]["link"] = lh, ll
-                    for l in doc["links"]:
-                        if l[0] == ll:
-                            l[4] = ih
-                        elif l[0] == lh:
-                            l[4] = il
+                    for lnk in doc["links"]:
+                        if lnk[0] == ll:
+                            lnk[4] = ih
+                        elif lnk[0] == lh:
+                            lnk[4] = il
 
                 with self.assertRaisesRegex(ValueError, "guider_low/guider_high conditioning mismatch"):
                     validate_workflow(wf, self._mutate_doc(wf, mut_swap_guiders), self.schemas)
@@ -4568,7 +4787,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     inp = next(i for i in ps["inputs"] if i["name"] == "latent_high_template")
                     lid = inp["link"]
                     inp["link"] = None
-                    doc["links"] = [l for l in doc["links"] if l[0] != lid]
+                    doc["links"] = [lnk for lnk in doc["links"] if lnk[0] != lid]
                     for n in doc["nodes"]:
                         for out in n.get("outputs") or []:
                             if isinstance(out.get("links"), list):
@@ -4584,7 +4803,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     lid = adec["inputs"][0]["link"]
                     adec["inputs"][0]["link"] = None
                     ps["outputs"][0]["links"] = [x for x in ps["outputs"][0]["links"] if x != lid]
-                    doc["links"] = [l for l in doc["links"] if l[0] != lid]
+                    doc["links"] = [lnk for lnk in doc["links"] if lnk[0] != lid]
 
                 with self.assertRaisesRegex(ValueError, "VAEDecodeAudio"):
                     validate_workflow(wf, self._mutate_doc(wf, mut_unwire_audio), self.schemas)
@@ -4608,9 +4827,9 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                         ],
                         "widgets_values": [2],
                     })
-                    for l in doc["links"]:
-                        if l[0] == sig_lid:
-                            l[1] = nid
+                    for lnk in doc["links"]:
+                        if lnk[0] == sig_lid:
+                            lnk[1] = nid
                     doc["links"].append([lid, fs["id"], 0, nid, 0, "SIGMAS"])
                     doc["last_node_id"] = nid
                     doc["last_link_id"] = lid
@@ -4633,10 +4852,10 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                         "outputs": [{"name": "LATENT", "type": "LATENT", "links": [lat_lid]}],
                         "widgets_values": [2.0, "nearest-exact", H3_NEURAL_UPSCALER_FILE, H3_NEURAL_UPSCALER_SHARPNESS],
                     })
-                    for l in doc["links"]:
-                        if l[0] == lat_lid:
-                            l[1] = nid
-                            l[2] = 0
+                    for lnk in doc["links"]:
+                        if lnk[0] == lat_lid:
+                            lnk[1] = nid
+                            lnk[2] = 0
                     doc["links"].append([lid, sca["id"], 0, nid, 0, "LATENT"])
                     doc["last_node_id"] = nid
                     doc["last_link_id"] = lid
@@ -4653,7 +4872,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     for inp in sca["inputs"]:
                         if inp.get("link") == sig_lid:
                             inp["link"] = None
-                    doc["links"] = [l for l in doc["links"] if l[0] != sig_lid]
+                    doc["links"] = [lnk for lnk in doc["links"] if lnk[0] != sig_lid]
 
                 with self.assertRaisesRegex(ValueError, "SIGMAS wiring mismatch"):
                     validate_workflow(wf, self._mutate_doc(wf, mut_sigmas_unwired), self.schemas)
@@ -5073,7 +5292,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                         lid = len_inp["link"]
                         len_inp["link"] = None
                         prim["outputs"][0]["links"] = [x for x in prim["outputs"][0]["links"] if x != lid]
-                        doc["links"] = [l for l in doc["links"] if l[0] != lid]
+                        doc["links"] = [lnk for lnk in doc["links"] if lnk[0] != lid]
 
                     with self.assertRaisesRegex(ValueError, "PrimitiveInt"):
                         validate_workflow(wf, self._mutate_doc(wf, mut_unwire_len), self.schemas)
@@ -5135,7 +5354,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     for n in doc["nodes"]:
                         for out in n.get("outputs") or []:
                             out["links"] = [x for x in (out.get("links") or []) if x != old_lid]
-                    doc["links"] = [l for l in doc["links"] if l[0] != old_lid]
+                    doc["links"] = [lnk for lnk in doc["links"] if lnk[0] != old_lid]
                     guider["inputs"][0]["link"] = lid
                     doc["links"].append([lid, nid, 0, guider["id"], 0, "MODEL"])
                     doc["last_node_id"] = nid
@@ -5172,10 +5391,10 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     lora = next(n for n in doc["nodes"] if n["type"] == "QuantFuncNativeLoRA")
                     out_links = list(lora["outputs"][0]["links"])
                     doc["nodes"] = [n for n in doc["nodes"] if n["id"] != lora["id"]]
-                    doc["links"] = [l for l in doc["links"] if l[3] != lora["id"]]
-                    for l in doc["links"]:
-                        if l[1] == lora["id"]:
-                            l[1] = loader["id"]
+                    doc["links"] = [lnk for lnk in doc["links"] if lnk[3] != lora["id"]]
+                    for lnk in doc["links"]:
+                        if lnk[1] == lora["id"]:
+                            lnk[1] = loader["id"]
                     loader["outputs"][0]["links"] = out_links
 
                 with self.assertRaisesRegex(ValueError, "QuantFuncNativeLoRA"):
@@ -5200,9 +5419,9 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     lora2["inputs"][0]["link"] = lid
                     lora2["outputs"][0]["links"] = out_lids
                     lora["outputs"][0]["links"] = [lid]
-                    for l in doc["links"]:
-                        if l[0] in out_lids:
-                            l[1] = nid
+                    for lnk in doc["links"]:
+                        if lnk[0] in out_lids:
+                            lnk[1] = nid
                     doc["links"].append([lid, lora["id"], 0, nid, 0, "MODEL"])
                     doc["nodes"].append(lora2)
                     doc["last_node_id"] = nid
@@ -5265,9 +5484,9 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                         lid = consumer["inputs"][0]["link"]
                         lora["outputs"][0]["links"] = [x for x in lora["outputs"][0]["links"] if x != lid]
                         loader["outputs"][0]["links"].append(lid)
-                        for l in doc["links"]:
-                            if l[0] == lid:
-                                l[1] = loader["id"]
+                        for lnk in doc["links"]:
+                            if lnk[0] == lid:
+                                lnk[1] = loader["id"]
 
                     with self.assertRaisesRegex(ValueError, "bypass|wire.*QuantFuncNativeLoRA|MODEL"):
                         validate_workflow(wf, self._mutate_doc(wf, mut_direct), self.schemas)
@@ -5311,9 +5530,9 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                         "outputs": [{"name": "MODEL", "type": "MODEL", "links": [g_lid]}],
                         "widgets_values": [3.0],
                     })
-                    for l in doc["links"]:
-                        if l[0] == g_lid:
-                            l[1] = nid
+                    for lnk in doc["links"]:
+                        if lnk[0] == g_lid:
+                            lnk[1] = nid
                     doc["links"].append([lid, loader["id"], 0, nid, 0, "MODEL"])
                     doc["last_node_id"] = nid
                     doc["last_link_id"] = lid
@@ -5337,9 +5556,9 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                         "outputs": [{"name": "MODEL", "type": "MODEL", "links": [g_lid]}],
                         "widgets_values": [3.0],
                     })
-                    for l in doc["links"]:
-                        if l[0] == g_lid:
-                            l[1] = nid
+                    for lnk in doc["links"]:
+                        if lnk[0] == g_lid:
+                            lnk[1] = nid
                     doc["links"].append([lid, lora["id"], 0, nid, 0, "MODEL"])
                     doc["last_node_id"] = nid
                     doc["last_link_id"] = lid
@@ -5386,7 +5605,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                         for n in doc["nodes"]:
                             for out in n.get("outputs") or []:
                                 out["links"] = [x for x in (out.get("links") or []) if x != old_lid]
-                        doc["links"] = [l for l in doc["links"] if l[0] != old_lid]
+                        doc["links"] = [lnk for lnk in doc["links"] if lnk[0] != old_lid]
 
                 with self.assertRaisesRegex(ValueError, "single MODEL input 'model'"):
                     validate_workflow(wf_sched, self._mutate_doc(wf_sched, mut_sched_inputs), self.schemas)
@@ -5399,7 +5618,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 for n in doc["nodes"]:
                     for out in n.get("outputs") or []:
                         out["links"] = [x for x in (out.get("links") or []) if x != old_lid]
-                doc["links"] = [l for l in doc["links"] if l[0] != old_lid]
+                doc["links"] = [lnk for lnk in doc["links"] if lnk[0] != old_lid]
 
             with self.assertRaisesRegex(ValueError, "QuantFuncNativeLoRA|MODEL"):
                 validate_workflow(wf_sched, self._mutate_doc(wf_sched, mut_sched_disconnect), self.schemas)
@@ -5412,9 +5631,9 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 mlid = ms["inputs"][0]["link"]
                 lora["outputs"][0]["links"] = [x for x in lora["outputs"][0]["links"] if x != mlid]
                 loader["outputs"][0]["links"].append(mlid)
-                for l in doc["links"]:
-                    if l[0] == mlid:
-                        l[1] = loader["id"]
+                for lnk in doc["links"]:
+                    if lnk[0] == mlid:
+                        lnk[1] = loader["id"]
 
             with self.assertRaisesRegex(ValueError, "QuantFuncNativeLoRA|MODEL"):
                 validate_workflow(wf_sched, self._mutate_doc(wf_sched, mut_sched_direct_loader), self.schemas)
@@ -5432,7 +5651,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     for inp in n.get("inputs") or []:
                         if inp.get("link") in out_lids:
                             inp["link"] = None
-                doc["links"] = [l for l in doc["links"] if l[0] != in_lid and l[0] not in out_lids]
+                doc["links"] = [lnk for lnk in doc["links"] if lnk[0] != in_lid and lnk[0] not in out_lids]
 
             with self.assertRaisesRegex(ValueError, H3_FLEX_SCHEDULER_TYPE):
                 validate_workflow(wf_sched, self._mutate_doc(wf_sched, mut_del_ms), self.schemas)
@@ -5467,10 +5686,10 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     "outputs": [{"name": "high_sigmas", "type": "SIGMAS", "links": []}],
                     "widgets_values": [2],
                 })
-                for l in doc["links"]:
-                    if l[0] == old_lid:
-                        l[3] = nid2
-                        l[4] = 0
+                for lnk in doc["links"]:
+                    if lnk[0] == old_lid:
+                        lnk[3] = nid2
+                        lnk[4] = 0
                 doc["last_node_id"] = nid2
                 doc["last_link_id"] = lid_mod
 
@@ -5490,7 +5709,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                         for n in doc["nodes"]:
                             for out in n.get("outputs") or []:
                                 out["links"] = [x for x in (out.get("links") or []) if x != in_lid]
-                        doc["links"] = [l for l in doc["links"] if l[0] != in_lid]
+                        doc["links"] = [lnk for lnk in doc["links"] if lnk[0] != in_lid]
                     else:
                         ms["widgets_values"] = ["simple", 6, 1]
                         ms["widgets_values_named"] = {"scheduler": "simple", "steps": 6, "denoise": 1}
@@ -5542,11 +5761,11 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     ih = next(i for i, inp in enumerate(ps["inputs"]) if inp["name"] == "guider_high")
                     ll, lh = ps["inputs"][il]["link"], ps["inputs"][ih]["link"]
                     ps["inputs"][il]["link"], ps["inputs"][ih]["link"] = lh, ll
-                    for l in doc["links"]:
-                        if l[0] == ll:
-                            l[4] = ih
-                        elif l[0] == lh:
-                            l[4] = il
+                    for lnk in doc["links"]:
+                        if lnk[0] == ll:
+                            lnk[4] = ih
+                        elif lnk[0] == lh:
+                            lnk[4] = il
 
                 with self.assertRaisesRegex(ValueError, "guider_low/guider_high conditioning mismatch"):
                     validate_workflow(wf, self._mutate_doc(wf, mut_swap_g), self.schemas)
@@ -5567,10 +5786,10 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                         "outputs": [{"name": "LATENT", "type": "LATENT", "links": [lat_lid]}],
                         "widgets_values": [1.5, "nearest-exact", H3_NEURAL_UPSCALER_FILE, H3_NEURAL_UPSCALER_SHARPNESS],
                     })
-                    for l in doc["links"]:
-                        if l[0] == lat_lid:
-                            l[1] = nid
-                            l[2] = 0
+                    for lnk in doc["links"]:
+                        if lnk[0] == lat_lid:
+                            lnk[1] = nid
+                            lnk[2] = 0
                     doc["links"].append([lid, ps["id"], 0, nid, 0, "LATENT"])
                     doc["last_node_id"] = nid
                     doc["last_link_id"] = lid
@@ -5598,9 +5817,9 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                         ],
                         "widgets_values": [2],
                     })
-                    for l in doc["links"]:
-                        if l[0] == sig_lid:
-                            l[1] = nid
+                    for lnk in doc["links"]:
+                        if lnk[0] == sig_lid:
+                            lnk[1] = nid
                     doc["links"].append([lid, sched["id"], 0, nid, 0, "SIGMAS"])
                     doc["last_node_id"] = nid
                     doc["last_link_id"] = lid
@@ -5622,9 +5841,9 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                         "inputs": [{"name": "sigmas", "type": "SIGMAS", "link": lid}],
                         "outputs": [{"name": "SIGMAS", "type": "SIGMAS", "links": [sig_lid]}],
                     })
-                    for l in doc["links"]:
-                        if l[0] == sig_lid:
-                            l[1] = nid
+                    for lnk in doc["links"]:
+                        if lnk[0] == sig_lid:
+                            lnk[1] = nid
                     doc["links"].append([lid, ms["id"], 0, nid, 0, "SIGMAS"])
                     doc["last_node_id"] = nid
                     doc["last_link_id"] = lid
@@ -5648,9 +5867,9 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                         "outputs": [{"name": "samples", "type": "LATENT", "links": [lat_lid]}],
                         "widgets_values": [1.5, "nearest-exact"],
                     })
-                    for l in doc["links"]:
-                        if l[0] == lat_lid:
-                            l[1] = nid
+                    for lnk in doc["links"]:
+                        if lnk[0] == lat_lid:
+                            lnk[1] = nid
                     doc["links"].append([lid, samp["id"], 0, nid, 0, "LATENT"])
                     doc["last_node_id"] = nid
                     doc["last_link_id"] = lid
@@ -5711,11 +5930,11 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                         if not lids:
                             continue
                         s1["outputs"][slot_idx]["links"].extend(lids)
-                        for l in doc["links"]:
-                            if l[0] in lids:
-                                l[1] = s1["id"]
-                                l[2] = slot_idx
-                    doc["links"] = [l for l in doc["links"] if l[0] not in in_lids]
+                        for lnk in doc["links"]:
+                            if lnk[0] in lids:
+                                lnk[1] = s1["id"]
+                                lnk[2] = slot_idx
+                    doc["links"] = [lnk for lnk in doc["links"] if lnk[0] not in in_lids]
 
                 with self.assertRaisesRegex(ValueError, "Stage2"):
                     validate_workflow(wf, self._mutate_doc(wf, mut_s2_delete), self.schemas)
@@ -6179,7 +6398,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                             for inp in n.get("inputs") or []:
                                 if inp.get("link") == target_lid:
                                     inp["link"] = None
-                        doc["links"] = [l for l in doc["links"] if l[0] != target_lid]
+                        doc["links"] = [lnk for lnk in doc["links"] if lnk[0] != target_lid]
 
                     with self.assertRaises(ValueError):
                         validate_workflow(wf, self._mutate_doc(wf, mut_unplug), self.schemas)
@@ -6192,11 +6411,11 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     l2 = list(vr["outputs"][2].get("links") or [])
                     vr["outputs"][0]["links"] = l2
                     vr["outputs"][2]["links"] = l0
-                    for l in doc["links"]:
-                        if l[0] in l0:
-                            l[2] = 2
-                        elif l[0] in l2:
-                            l[2] = 0
+                    for lnk in doc["links"]:
+                        if lnk[0] in l0:
+                            lnk[2] = 2
+                        elif lnk[0] in l2:
+                            lnk[2] = 0
 
                 with self.assertRaises(ValueError):
                     validate_workflow(wf, self._mutate_doc(wf, mut_swap_w), self.schemas)
@@ -6253,7 +6472,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                             inp["link"] = None
                             for out in vr["outputs"]:
                                 out["links"] = [x for x in (out.get("links") or []) if x != lid]
-                            doc["links"] = [l for l in doc["links"] if l[0] != lid]
+                            doc["links"] = [lnk for lnk in doc["links"] if lnk[0] != lid]
 
                         with self.assertRaises(ValueError):
                             validate_workflow(wf, self._mutate_doc(wf, mut_unplug_up), self.schemas)
@@ -6267,9 +6486,9 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                         for i in ps["inputs"]:
                             if i.get("name") == "upscale_method":
                                 i["type"] = "INT"
-                        for l in doc["links"]:
-                            if l[0] == lid:
-                                l[5] = "INT"
+                        for lnk in doc["links"]:
+                            if lnk[0] == lid:
+                                lnk[5] = "INT"
 
                     with self.assertRaises(ValueError):
                         validate_workflow(wf, self._mutate_doc(wf, mut_method_type), self.schemas)
@@ -6281,9 +6500,9 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                         lid = next(i["link"] for i in ps["inputs"] if i.get("name") == "upscale_method")
                         vr["outputs"][4]["links"] = []
                         vr["outputs"][0]["links"].append(lid)
-                        for l in doc["links"]:
-                            if l[0] == lid:
-                                l[2] = 0
+                        for lnk in doc["links"]:
+                            if lnk[0] == lid:
+                                lnk[2] = 0
 
                     with self.assertRaises(ValueError):
                         validate_workflow(wf, self._mutate_doc(wf, mut_method_slot), self.schemas)
@@ -6464,7 +6683,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             # (4) Removed QuantFuncImageCAS node re-injected or direct VAEDecode -> CreateVideo broken
             with self.subTest(case="forbid_cas_node_reinserted", wf=wf):
                 def mut_reinsert_cas(doc):
-                    vdec = next(n for n in doc["nodes"] if n["type"] == "VAEDecode" and n.get("mode", 0) == 0)
+                    next(n for n in doc["nodes"] if n["type"] == "VAEDecode" and n.get("mode", 0) == 0)
                     cv = next(n for n in doc["nodes"] if n["type"] == "CreateVideo" and n.get("mode", 0) == 0)
                     old_lid = cv["inputs"][0]["link"]
                     new_nid = doc["last_node_id"] + 1
@@ -6482,10 +6701,10 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                         "properties": {"Node name for S&R": FORBIDDEN_CAS_NODE_TYPE},
                         "widgets_values": [0.25],
                     })
-                    for l in doc["links"]:
-                        if l[0] == old_lid:
-                            l[3] = new_nid
-                            l[4] = 0
+                    for lnk in doc["links"]:
+                        if lnk[0] == old_lid:
+                            lnk[3] = new_nid
+                            lnk[4] = 0
                     doc["links"].append([new_lid, new_nid, 0, cv["id"], 0, "IMAGE"])
                     cv["inputs"][0]["link"] = new_lid
 
@@ -6499,7 +6718,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     old_lid = cv["inputs"][0]["link"]
                     vdec["outputs"][0]["links"] = [x for x in vdec["outputs"][0]["links"] if x != old_lid]
                     cv["inputs"][0]["link"] = None
-                    doc["links"] = [l for l in doc["links"] if l[0] != old_lid]
+                    doc["links"] = [lnk for lnk in doc["links"] if lnk[0] != old_lid]
 
                 with self.assertRaisesRegex(ValueError, "CreateVideo\\.images|VAEDecode"):
                     validate_workflow(wf, self._mutate_doc(wf, mut_unwire_vd), self.schemas)
@@ -6635,10 +6854,10 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     old_lid = sink["inputs"][0]["link"]
                     rr["outputs"][0]["links"] = []
                     src_n["outputs"][0]["links"].append(old_lid)
-                    for l in doc["links"]:
-                        if l[0] == old_lid:
-                            l[1] = src_n["id"]
-                            l[2] = 0
+                    for lnk in doc["links"]:
+                        if lnk[0] == old_lid:
+                            lnk[1] = src_n["id"]
+                            lnk[2] = 0
 
                 with self.assertRaisesRegex(ValueError, f"{REGION_REFINE_NODE_TYPE}.images|bypass"):
                     validate_workflow(wf, self._mutate_doc(wf, mut_bypass_rr), self.schemas)
@@ -6665,7 +6884,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     for n in doc["nodes"]:
                         for out in n.get("outputs") or []:
                             out["links"] = [x for x in (out.get("links") or []) if x != old_lid]
-                    doc["links"] = [l for l in doc["links"] if l[0] != old_lid]
+                    doc["links"] = [lnk for lnk in doc["links"] if lnk[0] != old_lid]
 
                 with self.assertRaisesRegex(ValueError, f"CreateVideo\\.{cv_slot}|{REGION_REFINE_NODE_TYPE}\\.images|orphan"):
                     validate_workflow(video_wf, self._mutate_doc(video_wf, mut_unwire_cv), self.schemas)
@@ -6677,7 +6896,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 old_lid = gvc["inputs"][0]["link"]
                 lv["outputs"][0]["links"] = []
                 gvc["inputs"][0]["link"] = None
-                doc["links"] = [l for l in doc["links"] if l[0] != old_lid]
+                doc["links"] = [lnk for lnk in doc["links"] if lnk[0] != old_lid]
 
             with self.assertRaisesRegex(ValueError, "orphan|LoadVideo"):
                 validate_workflow(video_wf, self._mutate_doc(video_wf, mut_unwire_lv), self.schemas)
@@ -6707,7 +6926,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     for n in doc["nodes"]:
                         for out in n.get("outputs") or []:
                             out["links"] = [x for x in (out.get("links") or []) if x != old_lid]
-                    doc["links"] = [l for l in doc["links"] if l[0] != old_lid]
+                    doc["links"] = [lnk for lnk in doc["links"] if lnk[0] != old_lid]
 
                 with self.assertRaises(ValueError):
                     validate_workflow(image_wf, self._mutate_doc(image_wf, mut_img_unwire), self.schemas)
@@ -6742,7 +6961,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                         for n in doc["nodes"]:
                             for out in n.get("outputs") or []:
                                 out["links"] = [x for x in (out.get("links") or []) if x != old_lid]
-                        doc["links"] = [l for l in doc["links"] if l[0] != old_lid]
+                        doc["links"] = [lnk for lnk in doc["links"] if lnk[0] != old_lid]
 
                     with self.assertRaises(ValueError):
                         validate_workflow(h3_wf, self._mutate_doc(h3_wf, mut_emb_unwire), self.schemas)
@@ -6797,7 +7016,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     old_lid = vae_inp["link"]
                     fv["outputs"][0]["links"] = [x for x in fv["outputs"][0]["links"] if x != old_lid]
                     vae_inp["link"] = lid
-                    doc["links"] = [l for l in doc["links"] if l[0] != old_lid]
+                    doc["links"] = [lnk for lnk in doc["links"] if lnk[0] != old_lid]
                     doc["links"].append([lid, nid, 0, rr["id"], 3, "VAE"])
                     doc["nodes"].append(dup)
                     doc["last_node_id"] = nid
@@ -6913,7 +7132,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     if inp.get("name") == "images.image_1" and inp.get("link") is not None:
                         lid = inp["link"]
                         inp["link"] = None
-                        doc["links"] = [l for l in doc["links"] if l[0] != lid]
+                        doc["links"] = [lnk for lnk in doc["links"] if lnk[0] != lid]
                         for n in doc["nodes"]:
                             for out in n.get("outputs") or []:
                                 if lid in (out.get("links") or []):
@@ -7250,7 +7469,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         exp_up_mode = spec.get("upstream_mode", 0)
         up = next(n for n in doc["nodes"] if n.get("type") == spec["upstream_type"] and n.get("mode", 0) == exp_up_mode)
         cond_type, cond_slots = spec["cond_slots"][0]
-        links_by_id = {l[0]: l for l in doc["links"]}
+        links_by_id = {lnk[0]: lnk for lnk in doc["links"]}
         if spec.get("aggregate_nodes"):
             cnodes = sorted(
                 (n for n in doc["nodes"] if n.get("type") == cond_type and n.get("mode", 0) == 0),
@@ -7270,9 +7489,9 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         next_lid = in_lid
         out_lids = list(up["outputs"][0]["links"])
         up["outputs"][0]["links"] = [in_lid]
-        for l in doc["links"]:
-            if l[0] in out_lids:
-                l[1] = nid
+        for lnk in doc["links"]:
+            if lnk[0] in out_lids:
+                lnk[1] = nid
         doc["links"].append([in_lid, up["id"], 0, nid, 0, "MODEL"])
 
         inputs = [{"name": "model", "type": "MODEL", "link": in_lid}]
@@ -7411,7 +7630,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     inp = next(i for i in s2["inputs"] if i["name"] == sslot)
                     old_lid = inp["link"]
                     inp["link"] = None
-                    doc["links"] = [l for l in doc["links"] if l[0] != old_lid]
+                    doc["links"] = [lnk for lnk in doc["links"] if lnk[0] != old_lid]
                     for n in doc["nodes"]:
                         for out in n.get("outputs") or []:
                             out["links"] = [x for x in (out.get("links") or []) if x != old_lid]
@@ -7426,11 +7645,11 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     ib = next(idx for idx, i in enumerate(s2["inputs"]) if i["name"] == slot_b)
                     la, lb = s2["inputs"][ia]["link"], s2["inputs"][ib]["link"]
                     s2["inputs"][ia]["link"], s2["inputs"][ib]["link"] = lb, la
-                    for l in doc["links"]:
-                        if l[0] == la:
-                            l[4] = ib
-                        elif l[0] == lb:
-                            l[4] = ia
+                    for lnk in doc["links"]:
+                        if lnk[0] == la:
+                            lnk[4] = ib
+                        elif lnk[0] == lb:
+                            lnk[4] = ia
 
                 with self.assertRaisesRegex(ValueError, f"{s2_type}.*visual reference sources"):
                     validate_workflow(ds_wf, self._mutate_doc(ds_wf, mut_s2_swap), self.schemas)
@@ -7472,11 +7691,11 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                         i2 = next(idx for idx, i in enumerate(cs["inputs"]) if i["name"] == "reference_pixels_2")
                         l1, l2 = cs["inputs"][i1]["link"], cs["inputs"][i2]["link"]
                         cs["inputs"][i1]["link"], cs["inputs"][i2]["link"] = l2, l1
-                        for l in doc["links"]:
-                            if l[0] == l1:
-                                l[4] = i2
-                            elif l[0] == l2:
-                                l[4] = i1
+                        for lnk in doc["links"]:
+                            if lnk[0] == l1:
+                                lnk[4] = i2
+                            elif lnk[0] == l2:
+                                lnk[4] = i1
 
                     with self.assertRaisesRegex(ValueError, "reference_pixels sources"):
                         _validate_standalone_cond_select(wf, _syn(mut_swap_refs), spec)
@@ -7537,10 +7756,10 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 idx = next(i for i, inp in enumerate(cs["inputs"]) if inp["name"] == "reference_pixels")
                 old_lid = cs["inputs"][idx]["link"]
                 cs["inputs"].pop(idx)
-                doc["links"] = [l for l in doc["links"] if l[0] != old_lid]
-                for l in doc["links"]:
-                    if l[3] == cs["id"] and l[4] > idx:
-                        l[4] -= 1
+                doc["links"] = [lnk for lnk in doc["links"] if lnk[0] != old_lid]
+                for lnk in doc["links"]:
+                    if lnk[3] == cs["id"] and lnk[4] > idx:
+                        lnk[4] -= 1
                 for n in doc["nodes"]:
                     for out in n.get("outputs") or []:
                         out["links"] = [x for x in (out.get("links") or []) if x != old_lid]

@@ -25,7 +25,12 @@ no torch, no numpy, no model load, no GPU. The source ``__metadata__`` is kept
 keys (``lora_te*``) are dropped — the native loaders drive the transformer only;
 any OTHER key this tool cannot map is refused, never dropped.
 """
-import json, struct, sys, argparse, os, re
+import argparse
+import json
+import os
+import re
+import struct
+import sys
 
 # ---- multi-token diffusers MODULE names (union across all 13 QuantFunc families) ----
 # ONLY names whose INTERNAL underscore must survive kohya's dot->underscore

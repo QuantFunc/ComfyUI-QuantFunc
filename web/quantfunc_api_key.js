@@ -35,6 +35,23 @@ function shortened(key) {
   return body.length > 2 * SHOWN_END ? `${head}${body.slice(0, SHOWN_END)}…${body.slice(-SHOWN_END)}` : `${head}…`;
 }
 
+const SHOWING_API_KEY_EVENT = "quantfunc:api_key_updated";
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener(SHOWING_API_KEY_EVENT, (ev) => {
+    const shown = ev?.detail?.shown;
+    if (typeof shown === "string") {
+      for (const refresh of ROWS) refresh(shown, true);
+      return;
+    }
+    api.fetchApi(ROUTE).then((res) => (res.ok ? res.json() : {})).then((answer) => {
+      if (typeof answer?.shown === "string") {
+        for (const refresh of ROWS) refresh(answer.shown, true);
+      }
+    }, () => {});
+  });
+}
+
 app.registerExtension({
   name: "QuantFunc.ApiKey",
   beforeRegisterNodeDef(nodeType, nodeData) {
@@ -86,7 +103,14 @@ app.registerExtension({
       inflightClear = p;
       return p;
     };
-    const refresh = (shown) => { saved = shown; show(); };
+    const refresh = (shown, clearTyped = false) => {
+      if (clearTyped) {
+        typed = "";
+        pendingClear = false;
+      }
+      saved = shown;
+      show();
+    };
     ROWS.add(refresh);
     const onRemoved = node.onRemoved;
     node.onRemoved = function () { ROWS.delete(refresh); return onRemoved?.apply(this, arguments); };

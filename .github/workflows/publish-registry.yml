@@ -1,0 +1,36 @@
+name: Publish ComfyUI Registry
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout ComfyUI-QuantFunc
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run Registry & OpSec Compliance Gates
+        run: |
+          python3 tests/registry_compliance_audit_test.py
+          python3 tests/shipped_terms_test.py
+          python3 tests/public_opsec_ip_hygiene_test.py
+          python3 tests/no_hardcoded_values_test.py
+          python3 tests/verify_integrity_test.py
+          python3 tests/benchmark_opsec_test.py
+
+      - name: Publish to Comfy Registry
+        uses: Comfy-Org/publish-node-action@main
+        with:
+          personal_access_token: ${{ secrets.REGISTRY_ACCESS_TOKEN }}

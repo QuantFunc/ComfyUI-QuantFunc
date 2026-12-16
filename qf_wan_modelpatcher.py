@@ -4,7 +4,6 @@ Strictly supports Wan 2.2 checkpoints (ComfyUI and Diffusers naming) and rejects
 (1.3B, CLIP I2V, VACE, Camera, S2V, HuMo, Animate, SCAIL, RelayVSR, WanDancer) fail-closed.
 All numeric geometry and validation bounds are loaded from configs/wan-2.2/qf_native.json.
 """
-import json
 import math
 import os
 import re
@@ -459,21 +458,38 @@ class _QFWan22Base(QFSessionModelMixin):
             sig_vals = self._extract_sigma_values(sigma, sig_all)
             step_index = self._sigma_step_index(sigma, sig_all, transformer_options, sig_cur=sig_vals[0])
             cuuids = transformer_options.get("uuids") if isinstance(transformer_options, dict) else None
-
-            for i in range(batch):
+            use_b2 = (
+                getattr(self, "_can_cfg_parallel_b2", lambda *_a, **_kw: False)(batch, sig_vals)
+                and int(ctx.shape[0]) in (1, 2)
+            )
+            if use_b2:
                 qfmp._interrupt_poll_end_session_on_raise(self._qf)
-                xi = xin[i:i + 1].contiguous()
-                oi = self._out[i:i + 1]
-                ci = (ctx[i:i + 1] if int(ctx.shape[0]) > 1 else ctx[0:1]).contiguous()
-                cuid = cuuids[i] if (cuuids is not None and i < len(cuuids)) else None
+                xi = xin[0:2].contiguous()
+                oi = self._out[0:2]
+                ci = (ctx[0:2] if int(ctx.shape[0]) == 2 else ctx[0:1].expand(2, -1, -1)).contiguous()
+                cuid = cuuids[0] if (cuuids is not None and len(cuuids) > 0) else None
                 ctx_key = self._ctx_key_assigner.key(cuid)
-                sig_i = sig_vals[i] if len(sig_vals) >= batch else sig_vals[0]
-                p = self.build_step_params(xi, oi, ci, step_index, ctx_key, sig_i, dev)
+                p = self.build_step_params(xi, oi, ci, step_index, ctx_key, sig_vals[0], dev)
                 self._call_denoise_step(
-                    p, f"{self._TAG} qf_xfm_step[step={step_index},group={i},key={ctx_key}]"
+                    p, f"{self._TAG} qf_xfm_step[step={step_index},group=cfg_b2,key={ctx_key}]"
                 )
                 self._qf.step_count += 1
                 self._sess_denoise += 1
+            else:
+                for i in range(batch):
+                    qfmp._interrupt_poll_end_session_on_raise(self._qf)
+                    xi = xin[i:i + 1].contiguous()
+                    oi = self._out[i:i + 1]
+                    ci = (ctx[i:i + 1] if int(ctx.shape[0]) > 1 else ctx[0:1]).contiguous()
+                    cuid = cuuids[i] if (cuuids is not None and i < len(cuuids)) else None
+                    ctx_key = self._ctx_key_assigner.key(cuid)
+                    sig_i = sig_vals[i] if len(sig_vals) >= batch else sig_vals[0]
+                    p = self.build_step_params(xi, oi, ci, step_index, ctx_key, sig_i, dev)
+                    self._call_denoise_step(
+                        p, f"{self._TAG} qf_xfm_step[step={step_index},group={i},key={ctx_key}]"
+                    )
+                    self._qf.step_count += 1
+                    self._sess_denoise += 1
             self._step_i += 1
             self._qf.sampler_step_count += 1
             return self.model_sampling.calculate_denoised(sigma, self._out.float(), x)

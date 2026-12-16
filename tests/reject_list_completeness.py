@@ -126,9 +126,10 @@ _AUDITED_MODELS = (
            {"denoise_mask", "reference_latents"},
            ("concat_cond", "encode_adm")),
     #  • Flux2 (QFFlux2Model): consumes guidance (Dev 32B), reference_latents & reference_latents_method;
-    #    denoise_mask honoured by sampler.
+    #    attention_mask (2D TE padding mask emitted by Qwen3/Mistral3; ndim > 2 regional mask fail-closed
+    #    rejected in _check_conds); denoise_mask honoured by sampler.
     _Model("Flux2", "qf_flux2_modelpatcher.py",
-           {"denoise_mask", "guidance", "reference_latents", "reference_latents_method"},
+           {"attention_mask", "denoise_mask", "guidance", "reference_latents", "reference_latents_method"},
            ("concat_cond", "encode_adm")),
     #  • Flux3 (QFFlux3Model): consumes reference_latents; denoise_mask honoured by sampler.
     _Model("Flux3", "qf_flux3_modelpatcher.py",
@@ -451,27 +452,33 @@ def _selftest():
     import contextlib
     bad = 0
     if _SKIP_EXIT in (0, 1):
-        print("[FAIL] selftest: _SKIP_EXIT=%d collides with pass(0)/fail(1)" % _SKIP_EXIT); bad += 1
+        print("[FAIL] selftest: _SKIP_EXIT=%d collides with pass(0)/fail(1)" % _SKIP_EXIT)
+        bad += 1
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         rc = _emit_skip("selftest probe")
     out = buf.getvalue()
     if "[SKIP]" not in out or "PASS" in out or rc != _SKIP_EXIT:
-        print("[FAIL] selftest: skip is not loud (out=%r rc=%r)" % (out.strip(), rc)); bad += 1
+        print("[FAIL] selftest: skip is not loud (out=%r rc=%r)" % (out.strip(), rc))
+        bad += 1
     if _resolve_comfy_root("/nonexistent-selftest-root", _use_fallback=False) is not None:
-        print("[FAIL] selftest: a bogus comfy root was not detected as absent"); bad += 1
+        print("[FAIL] selftest: a bogus comfy root was not detected as absent")
+        bad += 1
     # MODEL-AGNOSTIC property: the table must carry >1 model and INCLUDE LTXV (the seam that used to escape).
     classes = {m.comfy_class for m in _AUDITED_MODELS}
     if len(_AUDITED_MODELS) < 2 or "LTXV" not in classes or "Krea2" not in classes:
-        print("[FAIL] selftest: audit table is not model-agnostic (classes=%r)" % sorted(classes)); bad += 1
+        print("[FAIL] selftest: audit table is not model-agnostic (classes=%r)" % sorted(classes))
+        bad += 1
     # Every model row must point at an existing plugin file + a real reject-list tuple in it (catch a typo'd
     # plugin basename that would silently parse-miss forever).
     for m in _AUDITED_MODELS:
         pp = _resolve_plugin_path(m)
         if not os.path.isfile(pp):
-            print("[FAIL] selftest: %s plugin file missing: %s" % (m.comfy_class, pp)); bad += 1
+            print("[FAIL] selftest: %s plugin file missing: %s" % (m.comfy_class, pp))
+            bad += 1
         elif "_ENGINE_IGNORED_COND_KEYS" not in open(pp, encoding="utf-8", errors="replace").read():
-            print("[FAIL] selftest: %s plugin %s has no _ENGINE_IGNORED_COND_KEYS" % (m.comfy_class, m.plugin)); bad += 1
+            print("[FAIL] selftest: %s plugin %s has no _ENGINE_IGNORED_COND_KEYS" % (m.comfy_class, m.plugin))
+            bad += 1
     # DERIVED-ROSTER gate (_derived_roster_defects — the generality fix), proven BOTH directions here because it
     # is env-INDEPENDENT (scans the plugin package, needs no comfy) whereas check()'s call to it is comfy-gated
     # and SKIPs on this box. Without this, the derivation would be a code-only assertion no run exercises.
@@ -481,7 +488,8 @@ def _selftest():
     _real_plugin_dir = _PLUGIN_DIR
     # (pos) the REAL, fully-audited plugin dir → NO defect (the derivation must not false-positive on good state).
     if _derived_roster_defects():
-        print("[FAIL] selftest: derived-roster reported a defect on the real fully-audited plugin dir"); bad += 1
+        print("[FAIL] selftest: derived-roster reported a defect on the real fully-audited plugin dir")
+        bad += 1
     # (neg-1) a synthetic UNAUDITED seam MUST be reported (the silent-new-seam class this generality fix closes).
     _d1 = tempfile.mkdtemp(prefix="qfrl_sel1_")
     try:
@@ -490,7 +498,8 @@ def _selftest():
         _PLUGIN_DIR = _d1
         _defs1 = _derived_roster_defects()
         if not any("FooBaseXYZ" in x for x in _defs1):
-            print("[FAIL] selftest: derived-roster did NOT flag an unaudited QFFooModel(FooBaseXYZ) (defs=%r)" % _defs1); bad += 1
+            print("[FAIL] selftest: derived-roster did NOT flag an unaudited QFFooModel(FooBaseXYZ) (defs=%r)" % _defs1)
+            bad += 1
     finally:
         _PLUGIN_DIR = _real_plugin_dir
         shutil.rmtree(_d1, ignore_errors=True)
@@ -500,7 +509,8 @@ def _selftest():
         _PLUGIN_DIR = _d2
         _defs2 = _derived_roster_defects()
         if not any("matched NO seam" in x for x in _defs2):
-            print("[FAIL] selftest: derived-roster did NOT flag a vacuous (no-seam) scan (defs=%r)" % _defs2); bad += 1
+            print("[FAIL] selftest: derived-roster did NOT flag a vacuous (no-seam) scan (defs=%r)" % _defs2)
+            bad += 1
     finally:
         _PLUGIN_DIR = _real_plugin_dir
         shutil.rmtree(_d2, ignore_errors=True)
@@ -518,9 +528,11 @@ def _selftest():
         _defs3 = _derived_roster_defects()
         if not any("qf_bogus_modelpatcher.py" in x and "NO recognized" in x for x in _defs3):
             print("[FAIL] selftest: family-module arm did NOT flag a family module with no QF*Model seam "
-                  "(defs=%r)" % _defs3); bad += 1
+                  "(defs=%r)" % _defs3)
+            bad += 1
         if any("qf_ok_modelpatcher.py" in x and "NO recognized" in x for x in _defs3):
-            print("[FAIL] selftest: family-module arm FALSE-POSITIVED a module that has a seam"); bad += 1
+            print("[FAIL] selftest: family-module arm FALSE-POSITIVED a module that has a seam")
+            bad += 1
     finally:
         _PLUGIN_DIR = _real_plugin_dir
         shutil.rmtree(_d3, ignore_errors=True)

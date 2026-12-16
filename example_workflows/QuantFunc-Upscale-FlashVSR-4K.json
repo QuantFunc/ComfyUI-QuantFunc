@@ -1,0 +1,316 @@
+{
+  "id": "qf-vsr-flashvsr-4k-v1",
+  "revision": 0,
+  "last_node_id": 7,
+  "last_link_id": 8,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [40, 40],
+      "size": [480, 740],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {},
+      "widgets_values": [
+        "### QuantFunc FlashVSR / FlashVSR+ 4K Streaming Upscaler\n\n#### Usage (English)\n1. In **QuantFunc FlashVSR Loader**, select the DiT (`dit_name`), optional LQ projection (`lq_proj_name` or `embedded`), `vae_or_tcdecoder_name` (TCDecoder for `tiny_long`/`tiny`, or Wan VAE for `full`), and optional `prompt_emb_name` (`embedded` or `posi_prompt_emb.pth`).\n2. Choose `lq_proj_mode` (`causal` for FlashVSR v1, `buffer` for FlashVSR+ v1.1) and set `attention_backend` to `int8` or `fp16` for sparse LCSA acceleration.\n3. Connect `LoadVideo` -> `GetVideoComponents` into **QuantFunc FlashVSR Upscale**; original audio passes through losslessly.\n4. Adjust `topk_ratio`, `kv_ratio`, `local_range` (odd integer), and `tile_size` / `tile_overlap` (128px-aligned).\n\n#### Best Quality Tips (English)\n- Use `mode = tiny_long` for long streaming videos with low memory overhead, or `mode = full` paired with Wan VAE for maximum reconstruction fidelity.\n- Keep `color_correction` at `wavelet` (`fidelity_blend = 1.0`) to preserve low-frequency color consistency across tile seams.\n- Legacy `.pth` / `.ckpt` TCDecoder or `posi_prompt_emb.pth` files are safely bridged into `QF_VSR_CACHE_DIR` automatically on first load.\n\n---\n\n#### 用法说明（中文）\n1. 在 **QuantFunc FlashVSR Loader** 中选择主干模型 `dit_name`、可选 LQ 投影模块 `lq_proj_name`（或 `embedded`）、解码器 `vae_or_tcdecoder_name`（`tiny_long`/`tiny` 配 TCDecoder，`full` 配 Wan VAE），以及可选提示词向量 `prompt_emb_name`。\n2. 根据模型版本设置 `lq_proj_mode`（`causal` 对应 FlashVSR，`buffer` 对应 FlashVSR+）；将 `attention_backend` 设为 `int8` 或 `fp16` 可启用高效稀疏 LCSA 加速。\n3. 将 `LoadVideo` -> `GetVideoComponents` 接入 **QuantFunc FlashVSR Upscale**，视频原音轨将无损透传至 `CreateVideo`。\n4. 按需设置 `topk_ratio`、`kv_ratio`、`local_range`（奇数）及 `128px` 对齐的 `tile_size` / `tile_overlap`。\n\n#### 实现最佳画质建议（中文）\n- 长视频流式超分推荐使用 `mode = tiny_long` 兼顾低显存与速度；追求极限细节可选用 `mode = full` 并配合 Wan VAE。\n- 建议保持 `color_correction = wavelet`（`fidelity_blend = 1.0`），在全帧拼合后执行稳健的低频色彩对齐。\n- 若传入旧版 `.pth`/`.ckpt` 格式的 TCDecoder 或 `posi_prompt_emb.pth`，加载器将自动安全校验并转换为缓存 `.safetensors`。"
+      ],
+      "widgets_values_named": {
+        "text": "### QuantFunc FlashVSR / FlashVSR+ 4K Streaming Upscaler\n\n#### Usage (English)\n1. In **QuantFunc FlashVSR Loader**, select the DiT (`dit_name`), optional LQ projection (`lq_proj_name` or `embedded`), `vae_or_tcdecoder_name` (TCDecoder for `tiny_long`/`tiny`, or Wan VAE for `full`), and optional `prompt_emb_name` (`embedded` or `posi_prompt_emb.pth`).\n2. Choose `lq_proj_mode` (`causal` for FlashVSR v1, `buffer` for FlashVSR+ v1.1) and set `attention_backend` to `int8` or `fp16` for sparse LCSA acceleration.\n3. Connect `LoadVideo` -> `GetVideoComponents` into **QuantFunc FlashVSR Upscale**; original audio passes through losslessly.\n4. Adjust `topk_ratio`, `kv_ratio`, `local_range` (odd integer), and `tile_size` / `tile_overlap` (128px-aligned).\n\n#### Best Quality Tips (English)\n- Use `mode = tiny_long` for long streaming videos with low memory overhead, or `mode = full` paired with Wan VAE for maximum reconstruction fidelity.\n- Keep `color_correction` at `wavelet` (`fidelity_blend = 1.0`) to preserve low-frequency color consistency across tile seams.\n- Legacy `.pth` / `.ckpt` TCDecoder or `posi_prompt_emb.pth` files are safely bridged into `QF_VSR_CACHE_DIR` automatically on first load.\n\n---\n\n#### 用法说明（中文）\n1. 在 **QuantFunc FlashVSR Loader** 中选择主干模型 `dit_name`、可选 LQ 投影模块 `lq_proj_name`（或 `embedded`）、解码器 `vae_or_tcdecoder_name`（`tiny_long`/`tiny` 配 TCDecoder，`full` 配 Wan VAE），以及可选提示词向量 `prompt_emb_name`。\n2. 根据模型版本设置 `lq_proj_mode`（`causal` 对应 FlashVSR，`buffer` 对应 FlashVSR+）；将 `attention_backend` 设为 `int8` 或 `fp16` 可启用高效稀疏 LCSA 加速。\n3. 将 `LoadVideo` -> `GetVideoComponents` 接入 **QuantFunc FlashVSR Upscale**，视频原音轨将无损透传至 `CreateVideo`。\n4. 按需设置 `topk_ratio`、`kv_ratio`、`local_range`（奇数）及 `128px` 对齐的 `tile_size` / `tile_overlap`。\n\n#### 实现最佳画质建议（中文）\n- 长视频流式超分推荐使用 `mode = tiny_long` 兼顾低显存与速度；追求极限细节可选用 `mode = full` 并配合 Wan VAE。\n- 建议保持 `color_correction = wavelet`（`fidelity_blend = 1.0`），在全帧拼合后执行稳健的低频色彩对齐。\n- 若传入旧版 `.pth`/`.ckpt` 格式的 TCDecoder 或 `posi_prompt_emb.pth`，加载器将自动安全校验并转换为缓存 `.safetensors`。"
+      }
+    },
+    {
+      "id": 2,
+      "type": "LoadVideo",
+      "pos": [560, 40],
+      "size": [320, 320],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [1],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadVideo"
+      },
+      "widgets_values": [
+        "example_input.mp4",
+        "image"
+      ],
+      "widgets_values_named": {
+        "file": "example_input.mp4",
+        "upload": "image"
+      }
+    },
+    {
+      "id": 3,
+      "type": "GetVideoComponents",
+      "pos": [560, 400],
+      "size": [280, 120],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 1
+        }
+      ],
+      "outputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "links": [2],
+          "slot_index": 0
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "links": [3],
+          "slot_index": 1
+        },
+        {
+          "name": "fps",
+          "type": "FLOAT",
+          "links": [4],
+          "slot_index": 2
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "GetVideoComponents"
+      }
+    },
+    {
+      "id": 4,
+      "type": "QuantFuncFlashVSRLoader",
+      "pos": [560, 560],
+      "size": [420, 340],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "parallel_config",
+          "shape": 7,
+          "type": "QF_PARALLEL_CONFIG",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "flashvsr_pipe",
+          "type": "QF_FLASHVSR_PIPE",
+          "links": [5],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "QuantFuncFlashVSRLoader"
+      },
+      "widgets_values": [
+        "flashvsr_1_3b.safetensors",
+        "embedded",
+        "flashvsr_tcdecoder.safetensors",
+        "embedded",
+        "causal",
+        "tiny_long",
+        "4",
+        "int8",
+        "auto",
+        0
+      ],
+      "widgets_values_named": {
+        "dit_name": "flashvsr_1_3b.safetensors",
+        "lq_proj_name": "embedded",
+        "vae_or_tcdecoder_name": "flashvsr_tcdecoder.safetensors",
+        "prompt_emb_name": "embedded",
+        "lq_proj_mode": "causal",
+        "mode": "tiny_long",
+        "upscale_factor": "4",
+        "attention_backend": "int8",
+        "offload_mode": "auto",
+        "vram_budget_mb": 0
+      }
+    },
+    {
+      "id": 5,
+      "type": "QuantFuncFlashVSRUpscale",
+      "pos": [1040, 240],
+      "size": [400, 360],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "flashvsr_pipe",
+          "type": "QF_FLASHVSR_PIPE",
+          "link": 5
+        },
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 2
+        },
+        {
+          "name": "audio",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": 3
+        },
+        {
+          "name": "parallel_config",
+          "shape": 7,
+          "type": "QF_PARALLEL_CONFIG",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "links": [6],
+          "slot_index": 0
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "links": [7],
+          "slot_index": 1
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "QuantFuncFlashVSRUpscale"
+      },
+      "widgets_values": [
+        2.0,
+        3.0,
+        9,
+        42,
+        "randomize",
+        1.0,
+        "wavelet",
+        1.0,
+        768,
+        128
+      ],
+      "widgets_values_named": {
+        "topk_ratio": 2.0,
+        "kv_ratio": 3.0,
+        "local_range": 9,
+        "seed": 42,
+        "control_after_generate": "randomize",
+        "noise_scale": 1.0,
+        "color_correction": "wavelet",
+        "fidelity_blend": 1.0,
+        "tile_size": 768,
+        "tile_overlap": 128
+      }
+    },
+    {
+      "id": 6,
+      "type": "CreateVideo",
+      "pos": [1500, 240],
+      "size": [280, 140],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 6
+        },
+        {
+          "name": "fps",
+          "type": "FLOAT",
+          "widget": {
+            "name": "fps"
+          },
+          "link": 4
+        },
+        {
+          "name": "audio",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": 7
+        }
+      ],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [8],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CreateVideo"
+      },
+      "widgets_values": [
+        24
+      ],
+      "widgets_values_named": {
+        "fps": 24
+      }
+    },
+    {
+      "id": 7,
+      "type": "SaveVideo",
+      "pos": [1820, 240],
+      "size": [360, 420],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 8
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveVideo"
+      },
+      "widgets_values": [
+        "video/QuantFunc_Upscale_FlashVSR_4K",
+        "auto",
+        "auto"
+      ],
+      "widgets_values_named": {
+        "filename_prefix": "video/QuantFunc_Upscale_FlashVSR_4K",
+        "format": "auto",
+        "codec": "auto"
+      }
+    }
+  ],
+  "links": [
+    [1, 2, 0, 3, 0, "VIDEO"],
+    [2, 3, 0, 5, 1, "IMAGE"],
+    [3, 3, 1, 5, 2, "AUDIO"],
+    [4, 3, 2, 6, 1, "FLOAT"],
+    [5, 4, 0, 5, 0, "QF_FLASHVSR_PIPE"],
+    [6, 5, 0, 6, 0, "IMAGE"],
+    [7, 5, 1, 6, 2, "AUDIO"],
+    [8, 6, 0, 7, 0, "VIDEO"]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.9,
+      "offset": [0, 0]
+    }
+  },
+  "version": 0.4
+}

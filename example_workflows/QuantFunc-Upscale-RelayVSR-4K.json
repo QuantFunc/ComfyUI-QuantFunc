@@ -1,0 +1,304 @@
+{
+  "id": "qf-vsr-relayvsr-4k-v1",
+  "revision": 0,
+  "last_node_id": 7,
+  "last_link_id": 8,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [40, 40],
+      "size": [480, 720],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {},
+      "widgets_values": [
+        "### QuantFunc RelayVSR x2 / x4 Video Upscaler\n\n#### Usage (English)\n1. Select a RelayVSR 5B checkpoint (`dit_name`) and RelayFlash decoder (`vae_name`) in **QuantFunc RelayVSR Loader**, matching `upscale_factor` (`4` or `2`) to the chosen DiT weights.\n2. Keep `attention_backend` at `int8` for optimal speed or choose `fp16` for native precision.\n3. Connect `LoadVideo` -> `GetVideoComponents` into **QuantFunc RelayVSR Upscale**. Original `AUDIO` flows losslessly to `CreateVideo`.\n4. Tune `detail` (`[0.0, 2.0]`, default `1.0`) and `tile_size` / `tile_overlap` as needed.\n\n#### Best Quality Tips (English)\n- Keep `detail` around `1.0` for natural texture reconstruction; values up to `1.4` enhance crisp edges without oversharpening.\n- Keep `color_correction` at `none` when relying on RelayFlash native fidelity, or select `lab` / `wavelet` if re-anchoring source color.\n- Connect **QuantFunc Multi-GPU Config** (`auto` or `stage_split`) to `parallel_config` on multi-GPU workstations for faster sparse-keyframe throughput.\n\n---\n\n#### 用法说明（中文）\n1. 在 **QuantFunc RelayVSR Loader** 中选择 RelayVSR 5B 权重（`dit_name`）与 RelayFlash 解码器（`vae_name`），并确保 `upscale_factor`（`4` 或 `2`）与权重一致。\n2. 建议将 `attention_backend` 设为 `int8` 以获得高吞吐加速，或选择 `fp16` 原生精度。\n3. 将 `LoadVideo` -> `GetVideoComponents` 连接至 **QuantFunc RelayVSR Upscale**，音频将无损透传至 `CreateVideo`。\n4. 按需微调 `detail`（范围 `0.0-2.0`，默认 `1.0`）以及 `tile_size` / `tile_overlap`。\n\n#### 实现最佳画质建议（中文）\n- `detail` 建议保持在 `1.0` 左右以获得自然纹理细节；轻度增强锐度可设为 `1.2-1.4`。\n- 默认使用 `color_correction=none` 保留 RelayFlash 原生色彩还原，若需对齐原片色调可启用 `lab` 或 `wavelet`。\n- 多卡平台可将 **QuantFunc Multi-GPU Config**（`auto` 或 `stage_split`）纯连线接入 `parallel_config`。"
+      ],
+      "widgets_values_named": {
+        "text": "### QuantFunc RelayVSR x2 / x4 Video Upscaler\n\n#### Usage (English)\n1. Select a RelayVSR 5B checkpoint (`dit_name`) and RelayFlash decoder (`vae_name`) in **QuantFunc RelayVSR Loader**, matching `upscale_factor` (`4` or `2`) to the chosen DiT weights.\n2. Keep `attention_backend` at `int8` for optimal speed or choose `fp16` for native precision.\n3. Connect `LoadVideo` -> `GetVideoComponents` into **QuantFunc RelayVSR Upscale**. Original `AUDIO` flows losslessly to `CreateVideo`.\n4. Tune `detail` (`[0.0, 2.0]`, default `1.0`) and `tile_size` / `tile_overlap` as needed.\n\n#### Best Quality Tips (English)\n- Keep `detail` around `1.0` for natural texture reconstruction; values up to `1.4` enhance crisp edges without oversharpening.\n- Keep `color_correction` at `none` when relying on RelayFlash native fidelity, or select `lab` / `wavelet` if re-anchoring source color.\n- Connect **QuantFunc Multi-GPU Config** (`auto` or `stage_split`) to `parallel_config` on multi-GPU workstations for faster sparse-keyframe throughput.\n\n---\n\n#### 用法说明（中文）\n1. 在 **QuantFunc RelayVSR Loader** 中选择 RelayVSR 5B 权重（`dit_name`）与 RelayFlash 解码器（`vae_name`），并确保 `upscale_factor`（`4` 或 `2`）与权重一致。\n2. 建议将 `attention_backend` 设为 `int8` 以获得高吞吐加速，或选择 `fp16` 原生精度。\n3. 将 `LoadVideo` -> `GetVideoComponents` 连接至 **QuantFunc RelayVSR Upscale**，音频将无损透传至 `CreateVideo`。\n4. 按需微调 `detail`（范围 `0.0-2.0`，默认 `1.0`）以及 `tile_size` / `tile_overlap`。\n\n#### 实现最佳画质建议（中文）\n- `detail` 建议保持在 `1.0` 左右以获得自然纹理细节；轻度增强锐度可设为 `1.2-1.4`。\n- 默认使用 `color_correction=none` 保留 RelayFlash 原生色彩还原，若需对齐原片色调可启用 `lab` 或 `wavelet`。\n- 多卡平台可将 **QuantFunc Multi-GPU Config**（`auto` 或 `stage_split`）纯连线接入 `parallel_config`。"
+      }
+    },
+    {
+      "id": 2,
+      "type": "LoadVideo",
+      "pos": [560, 40],
+      "size": [320, 320],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [1],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadVideo"
+      },
+      "widgets_values": [
+        "example_input.mp4",
+        "image"
+      ],
+      "widgets_values_named": {
+        "file": "example_input.mp4",
+        "upload": "image"
+      }
+    },
+    {
+      "id": 3,
+      "type": "GetVideoComponents",
+      "pos": [560, 400],
+      "size": [280, 120],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 1
+        }
+      ],
+      "outputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "links": [2],
+          "slot_index": 0
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "links": [3],
+          "slot_index": 1
+        },
+        {
+          "name": "fps",
+          "type": "FLOAT",
+          "links": [4],
+          "slot_index": 2
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "GetVideoComponents"
+      }
+    },
+    {
+      "id": 4,
+      "type": "QuantFuncRelayVSRLoader",
+      "pos": [560, 560],
+      "size": [400, 260],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "parallel_config",
+          "shape": 7,
+          "type": "QF_PARALLEL_CONFIG",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "relayvsr_pipe",
+          "type": "QF_RELAYVSR_PIPE",
+          "links": [5],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "QuantFuncRelayVSRLoader"
+      },
+      "widgets_values": [
+        "relayvsr_x4.safetensors",
+        "relayvsr_flash_vae.safetensors",
+        "4",
+        "int8",
+        "auto",
+        0
+      ],
+      "widgets_values_named": {
+        "dit_name": "relayvsr_x4.safetensors",
+        "vae_name": "relayvsr_flash_vae.safetensors",
+        "upscale_factor": "4",
+        "attention_backend": "int8",
+        "offload_mode": "auto",
+        "vram_budget_mb": 0
+      }
+    },
+    {
+      "id": 5,
+      "type": "QuantFuncRelayVSRUpscale",
+      "pos": [1020, 240],
+      "size": [400, 320],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "relayvsr_pipe",
+          "type": "QF_RELAYVSR_PIPE",
+          "link": 5
+        },
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 2
+        },
+        {
+          "name": "audio",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": 3
+        },
+        {
+          "name": "parallel_config",
+          "shape": 7,
+          "type": "QF_PARALLEL_CONFIG",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "links": [6],
+          "slot_index": 0
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "links": [7],
+          "slot_index": 1
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "QuantFuncRelayVSRUpscale"
+      },
+      "widgets_values": [
+        1.0,
+        42,
+        "randomize",
+        1.0,
+        "none",
+        1.0,
+        1024,
+        64
+      ],
+      "widgets_values_named": {
+        "detail": 1.0,
+        "seed": 42,
+        "control_after_generate": "randomize",
+        "noise_scale": 1.0,
+        "color_correction": "none",
+        "fidelity_blend": 1.0,
+        "tile_size": 1024,
+        "tile_overlap": 64
+      }
+    },
+    {
+      "id": 6,
+      "type": "CreateVideo",
+      "pos": [1480, 240],
+      "size": [280, 140],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 6
+        },
+        {
+          "name": "fps",
+          "type": "FLOAT",
+          "widget": {
+            "name": "fps"
+          },
+          "link": 4
+        },
+        {
+          "name": "audio",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": 7
+        }
+      ],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [8],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CreateVideo"
+      },
+      "widgets_values": [
+        24
+      ],
+      "widgets_values_named": {
+        "fps": 24
+      }
+    },
+    {
+      "id": 7,
+      "type": "SaveVideo",
+      "pos": [1800, 240],
+      "size": [360, 420],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 8
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveVideo"
+      },
+      "widgets_values": [
+        "video/QuantFunc_Upscale_RelayVSR_4K",
+        "auto",
+        "auto"
+      ],
+      "widgets_values_named": {
+        "filename_prefix": "video/QuantFunc_Upscale_RelayVSR_4K",
+        "format": "auto",
+        "codec": "auto"
+      }
+    }
+  ],
+  "links": [
+    [1, 2, 0, 3, 0, "VIDEO"],
+    [2, 3, 0, 5, 1, "IMAGE"],
+    [3, 3, 1, 5, 2, "AUDIO"],
+    [4, 3, 2, 6, 1, "FLOAT"],
+    [5, 4, 0, 5, 0, "QF_RELAYVSR_PIPE"],
+    [6, 5, 0, 6, 0, "IMAGE"],
+    [7, 5, 1, 6, 2, "AUDIO"],
+    [8, 6, 0, 7, 0, "VIDEO"]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.9,
+      "offset": [0, 0]
+    }
+  },
+  "version": 0.4
+}

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Contract tests for optional load progress callback (P3: qf_set_load_progress_cb)."""
 import ast
-import atexit
 import copy
 import ctypes
 import importlib.util

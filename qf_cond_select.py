@@ -1800,7 +1800,7 @@ def _compute_inter_macroblock_signals_batch_torch(
     vram_target = (_MB_GPU_VRAM_HARD_CAP_BYTES * 7) // 8  # 112 MiB ceiling (< 128 MiB cap)
     cur_blocks_u0 = cur_blocks.unsqueeze(0)
 
-    def _eval_diamond_on_patch(patch, rad: int, diamond, seed_dy_t, seed_dx_t, live_bytes: int):
+    def _eval_diamond_on_patch(patch, rad: int, diamond, seed_dy_t, seed_dx_t, live_bytes: int, cur_u0):
         nonlocal best_full_cost, best_dy, best_dx
         k_batch = max(1, min(len(diamond), (vram_target - live_bytes) // full_frame_bytes))
         for start_k in range(0, len(diamond), k_batch):
@@ -1823,7 +1823,7 @@ def _compute_inter_macroblock_signals_batch_torch(
                     [patch[:, :, :, rad + oy : rad + oy + MB_SIZE, rad + ox : rad + ox + MB_SIZE] for oy, ox in sub_offs],
                     dim=0,
                 )
-                cand.sub_(cur_blocks_u0).abs_()
+                cand.sub_(cur_u0).abs_()
                 b_oy = torch.tensor([oy for oy, _ in sub_offs], dtype=torch.int32, device=device)
                 b_ox = torch.tensor([ox for _, ox in sub_offs], dtype=torch.int32, device=device)
                 dy_b = seed_dy_t.unsqueeze(0) + b_oy.view(-1, 1, 1, 1)
@@ -1845,7 +1845,9 @@ def _compute_inter_macroblock_signals_batch_torch(
     patch20 = _gather_mb_patches_bounded(
         ref_full_flat_2d, w_stride_f, y_base_f, x_base_f, seed_dy - 2, seed_dx - 2, MB_SIZE + 4, b_sz, mb_h, mb_w
     )
-    _eval_diamond_on_patch(patch20, 2, DIAMOND_LARGE, seed_dy, seed_dx, luma_est_bytes + ref_pad_bytes + int(patch20.numel()) * 4)
+    _eval_diamond_on_patch(
+        patch20, 2, DIAMOND_LARGE, seed_dy, seed_dx, luma_est_bytes + ref_pad_bytes + int(patch20.numel()) * 4, cur_blocks_u0
+    )
     del patch20, seed_dy, seed_dx
 
     # Stage 3b: DIAMOND_SMALL (radius 1 -> 18x18 patch); free ref_full_pad immediately after gather!
@@ -1855,7 +1857,9 @@ def _compute_inter_macroblock_signals_batch_torch(
         ref_full_flat_2d, w_stride_f, y_base_f, x_base_f, seed_dy - 1, seed_dx - 1, MB_SIZE + 2, b_sz, mb_h, mb_w
     )
     del ref_full_pad, ref_full_flat_2d, y_base_f, x_base_f
-    _eval_diamond_on_patch(patch18, 1, DIAMOND_SMALL, seed_dy, seed_dx, luma_est_bytes + int(patch18.numel()) * 4)
+    _eval_diamond_on_patch(
+        patch18, 1, DIAMOND_SMALL, seed_dy, seed_dx, luma_est_bytes + int(patch18.numel()) * 4, cur_blocks_u0
+    )
     del cur_blocks_u0
 
     # Assemble best_ref directly from patch18 + zero-MV ref_blocks0 (zero extra gather!)

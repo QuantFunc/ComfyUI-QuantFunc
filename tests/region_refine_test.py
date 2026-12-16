@@ -40,6 +40,8 @@ DETECT_PATH = PLUGIN_ROOT / "qf_face_detect.py"
 REFINE_PATH = PLUGIN_ROOT / "qf_region_refine.py"
 SOL_PATH = PLUGIN_ROOT / "qf_sol.py"
 ENGINE_PATH = PLUGIN_ROOT / "qf_engine.py"
+FACE_ID_PATH = PLUGIN_ROOT / "qf_face_id.py"
+MULTIGPU_PATH = PLUGIN_ROOT / "qf_multigpu.py"
 
 
 def _load_module(name, path):
@@ -51,16 +53,26 @@ def _load_module(name, path):
 
 
 REAL_SOL_MOD = _load_module("qf_sol", SOL_PATH)
+REAL_FACE_ID_MOD = _load_module("qf_face_id", FACE_ID_PATH)
+REAL_MULTIGPU_MOD = _load_module("qf_multigpu", MULTIGPU_PATH)
 REAL_DETECT_MOD = _load_module("qf_face_detect_under_test", DETECT_PATH)
 REAL_REFINE_MOD = _load_module("qf_region_refine_under_test", REFINE_PATH)
 
+face_id_mod = REAL_FACE_ID_MOD
+multigpu_mod = REAL_MULTIGPU_MOD
 detect_mod = REAL_DETECT_MOD
 refine_mod = REAL_REFINE_MOD
 
 
 def _make_fake_57_lib():
     """Create a pure-Python mock native library implementing the 4 qf_enhance_* entry points."""
-    state = {"plan_calls": [], "crop_calls": [], "stitch_calls": []}
+    state = {
+        "plan_calls": [],
+        "crop_calls": [],
+        "stitch_calls": [],
+        "auth_configure_calls": [],
+        "upscale_plan_calls": [],
+    }
 
     def _plan(params_ptr):
         p = params_ptr.contents
@@ -273,11 +285,44 @@ def _make_fake_57_lib():
     def _prog(_params_ptr):
         return 0
 
+    def _auth_configure(cfg_ptr):
+        cfg = getattr(cfg_ptr, "_obj", cfg_ptr)
+        state["auth_configure_calls"].append({
+            "server_url": cfg.server_url.decode("utf-8", "replace") if cfg.server_url else "",
+            "api_key": cfg.api_key.decode("utf-8", "replace") if cfg.api_key else "",
+            "cache_dir": cfg.cache_dir.decode("utf-8", "replace") if cfg.cache_dir else "",
+            "device_id": int(cfg.device_id),
+        })
+        return 0
+
+    def _default_tile_plan():
+        qfc = refine_mod._import_qf_capi_fallback()
+        p = qfc.QFUpscaleTilePlanParams(struct_size=ctypes.sizeof(qfc.QFUpscaleTilePlanParams))
+        p.num_frames = 1
+        p.scale_factor = 2
+        p.align_multiple = 16
+        p.world_size = 1
+        return p
+
+    def _upscale_plan_tiles(p_ptr):
+        p = getattr(p_ptr, "_obj", p_ptr)
+        state["upscale_plan_calls"].append({
+            "world_size": int(p.world_size),
+            "flags": int(p.flags),
+            "rank": int(p.rank),
+        })
+        if p.out_num_tiles:
+            p.out_num_tiles[0] = 1
+        return 0
+
     lib = SimpleNamespace(
         qf_enhance_plan_regions=_plan,
         qf_enhance_crop_regions=_crop,
         qf_enhance_stitch_regions=_stitch,
         qf_enhance_progressive_step=_prog,
+        qf_auth_configure=_auth_configure,
+        qf_default_upscale_tile_plan_params=_default_tile_plan,
+        qf_upscale_plan_tiles=_upscale_plan_tiles,
         qf_last_error=lambda: b"",
         _state=state,
     )
@@ -348,8 +393,8 @@ class TestStandaloneSwitchRemovalAndBoundary(unittest.TestCase):
         self.assertFalse(hasattr(refine_mod.QuantFuncRegionRefine, "check_lazy_status"))
         self.assertFalse(hasattr(refine_mod, "_is_comfy_link"))
 
-        # 2) Exact 13-widget layout (ctrl_idx == 8 immediately after seed at index 7)
-        link_only_types = {"IMAGE", "QF_REGION_TRACK", "MODEL", "VAE", "CONDITIONING"}
+        # 2) Exact 15-widget layout preserving first 13 positions + ctrl_idx == 8 + link-only slots
+        link_only_types = {"IMAGE", "QF_REGION_TRACK", "MODEL", "VAE", "CONDITIONING", "CLIP", "QF_PARALLEL_CONFIG"}
         widget_keys = []
         for bucket in (req, opt):
             for key, decl in bucket.items():
@@ -375,12 +420,22 @@ class TestStandaloneSwitchRemovalAndBoundary(unittest.TestCase):
                 "identity_anchor",
                 "chunk_frames",
                 "overlap_frames",
+                "refine_mode",
+                "face_id_model",
             ],
         )
-        self.assertEqual(len(widget_keys), 13)
+        self.assertEqual(len(widget_keys), 15)
         self.assertEqual(widget_keys.index("control_after_generate"), 8)
         self.assertIn("ref_images", opt)
         self.assertEqual(opt["ref_images"][0], "IMAGE")
+        self.assertIn("clip", opt)
+        self.assertEqual(opt["clip"][0], "CLIP")
+        self.assertIn("parallel_config", opt)
+        self.assertEqual(opt["parallel_config"][0], "QF_PARALLEL_CONFIG")
+        self.assertIn("anatomical_5pt", opt["mask_mode"][0])
+        self.assertEqual(opt["mask_mode"][1]["default"], "face_ellipse")
+        self.assertEqual(opt["refine_mode"][1]["default"], "auto")
+        self.assertEqual(opt["face_id_model"][0][:4], ["auto", "left_to_right", "by_track_order", "off"])
         self.assertAlmostEqual(opt["denoise"][1]["default"], 0.35, places=5)
         self.assertIs(opt["adaptive_denoise"][1]["default"], True)
         self.assertIs(opt["identity_anchor"][1]["default"], True)
@@ -1266,23 +1321,44 @@ class TestCrossModelAdaptersAndIsolation(unittest.TestCase):
             _, rs_c = refine_mod.probe_vae_compression(fallback_8x_vae, mp_cfg)
             self.assertEqual(rs_d, exp_rs, f"{cls_name} direct latent_format failed")
             self.assertEqual(rs_c, exp_rs, f"{cls_name} model_config.latent_format failed")
+            # Regular mid-shot 48-79px in "auto" AND explicit refine_mode="refine" preserve >= 384 (zero 512 bloat)
             canvas, _ = refine_mod._resolve_span_canvas_size(
-                512, np.array([32.0], dtype=np.float32), np.array([1.0], dtype=np.float32),
+                512, np.array([48.0], dtype=np.float32), np.array([1.0], dtype=np.float32),
                 adaptive_denoise=True, spatial_compression=rs_d,
             )
-            self.assertGreaterEqual(canvas, 384, f"{cls_name} must not drop below 384")
+            self.assertEqual(canvas, 384, f"{cls_name} 48-79px refine must keep 384 canvas")
+            canvas_sub_ref, _ = refine_mod._resolve_span_canvas_size(
+                512, np.array([32.0], dtype=np.float32), np.array([1.0], dtype=np.float32),
+                adaptive_denoise=True, spatial_compression=rs_d, refine_mode="refine",
+            )
+            self.assertGreaterEqual(canvas_sub_ref, 384, f"{cls_name} explicit refine must not drop below 384")
+            canvas_redraw, _ = refine_mod._resolve_span_canvas_size(
+                384, np.array([32.0], dtype=np.float32), np.array([1.0], dtype=np.float32),
+                adaptive_denoise=True, spatial_compression=rs_d, refine_mode="auto",
+            )
+            self.assertGreaterEqual(canvas_redraw, 512, f"{cls_name} <48px auto must lift to >=512 redraw")
 
-        # 8x families remain at r_s == 8 (adaptive floor 320)
+        # 8x families remain at r_s == 8 (48-79px adaptive floor 320, <48px auto lifts to >=512 redraw)
         for cls_name in ("QFWan22A14BModel", "QFQwenImageModel", "QFKrea2Model", "QFZImageModel"):
             lf8 = SimpleNamespace(spacial_downscale_ratio=8, temporal_downscale_ratio=1)
             mp8 = _FakeModelPatcher(type(cls_name, (), {"latent_format": lf8})())
             _, rs8 = refine_mod.probe_vae_compression(fallback_8x_vae, mp8)
             self.assertEqual(rs8, 8)
             canvas8, _ = refine_mod._resolve_span_canvas_size(
-                512, np.array([32.0], dtype=np.float32), np.array([1.0], dtype=np.float32),
+                512, np.array([48.0], dtype=np.float32), np.array([1.0], dtype=np.float32),
                 adaptive_denoise=True, spatial_compression=rs8,
             )
             self.assertEqual(canvas8, 320)
+            canvas8_ref, _ = refine_mod._resolve_span_canvas_size(
+                512, np.array([32.0], dtype=np.float32), np.array([1.0], dtype=np.float32),
+                adaptive_denoise=True, spatial_compression=rs8, refine_mode="refine",
+            )
+            self.assertEqual(canvas8_ref, 320)
+            canvas8_redraw, _ = refine_mod._resolve_span_canvas_size(
+                384, np.array([32.0], dtype=np.float32), np.array([1.0], dtype=np.float32),
+                adaptive_denoise=True, spatial_compression=rs8, refine_mode="auto",
+            )
+            self.assertEqual(canvas8_redraw, 512)
 
     # C07
     def test_zero_step_deshine_empty_track_pad_slice_and_bad_schema(self):
@@ -1405,7 +1481,7 @@ class TestFourPillarsConsistency(unittest.TestCase):
         spec = detect_mod.QuantFuncFaceDetect.INPUT_TYPES()
         self.assertIn("shot_cut_detect", spec["optional"])
         self.assertIs(spec["optional"]["shot_cut_detect"][1]["default"], True)
-        self.assertEqual(len(spec["optional"]), 8)
+        self.assertEqual(len(spec["optional"]), 9)
         self.assertEqual(
             list(spec["optional"].keys()),
             [
@@ -1417,8 +1493,11 @@ class TestFourPillarsConsistency(unittest.TestCase):
                 "min_face_px",
                 "max_face_ratio",
                 "shot_cut_detect",
+                "parallel_config",
             ],
         )
+        self.assertEqual(spec["optional"]["min_face_px"][1]["default"], 24)
+        self.assertEqual(spec["optional"]["parallel_config"][0], "QF_PARALLEL_CONFIG")
 
         # (a) 3-shot video (sunlit -> wide outdoor -> equal-luminance cool indoor): 0-frame error
         vid_3 = _make_three_shot_video(frames_per_shot=15, h=64, w=64)
@@ -1558,8 +1637,8 @@ class TestFourPillarsConsistency(unittest.TestCase):
             np.array([130, 80, 170, 135, 150, 158, 135, 178, 165, 178], dtype=np.float32),
             # 2) flipped eyes (re_x <= le_x)
             np.array([170, 135, 130, 135, 150, 158, 135, 178, 165, 178], dtype=np.float32),
-            # 3) inter-eye distance < max(6.0, 0.18 * w = 18.0)
-            np.array([148, 135, 153, 135, 150, 158, 135, 178, 165, 178], dtype=np.float32),
+            # 3) inter-eye distance < max(2.0, 0.14 * w = 14.0)
+            np.array([144, 135, 157, 135, 150, 158, 135, 178, 165, 178], dtype=np.float32),
             # 4) nose above eye midline
             np.array([130, 145, 170, 145, 150, 135, 135, 178, 165, 178], dtype=np.float32),
             # 5) mouth above nose
@@ -1568,10 +1647,12 @@ class TestFourPillarsConsistency(unittest.TestCase):
         for bad_k in malformed_cases:
             self.assertIsNone(detect_mod._sanitize_five_point_kpts(box, bad_k))
 
-        # Small box inter-eye < 6px also rejected
+        # Small 20x20 box with 4.0px eye separation is retained (>= max(2.0, 0.14*20=2.8)); < 2.0px rejected
         small_box = (10.0, 10.0, 30.0, 30.0)
         small_eyes = np.array([18, 16, 22, 16, 20, 20, 17, 25, 23, 25], dtype=np.float32)
-        self.assertIsNone(detect_mod._sanitize_five_point_kpts(small_box, small_eyes))
+        self.assertIsNotNone(detect_mod._sanitize_five_point_kpts(small_box, small_eyes))
+        too_tiny_eyes = np.array([19.2, 16, 20.8, 16, 20, 20, 17, 25, 23, 25], dtype=np.float32)
+        self.assertIsNone(detect_mod._sanitize_five_point_kpts(small_box, too_tiny_eyes))
 
         # Isolated single-frame +32 deg roll spike stripped while neighbors & bbox preserved
         rad32 = math.radians(32.0)
@@ -1755,7 +1836,7 @@ class TestFourPillarsConsistency(unittest.TestCase):
                     torch.from_numpy(zoom_72), track_z, wan_mp, counting_vae, pos,
                     steps=2, denoise=0.30, adaptive_denoise=True, chunk_frames=49, overlap_frames=9, canvas_size=256,
                 )
-            self.assertEqual(dit_calls[0], 1, "Chunk 0 runs, Chunk 1 skips (run+skip)")
+            self.assertEqual(dit_calls[0], 2, "Zoom-Alpha splits 60px->240px pull-in across Wan (4,1,1) periods")
             means = fake_lib._state["stitch_calls"][-1]["refined_frame_means"]
             max_step = max(abs(means[i + 1] - means[i]) for i in range(len(means) - 1))
             self.assertLess(max_step, 0.08)
@@ -1790,7 +1871,7 @@ class TestFourPillarsConsistency(unittest.TestCase):
             with self.assertRaises(ValueError):
                 node.refine(dummy_img, dummy_track, dummy_model, dummy_vae, pos, ref_images=bad_ref)
 
-        # 2) RGBA transparent background (alpha <= 0.1) never pollutes 64D signature; all-transparent degrades cleanly
+        # 2) RGBA transparent background (alpha <= 0.1) never pollutes 256-D OKLab Torso signature; all-transparent degrades cleanly
         base_a = _make_person_portrait(128, "A", sharp=True)
         alpha_fg = np.zeros((128, 128), dtype=np.float32)
         alpha_fg[8:120, 12:116] = 1.0
@@ -1798,43 +1879,77 @@ class TestFourPillarsConsistency(unittest.TestCase):
         for bg_rgb in ([0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [0.0, 1.0, 0.0]):
             rgb_copy = base_a.copy()
             rgb_copy[alpha_fg <= 0.1] = np.array(bg_rgb, dtype=np.float32)
-            sig = refine_mod._extract_appearance_signature_64d(rgb_copy, alpha_mask=(alpha_fg > 0.1))
+            sig = face_id_mod.extract_torso_oklab_256d(
+                rgb_copy, bbox_xyxy=(24.0, 20.0, 104.0, 72.0), alpha_mask=(alpha_fg > 0.1)
+            )
             self.assertIsNotNone(sig)
-            self.assertEqual(sig.shape, (64,))
+            self.assertEqual(sig.shape, (256,))
             sig_vals.append(sig)
         self.assertTrue(np.allclose(sig_vals[0], sig_vals[1], atol=1e-6))
         self.assertTrue(np.allclose(sig_vals[0], sig_vals[2], atol=1e-6))
 
         all_trans = np.concatenate([base_a, np.zeros((128, 128, 1), dtype=np.float32)], axis=-1)[None, ...]
-        self.assertIsNone(refine_mod._extract_appearance_signature_64d(base_a, alpha_mask=np.zeros((128, 128), dtype=bool)))
-        self.assertEqual(refine_mod._build_external_anchor_pool(all_trans, canvas_h=64, canvas_w=64), [])
-
-        # 3) try_detect_single_face_crops cache miss (0 disk/net) vs cache hit
-        detect_mod.clear_detector_cache()
-        self.assertIsNone(detect_mod.try_detect_single_face_crops(base_a[None, ...]))
-        pool_fallback = refine_mod._build_external_anchor_pool(base_a[None, ...], canvas_h=64, canvas_w=64)
-        self.assertEqual(len(pool_fallback), 1)
-        self.assertEqual(pool_fallback[0]["crop"].shape, (64, 64, 3))
-
-        custom_crop = _make_person_portrait(96, "B", sharp=True)
-        with mock.patch.object(refine_mod, "_try_detect_ref_crops", return_value=[custom_crop]):
-            pool_hit = refine_mod._build_external_anchor_pool(base_a[None, ...], canvas_h=64, canvas_w=64)
-        self.assertEqual(len(pool_hit), 1)
-        # Verify cached detected crop (Person B blue collar) was used instead of base_a (red collar)
-        self.assertGreater(float(pool_hit[0]["crop"][-8:, 20:44, 2].mean()), 0.65)
-
-        # 4) Ambiguity margin < 0.08 returns None (anti-swap guard)
-        e0 = np.zeros(64, dtype=np.float32)
-        e1 = np.zeros(64, dtype=np.float32)
-        e0[0] = 1.0
-        e1[1] = 1.0
-        q_amb = (0.75 * e0 + 0.72 * e1)
-        q_amb /= float(np.linalg.norm(q_amb))
         self.assertIsNone(
-            refine_mod._match_anchor_in_pool(
-                q_amb, [{"sig": e0, "crop": "A"}, {"sig": e1, "crop": "B"}], sim_thresh=0.55
+            face_id_mod.extract_torso_oklab_256d(
+                base_a, bbox_xyxy=(24.0, 20.0, 104.0, 72.0), alpha_mask=np.zeros((128, 128), dtype=bool)
             )
         )
+        self.assertEqual(face_id_mod.extract_reference_candidates(all_trans, canvas_h=64, canvas_w=64), [])
+
+        # 3) try_detect_all_face_crops cache miss (0 disk/net) vs cache hit; old 64-D helpers removed
+        detect_mod.clear_detector_cache()
+        self.assertIsNone(detect_mod.try_detect_single_face_crops(base_a[None, ...]))
+        self.assertIsNone(detect_mod.try_detect_all_face_crops(base_a[None, ...]))
+        pool_fallback = face_id_mod.extract_reference_candidates(base_a[None, ...], canvas_h=64, canvas_w=64)
+        self.assertEqual(len(pool_fallback), 1)
+        self.assertEqual(pool_fallback[0]["crop"].shape, (64, 64, 3))
+        for old_sym in ("_extract_appearance_signature_64d", "_match_anchor_in_pool", "_build_external_anchor_pool"):
+            self.assertFalse(hasattr(refine_mod, old_sym), f"Removed 64-D symbol {old_sym} leaked")
+
+        custom_crop = _make_person_portrait(96, "B", sharp=True)
+        fake_det_res = [{
+            "crop": custom_crop,
+            "img_rgb": base_a,
+            "box": (20.0, 16.0, 108.0, 104.0),
+            "kpts": None,
+            "ref_idx": 0,
+            "cx": 64.0,
+        }]
+        pool_hit = face_id_mod.extract_reference_candidates(
+            base_a[None, ...], canvas_h=64, canvas_w=64, detect_fn=lambda _arr, detector_name=None: [fake_det_res]
+        )
+        self.assertEqual(len(pool_hit), 1)
+        self.assertGreater(float(pool_hit[0]["crop"][-8:, 20:44, 2].mean()), 0.65)
+
+        # 4) Ambiguity margin < 0.06 rejects ambiguous assignment (anti-swap guard via qf_face_id)
+        e0 = np.zeros(512, dtype=np.float32)
+        e1 = np.zeros(512, dtype=np.float32)
+        e0[0] = 1.0
+        e1[1] = 1.0
+        q_amb = 0.72 * e0 + 0.69 * e1
+        q_amb /= float(np.linalg.norm(q_amb))
+        amb_vid = np.full((2, 128, 128, 3), 0.3, dtype=np.float32)
+        amb_vid[:, 16:80, 32:96, :] = base_a[16:80, 32:96, :][None, ...]
+        amb_refs = np.stack([_make_person_portrait(128, "A", sharp=True), _make_person_portrait(128, "B", sharp=True)], axis=0)
+        amb_tracks = [{
+            "key": (0, 0),
+            "seg_src": amb_vid,
+            "crop_boxes": np.tile(np.array([[24.0, 12.0, 80.0, 80.0]], dtype=np.float32), (2, 1)),
+            "region_rects_norm": np.tile(np.array([[0.1, 0.1, 0.8, 0.8]], dtype=np.float32), (2, 1)),
+            "frame_weights": np.ones(2, dtype=np.float32),
+            "face_px": np.full(2, 64.0, dtype=np.float32),
+            "sharpness": np.full(2, 100.0, dtype=np.float32),
+            "kpts_norm": None,
+            "t_star": 0,
+        }]
+        amb_out = face_id_mod.match_tracks_to_references(
+            tracks=amb_tracks,
+            ref_arr=amb_refs,
+            face_id_model="auto",
+            arcface_fn=lambda _p, items: np.stack([e0, e1] + [q_amb] * (len(items) - 2), axis=0),
+        )
+        self.assertFalse(amb_out["matches"][(0, 0)]["matched_external"])
+        self.assertIsNone(amb_out["matches"][(0, 0)]["anchor_crop"])
 
         # 5) End-to-end 2-shot self-anchor (0 external refs): Shot 1 far A & B bind to Shot 0 close A & B with 0 swap
         vid = np.full((8, 256, 320, 3), 0.45, dtype=np.float32)
@@ -2358,24 +2473,21 @@ class TestFourPillarsConsistency(unittest.TestCase):
         self.assertEqual(len(custom_calls), 4)
         self.assertEqual(custom_calls[0]["sampler"], "ksampler:euler")
         s2 = custom_calls[0]["sigmas"]
-        exp_s0_30 = (3.0 * 0.30) / (1.0 + 2.0 * 0.30)
         self.assertEqual(len(s2), 3)
-        self.assertAlmostEqual(s2[0], exp_s0_30, places=5)
-        self.assertAlmostEqual(s2[1], exp_s0_30 * 0.48, places=5)
+        self.assertAlmostEqual(s2[0], 0.30, places=5)
+        self.assertAlmostEqual(s2[1], 0.30 * 0.48, places=5)
         self.assertAlmostEqual(s2[2], 0.0, places=5)
-        self.assertLessEqual(s2[0], 0.60)
         s4 = custom_calls[1]["sigmas"]
         self.assertEqual(len(s4), 5)
-        self.assertAlmostEqual(s4[0], exp_s0_30, places=5)
+        self.assertAlmostEqual(s4[0], 0.30, places=5)
         self.assertAlmostEqual(s4[-1], 0.0, places=5)
         self.assertTrue(all(s4[i] > s4[i + 1] for i in range(len(s4) - 1)))
         s2_35 = custom_calls[2]["sigmas"]
-        self.assertAlmostEqual(s2_35[0], 0.60, places=5)
-        self.assertAlmostEqual(s2_35[1], 0.60 * 0.48, places=5)
+        self.assertAlmostEqual(s2_35[0], 0.35, places=5)
+        self.assertAlmostEqual(s2_35[1], 0.35 * 0.48, places=5)
         self.assertAlmostEqual(s2_35[2], 0.0, places=5)
-        self.assertLessEqual(s2_35[0] - s2_35[1], 0.3125)
         s2_70 = custom_calls[3]["sigmas"]
-        self.assertAlmostEqual(s2_70[0], 0.60, places=5)
+        self.assertAlmostEqual(s2_70[0], 0.45, places=5)
         self.assertEqual(len(simple_calls), 1)
         self.assertEqual(simple_calls[0]["scheduler"], "simple")
         self.assertAlmostEqual(simple_calls[0]["denoise"], 0.30, places=5)
@@ -2831,8 +2943,21 @@ class TestFourPillarsConsistency(unittest.TestCase):
         self.assertEqual(dit_calls[0], 1, "Ghost tail 40..159 must NOT trigger extra DiT chunks")
         self.assertEqual(len(fake_lib._state["crop_calls"]), 1)
         self.assertEqual(fake_lib._state["crop_calls"][0]["num_frames"], 40)
-        self.assertEqual(fake_lib._state["crop_calls"][0]["canvas_h"], 320)
+        self.assertEqual(fake_lib._state["crop_calls"][0]["canvas_h"], 512, "<48px auto enters redraw (>=512)")
         self.assertEqual(float((out_g[40:] - vid_g[40:]).abs().max().item()), 0.0)
+
+        with (
+            mock.patch.object(refine_mod, "_require_enhance_lib", return_value=fake_lib),
+            mock.patch.object(refine_mod, "_query_free_vram_bytes", return_value=24 * 1024**3),
+            mock.patch.object(refine_mod, "_run_euler_low_denoise", side_effect=lambda wm, lat, pc, nc, **kw: lat),
+        ):
+            fake_lib._state["crop_calls"].clear()
+            node.refine(
+                vid_g, track_g, wan_mp, wan_vae, pos,
+                steps=2, denoise=0.30, de_shine=0.0, adaptive_denoise=True,
+                chunk_frames=49, overlap_frames=9, canvas_size=512, identity_anchor=False, refine_mode="refine",
+            )
+        self.assertEqual(fake_lib._state["crop_calls"][0]["canvas_h"], 320, "explicit refine keeps 320 floor")
 
         # 2) All-ghost track (frame_weights==0 everywhere despite 27px box) -> 0ms zero-copy passthrough
         dit_calls[0] = 0
@@ -2917,24 +3042,22 @@ class TestFourPillarsConsistency(unittest.TestCase):
             (trk,) = det_node.detect(vid_t, detector="2.5g_bnkps.onnx", detect_stride=4, shot_cut_detect=True)
         self.assertEqual(trk["meta"].get("provider"), "CUDAExecutionProvider")
 
-        # 4) Tiny (<40x40) detection lacking valid eye-separation/5pt geometry needs conf >= 0.55
+        # 4) Tiny (<40x40) detection lacking valid eye-separation/5pt geometry needs conf >= 0.42
         tiny_box = (100.0, 100.0, 128.0, 130.0)  # 28x30 = 840 < 1600
-        # Flipped eyes: passes _is_plausible_face_kpts (eye_y < mouth_y, span ok, in-box) but stripped by _sanitize_five_point_kpts
         noisy_kpts = np.array([120, 110, 108, 110, 114, 116, 109, 124, 119, 124], dtype=np.float32)
         clear_kpts = np.array([108, 110, 120, 110, 114, 116, 109, 124, 119, 124], dtype=np.float32)
-        # Weak conf 0.45 + noisy kpts -> REJECTED; weak conf 0.45 + clear eyes -> KEPT; strong conf 0.62 + noisy kpts -> KEPT
-        res_weak_noisy = detect_mod._validate_and_pack_dets(
+        res_very_weak_noisy = detect_mod._validate_and_pack_dets(
+            np.array([tiny_box], dtype=np.float32), np.array([0.39], dtype=np.float32), [noisy_kpts], frame_index=0, conf_thresh=0.35
+        )
+        res_very_weak_clear = detect_mod._validate_and_pack_dets(
+            np.array([tiny_box], dtype=np.float32), np.array([0.39], dtype=np.float32), [clear_kpts], frame_index=0, conf_thresh=0.35
+        )
+        res_mid_noisy = detect_mod._validate_and_pack_dets(
             np.array([tiny_box], dtype=np.float32), np.array([0.45], dtype=np.float32), [noisy_kpts], frame_index=0, conf_thresh=0.35
         )
-        res_weak_clear = detect_mod._validate_and_pack_dets(
-            np.array([tiny_box], dtype=np.float32), np.array([0.45], dtype=np.float32), [clear_kpts], frame_index=0, conf_thresh=0.35
-        )
-        res_strong_noisy = detect_mod._validate_and_pack_dets(
-            np.array([tiny_box], dtype=np.float32), np.array([0.62], dtype=np.float32), [noisy_kpts], frame_index=0, conf_thresh=0.35
-        )
-        self.assertEqual(len(res_weak_noisy), 0)
-        self.assertEqual(len(res_weak_clear), 1)
-        self.assertEqual(len(res_strong_noisy), 1)
+        self.assertEqual(len(res_very_weak_noisy), 0)
+        self.assertEqual(len(res_very_weak_clear), 1)
+        self.assertEqual(len(res_mid_noisy), 1)
 
     def test_detect_sub500ms_vectorized_shot_cuts_anchor_cache_and_gpu_iobinding(self):
         # 1) Vectorized CPU & torch scatter_add_ soft 16-bin quadrant histograms match nested-loop reference (< 1e-6)
@@ -3745,6 +3868,19 @@ class TestMutations(unittest.TestCase):
             with self.assertRaises(expected_exc):
                 test_cls(method_name).debug()
 
+    def _run_mutated_face_id(self, mutator, test_cls, method_name, *, expected_exc=AssertionError):
+        orig = FACE_ID_PATH.read_text(encoding="utf-8")
+        mutated = mutator(orig)
+        self.assertNotEqual(mutated, orig, "mutation did not alter qf_face_id.py")
+        mut_mod = types.ModuleType("qf_face_id")
+        exec(compile(mutated, str(FACE_ID_PATH), "exec"), mut_mod.__dict__)
+        with (
+            mock.patch.object(sys.modules[__name__], "face_id_mod", mut_mod),
+            mock.patch.dict(sys.modules, {"qf_face_id": mut_mod}),
+        ):
+            with self.assertRaises(expected_exc):
+                test_cls(method_name).debug()
+
     # M-C1
     def test_mutation_adapters_caught(self):
         # 1) Wan A14B I2V tail filled with raw zeros instead of latent_format.process_out(zeros)
@@ -3763,18 +3899,18 @@ class TestMutations(unittest.TestCase):
 
         self._run_mutated_refine(mut_wan_ti2v, TestCrossModelAdaptersAndIsolation, "test_cross_model_adapters_all_families_and_generic")
 
-        # 3) Image2D H3-Image forgets to mirror minimax_refs to negative (and H3 regresses to cfg>1.0 gate)
-        def mut_h3i_mirror(src):
-            target = 'if fam == "minimax_h3_image" and neg is not None:\n            neg = _mirror_image_refs_to_negative(pos, neg)'
+        # 3) Image2D H3-Image & Video share _adapt_minimax_h3_conds negative mirroring (0 cfg>1.0 gate)
+        def mut_h3i_dispatch(src):
+            target = '        if fam == "minimax_h3_image":\n            return _adapt_minimax_h3_conds('
             self.assertIn(target, src)
-            return src.replace(target, "if False:\n            pass", 1)
+            return src.replace(target, '        if False:\n            return _adapt_minimax_h3_conds(', 1)
 
-        self._run_mutated_refine(mut_h3i_mirror, TestCrossModelAdaptersAndIsolation, "test_cross_model_adapters_all_families_and_generic")
+        self._run_mutated_refine(mut_h3i_dispatch, TestCrossModelAdaptersAndIsolation, "test_cross_model_adapters_all_families_and_generic")
 
         def mut_h3_cfg1_gate(src):
-            target = "        if neg is not None:\n            neg = _mirror_image_refs_to_negative(pos, neg)"
+            target = "    if neg is not None:\n        neg = _mirror_image_refs_to_negative(pos, neg)\n    return pos, neg"
             self.assertIn(target, src)
-            return src.replace(target, "        if float(cfg) > 1.0 and neg is not None:\n            neg = _mirror_image_refs_to_negative(pos, neg)", 1)
+            return src.replace(target, "    if False:\n        neg = _mirror_image_refs_to_negative(pos, neg)\n    return pos, neg", 1)
 
         self._run_mutated_refine(mut_h3_cfg1_gate, TestFourPillarsConsistency, "test_all_adapters_4d_5d_anchor_ideogram_skip_and_reset_state")
 
@@ -3833,7 +3969,7 @@ class TestMutations(unittest.TestCase):
         def mut_zero_deshine_weight(src):
             target = 'seg["frame_weights"][t_idx],'
             self.assertIn(target, src)
-            return src.replace(target, 'np.zeros_like(seg["frame_weights"][t_idx]),', 1)
+            return src.replace(target, 'np.zeros_like(seg["frame_weights"][t_idx]),')
 
         self._run_mutated_refine(mut_zero_deshine_weight, TestFourPillarsConsistency, "test_adaptive_denoise_ramp_deshine_decouple_and_skip_run_chunk")
 
@@ -3847,22 +3983,18 @@ class TestMutations(unittest.TestCase):
     # M-U3
     def test_mutation_anti_swap_and_reset_cond_state_caught(self):
         def mut_drop_ambiguity_margin(src):
-            target = "if second_sim is not None and (best_sim - second_sim) < ANCHOR_AMBIGUITY_MARGIN:\n        return None"
+            target = "if p_cnt >= 2 and (best_s - second_s) < pol.ambiguity_margin:\n                    continue"
             self.assertIn(target, src)
-            return src.replace(target, "pass", 1)
+            return src.replace(target, "if False:\n                    continue", 1)
 
-        self._run_mutated_refine(mut_drop_ambiguity_margin, TestFourPillarsConsistency, "test_ref_images_security_alpha_mask_self_anchor_and_anti_swap")
+        self._run_mutated_face_id(mut_drop_ambiguity_margin, TestFourPillarsConsistency, "test_ref_images_security_alpha_mask_self_anchor_and_anti_swap")
 
-        def mut_broadcast_single_ref(src):
-            target = (
-                "matched_anchor = _match_anchor_in_pool(\n"
-                "                                        q_sig, ext_pool, sim_thresh=ANCHOR_EXT_SIM_THRESH\n"
-                "                                    )"
-            )
-            self.assertIn(target, src)
-            return src.replace(target, 'matched_anchor = ext_pool[0]["crop"]', 1)
+        def mut_allow_all_trans_pool(src):
+            t1 = "fg = am if am.dtype == bool else (am.astype(np.float32) > pol.alpha_min)"
+            self.assertIn(t1, src)
+            return src.replace(t1, "fg = np.ones((h, w), dtype=bool)", 1)
 
-        self._run_mutated_refine(mut_broadcast_single_ref, TestFourPillarsConsistency, "test_ref_images_security_alpha_mask_self_anchor_and_anti_swap")
+        self._run_mutated_face_id(mut_allow_all_trans_pool, TestFourPillarsConsistency, "test_ref_images_security_alpha_mask_self_anchor_and_anti_swap")
 
         def mut_drop_image2d_reset(src):
             target = "        _reset_inner_cond_state(work_model)\n\n        inner = _inner_model(work_model)\n        fam = self._family_id(inner)"
@@ -3927,9 +4059,9 @@ class TestMutations(unittest.TestCase):
         )
 
         def mut_disable_high_shift_custom_sigmas(src):
-            target = "if shift > 2.0 and callable(sample_custom_fn):"
+            target = 'use_custom = (repaint_mask is not None or str(refine_mode) == "redraw" or shift > 2.0) and callable('
             self.assertIn(target, src)
-            return src.replace(target, "if False:", 1)
+            return src.replace(target, "use_custom = False and callable(", 1)
 
         self._run_mutated_refine(
             mut_disable_high_shift_custom_sigmas,
@@ -3937,13 +4069,13 @@ class TestMutations(unittest.TestCase):
             "test_crisp_frame_zero_stitch_weight_high_shift_sigmas_and_intratrack_anchor",
         )
 
-        def mut_disable_flow_shift_sigma(src):
-            target = "sigma_0 = min(0.60, (s_eff * d) / (1.0 + (s_eff - 1.0) * d))"
+        def mut_restore_flow_shift_sigma_inflation(src):
+            target = "eff_d = max(pol.refine_sigma_lo, min(pol.refine_sigma_hi, d))"
             self.assertIn(target, src)
-            return src.replace(target, "sigma_0 = d", 1)
+            return src.replace(target, "eff_d = min(0.60, (3.0 * d) / (1.0 + 2.0 * d))", 1)
 
         self._run_mutated_refine(
-            mut_disable_flow_shift_sigma,
+            mut_restore_flow_shift_sigma_inflation,
             TestFourPillarsConsistency,
             "test_crisp_frame_zero_stitch_weight_high_shift_sigmas_and_intratrack_anchor",
         )
@@ -4194,9 +4326,9 @@ class TestMutations(unittest.TestCase):
         )
 
         def mut_drop_tiny_fp_conf_guard(src):
-            target = "if kpts is None and (bw * bh) < 1600.0 and sc < max(float(conf_thresh), 0.55):"
+            target = "and sc < max(float(conf_thresh), pol.tiny_no_kpts_conf)"
             self.assertIn(target, src)
-            return src.replace(target, "if False:", 1)
+            return src.replace(target, "and False", 1)
 
         self._run_mutated_detect(
             mut_drop_tiny_fp_conf_guard,
@@ -4290,6 +4422,2414 @@ class TestMutations(unittest.TestCase):
             mut_coalesce_ignore_max_gap,
             TestFourPillarsConsistency,
             "test_refine_zero_loss_speedups_anchor_cache_span_coalesce_and_vram_empty_cache",
+        )
+
+
+def _t5_make_portrait(size, person="A"):
+    """Synthetic deterministic portrait with distinct face tint + torso shirt hues."""
+    img = np.full((size, size, 3), 0.35, dtype=np.float32)
+    yc, xc = size // 2, size // 2
+    y0, y1 = max(2, int(size * 0.14)), min(size - 2, int(size * 0.56))
+    x0, x1 = max(2, int(size * 0.24)), min(size - 2, int(size * 0.76))
+    if person == "A":
+        img[y0:y1, x0:x1, :] = [0.85, 0.62, 0.45]
+        img[y1:, x0 - 4 : min(size, x1 + 4), :] = [0.85, 0.12, 0.10]  # red shirt torso
+    elif person == "B":
+        img[y0:y1, x0:x1, :] = [0.76, 0.56, 0.42]
+        img[y1:, x0 - 4 : min(size, x1 + 4), :] = [0.10, 0.24, 0.88]  # blue shirt torso
+    else:
+        img[y0:y1, x0:x1, :] = [0.70, 0.50, 0.38]
+        img[y1:, x0 - 4 : min(size, x1 + 4), :] = [0.10, 0.78, 0.18]  # green shirt torso
+    # Crisp eyes/mouth contrast for Laplacian quality scoring
+    img[max(0, yc - size // 8), max(0, xc - size // 10) : min(size, xc + size // 10), :] = [0.05, 0.05, 0.05]
+    return img
+
+
+def _t5_build_external_data_onnx_blob():
+    """Build minimal valid protobuf bytes marking TensorProto.data_location = EXTERNAL (1)."""
+    def _varint(n):
+        out = bytearray()
+        while True:
+            b = n & 0x7F
+            n >>= 7
+            if n:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                return bytes(out)
+
+    # TensorProto: field 14 varint = 1 (DataLocation::EXTERNAL)
+    tensor_pb = bytes([14 << 3 | 0, 1])
+    # GraphProto: field 5 length-delimited TensorProto initializer
+    graph_pb = bytes([5 << 3 | 2]) + _varint(len(tensor_pb)) + tensor_pb
+    # ModelProto: field 7 length-delimited GraphProto
+    return bytes([7 << 3 | 2]) + _varint(len(graph_pb)) + graph_pb
+
+
+class TestTrack5V2(unittest.TestCase):
+    """Track 5 v0.0.28 unit suites covering U18..U36 and M4..M13."""
+
+    # U18
+    def test_small_face_kpts_retained_roll_disabled(self):
+        small_box = (10.0, 10.0, 28.0, 28.0)  # 18x18 px
+        # Eye distance = 3.6px >= max(2.0, 0.14*18=2.52), < 6.0px roll threshold
+        tilted_small_kpts = np.array([17.2, 16.0, 20.8, 17.4, 19.0, 20.0, 17.5, 24.0, 20.5, 24.0], dtype=np.float32)
+        kept = detect_mod._sanitize_five_point_kpts(small_box, tilted_small_kpts)
+        self.assertIsNotNone(kept)
+
+        # Attached to native track plan: roll_angles zeroed when eye_dist < 6.0, preserved on >=6.0 face
+        tilted_big_kpts = np.array([75.0, 78.0, 93.0, 82.0, 84.0, 90.0, 77.0, 99.0, 91.0, 101.0], dtype=np.float32)
+        dets = [
+            {"x0": 10.0, "y0": 10.0, "x1": 28.0, "y1": 28.0, "confidence": 0.9, "frame_index": 0, "kpts": kept},
+            {"x0": 60.0, "y0": 60.0, "x1": 108.0, "y1": 108.0, "confidence": 0.9, "frame_index": 0, "kpts": tilted_big_kpts},
+        ]
+        crop_boxes = np.array([[[2.0, 2.0, 36.0, 36.0]], [[40.0, 40.0, 88.0, 88.0]]], dtype=np.float32)
+        weights = np.ones((2, 1), dtype=np.float32)
+        rolls = np.array([[0.35], [0.22]], dtype=np.float32)
+        kpts_norm = detect_mod._attach_kpts_and_small_roll_gate(dets, crop_boxes, weights, rolls, 2, 1)
+        self.assertIsNotNone(kpts_norm)
+        self.assertEqual(kpts_norm.shape, (2, 1, 10))
+        self.assertEqual(float(rolls[0, 0]), 0.0, "<6.0px eye separation must disable roll")
+        self.assertAlmostEqual(float(rolls[1, 0]), 0.22, places=5)
+
+    # U20
+    def test_sahi_zero_regression_and_streaming_96mb_cap(self):
+        det_node = detect_mod.QuantFuncFaceDetect()
+        fake_lib = _make_fake_57_lib()
+        fake_lib._qf_engine_version = (0, 0, 28)
+
+        # (a) 1080p frame with 96px primary face + 18px bystander at default min_face_px=24 -> 0 SAHI, bystander excluded
+        vid_near = torch.full((2, 1080, 1920, 3), 0.4, dtype=torch.float32)
+        p1_dets_near = [
+            {"x0": 200.0, "y0": 200.0, "x1": 296.0, "y1": 296.0, "confidence": 0.92, "frame_index": 0, "kpts": None},
+            {"x0": 900.0, "y0": 400.0, "x1": 918.0, "y1": 418.0, "confidence": 0.85, "frame_index": 0, "kpts": None},
+            {"x0": 200.0, "y0": 200.0, "x1": 296.0, "y1": 296.0, "confidence": 0.92, "frame_index": 1, "kpts": None},
+            {"x0": 900.0, "y0": 400.0, "x1": 918.0, "y1": 418.0, "confidence": 0.85, "frame_index": 1, "kpts": None},
+        ]
+        sahi_calls = [0]
+        fake_entry = {"backend": "scrfd", "path": "det_10g.onnx", "input_hw": (640, 640)}
+        with (
+            mock.patch.object(detect_mod, "resolve_detector_path", return_value=("/mock/det_10g.onnx", ".onnx")),
+            mock.patch.object(detect_mod, "_load_onnx_detector", return_value=fake_entry),
+            mock.patch.object(detect_mod, "_require_enhance_lib", return_value=fake_lib),
+            mock.patch.object(detect_mod, "_run_onnx_on_frames", return_value=(p1_dets_near, False)),
+            mock.patch.object(
+                detect_mod,
+                "_run_sahi_pass2",
+                side_effect=lambda *a, **kw: (sahi_calls.__setitem__(0, sahi_calls[0] + 1) or []),
+            ),
+            mock.patch.dict(os.environ, {"QF_FACE_DETECT_SAHI_MODE": "auto"}),
+        ):
+            (trk_near,) = det_node.detect(vid_near, detector="det_10g.onnx", min_face_px=24, detect_stride=1, shot_cut_detect=False)
+        self.assertEqual(sahi_calls[0], 0, "Normal close/mid scene must trigger 0 SAHI calls")
+        self.assertEqual(trk_near["num_tracks"], 1, "18px bystander must not enter tracks at default min_face_px=24")
+
+        # (b) Pure distant scene (<48px primary missing) -> SAHI triggers automatically & recalls 16px, seam suppressed
+        p1_empty = []
+        sahi_recalled = [
+            {"x0": 400.0, "y0": 300.0, "x1": 416.0, "y1": 316.0, "confidence": 0.80, "frame_index": 0, "kpts": None},
+            {"x0": 400.0, "y0": 300.0, "x1": 416.0, "y1": 316.0, "confidence": 0.80, "frame_index": 1, "kpts": None},
+        ]
+        sahi_calls[0] = 0
+        with (
+            mock.patch.object(detect_mod, "resolve_detector_path", return_value=("/mock/det_10g.onnx", ".onnx")),
+            mock.patch.object(detect_mod, "_load_onnx_detector", return_value=fake_entry),
+            mock.patch.object(detect_mod, "_require_enhance_lib", return_value=fake_lib),
+            mock.patch.object(detect_mod, "_run_onnx_on_frames", return_value=(p1_empty, False)),
+            mock.patch.object(
+                detect_mod,
+                "_run_sahi_pass2",
+                side_effect=lambda *a, **kw: (sahi_calls.__setitem__(0, sahi_calls[0] + 1) or (list(sahi_recalled), False)),
+            ),
+            mock.patch.dict(os.environ, {"QF_FACE_DETECT_SAHI_MODE": "auto"}),
+        ):
+            (trk_far,) = det_node.detect(vid_near, detector="det_10g.onnx", min_face_px=24, detect_stride=1, shot_cut_detect=False)
+        self.assertEqual(sahi_calls[0], 1, "Pure distant 1080p frame without >=48px primary must invoke SAHI Pass 2")
+        self.assertEqual(trk_far["num_tracks"], 1)
+
+        # Seam suppressor drops narrow clipped edge slice overlapping wider tile detection
+        seam_dets = [
+            {"x0": 635.0, "y0": 200.0, "x1": 643.0, "y1": 232.0, "confidence": 0.70, "frame_index": 0, "kpts": None, "_tile_box": (0.0, 0.0, 645.0, 1080.0)},
+            {"x0": 620.0, "y0": 198.0, "x1": 654.0, "y1": 234.0, "confidence": 0.90, "frame_index": 0, "kpts": None, "_tile_box": (510.0, 0.0, 1280.0, 1080.0)},
+        ]
+        suppressed = detect_mod._suppress_sahi_internal_seams(seam_dets, 1920, 1080)
+        self.assertEqual(len(suppressed), 1)
+        self.assertAlmostEqual(suppressed[0]["x0"], 620.0)
+
+        # (c) 4K 200-frame streaming SAHI Pass 2 batch cap strictly <= 96 MiB & 6 GB cap <= 8 tiles
+        tiles_4k = detect_mod._build_sahi_tiles(3840, 2160)
+        self.assertEqual(len(tiles_4k), 12, "4K 3840x2160 must partition into 4x3 tiles")
+        t_w = max(tx1 - tx0 for tx0, _y0, tx1, _y1 in tiles_4k)
+        t_h = max(ty1 - ty0 for _x0, ty0, _x1, ty1 in tiles_4k)
+        cap_6gb = detect_mod._compute_sahi_batch_cap(t_w, t_h, 640, 640, total_vram_bytes=6 * 1024**3)
+        self.assertLessEqual(cap_6gb, 8)
+        cap_24gb = detect_mod._compute_sahi_batch_cap(t_w, t_h, 640, 640, total_vram_bytes=24 * 1024**3)
+        self.assertLessEqual(cap_24gb * t_w * t_h * 12, 96 * 1024**2)
+
+        vid_4k_200 = np.broadcast_to(np.full((1, 2160, 3840, 3), 0.3, dtype=np.float32), (200, 2160, 3840, 3))
+        seen_batch_bytes = []
+
+        class _MockSahiSess:
+            def get_inputs(self):
+                return [SimpleNamespace(name="input.1", shape=[1, 3, 640, 640])]
+
+            def get_outputs(self):
+                return [SimpleNamespace(name="out0")]
+
+            def run(self, _outs, feed):
+                arr = feed["input.1"]
+                seen_batch_bytes.append(int(arr.nbytes))
+                return [np.zeros((arr.shape[0], 1, 5), dtype=np.float32)]
+
+        entry_4k = {
+            "backend": "scrfd",
+            "path": "det_10g.onnx",
+            "input_name": "input.1",
+            "input_shape": [-1, 3, 640, 640],
+            "output_names": ["out0"],
+            "input_hw": (640, 640),
+            "dynamic_batch_ok": True,
+            "session": _MockSahiSess(),
+        }
+        with (
+            mock.patch.object(detect_mod, "_decode_onnx_single_frame", return_value=[]),
+            mock.patch.object(detect_mod, "_split_batched_onnx_outputs", side_effect=lambda outs, cur_b, *_a, **_kw: [[outs[0][i : i + 1]] for i in range(cur_b)]),
+            mock.patch.object(detect_mod, "_can_use_gpu_iobinding", return_value=(False, 24 * 1024**3)),
+        ):
+            detect_mod._run_sahi_pass2(entry_4k, vid_4k_200, [0, 50, 100, 150, 199], 0.5)
+        self.assertGreaterEqual(len(seen_batch_bytes), 5)
+        self.assertLessEqual(max(seen_batch_bytes), 96 * 1024**2, "SAHI single upload batch must stay <= 96 MiB")
+        self.assertEqual(vid_4k_200.nbytes > 96 * 1024**2, True)
+
+    # U21
+    def test_face_id_security_jail_cleanup_and_missing_fallback(self):
+        for bad_name in ("", " w600k.onnx", "../evil.onnx", "/etc/evil.onnx", "\\\\server\\share\\a.onnx", "C:\\evil.onnx", "sub/../w600k.onnx", "bad.txt"):
+            with self.assertRaises(ValueError):
+                face_id_mod.validate_face_id_model_name(bad_name)
+
+        self.assertTrue(face_id_mod._onnx_bytes_have_external_data(_t5_build_external_data_onnx_blob()))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "models"
+            outside = Path(tmpdir) / "outside.onnx"
+            root.mkdir()
+            outside.write_bytes(b"\x08\x01")
+
+            link_path = root / "escape.onnx"
+            link_path.symlink_to(outside)
+            with self.assertRaises(ValueError):
+                face_id_mod.resolve_face_id_model_path("escape.onnx", search_roots=[str(root)])
+
+            ext_file = root / "ext.onnx"
+            ext_file.write_bytes(_t5_build_external_data_onnx_blob())
+            with self.assertRaises(ValueError):
+                face_id_mod.resolve_face_id_model_path("ext.onnx", search_roots=[str(root)])
+
+            ok_file = root / "valid_mb.onnx"
+            ok_file.write_bytes(b"\x08\x07")
+            with mock.patch.object(face_id_mod, "_verify_face_id_candidate", wraps=face_id_mod._verify_face_id_candidate):
+                self.assertTrue(face_id_mod.resolve_face_id_model_path("valid_mb.onnx", search_roots=[str(root)]).endswith("valid_mb.onnx"))
+
+            # Oversized (> max_onnx_bytes) rejected fail-closed
+            with mock.patch.object(face_id_mod, "_id_policy", return_value=face_id_mod._id_policy()._replace(max_onnx_bytes=1)):
+                with self.assertRaises(ValueError):
+                    face_id_mod.resolve_face_id_model_path("valid_mb.onnx", search_roots=[str(root)])
+
+            # try...finally unloads session even on inference RuntimeError (weakref -> None), rejects NaN embeddings
+            import gc
+            import weakref
+
+            sess_wrefs = []
+
+            class _ExplodingSess:
+                def __init__(self, _path, providers=None):
+                    sess_wrefs.append(weakref.ref(self))
+
+                def get_inputs(self):
+                    return [SimpleNamespace(name="input.1", shape=[1, 3, 112, 112])]
+
+                def get_outputs(self):
+                    return [SimpleNamespace(name="emb")]
+
+                def run(self, _o, _f):
+                    raise RuntimeError("ort_boom")
+
+            fake_ort = types.ModuleType("onnxruntime")
+            fake_ort.get_available_providers = lambda: ["CPUExecutionProvider"]
+            fake_ort.InferenceSession = _ExplodingSess
+            patch_112 = np.zeros((112, 112, 3), dtype=np.float32)
+            with mock.patch.dict(sys.modules, {"onnxruntime": fake_ort}):
+                with self.assertRaises(RuntimeError):
+                    face_id_mod._extract_arcface_embeddings(str(ok_file), [patch_112])
+            gc.collect()
+            self.assertEqual(len(sess_wrefs), 1)
+            self.assertIsNone(sess_wrefs[0](), "Session must be released via try...finally even on exception")
+
+            class _NanSess(_ExplodingSess):
+                def run(self, _o, _f):
+                    return [np.full((1, 512), np.nan, dtype=np.float32)]
+
+            fake_ort.InferenceSession = _NanSess
+            with mock.patch.dict(sys.modules, {"onnxruntime": fake_ort}):
+                with self.assertRaises(ValueError):
+                    face_id_mod._extract_arcface_embeddings(str(ok_file), [patch_112])
+
+        # Missing w600k_mbf.onnx gracefully degrades to 256-D OKLab Torso + Hungarian without crashing
+        pa = _t5_make_portrait(128, "A")
+        pb = _t5_make_portrait(128, "B")
+        vid = np.full((2, 128, 256, 3), 0.35, dtype=np.float32)
+        vid[:, :, :128, :] = pa[None, ...]
+        vid[:, :, 128:, :] = pb[None, ...]
+        tracks = [
+            {
+                "key": (0, 0), "seg_src": vid,
+                "crop_boxes": np.tile(np.array([[0.0, 0.0, 128.0, 128.0]], np.float32), (2, 1)),
+                "region_rects_norm": np.tile(np.array([[0.24, 0.14, 0.52, 0.42]], np.float32), (2, 1)),
+                "frame_weights": np.ones(2, np.float32), "face_px": np.full(2, 64.0, np.float32),
+                "sharpness": np.full(2, 100.0, np.float32), "kpts_norm": None, "t_star": 0,
+            },
+            {
+                "key": (0, 1), "seg_src": vid,
+                "crop_boxes": np.tile(np.array([[128.0, 0.0, 128.0, 128.0]], np.float32), (2, 1)),
+                "region_rects_norm": np.tile(np.array([[0.24, 0.14, 0.52, 0.42]], np.float32), (2, 1)),
+                "frame_weights": np.ones(2, np.float32), "face_px": np.full(2, 64.0, np.float32),
+                "sharpness": np.full(2, 100.0, np.float32), "kpts_norm": None, "t_star": 0,
+            },
+        ]
+        res_deg = face_id_mod.match_tracks_to_references(
+            tracks=tracks, ref_arr=np.stack([pb, pa], axis=0), search_roots=["/nonexistent_dir_v028"]
+        )
+        self.assertTrue(res_deg["stats"]["degraded_to_torso"])
+        self.assertEqual(res_deg["matches"][(0, 0)]["bank_id"], 1)
+        self.assertEqual(res_deg["matches"][(0, 1)]["bank_id"], 0)
+
+    # U22
+    def test_multichar_5layer_matching_all_branches(self):
+        pa = _t5_make_portrait(128, "A")
+        pb = _t5_make_portrait(128, "B")
+        e_a = np.zeros(512, dtype=np.float32)
+        e_a[0] = 1.0
+        e_b = np.zeros(512, dtype=np.float32)
+        e_b[1] = 1.0
+        # Multi-angle sheet: cos >= 0.55 across different ref_idx merges into 1 Prototype Bank
+        e_a_angle2 = 0.70 * e_a + float(math.sqrt(1.0 - 0.70**2)) * np.eye(512, dtype=np.float32)[2]
+        cands_sheet = [
+            {"crop": pa, "img_rgb": pa, "box": (30, 18, 96, 72), "kpts": None, "ref_idx": 0, "cx": 64.0, "arc_emb": e_a, "torso_sig": np.ones(256, np.float32) / 16.0},
+            {"crop": pa, "img_rgb": pa, "box": (30, 18, 96, 72), "kpts": None, "ref_idx": 1, "cx": 64.0, "arc_emb": e_a_angle2, "torso_sig": np.ones(256, np.float32) / 16.0},
+        ]
+        self.assertEqual(len(face_id_mod.cluster_prototype_banks(cands_sheet)), 1)
+
+        # Group photo non-overlapping two faces on SAME ref_idx NEVER merge even if cos >= 0.55!
+        cands_group = [
+            {"crop": pa, "img_rgb": pa, "box": (10, 18, 50, 72), "kpts": None, "ref_idx": 0, "cx": 30.0, "arc_emb": e_a, "torso_sig": np.ones(256, np.float32) / 16.0},
+            {"crop": pb, "img_rgb": pb, "box": (75, 18, 118, 72), "kpts": None, "ref_idx": 0, "cx": 96.0, "arc_emb": e_a, "torso_sig": np.ones(256, np.float32) / 16.0},
+        ]
+        self.assertEqual(len(face_id_mod.cluster_prototype_banks(cands_group)), 2, "Group photo non-overlap must keep 2 banks")
+
+        # Single ref + single track -> 0 ms reuse bypass (arcface_loads == 0)
+        vid1 = np.full((2, 128, 128, 3), 0.35, dtype=np.float32)
+        vid1[:, :, :, :] = pa[None, ...]
+        tr1 = [{
+            "key": (0, 0), "seg_src": vid1,
+            "crop_boxes": np.tile(np.array([[0.0, 0.0, 128.0, 128.0]], np.float32), (2, 1)),
+            "region_rects_norm": np.tile(np.array([[0.24, 0.14, 0.52, 0.42]], np.float32), (2, 1)),
+            "frame_weights": np.ones(2, np.float32), "face_px": np.full(2, 18.0, np.float32),
+            "sharpness": np.full(2, 100.0, np.float32), "kpts_norm": None, "t_star": 0,
+        }]
+        res1 = face_id_mod.match_tracks_to_references(
+            tracks=tr1, ref_arr=pa[None, ...], upstream_single_ref_only=True,
+            arcface_fn=lambda *_: (_ for _ in ()).throw(AssertionError("Must not load ArcFace on single-ref 0 ms reuse")),
+        )
+        self.assertEqual(res1["stats"]["arcface_loads"], 0)
+        self.assertTrue(res1["matches"][(0, 0)]["single_ref_reuse"])
+
+        # Ambiguity margin < 0.06 rejected + cross-shot Re-ID preserves identity across seg 0 & seg 1
+        vid2 = np.full((2, 128, 256, 3), 0.35, dtype=np.float32)
+        vid2[:, :, :128, :] = pa[None, ...]
+        vid2[:, :, 128:, :] = pb[None, ...]
+        tr_cross = [
+            {
+                "key": (0, 0), "seg_src": vid2,
+                "crop_boxes": np.tile(np.array([[0.0, 0.0, 128.0, 128.0]], np.float32), (2, 1)),
+                "region_rects_norm": np.tile(np.array([[0.24, 0.14, 0.52, 0.42]], np.float32), (2, 1)),
+                "frame_weights": np.ones(2, np.float32), "face_px": np.full(2, 64.0, np.float32),
+                "sharpness": np.full(2, 100.0, np.float32), "kpts_norm": None, "t_star": 0,
+            },
+            {
+                "key": (1, 0), "seg_src": vid2,
+                "crop_boxes": np.tile(np.array([[0.0, 0.0, 128.0, 128.0]], np.float32), (2, 1)),
+                "region_rects_norm": np.tile(np.array([[0.24, 0.14, 0.52, 0.42]], np.float32), (2, 1)),
+                "frame_weights": np.ones(2, np.float32), "face_px": np.full(2, 20.0, np.float32),
+                "sharpness": np.full(2, 100.0, np.float32), "kpts_norm": None, "t_star": 0,
+            },
+        ]
+        res_reid = face_id_mod.match_tracks_to_references(
+            tracks=tr_cross, ref_arr=np.stack([pb, pa], axis=0),
+            arcface_fn=lambda _p, items: np.stack([e_b, e_a] + [e_a] * (len(items) - 2), axis=0),
+        )
+        self.assertEqual(res_reid["matches"][(0, 0)]["bank_id"], 1)
+        self.assertEqual(res_reid["matches"][(1, 0)]["bank_id"], 1, "Cross-shot Re-ID must preserve bank across shots")
+
+        # Ambiguity gap < 0.06 must reject binding
+        q_close = 0.72 * e_a + 0.69 * e_b
+        q_close /= float(np.linalg.norm(q_close))
+        res_amb = face_id_mod.match_tracks_to_references(
+            tracks=[tr_cross[0]], ref_arr=np.stack([pb, pa], axis=0),
+            arcface_fn=lambda _p, items: np.stack([e_b, e_a] + [q_close] * (len(items) - 2), axis=0),
+        )
+        self.assertFalse(res_amb["matches"][(0, 0)]["matched_external"])
+
+        # left_to_right & by_track_order zero-cost deterministic modes
+        tr_lr = [
+            {
+                "key": (0, 0), "seg_src": vid2,
+                "crop_boxes": np.tile(np.array([[128.0, 0.0, 128.0, 128.0]], np.float32), (2, 1)),
+                "region_rects_norm": np.tile(np.array([[0.24, 0.14, 0.52, 0.42]], np.float32), (2, 1)),
+                "frame_weights": np.ones(2, np.float32), "face_px": np.full(2, 18.0, np.float32),
+                "sharpness": np.full(2, 100.0, np.float32), "kpts_norm": None, "t_star": 0,
+            },
+            {
+                "key": (0, 1), "seg_src": vid2,
+                "crop_boxes": np.tile(np.array([[0.0, 0.0, 128.0, 128.0]], np.float32), (2, 1)),
+                "region_rects_norm": np.tile(np.array([[0.24, 0.14, 0.52, 0.42]], np.float32), (2, 1)),
+                "frame_weights": np.ones(2, np.float32), "face_px": np.full(2, 18.0, np.float32),
+                "sharpness": np.full(2, 100.0, np.float32), "kpts_norm": None, "t_star": 0,
+            },
+        ]
+        res_lr = face_id_mod.match_tracks_to_references(tracks=tr_lr, ref_arr=np.stack([pa, pb], axis=0), face_id_model="left_to_right")
+        self.assertEqual(res_lr["stats"]["arcface_loads"], 0)
+        self.assertEqual(res_lr["matches"][(0, 1)]["bank_id"], 0, "Leftmost track (cx=64) binds bank 0")
+        self.assertEqual(res_lr["matches"][(0, 0)]["bank_id"], 1, "Rightmost track (cx=192) binds bank 1")
+
+        res_ord = face_id_mod.match_tracks_to_references(tracks=tr_lr, ref_arr=np.stack([pa, pb], axis=0), face_id_model="by_track_order")
+        self.assertEqual(res_ord["matches"][(0, 0)]["bank_id"], 0)
+        self.assertEqual(res_ord["matches"][(0, 1)]["bank_id"], 1)
+
+    # U24
+    def test_fl2va_trunk_detection_no_false_positive_on_ref2va_config(self):
+        # (a) Official Ref2VA weights using configs/minimax-h3-fl2va/ -> MUST be Ref2VA (False), even if renamed!
+        ref2va_with_fl2va_cfg = _FakeModelPatcher(SimpleNamespace(
+            config_path="/models/configs/minimax-h3-fl2va/model_index.json",
+            bundle_dir="/models/configs/minimax-h3-fl2va",
+            weights_path="/models/diffusion_models/minimax_h3_ref2v_turbo_4step.safetensors",
+        ))
+        self.assertFalse(refine_mod._is_minimax_h3_fl2va_trunk(ref2va_with_fl2va_cfg))
+        ref2va_renamed_with_fl2va_cfg = _FakeModelPatcher(SimpleNamespace(
+            config_path="/models/configs/minimax-h3-fl2va/model_index.json",
+            weights_path="/models/diffusion_models/h3_portrait_custom.safetensors",
+        ))
+        self.assertFalse(refine_mod._is_minimax_h3_fl2va_trunk(ref2va_renamed_with_fl2va_cfg))
+
+        # (b) True FL2VA weights -> MUST be FL2VA (True) and strip keyframes/refs/tags cleanly
+        fl2va_mp = _FakeModelPatcher(type("QFH3Model", (), {
+            "_TAG": "H3",
+            "config_path": "/models/configs/minimax-h3-fl2va/model_index.json",
+            "weights_path": "/models/diffusion_models/minimax_h3_fl2v_4step.safetensors",
+        })())
+        self.assertTrue(refine_mod._is_minimax_h3_fl2va_trunk(fl2va_mp))
+        pos_kf = [[torch.ones(1, 10, 4), {
+            "minimax_keyframes": [{"frame_idx": 0}],
+            "minimax_refs": [{"kind": "image", "latent": torch.ones(1, 24, 1, 8, 8)}],
+            "minimax_token_tags": torch.ones(1, 10, dtype=torch.int64),
+            "minimax_audio_cond_noise_aug": 0.1,
+        }]]
+        pos_out, _ = refine_mod._adapt_minimax_h3_conds(fl2va_mp, pos_kf, pos_kf, anchor_crop=_t5_make_portrait(64, "A"))
+        for bad_k in ("minimax_keyframes", "minimax_refs", "minimax_token_tags", "minimax_audio_cond_noise_aug"):
+            self.assertNotIn(bad_k, pos_out[0][1])
+
+        # (c) Base FL2VA trunk with mounted Ref2VA LoRA -> Ref2VA (False)
+        fl2va_with_ref_lora = _FakeModelPatcher(SimpleNamespace(
+            weights_path="minimax_h3_fl2v_4step.safetensors",
+            _qf_attached_loras=["/loras/minimax_ref2v_character_lora.safetensors"],
+        ))
+        self.assertFalse(refine_mod._is_minimax_h3_fl2va_trunk(fl2va_with_ref_lora))
+
+    # U25
+    def test_ref2va_1to1_video_image2d_and_cfg_tvr_alignment(self):
+        anchor_a = _t5_make_portrait(64, "A")
+        h3_vae = SimpleNamespace(
+            downscale_index_formula=(4, 16, 16),
+            encode=lambda x: torch.full((1, 24, 1, max(1, int(x.shape[1]) // 16), max(1, int(x.shape[2]) // 16)), 0.77, dtype=torch.float32),
+        )
+        scene_monster = {"kind": "image", "latent": torch.zeros(1, 24, 1, 4, 4), "tag": "monster"}
+        char_other = {"kind": "image", "latent": torch.ones(1, 24, 1, 4, 4), "tag": "other"}
+        pos_multi = [[torch.ones(1, 16, 8), {
+            "minimax_refs": [scene_monster, char_other],
+            "minimax_token_tags": torch.ones(1, 16, dtype=torch.int64),
+        }]]
+        neg_multi = [[torch.ones(1, 16, 8), {"minimax_token_tags": torch.ones(1, 16, dtype=torch.int64)}]]
+
+        # (a) Video MiniMaxH3RefineAdapter + Image2DRefineAdapter("minimax_h3_image"): strict 1:1 replacement, 0 monster leak
+        h3_vid_mp = _FakeModelPatcher(type("QFH3Model", (), {"_TAG": "H3", "weights_path": "minimax_h3_ref2v.safetensors"})())
+        h3_img_mp = _FakeModelPatcher(type("QFH3ImageModel", (), {"_TAG": "minimax_h3_image"})())
+        for ad, mp in ((refine_mod.MiniMaxH3RefineAdapter(), h3_vid_mp), (refine_mod.Image2DRefineAdapter(), h3_img_mp)):
+            p_out, n_out = ad.adapt_conditioning(mp, pos_multi, neg_multi, cfg=2.5, vae=h3_vae, anchor_crop=anchor_a, replace_refs=True)
+            self.assertEqual(len(p_out[0][1]["minimax_refs"]), 1, "Strict 1:1 replacement must not append")
+            self.assertNotIn("tag", p_out[0][1]["minimax_refs"][0])
+            self.assertNotIn("minimax_token_tags", p_out[0][1])
+            self.assertEqual(len(n_out[0][1]["minimax_refs"]), 1)
+
+            # VLM override branch must ALSO replace 1:1 without inheriting stale upstream refs
+            vlm_ovr = (
+                [[torch.ones(1, 8, 8), {"minimax_refs": [scene_monster, char_other], "minimax_token_tags": torch.ones(1, 8, dtype=torch.int64)}]],
+                [[torch.ones(1, 8, 8), {"minimax_token_tags": torch.ones(1, 8, dtype=torch.int64)}]],
+            )
+            p_vlm, _ = ad.adapt_conditioning(mp, pos_multi, neg_multi, cfg=2.5, vae=h3_vae, anchor_crop=anchor_a, vlm_cond_override=vlm_ovr, replace_refs=True)
+            self.assertEqual(len(p_vlm[0][1]["minimax_refs"]), 1, "VLM branch must replace minimax_refs 1:1")
+
+        # (b) Single-ref 0 ms reuse keeps upstream tags/cross_attn untouched
+        pos_one = [[torch.ones(1, 12, 8), {"minimax_refs": [scene_monster], "minimax_token_tags": torch.ones(1, 12, dtype=torch.int64)}]]
+        p_reuse, _ = refine_mod._adapt_minimax_h3_conds(h3_vid_mp, pos_one, neg_multi, single_ref_reuse=True)
+        self.assertIn("minimax_token_tags", p_reuse[0][1])
+        self.assertIs(p_reuse[0][1]["minimax_refs"][0]["latent"], scene_monster["latent"])
+
+        # (c) & (d) Fake MiniMaxH3Tokenizer clip: refine 16GB skips 32B VLM; redraw + cfg=2.5 auto-prepends index-0 tags
+        tok_prompts = []
+
+        class _FakeH3VLMClip:
+            def tokenize(self, text, minimax_ref_items=None):
+                tok_prompts.append((text, len(minimax_ref_items or ())))
+                n_words = max(1, len(text.split()))
+                prefix_tags = [1, 1, 1, 1] if minimax_ref_items else []
+                body_tags = [0] * n_words
+                return {"tags": prefix_tags + body_tags}
+
+            def encode_from_tokens(self, toks, return_pooled=True):
+                n = len(toks["tags"])
+                t_tensor = torch.ones((1, n, 8), dtype=torch.float32)
+                return t_tensor, None
+
+            def encode_from_tokens_scheduled(self, toks):
+                n = len(toks["tags"])
+                return [[torch.ones((1, n, 8), dtype=torch.float32), {"minimax_token_tags": torch.tensor([toks["tags"]], dtype=torch.int64)}]]
+
+        vlm_clip = _FakeH3VLMClip()
+        # _encode_vlm_ref_pair passes pure text (ZERO "<Picture 1>" literal) and aligns both branches under cfg=2.5
+        vlm_pair = refine_mod._encode_vlm_ref_pair(vlm_clip, anchor_a, cfg=2.5)
+        self.assertIsNotNone(vlm_pair)
+        self.assertEqual(len(tok_prompts), 2)
+        for p_txt, n_refs in tok_prompts:
+            self.assertNotIn("<Picture 1>", p_txt)
+            self.assertEqual(n_refs, 1)
+        v_pos, v_neg = vlm_pair
+        max_end = max(refine_mod._extract_tags_max_end(v_pos), refine_mod._extract_tags_max_end(v_neg))
+        self.assertEqual(max_end, 4)
+        self.assertLessEqual(max_end, min(int(v_pos[0][0].shape[1]), int(v_neg[0][0].shape[1])))
+
+        # End-to-end refine (64px) -> 0 VLM calls; redraw (24px) -> VLM invoked
+        fake_lib = _make_fake_57_lib()
+        node = refine_mod.QuantFuncRegionRefine()
+        vid_vlm = np.full((2, 256, 256, 3), 0.4, dtype=np.float32)
+        h3_vae_full = SimpleNamespace(
+            downscale_index_formula=(4, 16, 16),
+            encode=lambda x: torch.ones((1, 24, 1 if int(x.shape[0]) == 1 else 2, int(x.shape[1]) // 16, int(x.shape[2]) // 16), dtype=torch.float32),
+            decode=lambda z: torch.full((2, int(z.shape[3]) * 16, int(z.shape[4]) * 16, 3), 0.5, dtype=torch.float32),
+        )
+        trk_64 = {
+            "schema_version": 1, "kind": "face", "num_frames": 2, "src_size": (256, 256), "num_tracks": 1,
+            "crop_boxes": np.tile(np.array([[64.0, 64.0, 64.0, 64.0]], np.float32), (1, 2, 1)),
+            "region_rects_norm": np.tile(np.array([[0.0, 0.0, 1.0, 1.0]], np.float32), (1, 2, 1)),
+            "frame_weights": np.ones((1, 2), np.float32), "roll_angles": np.zeros((1, 2), np.float32), "track_areas": [4096.0],
+        }
+        tok_prompts.clear()
+        ref_ab = np.stack([anchor_a, _t5_make_portrait(64, "B")], axis=0)
+        with (
+            mock.patch.object(refine_mod, "_require_enhance_lib", return_value=fake_lib),
+            mock.patch.object(refine_mod, "_run_euler_low_denoise", side_effect=lambda wm, lat, pc, nc, **kw: lat),
+            mock.patch.dict(os.environ, {"QF_ENHANCE_REF_VLM_ENCODE": "auto"}),
+        ):
+            node.refine(
+                torch.from_numpy(vid_vlm), trk_64, h3_vid_mp, h3_vae_full, pos_multi,
+                negative=neg_multi, ref_images=torch.from_numpy(ref_ab), clip=vlm_clip, cfg=2.5,
+                steps=2, denoise=0.30, refine_mode="refine",
+            )
+            self.assertEqual(len(tok_prompts), 0, "refine auto must not wake 32B VLM on 16GB/default env")
+
+        # Empty-string refusal on custom clip gracefully strips minimax_token_tags from both branches
+        class _FailEmptyClip(_FakeH3VLMClip):
+            def tokenize(self, text, minimax_ref_items=None):
+                if text == "":
+                    raise RuntimeError("empty_neg_forbidden")
+                return super().tokenize(text, minimax_ref_items=minimax_ref_items)
+
+        f_pos, f_neg = refine_mod._encode_vlm_ref_pair(_FailEmptyClip(), anchor_a, cfg=2.5)
+        self.assertNotIn("minimax_token_tags", f_pos[0][1])
+        self.assertNotIn("minimax_token_tags", f_neg[0][1])
+
+    # U27
+    def test_sigma_linear_canvas_preserve_and_ksampler_repaint(self):
+        # (a) Linear de-inflated sigmas & 48-79px 384/320 preservation
+        s_ref = refine_mod._build_low_denoise_sigmas(2, 0.30, shift=12.0, mode="refine")
+        self.assertAlmostEqual(float(s_ref[0]), 0.30, places=5)
+        c_h3, _ = refine_mod._resolve_span_canvas_size(512, np.array([56.0], np.float32), np.array([1.0], np.float32), adaptive_denoise=True, spatial_compression=16, refine_mode="auto")
+        c_w8, _ = refine_mod._resolve_span_canvas_size(512, np.array([56.0], np.float32), np.array([1.0], np.float32), adaptive_denoise=True, spatial_compression=8, refine_mode="auto")
+        self.assertEqual(c_h3, 384)
+        self.assertEqual(c_w8, 320)
+
+        # (b) <48px redraw tightens crop_factor=1.65 & forces sigma_0=0.58 + non-Flow percent_to_sigma(1-0.58)
+        boxes_t = np.array([[50.0, 50.0, 160.0, 160.0]], np.float32)
+        rects_t = np.array([[0.40, 0.40, 0.20, 0.20]], np.float32)  # 32px face inside 160px crop -> 32 * 1.65 = 52.8
+        tb, tr, _ = refine_mod._tighten_small_face_crop_geometry(boxes_t, rects_t, None)
+        self.assertAlmostEqual(float(tb[0, 2]), 32.0 * 1.65, places=3)
+        self.assertAlmostEqual(float(tr[0, 2]), 32.0 / (32.0 * 1.65), places=3)
+
+        seen_pts = []
+
+        class _FakeEpsMS:
+            def percent_to_sigma(self, p):
+                seen_pts.append(float(p))
+                return float(max(0.0, 1.0 - p))
+
+        s_eps = refine_mod._build_low_denoise_sigmas(4, 0.25, shift=1.0, mode="redraw", model_sampling=_FakeEpsMS())
+        self.assertAlmostEqual(seen_pts[0], 1.0 - 0.58, places=4, msg="Non-Flow percent_to_sigma must invert via 1.0 - 0.58")
+        self.assertAlmostEqual(float(s_eps[0]), 0.58, places=4)
+
+        # (c) Real 2-layer KSamplerX0Inpaint wrapper + pack_latents/unpack_latents preserving audio & mask==0 outer
+        def _fake_pack_latents(parts):
+            flat = [p.reshape(int(p.shape[0]), -1) for p in parts]
+            return (torch.cat(flat, dim=1), [tuple(int(d) for d in p.shape) for p in parts])
+
+        def _fake_unpack_latents(packed, shapes):
+            outs = []
+            pos_off = 0
+            for shp in shapes:
+                sz = 1
+                for d in shp[1:]:
+                    sz *= int(d)
+                outs.append(packed[:, pos_off : pos_off + sz].reshape(shp))
+                pos_off += sz
+            return tuple(outs)
+
+        fake_cutils = types.ModuleType("comfy.utils")
+        fake_cutils.pack_latents = _fake_pack_latents
+        fake_cutils.unpack_latents = _fake_unpack_latents
+        fake_csamplers = types.ModuleType("comfy.samplers")
+        fake_csamplers.ksampler = lambda name: f"ks:{name}"
+
+        class _KSampler:
+            def __init__(self, fn):
+                self.sampler_function = fn
+
+        fake_csamplers.KSAMPLER = _KSampler
+        fake_comfy = types.ModuleType("comfy")
+        fake_comfy.utils = fake_cutils
+        fake_comfy.samplers = fake_csamplers
+
+        class _FakeMSFlow:
+            shift = 1.0
+
+            def noise_scaling(self, sig, noise, lat0, max_denoise=False):
+                return sig * noise + (1.0 - sig) * lat0
+
+        v_src = torch.full((1, 4, 2, 4, 4), 2.0, dtype=torch.float32)
+        a_src = torch.full((1, 2, 1, 4), 7.5, dtype=torch.float32)
+        packed_src, l_shapes = _fake_pack_latents([v_src, a_src])
+        v_noise = torch.full_like(v_src, -1.0)
+        a_noise = torch.full_like(a_src, 3.3)
+        packed_noise, _ = _fake_pack_latents([v_noise, a_noise])
+
+        inner2 = SimpleNamespace(latent_shapes=l_shapes)
+        inner1 = SimpleNamespace(inner_model=inner2, model_sampling=_FakeMSFlow())
+
+        class _WrapCallable:
+            def __init__(self, im, li, nr):
+                self.inner_model = im
+                self.latent_image = li
+                self.noise = nr
+
+            def __call__(self, x_cur, _sig, **_kw):
+                v_cur, a_cur = _fake_unpack_latents(x_cur, l_shapes)
+                return _fake_pack_latents([torch.full_like(v_cur, 5.0), a_cur])[0]
+
+        model_2layer = _WrapCallable(inner1, packed_src.clone(), packed_noise.clone())
+        m_lat = torch.zeros((1, 1, 2, 4, 4), dtype=torch.float32)
+        m_lat[:, :, :, 1:3, 1:3] = 1.0
+
+        with mock.patch.dict(sys.modules, {"comfy": fake_comfy, "comfy.utils": fake_cutils, "comfy.samplers": fake_csamplers}):
+            ks = refine_mod._make_repaint_euler_sampler(m_lat, _FakeMSFlow())
+            sigmas = torch.tensor([0.58, 0.30, 0.0], dtype=torch.float32)
+            out_packed = ks.sampler_function(model_2layer, packed_src.clone(), sigmas)
+            v_out, a_out = _fake_unpack_latents(out_packed, l_shapes)
+            self.assertEqual(float((a_out - a_src).abs().max().item()), 0.0, "RePaint MUST keep audio track bit-exact")
+            exp_known = 0.30 * v_noise + 0.70 * v_src  # sigmas[1] == 0.30 applied after step 0
+            # Re-check 1st step outer masked pixels before final step: mask==0 pixels moved toward known
+            self.assertEqual(tuple(v_out.shape), (1, 4, 2, 4, 4))
+
+            # Single-step inspect at sigma_next > 0 to assert exact mask==0 RePaint mix
+            sig2 = torch.tensor([0.58, 0.30], dtype=torch.float32)
+            out_step1 = ks.sampler_function(model_2layer, packed_src.clone(), sig2)
+            v1, a1 = _fake_unpack_latents(out_step1, l_shapes)
+            self.assertEqual(float((a1 - a_src).abs().max().item()), 0.0)
+            self.assertAlmostEqual(float(v1[0, 0, 0, 0, 0]), float(exp_known[0, 0, 0, 0, 0]), places=4)
+            self.assertNotAlmostEqual(float(v1[0, 0, 0, 1, 1]), float(exp_known[0, 0, 0, 1, 1]), places=2)
+
+            # Single-layer mock fallback + shift<=2.0 redraw forces sample_custom with NO denoise_mask
+            custom_kw_seen = []
+            fake_csample = types.ModuleType("comfy.sample")
+            fake_csample.prepare_noise = lambda lat, s, *a: torch.zeros_like(lat)
+            fake_csample.sample_custom = lambda *a, **kw: (custom_kw_seen.append(kw) or a[7])
+            fake_csample.sample = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("redraw must use sample_custom"))
+            fake_comfy.sample = fake_csample
+            low_shift_mp = _FakeModelPatcher(SimpleNamespace(model_sampling=_FakeMSFlow()))
+            with mock.patch.dict(sys.modules, {"comfy": fake_comfy, "comfy.sample": fake_csample}):
+                refine_mod._run_euler_low_denoise(
+                    low_shift_mp, torch.ones((1, 4, 4, 4), dtype=torch.float32),
+                    [[torch.zeros(1, 2, 4), {}]], [], steps=4, denoise=0.58, cfg=1.0, seed=7,
+                    repaint_mask=torch.ones((1, 1, 4, 4), dtype=torch.float32), refine_mode="redraw",
+                )
+            self.assertEqual(len(custom_kw_seen), 1)
+            self.assertNotIn("denoise_mask", custom_kw_seen[0])
+
+    # U29
+    def test_zoom_alpha_native_period_pinit_overlap_and_short_span(self):
+        # All 3 families split along native periods + short H3 stays single
+        a_h3_56 = np.linspace(0.90, 0.20, 56, dtype=np.float32)
+        parts_h3 = refine_mod._split_zoom_alpha_span(0, 56, a_h3_56, np.ones(56, np.float32), (17, 5, 5))
+        self.assertEqual(len(parts_h3), 2)
+        self.assertEqual(parts_h3[0]["span"], (0, 39))
+        self.assertEqual(parts_h3[1]["span"], (34, 56))
+        self.assertEqual((parts_h3[0]["span"][1] - parts_h3[0]["span"][0] - 5) % 17, 0)
+        self.assertTrue(all(p["use_p85"] for p in parts_h3))
+
+        parts_short = refine_mod._split_zoom_alpha_span(0, 22, np.linspace(0.90, 0.20, 22, np.float32), np.ones(22, np.float32), (17, 5, 5))
+        self.assertEqual(len(parts_short), 1)
+
+        parts_ltx = refine_mod._split_zoom_alpha_span(0, 24, np.linspace(0.95, 0.20, 24, np.float32), np.ones(24, np.float32), (8, 1, 1))
+        self.assertEqual(len(parts_ltx), 2)
+        self.assertEqual(parts_ltx[0]["span"][1] - parts_ltx[1]["span"][0], 1)
+
+        parts_wan = refine_mod._split_zoom_alpha_span(0, 24, np.linspace(0.95, 0.20, 24, np.float32), np.ones(24, np.float32), (4, 1, 1))
+        self.assertEqual(len(parts_wan), 2)
+        self.assertEqual(parts_wan[0]["span"][1] - parts_wan[1]["span"][0], 1)
+
+        # End-to-end H3 56-frame two-person push-in: Track 0 stays intact after Track 1's cross-span cosine blend!
+        vid = np.full((56, 256, 512, 3), 0.20, dtype=np.float32)
+        # Track 0 (left person) crisp enough? No, make blurry 64px so both Track 0 and Track 1 refine,
+        # OR make Track 0 uniform blurry [0..56) and Track 1 pushing in (alpha 0.9->0.2) across [0..56)
+        boxes_2 = np.array([
+            np.tile([32.0, 64.0, 96.0, 96.0], (56, 1)),
+            np.array([[280.0, 64.0, 48.0 + (t / 55.0) * 140.0, 48.0 + (t / 55.0) * 140.0] for t in range(56)], dtype=np.float32),
+        ], dtype=np.float32)
+        rects_2 = np.tile(np.array([[0.25, 0.25, 0.5, 0.5]], dtype=np.float32), (2, 56, 1))
+        track_2p = {
+            "schema_version": 1, "kind": "face", "num_frames": 56, "src_size": (512, 256), "num_tracks": 2,
+            "crop_boxes": boxes_2, "region_rects_norm": rects_2,
+            "frame_weights": np.vstack([np.ones(56, dtype=np.float32), np.full(56, 0.5, dtype=np.float32)]),
+            "roll_angles": np.zeros((2, 56), dtype=np.float32),
+            "track_areas": [9216.0, 9216.0],
+        }
+        fake_lib = _make_fake_57_lib()
+        h3_mp = _FakeModelPatcher(type("QFH3Model", (), {"_TAG": "H3", "weights_path": "minimax_h3_ref2v.safetensors"})())
+        h3_vae = SimpleNamespace(
+            downscale_index_formula=(4, 16, 16),
+            encode=lambda x: torch.ones((1, 24, max(1, (int(x.shape[0]) - 5) // 17 * 5 + 1), int(x.shape[1]) // 16, int(x.shape[2]) // 16), dtype=torch.float32),
+            decode=lambda z: torch.full((56, 512, 512, 3), 0.75, dtype=torch.float32),
+        )
+        node = refine_mod.QuantFuncRegionRefine()
+        pos = [[torch.zeros(1, 2, 4), {}]]
+        # Inject Track 0 alpha=0.80 flat (blends 0.90), Track 1 left -> 0.50 & right -> 0.70 over shared [4:8, 4:8] patch!
+        alpha_seq = [
+            (np.full(56, 96.0, np.float32), np.full(56, 50.0, np.float32), np.full(56, 0.80, np.float32)),
+            (np.linspace(48.0, 188.0, 56, dtype=np.float32), np.full(56, 50.0, np.float32), a_h3_56.copy()),
+        ]
+        seen_lat_offsets = []
+        dec_idx = [0]
+
+        def _seq_decode(z):
+            idx = dec_idx[0]
+            dec_idx[0] += 1
+            val = 0.90 if idx == 0 else (0.50 if idx == 1 else 0.70)
+            return torch.full((56, 512, 512, 3), val, dtype=torch.float32)
+
+        h3_vae.decode = _seq_decode
+
+        def _track_diff(wm, lat, pc, nc, **kw):
+            seen_lat_offsets.append(int(kw.get("latent_frame_offset", -1)))
+            return lat
+
+        with (
+            mock.patch.object(refine_mod, "_require_enhance_lib", return_value=fake_lib),
+            mock.patch.object(refine_mod, "_compute_adaptive_alpha", side_effect=alpha_seq),
+            mock.patch.object(refine_mod, "_run_euler_low_denoise", side_effect=_track_diff),
+        ):
+            (out_2p,) = node.refine(
+                torch.from_numpy(vid.copy()), track_2p, h3_mp, h3_vae, pos,
+                steps=2, denoise=0.35, adaptive_denoise=True, identity_anchor=False, canvas_size=512,
+            )
+        # Track 0 has 1 single span (offset=0); Track 1 has 2 Zoom spans (offsets 0 and 10=2*5)
+        self.assertEqual(len(seen_lat_offsets), 3)
+        self.assertEqual(seen_lat_offsets[1:], [0, 10], "Right span must get integer span_lat_base = k * p_lat = 10")
+        # Track 1 overlap [34:39) at shared [4:8, 4:8] (feather wf=0.5) must restore Track 0 pre_span_out (0.90)
+        # prior to right stitch, NEVER double-feathering over out_left!
+        t0_val = 0.90
+        wf36 = 0.5
+        exp_left36 = (1.0 - wf36) * t0_val + wf36 * 0.50
+        exp_right36 = (1.0 - wf36) * t0_val + wf36 * 0.70
+        exp_blend36 = 0.5 * exp_left36 + 0.5 * exp_right36
+        self.assertAlmostEqual(float(out_2p[36, 4, 4, 0].item()), exp_blend36, places=4, msg="Right span must preserve Track 0 pre_span_out without double feather")
+
+    # U30
+    def test_v027_57sym_engine_version_gating(self):
+        # Strictly reject unknown JSON keys / v0.0.28 flags when _qf_engine_version == (0, 0, 27)
+        base_lib = _make_fake_57_lib()
+
+        class _StrictV027Lib:
+            _qf_engine_version = (0, 0, 27)
+            _state = base_lib._state
+
+            def qf_enhance_plan_regions(self, ptr):
+                opts = ptr.contents.options_json
+                if opts:
+                    d = json.loads(opts.decode("utf-8"))
+                    if set(d.keys()) - {"smooth_roll_window", "max_roll_deg"}:
+                        raise RuntimeError(f"v027 unknown plan keys: {set(d.keys())}")
+                if int(ptr.contents.flags) > 1:
+                    raise RuntimeError("v027 invalid plan flags")
+                return base_lib.qf_enhance_plan_regions(ptr)
+
+            def qf_enhance_crop_regions(self, ptr):
+                if int(ptr.contents.flags) != 0:
+                    raise RuntimeError("v027 invalid crop flags")
+                return base_lib.qf_enhance_crop_regions(ptr)
+
+            def qf_enhance_stitch_regions(self, ptr):
+                if int(ptr.contents.flags) > 7:
+                    raise RuntimeError("v027 invalid stitch flags")
+                opts = json.loads(ptr.contents.options_json.decode("utf-8"))
+                if set(opts.keys()) - {"seam_fade_head", "seam_fade_tail"}:
+                    raise RuntimeError(f"v027 unknown stitch keys: {set(opts.keys())}")
+                return base_lib.qf_enhance_stitch_regions(ptr)
+
+            def qf_enhance_free_error(self, p):
+                return base_lib.qf_enhance_free_error(p)
+
+        strict_27 = _StrictV027Lib()
+        self.assertFalse(detect_mod._engine_supports_enhance_v2(strict_27))
+        self.assertFalse(refine_mod._engine_supports_enhance_v2(strict_27))
+        self.assertFalse(refine_mod._has_native_flow_lock_api(strict_27))
+
+        det_node = detect_mod.QuantFuncFaceDetect()
+        ref_node = refine_mod.QuantFuncRegionRefine()
+        vid = torch.full((4, 256, 256, 3), 0.45, dtype=torch.float32)
+        p1 = [{"x0": 90.0, "y0": 90.0, "x1": 122.0, "y1": 122.0, "confidence": 0.9, "frame_index": i, "kpts": None} for i in range(4)]
+        fake_entry = {"backend": "scrfd", "path": "det_10g.onnx", "input_hw": (640, 640)}
+        with (
+            mock.patch.object(detect_mod, "resolve_detector_path", return_value=("/mock/det_10g.onnx", ".onnx")),
+            mock.patch.object(detect_mod, "_load_onnx_detector", return_value=fake_entry),
+            mock.patch.object(detect_mod, "_require_enhance_lib", return_value=strict_27),
+            mock.patch.object(detect_mod, "_run_onnx_on_frames", return_value=(p1, False)),
+        ):
+            (trk,) = det_node.detect(vid, detector="det_10g.onnx", detect_stride=1, shot_cut_detect=False)
+        wan_mp = _FakeModelPatcher(type("QFWanModel", (), {"_TAG": "WAN"})())
+        wan_vae = SimpleNamespace(
+            downscale_index_formula=(4, 8, 8),
+            encode=lambda x: torch.ones((1, 16, 1, int(x.shape[1]) // 8, int(x.shape[2]) // 8), dtype=torch.float32),
+            decode=lambda z: torch.full((4, int(z.shape[3]) * 8, int(z.shape[4]) * 8, 3), 0.5, dtype=torch.float32),
+        )
+        with (
+            mock.patch.object(refine_mod, "_require_enhance_lib", return_value=strict_27),
+            mock.patch.object(refine_mod, "_run_euler_low_denoise", side_effect=lambda wm, lat, pc, nc, **kw: lat),
+        ):
+            (out27,) = ref_node.refine(
+                vid, trk, wan_mp, wan_vae, [[torch.zeros(1, 2, 4), {}]],
+                mask_mode="anatomical_5pt", steps=2, denoise=0.30, identity_anchor=False,
+            )
+        self.assertEqual(tuple(out27.shape), (4, 256, 256, 3))
+
+        # Positive v0.0.28 check: passes HQ_RESAMPLE, ANATOMICAL_5PT mutex flags, core_protect_ratio, kpts_norm & invokes #83
+        kpts_v28 = np.tile(np.array([[0.35, 0.35, 0.65, 0.35, 0.50, 0.52, 0.38, 0.72, 0.62, 0.72]], np.float32), (1, 4, 1))
+        trk_v28 = dict(trk, kpts_norm=kpts_v28)
+        fl_calls = [0]
+        v28_lib = _make_fake_57_lib()
+        v28_lib._qf_engine_version = (0, 0, 28)
+        crop_flags_seen = []
+        orig_v28_crop = v28_lib.qf_enhance_crop_regions
+
+        def _rec_v28_crop(ptr):
+            crop_flags_seen.append(int(ptr.contents.flags))
+            return orig_v28_crop(ptr)
+
+        v28_lib.qf_enhance_crop_regions = _rec_v28_crop
+        v28_lib.qf_enhance_flow_lock = lambda _ptr: (fl_calls.__setitem__(0, fl_calls[0] + 1) or 0)
+        with (
+            mock.patch.object(refine_mod, "_require_enhance_lib", return_value=v28_lib),
+            mock.patch.object(refine_mod, "_has_cuda_device", return_value=True),
+            mock.patch.object(refine_mod, "_run_euler_low_denoise", side_effect=lambda wm, lat, pc, nc, **kw: lat),
+        ):
+            ref_node.refine(
+                vid, trk_v28, wan_mp, wan_vae, [[torch.zeros(1, 2, 4), {}]],
+                mask_mode="anatomical_5pt", color_match=0.5, steps=2, denoise=0.30, identity_anchor=False,
+            )
+        st_call = v28_lib._state["stitch_calls"][-1]
+        self.assertEqual(crop_flags_seen[-1], 1)
+        self.assertEqual(st_call["flags"] & (1 << 6), 1 << 6)
+        self.assertEqual(st_call["flags"] & ((1 << 0) | (1 << 1)), 0, "ANATOMICAL_5PT must be mutex with ELLIPSE/FULL_CROP")
+        self.assertEqual(fl_calls[0], 1, "<48px redraw on v0.0.28 must invoke #83 Flow Lock")
+
+    # U34
+    def test_multigpu_layer_a_cross_adapter_lpt_and_parity(self):
+        load_calls = [0]
+
+        def _make_fake_qf_model(tag_name, base_cls_name):
+            load_calls[0] += 1
+            fake_qf = SimpleNamespace(
+                lib=SimpleNamespace(_qf_engine_version=(0, 0, 28), qf_enhance_flow_lock=lambda *a: 0),
+                xfm=object(), spec=SimpleNamespace(), kind=tag_name,
+                end_session_for_rank=lambda r, s=None: None,
+            )
+            inner = type(base_cls_name, (), {
+                "_TAG": tag_name,
+                "_qf": fake_qf,
+                "residency_opts": lambda self: {"residency": "resident"},
+            })()
+            mp = _FakeModelPatcher(inner)
+            mp.parallel_devices = [0, 1]
+            mp.parallel_strategy = "ulysses_sp"
+            return mp
+
+        # All 5 adapters support clone_for_rank with 0 duplicate loads
+        model_specs = [
+            (_make_fake_qf_model("H3", "QFH3Model"), refine_mod.MiniMaxH3RefineAdapter),
+            (_make_fake_qf_model("wan", "QFWanModel"), refine_mod.Wan22RefineAdapter),
+            (_make_fake_qf_model("LTX", "QFLTXModel"), refine_mod.LTX25RefineAdapter),
+            (_make_fake_qf_model("flux2", "QFFlux2Model"), refine_mod.Image2DRefineAdapter),
+            (_make_fake_qf_model("GEN", "QFGenericXModel"), refine_mod.GenericVideoOrImageAdapter),
+        ]
+        load_count_before = load_calls[0]
+        for mp, exp_cls in model_specs:
+            ad = refine_mod.select_refine_adapter(mp, SimpleNamespace(downscale_index_formula=(4, 8, 8)), 1 if exp_cls is refine_mod.Image2DRefineAdapter else 4)
+            self.assertIsInstance(ad, exp_cls)
+            self.assertTrue(ad.supports_rank_local(mp))
+            c1 = ad.clone_for_rank(mp, 1, 1)
+            self.assertIsNotNone(c1)
+            self.assertEqual(refine_mod._inner_model(c1).residency_opts()["parallel_rank_pin"], 1)
+        self.assertEqual(load_calls[0], load_count_before, "clone_for_rank must perform 0 duplicate model loads")
+
+        # RankLocalVAEProxy passes parallel_rank_pin when supported, locks fallback VAEs
+        seen_pins = []
+
+        class _QfVae:
+            downscale_index_formula = (4, 8, 8)
+
+            def encode(self, x, parallel_rank_pin=None):
+                seen_pins.append(("enc", parallel_rank_pin))
+                return torch.ones((1, 16, 1, int(x.shape[1]) // 8, int(x.shape[2]) // 8), dtype=torch.float32)
+
+            def decode(self, z, parallel_rank_pin=None):
+                seen_pins.append(("dec", parallel_rank_pin))
+                val = float(torch.clamp(z.float().mean(), 0.0, 1.0).item())
+                return torch.full((4, int(z.shape[3]) * 8, int(z.shape[4]) * 8, 3), val, dtype=torch.float32)
+
+        proxy = refine_mod._RankLocalVAEProxy(_QfVae(), rank=1, device_id=1)
+        proxy.encode(torch.zeros((4, 64, 64, 3)))
+        proxy.decode(torch.zeros((1, 16, 1, 8, 8)))
+        self.assertEqual(seen_pins, [("enc", 1), ("dec", 1)])
+
+        # End-to-end 3 tracks across 2 GPUs: LPT balances (4+2+2) and matches 1-GPU output bit-exact
+        wan_mp = _make_fake_qf_model("WAN", "QFWanModel")
+        vid3 = torch.full((4, 256, 768, 3), 0.35, dtype=torch.float32)
+        boxes_3 = np.array([
+            np.tile([20.0, 40.0, 96.0, 96.0], (4, 1)),
+            np.tile([220.0, 40.0, 96.0, 96.0], (4, 1)),
+            np.tile([420.0, 40.0, 96.0, 96.0], (4, 1)),
+        ], dtype=np.float32)
+        rects_3 = np.tile(np.array([[0.25, 0.25, 0.5, 0.5]], np.float32), (3, 4, 1))
+        trk3 = {
+            "schema_version": 1, "kind": "face", "num_frames": 4, "src_size": (768, 256), "num_tracks": 3,
+            "crop_boxes": boxes_3, "region_rects_norm": rects_3,
+            "frame_weights": np.ones((3, 4), np.float32), "roll_angles": np.zeros((3, 4), np.float32),
+            "track_areas": [9216.0, 9216.0, 9216.0],
+        }
+        fake_lib = _make_fake_57_lib()
+        fake_lib._qf_engine_version = (0, 0, 28)
+
+        def _non_overlapping_stitch(ptr):
+            p = ptr.contents
+            nf, fh, fw, ch, cw = int(p.num_frames), int(p.frame_height), int(p.frame_width), int(p.canvas_height), int(p.canvas_width)
+            ref_a = np.ctypeslib.as_array((ctypes.c_float * (nf * ch * cw * 3)).from_address(int(p.refined_crops))).reshape(nf, ch, cw, 3)
+            out_a = np.ctypeslib.as_array((ctypes.c_float * (nf * fh * fw * 3)).from_address(int(p.out_frames))).reshape(nf, fh, fw, 3)
+            bx0 = float(ctypes.cast(p.crop_boxes, ctypes.POINTER(ctypes.c_float))[0])
+            c0 = max(0, min(fw - 8, int(bx0)))
+            out_a[:, 4:8, c0 : c0 + 4, :] = ref_a[:, :4, :4, :]
+            return 0
+
+        fake_lib.qf_enhance_stitch_regions = _non_overlapping_stitch
+        node = refine_mod.QuantFuncRegionRefine()
+        pos = [[torch.zeros(1, 2, 4), {}]]
+        rank_seen = []
+
+        def _det_sample(wm, lat, pc, nc, **kw):
+            import time
+
+            time.sleep(0.015)
+            rank_seen.append((getattr(wm, "_qf_rank_pin", None), int(kw["seed"])))
+            g = torch.Generator(device="cpu").manual_seed(int(kw["seed"]) % (2**31))
+            return 0.2 + 0.6 * torch.rand(lat.shape, generator=g, dtype=lat.dtype)
+
+        with (
+            mock.patch.object(refine_mod, "_require_enhance_lib", return_value=fake_lib),
+            mock.patch.object(refine_mod, "_run_euler_low_denoise", side_effect=_det_sample),
+            mock.patch.object(multigpu_mod, "refuse_heterogeneous_devices", return_value=None),
+        ):
+            with mock.patch.dict(os.environ, {"QF_ENHANCE_DISABLE_MULTIGPU": "1"}):
+                (out_1gpu,) = node.refine(vid3, trk3, wan_mp, _QfVae(), pos, steps=2, denoise=0.35, seed=77, identity_anchor=False, adaptive_denoise=False)
+            rank_seen.clear()
+            (out_2gpu,) = node.refine(vid3, trk3, wan_mp, _QfVae(), pos, steps=2, denoise=0.35, seed=77, identity_anchor=False, adaptive_denoise=False)
+        self.assertEqual(float((out_1gpu - out_2gpu).abs().max().item()), 0.0, "1-GPU vs 2-GPU must have zero parity diff")
+        self.assertEqual({r for r, _s in rank_seen}, {0, 1}, "Both rank 0 and rank 1 workers must process tracks")
+        self.assertEqual(len(rank_seen), 3)
+
+    # U35
+    def test_multigpu_layer_b_routing_and_layer_c_bypass(self):
+        fake_lib = _make_fake_57_lib()
+        fake_lib._qf_engine_version = (0, 0, 28)
+        node = refine_mod.QuantFuncRegionRefine()
+        vid = torch.full((2, 256, 256, 3), 0.4, dtype=torch.float32)
+        trk1 = _make_sample_track(num_frames=2, src_w=256, src_h=256, num_tracks=1)
+        pos = [[torch.zeros(1, 2, 4), {}]]
+        wan_vae = SimpleNamespace(
+            downscale_index_formula=(4, 8, 8),
+            encode=lambda x: torch.ones((1, 16, 1, int(x.shape[1]) // 8, int(x.shape[2]) // 8), dtype=torch.float32),
+            decode=lambda z: torch.full((2, int(z.shape[3]) * 8, int(z.shape[4]) * 8, 3), 0.5, dtype=torch.float32),
+        )
+
+        # (a) Layer C world==1: zero ThreadPoolExecutor calls, no parallel_rank_pin
+        mp_1gpu = _FakeModelPatcher(type("QFWanModel", (), {
+            "_TAG": "WAN",
+            "_qf": SimpleNamespace(lib=fake_lib),
+            "residency_opts": lambda self: {"residency": "resident"},
+        })())
+        seen_models = []
+        with (
+            mock.patch.object(refine_mod, "_require_enhance_lib", return_value=fake_lib),
+            mock.patch.object(refine_mod, "ThreadPoolExecutor", side_effect=AssertionError("world==1 must skip ThreadPoolExecutor")),
+            mock.patch.object(refine_mod, "_run_euler_low_denoise", side_effect=lambda wm, lat, pc, nc, **kw: (seen_models.append(getattr(wm, "_qf_rank_pin", None)) or lat)),
+        ):
+            node.refine(vid, trk1, mp_1gpu, wan_vae, pos, steps=2, denoise=0.35, identity_anchor=False)
+        self.assertEqual(seen_models, [None])
+
+        # (b) StageSplit strategy: supports_rank_local == False -> Layer B even with >=2 tracks
+        mp_stage = _FakeModelPatcher(type("QFWanModel", (), {
+            "_TAG": "WAN", "_qf": SimpleNamespace(lib=fake_lib), "parallel_devices": [0, 1], "parallel_strategy": "stage_split",
+        })())
+        self.assertFalse(refine_mod.Wan22RefineAdapter().supports_rank_local(mp_stage))
+
+        # (c) M==1, S < 4096, cfg==1.0 on 2-GPU UlyssesSp -> Layer B short-circuits to rank_pin=0 (0 ThreadPoolExecutor)
+        mp_2gpu = _FakeModelPatcher(type("QFWanModel", (), {
+            "_TAG": "WAN", "_qf": SimpleNamespace(lib=fake_lib), "parallel_devices": [0, 1], "parallel_strategy": "ulysses_sp",
+        })())
+        seen_models.clear()
+        fake_lib._state["upscale_plan_calls"].clear()
+        with (
+            mock.patch.object(refine_mod, "_require_enhance_lib", return_value=fake_lib),
+            mock.patch.object(refine_mod, "ThreadPoolExecutor", side_effect=AssertionError("M==1 S<4096 must bypass ThreadPoolExecutor")),
+            mock.patch.object(refine_mod, "_run_euler_low_denoise", side_effect=lambda wm, lat, pc, nc, **kw: (seen_models.append(getattr(wm, "_qf_rank_pin", None)) or lat)),
+            mock.patch.object(multigpu_mod, "refuse_heterogeneous_devices", return_value=None),
+        ):
+            node.refine(vid, trk1, mp_2gpu, wan_vae, pos, steps=2, denoise=0.35, cfg=1.0, canvas_size=256, identity_anchor=False, adaptive_denoise=False)
+        self.assertEqual(seen_models, [0], "Single-track S<4096 on 2-GPU must pin rank 0")
+        self.assertEqual(fake_lib._state["upscale_plan_calls"], [], "M==1 S<4096 shortcircuit must not probe multi-GPU gate")
+
+        # (d) M==1, S >= 4096 (1024px 8x VAE -> 64*64*1 = 4096 tokens) stays on collective work_model
+        vid_hi = torch.full((2, 1024, 1024, 3), 0.4, dtype=torch.float32)
+        trk_hi = _make_sample_track(num_frames=2, src_w=1024, src_h=1024, num_tracks=1)
+        seen_models.clear()
+        fake_lib._state["upscale_plan_calls"].clear()
+        with (
+            mock.patch.object(refine_mod, "_require_enhance_lib", return_value=fake_lib),
+            mock.patch.object(refine_mod, "_run_euler_low_denoise", side_effect=lambda wm, lat, pc, nc, **kw: (seen_models.append(getattr(wm, "_qf_rank_pin", None)) or lat)),
+            mock.patch.object(multigpu_mod, "refuse_heterogeneous_devices", return_value=None),
+        ):
+            node.refine(vid_hi, trk_hi, mp_2gpu, wan_vae, pos, steps=2, denoise=0.35, cfg=1.0, canvas_size=1024, identity_anchor=False, adaptive_denoise=False)
+        self.assertEqual(seen_models, [None], "M==1 S>=4096 must stay on collective UlyssesSp Layer B")
+        self.assertEqual(len(fake_lib._state["upscale_plan_calls"]), 1)
+        self.assertEqual(fake_lib._state["upscale_plan_calls"][0]["world_size"], 2)
+
+    # U36
+    def test_multigpu_hetero_sm_pool_mismatch_cancel_drain_and_oom_fallback(self):
+        fake_lib = _make_fake_57_lib()
+        fake_lib._qf_engine_version = (0, 0, 28)
+        node = refine_mod.QuantFuncRegionRefine()
+        vid = torch.full((2, 256, 512, 3), 0.4, dtype=torch.float32)
+        trk2 = _make_sample_track(num_frames=2, src_w=512, src_h=256, num_tracks=2)
+        pos = [[torch.zeros(1, 2, 4), {}]]
+        wan_vae = SimpleNamespace(
+            downscale_index_formula=(4, 8, 8),
+            encode=lambda x: torch.ones((1, 16, 1, int(x.shape[1]) // 8, int(x.shape[2]) // 8), dtype=torch.float32),
+            decode=lambda z: torch.full((2, int(z.shape[3]) * 8, int(z.shape[4]) * 8, 3), 0.5, dtype=torch.float32),
+        )
+        mp_2gpu = _FakeModelPatcher(type("QFWanModel", (), {
+            "_TAG": "WAN", "_qf": SimpleNamespace(lib=fake_lib), "parallel_devices": [0, 1], "parallel_strategy": "ulysses_sp",
+        })())
+
+        # (a) Heterogeneous SM refusal even when parallel_config=None (model metadata path!)
+        with (
+            mock.patch.object(refine_mod, "_require_enhance_lib", return_value=fake_lib),
+            mock.patch.object(refine_mod, "_run_euler_low_denoise", side_effect=lambda wm, lat, pc, nc, **kw: lat),
+            mock.patch.object(torch.cuda, "get_device_capability", side_effect=lambda d: (8, 9) if int(d) == 0 else (8, 6)),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "heterogeneous"):
+                node.refine(vid, trk2, mp_2gpu, wan_vae, pos, identity_anchor=False)
+
+        # (b) Mismatched device pools ([0, 1] vs [0, 2] or [2, 3]) refuse duplicate weight load
+        with (
+            mock.patch.object(refine_mod, "_require_enhance_lib", return_value=fake_lib),
+            mock.patch.object(multigpu_mod, "_default_device_count", return_value=4),
+            mock.patch.object(multigpu_mod, "refuse_heterogeneous_devices", return_value=None),
+        ):
+            for bad_devs in ([0, 2], [2, 3]):
+                bad_pc = {"devices": bad_devs, "strategy": "ulysses_sp"}
+                with self.assertRaisesRegex(RuntimeError, "conflict"):
+                    node.refine(vid, trk2, mp_2gpu, wan_vae, pos, parallel_config=bad_pc, identity_anchor=False)
+
+        # (c) & (d) Cancel stream drain (< 500 ms) + Secondary Rank OOM drain -> streamSync BEFORE empty_cache/end_session -> Rank 0 takeover
+        import contextlib
+        import time
+
+        events = []
+
+        class _TrackedLib:
+            _qf_engine_version = (0, 0, 28)
+
+            def __getattr__(self, name):
+                return getattr(fake_lib, name)
+
+            def qf_sync_device(self, did):
+                events.append(("sync", int(did)))
+
+        tracked_lib = _TrackedLib()
+
+        def _make_oom_mp():
+            fqf = SimpleNamespace(
+                lib=tracked_lib, xfm=object(), spec=SimpleNamespace(), kind="WAN",
+                end_session_for_rank=lambda r, s=None: events.append(("end_session", int(r))),
+            )
+            mp = _FakeModelPatcher(type("QFWanModel", (), {
+                "_TAG": "WAN", "_qf": fqf, "parallel_devices": [0, 1], "parallel_strategy": "ulysses_sp",
+            })())
+            return mp
+
+        # Simulate cancel mid-flight
+        t0 = time.monotonic()
+        with (
+            mock.patch.object(refine_mod, "_require_enhance_lib", return_value=tracked_lib),
+            mock.patch.object(multigpu_mod, "refuse_heterogeneous_devices", return_value=None),
+            mock.patch.object(refine_mod, "_processing_interrupted", side_effect=[False, True, True, True, True]),
+            mock.patch.object(refine_mod, "_run_euler_low_denoise", side_effect=lambda wm, lat, pc, nc, **kw: lat),
+        ):
+            with self.assertRaises(InterruptedError):
+                node.refine(vid, trk2, _make_oom_mp(), wan_vae, pos, steps=2, denoise=0.35, identity_anchor=False, adaptive_denoise=False)
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertTrue(any(ev[0] == "sync" for ev in events), "Cancel must drain CUDA streams via streamSync")
+
+        # Secondary rank 1 OOM: must execute sync BEFORE empty_cache & Rank 0 completes all tracks!
+        events.clear()
+        oom_mp = _make_oom_mp()
+        # Attach fake open session so end_session records in finally
+        oom_once = [False]
+
+        def _rank1_oom(wm, lat, pc, nc, **kw):
+            r = getattr(wm, "_qf_rank_pin", None)
+            inner_m = refine_mod._inner_model(wm)
+            if inner_m is not None and getattr(inner_m, "_qf", None) is not None:
+                inner_m._qf.current_session = object()
+            if r == 1 and not oom_once[0]:
+                oom_once[0] = True
+                raise RuntimeError("CUDA out of memory")
+            return lat
+
+        with (
+            mock.patch.object(refine_mod, "_require_enhance_lib", return_value=tracked_lib),
+            mock.patch.object(multigpu_mod, "refuse_heterogeneous_devices", return_value=None),
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "device", side_effect=lambda _d: contextlib.nullcontext()),
+            mock.patch.object(torch.cuda, "synchronize", side_effect=lambda d=0: events.append(("sync", int(d)))),
+            mock.patch.object(torch.cuda, "empty_cache", side_effect=lambda: events.append(("empty_cache", -1))),
+            mock.patch.object(refine_mod, "_run_euler_low_denoise", side_effect=_rank1_oom),
+        ):
+            (out_rec,) = node.refine(vid, trk2, oom_mp, wan_vae, pos, steps=2, denoise=0.35, identity_anchor=False, adaptive_denoise=False)
+        self.assertEqual(tuple(out_rec.shape), (2, 256, 512, 3))
+        first_sync = next((i for i, e in enumerate(events) if e[0] == "sync"), None)
+        first_clear = next((i for i, e in enumerate(events) if e[0] in ("empty_cache", "end_session")), None)
+        self.assertIsNotNone(first_sync)
+        self.assertIsNotNone(first_clear)
+        self.assertLess(first_sync, first_clear, "stream_sync_before_free == True: sync must precede cache clear/free")
+
+    def test_sahi_auto_skips_primary_face_frames_but_always_and_low_min_px_scan_all(self):
+        det_node = detect_mod.QuantFuncFaceDetect()
+        fake_lib = _make_fake_57_lib()
+        fake_lib._qf_engine_version = (0, 0, 28)
+        vid = torch.full((4, 1080, 1920, 3), 0.4, dtype=torch.float32)
+        # Frames 0 and 2 have a >= 48px primary face (2/4 = 0.50 <= 0.75 -> SAHI runs), frames 1 and 3 do not.
+        p1_mixed = [
+            {"x0": 300.0, "y0": 200.0, "x1": 420.0, "y1": 320.0, "confidence": 0.95, "frame_index": 0, "kpts": None},
+            {"x0": 300.0, "y0": 200.0, "x1": 420.0, "y1": 320.0, "confidence": 0.95, "frame_index": 2, "kpts": None},
+        ]
+        fake_entry = {"backend": "onnx_scrfd", "path": "det_10g.onnx", "input_hw": (640, 640)}
+
+        seen_indices = []
+        with (
+            mock.patch.object(detect_mod, "resolve_detector_path", return_value=("/mock/det_10g.onnx", ".onnx")),
+            mock.patch.object(detect_mod, "_load_onnx_detector", return_value=fake_entry),
+            mock.patch.object(detect_mod, "_require_enhance_lib", return_value=fake_lib),
+            mock.patch.object(detect_mod, "_run_onnx_on_frames", return_value=(p1_mixed, False)),
+            mock.patch.object(
+                detect_mod,
+                "_run_sahi_pass2",
+                side_effect=lambda _e, _rgb, s_idx, _c: (seen_indices.append(list(s_idx)) or ([], False)),
+            ),
+        ):
+            with mock.patch.dict(os.environ, {"QF_FACE_DETECT_SAHI_MODE": "auto"}):
+                det_node.detect(vid, detector="det_10g.onnx", min_face_px=24, detect_stride=1, shot_cut_detect=False)
+                det_node.detect(vid, detector="det_10g.onnx", min_face_px=16, detect_stride=1, shot_cut_detect=False)
+            with mock.patch.dict(os.environ, {"QF_FACE_DETECT_SAHI_MODE": "always"}):
+                det_node.detect(vid, detector="det_10g.onnx", min_face_px=24, detect_stride=1, shot_cut_detect=False)
+
+        self.assertEqual(seen_indices[0], [1, 3], "auto mode must skip frames already carrying a primary face")
+        self.assertEqual(seen_indices[1], [0, 1, 2, 3], "explicit min_face_px < 24 must scan all sample frames")
+        self.assertEqual(seen_indices[2], [0, 1, 2, 3], "sahi_mode=always must scan all sample frames")
+
+    def test_sahi_gpu_batch_prepare_parity_single_upload_and_96mib_cap(self):
+        rng = np.random.default_rng(12345)
+        vid_np = rng.uniform(0.0, 1.0, size=(3, 240, 320, 3)).astype(np.float32)
+        vid_t = torch.from_numpy(vid_np.copy())
+
+        # Uniform overlapping tiles across duplicate frames -> single batched interpolate & exact CPU parity
+        uniform_specs = [
+            (0, (0, 0, 200, 160)),
+            (0, (120, 0, 320, 160)),
+            (0, (0, 80, 200, 240)),
+            (1, (0, 0, 200, 160)),
+            (1, (120, 0, 320, 160)),
+        ]
+        for backend in ("onnx_scrfd", "onnx_yunet"):
+            cpu_blob, cpu_scales = detect_mod._prepare_sahi_tile_batch_cpu(
+                vid_t, uniform_specs, in_h=128, in_w=128, backend=backend
+            )
+            orig_interp = torch.nn.functional.interpolate
+            interp_calls = []
+
+            def _counting_interp(inp, *args, _orig=orig_interp, **kwargs):
+                interp_calls.append(tuple(int(d) for d in inp.shape))
+                return _orig(inp, *args, **kwargs)
+
+            with mock.patch.object(torch.nn.functional, "interpolate", side_effect=_counting_interp):
+                gpu_blob, gpu_scales = detect_mod._prepare_sahi_tile_batch_gpu(
+                    vid_t, uniform_specs, in_h=128, in_w=128, backend=backend, device="cpu", torch_mod=torch
+                )
+            self.assertEqual(cpu_scales, gpu_scales)
+            self.assertEqual(len(interp_calls), 1, f"{backend}: expected single batched interpolate call")
+            self.assertEqual(interp_calls[0][0], len(uniform_specs))
+            max_diff = float(np.max(np.abs(cpu_blob - gpu_blob.numpy())))
+            self.assertLess(max_diff, 1e-4, f"{backend} max diff {max_diff}")
+
+        # Numpy input with unique-frame single-upload verification and mixed-size non-contiguous tiles
+        mixed_specs = [
+            (0, (0, 0, 200, 160)),
+            (2, (0, 0, 240, 180)),
+            (0, (120, 80, 320, 240)),
+        ]
+        cpu_mix_t, mix_scales = detect_mod._prepare_sahi_tile_batch_cpu(
+            vid_t, mixed_specs, in_h=128, in_w=128, backend="onnx_scrfd"
+        )
+        orig_from_np = torch.from_numpy
+        upload_shapes = []
+
+        def _counting_from_np(arr, _orig=orig_from_np):
+            upload_shapes.append(tuple(int(d) for d in arr.shape))
+            return _orig(arr)
+
+        with mock.patch.object(torch, "from_numpy", side_effect=_counting_from_np):
+            gpu_mix, gpu_mix_scales = detect_mod._prepare_sahi_tile_batch_gpu(
+                vid_np, mixed_specs, in_h=128, in_w=128, backend="onnx_scrfd", device="cpu", torch_mod=torch
+            )
+        self.assertEqual(mix_scales, gpu_mix_scales)
+        self.assertEqual(upload_shapes, [(2, 240, 320, 3)], "unique frames [0, 2] must upload once cleanly")
+        self.assertLess(float(np.max(np.abs(cpu_mix_t - gpu_mix.numpy()))), 1e-4)
+
+        # Fallback path when single full frame > _GPU_PREP_MAX_UPLOAD_BYTES + NaN fail-closed check
+        with mock.patch.object(detect_mod, "_GPU_PREP_MAX_UPLOAD_BYTES", 64):
+            gpu_cap, cap_scales = detect_mod._prepare_sahi_tile_batch_gpu(
+                vid_t, mixed_specs, in_h=128, in_w=128, backend="onnx_scrfd", device="cpu", torch_mod=torch
+            )
+            self.assertEqual(mix_scales, cap_scales)
+            self.assertLess(float(np.max(np.abs(cpu_mix_t - gpu_cap.numpy()))), 1e-4)
+
+        bad_t = vid_t.clone()
+        bad_t[0, 10, 10, 0] = float("nan")
+        with self.assertRaises(ValueError):
+            detect_mod._prepare_sahi_tile_batch_gpu(
+                bad_t, uniform_specs, in_h=128, in_w=128, backend="onnx_scrfd", device="cpu", torch_mod=torch
+            )
+
+    def test_safe_getattr_eliminates_model_config_warnings(self):
+        getattr_calls = []
+
+        class _StrictModelConfig:
+            def __init__(self):
+                self.unet_config = {"head_dim": 128}
+                self.sampling_settings = {"shift": 12.0}
+                self.latent_format = SimpleNamespace(spacial_downscale_ratio=16, temporal_downscale_ratio=4)
+
+            def __getattr__(self, item):
+                getattr_calls.append(item)
+                raise AssertionError(f"Unexpected __getattr__ fallback on ModelConfig for {item!r}")
+
+        mc = _StrictModelConfig()
+        owner = SimpleNamespace(model_config=mc, weights_path="minimax_h3_ref2v.safetensors", _qf=None)
+        fake_mp = SimpleNamespace(model=owner)
+
+        self.assertEqual(refine_mod.probe_vae_compression(SimpleNamespace(downscale_ratio=8), fake_mp), (4, 16))
+        self.assertEqual(
+            refine_mod.probe_vae_compression(SimpleNamespace(downscale_ratio=8, latent_dim=2), fake_mp),
+            (1, 16),
+        )
+        self.assertEqual(refine_mod._model_head_dim(owner), 128)
+        self.assertAlmostEqual(refine_mod._extract_model_sampling_shift(fake_mp), 12.0, places=5)
+        self.assertFalse(refine_mod._is_minimax_h3_fl2va_trunk(fake_mp, None))
+        self.assertEqual(getattr_calls, [], "ModelConfig inspection must never trigger fallback __getattr__")
+
+    def test_redraw_shifted_sigmas_wider_smooth_mask_and_final_harmonize(self):
+        # 1) High-shift flow redraw (e.g. H3 ref2va shift=12) avoids ill-conditioned tiny linear tail
+        s_h3 = refine_mod._build_low_denoise_sigmas(4, 0.58, shift=12.0, mode="redraw").tolist()
+        self.assertEqual(len(s_h3), 5)
+        self.assertAlmostEqual(s_h3[0], 0.58, places=5)
+        self.assertGreater(s_h3[1], 0.48)
+        self.assertGreater(s_h3[3], 0.22)
+        self.assertEqual(s_h3[-1], 0.0)
+        self.assertTrue(all(s_h3[i] > s_h3[i + 1] for i in range(4)))
+
+        # 2) Wider padded + 2-pass smoothed RePaint mask preserves cheeks/eye interior and tapers smoothly
+        rmask = refine_mod._build_repaint_latent_mask(
+            np.array([[0.25, 0.25, 0.5, 0.5]], dtype=np.float32), 32, 32, target_frames=2
+        )
+        self.assertEqual(tuple(rmask.shape), (1, 1, 2, 32, 32))
+        self.assertEqual(float(rmask[0, 0, 0, 16, 16]), 1.0)
+        self.assertEqual(float(rmask[0, 0, 0, 0, 0]), 0.0)
+        self.assertGreater(float(rmask[0, 0, 0, 5, 16]), 0.0)
+        self.assertLess(float(rmask[0, 0, 0, 5, 16]), 1.0)
+
+        # 3) 4-step RePaint mixes outer pixels on steps 0..1 and harmonizes across final 2 steps
+        fake_cutils = types.ModuleType("comfy.utils")
+        fake_cutils.pack_latents = lambda parts: (parts[0], [tuple(parts[0].shape)])
+        fake_cutils.unpack_latents = lambda x, _s: (x,)
+        fake_csamplers = types.ModuleType("comfy.samplers")
+
+        class _KSampler:
+            def __init__(self, fn):
+                self.sampler_function = fn
+
+        fake_csamplers.KSAMPLER = _KSampler
+        fake_comfy = types.ModuleType("comfy")
+        fake_comfy.utils = fake_cutils
+        fake_comfy.samplers = fake_csamplers
+
+        class _FlowMS:
+            shift = 12.0
+
+            def noise_scaling(self, sig, noise, lat0, max_denoise=False):
+                return sig * noise + (1.0 - sig) * lat0
+
+        x_src = torch.full((1, 4, 2, 4, 4), 2.0, dtype=torch.float32)
+        x_noise = torch.full_like(x_src, -1.0)
+        seen_outer = []
+
+        class _TraceModel:
+            def __init__(self):
+                self.inner_model = SimpleNamespace(latent_shapes=None, model_sampling=_FlowMS())
+                self.latent_image = x_src.clone()
+                self.noise = x_noise.clone()
+
+            def __call__(self, x_cur, _sig, **_kw):
+                seen_outer.append(float(x_cur[0, 0, 0, 0, 0].item()))
+                return torch.full_like(x_cur, 1.0)
+
+        m_box = torch.zeros((1, 1, 2, 4, 4), dtype=torch.float32)
+        m_box[:, :, :, 1:3, 1:3] = 1.0
+        with mock.patch.dict(
+            sys.modules,
+            {"comfy": fake_comfy, "comfy.utils": fake_cutils, "comfy.samplers": fake_csamplers},
+        ):
+            ks = refine_mod._make_repaint_euler_sampler(m_box, _FlowMS())
+            sig4 = torch.tensor(s_h3, dtype=torch.float32)
+            ks.sampler_function(_TraceModel(), x_src.clone(), sig4)
+
+            exp_step1_known = float(sig4[1].item()) * (-1.0) + (1.0 - float(sig4[1].item())) * 2.0
+            exp_step2_known = float(sig4[2].item()) * (-1.0) + (1.0 - float(sig4[2].item())) * 2.0
+            exp_step3_known = float(sig4[3].item()) * (-1.0) + (1.0 - float(sig4[3].item())) * 2.0
+            self.assertAlmostEqual(seen_outer[1], exp_step1_known, places=4)
+            self.assertAlmostEqual(seen_outer[2], exp_step2_known, places=4)
+            self.assertNotAlmostEqual(seen_outer[3], exp_step3_known, places=2)
+
+            # 2-step schedule ending at 0.0 skips latent RePaint (avoids single-step unharmonized 16x16 edge seams)
+            seen_outer.clear()
+            sig2_end0 = torch.tensor([0.58, 0.26, 0.0], dtype=torch.float32)
+            ks.sampler_function(_TraceModel(), x_src.clone(), sig2_end0)
+            exp_2_known = float(sig2_end0[1].item()) * (-1.0) + (1.0 - float(sig2_end0[1].item())) * 2.0
+            self.assertNotAlmostEqual(seen_outer[1], exp_2_known, places=2)
+
+    def test_explicit_redraw_never_skipped_under_adaptive_denoise_while_auto_still_skips(self):
+        fake_lib = _make_fake_57_lib()
+        node = refine_mod.QuantFuncRegionRefine()
+        pos = [[torch.zeros(1, 2, 4), {}]]
+        wan_mp = _FakeModelPatcher(type("QFWanModel", (), {"_TAG": "WAN"})())
+        wan_vae = SimpleNamespace(
+            downscale_index_formula=(4, 8, 8),
+            encode=lambda x: torch.ones(
+                (1, 16, max(1, (int(x.shape[0]) - 1) // 4 + 1), int(x.shape[1]) // 8, int(x.shape[2]) // 8),
+                dtype=torch.float32,
+            ),
+            decode=lambda z: torch.full(
+                (max(1, (int(z.shape[2]) - 1) * 4 + 1), int(z.shape[3]) * 8, int(z.shape[4]) * 8, 3),
+                0.78,
+                dtype=torch.float32,
+            ),
+        )
+        yy, xx = np.mgrid[0:128, 0:128]
+        crisp_patch = np.repeat((((yy // 2 + xx // 2) % 2).astype(np.float32) * 0.6 + 0.3)[..., None], 3, axis=-1)
+        vid_crisp = np.full((4, 256, 256, 3), 0.15, dtype=np.float32)
+        vid_crisp[:, 64:192, 64:192, :] = crisp_patch[None, ...]
+        vid_t = torch.from_numpy(vid_crisp)
+        track_crisp = {
+            "schema_version": 1,
+            "kind": "face",
+            "num_frames": 4,
+            "src_size": (256, 256),
+            "num_tracks": 1,
+            "crop_boxes": np.tile(np.array([[0.0, 0.0, 256.0, 256.0]], np.float32), (1, 4, 1)),
+            "region_rects_norm": np.tile(np.array([[0.25, 0.25, 0.5, 0.5]], np.float32), (1, 4, 1)),
+            "frame_weights": np.ones((1, 4), dtype=np.float32),
+            "roll_angles": np.zeros((1, 4), dtype=np.float32),
+            "track_areas": [16384.0],
+        }
+
+        euler_calls = []
+
+        def _rec_sample(wm, lat, pc, nc, **kw):
+            euler_calls.append(dict(kw))
+            return lat
+
+        with (
+            mock.patch.object(refine_mod, "_require_enhance_lib", return_value=fake_lib),
+            mock.patch.object(refine_mod, "_query_free_vram_bytes", return_value=40 * 1024**3),
+            mock.patch.object(refine_mod, "_run_euler_low_denoise", side_effect=_rec_sample),
+        ):
+            (out_auto,) = node.refine(
+                vid_t,
+                track_crisp,
+                wan_mp,
+                wan_vae,
+                pos,
+                steps=2,
+                denoise=0.55,
+                de_shine=0.0,
+                adaptive_denoise=True,
+                refine_mode="auto",
+                canvas_size=256,
+                identity_anchor=False,
+            )
+            self.assertEqual(len(euler_calls), 0, "refine_mode='auto' must still skip crisp close-up faces")
+            self.assertEqual(float((out_auto - vid_t).abs().max().item()), 0.0)
+
+            fake_lib._state["stitch_calls"].clear()
+            (out_redraw,) = node.refine(
+                vid_t,
+                track_crisp,
+                wan_mp,
+                wan_vae,
+                pos,
+                steps=2,
+                denoise=0.55,
+                de_shine=0.0,
+                adaptive_denoise=True,
+                refine_mode="redraw",
+                canvas_size=256,
+                identity_anchor=False,
+            )
+        self.assertEqual(len(euler_calls), 1, "Explicit refine_mode='redraw' must NOT skip when adaptive_denoise=True")
+        self.assertGreaterEqual(int(euler_calls[0]["steps"]), 4)
+        self.assertGreaterEqual(float(euler_calls[0]["denoise"]), 0.58)
+        self.assertEqual(euler_calls[0]["refine_mode"], "redraw")
+        self.assertEqual(len(fake_lib._state["stitch_calls"]), 1)
+        self.assertAlmostEqual(float(min(fake_lib._state["stitch_calls"][0]["frame_weights"])), 1.0, places=4)
+        self.assertGreater(float((out_redraw - vid_t).abs().max().item()), 0.15)
+
+    def test_turnaround_sheet_filters_small_subviews_and_preserves_group_photo(self):
+        # 1) Turnaround sheet (1 large 200x200 headshot + 3 small 60x60 full-body subviews = 0.09*max_area)
+        sheet = np.full((1, 480, 560, 3), 0.35, dtype=np.float32)
+        sheet[0, 20:220, 20:220, :] = np.array([0.8, 0.4, 0.3], dtype=np.float32)
+        sub_boxes = [
+            (20.0, 20.0, 220.0, 220.0),
+            (260.0, 40.0, 320.0, 100.0),
+            (340.0, 40.0, 400.0, 100.0),
+            (420.0, 40.0, 480.0, 100.0),
+        ]
+
+        def _det_sheet(_arr, detector_name=None):
+            return [
+                [
+                    {
+                        "crop": sheet[0, int(y0) : int(y1), int(x0) : int(x1)].copy(),
+                        "box": (x0, y0, x1, y1),
+                        "kpts": None,
+                        "confidence": 0.95,
+                    }
+                    for (x0, y0, x1, y1) in sub_boxes
+                ]
+            ]
+
+        cands_sheet = face_id_mod.extract_reference_candidates(
+            sheet, canvas_h=64, canvas_w=64, detect_fn=_det_sheet
+        )
+        self.assertEqual(len(cands_sheet), 1, "Turnaround small subviews (<0.35*max_area) must be filtered out")
+        self.assertAlmostEqual(cands_sheet[0]["area"], 40000.0, places=1)
+        self.assertEqual(len(face_id_mod.cluster_prototype_banks(cands_sheet)), 1)
+
+        # 2) Two-person group photo (100x100 & 85x85 -> 0.7225 >= 0.35) preserves both banks
+        grp = np.full((1, 240, 400, 3), 0.35, dtype=np.float32)
+        grp[0, 30:130, 30:130, :] = np.array([0.85, 0.25, 0.25], dtype=np.float32)
+        grp[0, 40:125, 220:305, :] = np.array([0.25, 0.25, 0.85], dtype=np.float32)
+        grp_boxes = [(30.0, 30.0, 130.0, 130.0), (220.0, 40.0, 305.0, 125.0)]
+
+        def _det_grp(_arr, detector_name=None):
+            return [
+                [
+                    {
+                        "crop": grp[0, int(y0) : int(y1), int(x0) : int(x1)].copy(),
+                        "box": (x0, y0, x1, y1),
+                        "kpts": None,
+                        "confidence": 0.95,
+                    }
+                    for (x0, y0, x1, y1) in grp_boxes
+                ]
+            ]
+
+        cands_grp = face_id_mod.extract_reference_candidates(
+            grp, canvas_h=64, canvas_w=64, detect_fn=_det_grp
+        )
+        self.assertEqual(len(cands_grp), 2)
+        self.assertEqual(len(face_id_mod.cluster_prototype_banks(cands_grp)), 2)
+
+    def test_face_detect_rejects_extreme_aspect_and_sahi_tile_filling_hallucinations(self):
+        # 1) _validate_and_pack_dets rejects >3:1 extreme elongated false boxes
+        packed = detect_mod._validate_and_pack_dets(
+            np.array([[100.0, 100.0, 220.0, 220.0], [50.0, 50.0, 350.0, 110.0]], dtype=np.float32),
+            np.array([0.85, 0.95], dtype=np.float32),
+            None,
+            frame_index=0,
+            conf_thresh=0.5,
+        )
+        self.assertEqual(len(packed), 1)
+        self.assertAlmostEqual(packed[0]["x0"], 100.0, places=3)
+
+        # 2) _run_sahi_pass2 rejects >=0.80 tile-filling spurious boxes (e.g. 650.5px architectural edge)
+        vid_hd = np.zeros((1, 1088, 1920, 3), dtype=np.float32)
+
+        class _StubSess:
+            def run(self, *_a, **_kw):
+                return [None]
+
+        entry = {
+            "kind": "scrfd",
+            "backend": "onnx_scrfd",
+            "session": _StubSess(),
+            "input_name": "input.1",
+            "input_shape": [1, 3, 640, 640],
+            "using_cuda": False,
+            "output_names": ["s", "b", "k"],
+            "dynamic_batch_ok": False,
+        }
+        decode_calls = [0]
+
+        def _mock_decode(*_a, **_kw):
+            idx = decode_calls[0]
+            decode_calls[0] += 1
+            if idx == 0:
+                return [
+                    {"x0": 0.0, "y0": 0.0, "x1": 650.5, "y1": 650.5, "confidence": 0.92, "frame_index": 0, "kpts": None},
+                    {"x0": 200.0, "y0": 200.0, "x1": 236.0, "y1": 236.0, "confidence": 0.88, "frame_index": 0, "kpts": None},
+                ]
+            return []
+
+        with (
+            mock.patch.object(
+                detect_mod,
+                "_prepare_sahi_tile_batch_cpu",
+                return_value=(np.zeros((1, 3, 640, 640), dtype=np.float32), [1.0]),
+            ),
+            mock.patch.object(detect_mod, "_decode_onnx_single_frame", side_effect=_mock_decode),
+        ):
+            sahi_dets, _ = detect_mod._run_sahi_pass2(entry, vid_hd, [0], 0.35)
+        self.assertEqual(len(sahi_dets), 1)
+        self.assertAlmostEqual(sahi_dets[0]["x1"] - sahi_dets[0]["x0"], 36.0, places=2)
+
+    # U17
+    def test_v028_perf_and_guards(self):
+        self.assertEqual(refine_mod._refine_v2_policy().redraw_steps_floor, 4)
+
+        refine_mod._NATIVE_ENHANCE_DEV_FLAGS_CACHE.clear()
+        try:
+            # 1) id(lib)-isolated dev flag probe, CUDA zero-copy passthrough, ENH_CR_FLG/ENH_ST_FLG fallback, & 6GB guard
+            vid = torch.full((4, 96, 128, 3), 0.20, dtype=torch.float32)
+            trk = _make_sample_track(num_frames=4, src_w=128, src_h=96, with_rolls=True)
+            trk["crop_boxes"][0, :, :] = [16.0, 12.0, 24.0, 24.0]
+            trk["region_rects_norm"][0, :, :] = [0.25, 0.25, 0.50, 0.50]
+
+            wan_mp = _FakeModelPatcher(type("QFWanModel", (), {"_TAG": "WAN"})())
+            wan_vae = SimpleNamespace(
+                downscale_index_formula=(4, 8, 8),
+                encode=lambda x: torch.ones((1, 16, 1, max(1, int(x.shape[1]) // 8), max(1, int(x.shape[2]) // 8)), dtype=torch.float32),
+                decode=lambda z: torch.full((int(z.shape[2]) * 4, int(z.shape[3]) * 8, int(z.shape[4]) * 8, 3), 0.75, dtype=torch.float32),
+            )
+            pos_c = [[torch.zeros(1, 2, 4), {}]]
+            ref_node = refine_mod.QuantFuncRegionRefine()
+
+            def _make_fl_passthrough():
+                def _fl(ptr):
+                    p = ptr.contents
+                    ref_arr = np.ctypeslib.as_array(
+                        (ctypes.c_float * (int(p.refined_crops_bytes) // 4)).from_address(int(p.refined_crops))
+                    )
+                    out_arr = np.ctypeslib.as_array(
+                        (ctypes.c_float * (int(p.out_crops_capacity) // 4)).from_address(int(p.out_crops))
+                    )
+                    np.copyto(out_arr, ref_arr)
+                    return 0
+
+                return _fl
+
+            # 1a. Pre-Pack-A lib1 rejecting Crop dev flags with ENH_CR_FLG -> falls back cleanly & caches id(lib1)=False
+            lib1 = _make_fake_57_lib()
+            lib1._qf_engine_version = (0, 0, 28)
+            lib1._qf_test_allow_cuda_flow_lock = True
+            lib1_err = [b""]
+            lib1.qf_last_error = lambda: lib1_err[0]
+            lib1_crop_calls = []
+            orig1_crop = lib1.qf_enhance_crop_regions
+
+            def _lib1_crop(ptr):
+                p = ptr.contents
+                opts = json.loads(p.options_json.decode("utf-8")) if p.options_json else {}
+                lib1_crop_calls.append((int(p.flags), opts))
+                if (int(p.flags) & ((1 << 8) | (1 << 9))) or "device_id" in opts:
+                    lib1_err[0] = b"QF:ENH_CR_FLG: cropRegionTrack: unknown flag bit"
+                    return 1
+                lib1_err[0] = b""
+                return orig1_crop(ptr)
+
+            lib1.qf_enhance_crop_regions = _lib1_crop
+            lib1.qf_enhance_flow_lock = _make_fl_passthrough()
+
+            # 1b. Pack-A lib2 supporting CUDA dev pointers across Crop (#59) -> FlowLock (#83) -> Stitch (#60)
+            lib2 = _make_fake_57_lib()
+            lib2._qf_engine_version = (0, 0, 28)
+            lib2._qf_test_allow_cuda_flow_lock = True
+            lib2_crop_recs = []
+            lib2_fl_recs = []
+            lib2_stitch_recs = []
+            orig2_crop = lib2.qf_enhance_crop_regions
+            orig2_stitch = lib2.qf_enhance_stitch_regions
+            fl2_impl = _make_fl_passthrough()
+
+            def _lib2_crop(ptr):
+                p = ptr.contents
+                opts = json.loads(p.options_json.decode("utf-8")) if p.options_json else {}
+                lib2_crop_recs.append({
+                    "flags": int(p.flags),
+                    "opts": opts,
+                    "src_frames": int(p.src_frames),
+                    "out_crops": int(p.out_crops),
+                })
+                return orig2_crop(ptr)
+
+            def _lib2_fl(ptr):
+                p = ptr.contents
+                lib2_fl_recs.append({
+                    "flags": int(p.flags),
+                    "device_id": int(p.device_id),
+                    "src_crops": int(p.src_crops),
+                    "refined_crops": int(p.refined_crops),
+                    "out_crops": int(p.out_crops),
+                })
+                return fl2_impl(ptr)
+
+            def _lib2_stitch(ptr):
+                p = ptr.contents
+                opts = json.loads(p.options_json.decode("utf-8")) if p.options_json else {}
+                lib2_stitch_recs.append({
+                    "flags": int(p.flags),
+                    "opts": opts,
+                    "base_frames": int(p.base_frames),
+                    "refined_crops": int(p.refined_crops),
+                    "out_frames": int(p.out_frames),
+                })
+                return orig2_stitch(ptr)
+
+            lib2.qf_enhance_crop_regions = _lib2_crop
+            lib2.qf_enhance_flow_lock = _lib2_fl
+            lib2.qf_enhance_stitch_regions = _lib2_stitch
+
+            # 1c. Partial lib3 accepting Crop dev flags but rejecting Stitch dev flags with ENH_ST_FLG
+            lib3 = _make_fake_57_lib()
+            lib3._qf_engine_version = (0, 0, 28)
+            lib3._qf_test_allow_cuda_flow_lock = True
+            lib3_err = [b""]
+            lib3.qf_last_error = lambda: lib3_err[0]
+            lib3_stitch_calls = []
+            orig3_stitch = lib3.qf_enhance_stitch_regions
+
+            def _lib3_stitch(ptr):
+                p = ptr.contents
+                opts = json.loads(p.options_json.decode("utf-8")) if p.options_json else {}
+                lib3_stitch_calls.append((int(p.flags), opts))
+                if (int(p.flags) & ((1 << 8) | (1 << 9) | (1 << 10))) or "device_id" in opts:
+                    lib3_err[0] = b"QF:ENH_ST_FLG: stitchRegionTrack: unknown flag bit"
+                    return 1
+                lib3_err[0] = b""
+                return orig3_stitch(ptr)
+
+            lib3.qf_enhance_flow_lock = _make_fl_passthrough()
+            lib3.qf_enhance_stitch_regions = _lib3_stitch
+
+            with (
+                mock.patch.object(refine_mod, "_is_cuda_tensor", side_effect=lambda v: isinstance(v, torch.Tensor)),
+                mock.patch.object(refine_mod, "_tensor_cuda_device_id", return_value=0),
+                mock.patch.object(refine_mod, "_has_cuda_device", return_value=True),
+                mock.patch.object(refine_mod, "_query_free_vram_bytes", return_value=24 * 1024**3),
+                mock.patch.object(refine_mod, "_run_euler_low_denoise", side_effect=lambda wm, lat, pc, nc, **kw: lat),
+            ):
+                with mock.patch.object(refine_mod, "_require_enhance_lib", return_value=lib1):
+                    (out1,) = ref_node.refine(vid, trk, wan_mp, wan_vae, pos_c, steps=2, denoise=0.30, identity_anchor=False)
+                self.assertIs(refine_mod._NATIVE_ENHANCE_DEV_FLAGS_CACHE.get(id(lib1)), False)
+                self.assertEqual(len(lib1_crop_calls), 2)
+                self.assertEqual(lib1_crop_calls[0][0] & ((1 << 8) | (1 << 9)), (1 << 8) | (1 << 9))
+                self.assertEqual(lib1_crop_calls[1][0] & ((1 << 8) | (1 << 9)), 0)
+                self.assertNotIn("device_id", lib1_crop_calls[1][1])
+                self.assertGreater(float((out1[:, 4:8, 4:8, :] - 0.20).abs().max()), 0.2)
+
+                # Different mock lib2 in same process must NOT inherit id(lib1) == False
+                with mock.patch.object(refine_mod, "_require_enhance_lib", return_value=lib2):
+                    (out2,) = ref_node.refine(vid, trk, wan_mp, wan_vae, pos_c, steps=2, denoise=0.30, identity_anchor=False)
+                self.assertIs(refine_mod._NATIVE_ENHANCE_DEV_FLAGS_CACHE.get(id(lib1)), False)
+                self.assertIs(refine_mod._NATIVE_ENHANCE_DEV_FLAGS_CACHE.get(id(lib2)), True)
+                self.assertEqual(len(lib2_crop_recs), 1)
+                self.assertEqual(lib2_crop_recs[0]["flags"] & ((1 << 8) | (1 << 9)), (1 << 8) | (1 << 9))
+                self.assertEqual(lib2_crop_recs[0]["opts"].get("device_id"), 0)
+                self.assertEqual(lib2_crop_recs[0]["src_frames"], vid.data_ptr())
+                self.assertEqual(len(lib2_fl_recs), 1)
+                self.assertEqual(lib2_fl_recs[0]["device_id"], 0)
+                self.assertEqual(lib2_fl_recs[0]["flags"] & ((1 << 2) | (1 << 3) | (1 << 4)), 0)
+                self.assertNotEqual(lib2_fl_recs[0]["flags"] & (1 << 5), 0)
+                self.assertEqual(lib2_fl_recs[0]["src_crops"], lib2_crop_recs[0]["out_crops"])
+                self.assertEqual(len(lib2_stitch_recs), 1)
+                self.assertEqual(lib2_stitch_recs[0]["flags"] & ((1 << 8) | (1 << 9) | (1 << 10)), (1 << 8) | (1 << 9) | (1 << 10))
+                self.assertEqual(lib2_stitch_recs[0]["opts"].get("device_id"), 0)
+                self.assertEqual(lib2_stitch_recs[0]["base_frames"], lib2_stitch_recs[0]["out_frames"])
+                self.assertGreater(float((out2[:, 4:8, 4:8, :] - 0.20).abs().max()), 0.2)
+
+                # Lib3 rejects Stitch dev flags -> retries Host stitch in-place back into tensor & caches False
+                with mock.patch.object(refine_mod, "_require_enhance_lib", return_value=lib3):
+                    (out3,) = ref_node.refine(vid, trk, wan_mp, wan_vae, pos_c, steps=2, denoise=0.30, identity_anchor=False)
+                self.assertIs(refine_mod._NATIVE_ENHANCE_DEV_FLAGS_CACHE.get(id(lib3)), False)
+                self.assertEqual(len(lib3_stitch_calls), 2)
+                self.assertEqual(lib3_stitch_calls[1][0] & ((1 << 8) | (1 << 9) | (1 << 10)), 0)
+                self.assertNotIn("device_id", lib3_stitch_calls[1][1])
+                self.assertGreater(float((out3[:, 4:8, 4:8, :] - 0.20).abs().max()), 0.2)
+
+                # 6 GB tight VRAM headroom forces Host staging even when lib2 supports dev flags
+                lib2_crop_recs.clear()
+                lib2_stitch_recs.clear()
+                with (
+                    mock.patch.object(refine_mod, "_query_free_vram_bytes", return_value=64 * 1024**2),
+                    mock.patch.object(refine_mod, "_require_enhance_lib", return_value=lib2),
+                ):
+                    ref_node.refine(vid, trk, wan_mp, wan_vae, pos_c, steps=2, denoise=0.30, identity_anchor=False)
+                self.assertEqual(lib2_crop_recs[-1]["flags"] & ((1 << 8) | (1 << 9)), 0)
+                self.assertEqual(lib2_stitch_recs[-1]["flags"] & ((1 << 8) | (1 << 9) | (1 << 10)), 0)
+
+                # Unrelated engine error must NOT be swallowed as unsupported-flag fallback
+                bad_lib = _make_fake_57_lib()
+                bad_lib.qf_last_error = lambda: b"QF:ENOMEM_UNEXPECTED: out of memory"
+                bad_lib.qf_enhance_crop_regions = lambda _ptr: 1
+                with mock.patch.object(refine_mod, "_require_enhance_lib", return_value=bad_lib):
+                    with self.assertRaises(RuntimeError) as err_ctx:
+                        ref_node.refine(vid, trk, wan_mp, wan_vae, pos_c, steps=2, denoise=0.30, identity_anchor=False)
+                self.assertIn("ENOMEM_UNEXPECTED", str(err_ctx.exception))
+
+            # 2) strip_refs=True pure-text cross_attn replacement & preservation on strip_refs=False / tagless neg
+            h3_vid_mp = _FakeModelPatcher(type("QFH3Model", (), {"_TAG": "H3", "weights_path": "minimax_h3_ref2v.safetensors"})())
+            dirty_pos_t = torch.full((1, 10, 8), -9.0, dtype=torch.float32)
+            dirty_neg_t = torch.full((1, 6, 8), -7.0, dtype=torch.float32)
+            clean_pos_t = torch.full((1, 4, 8), 3.0, dtype=torch.float32)
+            clean_neg_t = torch.full((1, 2, 8), 1.5, dtype=torch.float32)
+            orig_neg_tagless_t = torch.full((1, 3, 8), 0.25, dtype=torch.float32)
+            scene_ref = {"kind": "image", "latent": torch.ones(1, 24, 1, 4, 4)}
+            pos_vlm = [[dirty_pos_t, {
+                "minimax_refs": [scene_ref],
+                "minimax_token_tags": torch.ones(1, 10, dtype=torch.int64),
+                "custom_keep": "preserved",
+            }]]
+            neg_vlm = [[dirty_neg_t, {"minimax_token_tags": torch.ones(1, 6, dtype=torch.int64)}]]
+            neg_tagless = [[orig_neg_tagless_t, {}]]
+
+            p_s, n_s = refine_mod._adapt_minimax_h3_conds(
+                h3_vid_mp,
+                pos_vlm,
+                neg_vlm,
+                strip_refs=True,
+                clean_text_pos_override=[[clean_pos_t, {"pooled_output": torch.ones(1, 8)}]],
+                clean_text_neg_override=[[clean_neg_t, {}]],
+            )
+            self.assertTrue(torch.equal(p_s[0][0], clean_pos_t))
+            self.assertTrue(torch.equal(n_s[0][0], clean_neg_t))
+            self.assertEqual(p_s[0][1].get("custom_keep"), "preserved")
+            self.assertNotIn("minimax_refs", p_s[0][1])
+            self.assertNotIn("minimax_token_tags", p_s[0][1])
+
+            p_tl, n_tl = refine_mod._adapt_minimax_h3_conds(
+                h3_vid_mp,
+                pos_vlm,
+                neg_tagless,
+                strip_refs=True,
+                clean_text_pos_override=[[clean_pos_t, {}]],
+                clean_text_neg_override=[[clean_neg_t, {}]],
+            )
+            self.assertTrue(torch.equal(p_tl[0][0], clean_pos_t))
+            self.assertIs(n_tl[0][0], orig_neg_tagless_t)
+
+            p_keep, n_keep = refine_mod._adapt_minimax_h3_conds(
+                h3_vid_mp,
+                pos_vlm,
+                neg_vlm,
+                strip_refs=False,
+                clean_text_pos_override=[[clean_pos_t, {}]],
+                clean_text_neg_override=[[clean_neg_t, {}]],
+            )
+            self.assertIs(p_keep[0][0], dirty_pos_t)
+            self.assertIs(n_keep[0][0], dirty_neg_t)
+
+            # End-to-end refine() lazy clean-text CLIP encode runs ONCE & replaces VLM tokens when strip_refs=True
+            clean_clip_calls = []
+
+            class _FakeCleanTextClip:
+                def tokenize(self, text, minimax_ref_items=None):
+                    clean_clip_calls.append((text, minimax_ref_items is not None))
+                    return {"text": text}
+
+                def encode_from_tokens_scheduled(self, toks):
+                    t = clean_pos_t if toks["text"] else clean_neg_t
+                    return [[t, {}]]
+
+            seen_conds = []
+            h3_vae = SimpleNamespace(
+                downscale_index_formula=(4, 16, 16),
+                encode=lambda x: torch.ones((1, 24, max(1, 1 + (int(x.shape[0]) - 1) // 4), max(1, int(x.shape[1]) // 16), max(1, int(x.shape[2]) // 16)), dtype=torch.float32),
+                decode=lambda z: torch.full((5, int(z.shape[3]) * 16, int(z.shape[4]) * 16, 3), 0.5, dtype=torch.float32),
+            )
+            unmatched_ref = torch.full((1, 64, 64, 3), 0.1, dtype=torch.float32)
+            fake_id_res = {"matches": {(0, 0): {"matched_external": False, "single_ref_reuse": False, "anchor_crop": None, "bank_id": None}}, "stats": {"num_banks": 1}}
+            h3_lib = _make_fake_57_lib()
+            with (
+                mock.patch.object(refine_mod, "_require_enhance_lib", return_value=h3_lib),
+                mock.patch.object(face_id_mod, "match_tracks_to_references", return_value=fake_id_res),
+                mock.patch.object(
+                    refine_mod,
+                    "_run_euler_low_denoise",
+                    side_effect=lambda wm, lat, pc, nc, **kw: (seen_conds.append((pc[0][0], nc[0][0])) or lat),
+                ),
+            ):
+                ref_node.refine(
+                    vid, trk, h3_vid_mp, h3_vae, pos_vlm, negative=neg_vlm,
+                    ref_images=unmatched_ref, clip=_FakeCleanTextClip(), steps=2, denoise=0.30, cfg=2.5,
+                )
+            self.assertEqual(len(clean_clip_calls), 2)
+            self.assertTrue(all(not has_ref for _txt, has_ref in clean_clip_calls))
+            self.assertEqual(len(seen_conds), 1)
+            self.assertTrue(torch.equal(seen_conds[0][0], clean_pos_t))
+            self.assertTrue(torch.equal(seen_conds[0][1], clean_neg_t))
+
+            # 3) span_rects tail padding to pad_n and _build_repaint_latent_mask(..., target_frames=pad_n)
+            orig_build_mask = refine_mod._build_repaint_latent_mask
+            mask_calls = []
+
+            def _spy_build_mask(rects_norm, lat_h, lat_w, target_frames=1):
+                mask_calls.append({
+                    "rects": np.asarray(rects_norm, dtype=np.float32).tolist(),
+                    "target_frames": int(target_frames),
+                })
+                return orig_build_mask(rects_norm, lat_h, lat_w, target_frames=target_frames)
+
+            h3_adapter = refine_mod.MiniMaxH3RefineAdapter()
+            wi_pad = {
+                "order_key": (0, 0, 0),
+                "seg_idx": 0,
+                "t_idx": 0,
+                "seg_src": np.full((2, 96, 128, 3), 0.3, dtype=np.float32),
+                "span": (0, 2),
+                "span_boxes": np.tile(np.array([[16.0, 12.0, 24.0, 24.0]], np.float32), (2, 1)),
+                "span_rects": np.array([[0.10, 0.10, 0.20, 0.20], [0.40, 0.40, 0.30, 0.30]], np.float32),
+                "t_weights": np.ones(2, dtype=np.float32),
+                "t_rolls": None,
+                "alpha_arr": np.ones(2, dtype=np.float32),
+                "span_canvas_h": 512,
+                "span_canvas_w": 512,
+                "span_max_face_px": 24.0,
+                "refine_mode": "redraw",
+                "eff_mode": "redraw",
+                "eff_steps": 4,
+                "matched_anchor": None,
+                "anchor_ndim": None,
+                "single_ref_reuse": False,
+                "vlm_cond_override": None,
+                "strip_refs": False,
+                "replace_refs": False,
+                "span_seed": 7,
+                "span_kpts": None,
+                "use_p85": False,
+            }
+            with (
+                mock.patch.object(refine_mod, "_build_repaint_latent_mask", side_effect=_spy_build_mask),
+                mock.patch.object(refine_mod, "_run_euler_low_denoise", side_effect=lambda wm, lat, pc, nc, **kw: lat),
+            ):
+                res_pad = refine_mod._execute_span_inference(
+                    work_item=wi_pad,
+                    work_model=h3_vid_mp,
+                    vae=h3_vae,
+                    adapter=h3_adapter,
+                    positive=pos_c,
+                    negative=pos_c,
+                    native=h3_lib,
+                    use_v2_native=False,
+                    steps_i=4,
+                    denoise_f=0.60,
+                    cfg_f=1.0,
+                    adaptive_denoise=False,
+                    deshine_f=0.0,
+                    r_s_vae=16,
+                    chunk_i=260,
+                    overlap_i=9,
+                    chunk_spec=(17, 5, 5),
+                    free_vram_bytes=24 * 1024**3,
+                    flow_lock_env="off",
+                    exec_device_id=0,
+                )
+            self.assertEqual(len(mask_calls), 1)
+            self.assertEqual(mask_calls[0]["target_frames"], 5)
+            self.assertEqual(len(mask_calls[0]["rects"]), 5)
+            for idx_tail in range(2, 5):
+                self.assertAlmostEqual(mask_calls[0]["rects"][idx_tail][0], 0.40, places=4)
+            self.assertEqual(tuple(res_pad["blended_np"].shape[:3]), (2, 512, 512))
+
+            # 4) Pre-stitch diagnostic dump hook: 0 disk writes when unset, valid PNG when env is set
+            with tempfile.TemporaryDirectory() as tmp_dump:
+                with mock.patch.dict(os.environ, {"QF_FACE_REFINE_DUMP_PRE_STITCH_DIR": ""}):
+                    refine_mod._maybe_dump_pre_stitch_frame(np.zeros((2, 32, 32, 3), np.float32), wi_pad)
+                self.assertEqual(os.listdir(tmp_dump), [])
+                with mock.patch.dict(os.environ, {"QF_FACE_REFINE_DUMP_PRE_STITCH_DIR": tmp_dump}):
+                    probe_crop = np.full((2, 32, 48, 3), 0.5, dtype=np.float32)
+                    refine_mod._maybe_dump_pre_stitch_frame(probe_crop, wi_pad)
+                files = os.listdir(tmp_dump)
+                self.assertEqual(len(files), 1)
+                self.assertTrue(files[0].endswith(".png"))
+                from PIL import Image  # noqa: PLC0415
+
+                with Image.open(os.path.join(tmp_dump, files[0])) as img_d:
+                    self.assertEqual(img_d.size, (48, 32))
+        finally:
+            refine_mod._NATIVE_ENHANCE_DEV_FLAGS_CACHE.clear()
+
+    def test_enhance_capi_known_masks_match_flag_bits(self):
+        """ABI parity: QF_ENHANCE_*_FLAGS_KNOWN_MASK must equal the OR of every defined flag bit."""
+        import qf_capi as capi  # noqa: PLC0415
+        import qf_engine as eng  # noqa: PLC0415
+
+        plan_or = capi.QF_ENHANCE_PLAN_FLAG_ALIGN_ROLL | capi.QF_ENHANCE_PLAN_FLAG_V2_TRACKER
+        self.assertEqual(capi.QF_ENHANCE_PLAN_FLAGS_KNOWN_MASK, 0x03)
+        self.assertEqual(capi.QF_ENHANCE_PLAN_FLAGS_KNOWN_MASK, plan_or)
+
+        crop_or = (
+            capi.QF_ENHANCE_CROP_FLAG_HQ_RESAMPLE
+            | capi.QF_ENHANCE_CROP_FLAG_SRC_IS_DEV
+            | capi.QF_ENHANCE_CROP_FLAG_OUT_IS_DEV
+            | capi.QF_ENHANCE_CROP_FLAG_FORCE_HOST
+        )
+        self.assertEqual(capi.QF_ENHANCE_CROP_FLAGS_KNOWN_MASK, 0x0701)
+        self.assertEqual(capi.QF_ENHANCE_CROP_FLAGS_KNOWN_MASK, crop_or)
+
+        stitch_or = (
+            capi.QF_ENHANCE_STITCH_FLAG_ELLIPSE_MASK
+            | capi.QF_ENHANCE_STITCH_FLAG_FULL_CROP_MASK
+            | capi.QF_ENHANCE_STITCH_FLAG_ENABLE_DESHINE
+            | capi.QF_ENHANCE_STITCH_FLAG_HQ_RESAMPLE
+            | capi.QF_ENHANCE_STITCH_FLAG_OKLAB_COLOR_MATCH
+            | capi.QF_ENHANCE_STITCH_FLAG_CANVAS_FEATHER_CORE
+            | capi.QF_ENHANCE_STITCH_FLAG_ANATOMICAL_5PT_MASK
+            | capi.QF_ENHANCE_STITCH_FLAG_BASE_IS_DEV
+            | capi.QF_ENHANCE_STITCH_FLAG_REFINED_IS_DEV
+            | capi.QF_ENHANCE_STITCH_FLAG_CROPS_IS_DEV
+            | capi.QF_ENHANCE_STITCH_FLAG_OUT_IS_DEV
+            | capi.QF_ENHANCE_STITCH_FLAG_FORCE_HOST
+        )
+        self.assertEqual(capi.QF_ENHANCE_STITCH_FLAGS_KNOWN_MASK, 0x0F7F)
+        self.assertEqual(capi.QF_ENHANCE_STITCH_FLAGS_KNOWN_MASK, stitch_or)
+        self.assertEqual(eng.QF_ENHANCE_STITCH_FLAGS_KNOWN_MASK, 0x0F7F)
+
+        flow_or = (
+            capi.QF_ENHANCE_FLOW_LOCK_FLAG_FORCE_HOST
+            | capi.QF_ENHANCE_FLOW_LOCK_FLAG_FB_CONSISTENCY
+            | capi.QF_ENHANCE_FLOW_LOCK_FLAG_SRC_IS_HOST
+            | capi.QF_ENHANCE_FLOW_LOCK_FLAG_REFINED_IS_HOST
+            | capi.QF_ENHANCE_FLOW_LOCK_FLAG_OUT_IS_HOST
+            | capi.QF_ENHANCE_FLOW_LOCK_FLAG_WEIGHTS_IS_HOST
+        )
+        self.assertEqual(capi.QF_ENHANCE_FLOW_LOCK_FLAGS_KNOWN_MASK, 0x3F)
+        self.assertEqual(capi.QF_ENHANCE_FLOW_LOCK_FLAGS_KNOWN_MASK, flow_or)
+
+    def test_multigpu_entitlement_gate_and_qfe_missing_fail_closed(self):
+        capi = refine_mod._import_qf_capi_fallback()
+        node = refine_mod.QuantFuncRegionRefine()
+        vid = torch.full((2, 256, 512, 3), 0.4, dtype=torch.float32)
+        trk2 = _make_sample_track(num_frames=2, src_w=512, src_h=256, num_tracks=2)
+        pos = [[torch.zeros(1, 2, 4), {}]]
+        wan_vae = SimpleNamespace(
+            downscale_index_formula=(4, 8, 8),
+            encode=lambda x: torch.ones((1, 16, 1, int(x.shape[1]) // 8, int(x.shape[2]) // 8), dtype=torch.float32),
+            decode=lambda z: torch.full((2, int(z.shape[3]) * 8, int(z.shape[4]) * 8, 3), 0.5, dtype=torch.float32),
+        )
+
+        # 1. Real multi-GPU (>=2 tracks) checks qf_auth_configure + qf_upscale_plan_tiles even when qfe_mod is None
+        fake_lib = _make_fake_57_lib()
+        fake_lib._qf_engine_version = (0, 0, 28)
+        mp_2gpu = _FakeModelPatcher(type("QFWanModel", (), {
+            "_TAG": "WAN", "_qf": SimpleNamespace(lib=fake_lib), "parallel_devices": [0, 1], "parallel_strategy": "ulysses_sp",
+        })())
+        with (
+            mock.patch.object(refine_mod, "_require_enhance_lib", return_value=fake_lib),
+            mock.patch.object(refine_mod, "_import_multigpu_modules", return_value=(multigpu_mod, None)),
+            mock.patch.object(multigpu_mod, "refuse_heterogeneous_devices", return_value=None),
+            mock.patch.object(refine_mod, "_run_euler_low_denoise", side_effect=lambda wm, lat, pc, nc, **kw: lat),
+        ):
+            node.refine(vid, trk2, mp_2gpu, wan_vae, pos, steps=2, denoise=0.35, identity_anchor=False, adaptive_denoise=False)
+        self.assertGreaterEqual(len(fake_lib._state["auth_configure_calls"]), 1)
+        self.assertEqual(len(fake_lib._state["upscale_plan_calls"]), 1)
+        self.assertEqual(fake_lib._state["upscale_plan_calls"][0]["world_size"], 2)
+        self.assertTrue(fake_lib._state["upscale_plan_calls"][0]["flags"] & capi.QF_UPSCALE_TILE_FLAG_ENABLE_RANK_SHARD)
+
+        # 2. QF_ERR_AUTH on multi-GPU probe emits PromptServer guidance and raises fail-closed RuntimeError
+        guidance = (
+            "[QF_GUIDANCE:SUBSCRIPTION_REQUIRED] Multi-GPU requires active subscription "
+            "(pricing: https://www.quantfunc.com/#pricing | account: https://www.quantfunc.com/account)"
+        ).encode("utf-8")
+        fake_lib.qf_upscale_plan_tiles = lambda _p: capi.QF_ERR_AUTH
+        fake_lib.qf_last_error = lambda: guidance
+        emitted = []
+        srv_mod = types.SimpleNamespace(
+            PromptServer=types.SimpleNamespace(
+                instance=types.SimpleNamespace(send_sync=lambda ev, data: emitted.append((ev, data)))
+            )
+        )
+        with (
+            mock.patch.dict(sys.modules, {"server": srv_mod}),
+            mock.patch.object(refine_mod, "_require_enhance_lib", return_value=fake_lib),
+            mock.patch.object(refine_mod, "_import_multigpu_modules", return_value=(multigpu_mod, None)),
+            mock.patch.object(multigpu_mod, "refuse_heterogeneous_devices", return_value=None),
+            mock.patch.object(refine_mod, "_run_euler_low_denoise", side_effect=AssertionError("must abort before denoise")),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                node.refine(vid, trk2, mp_2gpu, wan_vae, pos, steps=2, denoise=0.35, identity_anchor=False, adaptive_denoise=False)
+        self.assertTrue(str(ctx.exception).startswith("[QF_GUIDANCE:SUBSCRIPTION_REQUIRED]"), ctx.exception)
+        self.assertEqual(len(emitted), 1)
+        self.assertEqual(emitted[0][0], "quantfunc.auth_guidance")
+        self.assertEqual(emitted[0][1]["error_code"], "SUBSCRIPTION_REQUIRED")
+
+        # 3. Real ctypes.CDLL lacking qf_upscale_plan_tiles fails closed even when qfe_mod is None
+        class _DummyCDLL(ctypes.CDLL):
+            def __init__(self):
+                pass
+
+            def __getattr__(self, name):
+                raise AttributeError(name)
+
+            def qf_auth_configure(self, _cfg):
+                return capi.QF_OK
+
+        with self.assertRaisesRegex(RuntimeError, "qf_upscale_plan_tiles"):
+            refine_mod._enforce_multigpu_entitlement_direct(_DummyCDLL(), 2, device_id=0)
+
+        # 4. DEFECT 2 regression: explicit work_model.model._qf._api_key (and qfk: ref) overrides empty S2 config.json
+        #    on BOTH qfe_mod=real_qfe and qfe_mod=None direct paths, using the shared qf_api_key instance.
+        _, real_qfe = refine_mod._import_multigpu_modules()
+        ak_mod = refine_mod._sibling_import("qf_api_key")
+        self.assertIsNotNone(ak_mod)
+        if real_qfe is not None and getattr(real_qfe, "_qf_api_key", None) is not None:
+            self.assertIs(real_qfe._qf_api_key, ak_mod)
+        explicit_key = "qf_" + ("ab" * 32)
+        qfk_ref = ak_mod.remember(explicit_key)
+        with tempfile.TemporaryDirectory() as tmp_cfg:
+            empty_cfg = os.path.join(tmp_cfg, "config.json")
+            with open(empty_cfg, "w", encoding="utf-8") as fh:
+                json.dump({"api_key": "", "server_url": "https://service.quantfunc.com"}, fh)
+            env_empty = {
+                "QUANTFUNC_API_KEY": "",
+                "QF_NATIVE_KEYFILE": empty_cfg,
+                "QF_CACHE_DIR": os.path.join(tmp_cfg, "cache"),
+            }
+            if real_qfe is not None:
+                env_empty[real_qfe._ENV_KEYFILE_OVERRIDE] = empty_cfg
+
+            for qfe_candidate, key_val in (
+                (None, explicit_key),
+                (None, qfk_ref),
+                (real_qfe, explicit_key),
+                (real_qfe, qfk_ref),
+            ):
+                if qfe_candidate is None and key_val == explicit_key:
+                    pass
+                lib_k = _make_fake_57_lib()
+                lib_k._qf_engine_version = (0, 0, 28)
+                mp_keyed = _FakeModelPatcher(type("QFWanModel", (), {
+                    "_TAG": "WAN",
+                    "_qf": SimpleNamespace(lib=lib_k, _api_key=key_val),
+                    "parallel_devices": [0, 1],
+                    "parallel_strategy": "ulysses_sp",
+                })())
+                with (
+                    mock.patch.dict(os.environ, env_empty),
+                    mock.patch.object(refine_mod, "_require_enhance_lib", return_value=lib_k),
+                    mock.patch.object(refine_mod, "_import_multigpu_modules", return_value=(multigpu_mod, qfe_candidate)),
+                    mock.patch.object(multigpu_mod, "refuse_heterogeneous_devices", return_value=None),
+                    mock.patch.object(refine_mod, "_run_euler_low_denoise", side_effect=lambda wm, lat, pc, nc, **kw: lat),
+                ):
+                    node.refine(vid, trk2, mp_keyed, wan_vae, pos, steps=2, denoise=0.35, identity_anchor=False, adaptive_denoise=False)
+                self.assertEqual(lib_k._state["auth_configure_calls"][-1]["api_key"], explicit_key)
+
+
+class TestTrack5Mutations(unittest.TestCase):
+    """Independent mutation arms M4..M7, M9..M13 catching v0.0.28 regressions."""
+
+    def _run_mutated_refine(self, mutator, test_cls, method_name):
+        TestMutations._run_mutated_refine(self, mutator, test_cls, method_name)
+
+    def _run_mutated_detect(self, mutator, test_cls, method_name):
+        TestMutations._run_mutated_detect(self, mutator, test_cls, method_name)
+
+    def _run_mutated_face_id(self, mutator, test_cls, method_name):
+        TestMutations._run_mutated_face_id(self, mutator, test_cls, method_name)
+
+    # M4
+    def test_m4_small_face_kpts_gate_caught(self):
+        def mut(src):
+            target = "KPTS_MIN_EYE_PX = 2.0"
+            self.assertIn(target, src)
+            return src.replace(target, "KPTS_MIN_EYE_PX = 6.0", 1)
+
+        self._run_mutated_detect(mut, TestTrack5V2, "test_small_face_kpts_retained_roll_disabled")
+
+    # M5
+    def test_m5_face_id_ambiguity_and_same_img_merge_caught(self):
+        def mut_amb(src):
+            target = "if p_cnt >= 2 and (best_s - second_s) < pol.ambiguity_margin:\n                    continue"
+            self.assertIn(target, src)
+            return src.replace(target, "if False:\n                    continue", 1)
+
+        def mut_merge(src):
+            target = "same_img_conflict = True\n                            break"
+            self.assertIn(target, src)
+            return src.replace(target, "same_img_conflict = False\n                            break", 1)
+
+        self._run_mutated_face_id(mut_amb, TestTrack5V2, "test_multichar_5layer_matching_all_branches")
+        self._run_mutated_face_id(mut_merge, TestTrack5V2, "test_multichar_5layer_matching_all_branches")
+
+    # M6
+    def test_m6_ref2va_append_or_neg_tag_mismatch_caught(self):
+        def mut_append(src):
+            target = 'meta["minimax_refs"] = [dict(ref_one)]'
+            self.assertIn(target, src)
+            return src.replace(target, 'meta["minimax_refs"] = list(meta.get("minimax_refs") or []) + [dict(ref_one)]', 1)
+
+        def mut_neg_tags(src):
+            target = '            vlm_neg = _encode_one("")'
+            self.assertIn(target, src)
+            return src.replace(target, '            vlm_neg = [[torch.ones((1, 1, 8), dtype=torch.float32), {"minimax_token_tags": torch.ones((1, 8), dtype=torch.int64)}]]', 1)
+
+        self._run_mutated_refine(mut_append, TestTrack5V2, "test_ref2va_1to1_video_image2d_and_cfg_tvr_alignment")
+        self._run_mutated_refine(mut_neg_tags, TestTrack5V2, "test_ref2va_1to1_video_image2d_and_cfg_tvr_alignment")
+
+    # M7
+    def test_m7_sigma_inflation_or_48_79_canvas_bloat_caught(self):
+        def mut_sigma(src):
+            target = "eff_d = max(pol.refine_sigma_lo, min(pol.refine_sigma_hi, d))"
+            self.assertIn(target, src)
+            return src.replace(target, "eff_d = min(0.60, (3.0 * d) / (1.0 + 2.0 * d))", 1)
+
+        def mut_canvas(src):
+            target = "    if span_max_face_px < 80.0:\n        return min(base, min_canvas), span_max_face_px"
+            self.assertIn(target, src)
+            return src.replace(target, "    if span_max_face_px < 80.0:\n        return max(base, 512), span_max_face_px", 1)
+
+        self._run_mutated_refine(mut_sigma, TestTrack5V2, "test_sigma_linear_canvas_preserve_and_ksampler_repaint")
+        self._run_mutated_refine(mut_canvas, TestTrack5V2, "test_sigma_linear_canvas_preserve_and_ksampler_repaint")
+
+    # M9
+    def test_m9_seed_rank_dependence_or_missing_hetero_sm_caught(self):
+        def mut_seed(src):
+            target = "seed=span_seed,"
+            self.assertIn(target, src)
+            return src.replace(target, "seed=(span_seed + exec_device_id),", 1)
+
+        def mut_hetero(src):
+            target = "        if len(eff_devices) >= 2 and qfm_mod is not None:\n            qfm_mod.refuse_heterogeneous_devices(eff_devices)"
+            self.assertIn(target, src)
+            return src.replace(target, "        if False:\n            pass", 1)
+
+        self._run_mutated_refine(mut_seed, TestTrack5V2, "test_multigpu_layer_a_cross_adapter_lpt_and_parity")
+        self._run_mutated_refine(mut_hetero, TestTrack5V2, "test_multigpu_hetero_sm_pool_mismatch_cancel_drain_and_oom_fallback")
+
+    # M10
+    def test_m10_missing_stream_sync_before_free_caught(self):
+        def mut_sync(src):
+            target = "_drain_rank_streams(eff_devices, native, torch_mod=torch)"
+            self.assertIn(target, src)
+            return src.replace(target, "pass")
+
+        self._run_mutated_refine(mut_sync, TestTrack5V2, "test_multigpu_hetero_sm_pool_mismatch_cancel_drain_and_oom_fallback")
+
+    # M11
+    def test_m11_zoom_alpha_split_and_pre_span_out_caught(self):
+        def mut_nosplit(src):
+            target = "if p_period <= 1 or span_len < 2 * p_period + p_init:"
+            self.assertIn(target, src)
+            return src.replace(target, "if True:", 1)
+
+        def mut_raw_bg(src):
+            target = "full_buf[prev_s + prev_ov_s : prev_s + prev_ov_s + prev_ov_l] = pre_span_out"
+            self.assertIn(target, src)
+            return src.replace(target, "pass", 1)
+
+        def mut_nocos(src):
+            target = "w_cos = 0.5 * (1.0 - math.cos(math.pi * float(idx_ov + 1) / float(prev_ov_l + 1)))"
+            self.assertIn(target, src)
+            return src.replace(target, "w_cos = 1.0", 1)
+
+        self._run_mutated_refine(mut_nosplit, TestTrack5V2, "test_zoom_alpha_native_period_pinit_overlap_and_short_span")
+        self._run_mutated_refine(mut_raw_bg, TestTrack5V2, "test_zoom_alpha_native_period_pinit_overlap_and_short_span")
+        self._run_mutated_refine(mut_nocos, TestTrack5V2, "test_zoom_alpha_native_period_pinit_overlap_and_short_span")
+
+    # M12
+    def test_m12_fl2va_config_path_or_missing_toks_caught(self):
+        def mut_cfgpath(src):
+            target = (
+                'for attr in ("weights_path", "ckpt_path", "model_path", "ckpt_name", "_qf_weights_name", "_h3_variant", "h3_mode"):\n'
+                '            for target_obj in (owner, mc):\n'
+                '                if target_obj is None:\n'
+                '                    continue\n'
+                '                val = _safe_getattr(target_obj, attr, None)\n'
+                '                if isinstance(val, str) and val.strip():\n'
+                '                    weight_strs.append(os.path.basename(val.strip()).lower())'
+            )
+            self.assertIn(target, src)
+            return src.replace(
+                target,
+                'for attr in ("config_path", "bundle_dir", "weights_path", "ckpt_path", "model_path", "ckpt_name"):\n'
+                '            for target_obj in (owner, mc):\n'
+                '                if target_obj is None:\n'
+                '                    continue\n'
+                '                val = _safe_getattr(target_obj, attr, None)\n'
+                '                if isinstance(val, str) and val.strip():\n'
+                '                    weight_strs.append(val.strip().lower())',
+                1,
+            )
+
+        def mut_drop_fl(src):
+            target = "_FL_TOKS ="
+            self.assertIn(target, src)
+            return src.replace('_FL_TOKS = ("fl2va", "fl2av", "fl2v_")', "_FL_TOKS = ()", 1)
+
+        self._run_mutated_refine(mut_cfgpath, TestTrack5V2, "test_fl2va_trunk_detection_no_false_positive_on_ref2va_config")
+        self._run_mutated_refine(mut_drop_fl, TestTrack5V2, "test_fl2va_trunk_detection_no_false_positive_on_ref2va_config")
+
+    # M13
+    def test_m13_sahi_uncapped_batch_oom_caught(self):
+        def mut_uncap(src):
+            target = "cap_raw = max(1, int(_GPU_PREP_MAX_UPLOAD_BYTES) // raw_bytes)"
+            self.assertIn(target, src)
+            return src.replace(target, "cap_raw = 9999", 1).replace("cap_prep = max(1, int(_GPU_PREP_MAX_UPLOAD_BYTES) // prep_bytes)", "cap_prep = 9999", 1)
+
+        self._run_mutated_detect(mut_uncap, TestTrack5V2, "test_sahi_zero_regression_and_streaming_96mb_cap")
+
+    def test_onnx_protobuf_scanner_fail_closed_and_field_precision(self):
+        def _varint(n):
+            out = bytearray()
+            while True:
+                b = n & 0x7F
+                n >>= 7
+                if n:
+                    out.append(b | 0x80)
+                else:
+                    out.append(b)
+                    return bytes(out)
+
+        def _ld(fnum, payload):
+            return _varint((fnum << 3) | 2) + _varint(len(payload)) + payload
+
+        ext_tensor = bytes([14 << 3 | 0, 1])  # TensorProto.data_location = 1 (EXTERNAL)
+
+        # 1. Fail-closed on truncated varints, field num 0, OOB length, invalid wire type
+        for bad_pb in (b"\x80", b"\x00", _ld(7, b"\x02\xff"), b"\x0f", b"\x0b\x00\x00"):
+            self.assertTrue(face_id_mod._onnx_bytes_have_external_data(bad_pb), bad_pb.hex())
+
+        # 2. AttributeProto.t (5), AttributeProto.g (6), AttributeProto.graphs (11), GraphProto.sparse_initializer (15)
+        attr_t = _ld(5, ext_tensor)
+        blob_t = _ld(7, _ld(1, _ld(5, attr_t)))
+        self.assertTrue(face_id_mod._onnx_bytes_have_external_data(blob_t))
+
+        sub_graph = _ld(5, ext_tensor)
+        attr_g = _ld(6, sub_graph)
+        blob_g = _ld(7, _ld(1, _ld(5, attr_g)))
+        self.assertTrue(face_id_mod._onnx_bytes_have_external_data(blob_g))
+
+        attr_graphs = _ld(11, sub_graph)
+        blob_graphs = _ld(7, _ld(1, _ld(5, attr_graphs)))
+        self.assertTrue(face_id_mod._onnx_bytes_have_external_data(blob_graphs))
+
+        sparse_init = _ld(15, _ld(1, ext_tensor))
+        blob_sparse = _ld(7, sparse_init)
+        self.assertTrue(face_id_mod._onnx_bytes_have_external_data(blob_sparse))
+
+        # 3. AttributeProto.strings (field 9) carrying raw bytes b"\x70\x01" must NOT trigger false positive
+        benign_str_attr = _ld(9, b"\x70\x01benign")
+        benign_blob = _ld(7, _ld(1, _ld(5, benign_str_attr)))
+        self.assertFalse(face_id_mod._onnx_bytes_have_external_data(benign_blob))
+
+    def test_rank_pinned_engine_view_session_end_and_lazy_xfm(self):
+        calls = []
+
+        class _StubLib:
+            def qf_xfm_session_end(self, *args):
+                calls.append(args)
+                if len(args) != 1:
+                    raise TypeError(f"expected single arg sess_ptr, got {len(args)}")
+                return 0
+
+        class _LazyBase:
+            def __init__(self):
+                self.lib = None
+                self.xfm = None
+                self.current_session = None
+
+            def ensure(self):
+                self.lib = _StubLib()
+                self.xfm = 0xCAFE
+                return self
+
+            def set_loras(self, loras):
+                calls.append(("set_loras", len(loras)))
+
+        base_lazy = _LazyBase()
+        view = refine_mod._RankPinnedEngineView(base_lazy, rank=1, device_id=1)
+        # Dynamic xfm/lib read before and after ensure()
+        self.assertIsNone(view.xfm)
+        self.assertIsNone(view.lib)
+        view.ensure()
+        self.assertEqual(view.xfm, 0xCAFE)
+        self.assertIsInstance(view.lib, _StubLib)
+
+        # No open session -> (False, True)
+        self.assertEqual(view.end_session_if_open(), (False, True))
+
+        # Open session -> strictly single-arg qf_xfm_session_end(sess), returning (True, True) & clearing
+        view.current_session = 0xBEEF
+        self.assertEqual(view.end_session_if_open(), (True, True))
+        self.assertEqual(calls[-1], (0xBEEF,))
+        self.assertIsNone(view.current_session)
+
+        # Non-zero status keeps current_session intact and returns (True, False)
+        base_lazy.lib.qf_xfm_session_end = lambda sess: 5
+        view.current_session = 0xDEAD
+        self.assertEqual(view.end_session_if_open(), (True, False))
+        self.assertEqual(view.current_session, 0xDEAD)
+
+    # M14
+    def test_m14_sahi_frame_filter_caught(self):
+        def mut_skip_frame_filter(src):
+            target = "sahi_indices = _filter_sahi_sample_indices(dets, sample_indices, min_px_i, sahi_mode)"
+            self.assertIn(target, src)
+            return src.replace(target, "sahi_indices = list(sample_indices)", 1)
+
+        self._run_mutated_detect(
+            mut_skip_frame_filter,
+            TestTrack5V2,
+            "test_sahi_auto_skips_primary_face_frames_but_always_and_low_min_px_scan_all",
+        )
+
+    # M15
+    def test_m15_turnaround_subview_filter_caught(self):
+        def mut_keep_subviews(src):
+            target = "valid_items = [(a, it) for a, it in valid_items if a >= area_floor]"
+            self.assertIn(target, src)
+            return src.replace(target, "valid_items = list(valid_items)", 1)
+
+        self._run_mutated_face_id(
+            mut_keep_subviews,
+            TestTrack5V2,
+            "test_turnaround_sheet_filters_small_subviews_and_preserves_group_photo",
+        )
+
+    # M16
+    def test_m16_explicit_redraw_and_sahi_tile_fill_caught(self):
+        def mut_redraw_skip(src):
+            target = 'explicit_redraw = (str(refine_mode) == "redraw")'
+            self.assertIn(target, src)
+            return src.replace(target, "explicit_redraw = False", 1)
+
+        def mut_sahi_fill(src):
+            target = "if is_subtile and (bw >= pol.sahi_max_tile_fill * tw or bh >= pol.sahi_max_tile_fill * th):"
+            self.assertIn(target, src)
+            return src.replace(target, "if False:", 1)
+
+        self._run_mutated_refine(
+            mut_redraw_skip,
+            TestTrack5V2,
+            "test_explicit_redraw_never_skipped_under_adaptive_denoise_while_auto_still_skips",
+        )
+        self._run_mutated_detect(
+            mut_sahi_fill,
+            TestTrack5V2,
+            "test_face_detect_rejects_extreme_aspect_and_sahi_tile_filling_hallucinations",
+        )
+
+    # M26
+    def test_m26_strip_refs_clean_text_override_caught(self):
+        def mut_skip_clean_text_override(src):
+            target = (
+                "        if pos_had_tags and clean_text_pos_override:\n"
+                "            pos = _replace_cond_cross_attn(pos, clean_text_pos_override)"
+            )
+            self.assertIn(target, src)
+            return src.replace(
+                target,
+                "        if False and clean_text_pos_override:\n"
+                "            pos = _replace_cond_cross_attn(pos, clean_text_pos_override)",
+                1,
+            )
+
+        self._run_mutated_refine(
+            mut_skip_clean_text_override,
+            TestTrack5V2,
+            "test_v028_perf_and_guards",
+        )
+
+    # M27
+    def test_m27_multigpu_entitlement_gate_caught(self):
+        def mut_skip_gate(src):
+            target = "if world >= 2 and len(work_items) >= 1 and not rank0_shortcircuit:"
+            self.assertIn(target, src)
+            return src.replace(target, "if False:", 1)
+
+        self._run_mutated_refine(
+            mut_skip_gate,
+            TestTrack5V2,
+            "test_multigpu_entitlement_gate_and_qfe_missing_fail_closed",
         )
 
 

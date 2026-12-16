@@ -6,9 +6,30 @@ public security process. This document explains how to report a vulnerability an
 to expect in return.
 
 > **Companion document:** [`docs/NETWORK.md`](docs/NETWORK.md) enumerates the exact
-> offline-first network policy (100% offline for official `INT8 ConvRot`, `A8W4 ConvRot`,
-> and `NVFP4` models; one-time metadata download cached locally on first load of QuantFunc
-> INT4 models; zero telemetry or heartbeats).
+> offline-first network policy (100% offline with zero checks, zero API key, and
+> zero hostname collection for single-GPU official `INT8 ConvRot`, `A8W4 ConvRot`,
+> `NVFP4`, dense `BF16/FP16`, community-standard / legacy free 4-bit, and strictly
+> non-commercial models; automatic 7-day keyless GPU trial and periodic online
+> subscription renewal across Plan A weighted GPU seats for `QuantFunc Pro 4-bit`
+> and Multi-GPU parallel inference; ephemeral `QF_LICENSE_MODE=cloud_lease` support;
+> zero background startup downloads and zero telemetry).
+
+## Privacy & Device Identification (`machine_name`)
+
+- **Zero Collection on Single-GPU Free / Community Inference:** Running official weights,
+  community-standard 4-bit weights, or strictly non-commercial models on a single GPU
+  makes **zero network requests** and never collects or transmits hostnames, device IDs,
+  or usage data.
+- **Transparent Hostname Reporting (`machine_name`) on Authenticated Flows Only:** When
+  activating a trial, binding a device, or renewing a subscription for **`QuantFunc Pro 4-bit`**
+  or **Multi-GPU parallel inference** (`QuantFuncMultiGPUConfig` / `world_size > 1`), the
+  engine may include your OS hostname (`machine_name`, control-character sanitized and
+  truncated to `<= 128` UTF-8 bytes) strictly so the [Account Portal](https://www.quantfunc.com/account)
+  and seat-limit errors can display clear machine names for accurate self-service unbinding.
+- **Ephemeral Cloud Containers (`QF_LICENSE_MODE=cloud_lease`):** On stateless cloud GPU
+  instances (such as AutoDL, RunPod, or Modal), setting `QF_LICENSE_MODE=cloud_lease` with
+  `QUANTFUNC_API_KEY` issues temporary cloud leases that automatically release seats upon
+  expiry without consuming permanent unbind quotas.
 
 ## Reporting a vulnerability
 
@@ -44,8 +65,7 @@ with no sensitive details.
 
 - The plugin Python/JS wrapper in this repository (node layer, format adapters, the
   **engine installer and update check** in `qf_engine.py`, model loaders, web assets).
-- The engine's **network / authentication / first-load metadata** path and the **engine
-  download + SHA-256 verify-before-replace** flow (authenticity, integrity, signature handling).
+- The engine's **network / subscription verification** path, official **Windows `MYNDEER LLC` Authenticode (`WinVerifyTrust`)** & **Cloudflare R2 (`https://releases.quantfunc.com/engine`) signed-manifest manual download** (`configs/engine_manifest.json`, `qf_engine.py`, `update.py`, `scripts/verify_integrity.py` — cryptographically signed single-file release pointer verified offline against pinned release public keys, strict anti-downgrade enforcement, strong-ETag HTTP Range resume (206 Partial Content), whole-file SHA-256 verify-before-replace, zero `api.github.com` and zero `*.r2.dev` dependency) flow.
 - Credential handling and model integrity verification.
 - Memory-safety or injection issues at the plugin ↔ engine boundary and at
   any path/file handling (e.g. zip-slip, path traversal).

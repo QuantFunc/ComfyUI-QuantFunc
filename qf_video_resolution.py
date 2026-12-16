@@ -2,7 +2,7 @@
 
 import math
 
-RESOLUTION_CHOICES = ("320p", "480p", "720p", "768p", "1080p")
+RESOLUTION_CHOICES = ("320p", "480p", "720p", "768p", "1080p", "2k", "4k")
 
 ASPECT_RATIO_SPECS = {
     "16:9 (Widescreen)": (16, 9),
@@ -23,6 +23,8 @@ RESOLUTION_TIER_PIXELS = {
     "720p": 1280 * 720,
     "768p": 1344 * 768,
     "1080p": 1920 * 1080,
+    "2k": 2560 * 1440,
+    "4k": 3840 * 2160,
 }
 
 OUTPUT_MULTIPLE = 64
@@ -100,7 +102,7 @@ def compute_video_resolution(resolution, aspect_ratio, upscale_ratio=UPSCALE_RAT
 
 
 class QuantFuncVideoResolution:
-    """Resolve 320p/480p/720p/768p/1080p, aspect ratio, upscale ratio, and upscale method in one node."""
+    """Resolve 320p/480p/720p/768p/1080p/2k/4k, aspect ratio, upscale ratio, and upscale method in one node."""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -110,7 +112,7 @@ class QuantFuncVideoResolution:
                     list(RESOLUTION_CHOICES),
                     {
                         "default": "720p",
-                        "tooltip": "Target constant-area resolution tier (320p / 480p / 720p / 768p / 1080p).",
+                        "tooltip": "Target constant-area resolution tier (320p / 480p / 720p / 768p / 1080p / 2k / 4k).",
                     },
                 ),
                 "aspect_ratio": (
@@ -160,7 +162,8 @@ class QuantFuncVideoResolution:
     FUNCTION = "resolve"
     CATEGORY = "utilities"
     DESCRIPTION = (
-        "Translates a resolution tier (320p / 480p / 720p / 768p / 1080p), aspect ratio, Stage 1->2 upscale ratio, "
+        "Translates a resolution tier (320p / 480p / 720p / 768p / 1080p / 2k / 4k), aspect ratio, "
+        "Stage 1->2 upscale ratio, "
         "and latent upscale method into constant-area universal grid-aligned Stage 1 / output pixel dimensions and "
         "upscale method in one node."
     )

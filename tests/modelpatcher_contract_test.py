@@ -26,10 +26,10 @@ if not root or not (Path(root) / "comfy/model_management.py").is_file():
     raise SystemExit(77)
 sys.path.insert(0, root)
 sys.argv = [sys.argv[0], "--cpu"]
-import comfy.options
+import comfy.options  # noqa: E402
 comfy.options.enable_args_parsing()
-import comfy.model_management as mm
-import torch
+import comfy.model_management as mm  # noqa: E402
+import torch  # noqa: E402
 
 pkg = types.ModuleType("qf_modelpatcher_contract")
 pkg.__path__ = [str(Path(__file__).resolve().parents[1])]
@@ -3573,7 +3573,7 @@ class ModelPatcherContract(unittest.TestCase):
                 self.assertNotIn("block_cache_thresh", captured[1])
 
         # Trust-boundary validation on set_step_cache / set_block_cache
-        m_val = _make_stub_img(importlib.import_module(f"qf_modelpatcher_contract.qf_krea2_modelpatcher"), "QFKrea2Model")
+        m_val = _make_stub_img(importlib.import_module("qf_modelpatcher_contract.qf_krea2_modelpatcher"), "QFKrea2Model")
         for bad_val in (-0.01, 1.01, float("nan"), float("inf"), True, False, None, "abc"):
             with self.subTest(bad_cache=repr(bad_val)):
                 with self.assertRaises(ValueError):
@@ -3587,7 +3587,7 @@ class ModelPatcherContract(unittest.TestCase):
         mut_src = begin_src.replace("dict(self.residency_opts())", "dict(self.dial_opts())", 1)
         ns = {}
         exec(compile(mut_src, "<mut_m9a>", "exec"), qfm.__dict__, ns)
-        m_mut = _make_stub_img(importlib.import_module(f"qf_modelpatcher_contract.qf_krea2_modelpatcher"), "QFKrea2Model")
+        m_mut = _make_stub_img(importlib.import_module("qf_modelpatcher_contract.qf_krea2_modelpatcher"), "QFKrea2Model")
         m_mut.set_step_cache(0.05)
         m_mut.set_block_cache(0.04)
         mut_opts = []
@@ -3596,6 +3596,45 @@ class ModelPatcherContract(unittest.TestCase):
         ns["_begin"](m_mut, x, ctx)
         self.assertNotIn("step_cache_thresh", mut_opts[0])
         self.assertNotIn("block_cache_thresh", mut_opts[0])
+
+    def test_open_native_session_enforces_session_options_allowlist_and_refine_knobs(self):
+        lib = pc_engine_library()
+        seen_opts = []
+
+        def _rec_begin(xfm, bp_ptr, sess_ptr):
+            bp = ctypes.cast(bp_ptr, ctypes.POINTER(qfe.QFSessionBeginParams)).contents
+            seen_opts.append(json.loads(bp.options_json.decode("utf-8")))
+            sess_ptr._obj.value = 0x7777
+            return qfe.QF_OK
+
+        lib.qf_xfm_session_begin = _rec_begin
+        stub_cls = type(
+            "StubOpenSess",
+            (),
+            {
+                "_qf": qfe.QFEngineHandle(lib, ctypes.c_void_p(XFM_PTR)),
+                "_ctx_key_assigner": types.SimpleNamespace(reset=lambda: None, _uuid_to_key={}),
+                "_num_steps": 4,
+                "_SUPPORTS_AUDIO_COND_SELECT": False,
+                "_SUPPORTS_COND_SELECT": False,
+                "_stage_last_sigma": None,
+                "_open_native_session": qfm.QFSessionModelMixin._open_native_session,
+            },
+        )
+        m = stub_cls()
+        m._open_native_session(
+            "TEST",
+            (1, 8, 16),
+            qfe.QF_BF16,
+            64,
+            64,
+            {"refine_step_pct": 25.0, "refine_algo": "2XQ4", "refine_step_anchor": "FIRST"},
+        )
+        self.assertEqual(seen_opts[-1]["refine_step_pct"], 25.0)
+        self.assertEqual(seen_opts[-1]["refine_algo"], "2xq4")
+        self.assertEqual(seen_opts[-1]["refine_step_anchor"], "first")
+        with self.assertRaises(ValueError):
+            m._open_native_session("TEST", (1, 8, 16), qfe.QF_BF16, 64, 64, {"unregistered_knob": 1})
 
 
 if __name__ == "__main__":

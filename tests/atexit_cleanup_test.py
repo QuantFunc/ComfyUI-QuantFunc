@@ -875,9 +875,9 @@ class AtexitCleanupTests(unittest.TestCase):
         section = readme.split("## Recent Updates", 1)[1].split("\n## ", 1)[0]
         headings = re.findall(r"^### Engine .+$", section, flags=re.M)
         self.assertLessEqual(len(headings), 3, f"Recent Updates headings={headings}")
-        self.assertTrue(headings and headings[0].startswith("### Engine 0.0.27 · Plugin 0.0.21"), headings)
+        self.assertTrue(headings and headings[0].startswith("### Engine 0.0.28 · Plugin 0.0.22"), headings)
         user_guide = (_PLUGIN_DIR / "docs" / "USER_GUIDE.md").read_text(encoding="utf-8")
-        self.assertIn("(0.0.27, Linux & Windows)", user_guide)
+        self.assertIn("(0.0.28, Linux & Windows)", user_guide)
         forbidden_gpu_pat = re.compile(
             r"\b(?:" + "|".join(p + n for p, n in (("A", "100"), ("H", "100"), ("H", "200"),
                                                    ("B", "100"), ("B", "200"), ("GB", "300"))) + r")\b"
@@ -887,6 +887,115 @@ class AtexitCleanupTests(unittest.TestCase):
             txt = (_PLUGIN_DIR / rel).read_text(encoding="utf-8")
             self.assertEqual(forbidden_gpu_pat.findall(txt), [], f"{rel} contains forbidden GPU name")
             self.assertEqual(forbidden_sm_pat.findall(txt), [], f"{rel} contains forbidden SM arch")
+
+    # ── C12 ────────────────────────────────────────────────────────────────────
+    def test_c12_live_xfm_handles_shutdown_and_console_safe_zero_tb_cycle(self):
+        # (a) Orphan QFEngineHandle (not in _PIPELINE_CACHE) is tracked and destroyed by _shutdown_all_xfm_handles
+        with qfe._LIVE_XFM_HANDLES_LOCK:
+            saved_live = list(qfe._LIVE_XFM_HANDLES)
+            qfe._LIVE_XFM_HANDLES.clear()
+        try:
+            lib_orphan = _RecordingLib()
+            lib_explicit = _RecordingLib()
+            h_orphan = qfe.QFEngineHandle(lib_orphan, ctypes.c_void_p(0xB001))
+            h_explicit = qfe.QFEngineHandle(lib_explicit, ctypes.c_void_p(0xB002))
+            self.assertIn(h_orphan, qfe._LIVE_XFM_HANDLES)
+            self.assertIn(h_explicit, qfe._LIVE_XFM_HANDLES)
+
+            h_explicit.destroy()
+            self.assertNotIn(h_explicit, qfe._LIVE_XFM_HANDLES)
+            self.assertEqual([int(x.value) for x in lib_explicit.destroy_calls], [0xB002])
+
+            qfe._shutdown_all_xfm_handles()
+            self.assertEqual(len(qfe._LIVE_XFM_HANDLES), 0)
+            self.assertIsNone(h_orphan.xfm)
+            self.assertEqual([int(x.value) for x in lib_orphan.destroy_calls], [0xB001])
+            self.assertEqual(len(lib_explicit.destroy_calls), 1)
+        finally:
+            with qfe._LIVE_XFM_HANDLES_LOCK:
+                qfe._LIVE_XFM_HANDLES.clear()
+                for item in saved_live:
+                    qfe._LIVE_XFM_HANDLES.add(item)
+
+        # (b) Subprocess exit with orphan QFEngineHandle (outside _PIPELINE_CACHE) destroys handle before finalizing
+        with tempfile.TemporaryDirectory() as td:
+            out_path = os.path.join(td, "orphan_xfm.json")
+            script = os.path.join(td, "run_orphan_xfm.py")
+            with open(script, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import ctypes, importlib.util, json, os, sys\n"
+                    "comfy_root = os.environ.get('COMFY_ROOT')\n"
+                    "if comfy_root and os.path.isfile(os.path.join(comfy_root, 'comfy', 'model_management.py')):\n"
+                    "    sys.path.insert(0, comfy_root)\n"
+                    "    sys.argv = [sys.argv[0], '--cpu', '--disable-xformers']\n"
+                    "    import comfy.options\n"
+                    "    comfy.options.enable_args_parsing()\n"
+                    "plugin_dir = os.environ['QF_PLUGIN_DIR']\n"
+                    "spec = importlib.util.spec_from_file_location(\n"
+                    "    'qf_orphan_pkg', os.path.join(plugin_dir, '__init__.py'),\n"
+                    "    submodule_search_locations=[plugin_dir])\n"
+                    "mod = importlib.util.module_from_spec(spec)\n"
+                    "sys.modules['qf_orphan_pkg'] = mod\n"
+                    "spec.loader.exec_module(mod)\n"
+                    "events = []\n"
+                    "class _Lib:\n"
+                    "    def qf_xfm_destroy(self, xfm):\n"
+                    "        events.append({'xfm': int(xfm.value), 'finalizing': bool(sys.is_finalizing())})\n"
+                    "        with open(os.environ['QF_OUT'], 'w', encoding='utf-8') as out:\n"
+                    "            json.dump(events, out)\n"
+                    "global_keep = mod.qfe.QFEngineHandle(_Lib(), ctypes.c_void_p(777))\n"
+                )
+            env = dict(os.environ, QF_PLUGIN_DIR=str(_PLUGIN_DIR), QF_OUT=out_path, PYTHONIOENCODING="utf-8")
+            proc = subprocess.run([sys.executable, "-W", "ignore::FutureWarning", script], capture_output=True, encoding="utf-8", errors="replace", env=env, timeout=30)
+            self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr!r}")
+            with open(out_path, encoding="utf-8") as fh:
+                events = json.load(fh)
+            self.assertEqual(events, [{"xfm": 777, "finalizing": False}])
+
+        # (c) @console_safe_errors must not retain exc->traceback->frame cycle even with cyclic GC disabled
+        class _FrameResource:
+            pass
+
+        class _OpaqueNoRewrite(Exception):
+            def __str__(self):
+                return "\u5f20\u4e09_unprintable"
+
+        @qfe.console_safe_errors
+        def _raise_ascii(arg):
+            _held = arg
+            raise RuntimeError("ascii diagnostic error")
+
+        @qfe.console_safe_errors
+        def _raise_opaque(arg):
+            _held = arg
+            raise _OpaqueNoRewrite("opaque")
+
+        was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            r1 = _FrameResource()
+            w1 = weakref.ref(r1)
+            try:
+                _raise_ascii(r1)
+            except RuntimeError:
+                pass
+            del r1
+            self.assertIsNone(w1(), "@console_safe_errors retained exc->tb->frame cycle on safe is exc path")
+
+            r2 = _FrameResource()
+            w2 = weakref.ref(r2)
+            with mock.patch.object(qfe, "console_safe", side_effect=lambda s: s.replace("\u5f20", "?")):
+                try:
+                    _raise_opaque(r2)
+                except RuntimeError as stand_in_exc:
+                    self.assertIn("unprintable", str(stand_in_exc))
+                stand_in_exc = None
+                del stand_in_exc
+            del r2
+            self.assertIsNone(w2(), "@console_safe_errors retained exc->tb->frame cycle on stand-in path")
+        finally:
+            if was_enabled:
+                gc.enable()
 
 
 if __name__ == "__main__":

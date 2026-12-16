@@ -33,8 +33,8 @@ import sys
 
 PLUGIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN))
-import qf_sol
-from qf_sol import from_loader
+import qf_sol  # noqa: E402
+from qf_sol import from_loader  # noqa: E402
 LOADERS = (
     "QuantFuncLTXLoader", "QuantFuncH3Loader", "QuantFuncH3ImageLoader",
     "QuantFuncMOSSImageLoader", "QuantFuncKrea2Loader", "QuantFuncQwenImage21Loader",
@@ -52,6 +52,9 @@ _REFS_SPEEDUP_LOADERS = {
 }
 
 
+_LINK_ONLY_INPUTS = {"parallel_config"}
+
+
 def current_orders():
     """Each loader's widget order as its INPUT_TYPES declares it: required keys, then optional keys."""
     orders = {}
@@ -61,7 +64,8 @@ def current_orders():
             ret = next(n for n in ast.walk(fn) if isinstance(n, ast.Return)).value
             orders[node.name] = [k.value for part, spec in zip(ret.keys, ret.values)
                                  if isinstance(part, ast.Constant) and part.value in ("required", "optional")
-                                 for k in spec.keys]
+                                 for k in spec.keys
+                                 if k.value not in _LINK_ONLY_INPUTS]
     return orders
 
 
@@ -541,14 +545,22 @@ class LoaderLayout(unittest.TestCase):
             shutil.copy(PLUGIN / "web" / "quantfunc_loader_layout.js", ext)
             switches = json.dumps(sorted(BOOLEANS))
             wf_data = {}
+            _vsr_non_dit_wfs = {
+                "QuantFunc-PSSR-VideoUpscale.json",
+                "QuantFunc-Upscale-SeedVR2-4K.json",
+                "QuantFunc-Upscale-RelayVSR-4K.json",
+                "QuantFunc-Upscale-FlashVSR-4K.json",
+            }
             for wf in sorted((PLUGIN / "example_workflows").glob("*.json")):
                 doc = json.loads(wf.read_text(encoding="utf-8"))
-                wf_data[wf.name] = [
+                loader_entries = [
                     {"id": n.get("id"), "type": n.get("type"), "properties": n.get("properties", {}),
                      "widgets_values": n.get("widgets_values")}
                     for n in doc.get("nodes", [])
                     if n.get("type") in LOADERS
                 ]
+                if loader_entries or wf.name not in _vsr_non_dit_wfs:
+                    wf_data[wf.name] = loader_entries
             (Path(d) / "driver.mjs").write_text(
                 _DRIVER % (json.dumps(ORDERS), json.dumps(SAVED), json.dumps(DEFAULTS), switches, switches,
                            json.dumps(sorted(NUMBERS)), switches, json.dumps(wf_data)), encoding="utf-8")
@@ -692,7 +704,7 @@ class LoaderLayout(unittest.TestCase):
 
     def test_l6_all_shipped_example_workflows_migrate_cleanly(self):
         workflows = self.out["workflows"]
-        self.assertEqual(len(workflows), 38)
+        self.assertEqual(len(workflows), 40)
         shifted_files = {
             "QuantFunc-LTX25-t2v.json",
         }
@@ -706,6 +718,8 @@ class LoaderLayout(unittest.TestCase):
             "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json": "balanced",
             "QuantFunc-MiniMaxH3-ref2va-flex-6step.json": "balanced",
             "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json": "balanced",
+            "QuantFunc-OpenH3-Regenerate-2K-IC.json": "balanced",
+            "QuantFunc-OpenH3-Regenerate-4K.json": "balanced",
             "QuantFunc-FaceRefine-Video.json": "fast",
         }
         zero_bc_h3 = {
@@ -717,6 +731,8 @@ class LoaderLayout(unittest.TestCase):
             "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json",
             "QuantFunc-MiniMaxH3-ref2va-flex-6step.json",
             "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json",
+            "QuantFunc-OpenH3-Regenerate-2K-IC.json",
+            "QuantFunc-OpenH3-Regenerate-4K.json",
             "QuantFunc-FaceRefine-Video.json",
         }
         for wf_name, nodes in workflows.items():
@@ -746,10 +762,16 @@ class LoaderLayout(unittest.TestCase):
 
     def test_l7_all_shipped_example_workflows_use_expected_samplers(self):
         wf_files = sorted((PLUGIN / "example_workflows").glob("*.json"))
-        self.assertEqual(len(wf_files), 38)
+        self.assertEqual(len(wf_files), 44)
         standalone_face_refine_wfs = {
             "QuantFunc-FaceRefine-Video.json",
             "QuantFunc-FaceRefine-Image.json",
+        }
+        vsr_non_sampler_wfs = {
+            "QuantFunc-PSSR-VideoUpscale.json",
+            "QuantFunc-Upscale-SeedVR2-4K.json",
+            "QuantFunc-Upscale-RelayVSR-4K.json",
+            "QuantFunc-Upscale-FlashVSR-4K.json",
         }
         euler_wfs = {
             "QuantFunc-MiniMaxH3-fl2va-4step.json",
@@ -760,6 +782,8 @@ class LoaderLayout(unittest.TestCase):
             "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json",
             "QuantFunc-MiniMaxH3-ref2va-flex-6step.json",
             "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json",
+            "QuantFunc-OpenH3-Regenerate-2K-IC.json",
+            "QuantFunc-OpenH3-Regenerate-4K.json",
             "QuantFunc-MiniMaxH3-Image-t2i.json",
             "QuantFunc-MiniMaxH3-Image-edit.json",
         } | standalone_face_refine_wfs
@@ -802,7 +826,7 @@ class LoaderLayout(unittest.TestCase):
                 elif ntype == "MarkdownNote" and wf_path.name not in euler_wfs:
                     note_text = json.dumps(wv) + json.dumps(wvn)
                     self.assertNotIn("euler", note_text.lower(), f"{wf_path.name} MarkdownNote still mentions euler")
-            if wf_path.name not in standalone_face_refine_wfs:
+            if wf_path.name not in (standalone_face_refine_wfs | vsr_non_sampler_wfs):
                 self.assertGreaterEqual(sampler_hits, 1, f"{wf_path.name} missing sampler node")
 
 

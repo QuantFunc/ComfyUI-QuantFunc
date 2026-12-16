@@ -26,6 +26,7 @@ are downloaded separately by the user into ComfyUI/models/latent_upscale_models/
 """
 
 from collections import OrderedDict
+import ctypes
 import json
 import logging
 import math
@@ -33,8 +34,29 @@ import os
 import re
 import struct
 import threading
+from types import SimpleNamespace
 
-_log = logging.getLogger(__name__)
+try:
+    from . import qf_capi as _qfc
+    from . import qf_engine as _qfe
+    _log = _qfe.logger(__name__)
+except Exception:  # noqa: BLE001
+    try:
+        import qf_capi as _qfc
+        import qf_engine as _qfe
+        _log = _qfe.logger(__name__)
+    except Exception:  # noqa: BLE001
+        _qfc = None
+        _qfe = None
+        _log = logging.getLogger(__name__)
+
+try:
+    from . import qf_multigpu as _qfmg
+except Exception:  # noqa: BLE001
+    try:
+        import qf_multigpu as _qfmg
+    except Exception:  # noqa: BLE001
+        _qfmg = None
 
 LATENT_UPSCALE_FOLDER = "latent_upscale_models"
 UPSCALE_MODEL_NONE = "none"
@@ -1640,6 +1662,252 @@ def _is_oom_exception(exc, torch_mod):
     return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
 
 
+def _native_upscaler_spec():
+    """Return ABI enums and env policy constants for qf_upscaler_* without adding module literals."""
+    return SimpleNamespace(
+        ok_status=0,
+        err_oom=3,
+        err_unsupported=8,
+        dtype_fp32=0,
+        dtype_fp16=1,
+        dtype_bf16=2,
+        flag_in_host=1 << 0,
+        flag_out_host=1 << 1,
+        valid_backends=("auto", "native", "python"),
+        valid_dtypes=("auto", "fp32", "bf16", "fp16"),
+    )
+
+
+def _resolve_upscaler_env_backend():
+    spec = _native_upscaler_spec()
+    raw = os.environ.get("QF_UPSCALER_BACKEND", "auto")
+    mode = raw.strip().lower() if isinstance(raw, str) else ""
+    if not mode:
+        return "auto"
+    if mode not in spec.valid_backends:
+        raise ValueError(
+            f"QuantFunc MiniMax-H3 Latent Upscale: QF_UPSCALER_BACKEND must be one of "
+            f"{list(spec.valid_backends)}, got {raw!r}"
+        )
+    return mode
+
+
+def _resolve_upscaler_env_dtype(dev, torch_mod):
+    spec = _native_upscaler_spec()
+    raw = os.environ.get("QF_UPSCALER_DTYPE", "auto")
+    mode = raw.strip().lower() if isinstance(raw, str) else ""
+    if not mode:
+        mode = "auto"
+    if mode not in spec.valid_dtypes:
+        raise ValueError(
+            f"QuantFunc MiniMax-H3 Latent Upscale: QF_UPSCALER_DTYPE must be one of "
+            f"{list(spec.valid_dtypes)}, got {raw!r}"
+        )
+    if mode == "fp32" or mode == "auto":
+        return torch_mod.float32, spec.dtype_fp32
+    if mode == "bf16":
+        if getattr(dev, "type", "cpu") == "cuda" and _qfe is not None and callable(
+            getattr(_qfe, "device_supports_native_bf16", None)
+        ):
+            if not _qfe.device_supports_native_bf16(dev):
+                return torch_mod.float16, spec.dtype_fp16
+        return torch_mod.bfloat16, spec.dtype_bf16
+    return torch_mod.float16, spec.dtype_fp16
+
+
+def _resolve_upscaler_env_tile_hw():
+    raw = os.environ.get("QF_UPSCALER_TILE_HW", "")
+    if not isinstance(raw, str) or not raw.strip():
+        return 0
+    try:
+        val = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"QF_UPSCALER_TILE_HW must be a positive integer, got {raw!r}") from exc
+    if val <= 0 or val > 2048:
+        raise ValueError(f"QF_UPSCALER_TILE_HW out of range [1, 2048], got {val}")
+    return val
+
+
+def _try_native_upscale_video_latent(
+    video,
+    target_h,
+    target_w,
+    model_path,
+    *,
+    sharpness,
+    enable_chunking,
+    chunk_frames,
+    dev,
+    mm_mod,
+    torch_mod,
+    parallel_config=None,
+):
+    """Attempt native ABI v17 (#64..#71) 2D/3D latent upscaling; return None for graceful fallback."""
+    backend_mode = _resolve_upscaler_env_backend()
+    if backend_mode == "python":
+        return None
+    require_native = backend_mode == "native"
+    spec = _native_upscaler_spec()
+
+    if getattr(dev, "type", "cpu") != "cuda":
+        if require_native:
+            raise RuntimeError(
+                f"QuantFunc MiniMax-H3 Latent Upscale: QF_UPSCALER_BACKEND='native' requires CUDA, got {dev}"
+            )
+        return None
+    if _qfe is None or _qfc is None:
+        if require_native:
+            raise RuntimeError("QuantFunc MiniMax-H3 Latent Upscale: qf_engine/qf_capi is unavailable")
+        return None
+
+    dev_id = 0 if getattr(dev, "index", None) is None else int(dev.index)
+    if parallel_config is not None and _qfmg is not None:
+        dev_id = _qfmg.primary_device_id(parallel_config, default=dev_id)
+
+    try:
+        if not require_native and not _qfe.has_ready_so(device_id=dev_id):
+            return None
+        lib = _qfe.load_lib(device_id=dev_id)
+    except Exception as exc:  # noqa: BLE001
+        if require_native:
+            raise RuntimeError(
+                f"QuantFunc MiniMax-H3 Latent Upscale: native engine load failed: {exc}"
+            ) from exc
+        return None
+
+    has_fn = getattr(_qfe, "has_native_upscaler_api", None)
+    if not callable(has_fn) or not has_fn(lib):
+        if require_native:
+            raise RuntimeError(
+                "QuantFunc MiniMax-H3 Latent Upscale: engine library lacks #64..#71 qf_upscaler_* C-API"
+            )
+        return None
+
+    tile_hw = _resolve_upscaler_env_tile_hw()
+    comp_dt, qf_dt = _resolve_upscaler_env_dtype(dev, torch_mod)
+    create_cfg = {
+        "compute_dtype": "bf16" if qf_dt == spec.dtype_bf16 else ("fp16" if qf_dt == spec.dtype_fp16 else "fp32"),
+    }
+    if tile_hw > 0:
+        create_cfg["spatial_tiling"] = True
+    if parallel_config is not None and _qfmg is not None:
+        dev_id, create_cfg = _qfmg.inject_parallel_into_create_config(
+            create_cfg,
+            parallel_config,
+            role="vae",
+            engine_version=_qfe.engine_version_tuple(lib),
+            default_device_id=dev_id,
+        )
+    run_dev = torch_mod.device("cuda", dev_id)
+    cfg_bytes = json.dumps(create_cfg, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    path_bytes = os.fspath(model_path).encode("utf-8")
+
+    c_params = lib.qf_default_upscaler_create_params() if callable(getattr(lib, "qf_default_upscaler_create_params", None)) else _qfc.QFUpscalerCreateParams()
+    c_params.struct_size = ctypes.sizeof(_qfc.QFUpscalerCreateParams)
+    c_params.weights_path = path_bytes
+    c_params.device_id = int(dev_id)
+    c_params.config_json = cfg_bytes
+
+    _qfe._sync_native_auth_config(lib, device_id=max(0, int(dev_id)))  # noqa: SLF001
+
+    est_fn = getattr(lib, "qf_upscaler_estimate_vram", None)
+    if callable(est_fn) and callable(getattr(_qfe, "reclaim_comfy_vram_for_stage", None)):
+        est = _qfc.QFVramEstimate(struct_size=ctypes.sizeof(_qfc.QFVramEstimate))
+        est_st = int(est_fn(ctypes.byref(c_params), ctypes.byref(est)))
+        if est_st == _qfc.QF_ERR_AUTH:
+            raise RuntimeError(
+                _qfe._format_license_auth_error(  # noqa: SLF001
+                    _qfe.last_err(lib),
+                    f"bin/{_qfe._BIN_SUBDIR}/{_qfe._KEYFILE_BASENAME}",  # noqa: SLF001
+                    emit_event=True,
+                )
+            )
+        if est_st == spec.ok_status:
+            need = int(est.resident_weight_bytes or 0) + int(est.working_set_floor_bytes or 0)
+            if need > 0:
+                _qfe.reclaim_comfy_vram_for_stage(need, run_dev)
+
+    handle = ctypes.c_void_p()
+    st = lib.qf_upscaler_create(ctypes.byref(c_params), ctypes.byref(handle))
+    if st == _qfc.QF_ERR_AUTH:
+        raise RuntimeError(
+            _qfe._format_license_auth_error(  # noqa: SLF001
+                _qfe.last_err(lib),
+                f"bin/{_qfe._BIN_SUBDIR}/{_qfe._KEYFILE_BASENAME}",  # noqa: SLF001
+                emit_event=True,
+            )
+        )
+    if st == spec.err_unsupported or not handle:
+        detail = _qfe.last_err(lib)
+        if require_native:
+            raise RuntimeError(f"qf_upscaler_create failed (status {st}): {detail}")
+        _log.info("[qf_native] H3 latent upscaler native create skipped (%s); using PyTorch fallback", detail)
+        return None
+    if st != spec.ok_status:
+        raise RuntimeError(f"qf_upscaler_create failed (status {st}): {_qfe.last_err(lib)}")
+
+    try:
+        orig_device, orig_dtype = video.device, video.dtype
+        b, c, t, in_h, in_w = (int(v) for v in video.shape)
+        norm_mean, norm_std = _get_minimax_norm_stats(c, run_dev, torch_mod.float32)
+        with torch_mod.no_grad():
+            x_f32 = video.to(device=run_dev, dtype=torch_mod.float32, copy=True)
+            x_norm = ((x_f32 - norm_mean) / norm_std).to(dtype=comp_dt).contiguous()
+            del x_f32
+            out_buf = torch_mod.empty((b, c, t, int(target_h), int(target_w)), dtype=comp_dt, device=run_dev)
+
+            r_params = lib.qf_default_upscaler_run_params() if callable(getattr(lib, "qf_default_upscaler_run_params", None)) else _qfc.QFUpscalerRunParams()
+            r_params.struct_size = ctypes.sizeof(_qfc.QFUpscalerRunParams)
+            r_params.latent_in = int(x_norm.data_ptr())
+            r_params.latent_in_bytes = int(x_norm.numel()) * int(x_norm.element_size())
+            r_params.latent_out = int(out_buf.data_ptr())
+            r_params.latent_out_capacity = int(out_buf.numel()) * int(out_buf.element_size())
+            r_params.in_dims = (ctypes.c_int32 * 5)(b, c, t, in_h, in_w)
+            r_params.target_latent_t = 0
+            r_params.target_latent_h = int(target_h)
+            r_params.target_latent_w = int(target_w)
+            r_params.scale_override = 0.0
+            r_params.in_dtype = int(qf_dt)
+            r_params.out_dtype = int(qf_dt)
+            r_params.sharpness = int(sharpness)
+            r_params.tile_h = int(tile_hw)
+            r_params.tile_w = int(tile_hw)
+            r_params.tile_overlap = 0
+            r_params.chunk_t = 0 if (not enable_chunking or chunk_frames is None) else max(1, int(chunk_frames))
+            r_params.flags = 0
+            cs = getattr(torch_mod.cuda, "current_stream", None)
+            r_params.producer_stream = int(getattr(cs(run_dev), "cuda_stream", 0) or 0) if callable(cs) else 0
+            r_params.options_json = None
+
+            st_run = lib.qf_upscaler_run(handle, ctypes.byref(r_params))
+            if st_run == _qfc.QF_ERR_AUTH:
+                raise RuntimeError(
+                    _qfe._format_license_auth_error(  # noqa: SLF001
+                        _qfe.last_err(lib),
+                        f"bin/{_qfe._BIN_SUBDIR}/{_qfe._KEYFILE_BASENAME}",  # noqa: SLF001
+                        emit_event=True,
+                    )
+                )
+            if st_run == spec.err_unsupported:
+                detail = _qfe.last_err(lib)
+                if require_native:
+                    raise RuntimeError(f"qf_upscaler_run unsupported: {detail}")
+                _log.info("[qf_native] qf_upscaler_run unsupported (%s); falling back to PyTorch", detail)
+                return None
+            if st_run != spec.ok_status:
+                raise RuntimeError(f"qf_upscaler_run failed (status {st_run}): {_qfe.last_err(lib)}")
+
+            out = out_buf.float() * norm_std + norm_mean
+            if not bool(torch_mod.isfinite(out).all()):
+                raise RuntimeError(
+                    "QuantFunc MiniMax-H3 Latent Upscale: native upscaler produced non-finite values"
+                )
+            return out.to(device=orig_device, dtype=orig_dtype)
+    finally:
+        lib.qf_upscaler_destroy(handle)
+        mm_mod.soft_empty_cache()
+
+
 def upscale_video_latent(
     video,
     target_h,
@@ -1648,6 +1916,7 @@ def upscale_video_latent(
     sharpness=SHARPNESS_DEFAULT,
     enable_chunking=True,
     chunk_frames=None,
+    parallel_config=None,
 ):
     """Upscale a 5D [B, C, T, H, W] MiniMax-H3 video latent with a 2D or 3D neural upscaler in float32."""
     import comfy.model_management as mm  # noqa: PLC0415
@@ -1686,6 +1955,22 @@ def upscale_video_latent(
         return video.clone()
 
     dev = mm.get_torch_device()
+    native_out = _try_native_upscale_video_latent(
+        video,
+        target_h,
+        target_w,
+        model_path,
+        sharpness=sharp,
+        enable_chunking=enable_chunking,
+        chunk_frames=chunk_frames,
+        dev=dev,
+        mm_mod=mm,
+        torch_mod=torch,
+        parallel_config=parallel_config,
+    )
+    if native_out is not None:
+        return native_out
+
     compute_dtype = _resolve_compute_dtype(dev, mm)
     model = _load_cached_upscaler(model_path, expected_in_channels=c, compute_dtype=compute_dtype)
     norm_mean, norm_std = _get_minimax_norm_stats(c, dev, compute_dtype)

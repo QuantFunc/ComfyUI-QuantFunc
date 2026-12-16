@@ -531,8 +531,53 @@ def _install_host_ram_release():
     cmm.extra_ram_release = extra_ram_release
 
 
+def _active_cuda_device_indices():
+    """Return sorted active CUDA device indices across live pipeline handles and multi-GPU patchers."""
+    devs = set()
+    with _ENGINE_IDENTITY_LOCK:
+        for ckey, eng in list(_PIPELINE_CACHE.items()):
+            if eng is None or getattr(eng, "xfm", None) is None:
+                continue
+            did = getattr(eng, "device_id", None)
+            if isinstance(did, int) and not isinstance(did, bool) and did >= 0:
+                devs.add(did)
+            if isinstance(ckey, tuple) and len(ckey) >= 3 and isinstance(ckey[2], int) and ckey[2] >= 0:
+                devs.add(int(ckey[2]))
+    patchers_lock = getattr(qfmp, "_LIVE_PATCHERS_LOCK", None)
+    patchers = getattr(qfmp, "_LIVE_PATCHERS", None)
+    if patchers_lock is not None and patchers is not None:
+        with patchers_lock:
+            for p in list(patchers):
+                m = getattr(p, "model", None)
+                par_fn = getattr(m, "_parallel_devices", None) if m is not None else None
+                if callable(par_fn):
+                    for d in par_fn():
+                        devs.add(int(d))
+                ld = getattr(p, "load_device", None)
+                if getattr(ld, "type", None) == "cuda" and getattr(ld, "index", None) is not None:
+                    devs.add(int(ld.index))
+    return sorted(devs)
+
+
 def _install_vram_lifecycle_hooks():
     import comfy.model_management as mm
+    import torch
+
+    def _cuda_empty_cache_all_active(primary_dev=None):
+        if not torch.cuda.is_available():
+            return
+        seen = set()
+        if getattr(primary_dev, "type", None) == "cuda" and getattr(primary_dev, "index", None) is not None:
+            seen.add(int(primary_dev.index))
+        for d in _active_cuda_device_indices():
+            if d in seen:
+                continue
+            seen.add(d)
+            try:
+                with torch.cuda.device(d):
+                    torch.cuda.empty_cache()
+            except Exception:  # noqa: BLE001
+                pass
 
     if getattr(mm.free_memory, "_qf_hook_owner", None) is not _HOOK_OWNER:
         orig_free_memory = getattr(mm.free_memory, "_qf_orig", mm.free_memory)
@@ -542,7 +587,14 @@ def _install_vram_lifecycle_hooks():
                 _UNLOAD_ALL_TLS.post_unload_all_sweep_pending = False
                 if getattr(device, "type", None) == "cuda":
                     try:
-                        if mm.get_free_memory(device) < memory_required:
+                        under_pressure = mm.get_free_memory(device) < memory_required
+                        if not under_pressure:
+                            for d in _active_cuda_device_indices():
+                                cand = torch.device("cuda", d)
+                                if cand != device and mm.get_free_memory(cand) < memory_required:
+                                    under_pressure = True
+                                    break
+                        if under_pressure:
                             try:
                                 _sweep_dead_pipelines(None, ignore_pending_sigs=False)
                             except Exception as exc:  # noqa: BLE001
@@ -585,6 +637,7 @@ def _install_vram_lifecycle_hooks():
                     _sweep_dead_vae_safe(None)
                 except Exception as exc:  # noqa: BLE001
                     _log.warning("[qf_native] post-detach VAE sweep skipped: %s", ascii(exc))
+                _cuda_empty_cache_all_active()
                 return res
             finally:
                 qfe._exit_unload_all_models(token)
@@ -609,7 +662,9 @@ def _install_vram_lifecycle_hooks():
                     _sweep_dead_vae_safe(None)
                 except Exception as exc:  # noqa: BLE001
                     _log.warning("[qf_native] post-unload GC VAE sweep skipped: %s", ascii(exc))
-            return orig_soft_empty_cache(*args, **kwargs)
+            res = orig_soft_empty_cache(*args, **kwargs)
+            _cuda_empty_cache_all_active()
+            return res
 
         soft_empty_cache._qf_vram_lifecycle_hook = True
         soft_empty_cache._qf_hook_owner = _HOOK_OWNER
@@ -633,7 +688,13 @@ def _prepare_params(weights_path, create_cfg, device_id, api_key=None):
     cfg = dict(create_cfg or {})
     if key:
         cfg["api_key"] = key
+    if surl:
         cfg["server_url"] = surl
+    lic_fn = getattr(qfe, "resolve_license_path", None)
+    if callable(lic_fn) and "license_path" not in cfg:
+        lic_path = lic_fn()
+        if lic_path:
+            cfg["license_path"] = lic_path
     lib = getattr(qfe, "_LIB", None)
     if "keep_host_backup" in cfg and cfg["keep_host_backup"] is not None:
         assert_dual_fn = getattr(qfe, "assert_engine_supports_dual_xfm", None)
@@ -1096,6 +1157,14 @@ def _estimate_engine(weights_path, create_cfg=None, device_id=0, api_key=None):
 def _get_engine(weights_path, create_cfg=None, device_id=0, api_key=None):
     """Create (or reuse) one pure transformer handle per immutable weight recipe."""
     lib, ckey, create_cfg = _engine_recipe(weights_path, create_cfg, device_id)
+    if isinstance(create_cfg, dict) and "parallel" in create_cfg:
+        ver_fn = getattr(qfe, "_detect_engine_version", None)
+        ver = ver_fn(lib) if callable(ver_fn) else None
+        if ver is not None and tuple(ver[:3]) < (0, 0, 28):
+            raise RuntimeError(
+                "qf_native: multi-GPU execution requires QuantFunc Engine >= 0.0.28, found "
+                f"{'.'.join(str(x) for x in ver[:3])}. Please update the QuantFunc Engine."
+            )
     with _ENGINE_IDENTITY_LOCK:
         eng = _PIPELINE_CACHE.get(ckey)
         if eng is not None and eng.xfm is not None:
@@ -1187,7 +1256,7 @@ if _IMPORT_OK:
 
     _register_families()
 
-    def _run_family_load(expect_family, transformer1, model_config=None, pinned_memory=False):
+    def _run_family_load(expect_family, transformer1, model_config=None, pinned_memory=False, parallel_config=None):
         sig = _loader_sig(expect_family, transformer1, model_config, pinned_memory)
         if model_config is None:
             model_config = _family_preset(expect_family)
@@ -1225,9 +1294,13 @@ if _IMPORT_OK:
                 expected_patterns=pats,
             )
         token = qfmp.LOADER_SIG.set(sig)
+        par_cv = getattr(qfmp, "LOADER_PARALLEL_CONFIG", None)
+        par_token = par_cv.set(parallel_config) if par_cv is not None else None
         try:
             res = builder(transformer1_path=xfm1, bundle_dir=bundle_dir, pinned_memory=bool(pinned_memory))
         finally:
+            if par_token is not None:
+                par_cv.reset(par_token)
             qfmp.LOADER_SIG.reset(token)
         pf_fn = globals().get("_start_os_pagecache_prefetch")
         if pf_fn is not None:
@@ -1260,6 +1333,9 @@ if _IMPORT_OK:
         ),
     })
 
+    _PARALLEL_CONFIG_INPUT = ("QF_PARALLEL_CONFIG", {
+        "tooltip": "Optional QuantFunc Multi-GPU Config connection (leave unconnected for single-GPU execution).",
+    })
     _PINNED_MEMORY_INPUT = ("BOOLEAN", {"default": False, "tooltip": (
         "OFF (default): the model is kept in ordinary system memory. ON: faster on graphics cards with little VRAM. "
         "When enough RAM is free, the model is kept in locked system memory, which the rest of the PC cannot use while "
@@ -1444,13 +1520,14 @@ if _IMPORT_OK:
         def _load_common(self, transformer, model_config, attention_backend, quality_enhance, quality,
                          pinned_memory, sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                          sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
-                         *, refs_speedup=False, step_cache=0.0, block_cache=0.0):
+                         *, refs_speedup=False, step_cache=0.0, block_cache=0.0, parallel_config=None):
             step_cache = _validate_cache_thresh("step_cache", step_cache)
             block_cache = _validate_cache_thresh("block_cache", block_cache)
             pinned_memory = _coerce_bool_switch(pinned_memory, self._DEFAULT_PINNED_MEMORY, "pinned_memory")
             quality_enhance = _coerce_bool_switch(quality_enhance, False, "quality_enhance", allow_none=True)
             refs_speedup = _coerce_bool_switch(refs_speedup, False, "refs_speedup")
-            p = _run_family_load(self.QF_FAMILY, transformer, model_config, pinned_memory)
+            p = _run_family_load(self.QF_FAMILY, transformer, model_config, pinned_memory,
+                                 parallel_config=parallel_config)
             mm = _apply_common_loader_dials(
                 p, attention_backend, quality_enhance, quality,
                 sparse_attn, sol_version, sol_tau, sol_enabled, sol_window_enabled,
@@ -1475,6 +1552,7 @@ if _IMPORT_OK:
                 "sparse_attn": _SPARSE_ATTN_ON_INPUT,
                 "step_cache": _STEP_CACHE_INPUT,
                 "block_cache": _BLOCK_CACHE_INPUT,
+                "parallel_config": _PARALLEL_CONFIG_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
             }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
@@ -1488,12 +1566,13 @@ if _IMPORT_OK:
                  attention_backend="auto", sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
                  step_cache=0.0, block_cache=0.0, quality_enhance=None, pinned_memory=False,
                  quality=None, sol_tau=None, sol_version=None, sol_enabled=None,
-                 sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
+                 sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None,
+                 parallel_config=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
-                step_cache=step_cache, block_cache=block_cache)
+                step_cache=step_cache, block_cache=block_cache, parallel_config=parallel_config)
             return (p,)
 
     class QuantFuncKrea2Loader(_QuantFuncLoaderBase):
@@ -1512,6 +1591,7 @@ if _IMPORT_OK:
                 "sparse_attn": _SPARSE_ATTN_OFF_INPUT,
                 "step_cache": _STEP_CACHE_INPUT,
                 "block_cache": _BLOCK_CACHE_INPUT,
+                "parallel_config": _PARALLEL_CONFIG_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
             }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
@@ -1523,12 +1603,13 @@ if _IMPORT_OK:
                  sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
                  step_cache=0.0, block_cache=0.0, quality_enhance=None, pinned_memory=False,
                  quality=None, sol_tau=None, sol_version=None,
-                 sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
+                 sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None,
+                 parallel_config=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
-                step_cache=step_cache, block_cache=block_cache)
+                step_cache=step_cache, block_cache=block_cache, parallel_config=parallel_config)
             return (p,)
 
     class QuantFuncQwenImage21Loader(_QuantFuncLoaderBase):
@@ -1547,6 +1628,7 @@ if _IMPORT_OK:
                 "sparse_attn": _SPARSE_ATTN_OFF_INPUT,
                 "step_cache": _STEP_CACHE_INPUT,
                 "block_cache": _BLOCK_CACHE_INPUT,
+                "parallel_config": _PARALLEL_CONFIG_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "refs_speedup": _REFS_SPEEDUP_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
@@ -1561,12 +1643,14 @@ if _IMPORT_OK:
                  sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
                  step_cache=0.0, block_cache=0.0, quality_enhance=None, refs_speedup=False, pinned_memory=False,
                  quality=None, sol_tau=None, sol_version=None,
-                 sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
+                 sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None,
+                 parallel_config=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
-                refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache)
+                refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache,
+                parallel_config=parallel_config)
             return (p,)
 
     class QuantFuncH3Loader(_QuantFuncLoaderBase):
@@ -1585,6 +1669,7 @@ if _IMPORT_OK:
                 "sparse_attn": _SPARSE_ATTN_ON_INPUT,
                 "step_cache": _STEP_CACHE_INPUT,
                 "block_cache": _BLOCK_CACHE_INPUT,
+                "parallel_config": _PARALLEL_CONFIG_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "audio_enhance": _AUDIO_ENHANCE_INPUT,
                 "refs_speedup": _REFS_SPEEDUP_INPUT,
@@ -1598,13 +1683,15 @@ if _IMPORT_OK:
                  attention_backend="auto", sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
                  step_cache=0.0, block_cache=0.0, quality_enhance=None, audio_enhance=False,
                  refs_speedup=False, pinned_memory=False, quality=None, sol_tau=None, sol_version=None, sol_enabled=None,
-                 sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
+                 sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None,
+                 parallel_config=None):
             audio_enhance = _coerce_bool_switch(audio_enhance, False, "audio_enhance")
             p, mm = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
-                refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache)
+                refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache,
+                parallel_config=parallel_config)
             if mm is not None and hasattr(mm, "set_audio_enhance"):
                 mm.set_audio_enhance(audio_enhance)
             return (p,)
@@ -1625,6 +1712,7 @@ if _IMPORT_OK:
                 "sparse_attn": _SPARSE_ATTN_OFF_INPUT,
                 "step_cache": _STEP_CACHE_INPUT,
                 "block_cache": _BLOCK_CACHE_INPUT,
+                "parallel_config": _PARALLEL_CONFIG_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "refs_speedup": _REFS_SPEEDUP_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
@@ -1639,12 +1727,14 @@ if _IMPORT_OK:
                  sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
                  step_cache=0.0, block_cache=0.0, quality_enhance=None, refs_speedup=False, pinned_memory=False,
                  quality=None, sol_tau=None, sol_version=None,
-                 sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
+                 sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None,
+                 parallel_config=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
-                refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache)
+                refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache,
+                parallel_config=parallel_config)
             return (p,)
 
     class QuantFuncMOSSImageLoader(_QuantFuncLoaderBase):
@@ -1663,6 +1753,7 @@ if _IMPORT_OK:
                 "sparse_attn": _SPARSE_ATTN_OFF_INPUT,
                 "step_cache": _STEP_CACHE_INPUT,
                 "block_cache": _BLOCK_CACHE_INPUT,
+                "parallel_config": _PARALLEL_CONFIG_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "refs_speedup": _REFS_SPEEDUP_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
@@ -1676,12 +1767,14 @@ if _IMPORT_OK:
                  sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
                  step_cache=0.0, block_cache=0.0, quality_enhance=None, refs_speedup=False, pinned_memory=False,
                  quality=None, sol_tau=None, sol_version=None,
-                 sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
+                 sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None,
+                 parallel_config=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
-                refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache)
+                refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache,
+                parallel_config=parallel_config)
             return (p,)
 
     class QuantFuncFlux2Loader(_QuantFuncLoaderBase):
@@ -1700,6 +1793,7 @@ if _IMPORT_OK:
                 "sparse_attn": _SPARSE_ATTN_OFF_INPUT,
                 "step_cache": _STEP_CACHE_INPUT,
                 "block_cache": _BLOCK_CACHE_INPUT,
+                "parallel_config": _PARALLEL_CONFIG_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "refs_speedup": _REFS_SPEEDUP_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
@@ -1713,12 +1807,14 @@ if _IMPORT_OK:
                  sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
                  step_cache=0.0, block_cache=0.0, quality_enhance=None, refs_speedup=False, pinned_memory=False,
                  quality=None, sol_tau=None, sol_version=None,
-                 sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
+                 sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None,
+                 parallel_config=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
-                refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache)
+                refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache,
+                parallel_config=parallel_config)
             return (p,)
 
     class QuantFuncFlux3Loader(_QuantFuncLoaderBase):
@@ -1737,6 +1833,7 @@ if _IMPORT_OK:
                 "sparse_attn": _SPARSE_ATTN_OFF_INPUT,
                 "step_cache": _STEP_CACHE_INPUT,
                 "block_cache": _BLOCK_CACHE_INPUT,
+                "parallel_config": _PARALLEL_CONFIG_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "refs_speedup": _REFS_SPEEDUP_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
@@ -1750,12 +1847,14 @@ if _IMPORT_OK:
                  sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
                  step_cache=0.0, block_cache=0.0, quality_enhance=None, refs_speedup=False, pinned_memory=False,
                  quality=None, sol_tau=None, sol_version=None,
-                 sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
+                 sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None,
+                 parallel_config=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
-                refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache)
+                refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache,
+                parallel_config=parallel_config)
             return (p,)
 
     class QuantFuncQwenImageLoader(_QuantFuncLoaderBase):
@@ -1774,6 +1873,7 @@ if _IMPORT_OK:
                 "sparse_attn": _SPARSE_ATTN_OFF_INPUT,
                 "step_cache": _STEP_CACHE_INPUT,
                 "block_cache": _BLOCK_CACHE_INPUT,
+                "parallel_config": _PARALLEL_CONFIG_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "refs_speedup": _REFS_SPEEDUP_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
@@ -1788,12 +1888,14 @@ if _IMPORT_OK:
                  sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
                  step_cache=0.0, block_cache=0.0, quality_enhance=None, refs_speedup=False, pinned_memory=False,
                  quality=None, sol_tau=None, sol_version=None,
-                 sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
+                 sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None,
+                 parallel_config=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
-                refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache)
+                refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache,
+                parallel_config=parallel_config)
             return (p,)
 
     class QuantFuncWan22Loader(_QuantFuncLoaderBase):
@@ -1812,6 +1914,7 @@ if _IMPORT_OK:
                 "sparse_attn": _SPARSE_ATTN_ON_INPUT,
                 "step_cache": _STEP_CACHE_INPUT,
                 "block_cache": _BLOCK_CACHE_INPUT,
+                "parallel_config": _PARALLEL_CONFIG_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
             }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
@@ -1825,12 +1928,13 @@ if _IMPORT_OK:
                  attention_backend="auto", sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
                  step_cache=0.0, block_cache=0.0, quality_enhance=None, pinned_memory=False,
                  quality=None, sol_tau=None, sol_version=None, sol_enabled=None,
-                 sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
+                 sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None,
+                 parallel_config=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
-                step_cache=step_cache, block_cache=block_cache)
+                step_cache=step_cache, block_cache=block_cache, parallel_config=parallel_config)
             return (p,)
 
     class QuantFuncIdeogram46Loader(_QuantFuncLoaderBase):
@@ -1849,6 +1953,7 @@ if _IMPORT_OK:
                 "sparse_attn": _SPARSE_ATTN_OFF_INPUT,
                 "step_cache": _STEP_CACHE_INPUT,
                 "block_cache": _BLOCK_CACHE_INPUT,
+                "parallel_config": _PARALLEL_CONFIG_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "refs_speedup": _REFS_SPEEDUP_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
@@ -1863,12 +1968,14 @@ if _IMPORT_OK:
                  sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
                  step_cache=0.0, block_cache=0.0, quality_enhance=None, refs_speedup=False, pinned_memory=False,
                  quality=None, sol_tau=None, sol_version=None,
-                 sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
+                 sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None,
+                 parallel_config=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
-                refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache)
+                refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache,
+                parallel_config=parallel_config)
             return (p,)
 
     class QuantFuncZImageLoader(_QuantFuncLoaderBase):
@@ -1887,6 +1994,7 @@ if _IMPORT_OK:
                 "sparse_attn": _SPARSE_ATTN_OFF_INPUT,
                 "step_cache": _STEP_CACHE_INPUT,
                 "block_cache": _BLOCK_CACHE_INPUT,
+                "parallel_config": _PARALLEL_CONFIG_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "refs_speedup": _REFS_SPEEDUP_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
@@ -1900,12 +2008,14 @@ if _IMPORT_OK:
                  sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
                  step_cache=0.0, block_cache=0.0, quality_enhance=None, refs_speedup=False, pinned_memory=False,
                  quality=None, sol_tau=None, sol_version=None,
-                 sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
+                 sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None,
+                 parallel_config=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
-                refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache)
+                refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache,
+                parallel_config=parallel_config)
             return (p,)
 
     class QuantFuncFibo2Loader(_QuantFuncLoaderBase):
@@ -1924,6 +2034,7 @@ if _IMPORT_OK:
                 "sparse_attn": _SPARSE_ATTN_OFF_INPUT,
                 "step_cache": _STEP_CACHE_INPUT,
                 "block_cache": _BLOCK_CACHE_INPUT,
+                "parallel_config": _PARALLEL_CONFIG_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "refs_speedup": _REFS_SPEEDUP_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
@@ -1938,12 +2049,14 @@ if _IMPORT_OK:
                  sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
                  step_cache=0.0, block_cache=0.0, quality_enhance=None, refs_speedup=False, pinned_memory=False,
                  quality=None, sol_tau=None, sol_version=None,
-                 sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None):
+                 sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None,
+                 parallel_config=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
-                refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache)
+                refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache,
+                parallel_config=parallel_config)
             return (p,)
 
     class QuantFuncNativeLoRA:
@@ -2229,10 +2342,11 @@ if _IMPORT_OK:
                         "max": qfh3up.SHARPNESS_MAX,
                         "step": 1,
                         "tooltip": (
-                            "Neural upscaler sharpness tier (1 = softest/most faithful, 3 = balanced default, 6 = sharpest; "
+                            "Neural upscaler sharpness tier (1 = natural default (softest/most faithful), 6 = sharpest; "
                             "applied when upscale_model is selected)."
                         ),
                     }),
+                    "parallel_config": _PARALLEL_CONFIG_INPUT,
                 },
             }
 
@@ -2255,7 +2369,7 @@ if _IMPORT_OK:
                 return str(exc)
             return True
 
-        def upscale(self, samples, scale_by, upscale_method, target_width=None, target_height=None, upscale_model=qfh3up.UPSCALE_MODEL_NONE, sharpness=qfh3up.SHARPNESS_DEFAULT):
+        def upscale(self, samples, scale_by, upscale_method, target_width=None, target_height=None, upscale_model=qfh3up.UPSCALE_MODEL_NONE, sharpness=qfh3up.SHARPNESS_DEFAULT, parallel_config=None):
             import math as _math
             import comfy.latent_formats
             import comfy.nested_tensor
@@ -2339,22 +2453,28 @@ if _IMPORT_OK:
                 video = comfy.utils.common_upscale(video, out_w // px, out_h // px, upscale_method, "disabled")
                 out.pop("qf_neural_upscaled", None)
             else:
-                video = qfh3up.upscale_video_latent(video, out_h // px, out_w // px, model_path, sharpness=sharp)
+                video = qfh3up.upscale_video_latent(video, out_h // px, out_w // px, model_path, sharpness=sharp,
+                                                     parallel_config=parallel_config)
                 out["qf_neural_upscaled"] = True
             out["samples"] = comfy.nested_tensor.NestedTensor((video, audio))
             return (out, out_w, out_h)
 
     from .qf_h3_flex_scheduler import QuantFuncH3FlexScheduler
     from .qf_h3_progressive_sampler import QuantFuncH3ProgressiveSampler
-    from . import qf_face_detect
     from .qf_face_detect import QuantFuncFaceDetect
     from .qf_region_refine import QuantFuncRegionRefine
-    from . import qf_h3_vae
     from .qf_h3_vae import QuantFuncH3VAE
     from .qf_fast_vae import QuantFuncFastVAE
     from .qf_ideogram46_modelpatcher import QuantFuncIdeogram46Scheduler
     from .qf_video_resolution import QuantFuncVideoResolution
     from .qf_cond_select import QuantFuncConditionSelect
+    from .qf_multigpu import QuantFuncMultiGPUConfig
+    from .qf_pssr import QuantFuncPSSRLoader, QuantFuncPSSRUpscale
+    from .qf_openh3_regenerate import QuantFuncOpenH3Regenerate
+    from .qf_vsr_seedvr2 import QuantFuncSeedVR2Loader, QuantFuncSeedVR2Upscale
+    from .qf_vsr_relayvsr import QuantFuncRelayVSRLoader, QuantFuncRelayVSRUpscale
+    from .qf_vsr_flashvsr import QuantFuncFlashVSRLoader, QuantFuncFlashVSRUpscale
+    from .qf_fast_clip import QuantFuncFastCLIP
 
     NODE_CLASS_MAPPINGS.update({
         "QuantFuncLTXLoader": QuantFuncLTXLoader,
@@ -2372,6 +2492,7 @@ if _IMPORT_OK:
         "QuantFuncFibo2Loader": QuantFuncFibo2Loader,
         "QuantFuncNativeLoRA": QuantFuncNativeLoRA,
         "QuantFuncConditionSelect": QuantFuncConditionSelect,
+        "QuantFuncMultiGPUConfig": QuantFuncMultiGPUConfig,
         "QuantFuncH3LatentUpscale": QuantFuncH3LatentUpscale,
         "QuantFuncH3FlexScheduler": QuantFuncH3FlexScheduler,
         "QuantFuncH3ProgressiveSampler": QuantFuncH3ProgressiveSampler,
@@ -2381,6 +2502,16 @@ if _IMPORT_OK:
         "QuantFuncH3VAE": QuantFuncH3VAE,
         "QuantFuncFastVAE": QuantFuncFastVAE,
         "QuantFuncVideoResolution": QuantFuncVideoResolution,
+        "QuantFuncPSSRLoader": QuantFuncPSSRLoader,
+        "QuantFuncPSSRUpscale": QuantFuncPSSRUpscale,
+        "QuantFuncOpenH3Regenerate": QuantFuncOpenH3Regenerate,
+        "QuantFuncSeedVR2Loader": QuantFuncSeedVR2Loader,
+        "QuantFuncSeedVR2Upscale": QuantFuncSeedVR2Upscale,
+        "QuantFuncRelayVSRLoader": QuantFuncRelayVSRLoader,
+        "QuantFuncRelayVSRUpscale": QuantFuncRelayVSRUpscale,
+        "QuantFuncFlashVSRLoader": QuantFuncFlashVSRLoader,
+        "QuantFuncFlashVSRUpscale": QuantFuncFlashVSRUpscale,
+        "QuantFuncFastCLIP": QuantFuncFastCLIP,
     })
     NODE_DISPLAY_NAME_MAPPINGS.update({
         "QuantFuncLTXLoader": "QuantFunc LTX-2 Loader",
@@ -2398,6 +2529,7 @@ if _IMPORT_OK:
         "QuantFuncFibo2Loader": "QuantFunc FIBO-2.0 Loader",
         "QuantFuncNativeLoRA": qfmp.NATIVE_LORA_NODE,
         "QuantFuncConditionSelect": "QuantFunc Condition Select",
+        "QuantFuncMultiGPUConfig": "QuantFunc Multi-GPU Config",
         "QuantFuncH3LatentUpscale": "QuantFunc MiniMax-H3 Latent Upscale",
         "QuantFuncH3FlexScheduler": "QuantFunc MiniMax-H3 Flex Scheduler",
         "QuantFuncH3ProgressiveSampler": "QuantFunc MiniMax-H3 Progressive Sampler",
@@ -2407,6 +2539,16 @@ if _IMPORT_OK:
         "QuantFuncH3VAE": "QuantFunc Fast VAE",
         "QuantFuncFastVAE": "QuantFunc Universal Fast VAE",
         "QuantFuncVideoResolution": "QuantFunc Video Resolution",
+        "QuantFuncPSSRLoader": "QuantFunc PSSR Loader",
+        "QuantFuncPSSRUpscale": "QuantFunc PSSR Video Upscale",
+        "QuantFuncOpenH3Regenerate": "QuantFunc Open-H3 Regenerate (2K / 4K)",
+        "QuantFuncSeedVR2Loader": "QuantFunc SeedVR2 Loader",
+        "QuantFuncSeedVR2Upscale": "QuantFunc SeedVR2 Upscale",
+        "QuantFuncRelayVSRLoader": "QuantFunc RelayVSR Loader",
+        "QuantFuncRelayVSRUpscale": "QuantFunc RelayVSR Upscale",
+        "QuantFuncFlashVSRLoader": "QuantFunc FlashVSR Loader",
+        "QuantFuncFlashVSRUpscale": "QuantFunc FlashVSR Upscale",
+        "QuantFuncFastCLIP": "QuantFunc Fast CLIP",
     })
 
     try:

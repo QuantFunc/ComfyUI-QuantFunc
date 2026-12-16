@@ -1,0 +1,2933 @@
+"""Pure-CPU unit, contract, security, and wrapper-fidelity tests for QuantFuncFastCLIP and qf_clip_convert."""
+
+from __future__ import annotations
+
+import ctypes
+import importlib.util
+import json
+import os
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import types
+from types import SimpleNamespace
+from typing import Any
+
+import torch
+
+_TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+_PLUGIN_DIR = os.path.dirname(_TESTS_DIR)
+if _PLUGIN_DIR not in sys.path:
+    sys.path.insert(0, _PLUGIN_DIR)
+_SCRIPTS_DIR = os.path.join(_PLUGIN_DIR, "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+
+def _ensure_comfy_on_path() -> str | None:
+    env_root = os.environ.get("COMFY_ROOT", "").strip()
+    if env_root and os.path.isfile(os.path.join(env_root, "comfy", "sd.py")):
+        if env_root not in sys.path:
+            sys.path.insert(0, env_root)
+        return env_root
+    cur = _PLUGIN_DIR
+    for _ in range(6):
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+        if os.path.isfile(os.path.join(cur, "comfy", "sd.py")):
+            if cur not in sys.path:
+                sys.path.insert(0, cur)
+            return cur
+    return None
+
+
+_COMFY_ROOT = _ensure_comfy_on_path()
+if _COMFY_ROOT is None:
+    raise RuntimeError("COMFY_ROOT is required for fast_clip_node_test")
+
+_saved_argv = list(sys.argv)
+sys.argv = [sys.argv[0], "--cpu"]
+import comfy.options  # noqa: E402
+
+comfy.options.enable_args_parsing()
+import comfy.cli_args  # noqa: E402
+
+comfy.cli_args.args.cpu = True
+sys.argv = _saved_argv
+
+import qf_capi  # noqa: E402
+import qf_checkpoint_convert as cc  # noqa: E402
+import qf_clip_convert  # noqa: E402
+import qf_engine  # noqa: E402
+import qf_fast_clip  # noqa: E402
+
+
+def _assert_raises(exc_cls: type[BaseException], fn: Any, *args: Any, **kwargs: Any) -> str:
+    try:
+        fn(*args, **kwargs)
+    except exc_cls as exc:
+        return str(exc)
+    raise AssertionError(f"Expected {exc_cls.__name__} from {getattr(fn, '__name__', fn)}")
+
+
+def _write_safetensors(
+    path: Path | str,
+    entries: dict[str, tuple[str, list[int], bytes]],
+    metadata: dict[str, str] | None = None,
+) -> Path:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    header: dict[str, Any] = {}
+    if metadata is not None:
+        header["__metadata__"] = dict(metadata)
+    blob = bytearray()
+    for name, (dt, shape, raw) in entries.items():
+        lo = len(blob)
+        blob.extend(raw)
+        hi = len(blob)
+        header[name] = {"dtype": dt, "shape": list(shape), "data_offsets": [lo, hi]}
+    hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    pad = (8 - (len(hdr_bytes) % 8)) % 8
+    hdr_bytes = hdr_bytes + (b" " * pad)
+    p.write_bytes(struct.pack("<Q", len(hdr_bytes)) + hdr_bytes + bytes(blob))
+    return p
+
+
+def _tensor_entry(t: torch.Tensor, dt_name: str | None = None) -> tuple[str, list[int], bytes]:
+    if dt_name is None:
+        dt_map = {
+            torch.bfloat16: "BF16",
+            torch.float16: "F16",
+            torch.float32: "F32",
+            torch.int8: "I8",
+            torch.uint8: "U8",
+            torch.float8_e4m3fn: "F8_E4M3",
+        }
+        dt_name = dt_map[t.dtype]
+    return (dt_name, list(t.shape), cc.tensor_to_bytes(t.contiguous()))
+
+
+def _cq_entry(obj: dict[str, Any]) -> tuple[str, list[int], bytes]:
+    raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    return ("U8", [len(raw)], raw)
+
+
+def _stub_fp(root: Path) -> Any:
+    return types.SimpleNamespace(
+        get_full_path_or_raise=lambda _cat, name: str(root / name),
+        get_folder_paths=lambda _cat: [],
+    )
+
+
+def _read_all_safetensors(path: Path) -> tuple[dict[str, tuple[Any, torch.Tensor]], dict[str, Any]]:
+    fh, st = cc.open_regular_file_nonblock(str(path))
+    try:
+        tensors, meta, data_start = cc.read_safetensors_header(fh, st.st_size, path=str(path))
+        out: dict[str, tuple[Any, torch.Tensor]] = {}
+        for k, info in tensors.items():
+            out[k] = (info, cc._read_full_tensor(fh, data_start, info))  # noqa: SLF001
+        return out, meta
+    finally:
+        fh.close()
+
+
+def _make_sylvester_h256() -> torch.Tensor:
+    h = torch.tensor([[1.0]], dtype=torch.float32)
+    for _ in range(8):
+        h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
+    return h / 16.0
+
+
+def test_capi_structs_enums_and_old_engine_compat() -> None:
+    """U20/M20: Core 25 signatures frozen, CLIP #86..#94 structs match qf_capi.h, old engines degrade safely."""
+    assert len(qf_capi._CAPI_SIGNATURES) == 25  # noqa: SLF001
+    assert len(qf_capi.__all__) == 35
+    assert len(qf_capi._OPTIONAL_CLIP_CAPI_SIGNATURES) == 9  # noqa: SLF001
+
+    names = [n for n, _, _ in qf_capi._OPTIONAL_CLIP_CAPI_SIGNATURES]  # noqa: SLF001
+    assert names == [
+        "qf_clip_probe",
+        "qf_clip_create",
+        "qf_clip_destroy",
+        "qf_clip_get_info",
+        "qf_clip_encode",
+        "qf_clip_set_runtime_options",
+        "qf_clip_unload_vram",
+        "qf_clip_resident_vram_bytes",
+        "qf_clip_get_stats",
+    ]
+    assert len(qf_capi.QFClipConfig._fields_) == 9
+    assert len(qf_capi.QFClipInfo._fields_) == 13
+    assert len(qf_capi.QFClipEncodeParams._fields_) == 21
+    assert qf_capi.QF_CLIP_CFG_FLAG_KNOWN_MASK == 0x1
+    assert qf_capi.QF_CLIP_FLAG_KNOWN_MASK == 0x7F
+    assert (
+        qf_capi.QF_CLIP_FLAG_FINAL_NORM_TAPS
+        | qf_capi.QF_CLIP_FLAG_OUTPUT_FP32
+        | qf_capi.QF_CLIP_FLAG_RETURN_POOLED
+        | qf_capi.QF_CLIP_FLAG_FORCE_DENSE
+        | qf_capi.QF_CLIP_FLAG_HAS_MROPE_3D
+        | qf_capi.QF_CLIP_FLAG_OUTPUT_ALL_STACK
+        | qf_capi.QF_CLIP_FLAG_TRUNCATE_RIGHT_PAD
+    ) == 0x7F
+    assert qf_capi.QF_CLIP_SPARSE_OFF == 0 and qf_capi.QF_CLIP_SPARSE_BALANCED == 1 and qf_capi.QF_CLIP_SPARSE_FAST == 2
+    assert qf_capi.QF_CLIP_ARCH_GEMMA3 == 7
+
+    # Legacy 0.0.27 engine missing qf_clip_* must return False and NOT crash
+    legacy_lib = types.SimpleNamespace(qf_version=lambda: b"0.0.27")
+    assert qf_engine._bind_optional_clip(legacy_lib) is False  # noqa: SLF001
+    assert qf_engine.has_native_clip_api(legacy_lib) is False
+
+    # Full 0.0.28+ lib binds cleanly
+    full_lib = types.SimpleNamespace(**{n: (lambda *_a, **_k: 0) for n in names})
+    assert qf_engine._bind_optional_clip(full_lib) is True  # noqa: SLF001
+    assert qf_engine.has_native_clip_api(full_lib) is True
+
+
+def test_ui_schema_33_types_boolean_order_and_zero_api_key() -> None:
+    """U20/U21/M06/M18: Node schema preserves 33+auto types, sparse_attn='off', BOOLEAN last, 0 api_key."""
+    cls = qf_fast_clip.QuantFuncFastCLIP
+    assert not cls.__name__.endswith("Loader")
+    assert cls.RETURN_TYPES == ("CLIP",)
+    assert cls.FUNCTION == "load_clip"
+    assert cls.CATEGORY == "QuantFunc"
+
+    it = cls.INPUT_TYPES()
+    req = it["required"]
+    opt = it["optional"]
+    assert "api_key" not in req and "api_key" not in opt and "api_key" not in it.get("hidden", {})
+    assert req["type"][0][0] == "auto" and len(req["type"][0]) == 34
+    assert req["type"][1]["default"] == "auto"
+    assert req["attention_backend"] == (["auto", "int8", "fp16", "int4"], {"default": "auto", "tooltip": req["attention_backend"][1]["tooltip"]})
+    assert req["sparse_attn"][0] == ["off", "balanced", "fast"]
+    assert req["sparse_attn"][1]["default"] == "off"
+
+    # M18: all BOOLEAN inputs strictly after non-BOOLEAN inputs
+    ordered = [(k, v[0]) for k, v in list(req.items()) + list(opt.items())]
+    first_bool = next((i for i, (_k, t) in enumerate(ordered) if t == "BOOLEAN"), len(ordered))
+    assert all(t == "BOOLEAN" for _k, t in ordered[first_bool:])
+    assert ordered[-1] == ("unload_after_encode", "BOOLEAN")
+
+    assert cls.VALIDATE_INPUTS(type="flux2", attention_backend="auto", sparse_attn="off") is True
+    assert isinstance(cls.VALIDATE_INPUTS(sparse_attn="bogus"), str)
+    assert isinstance(cls.VALIDATE_INPUTS(attention_backend="invalid_attn"), str)
+
+    # Registration in plugin __init__.py when ComfyUI imports cleanly
+    spec = importlib.util.spec_from_file_location("qfn_clip_reg_chk", os.path.join(_PLUGIN_DIR, "__init__.py"))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["qfn_clip_reg_chk"] = mod
+    spec.loader.exec_module(mod)
+    assert getattr(mod, "_IMPORT_OK", False) is True
+    assert "QuantFuncFastCLIP" in mod.NODE_CLASS_MAPPINGS
+    assert mod.NODE_DISPLAY_NAME_MAPPINGS["QuantFuncFastCLIP"] == "QuantFunc Fast CLIP"
+    node_it = mod.NODE_CLASS_MAPPINGS["QuantFuncFastCLIP"].INPUT_TYPES()
+    assert "api_key" not in node_it.get("optional", {}) and "log_level" not in node_it.get("hidden", {})
+
+
+def test_header_preflight_broken_symlink_auto_disambiguation_and_fallback_policy() -> None:
+    """U01-U03/U20/M17: Broken symlinks, auto ambiguity fail-loud, FP8 fallback, and incompat quant fail-loud."""
+    loader = qf_fast_clip.QuantFuncFastCLIP()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        fp = _stub_fp(root)
+
+        # 1) Broken symlink and self-loop ELOOP symlink must fail loud immediately
+        dangling = root / "dangling.safetensors"
+        os.symlink(str(root / "missing.safetensors"), dangling)
+        _assert_raises(RuntimeError, loader.load_clip, "dangling.safetensors", _folder_paths=fp)
+
+        loop_a = root / "loop_a.safetensors"
+        loop_b = root / "loop_b.safetensors"
+        os.symlink(str(loop_b), loop_a)
+        os.symlink(str(loop_a), loop_b)
+        _assert_raises(RuntimeError, loader.load_clip, "loop_a.safetensors", _folder_paths=fp)
+
+        # 2) Unambiguous auto-resolution signatures
+        umt5_p = _write_safetensors(
+            root / "umt5.safetensors",
+            {
+                "shared.weight": ("BF16", [16, 4096], b"\x00" * (16 * 4096 * 2)),
+                "encoder.block.23.layer.1.DenseReluDense.wi_1.weight": ("BF16", [10240, 4], b"\x00" * (10240 * 4 * 2)),
+                "encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight": ("F32", [32, 64], b"\x00" * (32 * 64 * 4)),
+            },
+        )
+        assert qf_fast_clip.inspect_clip_checkpoint(str(umt5_p), type_name="auto")["resolved_type"] == "wan"
+
+        g4_p = _write_safetensors(
+            root / "gemma4_12b.safetensors",
+            {
+                "model.layers.0.input_layernorm.weight": ("BF16", [3840], b"\x00" * (3840 * 2)),
+                "model.layers.47.self_attn.q_norm.weight": ("BF16", [256], b"\x00" * (256 * 2)),
+                "text_embedding_projection.video_aggregate_embed.weight": ("BF16", [16, 16], b"\x00" * (16 * 16 * 2)),
+            },
+        )
+        assert qf_fast_clip.inspect_clip_checkpoint(str(g4_p), type_name="auto")["resolved_type"] == "ltxv"
+
+        h3_p = _write_safetensors(
+            root / "h3_32b.safetensors",
+            {
+                "model.layers.0.input_layernorm.weight": ("BF16", [5120], b"\x00" * (5120 * 2)),
+                "model.layers.0.self_attn.q_norm.weight": ("BF16", [128], b"\x00" * (128 * 2)),
+                "visual.deepstack_merger_list.0.norm.weight": ("BF16", [128], b"\x00" * (128 * 2)),
+            },
+        )
+        assert qf_fast_clip.inspect_clip_checkpoint(str(h3_p), type_name="auto")["resolved_type"] == "minimax"
+
+        q25_p = _write_safetensors(
+            root / "qwen25_7b.safetensors",
+            {
+                "model.layers.0.input_layernorm.weight": ("BF16", [3584], b"\x00" * (3584 * 2)),
+                "model.layers.0.self_attn.k_proj.bias": ("BF16", [512], b"\x00" * (512 * 2)),
+            },
+        )
+        assert qf_fast_clip.inspect_clip_checkpoint(str(q25_p), type_name="auto")["resolved_type"] == "qwen_image"
+
+        # 3) M17: Shared H==2560, H==4096+visual, H==4096 Qwen3 MUST fail loud on type='auto'
+        _write_safetensors(
+            root / "qwen3_4b.safetensors",
+            {
+                "model.layers.0.input_layernorm.weight": ("BF16", [2560], b"\x00" * (2560 * 2)),
+                "model.layers.0.self_attn.q_norm.weight": ("BF16", [128], b"\x00" * (128 * 2)),
+            },
+        )
+        msg_2560 = _assert_raises(RuntimeError, loader.load_clip, "qwen3_4b.safetensors", type="auto", _folder_paths=fp)
+        assert "2560" in msg_2560 and "explicitly" in msg_2560
+
+        _write_safetensors(
+            root / "qwen3vl_8b.safetensors",
+            {
+                "model.layers.0.input_layernorm.weight": ("BF16", [4096], b"\x00" * (4096 * 2)),
+                "model.layers.0.self_attn.q_norm.weight": ("BF16", [128], b"\x00" * (128 * 2)),
+                "visual.merger.norm.weight": ("BF16", [4096], b"\x00" * (4096 * 2)),
+            },
+        )
+        msg_4096v = _assert_raises(RuntimeError, loader.load_clip, "qwen3vl_8b.safetensors", type="auto", _folder_paths=fp)
+        assert "4096" in msg_4096v
+
+        _write_safetensors(
+            root / "qwen3_9b.safetensors",
+            {
+                "model.layers.0.input_layernorm.weight": ("BF16", [4096], b"\x00" * (4096 * 2)),
+                "model.layers.0.self_attn.q_norm.weight": ("BF16", [128], b"\x00" * (128 * 2)),
+            },
+        )
+        _assert_raises(RuntimeError, loader.load_clip, "qwen3_9b.safetensors", type="auto", _folder_paths=fp)
+
+        # Explicit type on standard BF16/FP8 (.comfy_quant) transparently falls back to stock comfy loader
+        fb_calls: list[dict[str, Any]] = []
+
+        def _fake_stock_load(**kwargs: Any) -> Any:
+            fb_calls.append(kwargs)
+            return SimpleNamespace(tag="stock_fallback")
+
+        (res_std,) = loader.load_clip(
+            "qwen3_4b.safetensors",
+            type="lumina2",
+            _folder_paths=fp,
+            _lib=types.SimpleNamespace(qf_version=lambda: b"0.0.27"),
+            _comfy_load_clip=_fake_stock_load,
+        )
+        assert res_std.tag == "stock_fallback" and len(fb_calls) == 1
+
+        # Gemma4-E4B style FP8 checkpoint WITH .comfy_quant={"format":"float8_e4m3fn"} must transparently fall back!
+        fp8_cq_p = _write_safetensors(
+            root / "gemma4_e4b_fp8.safetensors",
+            {
+                "model.layers.0.self_attn.q_proj.weight": ("F8_E4M3", [4, 4], b"\x00" * 16),
+                "model.layers.0.self_attn.q_proj.comfy_quant": _cq_entry({"format": "float8_e4m3fn"}),
+            },
+        )
+
+        class _UnsupProbeLib:
+            def __init__(self, code: int = qf_capi.QF_ERR_UNSUPPORTED, err: bytes = b"QF:TE_ARCH_UNSUP: Gemma4-E4B") -> None:
+                self._err = err
+                self._code = code
+
+            def qf_last_error(self) -> bytes:
+                return self._err
+
+            def qf_clip_probe(self, _p: bytes, _c: Any, _i: Any) -> int:
+                return self._code
+
+            def qf_clip_create(self, *_a: Any) -> int:
+                return self._code
+
+            def qf_clip_destroy(self, *_a: Any) -> None:
+                return None
+
+            def qf_clip_get_info(self, *_a: Any) -> int:
+                return 0
+
+            def qf_clip_encode(self, *_a: Any) -> int:
+                return 0
+
+            def qf_clip_set_runtime_options(self, *_a: Any) -> int:
+                return 0
+
+            def qf_clip_unload_vram(self, *_a: Any) -> int:
+                return 0
+
+            def qf_clip_resident_vram_bytes(self, *_a: Any) -> int:
+                return 0
+
+            def qf_clip_get_stats(self, *_a: Any) -> int:
+                return 0
+
+        fb_calls.clear()
+        (res_fp8,) = loader.load_clip(
+            str(fp8_cq_p.name),
+            type="ltxv",
+            _folder_paths=fp,
+            _lib=_UnsupProbeLib(),
+            _comfy_load_clip=_fake_stock_load,
+        )
+        assert res_fp8.tag == "stock_fallback" and len(fb_calls) == 1
+
+        # 4) U03/M17: Incompatible quantized checkpoints (e.g. nvfp4 on <SM120, mixed quant, or legacy engine) MUST fail loud & NEVER call stock load!
+        fb_calls.clear()
+        _write_safetensors(
+            root / "nvfp4_te.safetensors",
+            {
+                "model.layers.0.self_attn.q_proj.weight": ("U8", [4, 2], b"\x00" * 8),
+                "model.layers.0.self_attn.q_proj.comfy_quant": _cq_entry({"format": "nvfp4"}),
+            },
+        )
+        msg_sm = _assert_raises(
+            RuntimeError,
+            loader.load_clip,
+            "nvfp4_te.safetensors",
+            type="minimax",
+            _folder_paths=fp,
+            _lib=_UnsupProbeLib(code=qf_capi.QF_ERR_UNSUPPORTED, err=b"QF:K_NVFP4_SM: SM89 cannot run nvfp4"),
+            _comfy_load_clip=_fake_stock_load,
+        )
+        assert "K_NVFP4_SM" in msg_sm
+        assert fb_calls == []
+
+        # Quantized weight with device="cpu" must fail loud
+        _write_safetensors(
+            root / "int8_te.safetensors",
+            {
+                "model.layers.0.self_attn.q_proj.weight": ("I8", [4, 256], b"\x00" * 1024),
+                "model.layers.0.self_attn.q_proj.comfy_quant": _cq_entry(
+                    {"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 256}
+                ),
+            },
+        )
+        _assert_raises(
+            RuntimeError,
+            loader.load_clip,
+            "int8_te.safetensors",
+            type="flux2",
+            device="cpu",
+            _folder_paths=fp,
+            _comfy_load_clip=_fake_stock_load,
+        )
+        assert fb_calls == []
+
+        # Legacy engine lacking qf_clip_* must fail loud on quantized weights (never fallback)
+        _assert_raises(
+            RuntimeError,
+            loader.load_clip,
+            "int8_te.safetensors",
+            type="flux2",
+            _folder_paths=fp,
+            _lib=types.SimpleNamespace(qf_version=lambda: b"0.0.27"),
+            _comfy_load_clip=_fake_stock_load,
+        )
+        assert fb_calls == []
+
+
+def test_native_clip_encode_flags_4_wrappers_and_unload_after_encode() -> None:
+    """U07/U09/U20/M23-M28: Flag propagation, unload_after_encode=True VRAM zeroing, and ComfyUI wrapper fidelity."""
+    import comfy.text_encoders.fibo2 as fb2  # noqa: PLC0415
+    import comfy.text_encoders.flux as flx  # noqa: PLC0415
+    import comfy.text_encoders.minimax as mmx  # noqa: PLC0415
+
+    class _MockClipLib:
+        def __init__(self, *, arch: int, hidden: int, layers: int, qf_dtype: int = qf_capi.QF_DTYPE_BF16) -> None:
+            self.arch = arch
+            self.hidden = hidden
+            self.layers = layers
+            self.qf_dtype = qf_dtype
+            self.resident = 123_456
+            self.encode_calls: list[dict[str, Any]] = []
+            self.unload_calls = 0
+            self.destroyed = 0
+
+        def qf_last_error(self) -> bytes:
+            return b""
+
+        def qf_clip_probe(self, _p: bytes, cfg_ptr: Any, info_ptr: Any) -> int:
+            info = info_ptr._obj
+            info.struct_size = ctypes.sizeof(qf_capi.QFClipInfo)
+            info.arch = self.arch
+            info.weight_fmt = qf_capi.QF_CLIP_FMT_INT8_CONVROT
+            info.hidden_size = self.hidden
+            info.num_layers = self.layers
+            info.num_q_heads = 16
+            info.num_kv_heads = 8
+            info.head_dim = 128
+            info.vocab_size = 151936
+            info.act_dtype = self.qf_dtype
+            info.has_vision_tower = 0
+            info.supports_current_sm = 1
+            info.estimated_weight_bytes = self.resident
+            return qf_capi.QF_OK
+
+        def qf_clip_create(self, _p: bytes, cfg_ptr: Any, out_h: Any) -> int:
+            out_h._obj.value = 0xCAFE1111
+            return qf_capi.QF_OK
+
+        def qf_clip_destroy(self, _h: Any) -> None:
+            self.destroyed += 1
+
+        def qf_clip_get_info(self, _h: Any, _i: Any) -> int:
+            return qf_capi.QF_OK
+
+        def qf_clip_encode(self, _h: Any, ep_ptr: Any) -> int:
+            ep = ep_ptr._obj
+            bsz = int(ep.batch_size)
+            seq = int(ep.seq_len)
+            taps = [int(ep.tap_layers_host[i]) for i in range(int(ep.num_taps))] if ep.num_taps > 0 else []
+            pos_3d = None
+            if ep.position_ids_host:
+                if ep.flags & qf_capi.QF_CLIP_FLAG_HAS_MROPE_3D:
+                    pos_3d = [int(ep.position_ids_host[i]) for i in range(3 * bsz * seq)]
+                else:
+                    pos_3d = [int(ep.position_ids_host[i]) for i in range(bsz * seq)]
+            self.encode_calls.append(
+                {
+                    "flags": int(ep.flags),
+                    "bsz": bsz,
+                    "seq": seq,
+                    "taps": taps,
+                    "single_int_pre_norm": int(ep.single_int_pre_norm),
+                    "has_ids": bool(ep.input_ids_host),
+                    "has_embeds": bool(ep.inputs_embeds_dev),
+                    "pos_ids": pos_3d,
+                    "out_bytes": int(ep.out_hidden_bytes),
+                }
+            )
+            # Fill deterministic nonzero float/bf16 values matching out_hidden_bytes
+            dt = torch.float32 if (ep.flags & qf_capi.QF_CLIP_FLAG_OUTPUT_FP32) else (
+                torch.float16 if self.qf_dtype == qf_capi.QF_DTYPE_FP16 else torch.bfloat16
+            )
+            elem_b = 4 if dt == torch.float32 else 2
+            n_el = int(ep.out_hidden_bytes) // elem_b
+            fill = torch.full((n_el,), 0.5, dtype=dt)
+            ctypes.memmove(int(ep.out_hidden_dev), int(fill.data_ptr()), int(ep.out_hidden_bytes))
+            if ep.flags & qf_capi.QF_CLIP_FLAG_RETURN_POOLED:
+                assert ep.out_pooled_dev and ep.out_pooled_bytes >= bsz * self.hidden * elem_b
+                p_el = int(ep.out_pooled_bytes) // elem_b
+                p_fill = torch.full((p_el,), 0.25, dtype=dt)
+                ctypes.memmove(int(ep.out_pooled_dev), int(p_fill.data_ptr()), int(ep.out_pooled_bytes))
+            return qf_capi.QF_OK
+
+        def qf_clip_set_runtime_options(self, *_a: Any) -> int:
+            return qf_capi.QF_OK
+
+        def qf_clip_unload_vram(self, _h: Any, out_freed: Any) -> int:
+            self.unload_calls += 1
+            freed = self.resident
+            self.resident = 0
+            out_freed._obj.value = freed
+            return qf_capi.QF_OK
+
+        def qf_clip_resident_vram_bytes(self, _h: Any, out_b: Any) -> int:
+            out_b._obj.value = self.resident
+            return qf_capi.QF_OK
+
+        def qf_clip_get_stats(self, *_a: Any) -> int:
+            return qf_capi.QF_OK
+
+    # 1) Direct _FastClipHandleHolder all-7-flag + M-RoPE + unload_after_encode test (M23-M28)
+    mock_lib = _MockClipLib(arch=qf_capi.QF_CLIP_ARCH_QWEN3, hidden=256, layers=36)
+    cfg = qf_fast_clip._build_clip_config(  # noqa: SLF001
+        device_id=0, attn_backend="auto", sparse_attn="off", vram_budget_mb=0, enable_cuda_graph="auto"
+    )
+    assert cfg.sparse_mode == qf_capi.QF_CLIP_SPARSE_OFF
+    info = qf_capi.QFClipInfo()
+    info.struct_size = ctypes.sizeof(qf_capi.QFClipInfo)
+    mock_lib.qf_clip_probe(b"x", ctypes.byref(cfg), ctypes.byref(info))
+    holder = qf_fast_clip._FastClipHandleHolder(  # noqa: SLF001
+        lib=mock_lib, clip_handle=0xCAFE1111, info=info, device_id=0, unload_after_encode=True
+    )
+    ids = torch.tensor([[10, 20, 0, 0]], dtype=torch.int32)
+    mask = torch.tensor([[1, 1, 0, 0]], dtype=torch.int32)
+    mrope = torch.arange(12, dtype=torch.int32).reshape(3, 1, 4)
+    out_h, inter_h, pooled = holder.encode(
+        input_ids_host=ids,
+        inputs_embeds_dev=None,
+        attention_mask_host=mask,
+        position_ids_host=mrope,
+        visual_pos_mask_host=None,
+        deepstack_embeds_dev=None,
+        intermediate_output=-2,
+        final_layer_norm_intermediate=True,
+        return_pooled=True,
+        force_dense=True,
+        truncate_right_pad=True,
+        out_fp32=True,
+        torch_mod=torch,
+    )
+    rec = mock_lib.encode_calls[-1]
+    assert rec["taps"] == [34] and rec["single_int_pre_norm"] == 1 and rec["has_ids"] is True
+    assert rec["flags"] == (
+        qf_capi.QF_CLIP_FLAG_FINAL_NORM_TAPS
+        | qf_capi.QF_CLIP_FLAG_OUTPUT_FP32
+        | qf_capi.QF_CLIP_FLAG_RETURN_POOLED
+        | qf_capi.QF_CLIP_FLAG_FORCE_DENSE
+        | qf_capi.QF_CLIP_FLAG_HAS_MROPE_3D
+        | qf_capi.QF_CLIP_FLAG_TRUNCATE_RIGHT_PAD
+    )
+    assert tuple(out_h.shape) == (1, 4, 256) and tuple(inter_h.shape) == (1, 4, 256)
+    assert pooled is not None and tuple(pooled.shape) == (1, 256)
+    assert mock_lib.unload_calls == 1 and holder.resident_vram_bytes() == 0
+    holder.close()
+    assert mock_lib.destroyed == 1
+
+    # 2) Real ComfyUI zero-RAM meta construction + 4 post-projection wrapper fidelity checks!
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        fp = _stub_fp(root)
+        loader = qf_fast_clip.QuantFuncFastCLIP()
+
+        # Wrapper A: FIBO-2 (Fibo2TEModel -> 15 tap layers + rms_norm + BUNDLE_INDEX permute/flatten, incl. half-width a8w4 shape)
+        fibo_p = _write_safetensors(
+            root / "fibo2_q3vl4b.safetensors",
+            {
+                "model.layers.0.input_layernorm.weight": ("BF16", [2560], b"\x00" * (2560 * 2)),
+                "model.layers.0.post_attention_layernorm.weight": ("BF16", [2560], b"\x00" * (2560 * 2)),
+                "model.layers.0.self_attn.q_norm.weight": ("BF16", [128], b"\x00" * (128 * 2)),
+                "model.layers.0.self_attn.q_proj.weight": ("I8", [4096, 1280], b"\x00" * (4096 * 1280)),
+                "model.layers.0.self_attn.q_proj.comfy_quant": _cq_entry(
+                    {"format": "asym_w4a8_int8", "group_size": 16, "convrot": True, "convrot_groupsize": 256}
+                ),
+                "model.visual.deepstack_merger_list.0.norm.weight": ("BF16", [4096], b"\x00" * (4096 * 2)),
+                "model.visual.merger.linear_fc2.weight": ("BF16", [2560, 4096], b"\x00" * (2560 * 4096 * 2)),
+            },
+        )
+        fibo_lib = _MockClipLib(arch=qf_capi.QF_CLIP_ARCH_QWEN3, hidden=2560, layers=36)
+        (clip_fibo,) = loader.load_clip(
+            str(fibo_p.name), type="fibo2", _folder_paths=fp, _lib=fibo_lib, unload_after_encode=True
+        )
+        assert isinstance(clip_fibo.cond_stage_model, fb2.Fibo2TEModel)
+        # Verify meta-initialized layers consumed 0 real backbone bytes & adapters wired cleanly
+        fibo_out, _fibo_pooled, _fibo_extra = clip_fibo.cond_stage_model.encode_token_weights(
+            {"qwen3vl_4b": [[(10, 1.0), (20, 1.0)]]}
+        )
+        assert fibo_lib.encode_calls[-1]["taps"] == list(fb2.TAP_LAYERS)
+        assert fibo_out.shape == (1, 2, len(fb2.BUNDLE_INDEX) * 2560)
+        assert fibo_out.dtype == torch.bfloat16
+        assert clip_fibo.patcher.model_size() >= 123_456
+        clip_fibo._qf_fast_clip_holder.close()
+
+        # Wrapper B: FLUX.3 (Flux3TEModel + Flux3Qwen3VL explicit position_ids override)
+        flux3_p = _write_safetensors(
+            root / "flux3_q3vl4b.safetensors",
+            {
+                "model.layers.0.input_layernorm.weight": ("BF16", [2560], b"\x00" * (2560 * 2)),
+                "model.layers.0.post_attention_layernorm.weight": ("BF16", [2560], b"\x00" * (2560 * 2)),
+                "model.layers.0.self_attn.q_norm.weight": ("BF16", [128], b"\x00" * (128 * 2)),
+                "model.layers.0.self_attn.q_proj.weight": ("I8", [2560, 2560], b"\x00" * (2560 * 2560)),
+                "model.layers.0.self_attn.q_proj.comfy_quant": _cq_entry(
+                    {"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 256}
+                ),
+                "model.visual.deepstack_merger_list.0.norm.weight": ("BF16", [4096], b"\x00" * (4096 * 2)),
+                "model.visual.merger.linear_fc2.weight": ("BF16", [2560, 4096], b"\x00" * (2560 * 4096 * 2)),
+            },
+        )
+        flux3_lib = _MockClipLib(arch=qf_capi.QF_CLIP_ARCH_QWEN3, hidden=2560, layers=36)
+        (clip_flux3,) = loader.load_clip(
+            str(flux3_p.name), type="flux3", _folder_paths=fp, _lib=flux3_lib, unload_after_encode=False
+        )
+        assert isinstance(clip_flux3.cond_stage_model, flx.Flux3TEModel)
+        fl3_out, _fl3_p = clip_flux3.cond_stage_model.encode_token_weights(
+            {"qwen3vl_4b": [[(10, 1.0), (151643, 1.0)]]}
+        )
+        assert flux3_lib.encode_calls[-1]["taps"] == [4, 8, 12, 16, 20, 24, 28, 32]
+        assert flux3_lib.encode_calls[-1]["pos_ids"] == [0, 1]  # Flux3Qwen3VL pads -> rope pos 1
+        assert fl3_out.shape == (1, 2, 8 * 2560)
+        assert flux3_lib.resident == 123_456
+        clip_flux3.patcher.partially_unload(torch.device("cpu"), 1024)
+        assert flux3_lib.resident == 0
+        clip_flux3._qf_fast_clip_holder.close()
+
+        # Wrapper C: PH3Image (MiniMax-H3-Image -> TextConnector [B, S, 5120] + minimax_token_tags)
+        ph3_entries = {
+            "model.layers.0.input_layernorm.weight": ("BF16", [2560], b"\x00" * (2560 * 2)),
+            "model.layers.0.post_attention_layernorm.weight": ("BF16", [2560], b"\x00" * (2560 * 2)),
+            "model.layers.0.self_attn.q_norm.weight": ("BF16", [128], b"\x00" * (128 * 2)),
+            "model.layers.0.self_attn.q_proj.weight": ("I8", [2560, 2560], b"\x00" * (2560 * 2560)),
+            "model.layers.0.self_attn.q_proj.comfy_quant": _cq_entry(
+                {"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 256}
+            ),
+            "model.visual.deepstack_merger_list.0.norm.weight": ("BF16", [4096], b"\x00" * (4096 * 2)),
+            "model.visual.merger.linear_fc2.weight": ("BF16", [2560, 4096], b"\x00" * (2560 * 4096 * 2)),
+            "text_connector.input_mean": _tensor_entry(torch.zeros((5 * 2560,), dtype=torch.float32), "F32"),
+            "text_connector.input_std": _tensor_entry(torch.ones((5 * 2560,), dtype=torch.float32), "F32"),
+            "text_connector.proj.weight": _tensor_entry(torch.eye(5120, 5 * 2560, dtype=torch.float32)[:5120], "F32"),
+            "text_connector.output_mean": _tensor_entry(torch.zeros((5120,), dtype=torch.float32), "F32"),
+            "text_connector.output_std": _tensor_entry(torch.ones((5120,), dtype=torch.float32), "F32"),
+            "text_connector.sink_embedding": _tensor_entry(torch.full((5120,), 0.75, dtype=torch.float32), "F32"),
+        }
+        ph3_p = _write_safetensors(root / "h3_image_4b.safetensors", ph3_entries)
+        ph3_lib = _MockClipLib(arch=qf_capi.QF_CLIP_ARCH_QWEN3, hidden=2560, layers=36)
+        (clip_ph3,) = loader.load_clip(
+            str(ph3_p.name), type="minimax", _folder_paths=fp, _lib=ph3_lib, unload_after_encode=True
+        )
+        assert isinstance(clip_ph3.cond_stage_model, mmx.PH3ImageTEModel)
+        ph3_out, _ph3_p, ph3_extra = clip_ph3.cond_stage_model.encode_token_weights(
+            {"qwen3vl_4b": [[(10, 1.0), (20, 1.0)]]}
+        )
+        assert ph3_out.shape == (1, 2, 5120)
+        assert torch.allclose(ph3_out[0, 0], torch.full((5120,), 0.75), atol=1e-4)
+        assert "minimax_token_tags" in ph3_extra
+        clip_ph3._qf_fast_clip_holder.close()
+
+        # Wrapper D: LTX-2.5 AV (LTXAVTEModel -> 49L all-stack + DualLinearProjection)
+        # Note minimal LTX-2.5 auxiliary weights for real DualLinearProjection
+        import comfy.text_encoders.lt as lt_mod  # noqa: PLC0415
+        from tokenizers import Tokenizer  # noqa: PLC0415
+        from tokenizers.models import WordLevel  # noqa: PLC0415
+
+        _ltx_tok_bytes = (
+            Tokenizer(WordLevel(vocab={"<pad>": 0, "<bos>": 2, "test": 10}, unk_token="<pad>"))
+            .to_str()
+            .encode("utf-8")
+        )
+        ltx_entries = {
+            "tokenizer_json": ("U8", [len(_ltx_tok_bytes)], _ltx_tok_bytes),
+            "model.layers.0.input_layernorm.weight": ("BF16", [3840], b"\x00" * (3840 * 2)),
+            "model.layers.0.post_feedforward_layernorm.weight": ("BF16", [3840], b"\x00" * (3840 * 2)),
+            "model.layers.47.self_attn.q_norm.weight": ("BF16", [256], b"\x00" * (256 * 2)),
+            "model.layers.0.self_attn.q_proj.weight": ("I8", [3840, 3840], b"\x00" * (3840 * 3840)),
+            "model.layers.0.self_attn.k_proj.weight": ("I8", [1024, 3840], b"\x00" * (1024 * 3840)),
+            "model.layers.0.self_attn.q_proj.comfy_quant": _cq_entry(
+                {"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 256}
+            ),
+            "text_embedding_projection.video_aggregate_embed.weight": _tensor_entry(
+                torch.zeros((64, 49 * 3840), dtype=torch.float32), "F32"
+            ),
+            "text_embedding_projection.video_aggregate_embed.bias": _tensor_entry(
+                torch.full((64,), 0.125, dtype=torch.float32), "F32"
+            ),
+            "text_embedding_projection.audio_aggregate_embed.weight": _tensor_entry(
+                torch.zeros((32, 49 * 3840), dtype=torch.float32), "F32"
+            ),
+            "text_embedding_projection.audio_aggregate_embed.bias": _tensor_entry(
+                torch.full((32,), -0.25, dtype=torch.float32), "F32"
+            ),
+        }
+        ltx_p = _write_safetensors(root / "ltx25_gemma4.safetensors", ltx_entries)
+        ltx_lib = _MockClipLib(arch=qf_capi.QF_CLIP_ARCH_GEMMA4, hidden=3840, layers=48)
+        (clip_ltx,) = loader.load_clip(
+            str(ltx_p.name), type="auto", _folder_paths=fp, _lib=ltx_lib, unload_after_encode=True
+        )
+        assert isinstance(clip_ltx.cond_stage_model, lt_mod.LTXAVTEModel)
+        ltx_out, _ltx_p, ltx_extra = clip_ltx.cond_stage_model.encode_token_weights(
+            {"gemma4": [[(0, 1.0), (2, 1.0), (10, 1.0), (20, 1.0)]]}
+        )
+        assert ltx_lib.encode_calls[-1]["flags"] & qf_capi.QF_CLIP_FLAG_OUTPUT_ALL_STACK
+        assert ltx_out.shape == (1, 3, 96) and ltx_extra == {"unprocessed_ltxav_embeds": True}
+        clip_ltx._qf_fast_clip_holder.close()
+
+
+def test_clip_convert_roundtrip_diamond_a8w4_protections_and_verify() -> None:
+    """U18/M07/M10/M12: ConvRot-256 diamond bit-exact parity, a8w4 1D/F8 layout, protections, --verify."""
+    torch.manual_seed(0)
+    with tempfile.TemporaryDirectory() as tmp_s:
+        tmp_path = Path(tmp_s)
+        shard_dir = tmp_path / "sharded_clip"
+        shard_dir.mkdir()
+
+        q_w = torch.randn((256, 512), dtype=torch.bfloat16)
+        k_raw_f32 = torch.randn((256, 256), dtype=torch.float32) * 0.5
+        k_s = torch.tensor(0.02, dtype=torch.float32)
+        k_fp8 = (k_raw_f32 / k_s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+
+        embed_w = torch.randn((32, 256), dtype=torch.bfloat16)
+        lm_w = torch.randn((32, 256), dtype=torch.bfloat16)
+        norm_w = torch.ones((256,), dtype=torch.bfloat16)
+        layer_scalar = torch.ones((1,), dtype=torch.float32)
+        rel_bias = torch.randn((1, 32, 8), dtype=torch.float32)
+        odd_lin = torch.randn((256, 128), dtype=torch.bfloat16)
+        vis_w = torch.randn((256, 256), dtype=torch.bfloat16)
+        proj1_w = torch.randn((256, 256), dtype=torch.bfloat16)
+        proj2_w = torch.randn((256, 256), dtype=torch.bfloat16)
+        proj3_w = torch.randn((256, 256), dtype=torch.bfloat16)
+
+        _write_safetensors(
+            shard_dir / "model-00001-of-00002.safetensors",
+            {
+                "model.layers.0.self_attn.q_proj.weight": _tensor_entry(q_w, "BF16"),
+                "model.layers.0.self_attn.k_proj.weight": _tensor_entry(k_fp8, "F8_E4M3"),
+                "model.layers.0.self_attn.k_proj.scale_weight": _tensor_entry(k_s, "F32"),
+                "model.embed_tokens.weight": _tensor_entry(embed_w, "BF16"),
+                "model.layers.0.input_layernorm.weight": _tensor_entry(norm_w, "BF16"),
+                "model.layers.0.layer_scalar": _tensor_entry(layer_scalar, "F32"),
+                "encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight": _tensor_entry(rel_bias, "F32"),
+            },
+            metadata={"format": "pt"},
+        )
+        _write_safetensors(
+            shard_dir / "model-00002-of-00002.safetensors",
+            {
+                "lm_head.weight": _tensor_entry(lm_w, "BF16"),
+                "model.layers.0.odd_proj.weight": _tensor_entry(odd_lin, "BF16"),
+                "visual.blocks.0.attn.qkv.weight": _tensor_entry(vis_w, "BF16"),
+                "text_embedding_projection.linear_1.weight": _tensor_entry(proj1_w, "BF16"),
+                "audio_projector.weight": _tensor_entry(proj2_w, "BF16"),
+                "text_connector.proj.weight": _tensor_entry(proj3_w, "BF16"),
+            },
+            metadata={"format": "pt"},
+        )
+        (shard_dir / "model.safetensors.index.json").write_text(
+            json.dumps(
+                {
+                    "metadata": {},
+                    "weight_map": {
+                        "model.layers.0.self_attn.q_proj.weight": "model-00001-of-00002.safetensors",
+                        "model.layers.0.self_attn.k_proj.weight": "model-00001-of-00002.safetensors",
+                        "model.layers.0.self_attn.k_proj.scale_weight": "model-00001-of-00002.safetensors",
+                        "model.embed_tokens.weight": "model-00001-of-00002.safetensors",
+                        "model.layers.0.input_layernorm.weight": "model-00001-of-00002.safetensors",
+                        "model.layers.0.layer_scalar": "model-00001-of-00002.safetensors",
+                        "encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight": "model-00001-of-00002.safetensors",
+                        "lm_head.weight": "model-00002-of-00002.safetensors",
+                        "model.layers.0.odd_proj.weight": "model-00002-of-00002.safetensors",
+                        "visual.blocks.0.attn.qkv.weight": "model-00002-of-00002.safetensors",
+                        "text_embedding_projection.linear_1.weight": "model-00002-of-00002.safetensors",
+                        "audio_projector.weight": "model-00002-of-00002.safetensors",
+                        "text_connector.proj.weight": "model-00002-of-00002.safetensors",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        assert qf_clip_convert.main(["--input", str(shard_dir), "--inspect"]) == 0
+
+        out_int8 = tmp_path / "out_int8.safetensors"
+        assert (
+            qf_clip_convert.main(
+                ["--input", str(shard_dir), "--output", str(out_int8), "--format", "int8_convrot", "--device", "cpu", "--verify"]
+            )
+            == 0
+        )
+        t_i8, m_i8 = _read_all_safetensors(out_int8)
+        assert m_i8 == {"format": "pt"}
+
+        q_ref_i8, q_ref_sc = cc.quantize_convrot256_chunk(q_w.float(), "cpu")
+        assert torch.equal(t_i8["model.layers.0.self_attn.q_proj.weight"][1], q_ref_i8)
+        assert torch.equal(t_i8["model.layers.0.self_attn.q_proj.weight_scale"][1], q_ref_sc.reshape(-1, 1))
+        sylv = _make_sylvester_h256()
+        q_sylv_rot = torch.cat([q_w.float()[:, :256] @ sylv, q_w.float()[:, 256:] @ sylv], dim=-1)
+        assert float((cc._apply_convrot_transform_f32(q_w.float(), 256) - q_sylv_rot).abs().max()) > 1e-2  # noqa: SLF001
+
+        assert "model.layers.0.self_attn.k_proj.scale_weight" not in t_i8
+        assert t_i8["model.layers.0.self_attn.k_proj.weight"][0].dtype == "I8"
+        for prot_name, orig_t in (
+            ("model.embed_tokens.weight", embed_w),
+            ("lm_head.weight", lm_w),
+            ("model.layers.0.input_layernorm.weight", norm_w),
+            ("model.layers.0.layer_scalar", layer_scalar),
+            ("encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight", rel_bias),
+            ("model.layers.0.odd_proj.weight", odd_lin),
+            ("visual.blocks.0.attn.qkv.weight", vis_w),
+            ("text_embedding_projection.linear_1.weight", proj1_w),
+            ("audio_projector.weight", proj2_w),
+            ("text_connector.proj.weight", proj3_w),
+        ):
+            assert torch.equal(t_i8[prot_name][1], orig_t)
+
+        # a8w4 chunk-rows invariance + 1D channel scale + zero NaN bytes in rel scale
+        out_256 = tmp_path / "a8w4_256.safetensors"
+        out_2048 = tmp_path / "a8w4_2048.safetensors"
+        for out_p, cr in ((out_256, "256"), (out_2048, "2048")):
+            assert (
+                qf_clip_convert.main(
+                    [
+                        "-i",
+                        str(shard_dir),
+                        "-o",
+                        str(out_p),
+                        "-f",
+                        "a8w4",
+                        "--chunk-rows",
+                        cr,
+                        "--per-tensor-codebook",
+                        "--device",
+                        "cpu",
+                        "--verify",
+                    ]
+                )
+                == 0
+            )
+        ta, _ = _read_all_safetensors(out_256)
+        tb, _ = _read_all_safetensors(out_2048)
+        for pfx in ("model.layers.0.self_attn.q_proj", "model.layers.0.self_attn.k_proj"):
+            assert ta[f"{pfx}.weight"][0].dtype == "I8"
+            assert ta[f"{pfx}.weight_s_channel"][0].dtype == "F32"
+            assert ta[f"{pfx}.weight_s_channel"][1].ndim == 1
+            sr_u8 = ta[f"{pfx}.weight_s_rel"][1].view(torch.uint8)
+            assert not bool(((sr_u8 == 0x7F) | (sr_u8 == 0xFF)).any())
+            assert ta[f"{pfx}.weight_codebook"][0].shape == (16,)
+            cq = json.loads(bytes(ta[f"{pfx}.comfy_quant"][1].tolist()).decode("utf-8"))
+            assert cq == {"format": "asym_w4a8_int8", "group_size": 16, "convrot": True, "convrot_groupsize": 256}
+            assert torch.equal(ta[f"{pfx}.weight"][1], tb[f"{pfx}.weight"][1])
+            assert torch.equal(ta[f"{pfx}.weight_s_channel"][1], tb[f"{pfx}.weight_s_channel"][1])
+            assert torch.equal(ta[f"{pfx}.weight_codebook"][1], tb[f"{pfx}.weight_codebook"][1])
+
+        # --quant-embed int8_h256
+        out_emb = tmp_path / "out_emb.safetensors"
+        assert (
+            qf_clip_convert.main(
+                ["-i", str(shard_dir), "-o", str(out_emb), "-f", "a8w4", "--quant-embed", "int8_h256", "--device", "cpu", "--verify"]
+            )
+            == 0
+        )
+        te, _ = _read_all_safetensors(out_emb)
+        assert te["model.embed_tokens.weight"][0].dtype == "I8"
+        assert te["model.embed_tokens.weight_scale"][0].shape == (32, 1)
+
+
+def test_clip_convert_security_9_negatives() -> None:
+    """U19/M11: All 9 malformed/security inputs exit code 2 and leave zero .tmp files."""
+    with tempfile.TemporaryDirectory() as tmp_s:
+        tmp_path = Path(tmp_s)
+        w_ok = torch.randn((256, 256), dtype=torch.bfloat16)
+        valid_st = _write_safetensors(
+            tmp_path / "valid.safetensors", {"model.layers.0.self_attn.q_proj.weight": _tensor_entry(w_ok, "BF16")}
+        )
+        out_p = tmp_path / "out.safetensors"
+
+        def _expect_rc2(argv: list[str]) -> None:
+            rc = qf_clip_convert.main(argv)
+            assert rc == 2, f"Expected rc=2 for {argv}, got {rc}"
+            assert list(tmp_path.glob("**/*.tmp")) == []
+
+        # 1) --format nvfp4 rejected
+        _expect_rc2(["-i", str(valid_st), "-o", str(out_p), "-f", "nvfp4", "--device", "cpu"])
+
+        # 2) FIFO rejected without blocking
+        fifo_p = tmp_path / "fifo.safetensors"
+        os.mkfifo(fifo_p)
+        _expect_rc2(["-i", str(fifo_p), "-o", str(out_p), "-f", "int8_convrot", "--device", "cpu"])
+
+        # 3) Duplicate JSON keys
+        dup_st = tmp_path / "dup.safetensors"
+        raw_dup = b'{"a":{"dtype":"BF16","shape":[1,2],"data_offsets":[0,4]},"a":{"dtype":"BF16","shape":[1,2],"data_offsets":[0,4]}}'
+        dup_st.write_bytes(struct.pack("<Q", len(raw_dup)) + raw_dup + b"\x00\x00\x00\x00")
+        _expect_rc2(["-i", str(dup_st), "-o", str(out_p), "-f", "int8_convrot", "--device", "cpu"])
+
+        # 4) NaN/Inf and NUL bytes in JSON
+        nan_dir = tmp_path / "nan_dir"
+        nan_dir.mkdir()
+        _write_safetensors(nan_dir / "s1.safetensors", {"a": _tensor_entry(w_ok, "BF16")})
+        (nan_dir / "model.safetensors.index.json").write_bytes(b'{"weight_map":{"a":"s1.safetensors"},"x":NaN}')
+        _expect_rc2(["-i", str(nan_dir), "-o", str(out_p), "-f", "int8_convrot", "--device", "cpu"])
+
+        nul_dir = tmp_path / "nul_dir"
+        nul_dir.mkdir()
+        _write_safetensors(nul_dir / "s1.safetensors", {"a": _tensor_entry(w_ok, "BF16")})
+        (nul_dir / "model.safetensors.index.json").write_bytes(b'{"weight_map":{"a":"s1.safetensors\x00"}}')
+        _expect_rc2(["-i", str(nul_dir), "-o", str(out_p), "-f", "int8_convrot", "--device", "cpu"])
+
+        # 5) Path traversal (..) and absolute path in index.json
+        trav_dir = tmp_path / "trav_dir"
+        trav_dir.mkdir()
+        (trav_dir / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"a": "../valid.safetensors"}}), encoding="utf-8"
+        )
+        _expect_rc2(["-i", str(trav_dir), "-o", str(out_p), "-f", "int8_convrot", "--device", "cpu"])
+
+        # 6) Symlink output refused
+        sym_out = tmp_path / "sym_out.safetensors"
+        os.symlink(str(tmp_path / "target.safetensors"), sym_out)
+        _expect_rc2(["-i", str(valid_st), "-o", str(sym_out), "-f", "int8_convrot", "--device", "cpu", "--overwrite"])
+
+        # 7) samefile input == output collision refused
+        _expect_rc2(["-i", str(valid_st), "-o", str(valid_st), "-f", "int8_convrot", "--device", "cpu", "--overwrite"])
+
+        # 8) header_len > 128 MiB rejected
+        big_hdr = tmp_path / "big_hdr.safetensors"
+        big_hdr.write_bytes(struct.pack("<Q", cc.MAX_SAFETENSORS_HEADER_BYTES + 8) + b"{}" + b"\x00" * 16)
+        _expect_rc2(["-i", str(big_hdr), "-o", str(out_p), "-f", "int8_convrot", "--device", "cpu"])
+
+        # 9) data_offsets span mismatch rejected
+        bad_span = tmp_path / "bad_span.safetensors"
+        raw_bad = b'{"w":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,4]}}'
+        bad_span.write_bytes(struct.pack("<Q", len(raw_bad)) + raw_bad + b"\x00" * 8)
+        _expect_rc2(["-i", str(bad_span), "-o", str(out_p), "-f", "int8_convrot", "--device", "cpu"])
+
+
+def test_clip_security_vlm_arch_hint_and_ffi_mutations() -> None:
+    """Cover mixed bare-int+FP8, arch_hint routing, VLM visual+text_connector, FFI bounds, and JSON NUL escape."""
+    loader = qf_fast_clip.QuantFuncFastCLIP()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        fp = _stub_fp(root)
+
+        # 1) Mixed bare I8 + FP8 .comfy_quant MUST fail loud (never standard fallback)
+        _write_safetensors(
+            root / "mixed_bare_fp8.safetensors",
+            {
+                "model.layers.0.input_layernorm.weight": ("BF16", [3584], b"\x00" * (3584 * 2)),
+                "model.layers.0.self_attn.k_proj.bias": ("BF16", [512], b"\x00" * (512 * 2)),
+                "model.layers.0.self_attn.q_proj.weight": ("F8_E4M3", [3584, 3584], b"\x00" * (3584 * 3584)),
+                "model.layers.0.self_attn.q_proj.comfy_quant": _cq_entry({"format": "float8_e4m3fn"}),
+                "model.layers.0.self_attn.k_proj.weight": ("I8", [512, 3584], b"\x00" * (512 * 3584)),
+            },
+        )
+        hdr_mix = qf_fast_clip.inspect_clip_checkpoint(str(root / "mixed_bare_fp8.safetensors"), type_name="qwen_image")
+        assert hdr_mix["has_bare_int_linear"] is True and hdr_mix["is_standard_fp_or_fp8"] is False
+        _assert_raises(RuntimeError, loader.load_clip, "mixed_bare_fp8.safetensors", type="qwen_image", _folder_paths=fp)
+
+        # 2) Packed companion suffix (.weight_scale_2) flags packed legacy and rejects fallback
+        _write_safetensors(
+            root / "packed_s2_fp8.safetensors",
+            {
+                "model.layers.0.input_layernorm.weight": ("BF16", [3584], b"\x00" * (3584 * 2)),
+                "model.layers.0.self_attn.k_proj.bias": ("BF16", [512], b"\x00" * (512 * 2)),
+                "model.layers.0.self_attn.q_proj.weight": ("F8_E4M3", [3584, 3584], b"\x00" * (3584 * 3584)),
+                "model.layers.0.self_attn.q_proj.comfy_quant": _cq_entry({"format": "float8_e4m3fn"}),
+                "model.layers.0.self_attn.k_proj.weight_scale_2": ("F32", [1], b"\x00" * 4),
+            },
+        )
+        hdr_s2 = qf_fast_clip.inspect_clip_checkpoint(str(root / "packed_s2_fp8.safetensors"), type_name="qwen_image")
+        assert hdr_s2["has_packed_legacy"] is True and hdr_s2["is_standard_fp_or_fp8"] is False
+
+        # 3) JSON \u0000 escape injection blocked in strict parser
+        nul_esc = root / "nul_escape.safetensors"
+        raw_nul = b'{"__metadata__":{"k":"bad\\u0000str"},"model.layers.0.input_layernorm.weight":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}'
+        nul_esc.write_bytes(struct.pack("<Q", len(raw_nul)) + raw_nul + b"\x00" * 4)
+        _assert_raises(RuntimeError, loader.load_clip, "nul_escape.safetensors", _folder_paths=fp)
+
+        # 4) Explicit type -> QFClipConfig.arch_hint mapping (including Mistral under flux2 vs Klein, auto -> UNKNOWN)
+        _mistral_tensors = {"model.layers.0.input_layernorm.weight": {"dtype": "BF16", "shape": [4096]}}
+        _klein_tensors = {**_mistral_tensors, "model.layers.0.self_attn.q_norm.weight": {"dtype": "BF16", "shape": [128]}}
+        _q25_tensors = {"model.layers.0.input_layernorm.weight": {"dtype": "BF16", "shape": [3584]}}
+        assert qf_fast_clip._resolve_clip_arch_hint("auto", _mistral_tensors) == qf_capi.QF_CLIP_ARCH_UNKNOWN  # noqa: SLF001
+        assert qf_fast_clip._resolve_clip_arch_hint("flux2", _mistral_tensors) == qf_capi.QF_CLIP_ARCH_MISTRAL  # noqa: SLF001
+        assert qf_fast_clip._resolve_clip_arch_hint("flux2", _klein_tensors) == qf_capi.QF_CLIP_ARCH_QWEN3  # noqa: SLF001
+        assert qf_fast_clip._resolve_clip_arch_hint("qwen_image", _q25_tensors) == qf_capi.QF_CLIP_ARCH_QWEN25_VL  # noqa: SLF001
+        assert qf_fast_clip._resolve_clip_arch_hint("ltxv", _mistral_tensors) == qf_capi.QF_CLIP_ARCH_GEMMA4  # noqa: SLF001
+        assert qf_fast_clip._resolve_clip_arch_hint("wan", {}) == qf_capi.QF_CLIP_ARCH_UMT5  # noqa: SLF001
+        assert qf_fast_clip._resolve_clip_arch_hint("hidream", {}) == qf_capi.QF_CLIP_ARCH_LLAMA  # noqa: SLF001
+
+        seen_arch_hints: list[int] = []
+
+        class _VlmClipLib:
+            def qf_clip_probe(self, _p: Any, cfg_p: Any, out_i: Any) -> int:
+                seen_arch_hints.append(int(cfg_p._obj.arch_hint))
+                inf = out_i._obj
+                inf.struct_size = ctypes.sizeof(qf_capi.QFClipInfo)
+                inf.supports_current_sm = 1
+                inf.arch = qf_capi.QF_CLIP_ARCH_QWEN3
+                inf.hidden_size = 2560
+                inf.num_layers = 36
+                inf.act_dtype = qf_capi.QF_DTYPE_BF16
+                inf.estimated_weight_bytes = 64_000
+                return qf_capi.QF_OK
+
+            def qf_clip_create(self, _p: Any, cfg_p: Any, out_h: Any) -> int:
+                seen_arch_hints.append(int(cfg_p._obj.arch_hint))
+                out_h._obj.value = 0xCAFE2222
+                return qf_capi.QF_OK
+
+            def qf_clip_destroy(self, _h: Any) -> int:
+                return qf_capi.QF_OK
+
+            def qf_clip_get_info(self, *_a: Any) -> int:
+                return qf_capi.QF_OK
+
+            def qf_clip_set_runtime_options(self, *_a: Any) -> int:
+                return qf_capi.QF_OK
+
+            def qf_clip_unload_vram(self, _h: Any, out_f: Any) -> int:
+                out_f._obj.value = 0
+                return qf_capi.QF_OK
+
+            def qf_clip_resident_vram_bytes(self, _h: Any, out_b: Any) -> int:
+                out_b._obj.value = 0
+                return qf_capi.QF_OK
+
+            def qf_clip_get_stats(self, *_a: Any) -> int:
+                return qf_capi.QF_OK
+
+            def qf_clip_encode(self, _h: Any, ep_p: Any) -> int:
+                ep = ep_p._obj
+                self.last_ep_flags = int(ep.flags)
+                self.last_ds_cnt = int(ep.num_deepstack)
+                self.last_vis_cnt = int(ep.num_visual_tokens)
+                bsz, seq = int(ep.batch_size), int(ep.seq_len)
+                hid = 2560
+                fill = torch.full((bsz, seq, hid), 0.125, dtype=torch.bfloat16)
+                ctypes.memmove(int(ep.out_hidden_dev), int(fill.data_ptr()), int(ep.out_hidden_bytes))
+                return qf_capi.QF_OK
+
+        # Verify load_clip end-to-end forwards QF_CLIP_ARCH_MISTRAL for type="flux2" without q_norm
+        mistral_p = _write_safetensors(
+            root / "mistral_flux2.safetensors",
+            {
+                "model.layers.0.input_layernorm.weight": ("BF16", [4096], b"\x00" * (4096 * 2)),
+                "model.layers.0.self_attn.k_proj.weight": ("I8", [1024, 4096], b"\x00" * (1024 * 4096)),
+                "model.layers.0.self_attn.k_proj.comfy_quant": _cq_entry(
+                    {"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 256}
+                ),
+            },
+        )
+        vlib = _VlmClipLib()
+        (clip_mis,) = loader.load_clip(
+            str(mistral_p.name),
+            type="flux2",
+            _folder_paths=fp,
+            _lib=vlib,
+        )
+        assert seen_arch_hints == [qf_capi.QF_CLIP_ARCH_MISTRAL, qf_capi.QF_CLIP_ARCH_MISTRAL]
+        clip_mis._qf_fast_clip_holder.close()
+
+        # 5) VLM visual.* real weight load + PH3ImageTEModel text_connector registered as nn.Module child
+        vlm_p = _write_safetensors(
+            root / "ph3_vlm_4b.safetensors",
+            {
+                "model.layers.0.input_layernorm.weight": ("BF16", [2560], b"\x00" * (2560 * 2)),
+                "model.layers.0.post_attention_layernorm.weight": ("BF16", [2560], b"\x00" * (2560 * 2)),
+                "model.layers.0.self_attn.q_norm.weight": ("BF16", [128], b"\x00" * (128 * 2)),
+                "model.layers.0.self_attn.q_proj.weight": ("I8", [2560, 2560], b"\x00" * (2560 * 2560)),
+                "model.layers.0.self_attn.q_proj.comfy_quant": _cq_entry(
+                    {"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 256}
+                ),
+                "model.visual.patch_embed.proj.weight": _tensor_entry(
+                    torch.full((1024, 3, 2, 16, 16), 0.01, dtype=torch.float32), "F32"
+                ),
+                "model.visual.patch_embed.proj.bias": _tensor_entry(torch.zeros((1024,), dtype=torch.float32), "F32"),
+                "model.visual.deepstack_merger_list.0.norm.weight": ("BF16", [4096], b"\x00" * (4096 * 2)),
+                "model.visual.merger.linear_fc2.weight": ("BF16", [2560, 4096], b"\x00" * (2560 * 4096 * 2)),
+                "text_connector.input_mean": _tensor_entry(torch.zeros((5 * 2560,), dtype=torch.float32), "F32"),
+                "text_connector.input_std": _tensor_entry(torch.ones((5 * 2560,), dtype=torch.float32), "F32"),
+                "text_connector.proj.weight": _tensor_entry(torch.eye(5120, 5 * 2560, dtype=torch.float32)[:5120], "F32"),
+                "text_connector.output_mean": _tensor_entry(torch.zeros((5120,), dtype=torch.float32), "F32"),
+                "text_connector.output_std": _tensor_entry(torch.ones((5120,), dtype=torch.float32), "F32"),
+                "text_connector.sink_embedding": _tensor_entry(torch.full((5120,), 0.5, dtype=torch.float32), "F32"),
+            },
+        )
+        vlib2 = _VlmClipLib()
+        (clip_vlm,) = loader.load_clip(str(vlm_p.name), type="minimax", _folder_paths=fp, _lib=vlib2, unload_after_encode=False)
+        tr_proxy = clip_vlm.cond_stage_model.qwen3vl_4b.transformer
+        assert "visual" in tr_proxy._modules and "text_connector" in tr_proxy._modules  # noqa: SLF001
+        # Cold load loads text_connector eagerly while deferring heavy vision tower on meta
+        assert all(p.device.type != "meta" for p in tr_proxy.text_connector.parameters())
+        assert tr_proxy.visual.patch_embed.proj.weight.device.type == "meta"
+        # .to(dtype) / .to(device) propagates cleanly even before lazy vision materialization
+        clip_vlm.cond_stage_model.to(torch.device("cpu"))
+        vis_toks, vis_extra = tr_proxy.preprocess_embed(
+            {"type": "image", "data": torch.zeros((1, 32, 32, 3), dtype=torch.float32)},
+            torch.device("cpu"),
+        )
+        assert tr_proxy.visual.patch_embed.proj.weight.device.type == "cpu"
+        assert float(tr_proxy.visual.patch_embed.proj.weight[0, 0, 0, 0, 0].item()) > 0.0
+        assert all(p.device.type != "meta" for p in tr_proxy.visual.parameters())
+        # Second multimodal preprocess reuses cached vision weights without re-reading disk
+        aux_calls = [0]
+        orig_read_aux = qf_fast_clip._read_small_aux_tensors  # noqa: SLF001
+        def _count_aux(*a: Any, **kw: Any) -> Any:
+            aux_calls[0] += 1
+            return orig_read_aux(*a, **kw)
+        qf_fast_clip._read_small_aux_tensors = _count_aux  # noqa: SLF001
+        try:
+            vis_toks_2, _vis_extra_2 = tr_proxy.preprocess_embed(
+                {"type": "image", "data": torch.zeros((1, 32, 32, 3), dtype=torch.float32)},
+                torch.device("cpu"),
+            )
+            assert vis_toks_2.shape == vis_toks.shape and aux_calls[0] == 0
+        finally:
+            qf_fast_clip._read_small_aux_tensors = orig_read_aux  # noqa: SLF001
+        n_vis = int(vis_toks.shape[0])
+        assert vis_toks.ndim == 2 and n_vis >= 1 and vis_toks.shape[1] == 2560 and "deepstack" in vis_extra
+        seq_vlm = n_vis + 2
+        embeds_vlm = torch.zeros((1, seq_vlm, 2560), dtype=torch.float32)
+        embeds_vlm[:, 1 : 1 + n_vis, :] = vis_toks.unsqueeze(0)
+        out_vlm, _p_vlm = tr_proxy(
+            None,
+            attention_mask=torch.ones((1, seq_vlm), dtype=torch.int32),
+            embeds=embeds_vlm,
+            embeds_info=[{"type": "image", "index": 1, "size": n_vis, "extra": vis_extra}],
+            intermediate_output=[13, 19, 25, 31, 36],
+        )
+        assert out_vlm.shape == (1, seq_vlm, 2560)
+        assert vlib2.last_ep_flags & qf_capi.QF_CLIP_FLAG_HAS_MROPE_3D
+        assert vlib2.last_vis_cnt == n_vis and vlib2.last_ds_cnt == len(vis_extra["deepstack"])
+        clip_vlm._qf_fast_clip_holder.close()
+
+        # M3 mutation: omitting visual.* from _WRAPPER_AUX_PREFIXES fails to load real visual weights on multimodal use
+        orig_wap = qf_fast_clip._WRAPPER_AUX_PREFIXES  # noqa: SLF001
+        qf_fast_clip._WRAPPER_AUX_PREFIXES = ("text_embedding_projection.", "text_connector.")  # noqa: SLF001
+        try:
+            (clip_mut,) = loader.load_clip(
+                str(vlm_p.name), type="minimax", _folder_paths=fp, _lib=_VlmClipLib(), unload_after_encode=False
+            )
+            mut_tr = clip_mut.cond_stage_model.qwen3vl_4b.transformer
+            mut_tr.preprocess_embed(
+                {"type": "image", "data": torch.zeros((1, 32, 32, 3), dtype=torch.float32)},
+                torch.device("cpu"),
+            )
+            assert float(mut_tr.visual.patch_embed.proj.weight[0, 0, 0, 0, 0].item()) == 0.0
+            clip_mut._qf_fast_clip_holder.close()
+        finally:
+            qf_fast_clip._WRAPPER_AUX_PREFIXES = orig_wap  # noqa: SLF001
+
+        # 6) FFI trust boundary checks on execution_device and OOB host/device buffers
+        info = qf_capi.QFClipInfo()
+        info.struct_size = ctypes.sizeof(qf_capi.QFClipInfo)
+        info.hidden_size = 2560
+        info.num_layers = 36
+        info.act_dtype = qf_capi.QF_DTYPE_BF16
+        vlib3 = _VlmClipLib()
+        holder3 = qf_fast_clip._FastClipHandleHolder(  # noqa: SLF001
+            lib=vlib3, clip_handle=0xCAFE3333, info=info, device_id=0, unload_after_encode=False
+        )
+        vlib3._qf_requires_device_ptrs = True
+        ids_ok = torch.ones((1, 4), dtype=torch.int32)
+        _assert_raises(ValueError, holder3.encode, input_ids_host=ids_ok, execution_device=torch.device("cpu"), torch_mod=torch)
+        _assert_raises(
+            ValueError, holder3.encode, input_ids_host=ids_ok, execution_device=torch.device("cuda", 1), torch_mod=torch
+        )
+        vlib3._qf_requires_device_ptrs = False
+        _assert_raises(
+            ValueError,
+            holder3.encode,
+            input_ids_host=ids_ok,
+            attention_mask_host=torch.ones((1, 3), dtype=torch.int32),
+            torch_mod=torch,
+        )
+        _assert_raises(
+            ValueError,
+            holder3.encode,
+            input_ids_host=ids_ok,
+            position_ids_host=torch.zeros((2, 1, 4), dtype=torch.int32),
+            torch_mod=torch,
+        )
+        _assert_raises(
+            ValueError,
+            holder3.encode,
+            input_ids_host=ids_ok,
+            position_ids_host=torch.zeros((3, 1, 3), dtype=torch.int32),
+            torch_mod=torch,
+        )
+        _assert_raises(
+            ValueError,
+            holder3.encode,
+            input_ids_host=ids_ok,
+            visual_pos_mask_host=torch.zeros((1, 2), dtype=torch.uint8),
+            torch_mod=torch,
+        )
+        _assert_raises(
+            ValueError,
+            holder3.encode,
+            inputs_embeds_dev=torch.zeros((1, 4, 1280), dtype=torch.bfloat16),
+            torch_mod=torch,
+        )
+        _assert_raises(
+            ValueError,
+            holder3.encode,
+            input_ids_host=ids_ok,
+            visual_pos_mask_host=torch.tensor([[1, 1, 0, 0]], dtype=torch.uint8),
+            deepstack_embeds_dev=[torch.zeros((1, 2560), dtype=torch.bfloat16)],
+            torch_mod=torch,
+        )
+        # Complement valid M4 FFI boundary succeeds cleanly
+        out_m4, _im4, _pm4 = holder3.encode(
+            input_ids_host=ids_ok,
+            attention_mask_host=torch.ones((1, 4), dtype=torch.int32),
+            position_ids_host=torch.zeros((3, 1, 4), dtype=torch.int32),
+            visual_pos_mask_host=torch.tensor([[1, 1, 0, 0]], dtype=torch.uint8),
+            deepstack_embeds_dev=[torch.zeros((2, 2560), dtype=torch.bfloat16)],
+            torch_mod=torch,
+        )
+        assert out_m4.shape == (1, 4, 2560)
+        holder3.close()
+
+
+def test_clip_convert_r1_fp8_scaled_prequant_and_gemma4_protections() -> None:
+    """Verify real FP8 .comfy_quant+.scale_input dropping, prequant fail-closed, int8 convrot unrotate, and Gemma-4 protections."""
+    torch.manual_seed(7)
+    with tempfile.TemporaryDirectory() as tmp_s:
+        tmp_path = Path(tmp_s)
+
+        # 1) Real FP8 scaled input (qproj + protected audio_model with .comfy_quant/.scale_weight/.scale_input)
+        q_raw = torch.randn((256, 256), dtype=torch.float32) * 0.4
+        q_s = torch.tensor(0.02, dtype=torch.float32)
+        q_fp8 = (q_raw / q_s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        prot_names = (
+            "audio_model.layers.0.fc.weight",
+            "model.audio_model.proj.weight",
+            "audio_tower.blocks.0.attn.weight",
+            "model.audio_tower.fc.weight",
+            "model.language_model.per_layer_model_projection.weight",
+            "model.audio_tower.blocks.0.proj.weight",
+            "model.embed_audio.weight",
+            "model.embed_vision.weight",
+            "model.layers.0.per_layer_input_gate.weight",
+            "model.per_layer_projection.weight",
+            "model.vision_model.blocks.0.fc.weight",
+            "model.vision_tower.fc.weight",
+            "model.multi_modal_projector.fc.weight",
+            "model.mm_projector.fc.weight",
+            "model.audio_projector.fc.weight",
+        )
+        entries: dict[str, tuple[str, list[int], bytes]] = {
+            "model.layers.0.self_attn.q_proj.weight": _tensor_entry(q_fp8, "F8_E4M3"),
+            "model.layers.0.self_attn.q_proj.scale_weight": _tensor_entry(q_s, "F32"),
+            "model.layers.0.self_attn.q_proj.scale_input": _tensor_entry(torch.tensor(0.5, dtype=torch.float32), "F32"),
+            "model.layers.0.self_attn.q_proj.comfy_quant": _cq_entry({"format": "float8_e4m3fn"}),
+            "model.layers.0.norm.weight": _tensor_entry(torch.ones((256,), dtype=torch.bfloat16), "BF16"),
+            "audio_model.layers.0.fc.scale_weight": _tensor_entry(q_s, "F32"),
+            "audio_model.layers.0.fc.scale_input": _tensor_entry(torch.tensor(0.5, dtype=torch.float32), "F32"),
+            "audio_model.layers.0.fc.comfy_quant": _cq_entry({"format": "float8_e4m3fn"}),
+        }
+        for pn in prot_names:
+            dt_tag = "F8_E4M3" if pn.startswith("audio_model.") else "BF16"
+            t = q_fp8 if dt_tag == "F8_E4M3" else torch.randn((256, 256), dtype=torch.bfloat16)
+            entries[pn] = _tensor_entry(t, dt_tag)
+        src_fp8 = _write_safetensors(tmp_path / "gemma4_fp8_scaled.safetensors", entries)
+
+        for target_fmt in ("int8_convrot", "a8w4"):
+            out_fp = tmp_path / f"out_{target_fmt}.safetensors"
+            assert (
+                qf_clip_convert.main(
+                    ["-i", str(src_fp8), "-o", str(out_fp), "-f", target_fmt, "--device", "cpu", "--verify"]
+                )
+                == 0
+            )
+            ts, _m = _read_all_safetensors(out_fp)
+            assert "model.layers.0.self_attn.q_proj.scale_input" not in ts
+            assert "model.layers.0.self_attn.q_proj.scale_weight" not in ts
+            out_cq = json.loads(bytes(ts["model.layers.0.self_attn.q_proj.comfy_quant"][1].tolist()).decode("utf-8"))
+            assert out_cq["format"] in ("int8_tensorwise", "asym_" + "w4a8_int8")
+            # Protected FP8 weight dequantized cleanly to BF16 with aux stripped; BF16 protected layers preserved bit-for-bit
+            assert "audio_model.layers.0.fc.scale_input" not in ts
+            assert "audio_model.layers.0.fc.scale_weight" not in ts
+            assert "audio_model.layers.0.fc.comfy_quant" not in ts
+            assert ts["audio_model.layers.0.fc.weight"][0].dtype == "BF16"
+            assert torch.allclose(ts["audio_model.layers.0.fc.weight"][1].float(), q_raw, atol=0.15, rtol=0.15)
+            src_ts, _ = _read_all_safetensors(src_fp8)
+            for pn in prot_names[1:]:
+                assert ts[pn][0].dtype == "BF16", f"{pn} changed dtype"
+                assert torch.equal(ts[pn][1], src_ts[pn][1]), f"{pn} modified"
+
+        # 2) Valid pre-quantized int8_tensorwise (convrot=True, gs=256 and gs=64) unrotates and passes --verify
+        for gs in (256, 64):
+            w_f32 = torch.randn((256, 256), dtype=torch.float32) * 0.5
+            w_rot = cc._apply_convrot_transform_f32(w_f32, gs)  # noqa: SLF001
+            sc = (w_rot.abs().max(dim=1).values / 127.0).clamp(min=1e-12)
+            qi8 = (w_rot / sc.unsqueeze(1)).round().clamp(-127.0, 127.0).to(torch.int8)
+            i8_in = _write_safetensors(
+                tmp_path / f"i8_gs{gs}.safetensors",
+                {
+                    "model.layers.0.mlp.down_proj.weight": _tensor_entry(qi8, "I8"),
+                    "model.layers.0.mlp.down_proj.weight_scale": _tensor_entry(sc, "F32"),
+                    "model.layers.0.mlp.down_proj.comfy_quant": _cq_entry(
+                        {"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": gs}
+                    ),
+                },
+            )
+            assert (
+                qf_clip_convert.main(
+                    ["-i", str(i8_in), "-o", str(tmp_path / f"i8_gs{gs}_a8w4.safetensors"), "-f", "a8w4", "--device", "cpu", "--verify"]
+                )
+                == 0
+            )
+
+        # 3) Pre-quantized / malformed inputs fail-closed (exit code 2) instead of silent passthrough
+        bad_cases = [
+            (
+                "nvfp4.safetensors",
+                {
+                    "model.layers.0.mlp.down_proj.weight": ("U8", [256, 128], b"\x00" * (256 * 128)),
+                    "model.layers.0.mlp.down_proj.comfy_quant": _cq_entry({"format": "nvfp4"}),
+                },
+            ),
+            (
+                "prequant_k1280.safetensors",
+                {
+                    "model.layers.0.mlp.gate_proj.weight": ("I8", [256, 640], b"\x00" * (256 * 640)),
+                    "model.layers.0.mlp.gate_proj.comfy_quant": _cq_entry(
+                        {"format": "asym_" + "w4a8_int8", "group_size": 16}
+                    ),
+                },
+            ),
+            (
+                "nonbool_convrot.safetensors",
+                {
+                    "model.layers.0.mlp.down_proj.weight": ("I8", [256, 256], b"\x00" * (256 * 256)),
+                    "model.layers.0.mlp.down_proj.weight_scale": _tensor_entry(torch.ones((256,), dtype=torch.float32), "F32"),
+                    "model.layers.0.mlp.down_proj.comfy_quant": _cq_entry(
+                        {"format": "int8_tensorwise", "convrot": "false"}
+                    ),
+                },
+            ),
+            (
+                "bad_gs32.safetensors",
+                {
+                    "model.layers.0.mlp.down_proj.weight": ("I8", [256, 256], b"\x00" * (256 * 256)),
+                    "model.layers.0.mlp.down_proj.weight_scale": _tensor_entry(torch.ones((256,), dtype=torch.float32), "F32"),
+                    "model.layers.0.mlp.down_proj.comfy_quant": _cq_entry(
+                        {"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 32}
+                    ),
+                },
+            ),
+            (
+                "bare_i8.safetensors",
+                {"model.layers.0.mlp.down_proj.weight": ("I8", [256, 256], b"\x00" * (256 * 256))},
+            ),
+            (
+                "bnb_absmax.safetensors",
+                {
+                    "model.layers.0.mlp.down_proj.weight": ("U8", [256, 128], b"\x00" * (256 * 128)),
+                    "model.layers.0.mlp.down_proj.weight.absmax": ("F32", [16], b"\x00" * 64),
+                },
+            ),
+            (
+                "bnb_quant_map.safetensors",
+                {
+                    "model.layers.0.mlp.down_proj.weight": ("BF16", [256, 256], b"\x00" * (256 * 256 * 2)),
+                    "model.layers.0.mlp.down_proj.weight.quant_map": ("F32", [16], b"\x00" * 64),
+                },
+            ),
+            (
+                "bnb_nested_absmax.safetensors",
+                {
+                    "model.layers.0.mlp.down_proj.weight": ("BF16", [256, 256], b"\x00" * (256 * 256 * 2)),
+                    "model.layers.0.mlp.down_proj.weight.nested_absmax": ("F32", [16], b"\x00" * 64),
+                },
+            ),
+        ]
+        for fname, b_entries in bad_cases:
+            bp = _write_safetensors(tmp_path / fname, b_entries)
+            rc = qf_clip_convert.main(
+                ["-i", str(bp), "-o", str(tmp_path / f"bad_{fname}"), "-f", "int8_convrot", "--device", "cpu"]
+            )
+            assert rc == 2, f"Expected rc=2 for {fname}, got {rc}"
+
+        qcfg_st = _write_safetensors(
+            tmp_path / "hf_qcfg.safetensors",
+            {"model.layers.0.mlp.down_proj.weight": ("BF16", [256, 256], b"\x00" * (256 * 256 * 2))},
+            metadata={"quantization_config": json.dumps({"quant_method": "bitsandbytes"})},
+        )
+        assert (
+            qf_clip_convert.main(
+                ["-i", str(qcfg_st), "-o", str(tmp_path / "bad_hf_qcfg.safetensors"), "-f", "int8_convrot", "--device", "cpu"]
+            )
+            == 2
+        )
+
+        # 4) JSON \u0000 escape rejected by converter too
+        nul_st = tmp_path / "conv_nul.safetensors"
+        raw_n = b'{"__metadata__":{"x":"\\u0000"},"a":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]}}'
+        nul_st.write_bytes(struct.pack("<Q", len(raw_n)) + raw_n + b"\x00" * 8)
+        assert (
+            qf_clip_convert.main(["-i", str(nul_st), "-o", str(tmp_path / "conv_nul_out.safetensors"), "-f", "int8_convrot", "--device", "cpu"])
+            == 2
+        )
+
+
+def test_vlm_fp8_convert_to_fastclip_ltxav_and_cuda_stream() -> None:
+    """Cover VLM FP8 visual dequant + FastCLIP load, dtype table, LTXAV aggregate_embed, nested prefixes, and stream_native."""
+    import comfy.model_management as cmm
+    import comfy.model_patcher as cmp
+    import comfy.ops as cops
+    import comfy.text_encoders.lt as clt
+
+    assert qf_fast_clip._safetensors_dtype_to_torch("F8_E4M3", torch) == torch.float8_e4m3fn  # noqa: SLF001
+    assert qf_fast_clip._safetensors_dtype_to_torch("F8_E5M2", torch) == torch.float8_e5m2  # noqa: SLF001
+    assert qf_fast_clip._safetensors_dtype_to_torch("BOOL", torch) == torch.bool  # noqa: SLF001
+    _assert_raises(RuntimeError, qf_fast_clip._safetensors_dtype_to_torch, "C64", torch)  # noqa: SLF001
+
+    torch.manual_seed(17)
+    with tempfile.TemporaryDirectory() as tmp_s:
+        root = Path(tmp_s)
+        fp = _stub_fp(root)
+
+        # 1) Isomorphic VLM FP8 checkpoint (root scaled_fp8 + F8_E4M3 visual.* + .scale_weight + .scale_input + .comfy_quant)
+        sc_qkv = torch.tensor(0.03, dtype=torch.float32)
+        qkv_raw = (torch.randn((3072, 1024), dtype=torch.float32) * 0.4).clamp(-448.0 * 0.03, 448.0 * 0.03)
+        qkv_fp8 = (qkv_raw / sc_qkv).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        sc_patch = torch.tensor(0.02, dtype=torch.float32)
+        patch_raw = (torch.randn((1024, 3, 2, 16, 16), dtype=torch.float32) * 0.3).clamp(-448.0 * 0.02, 448.0 * 0.02)
+        patch_fp8 = (patch_raw / sc_patch).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        sc_mlp = torch.tensor(0.025, dtype=torch.float32)
+        mlp_raw = torch.randn((256, 2560), dtype=torch.float32) * 0.3
+        mlp_fp8 = (mlp_raw / sc_mlp).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+
+        vlm_fp8 = _write_safetensors(
+            root / "vlm_fp8_scaled.safetensors",
+            {
+                "scaled_fp8": ("F8_E4M3", [2], b"\x00\x00"),
+                "model.layers.0.input_layernorm.weight": ("BF16", [2560], b"\x00" * (2560 * 2)),
+                "model.layers.0.post_attention_layernorm.weight": ("BF16", [2560], b"\x00" * (2560 * 2)),
+                "model.layers.0.self_attn.q_norm.weight": ("BF16", [128], b"\x00" * (128 * 2)),
+                "model.layers.0.mlp.gate_proj.weight": _tensor_entry(mlp_fp8, "F8_E4M3"),
+                "model.layers.0.mlp.gate_proj.scale_weight": _tensor_entry(sc_mlp, "F32"),
+                "model.layers.0.mlp.gate_proj.scale_input": _tensor_entry(torch.tensor(0.5, dtype=torch.float32), "F32"),
+                "model.layers.0.mlp.gate_proj.comfy_quant": _cq_entry({"format": "float8_e4m3fn"}),
+                "model.visual.patch_embed.proj.weight": _tensor_entry(patch_fp8, "F8_E4M3"),
+                "model.visual.patch_embed.proj.scale_weight": _tensor_entry(sc_patch, "F32"),
+                "model.visual.patch_embed.proj.scale_input": _tensor_entry(torch.tensor(0.5, dtype=torch.float32), "F32"),
+                "model.visual.patch_embed.proj.comfy_quant": _cq_entry({"format": "float8_e4m3fn"}),
+                "model.visual.blocks.0.attn.qkv.weight": _tensor_entry(qkv_fp8, "F8_E4M3"),
+                "model.visual.blocks.0.attn.qkv.scale_weight": _tensor_entry(sc_qkv, "F32"),
+                "model.visual.blocks.0.attn.qkv.scale_input": _tensor_entry(torch.tensor(0.5, dtype=torch.float32), "F32"),
+                "model.visual.blocks.0.attn.qkv.comfy_quant": _cq_entry({"format": "float8_e4m3fn"}),
+                "model.visual.deepstack_merger_list.0.norm.weight": ("BF16", [4096], b"\x00" * (4096 * 2)),
+                "model.visual.merger.linear_fc2.weight": ("BF16", [2560, 4096], b"\x00" * (2560 * 4096 * 2)),
+                "model.text_connector.input_mean": _tensor_entry(torch.zeros((5 * 2560,), dtype=torch.float32), "F32"),
+                "model.text_connector.input_std": _tensor_entry(torch.ones((5 * 2560,), dtype=torch.float32), "F32"),
+                "model.text_connector.proj.weight": _tensor_entry(torch.eye(5120, 5 * 2560, dtype=torch.float32)[:5120], "F32"),
+                "model.text_connector.output_mean": _tensor_entry(torch.zeros((5120,), dtype=torch.float32), "F32"),
+                "model.text_connector.output_std": _tensor_entry(torch.ones((5120,), dtype=torch.float32), "F32"),
+                "model.text_connector.sink_embedding": _tensor_entry(torch.full((5120,), 0.75, dtype=torch.float32), "F32"),
+                "text_connector.proj.weight": _tensor_entry(torch.eye(5120, 5 * 2560, dtype=torch.float32)[:5120], "F32"),
+            },
+        )
+
+        # (1a) Unconverted FP8 checkpoint read directly via _read_small_aux_tensors dequantizes visual.* with scale_weight
+        raw_hdr = qf_fast_clip.inspect_clip_checkpoint(str(vlm_fp8), type_name="minimax")
+        assert raw_hdr["is_standard_fp_or_fp8"] is True
+        _tok_raw, aux_raw = qf_fast_clip._read_small_aux_tensors(str(vlm_fp8), raw_hdr, torch)  # noqa: SLF001
+        assert "scaled_fp8" not in aux_raw
+        assert "model.visual.blocks.0.attn.qkv.scale_weight" not in aux_raw
+        assert "model.visual.blocks.0.attn.qkv.comfy_quant" not in aux_raw
+        assert aux_raw["model.visual.blocks.0.attn.qkv.weight"].dtype == torch.bfloat16
+        assert torch.allclose(
+            aux_raw["model.visual.blocks.0.attn.qkv.weight"].float(),
+            qkv_fp8.float() * sc_qkv,
+            atol=1e-2,
+            rtol=1e-2,
+        )
+        assert aux_raw["model.visual.patch_embed.proj.weight"].dtype == torch.bfloat16
+        assert torch.allclose(
+            aux_raw["model.visual.patch_embed.proj.weight"].float(),
+            patch_fp8.float() * sc_patch,
+            atol=1e-2,
+            rtol=1e-2,
+        )
+
+        # (1b) Full end-to-end qf_clip_convert -> QuantFuncFastCLIP.load_clip on VLM FP8 checkpoint
+        vlm_conv = root / "vlm_conv_int8.safetensors"
+        conv_rep = qf_clip_convert.convert_clip_checkpoint(
+            input_path=str(vlm_fp8), output_path=str(vlm_conv), fmt="int8_convrot", device_arg="cpu", verify=True
+        )
+        assert int(conv_rep["quantizable_tensors"]) == 1
+        conv_ts, _ = _read_all_safetensors(vlm_conv)
+        assert "scaled_fp8" not in conv_ts
+        assert "model.visual.blocks.0.attn.qkv.scale_weight" not in conv_ts
+        assert "model.visual.blocks.0.attn.qkv.scale_input" not in conv_ts
+        assert "model.visual.blocks.0.attn.qkv.comfy_quant" not in conv_ts
+        assert conv_ts["model.visual.blocks.0.attn.qkv.weight"][0].dtype == "BF16"
+        assert conv_ts["model.visual.patch_embed.proj.weight"][0].dtype == "BF16"
+
+        class _VlmConvLib:
+            def qf_clip_probe(self, _p: Any, _c: Any, out_i: Any) -> int:
+                inf = out_i._obj
+                inf.struct_size = ctypes.sizeof(qf_capi.QFClipInfo)
+                inf.supports_current_sm = 1
+                inf.arch = qf_capi.QF_CLIP_ARCH_QWEN3
+                inf.hidden_size = 2560
+                inf.num_layers = 36
+                inf.act_dtype = qf_capi.QF_DTYPE_BF16
+                inf.estimated_weight_bytes = 64_000
+                return qf_capi.QF_OK
+
+            def qf_clip_create(self, _p: Any, _c: Any, out_h: Any) -> int:
+                out_h._obj.value = 0xCAFE5555
+                return qf_capi.QF_OK
+
+            def qf_clip_destroy(self, _h: Any) -> int:
+                return qf_capi.QF_OK
+
+            def qf_clip_get_info(self, *_a: Any) -> int:
+                return qf_capi.QF_OK
+
+            def qf_clip_set_runtime_options(self, *_a: Any) -> int:
+                return qf_capi.QF_OK
+
+            def qf_clip_unload_vram(self, _h: Any, out_f: Any) -> int:
+                out_f._obj.value = 0
+                return qf_capi.QF_OK
+
+            def qf_clip_resident_vram_bytes(self, _h: Any, out_b: Any) -> int:
+                out_b._obj.value = 0
+                return qf_capi.QF_OK
+
+            def qf_clip_get_stats(self, *_a: Any) -> int:
+                return qf_capi.QF_OK
+
+            def qf_clip_encode(self, _h: Any, ep_p: Any) -> int:
+                ep = ep_p._obj
+                fill = torch.zeros((int(ep.batch_size), int(ep.seq_len), 2560), dtype=torch.bfloat16)
+                ctypes.memmove(int(ep.out_hidden_dev), int(fill.data_ptr()), int(ep.out_hidden_bytes))
+                return qf_capi.QF_OK
+
+        (clip_conv,) = qf_fast_clip.QuantFuncFastCLIP().load_clip(
+            str(vlm_conv.name), type="minimax", _folder_paths=fp, _lib=_VlmConvLib(), unload_after_encode=False
+        )
+        tr_conv = clip_conv.cond_stage_model.qwen3vl_4b.transformer
+        # Nested model.text_connector.* stripped and loaded eagerly; visual stays deferred on meta until vision call
+        assert float(tr_conv.text_connector.sink_embedding[0].item()) == 0.75
+        assert tr_conv.visual.blocks[0].attn.qkv.weight.device.type == "meta"
+        tr_conv._ensure_vision_loaded()  # noqa: SLF001
+        assert tr_conv.visual.blocks[0].attn.qkv.weight.device.type == "cpu"
+        assert tr_conv.visual.blocks[0].attn.qkv.weight.dtype == torch.bfloat16
+        assert torch.allclose(tr_conv.visual.blocks[0].attn.qkv.weight.float(), qkv_fp8.float() * sc_qkv, atol=1e-2, rtol=1e-2)
+        assert tr_conv.visual.patch_embed.proj.weight.dtype == torch.bfloat16
+        assert torch.allclose(tr_conv.visual.patch_embed.proj.weight.float(), patch_fp8.float() * sc_patch, atol=1e-2, rtol=1e-2)
+        clip_conv._qf_fast_clip_holder.close()
+
+        # 2) Real LTXAVTEModel(text_projection_type="single_linear") loads text_embedding_projection.aggregate_embed.weight
+        tiny_cfg = {
+            "hidden_size": 16,
+            "num_hidden_layers": 1,
+            "intermediate_size": 32,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 8,
+            "vocab_size": 64,
+        }
+
+        def _tiny_gemma(**kw: Any) -> Any:
+            opts = dict(kw.get("model_options", {}) or {})
+            opts["gemma3_12b_model_config"] = tiny_cfg
+            return clt.Gemma3_12BModel(
+                device=kw.get("device", "meta"),
+                dtype=kw.get("dtype"),
+                model_options=opts,
+                layer=kw.get("layer", "all"),
+                layer_idx=kw.get("layer_idx"),
+            )
+
+        skel_ops = qf_fast_clip._build_skeleton_ops(cops)  # noqa: SLF001
+        ltx_te = clt.LTXAVTEModel(
+            device="meta",
+            dtype=torch.bfloat16,
+            text_projection_type="single_linear",
+            text_encoder_model=_tiny_gemma,
+            video_projection_dim=16,
+            model_options={"custom_operations": skel_ops},
+        )
+        agg_w = torch.full((16, 32), 0.375, dtype=torch.bfloat16)
+        fake_ltx_clip = SimpleNamespace(
+            cond_stage_model=ltx_te,
+            patcher=cmp.ModelPatcher(ltx_te, load_device=cmm.get_torch_device(), offload_device=torch.device("cpu")),
+        )
+        info_ltx = qf_capi.QFClipInfo()
+        info_ltx.struct_size = ctypes.sizeof(qf_capi.QFClipInfo)
+        info_ltx.hidden_size = 16
+        info_ltx.num_layers = 1
+        info_ltx.act_dtype = qf_capi.QF_DTYPE_BF16
+        holder_ltx = qf_fast_clip._FastClipHandleHolder(  # noqa: SLF001
+            lib=_VlmConvLib(), clip_handle=0xCAFE6666, info=info_ltx, device_id=0, unload_after_encode=False
+        )
+        qf_fast_clip._attach_fast_clip_adapters(  # noqa: SLF001
+            fake_ltx_clip,
+            holder_ltx,
+            {"text_embedding_projection.aggregate_embed.weight": agg_w},
+            torch,
+        )
+        assert ltx_te.text_embedding_projection.weight.device.type == "cpu"
+        assert torch.allclose(ltx_te.text_embedding_projection.weight.float(), agg_w.float())
+        holder_ltx.close()
+
+
+def test_patcher_loaded_size_detach_and_scratch_reuse_non_aliasing() -> None:
+    """Verify _FastClipPatcher.loaded_size / detach(unpatch_all) & CUDA Graph scratch pointer reuse without aliasing."""
+    import comfy.model_management as cmm  # noqa: PLC0415
+    import comfy.model_patcher as cmp  # noqa: PLC0415
+
+    ptrs: list[tuple[int, int]] = []
+    fill_val = [1.0]
+
+    class _PerfLib:
+        def __init__(self) -> None:
+            self.resident = 8_000_000_000
+            self.unload_calls = 0
+
+        def qf_last_error(self) -> bytes:
+            return b""
+
+        def qf_clip_destroy(self, _h: Any) -> None:
+            pass
+
+        def qf_clip_resident_vram_bytes(self, _h: Any, out_b: Any) -> int:
+            out_b._obj.value = self.resident
+            return qf_capi.QF_OK
+
+        def qf_clip_unload_vram(self, _h: Any, out_freed: Any) -> int:
+            self.unload_calls += 1
+            out_freed._obj.value = self.resident
+            self.resident = 0
+            return qf_capi.QF_OK
+
+        def qf_clip_encode(self, _h: Any, ep_ptr: Any) -> int:
+            ep = ep_ptr._obj
+            ptrs.append((int(ep.out_hidden_dev), int(ep.out_pooled_dev or 0)))
+            dt = torch.float32 if (ep.flags & qf_capi.QF_CLIP_FLAG_OUTPUT_FP32) else torch.bfloat16
+            elem_b = 4 if dt == torch.float32 else 2
+            n_el = int(ep.out_hidden_bytes) // elem_b
+            fill = torch.full((n_el,), fill_val[0], dtype=dt)
+            ctypes.memmove(int(ep.out_hidden_dev), int(fill.data_ptr()), int(ep.out_hidden_bytes))
+            p_el = int(ep.out_pooled_bytes) // elem_b
+            p_fill = torch.full((p_el,), fill_val[0] + 0.5, dtype=dt)
+            ctypes.memmove(int(ep.out_pooled_dev), int(p_fill.data_ptr()), int(ep.out_pooled_bytes))
+            return qf_capi.QF_OK
+
+    lib = _PerfLib()
+    info = qf_capi.QFClipInfo()
+    info.struct_size = ctypes.sizeof(qf_capi.QFClipInfo)
+    info.arch = qf_capi.QF_CLIP_ARCH_QWEN3
+    info.hidden_size = 16
+    info.num_layers = 2
+    info.act_dtype = qf_capi.QF_DTYPE_BF16
+    info.estimated_weight_bytes = 8_000_000_000
+
+    holder = qf_fast_clip._FastClipHandleHolder(  # noqa: SLF001
+        lib=lib,
+        clip_handle=0xCAFE7777,
+        info=info,
+        device_id=0,
+        unload_after_encode=False,
+    )
+    stub_te = torch.nn.Linear(4, 4, device="meta")
+    fake_clip = SimpleNamespace(
+        cond_stage_model=stub_te,
+        patcher=cmp.ModelPatcher(stub_te, load_device=cmm.get_torch_device(), offload_device=torch.device("cpu")),
+    )
+    qf_fast_clip._attach_fast_clip_adapters(fake_clip, holder, {}, torch)  # noqa: SLF001
+
+    # 1) loaded_size reflects resident_vram_bytes so load_models_gpu does not force full reload on every prompt
+    assert fake_clip.patcher.loaded_size() >= 8_000_000_000
+    assert fake_clip.patcher.loaded_size() == fake_clip.patcher.model_size()
+
+    # 2) detach(unpatch_all=False) MUST keep resident VRAM intact; detach(unpatch_all=True) MUST unload
+    fake_clip.patcher.detach(unpatch_all=False)
+    assert lib.unload_calls == 0
+    assert fake_clip.patcher.loaded_size() == 8_000_000_000
+
+    # 3) Repeated same-shape encode reuses exact out_hidden_dev & out_pooled_dev pointers without aliasing caller tensors
+    ids = torch.tensor([[1, 2, 3]], dtype=torch.int32)
+    fill_val[0] = 1.0
+    out1, _, pool1 = holder.encode(input_ids_host=ids, return_pooled=True, out_dtype=torch.bfloat16, torch_mod=torch)
+    out1.zero_()
+    pool1.zero_()
+    fill_val[0] = 2.0
+    out2, _, pool2 = holder.encode(input_ids_host=ids, return_pooled=True, out_dtype=torch.bfloat16, torch_mod=torch)
+    assert ptrs[0] == ptrs[1] and ptrs[0][0] != 0 and ptrs[0][1] != 0
+    assert float(out1.abs().max().item()) == 0.0
+    assert float(pool1.abs().max().item()) == 0.0
+    assert abs(float(out2.mean().item()) - 2.0) < 1e-2
+    assert abs(float(pool2.mean().item()) - 2.5) < 1e-2
+
+    # Shape change cleanly updates scratch buffers, then detach(unpatch_all=True) & close() clear scratch + VRAM
+    ids_long = torch.tensor([[1, 2, 3, 4]], dtype=torch.int32)
+    holder.encode(input_ids_host=ids_long, return_pooled=True, out_dtype=torch.float32, torch_mod=torch)
+    assert ptrs[2][0] != ptrs[0][0]
+    assert holder._scratch_out_buf is not None and holder._scratch_pooled_buf is not None  # noqa: SLF001
+
+    fake_clip.patcher.detach(unpatch_all=True)
+    assert lib.unload_calls == 1
+    assert fake_clip.patcher.loaded_size() == 0
+    assert holder._scratch_out_buf is None and holder._scratch_pooled_buf is None  # noqa: SLF001
+    holder.close()
+    assert holder._scratch_out_buf is None and holder._scratch_pooled_buf is None  # noqa: SLF001
+
+
+def _load_mutated_fast_clip(mutator: Any) -> Any:
+    src_path = Path(_PLUGIN_DIR) / "qf_fast_clip.py"
+    orig = src_path.read_text(encoding="utf-8")
+    mutated = mutator(orig)
+    assert mutated != orig, "mutation did not alter qf_fast_clip.py"
+    mut_mod = types.ModuleType("qf_fast_clip_mutated")
+    mut_mod.__file__ = str(src_path)
+    exec(compile(mutated, str(src_path), "exec"), mut_mod.__dict__)
+    return mut_mod
+
+
+def test_right_pad_truncate_allpad_4d_all_stack_and_stats4arg() -> None:
+    """U16/M07: 4-arg qf_clip_get_stats (+ stub compat), all-PAD row-0 zeroing, 4D 'all'/list flattened unpack, & zero_out_masked gating."""
+
+    class _Stats4ArgLib:
+        def __init__(self, *, num_layers: int = 2, hidden: int = 16, stub_empty: bool = False) -> None:
+            self.num_layers = int(num_layers)
+            self.hidden = int(hidden)
+            self.stub_empty = bool(stub_empty)
+            self.last_s_eff = 0
+            self.encode_calls: list[dict[str, Any]] = []
+            self.stats_calls: list[int] = []
+
+        def qf_last_error(self) -> bytes:
+            return b""
+
+        def qf_clip_destroy(self, _h: Any) -> None:
+            pass
+
+        def qf_clip_encode(self, _h: Any, ep_ptr: Any) -> int:
+            ep = ep_ptr._obj
+            bsz = int(ep.batch_size)
+            seq_len = int(ep.seq_len)
+            h = self.hidden
+            is_all = bool(int(ep.flags) & qf_capi.QF_CLIP_FLAG_OUTPUT_ALL_STACK)
+            is_4d = is_all or int(ep.num_taps) > 0
+            num_taps = (self.num_layers + 1) if is_all else (int(ep.num_taps) if int(ep.num_taps) > 0 else 1)
+            dt = torch.float32 if (int(ep.flags) & qf_capi.QF_CLIP_FLAG_OUTPUT_FP32) else torch.bfloat16
+            elem_b = 4 if dt == torch.float32 else 2
+
+            s_eff = seq_len
+            if (int(ep.flags) & qf_capi.QF_CLIP_FLAG_TRUNCATE_RIGHT_PAD) and ep.attention_mask_host:
+                last_valid = -1
+                for t in range(seq_len - 1, -1, -1):
+                    if any(int(ep.attention_mask_host[b * seq_len + t]) != 0 for b in range(bsz)):
+                        last_valid = t
+                        break
+                s_eff = (last_valid + 1) if last_valid >= 0 else 1
+            self.last_s_eff = s_eff
+            self.encode_calls.append({"flags": int(ep.flags), "seq_len": seq_len, "s_eff": s_eff})
+
+            # Pre-poison FULL out_hidden_bytes with NaN, then fill ONLY contiguous [B, (T,) S_eff, H] prefix.
+            total_el = int(ep.out_hidden_bytes) // elem_b
+            poison = torch.full((total_el,), float("nan"), dtype=dt)
+            ctypes.memmove(int(ep.out_hidden_dev), int(poison.data_ptr()), int(ep.out_hidden_bytes))
+
+            if is_4d:
+                vals = torch.empty((bsz, num_taps, s_eff, h), dtype=dt)
+                for b in range(bsz):
+                    for t in range(num_taps):
+                        for s_i in range(s_eff):
+                            vals[b, t, s_i, :] = float(b * 100 + t * 10 + s_i + 1)
+            else:
+                vals = torch.empty((bsz, s_eff, h), dtype=dt)
+                for b in range(bsz):
+                    for s_i in range(s_eff):
+                        vals[b, s_i, :] = float(b * 100 + s_i + 1)
+            flat = vals.contiguous().view(-1)
+            ctypes.memmove(int(ep.out_hidden_dev), int(flat.data_ptr()), int(flat.numel()) * elem_b)
+
+            if ep.out_pooled_dev:
+                p_el = int(ep.out_pooled_bytes) // elem_b
+                p_fill = torch.full((p_el,), 0.75, dtype=dt)
+                ctypes.memmove(int(ep.out_pooled_dev), int(p_fill.data_ptr()), int(ep.out_pooled_bytes))
+            return qf_capi.QF_OK
+
+        def qf_clip_get_stats(self, _h: Any, out_json: Any, cap: Any, out_len: Any) -> int:
+            cap_val = int(getattr(cap, "value", cap))
+            assert cap_val == qf_fast_clip._STATS_JSON_BUF_BYTES == 2048  # noqa: SLF001
+            assert out_json is not None and out_len is not None
+            self.stats_calls.append(cap_val)
+            if self.stub_empty:
+                return qf_capi.QF_OK
+            payload = json.dumps({"effective_seq_len": int(self.last_s_eff)}).encode("utf-8") + b"\x00"
+            out_json[: len(payload)] = payload
+            out_len._obj.value = len(payload)
+            return qf_capi.QF_OK
+
+    def _run_u16(mod: Any) -> None:
+        info = qf_capi.QFClipInfo()
+        info.struct_size = ctypes.sizeof(qf_capi.QFClipInfo)
+        info.arch = qf_capi.QF_CLIP_ARCH_QWEN3
+        info.hidden_size = 16
+        info.num_layers = 2
+        info.act_dtype = qf_capi.QF_DTYPE_BF16
+
+        # (a) Empty stats stub (out_len==0) falls back cleanly to full seq_len without NaN/crash
+        stub_lib = _Stats4ArgLib(stub_empty=True)
+        h_stub = mod._FastClipHandleHolder(
+            lib=stub_lib, clip_handle=0x11, info=info, device_id=0, unload_after_encode=False
+        )
+        ids1 = torch.ones((1, 4), dtype=torch.int32)
+        mask1 = torch.ones((1, 4), dtype=torch.int32)
+        out_s, _, _ = h_stub.encode(input_ids_host=ids1, attention_mask_host=mask1, truncate_right_pad=True, torch_mod=torch)
+        assert len(stub_lib.stats_calls) == 1 and tuple(out_s.shape) == (1, 4, 16)
+        assert not bool(torch.isnan(out_s).any())
+        h_stub.close()
+
+        # (b) All-PAD zeros entire output (including row 0 where engine wrote S_eff=1 non-zero data) and pooled
+        lib = _Stats4ArgLib(num_layers=2, hidden=16)
+        holder = mod._FastClipHandleHolder(lib=lib, clip_handle=0x22, info=info, device_id=0, unload_after_encode=False)
+        ids_ap = torch.zeros((2, 8), dtype=torch.int32)
+        mask_ap = torch.zeros((2, 8), dtype=torch.int32)
+        out_ap, inter_ap, pool_ap = holder.encode(
+            input_ids_host=ids_ap,
+            attention_mask_host=mask_ap,
+            intermediate_output=[0, 1],
+            return_pooled=True,
+            truncate_right_pad=True,
+            out_fp32=True,
+            torch_mod=torch,
+        )
+        assert tuple(out_ap.shape) == (2, 8, 16) and tuple(inter_ap.shape) == (2, 2, 8, 16)
+        assert torch.all(out_ap == 0.0) and torch.all(inter_ap == 0.0) and torch.all(pool_ap == 0.0)
+        assert not bool(torch.isnan(out_ap).any()) and not bool(torch.isnan(inter_ap).any())
+
+        # (c) 4D "all" (tap_layers==[], num_taps=out_buf.shape[1]=3), 4D list [0,1,2], & 3D (None) with B=2, S=16, S_eff=5
+        ids_rp = torch.ones((2, 16), dtype=torch.int32)
+        mask_rp = torch.zeros((2, 16), dtype=torch.int32)
+        mask_rp[0, :5] = 1
+        mask_rp[1, :2] = 1
+        for inter_arg in ("all", [0, 1, 2], None):
+            out_r, inter_r, _ = holder.encode(
+                input_ids_host=ids_rp,
+                attention_mask_host=mask_rp,
+                intermediate_output=inter_arg,
+                truncate_right_pad=True,
+                out_fp32=False,
+                torch_mod=torch,
+            )
+            assert not bool(torch.isnan(out_r).any())
+            assert tuple(out_r.shape) == (2, 16, 16)
+            assert torch.all(out_r[:, 5:, :] == 0.0)
+            if inter_arg is not None:
+                assert inter_r is not None and tuple(inter_r.shape) == (2, 3, 16, 16)
+                assert not bool(torch.isnan(inter_r).any())
+                assert torch.all(inter_r[:, :, 5:, :] == 0.0)
+                for b in range(2):
+                    for t in range(3):
+                        for s_i in range(5):
+                            expected = float(b * 100 + t * 10 + s_i + 1)
+                            assert abs(float(inter_r[b, t, s_i, 0].item()) - expected) < 1e-1
+            else:
+                for b in range(2):
+                    for s_i in range(5):
+                        expected = float(b * 100 + s_i + 1)
+                        assert abs(float(out_r[b, s_i, 0].item()) - expected) < 1e-1
+
+        # (d) Proxy zero_out_masked gating: True enables right-pad truncate (not left-pad/embeds/deepstack); False keeps S full
+        orig_tr = torch.nn.Linear(4, 16)
+        for z_flag, mask_test, extra_kw, expect_trunc in (
+            (True, torch.tensor([[1, 1, 0, 0]], dtype=torch.int32), {}, True),
+            (True, torch.tensor([[0, 0, 1, 1]], dtype=torch.int32), {}, False),
+            (True, torch.tensor([[0, 0, 0, 0]], dtype=torch.int32), {}, True),
+            (True, torch.tensor([[1, 1, 0, 0]], dtype=torch.int32), {"embeds": torch.ones((1, 4, 16)), "embeds_info": [{"type": "image"}]}, False),
+            (True, torch.tensor([[1, 1, 0, 0]], dtype=torch.int32), {"visual_pos_masks": torch.ones((1, 4), dtype=torch.uint8)}, False),
+            (False, torch.tensor([[1, 1, 0, 0]], dtype=torch.int32), {}, False),
+        ):
+            stub_te = torch.nn.Module()
+            stub_te.transformer = orig_tr
+            stub_te.zero_out_masked = z_flag
+            fake_patcher = SimpleNamespace(load_device=torch.device("cpu"), offload_device=torch.device("cpu"))
+            fake_clip = SimpleNamespace(cond_stage_model=stub_te, patcher=fake_patcher)
+            mod._attach_fast_clip_adapters(fake_clip, holder, {}, torch)
+            if "embeds" in extra_kw:
+                stub_te.transformer(None, attention_mask=mask_test, **extra_kw)
+            else:
+                stub_te.transformer(ids1, attention_mask=mask_test, **extra_kw)
+            got_trunc = bool(lib.encode_calls[-1]["flags"] & qf_capi.QF_CLIP_FLAG_TRUNCATE_RIGHT_PAD)
+            assert got_trunc is expect_trunc, (z_flag, mask_test.tolist(), extra_kw, got_trunc)
+        holder.close()
+
+    _run_u16(qf_fast_clip)
+
+    # M07 mutation arms: each mutation MUST fail U16 assertions or 4-arg ctypes contract
+    def _mut_len_taps(src: str) -> str:
+        t = "num_taps_out = int(out_buf.shape[1])"
+        assert t in src
+        return src.replace(t, "num_taps_out = len(tap_layers)", 1)
+
+    def _mut_drop_all_pad_zero(src: str) -> str:
+        t = "            if all_pad:\n                res_out = torch_mod.zeros(out_shape, dtype=target_dt, device=run_dev)"
+        assert t in src
+        return src.replace("            if all_pad:", "            if False:", 1)
+
+    def _mut_3arg_stats(src: str) -> str:
+        t = (
+            "                        st_s = int(\n"
+            "                            stats_fn(\n"
+            "                                self.clip_handle,\n"
+            "                                stats_buf,\n"
+            "                                ctypes.c_size_t(_STATS_JSON_BUF_BYTES),\n"
+            "                                ctypes.byref(out_len),\n"
+            "                            )\n"
+            "                        )"
+        )
+        assert t in src
+        return src.replace(t, "                        st_s = int(stats_fn(self.clip_handle, stats_buf, ctypes.byref(out_len)))", 1)
+
+    for m_fn, exc_t in (
+        (_mut_len_taps, RuntimeError),
+        (_mut_drop_all_pad_zero, AssertionError),
+        (_mut_3arg_stats, TypeError),
+    ):
+        _assert_raises(exc_t, _run_u16, _load_mutated_fast_clip(m_fn))
+
+
+def test_shim_zero_sync_derived_guard_text_connector_and_fixed_va() -> None:
+    """U17/M08: zero .any() on single/derived/B>1 shim paths, cat([shim_zeros, custom]) guard, text_connector out_fp32=False, fixed VA."""
+
+    class _StrictClipLib:
+        def __init__(self) -> None:
+            self.encode_calls: list[dict[str, Any]] = []
+
+        def qf_last_error(self) -> bytes:
+            return b""
+
+        def qf_clip_destroy(self, _h: Any) -> None:
+            pass
+
+        def qf_clip_encode(self, _h: Any, ep_ptr: Any) -> int:
+            ep = ep_ptr._obj
+            bsz = int(ep.batch_size)
+            seq_len = int(ep.seq_len)
+            ids_copied = (
+                [int(ep.input_ids_host[i]) for i in range(bsz * seq_len)] if ep.input_ids_host else None
+            )
+            self.encode_calls.append({
+                "flags": int(ep.flags),
+                "has_ids": bool(ep.input_ids_host),
+                "has_emb": bool(ep.inputs_embeds_dev),
+                "ids": ids_copied,
+                "out_ptr": int(ep.out_hidden_dev),
+            })
+            dt = torch.float32 if (int(ep.flags) & qf_capi.QF_CLIP_FLAG_OUTPUT_FP32) else torch.bfloat16
+            elem_b = 4 if dt == torch.float32 else 2
+            fill = torch.full((int(ep.out_hidden_bytes) // elem_b,), 1.25, dtype=dt)
+            ctypes.memmove(int(ep.out_hidden_dev), int(fill.data_ptr()), int(ep.out_hidden_bytes))
+            return qf_capi.QF_OK
+
+    class _SpyOrigTransformer(torch.nn.Module):
+        def __init__(self, *, with_text_connector: bool = False, meta_skeleton: bool = False) -> None:
+            super().__init__()
+            self.calls: list[str] = []
+            if meta_skeleton:
+                self.weight = torch.nn.Parameter(torch.empty((16, 16), device="meta"), requires_grad=False)
+            else:
+                self.weight = torch.nn.Parameter(torch.ones((16, 16), dtype=torch.float32), requires_grad=False)
+            if with_text_connector:
+                self.text_connector = torch.nn.Linear(16, 16, bias=False)
+                with torch.no_grad():
+                    self.text_connector.weight.fill_(0.5)
+
+        def forward(self, _x: Any, embeds: Any = None, **_kw: Any) -> tuple[Any, Any]:
+            self.calls.append("orig_forward")
+            if getattr(self.weight.device, "type", None) == "meta":
+                out = torch.nn.functional.linear(embeds, self.weight)
+                return out, out
+            return embeds, embeds
+
+    def _run_u17(mod: Any) -> None:
+        info = qf_capi.QFClipInfo()
+        info.struct_size = ctypes.sizeof(qf_capi.QFClipInfo)
+        info.arch = qf_capi.QF_CLIP_ARCH_QWEN3
+        info.hidden_size = 16
+        info.num_layers = 2
+        info.act_dtype = qf_capi.QF_DTYPE_BF16
+
+        lib = _StrictClipLib()
+        holder = mod._FastClipHandleHolder(lib=lib, clip_handle=0x55, info=info, device_id=0, unload_after_encode=False)
+        orig_tr = _SpyOrigTransformer(with_text_connector=False, meta_skeleton=False)
+        stub_te = torch.nn.Module()
+        stub_te.transformer = orig_tr
+        stub_te.zero_out_masked = False
+        fake_clip = SimpleNamespace(
+            cond_stage_model=stub_te,
+            patcher=SimpleNamespace(load_device=torch.device("cpu"), offload_device=torch.device("cpu")),
+        )
+        mod._attach_fast_clip_adapters(fake_clip, holder, {}, torch)
+        proxy = stub_te.transformer
+        shim = proxy.get_input_embeddings()
+
+        ids1 = torch.tensor([[11, 12, 13, 14]], dtype=torch.int32)
+        ids2 = torch.tensor([[21, 22, 23, 24]], dtype=torch.int32)
+        mask1 = torch.ones((1, 4), dtype=torch.int32)
+        mask2 = torch.ones((2, 4), dtype=torch.int32)
+
+        def _forbid_any(self_t: Any, *_a: Any, **_kw: Any) -> Any:
+            raise AssertionError("Tensor.any() must not be called in FastCLIP zero-sync path")
+
+        orig_any = torch.Tensor.any
+        torch.Tensor.any = _forbid_any  # type: ignore[method-assign]
+        try:
+            # (a1) Single exact chunk -> 0 Tensor.any() calls, ids_host direct route, _alloc_records cleared
+            e_single = shim(ids1)
+            out1, _ = proxy(None, attention_mask=mask1, embeds=e_single)
+            assert len(lib.encode_calls) == 1
+            assert lib.encode_calls[-1]["has_ids"] is True and lib.encode_calls[-1]["has_emb"] is False
+            assert lib.encode_calls[-1]["ids"] == [11, 12, 13, 14]
+            assert shim._alloc_records == []  # noqa: SLF001
+
+            # Fixed VA + .clone() non-aliasing check
+            out1.zero_()
+            out1_b, _ = proxy(None, attention_mask=mask1, embeds=shim(ids1))
+            assert lib.encode_calls[-1]["out_ptr"] == lib.encode_calls[-2]["out_ptr"]
+            assert abs(float(out1_b.mean().item()) - 1.25) < 1e-4 and float(out1.abs().max().item()) == 0.0
+
+            # (a2) Derived .to().contiguous() pure chunk -> 0 Tensor.any() calls, ids_host direct route
+            e_derived = shim(ids1).to(dtype=torch.bfloat16).contiguous()
+            proxy(None, attention_mask=mask1, embeds=e_derived)
+            assert lib.encode_calls[-1]["has_ids"] is True and lib.encode_calls[-1]["has_emb"] is False
+            assert shim._alloc_records == []  # noqa: SLF001
+
+            # (a3) B > 1 concatenated pure chunks -> 0 Tensor.any() calls, ids_host direct route
+            e_b0 = shim(ids1)
+            e_b1 = shim(ids2)
+            proxy(None, attention_mask=mask2, embeds=torch.cat([e_b0, e_b1], dim=0))
+            assert lib.encode_calls[-1]["has_ids"] is True and lib.encode_calls[-1]["has_emb"] is False
+            assert lib.encode_calls[-1]["ids"] == [11, 12, 13, 14, 21, 22, 23, 24]
+            assert shim._alloc_records == []  # noqa: SLF001
+
+            # (b) Fail-closed guard: torch.cat([shim_zeros, custom]) NEVER passes zeros into emb_dev (falls back to orig_forward)
+            n_enc_before = len(lib.encode_calls)
+            custom_emb = torch.ones((1, 4, 16), dtype=torch.float32)
+            proxy(None, attention_mask=mask2, embeds=torch.cat([shim(ids1), custom_emb], dim=0))
+            assert len(lib.encode_calls) == n_enc_before and len(orig_tr.calls) == 1
+            assert shim._alloc_records == []  # noqa: SLF001
+
+            # Seq-dim mismatch cat & cloned partial mutation also intercepted safely
+            proxy(None, embeds=torch.cat([shim(ids1), custom_emb], dim=1))
+            e_clone_mut = shim(ids1).clone()
+            e_clone_mut[:, 0, :] = 2.0
+            proxy(None, embeds=e_clone_mut)
+            assert len(lib.encode_calls) == n_enc_before and len(orig_tr.calls) == 3
+
+            # Multimodal image injection still routes through emb_dev normally
+            e_mm = shim(ids1)
+            e_mm[:, 1:2, :] = 3.0
+            proxy(None, attention_mask=mask1, embeds=e_mm, embeds_info=[{"type": "image", "index": 1, "size": 1}])
+            assert len(lib.encode_calls) == n_enc_before + 1 and lib.encode_calls[-1]["has_emb"] is True
+
+            # On meta skeleton orig_tr, intercepted cat([shim_zeros, custom]) raises clear RuntimeError instead of zero emb_dev
+            meta_tr = _SpyOrigTransformer(meta_skeleton=True)
+            meta_te = torch.nn.Module()
+            meta_te.transformer = meta_tr
+            meta_clip = SimpleNamespace(
+                cond_stage_model=meta_te,
+                patcher=SimpleNamespace(load_device=torch.device("cpu"), offload_device=torch.device("cpu")),
+            )
+            mod._attach_fast_clip_adapters(meta_clip, holder, {}, torch)
+            meta_shim = meta_te.transformer.get_input_embeddings()
+            err_meta = _assert_raises(
+                RuntimeError,
+                meta_te.transformer,
+                None,
+                embeds=torch.cat([meta_shim(ids1), custom_emb], dim=0),
+            )
+            assert "meta skeleton" in err_meta
+            assert meta_tr.calls == []
+            assert meta_shim._alloc_records == []  # noqa: SLF001
+        finally:
+            torch.Tensor.any = orig_any  # type: ignore[method-assign]
+
+        # (c) text_connector dtype guard: tc is None & dtype=float32 -> out_fp32=True; tc is not None -> out_fp32=False
+        proxy(ids1, dtype=torch.float32)
+        assert (lib.encode_calls[-1]["flags"] & qf_capi.QF_CLIP_FLAG_OUTPUT_FP32) != 0
+        proxy(ids1, dtype=torch.bfloat16)
+        assert (lib.encode_calls[-1]["flags"] & qf_capi.QF_CLIP_FLAG_OUTPUT_FP32) == 0
+
+        tc_tr = _SpyOrigTransformer(with_text_connector=True)
+        tc_te = torch.nn.Module()
+        tc_te.transformer = tc_tr
+        tc_clip = SimpleNamespace(
+            cond_stage_model=tc_te,
+            patcher=SimpleNamespace(load_device=torch.device("cpu"), offload_device=torch.device("cpu")),
+        )
+        mod._attach_fast_clip_adapters(tc_clip, holder, {}, torch)
+        tc_te.transformer(ids1, dtype=torch.float32)
+        assert (lib.encode_calls[-1]["flags"] & qf_capi.QF_CLIP_FLAG_OUTPUT_FP32) == 0
+        holder.close()
+
+    _run_u17(qf_fast_clip)
+
+    # M08 mutation arms: re-adding .any().item(), dropping shim guard, or enabling out_fp32 with text_connector MUST fail
+    def _mut_readd_any_item(src: str) -> str:
+        t = (
+            "                        if (\n"
+            "                            no_mm_inject\n"
+            "                            and all_recs_unmodified\n"
+            "                            and int(embeds._version) == 0\n"
+            "                            and (is_single_exact or is_derived_batch)\n"
+            "                        ):"
+        )
+        assert t in src
+        return src.replace(t, "                        if not has_images and not embeds_info and recs and not bool(embeds.any().item()):", 1)
+
+    def _mut_drop_cat_guard(src: str) -> str:
+        t = (
+            "                        elif (\n"
+            "                            not has_images\n"
+            "                            and not embeds_info\n"
+            "                            and recs\n"
+            "                            and any(int(r.tensor._version) == int(r.version) for r in recs)\n"
+            "                        ):"
+        )
+        assert t in src
+        return src.replace(t, "                        elif False:", 1)
+
+    def _mut_tc_out_fp32(src: str) -> str:
+        t = "use_out_fp32 = bool(target_dt == torch_mod.float32 and tc is None)"
+        assert t in src
+        return src.replace(t, "use_out_fp32 = bool(target_dt == torch_mod.float32)", 1)
+
+    def _mut_drop_meta_guard(src: str) -> str:
+        t = 'if any(getattr(p.device, "type", None) == "meta" for p in wrapped.parameters()):'
+        assert t in src
+        return src.replace(t, "if False:", 1)
+
+    for m_fn in (_mut_readd_any_item, _mut_drop_cat_guard, _mut_tc_out_fp32, _mut_drop_meta_guard):
+        _assert_raises(AssertionError, _run_u17, _load_mutated_fast_clip(m_fn))
+
+
+def test_default_keep_resident_load_models_gpu_noop_and_teardown() -> None:
+    """T27/T29: Default unload_after_encode=False, pure-accounting load_models_gpu no-op, free_memory teardown, and mutations."""
+    import comfy.model_management as cmm  # noqa: PLC0415
+    import comfy.model_patcher as cmp  # noqa: PLC0415
+    import comfy.ops as cops  # noqa: PLC0415
+
+    class _AccountingClipLib:
+        def __init__(self, *, resident: int, estimated: int, hidden: int = 16, layers: int = 2) -> None:
+            self.initial_resident = int(resident)
+            self.resident = int(resident)
+            self.estimated = int(estimated)
+            self.hidden = int(hidden)
+            self.layers = int(layers)
+            self.unload_calls = 0
+            self.encode_calls: list[dict[str, Any]] = []
+            self.reload_on_encode = False
+
+        def qf_last_error(self) -> bytes:
+            return b""
+
+        def qf_clip_probe(self, _p: bytes, _c: Any, info_ptr: Any) -> int:
+            info = info_ptr._obj
+            info.struct_size = ctypes.sizeof(qf_capi.QFClipInfo)
+            info.arch = qf_capi.QF_CLIP_ARCH_QWEN3
+            info.weight_fmt = qf_capi.QF_CLIP_FMT_INT8_CONVROT
+            info.hidden_size = self.hidden
+            info.num_layers = self.layers
+            info.num_q_heads = 4
+            info.num_kv_heads = 2
+            info.head_dim = 4
+            info.vocab_size = 151936
+            info.act_dtype = qf_capi.QF_DTYPE_BF16
+            info.has_vision_tower = 0
+            info.supports_current_sm = 1
+            info.estimated_weight_bytes = self.estimated
+            return qf_capi.QF_OK
+
+        def qf_clip_create(self, _p: bytes, _c: Any, out_h: Any) -> int:
+            out_h._obj.value = 0xCAFE8801
+            return qf_capi.QF_OK
+
+        def qf_clip_destroy(self, _h: Any) -> None:
+            pass
+
+        def qf_clip_get_info(self, _h: Any, _i: Any) -> int:
+            return qf_capi.QF_OK
+
+        def qf_clip_set_runtime_options(self, *_a: Any) -> int:
+            return qf_capi.QF_OK
+
+        def qf_clip_get_stats(self, *_a: Any) -> int:
+            return qf_capi.QF_OK
+
+        def qf_clip_resident_vram_bytes(self, _h: Any, out_b: Any) -> int:
+            out_b._obj.value = self.resident
+            return qf_capi.QF_OK
+
+        def qf_clip_unload_vram(self, _h: Any, out_freed: Any) -> int:
+            self.unload_calls += 1
+            freed = self.resident
+            self.resident = 0
+            out_freed._obj.value = freed
+            return qf_capi.QF_OK
+
+        def qf_clip_encode(self, _h: Any, ep_ptr: Any) -> int:
+            if self.reload_on_encode and self.resident == 0:
+                self.resident = self.initial_resident
+            ep = ep_ptr._obj
+            self.encode_calls.append({"bsz": int(ep.batch_size), "seq": int(ep.seq_len)})
+            dt = torch.float32 if (int(ep.flags) & qf_capi.QF_CLIP_FLAG_OUTPUT_FP32) else torch.bfloat16
+            elem_b = 4 if dt == torch.float32 else 2
+            n_el = int(ep.out_hidden_bytes) // elem_b
+            fill = torch.full((n_el,), 0.25, dtype=dt)
+            ctypes.memmove(int(ep.out_hidden_dev), int(fill.data_ptr()), int(ep.out_hidden_bytes))
+            return qf_capi.QF_OK
+
+    class _TrackedCpuSubmod(torch.nn.Module):
+        def __init__(self, dim: int = 16) -> None:
+            super().__init__()
+            self.proj = torch.nn.Linear(dim, dim, bias=False)
+            self.to_calls: list[Any] = []
+
+        def to(self, *args: Any, **kwargs: Any) -> Any:
+            self.to_calls.append((args, kwargs))
+            return super().to(*args, **kwargs)
+
+    class _MetaBackboneTransformer(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.num_layers = 2
+            self.dtype = torch.bfloat16
+            # Real device="meta" backbone layer carrying comfy_cast_weights=True (skeleton contract).
+            self.backbone = torch.nn.Linear(64, 64, bias=False, device="meta")
+            self.backbone.comfy_cast_weights = True
+            self.visual = _TrackedCpuSubmod(16)
+            self.text_connector = _TrackedCpuSubmod(16)
+
+        def forward(self, x: Any, **_kw: Any) -> tuple[Any, Any]:
+            return x, x
+
+    def _run_t27(mod: Any) -> None:
+        # 1) Node schema: unload_after_encode defaults to False and stays strictly last
+        it = mod.QuantFuncFastCLIP.INPUT_TYPES()
+        req = it["required"]
+        opt = it["optional"]
+        assert opt["unload_after_encode"][0] == "BOOLEAN"
+        assert opt["unload_after_encode"][1]["default"] is False
+        ordered = [(k, v[0]) for k, v in list(req.items()) + list(opt.items())]
+        assert ordered[-1] == ("unload_after_encode", "BOOLEAN")
+
+        # 2) Default load_clip (omitting unload_after_encode) stays resident across consecutive encodes
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fp = _stub_fp(root)
+            ckpt_p = _write_safetensors(
+                root / "flux3_keep_resident.safetensors",
+                {
+                    "model.layers.0.input_layernorm.weight": ("BF16", [2560], b"\x00" * (2560 * 2)),
+                    "model.layers.0.post_attention_layernorm.weight": ("BF16", [2560], b"\x00" * (2560 * 2)),
+                    "model.layers.0.self_attn.q_norm.weight": ("BF16", [128], b"\x00" * (128 * 2)),
+                    "model.layers.0.self_attn.q_proj.weight": ("I8", [2560, 2560], b"\x00" * (2560 * 2560)),
+                    "model.layers.0.self_attn.q_proj.comfy_quant": _cq_entry(
+                        {"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 256}
+                    ),
+                    "model.visual.deepstack_merger_list.0.norm.weight": ("BF16", [4096], b"\x00" * (4096 * 2)),
+                    "model.visual.merger.linear_fc2.weight": ("BF16", [2560, 4096], b"\x00" * (2560 * 4096 * 2)),
+                },
+            )
+            saved_models_outer = list(cmm.current_loaded_models)
+            cmm.current_loaded_models.clear()
+            keep_lib = _AccountingClipLib(resident=123_456, estimated=123_456, hidden=2560, layers=36)
+            unload_lib = _AccountingClipLib(resident=123_456, estimated=123_456, hidden=2560, layers=36)
+            clip_keep = None
+            clip_unload = None
+            try:
+                loader = mod.QuantFuncFastCLIP()
+                (clip_keep,) = loader.load_clip(str(ckpt_p.name), type="flux3", _folder_paths=fp, _lib=keep_lib)
+                clip_keep.cond_stage_model.encode_token_weights({"qwen3vl_4b": [[(10, 1.0), (20, 1.0)]]})
+                clip_keep.cond_stage_model.encode_token_weights(
+                    {"qwen3vl_4b": [[(10, 1.0), (20, 1.0), (30, 1.0), (40, 1.0)]]}
+                )
+                assert len(keep_lib.encode_calls) == 2
+                assert keep_lib.unload_calls == 0
+                assert clip_keep.patcher.loaded_size() == 123_456
+
+                # Explicit unload_after_encode=True immediately unloads while keeping model_size() >= initial_res
+                (clip_unload,) = loader.load_clip(
+                    str(ckpt_p.name), type="flux3", _folder_paths=fp, _lib=unload_lib, unload_after_encode=True
+                )
+                clip_unload.cond_stage_model.encode_token_weights({"qwen3vl_4b": [[(10, 1.0), (20, 1.0)]]})
+                assert unload_lib.unload_calls == 1
+                assert clip_unload.patcher.loaded_size() == 0
+                assert clip_unload.patcher.model_size() >= 123_456
+            finally:
+                if clip_keep is not None:
+                    clip_keep._qf_fast_clip_holder.close()
+                if clip_unload is not None:
+                    clip_unload._qf_fast_clip_holder.close()
+                cmm.current_loaded_models[:] = saved_models_outer
+
+        # 3) Resident & BlockOffload: pure-accounting load_models_gpu no-op, zero meta materialization,
+        #    CPU visual/text_connector intact, zero spurious 21-35 GiB eviction, and real free_memory teardown.
+        load_dev = torch.device("cuda", 0)
+        offload_dev = torch.device("cpu")
+        for _case_name, initial_res, est_bytes in (
+            ("resident", 8_000_000_000, 8_000_000_000),
+            ("block_offload", 1_200_000_000, 22_700_000_000),
+        ):
+            lib = _AccountingClipLib(resident=initial_res, estimated=est_bytes, hidden=16, layers=2)
+            info = qf_capi.QFClipInfo()
+            info.struct_size = ctypes.sizeof(qf_capi.QFClipInfo)
+            info.arch = qf_capi.QF_CLIP_ARCH_QWEN3
+            info.hidden_size = 16
+            info.num_layers = 2
+            info.act_dtype = qf_capi.QF_DTYPE_BF16
+            info.estimated_weight_bytes = est_bytes
+            holder = mod._FastClipHandleHolder(
+                lib=lib, clip_handle=0xCAFE8802, info=info, device_id=0, unload_after_encode=False
+            )
+
+            orig_tr = _MetaBackboneTransformer()
+            cond_stage = torch.nn.Module()
+            cond_stage.transformer = orig_tr
+            cond_stage.custom_tag = "orig_val"
+            fake_clip = SimpleNamespace(
+                cond_stage_model=cond_stage,
+                patcher=cmp.ModelPatcher(cond_stage, load_device=load_dev, offload_device=offload_dev),
+            )
+            mod._attach_fast_clip_adapters(fake_clip, holder, {}, torch)
+            patcher = fake_clip.patcher
+            proxy = cond_stage.transformer
+            assert proxy._wrapped_box[0] is orig_tr  # noqa: SLF001
+            assert all(p.is_meta for p in proxy._wrapped_box[0].backbone.parameters())  # noqa: SLF001
+
+            # Also attach a direct meta+comfy_cast_weights submodule to catch any fallthrough into ModelPatcher.load.
+            direct_meta = torch.nn.Linear(8, 8, bias=False, device="meta")
+            direct_meta.comfy_cast_weights = True
+            cond_stage.direct_meta_guard = direct_meta
+
+            saved_models = list(cmm.current_loaded_models)
+            orig_free_mem = cmm.free_memory
+            orig_get_free = cmm.get_free_memory
+            orig_soft_empty = cmm.soft_empty_cache
+            orig_pin_budget = cmm.ensure_pin_budget
+            orig_pin_reg = cmm.ensure_pin_registerable
+            orig_vram_state = cmm.vram_state
+            orig_zero_init_desc = cops.disable_weight_init.__dict__["_zero_init_parameter"]
+            orig_zero_init = cops.disable_weight_init._zero_init_parameter  # noqa: SLF001
+
+            fake_free = [16 * 1024 * 1024 * 1024]
+            free_calls: list[dict[str, Any]] = []
+            zero_init_calls: list[tuple[Any, str]] = []
+
+            def _spy_get_free(_dev: Any, torch_free_too: bool = False) -> Any:
+                if torch_free_too:
+                    return fake_free[0], 0
+                return fake_free[0]
+
+            def _spy_free_memory(memory_required: Any, device: Any, *args: Any, **kwargs: Any) -> Any:
+                free_calls.append(
+                    {
+                        "memory_required": float(memory_required),
+                        "device": device,
+                        "pins_required": int(kwargs.get("pins_required", 0)),
+                    }
+                )
+                return orig_free_mem(memory_required, device, *args, **kwargs)
+
+            def _spy_zero_init(module: Any, name: str) -> Any:
+                zero_init_calls.append((module, name))
+                return orig_zero_init(module, name)
+
+            cmm.current_loaded_models.clear()
+            cmm.vram_state = cmm.VRAMState.NORMAL_VRAM
+            cmm.get_free_memory = _spy_get_free
+            cmm.free_memory = _spy_free_memory
+            cmm.soft_empty_cache = lambda: None
+            cmm.ensure_pin_budget = lambda *_a, **_k: True
+            cmm.ensure_pin_registerable = lambda *_a, **_k: True
+            cops.disable_weight_init._zero_init_parameter = staticmethod(_spy_zero_init)  # noqa: SLF001
+            try:
+                # Phase A: initial accounting registration via cmm.load_models_gpu with in-flight guard
+                patcher._accounting_register_in_flight = True  # noqa: SLF001
+                try:
+                    cmm.load_models_gpu([patcher])
+                finally:
+                    patcher._accounting_register_in_flight = False  # noqa: SLF001
+                assert free_calls and free_calls[-1]["pins_required"] == 0
+                assert free_calls[-1]["memory_required"] <= cmm.minimum_inference_memory()
+                assert len(cmm.current_loaded_models) == 1
+                lm = cmm.current_loaded_models[0]
+                assert lm.is_dead() is False
+                assert lm.model_finalizer is not None
+                assert lm.real_model() is cond_stage
+
+                # Phase B: steady-state accounting and subsequent direct cmm.load_models_gpu([patcher])
+                assert patcher.is_dynamic() is False
+                assert patcher.loaded_size() == initial_res
+                assert patcher.model_size() == initial_res
+                assert patcher.current_loaded_device() == load_dev
+                assert lm.model_offloaded_memory() == 0
+                assert lm.model_memory_required(load_dev) == 0
+                assert cond_stage.model_loaded_weight_memory == initial_res
+
+                free_calls.clear()
+                cmm.load_models_gpu([patcher])
+                assert free_calls
+                # BlockOffload MUST NOT request 21-35 GiB eviction or estimated_weight_bytes pins!
+                assert free_calls[-1]["pins_required"] <= initial_res
+                assert free_calls[-1]["memory_required"] <= cmm.minimum_inference_memory()
+                assert all(p.is_meta is True for p in proxy._wrapped_box[0].backbone.parameters())  # noqa: SLF001
+                assert all(p.is_meta is True for p in direct_meta.parameters())
+                assert zero_init_calls == []
+                assert all(p.device.type == "cpu" for p in proxy.visual.parameters())
+                assert all(p.device.type == "cpu" for p in proxy.text_connector.parameters())
+                assert proxy.visual.to_calls == [] and proxy.text_connector.to_calls == []
+                assert cond_stage.model_loaded_weight_memory == initial_res
+                assert lib.unload_calls == 0
+
+                # Phase C: negative extra_memory partially_load, direct load, patch_model / unpatch_model, clone
+                assert patcher.partially_load(load_dev, extra_memory=-1024) == 0
+                assert lib.unload_calls == 0 and patcher.loaded_size() == initial_res
+
+                patcher.load(offload_dev, full_load=True)
+                assert zero_init_calls == []
+                assert all(p.is_meta is True for p in direct_meta.parameters())
+                assert proxy.visual.to_calls == [] and proxy.text_connector.to_calls == []
+                assert cond_stage.model_loaded_weight_memory == initial_res
+                patcher.load(load_dev, full_load=True)
+                assert zero_init_calls == [] and proxy.visual.to_calls == []
+
+                inj_events: list[str] = []
+                patcher.set_injections(
+                    "t27_inj",
+                    [
+                        cmp.PatcherInjection(
+                            inject=lambda _p: inj_events.append("inject"),
+                            eject=lambda _p: inj_events.append("eject"),
+                        )
+                    ],
+                )
+                patcher.add_object_patch("custom_tag", "patched_val")
+                patched_ret = patcher.patch_model(load_dev, load_weights=True)
+                assert patched_ret is cond_stage
+                assert cond_stage.custom_tag == "patched_val"
+                assert patcher.is_injected is True and inj_events == ["inject"]
+                assert proxy.visual.to_calls == []
+                patcher.patch_model(load_dev, load_weights=False)
+                assert patcher.is_injected is True and inj_events == ["inject", "eject", "inject"]
+                patcher.unpatch_model(offload_dev, unpatch_weights=True)
+                assert cond_stage.custom_tag == "orig_val"
+                assert patcher.is_injected is False and inj_events == ["inject", "eject", "inject", "eject"]
+                assert patcher.object_patches_backup == {}
+                assert proxy.visual.to_calls == []
+                patcher.remove_injections("t27_inj")
+
+                cloned_p = patcher.clone()
+                assert cloned_p._qf_clip_holder is holder  # noqa: SLF001
+                assert cloned_p.loaded_size() == initial_res
+                assert cloned_p.model_size() == initial_res
+
+                # Phase D: real cmm.free_memory(memory_to_free >= loaded_size()) -> LoadedModel.model_unload()
+                fake_free[0] = 0
+                assert lm.is_dead() is False and lm.model_finalizer is not None
+                unloaded = cmm.free_memory(initial_res + 1024, load_dev)
+                assert len(unloaded) == 1 and unloaded[0] is lm
+                assert lib.unload_calls == 1
+                assert patcher.loaded_size() == 0
+                assert patcher.current_loaded_device() == offload_dev
+                assert cond_stage.model_loaded_weight_memory == 0
+
+                # Phase E: post-unload_vram() model_size() >= initial_res for Prompt 2 DiT eviction & lazy-reload sync
+                assert patcher.model_size() >= initial_res
+                assert cmm.LoadedModel(patcher).model_memory_required(load_dev) >= initial_res
+
+                # Simulate lazy reload inside encode() -> proxy forward syncs accounting back to cond_stage_model
+                lib.reload_on_encode = True
+                proxy(torch.ones((1, 2), dtype=torch.int32))
+                assert lib.resident == initial_res
+                assert cond_stage.model_loaded_weight_memory == initial_res
+                assert patcher.current_loaded_device() == load_dev
+
+                # Direct LoadedModel.model_unload(10**12) check (0 AttributeError)
+                cmm.current_loaded_models.clear()
+                fake_free[0] = 16 * 1024 * 1024 * 1024
+                cmm.load_models_gpu([patcher])
+                lm2 = cmm.current_loaded_models[0]
+                assert lm2.is_dead() is False and lm2.model_finalizer is not None
+                assert lm2.model_unload(10**12) is True
+                assert lib.unload_calls == 2 and patcher.loaded_size() == 0
+                assert patcher.model_size() >= initial_res
+            finally:
+                cmm.free_memory = orig_free_mem
+                cmm.get_free_memory = orig_get_free
+                cmm.soft_empty_cache = orig_soft_empty
+                cmm.ensure_pin_budget = orig_pin_budget
+                cmm.ensure_pin_registerable = orig_pin_reg
+                cmm.vram_state = orig_vram_state
+                cops.disable_weight_init._zero_init_parameter = orig_zero_init_desc  # noqa: SLF001
+                cmm.current_loaded_models[:] = saved_models
+                holder.close()
+
+    _run_t27(qf_fast_clip)
+
+    # T29 mutation arms: each production rule mutation MUST turn T27 RED
+    def _mut_default_unload_ui(src: str) -> str:
+        t = '"unload_after_encode": ("BOOLEAN", {"default": False}),'
+        assert t in src
+        return src.replace(t, '"unload_after_encode": ("BOOLEAN", {"default": True}),', 1)
+
+    def _mut_default_unload_fn(src: str) -> str:
+        t = "        unload_after_encode: bool = False,"
+        assert t in src
+        return src.replace(t, "        unload_after_encode: bool = True,", 1)
+
+    def _mut_drop_partially_load(src: str) -> str:
+        t = "        def partially_load(self, device_to: Any, extra_memory: int = 0, force_patch_weights: bool = False) -> int:"
+        assert t in src
+        return src.replace(
+            t,
+            "        def _disabled_partially_load(self, device_to: Any, extra_memory: int = 0, force_patch_weights: bool = False) -> int:",
+            1,
+        )
+
+    def _mut_drop_load(src: str) -> str:
+        t = "        def load(\n"
+        assert t in src
+        return src.replace(t, "        def _disabled_load(\n", 1)
+
+    def _mut_zero_model_size_unloaded(src: str) -> str:
+        t = "            return max(int(super().model_size()), int(self._initial_vram_bytes))"
+        assert t in src
+        return src.replace(t, "            return 0", 1)
+
+    for m_fn in (
+        _mut_default_unload_ui,
+        _mut_default_unload_fn,
+        _mut_drop_partially_load,
+        _mut_drop_load,
+        _mut_zero_model_size_unloaded,
+    ):
+        _assert_raises(AssertionError, _run_t27, _load_mutated_fast_clip(m_fn))
+
+
+def test_gemma3_and_config_json_passthrough() -> None:
+    """T28/T29: Gemma3-12B/4B, Gemma4-12B, Qwen3-VL, Mistral3-24B (40L & 30L), Qwen2.5-14B/32B negative control & mutation."""
+
+    def _run_t28(mod: Any) -> None:
+        # 1) Gemma3-12B (H=3840, 48L, post_feedforward_layernorm, layers.5.v_proj present, no layer_scalar, vision_model)
+        gemma3_12b_t = {
+            "model.layers.0.input_layernorm.weight": {"dtype": "BF16", "shape": [3840]},
+            "model.layers.0.post_feedforward_layernorm.weight": {"dtype": "BF16", "shape": [3840]},
+            "model.layers.0.self_attn.q_norm.weight": {"dtype": "BF16", "shape": [256]},
+            "model.layers.5.self_attn.v_proj.weight": {"dtype": "I8", "shape": [2048, 3840]},
+            "model.layers.47.self_attn.q_norm.weight": {"dtype": "BF16", "shape": [256]},
+            "vision_model.embeddings.patch_embedding.weight": {"dtype": "BF16", "shape": [1152, 3, 14, 14]},
+        }
+        assert mod._resolve_auto_clip_type(gemma3_12b_t) == "ltxv"
+        assert mod._resolve_clip_arch_hint("ltxv", gemma3_12b_t) == qf_capi.QF_CLIP_ARCH_GEMMA3
+        assert mod._resolve_clip_arch_hint("gemma4", gemma3_12b_t) == qf_capi.QF_CLIP_ARCH_GEMMA3
+        assert mod._resolve_clip_arch_hint("gemma3", gemma3_12b_t) == qf_capi.QF_CLIP_ARCH_GEMMA3
+        g3_raw = mod._build_clip_config_json("ltxv", gemma3_12b_t, qf_capi.QF_CLIP_ARCH_GEMMA3)
+        assert isinstance(g3_raw, bytes)
+        g3_cfg = json.loads(g3_raw.decode("utf-8"))
+        assert g3_cfg["model_type"] == "gemma3"
+        assert g3_cfg["rms_norm_add"] is True
+        assert g3_cfg["sliding_window"] == 1024
+        assert g3_cfg["rope_parameters"]["full_attention"]["rope_theta"] == 1000000.0
+        assert g3_cfg["rope_parameters"]["sliding_attention"]["rope_theta"] == 10000.0
+        assert g3_cfg["rope_scaling"]["factor"] == 8.0
+
+        # Gemma3-4B under lumina2
+        gemma3_4b_t = {
+            "model.layers.0.input_layernorm.weight": {"dtype": "BF16", "shape": [2560]},
+            "model.layers.0.post_feedforward_layernorm.weight": {"dtype": "BF16", "shape": [2560]},
+            "model.layers.0.self_attn.q_norm.weight": {"dtype": "BF16", "shape": [256]},
+            "model.layers.5.self_attn.v_proj.weight": {"dtype": "I8", "shape": [1024, 2560]},
+        }
+        assert mod._resolve_clip_arch_hint("lumina2", gemma3_4b_t) == qf_capi.QF_CLIP_ARCH_GEMMA3
+        g3_4b_raw = mod._build_clip_config_json("lumina2", gemma3_4b_t, qf_capi.QF_CLIP_ARCH_GEMMA3)
+        assert g3_4b_raw is not None and json.loads(g3_4b_raw.decode("utf-8"))["rope_scaling"]["factor"] == 8.0
+
+        # 2) Gemma4-12B (layer_scalar / missing layers.5.v_proj / q_norm[512], even with vision_tower) -> GEMMA4 & no 5e6
+        for g4_t in (
+            {
+                "model.layers.0.input_layernorm.weight": {"dtype": "BF16", "shape": [3840]},
+                "model.layers.0.post_feedforward_layernorm.weight": {"dtype": "BF16", "shape": [3840]},
+                "model.layers.0.self_attn.q_norm.weight": {"dtype": "BF16", "shape": [256]},
+                "model.layers.47.self_attn.q_norm.weight": {"dtype": "BF16", "shape": [256]},
+                "vision_tower.patch.weight": {"dtype": "BF16", "shape": [16, 16]},
+            },
+            {
+                "model.layers.0.input_layernorm.weight": {"dtype": "BF16", "shape": [3840]},
+                "model.layers.0.post_feedforward_layernorm.weight": {"dtype": "BF16", "shape": [3840]},
+                "model.layers.0.self_attn.q_norm.weight": {"dtype": "BF16", "shape": [256]},
+                "model.layers.5.self_attn.v_proj.weight": {"dtype": "I8", "shape": [2048, 3840]},
+                "model.layers.0.layer_scalar": {"dtype": "F32", "shape": [1]},
+            },
+            {
+                "model.layers.0.input_layernorm.weight": {"dtype": "BF16", "shape": [3840]},
+                "model.layers.0.post_feedforward_layernorm.weight": {"dtype": "BF16", "shape": [3840]},
+                "model.layers.0.self_attn.q_norm.weight": {"dtype": "BF16", "shape": [256]},
+                "model.layers.5.self_attn.v_proj.weight": {"dtype": "I8", "shape": [2048, 3840]},
+                "model.layers.5.self_attn.q_norm.weight": {"dtype": "BF16", "shape": [512]},
+            },
+        ):
+            assert mod._resolve_clip_arch_hint("ltxv", g4_t) == qf_capi.QF_CLIP_ARCH_GEMMA4
+            assert mod._resolve_clip_arch_hint("gemma3", g4_t) == qf_capi.QF_CLIP_ARCH_GEMMA4
+            assert mod._build_clip_config_json("ltxv", g4_t, qf_capi.QF_CLIP_ARCH_GEMMA4) is None
+            assert mod._build_clip_config_json("ltxv", g4_t, qf_capi.QF_CLIP_ARCH_UNKNOWN) is None
+
+        # 3) Qwen3-VL-32B -> 5e6; non-VL Qwen3-8B / Qwen3-4B -> None (never injects 5e6)
+        q3vl_32b_t = {
+            "model.layers.0.input_layernorm.weight": {"dtype": "BF16", "shape": [5120]},
+            "model.layers.0.self_attn.q_norm.weight": {"dtype": "BF16", "shape": [128]},
+            "visual.deepstack_merger_list.0.norm.weight": {"dtype": "BF16", "shape": [128]},
+        }
+        q3vl_raw = mod._build_clip_config_json("minimax", q3vl_32b_t, qf_capi.QF_CLIP_ARCH_QWEN3)
+        assert q3vl_raw is not None and json.loads(q3vl_raw.decode("utf-8")) == {"rope_theta": 5000000.0}
+
+        q3_8b_t = {
+            "model.layers.0.input_layernorm.weight": {"dtype": "BF16", "shape": [4096]},
+            "model.layers.0.self_attn.q_norm.weight": {"dtype": "BF16", "shape": [128]},
+        }
+        assert mod._build_clip_config_json("flux2", q3_8b_t, qf_capi.QF_CLIP_ARCH_QWEN3) is None
+        q3_4b_t = {
+            "model.layers.0.input_layernorm.weight": {"dtype": "BF16", "shape": [2560]},
+            "model.layers.0.self_attn.q_norm.weight": {"dtype": "BF16", "shape": [128]},
+        }
+        assert mod._resolve_clip_arch_hint("lumina2", q3_4b_t) == qf_capi.QF_CLIP_ARCH_UNKNOWN
+        assert mod._build_clip_config_json("lumina2", q3_4b_t, qf_capi.QF_CLIP_ARCH_UNKNOWN) is None
+
+        # 4) Mistral3-24B 40L standard omits final_norm; compact (<40L) sets final_norm=False; Ministral3-3B -> None
+        mistral_40l_t = {
+            "model.layers.0.input_layernorm.weight": {"dtype": "BF16", "shape": [5120]},
+            "model.layers.39.post_attention_layernorm.weight": {"dtype": "BF16", "shape": [5120]},
+            "model.layers.0.mlp.gate_proj.weight": {"dtype": "I8", "shape": [32768, 5120]},
+        }
+        mistral_30l_t = {
+            "model.layers.0.input_layernorm.weight": {"dtype": "BF16", "shape": [5120]},
+            "model.layers.29.post_attention_layernorm.weight": {"dtype": "BF16", "shape": [5120]},
+            "model.layers.0.mlp.gate_proj.weight": {"dtype": "I8", "shape": [32768, 5120]},
+            "vision_tower.encoder.layers.45.norm.weight": {"dtype": "BF16", "shape": [1024]},
+        }
+        for hint in (qf_capi.QF_CLIP_ARCH_UNKNOWN, qf_capi.QF_CLIP_ARCH_MISTRAL):
+            m40_raw = mod._build_clip_config_json("flux2", mistral_40l_t, hint)
+            assert m40_raw is not None
+            assert json.loads(m40_raw.decode("utf-8")) == {"model_type": "mistral", "rope_theta": 1000000000.0}
+            m30_raw = mod._build_clip_config_json("flux2", mistral_30l_t, hint)
+            assert m30_raw is not None
+            assert json.loads(m30_raw.decode("utf-8")) == {
+                "model_type": "mistral",
+                "rope_theta": 1000000000.0,
+                "final_norm": False,
+            }
+
+        ministral_3b_t = {
+            "model.layers.0.input_layernorm.weight": {"dtype": "BF16", "shape": [3072]},
+            "model.layers.0.mlp.gate_proj.weight": {"dtype": "I8", "shape": [9216, 3072]},
+        }
+        assert mod._build_clip_config_json("flux2", ministral_3b_t, qf_capi.QF_CLIP_ARCH_MISTRAL) is None
+
+        # 5) Negative control: Qwen2.5-14B/32B (H=5120, !has_q_norm, has_qkv_bias=True) MUST NEVER receive 1e9!
+        for bias_key in (
+            "model.layers.0.self_attn.q_proj.bias",
+            "model.layers.0.self_attn.k_proj.bias",
+            "model.layers.0.self_attn.v_proj.bias",
+            "model.language_model.layers.0.self_attn.k_proj.bias",
+        ):
+            q25_large_t = {
+                "model.layers.0.input_layernorm.weight": {"dtype": "BF16", "shape": [5120]},
+                "model.layers.0.mlp.gate_proj.weight": {"dtype": "I8", "shape": [13824, 5120]},
+                bias_key: {"dtype": "BF16", "shape": [1024]},
+            }
+            for hint in (qf_capi.QF_CLIP_ARCH_UNKNOWN, qf_capi.QF_CLIP_ARCH_MISTRAL, qf_capi.QF_CLIP_ARCH_QWEN25_VL):
+                res_q25 = mod._build_clip_config_json("qwen_image", q25_large_t, hint)
+                assert res_q25 is None, f"Qwen2.5-14B/32B with {bias_key} must not inject config_json, got {res_q25!r}"
+
+        # 6) End-to-end load_clip config_json_utf8 lifetime keepalive across both qf_clip_probe and qf_clip_create
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fp = _stub_fp(root)
+            captured: list[tuple[str, int, bytes | None]] = []
+
+            class _CfgCaptureLib:
+                def qf_last_error(self) -> bytes:
+                    return b""
+
+                def qf_clip_probe(self, _p: bytes, cfg_ptr: Any, info_ptr: Any) -> int:
+                    cfg = cfg_ptr._obj
+                    captured.append(("probe", int(cfg.arch_hint), cfg.config_json_utf8))
+                    inf = info_ptr._obj
+                    inf.struct_size = ctypes.sizeof(qf_capi.QFClipInfo)
+                    inf.arch = int(cfg.arch_hint)
+                    inf.hidden_size = 3840
+                    inf.num_layers = 48
+                    inf.act_dtype = qf_capi.QF_DTYPE_BF16
+                    inf.supports_current_sm = 1
+                    inf.estimated_weight_bytes = 64_000
+                    return qf_capi.QF_OK
+
+                def qf_clip_create(self, _p: bytes, cfg_ptr: Any, out_h: Any) -> int:
+                    cfg = cfg_ptr._obj
+                    captured.append(("create", int(cfg.arch_hint), cfg.config_json_utf8))
+                    out_h._obj.value = 0xCAFE8803
+                    return qf_capi.QF_OK
+
+                def qf_clip_destroy(self, _h: Any) -> None:
+                    pass
+
+                def qf_clip_get_info(self, *_a: Any) -> int:
+                    return qf_capi.QF_OK
+
+                def qf_clip_encode(self, *_a: Any) -> int:
+                    return qf_capi.QF_OK
+
+                def qf_clip_set_runtime_options(self, *_a: Any) -> int:
+                    return qf_capi.QF_OK
+
+                def qf_clip_unload_vram(self, _h: Any, out_f: Any) -> int:
+                    out_f._obj.value = 0
+                    return qf_capi.QF_OK
+
+                def qf_clip_resident_vram_bytes(self, _h: Any, out_b: Any) -> int:
+                    out_b._obj.value = 0
+                    return qf_capi.QF_OK
+
+                def qf_clip_get_stats(self, *_a: Any) -> int:
+                    return qf_capi.QF_OK
+
+            g3_p = _write_safetensors(
+                root / "gemma3_12b_int8.safetensors",
+                {
+                    "model.layers.0.input_layernorm.weight": ("BF16", [3840], b"\x00" * (3840 * 2)),
+                    "model.layers.0.post_feedforward_layernorm.weight": ("BF16", [3840], b"\x00" * (3840 * 2)),
+                    "model.layers.0.self_attn.q_norm.weight": ("BF16", [256], b"\x00" * (256 * 2)),
+                    "model.layers.5.self_attn.v_proj.weight": ("I8", [256, 256], b"\x00" * (256 * 256)),
+                    "model.layers.5.self_attn.v_proj.comfy_quant": _cq_entry(
+                        {"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 256}
+                    ),
+                    "model.layers.47.self_attn.q_norm.weight": ("BF16", [256], b"\x00" * (256 * 2)),
+                },
+            )
+            m30_p = _write_safetensors(
+                root / "mistral3_24b_30l.safetensors",
+                {
+                    "model.layers.0.input_layernorm.weight": ("BF16", [5120], b"\x00" * (5120 * 2)),
+                    "model.layers.29.post_attention_layernorm.weight": ("BF16", [5120], b"\x00" * (5120 * 2)),
+                    "model.layers.0.mlp.gate_proj.weight": ("I8", [256, 256], b"\x00" * (256 * 256)),
+                    "model.layers.0.mlp.gate_proj.comfy_quant": _cq_entry(
+                        {"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 256}
+                    ),
+                },
+            )
+
+            def _stub_builder(**kw: Any) -> Any:
+                return SimpleNamespace(_qf_fast_clip_holder=kw["holder"], hdr_info=kw["hdr_info"])
+
+            loader = mod.QuantFuncFastCLIP()
+            (clip_g3,) = loader.load_clip(
+                str(g3_p.name), type="auto", _folder_paths=fp, _lib=_CfgCaptureLib(), _native_builder=_stub_builder
+            )
+            clip_g3._qf_fast_clip_holder.close()
+            assert len(captured) == 2
+            assert captured[0][0] == "probe" and captured[1][0] == "create"
+            assert captured[0][1] == qf_capi.QF_CLIP_ARCH_GEMMA3 and captured[1][1] == qf_capi.QF_CLIP_ARCH_GEMMA3
+            assert captured[0][2] == captured[1][2] and captured[0][2] is not None
+            g3_sent = json.loads(captured[0][2].decode("utf-8"))
+            assert g3_sent["rms_norm_add"] is True and g3_sent["rope_scaling"]["factor"] == 8.0
+
+            captured.clear()
+            (clip_m30,) = loader.load_clip(
+                str(m30_p.name), type="flux2", _folder_paths=fp, _lib=_CfgCaptureLib(), _native_builder=_stub_builder
+            )
+            clip_m30._qf_fast_clip_holder.close()
+            assert len(captured) == 2
+            assert captured[0][1] == qf_capi.QF_CLIP_ARCH_MISTRAL and captured[1][1] == qf_capi.QF_CLIP_ARCH_MISTRAL
+            assert captured[0][2] == captured[1][2] and captured[0][2] is not None
+            assert json.loads(captured[0][2].decode("utf-8")) == {
+                "model_type": "mistral",
+                "rope_theta": 1000000000.0,
+                "final_norm": False,
+            }
+
+    _run_t28(qf_fast_clip)
+
+    # T29 mutation arm: deleting (not has_qkv_bias) guard leaks 1e9 into Qwen2.5-14B/32B -> MUST go RED
+    def _mut_drop_qkv_bias_guard(src: str) -> str:
+        t = "        and (not has_qkv_bias)\n"
+        assert t in src
+        return src.replace(t, "", 1)
+
+    _assert_raises(AssertionError, _run_t28, _load_mutated_fast_clip(_mut_drop_qkv_bias_guard))
+
+
+def test_skip_backbone_aux_prefix_meta_tensor_copy_safe() -> None:
+    """Bonus Fix 1: meta tensors in vision_model.* must skip copy without crashing while real aux weights still load."""
+    import comfy.ops as cops  # noqa: PLC0415
+
+    sk_ops = qf_fast_clip._build_skeleton_ops(cops)  # noqa: SLF001
+
+    root = torch.nn.Module()
+    vm = torch.nn.Module()
+    vm.post_layernorm = sk_ops.LayerNorm(16)
+    root.vision_model = vm
+    assert root.vision_model.post_layernorm.weight.device.type == "cpu"
+
+    meta_sd = {
+        "vision_model.post_layernorm.weight": torch.empty(16, device="meta"),
+        "vision_model.post_layernorm.bias": torch.empty(16, device="meta"),
+    }
+    root.load_state_dict(meta_sd, strict=False)
+    assert root.vision_model.post_layernorm.weight.device.type == "cpu"
+
+    real_sd = {
+        "vision_model.post_layernorm.weight": torch.full((16,), 3.25),
+        "vision_model.post_layernorm.bias": torch.full((16,), -1.5),
+    }
+    root.load_state_dict(real_sd, strict=False)
+    assert torch.allclose(root.vision_model.post_layernorm.weight, torch.full((16,), 3.25))
+    assert torch.allclose(root.vision_model.post_layernorm.bias, torch.full((16,), -1.5))
+
+    root_meta = torch.nn.Module()
+    vm_meta = torch.nn.Module()
+    vm_meta.post_layernorm = sk_ops.LayerNorm(16, device=torch.device("meta"))
+    root_meta.vision_model = vm_meta
+    aux_sd = {
+        "vision_model.post_layernorm.weight": torch.full((16,), 2.5),
+        "vision_model.post_layernorm.bias": torch.full((16,), 0.75),
+    }
+    root_meta.load_state_dict(aux_sd, strict=False)
+    assert root_meta.vision_model.post_layernorm.weight.device.type == "cpu"
+    assert torch.allclose(root_meta.vision_model.post_layernorm.weight, torch.full((16,), 2.5))
+    assert torch.allclose(root_meta.vision_model.post_layernorm.bias, torch.full((16,), 0.75))
+
+
+def test_single_copy_mmap_aux_zero_warnings_and_0d_scalar() -> None:
+    """Verify mmap single-copy _read_small_aux_tensors emits zero warnings across BF16/F32/0-D tensors."""
+    import warnings  # noqa: PLC0415
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        bf16_w = torch.tensor([[1.5, -2.25], [0.5, 4.0]], dtype=torch.bfloat16)
+        f32_s = torch.tensor(0.25, dtype=torch.float32)
+        st_p = _write_safetensors(
+            root / "mmap_aux.safetensors",
+            {
+                "model.layers.0.input_layernorm.weight": ("BF16", [2560], b"\x00" * (2560 * 2)),
+                "model.layers.0.self_attn.q_norm.weight": ("BF16", [128], b"\x00" * (128 * 2)),
+                "text_connector.proj.weight": _tensor_entry(bf16_w, "BF16"),
+                "logit_scale": _tensor_entry(f32_s, "F32"),
+                "visual.merger.norm.weight": _tensor_entry(bf16_w[0], "BF16"),
+            },
+        )
+        hdr = qf_fast_clip.inspect_clip_checkpoint(str(st_p), type_name="flux3")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            _tok_t, aux_text = qf_fast_clip._read_small_aux_tensors(  # noqa: SLF001
+                str(st_p), hdr, torch, include_text=True, include_vision=False
+            )
+            _tok_v, aux_vis = qf_fast_clip._read_small_aux_tensors(  # noqa: SLF001
+                str(st_p), hdr, torch, include_text=False, include_vision=True
+            )
+        assert not [w for w in caught if issubclass(w.category, UserWarning)], [str(w.message) for w in caught]
+        assert set(aux_text.keys()) == {"text_connector.proj.weight", "logit_scale"}
+        assert set(aux_vis.keys()) == {"visual.merger.norm.weight"}
+        assert torch.equal(aux_text["text_connector.proj.weight"], bf16_w)
+        assert aux_text["logit_scale"].ndim == 0 and float(aux_text["logit_scale"].item()) == 0.25
+        assert torch.equal(aux_vis["visual.merger.norm.weight"], bf16_w[0])
+
+
+def run_all() -> None:
+    test_capi_structs_enums_and_old_engine_compat()
+    test_ui_schema_33_types_boolean_order_and_zero_api_key()
+    test_header_preflight_broken_symlink_auto_disambiguation_and_fallback_policy()
+    test_native_clip_encode_flags_4_wrappers_and_unload_after_encode()
+    test_clip_convert_roundtrip_diamond_a8w4_protections_and_verify()
+    test_clip_convert_security_9_negatives()
+    test_clip_security_vlm_arch_hint_and_ffi_mutations()
+    test_clip_convert_r1_fp8_scaled_prequant_and_gemma4_protections()
+    test_vlm_fp8_convert_to_fastclip_ltxav_and_cuda_stream()
+    test_patcher_loaded_size_detach_and_scratch_reuse_non_aliasing()
+    test_right_pad_truncate_allpad_4d_all_stack_and_stats4arg()
+    test_shim_zero_sync_derived_guard_text_connector_and_fixed_va()
+    test_default_keep_resident_load_models_gpu_noop_and_teardown()
+    test_gemma3_and_config_json_passthrough()
+    test_skip_backbone_aux_prefix_meta_tensor_copy_safe()
+    test_single_copy_mmap_aux_zero_warnings_and_0d_scalar()
+    print("OK: fast_clip_node_test passed (16/16)")
+
+
+if __name__ == "__main__":
+    run_all()

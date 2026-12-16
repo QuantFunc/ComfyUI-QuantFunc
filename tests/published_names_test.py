@@ -353,6 +353,24 @@ def main():
         ("fibo2", "*fibo_2*mixed*", "fibo_2_dev_mixed.safetensors"),
         ("fibo2", "*fibo_2*quantfunc*", "fibo_2_dev_quantfunc.safetensors"),
         ("fibo2", "*fibo_2*nvfp4*", "fibo_2_dev_nvfp4.safetensors"),
+        # moss-image Phase 1 patterns (3)
+        ("moss-image", "*moss*4step*int4*", "moss_4step_v2_planA_int4.safetensors"),
+        ("moss-image", "*moss*4step*nvfp4*", "moss_4step_v2_planA_nvfp4.safetensors"),
+        ("moss-image", "*moss*edit*quantfunc*", "moss_edit_quantfunc.safetensors"),
+        # pssr (1)
+        ("pssr", "*pssr*", "pssr_base_30l_bf16.safetensors"),
+        # seedvr2 (4: strict 1-to-1 ablation — do not combine 'ema' and '3b' in one witness)
+        ("seedvr2", "*seedvr2*3b*", "seedvr2_3b_int8.safetensors"),
+        ("seedvr2", "*seedvr2*7b*", "seedvr2_7b_int8.safetensors"),
+        ("seedvr2", "*seedvr2*ema*", "seedvr2_ema_fp16.safetensors"),
+        ("seedvr2", "*seedvr2*sharp*", "seedvr2_sharp_fp16.safetensors"),
+        # relayvsr (3)
+        ("relayvsr", "*relayvsr*x2*", "relayvsr_x2_int8.safetensors"),
+        ("relayvsr", "*relayvsr*x4*", "relayvsr_x4_int8.safetensors"),
+        ("relayvsr", "*relay_vsr*", "relay_vsr_5b.safetensors"),
+        # flashvsr (2)
+        ("flashvsr", "*flashvsr*", "flashvsr_1.3b.safetensors"),
+        ("flashvsr", "*flash_vsr*", "flash_vsr_1.3b.safetensors"),
     ]
     all_preset_names = sorted(presets)
     actual_added = {
@@ -405,6 +423,8 @@ def main():
         ("fibo2_edit_turbo_int8_convrot.safetensors", "fibo2"),
         ("qwen_image_edit_2511_int8_convrot.safetensors", "qwen-image"),
         ("wan2.2_t2v_high_noise_14B_int8_convrot.safetensors", "wan-2.2"),
+        ("moss_edit_4steps_quantfunc_int4.safetensors", "moss-image"),
+        ("moss_edit_4steps_quantfunc_nvfp4.safetensors", "moss-image"),
     ]
     for fname, want_preset in extra_official_cases:
         want = f"{want_preset}:transformer1"

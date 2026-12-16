@@ -621,11 +621,11 @@ def test_sm75_bf16_emulation_trap_and_refs_fp32(monkeypatch):
     assert q_f2._supports_native_bf16(_FakeCudaDevice(), lib=None) is True
 
 
-# ── 6. _ENGINE_IGNORED_COND_KEYS (11+5), rope_options, guidance & reject_list
+# ── 6. _ENGINE_IGNORED_COND_KEYS (10+5), rope_options, guidance & reject_list
 
 
 def test_ignored_cond_keys_and_rope_opts(monkeypatch):
-    assert len(q_f2.QFFlux2Model._ENGINE_IGNORED_COND_KEYS) == 11
+    assert len(q_f2.QFFlux2Model._ENGINE_IGNORED_COND_KEYS) == 10
     assert len(q_f3.QFFlux3Model._ENGINE_IGNORED_COND_KEYS) == 5
 
     f2, eng2 = _make_flux2_model(monkeypatch, guidance_embed=True)
@@ -638,6 +638,18 @@ def test_ignored_cond_keys_and_rope_opts(monkeypatch):
     for key in q_f3.QFFlux3Model._ENGINE_IGNORED_COND_KEYS:
         with pytest.raises(RuntimeError, match=key):
             f3.extra_conds(**{key: torch.ones(1), "noise": noise})
+
+    # Standard ComfyUI CLIPLoader(type="flux2") emits a 2D text attention_mask
+    # without attention_mask_img_shape; Stock Flux.extra_conds ignores it, so
+    # QFFlux2Model must accept it cleanly while still rejecting 3D spatial masks.
+    out_am = f2.extra_conds(
+        cross_attn=torch.zeros(1, 16, 7680, dtype=torch.bfloat16),
+        attention_mask=torch.ones(1, 16, dtype=torch.int64),
+        noise=noise,
+    )
+    assert "c_crossattn" in out_am
+    with pytest.raises(RuntimeError, match="attention_mask"):
+        f2.extra_conds(attention_mask=torch.ones(1, 4, 4), noise=noise)
 
     # FLUX.3 refuses reference_latents_method and guidance fail-closed
     with pytest.raises(RuntimeError, match="reference_latents_method"):
@@ -653,7 +665,7 @@ def test_ignored_cond_keys_and_rope_opts(monkeypatch):
     f2_row = rlc._Model(
         "Flux2",
         "qf_flux2_modelpatcher.py",
-        {"guidance", "reference_latents", "reference_latents_method", "denoise_mask"},
+        {"attention_mask", "guidance", "reference_latents", "reference_latents_method", "denoise_mask"},
         ("concat_cond", "encode_adm"),
     )
     f3_row = rlc._Model(

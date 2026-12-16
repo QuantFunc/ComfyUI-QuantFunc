@@ -32,7 +32,7 @@ sys.path.insert(0, str(TESTS_DIR))
 import _banned_terms as bt  # noqa: E402
 import qf_video_resolution as vres_mod  # noqa: E402
 
-GOLDEN_45 = {
+GOLDEN_63 = {
     ("320p", "16:9 (Widescreen)"): (576, 320, 384, 224),
     ("320p", "9:16 (Portrait Widescreen)"): (320, 576, 224, 384),
     ("320p", "1:1 (Square)"): (448, 448, 288, 288),
@@ -78,6 +78,24 @@ GOLDEN_45 = {
     ("1080p", "2:3 (Portrait Photo)"): (1152, 1792, 768, 1184),
     ("1080p", "21:9 (Ultrawide)"): (2176, 960, 1440, 640),
     ("1080p", "9:21 (Portrait Ultrawide)"): (960, 2176, 640, 1440),
+    ("2k", "16:9 (Widescreen)"): (2560, 1472, 1696, 992),
+    ("2k", "9:16 (Portrait Widescreen)"): (1472, 2560, 992, 1696),
+    ("2k", "1:1 (Square)"): (1920, 1920, 1280, 1280),
+    ("2k", "4:3 (Standard)"): (2240, 1664, 1504, 1120),
+    ("2k", "3:4 (Portrait Standard)"): (1664, 2240, 1120, 1504),
+    ("2k", "3:2 (Photo)"): (2368, 1536, 1568, 1024),
+    ("2k", "2:3 (Portrait Photo)"): (1536, 2368, 1024, 1568),
+    ("2k", "21:9 (Ultrawide)"): (2944, 1280, 1952, 864),
+    ("2k", "9:21 (Portrait Ultrawide)"): (1280, 2944, 864, 1952),
+    ("4k", "16:9 (Widescreen)"): (3840, 2176, 2560, 1440),
+    ("4k", "9:16 (Portrait Widescreen)"): (2176, 3840, 1440, 2560),
+    ("4k", "1:1 (Square)"): (2880, 2880, 1920, 1920),
+    ("4k", "4:3 (Standard)"): (3328, 2496, 2208, 1664),
+    ("4k", "3:4 (Portrait Standard)"): (2496, 3328, 1664, 2208),
+    ("4k", "3:2 (Photo)"): (3520, 2368, 2336, 1568),
+    ("4k", "2:3 (Portrait Photo)"): (2368, 3520, 1568, 2336),
+    ("4k", "21:9 (Ultrawide)"): (4416, 1856, 2944, 1248),
+    ("4k", "9:21 (Portrait Ultrawide)"): (1856, 4416, 1248, 2944),
 }
 
 _COMFY_ENV_CACHE = None
@@ -187,8 +205,8 @@ def _run_node_module(js_source, driver_code):
 
 class VideoResolutionCoreTest(unittest.TestCase):
     # U01
-    def test_all_45_cells_exact_table(self):
-        self.assertEqual(len(GOLDEN_45), 45)
+    def test_all_63_cells_exact_table(self):
+        self.assertEqual(len(GOLDEN_63), 63)
         self.assertTrue(hasattr(vres_mod, "RESOLUTION_TIER_PIXELS"))
         self.assertFalse(hasattr(vres_mod, "RESOLUTION_TIER_RULES"))
         self.assertFalse(hasattr(vres_mod, "MODEL_FAMILY_CHOICES"))
@@ -198,7 +216,7 @@ class VideoResolutionCoreTest(unittest.TestCase):
         for res in vres_mod.RESOLUTION_CHOICES:
             for ar in vres_mod.ASPECT_RATIO_CHOICES:
                 seen.add((res, ar))
-                expected = GOLDEN_45[(res, ar)]
+                expected = GOLDEN_63[(res, ar)]
                 exp_w, exp_h, exp_s1w, exp_s1h = expected
                 got_fn = vres_mod.compute_video_resolution(res, ar)
                 got_fn_15 = vres_mod.compute_video_resolution(res, ar, 1.5)
@@ -236,7 +254,7 @@ class VideoResolutionCoreTest(unittest.TestCase):
                 self.assertEqual(got_2x[2] % 32, 0)
                 self.assertEqual(got_2x[3] % 32, 0)
                 self.assertEqual(vres_mod.compute_video_resolution(res, ar, 1.0), (w, h, w, h))
-        self.assertEqual(seen, set(GOLDEN_45))
+        self.assertEqual(seen, set(GOLDEN_63))
 
     # U02
     def test_constant_area_milestones_9_21_and_transpose_symmetry(self):
@@ -254,6 +272,10 @@ class VideoResolutionCoreTest(unittest.TestCase):
             (("768p", "1:1 (Square)", 2.0), (1024, 1024, 512, 512)),
             (("1080p", "16:9 (Widescreen)", 1.5), (1920, 1088, 1280, 736)),
             (("1080p", "1:1 (Square)", 1.5), (1472, 1472, 992, 992)),
+            (("2k", "16:9 (Widescreen)", 1.5), (2560, 1472, 1696, 992)),
+            (("2k", "1:1 (Square)", 2.0), (1920, 1920, 960, 960)),
+            (("4k", "16:9 (Widescreen)", 1.5), (3840, 2176, 2560, 1440)),
+            (("4k", "1:1 (Square)", 1.5), (2880, 2880, 1920, 1920)),
             (("720p", "9:21 (Portrait Ultrawide)", 1.5), (640, 1472, 416, 992)),
         ]
         for args, expected in milestones:
@@ -310,7 +332,7 @@ class VideoResolutionCoreTest(unittest.TestCase):
     # U06
     def test_invalid_inputs_rejected_and_comfy_validate_prompt_wiring(self):
         node = vres_mod.QuantFuncVideoResolution()
-        for bad_res in ("540p", "4k", "720P", " 720p ", "", None, True, False, 720, {"a": 1}, object()):
+        for bad_res in ("540p", "8k", "720P", " 720p ", "", None, True, False, 720, {"a": 1}, object()):
             with self.assertRaises(ValueError):
                 vres_mod.compute_video_resolution(bad_res, "16:9 (Widescreen)")
             with self.assertRaises(ValueError):
@@ -436,7 +458,7 @@ class VideoResolutionCoreTest(unittest.TestCase):
             # Unwired invalid literals rejected with value_not_in_list
             for field, bad_lit in (
                 ("resolution", "540p"),
-                ("resolution", "4k"),
+                ("resolution", "8k"),
                 ("resolution", None),
                 ("resolution", True),
                 ("resolution", 123),
@@ -642,15 +664,15 @@ class VideoResolutionCoreTest(unittest.TestCase):
             "for res in mod.RESOLUTION_CHOICES:\n"
             "    for ar in mod.ASPECT_RATIO_CHOICES:\n"
             "        rows.append([res, ar, list(node.resolve(res, ar))])\n"
-            "assert len(rows) == 45\n"
+            "assert len(rows) == 63\n"
             "print(json.dumps(rows))\n"
         )
         proc = subprocess.run([sys.executable, "-c", child_code], capture_output=True, encoding="utf-8")
         self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}")
         rows = json.loads(proc.stdout)
-        self.assertEqual(len(rows), 45)
+        self.assertEqual(len(rows), 63)
         for res, ar, got in rows:
-            w, h, s1w, s1h = GOLDEN_45[(res, ar)]
+            w, h, s1w, s1h = GOLDEN_63[(res, ar)]
             self.assertEqual(tuple(got), (s1w, s1h, w, h, "nearest-exact"))
 
     # M05
@@ -658,7 +680,7 @@ class VideoResolutionCoreTest(unittest.TestCase):
         with mock.patch.object(vres_mod, "OUTPUT_MULTIPLE", 32):
             self.assertEqual(vres_mod.compute_video_resolution("720p", "16:9 (Widescreen)")[:2], (1280, 736))
             with self.assertRaises(AssertionError):
-                VideoResolutionCoreTest("test_all_45_cells_exact_table").debug()
+                VideoResolutionCoreTest("test_all_63_cells_exact_table").debug()
 
         with mock.patch.object(vres_mod, "_round_half_up", round):
             with self.assertRaises(AssertionError):
@@ -686,7 +708,7 @@ class VideoResolutionCoreTest(unittest.TestCase):
 
         with mock.patch.object(vres_mod.QuantFuncVideoResolution, "resolve", swapped_resolve):
             with self.assertRaises(AssertionError):
-                VideoResolutionCoreTest("test_all_45_cells_exact_table").debug()
+                VideoResolutionCoreTest("test_all_63_cells_exact_table").debug()
 
         orig_input_types = vres_mod.QuantFuncVideoResolution.INPUT_TYPES
 
@@ -709,8 +731,8 @@ class VideoResolutionNodeSchemaTest(unittest.TestCase):
         self.assertEqual(set(spec), {"required", "optional"})
         req = spec["required"]
         self.assertEqual(list(req), ["resolution", "aspect_ratio"])
-        self.assertEqual(req["resolution"][0], ["320p", "480p", "720p", "768p", "1080p"])
-        for t in ("320p", "480p", "720p", "768p", "1080p"):
+        self.assertEqual(req["resolution"][0], ["320p", "480p", "720p", "768p", "1080p", "2k", "4k"])
+        for t in ("320p", "480p", "720p", "768p", "1080p", "2k", "4k"):
             self.assertIn(t, req["resolution"][1]["tooltip"])
             self.assertIn(t, cls.DESCRIPTION)
         self.assertEqual(req["resolution"][1]["default"], "720p")
@@ -811,8 +833,9 @@ class H3LatentUpscaleTargetOverrideTest(unittest.TestCase):
         self.assertTrue(method_opts["tooltip"].strip())
         self.assertEqual(
             list(spec["optional"]),
-            ["target_width", "target_height", "upscale_model", "sharpness"],
+            ["target_width", "target_height", "upscale_model", "sharpness", "parallel_config"],
         )
+        self.assertEqual(spec["optional"]["parallel_config"][0], "QF_PARALLEL_CONFIG")
         for name in ("target_width", "target_height"):
             typ, opts = spec["optional"][name]
             self.assertEqual(typ, "INT")
@@ -1113,7 +1136,7 @@ class FrontendPreviewJsTest(unittest.TestCase):
             self.assertEqual(bt.desc_hits(utxt), [], f"inner vocab in UI text: {utxt!r}")
 
     # U13
-    def test_python_js_360_cell_exact_parity(self):
+    def test_python_js_504_cell_exact_parity(self):
         ratios = (1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0)
         driver = f"""
 import assert from "node:assert/strict";
@@ -1144,7 +1167,7 @@ console.log(JSON.stringify(out));
         proc = _run_node_module(JS_PATH.read_text(encoding="utf-8"), driver)
         self.assertEqual(proc.returncode, 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
         js_cells = json.loads(proc.stdout.strip().splitlines()[-1])
-        self.assertEqual(len(js_cells), 360)
+        self.assertEqual(len(js_cells), 504)
         for res in vres_mod.RESOLUTION_CHOICES:
             for ar in vres_mod.ASPECT_RATIO_CHOICES:
                 for ratio in ratios:

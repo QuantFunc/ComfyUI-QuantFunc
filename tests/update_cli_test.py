@@ -524,7 +524,7 @@ print("PHASE1_PURE_STDLIB_OK")
                     str(work / "update.py"),
                     "--force",
                     "--source",
-                    "github",
+                    "r2",
                     "--cuda",
                     "13",
                     "--sm",
@@ -566,7 +566,7 @@ print("PHASE1_PURE_STDLIB_OK")
                     "device_idx": 1,
                     "force": True,
                     "version": "0.0.27",
-                    "source": "github",
+                    "source": "r2",
                     "base_url": None,
                     "allow_private_mirror": False,
                     "cuda_major": 13,
@@ -1189,6 +1189,198 @@ print("PHASE1_PURE_STDLIB_OK")
 
         for target in ("100.100.100.200", "100.64.0.1", "::ffff:100.100.100.200"):
             _weak_is_private_only(ipaddress.ip_address(target))  # escapes without raising -> proves real check needed
+
+    # ------------------------------------------------------------------
+    # 8. R2-A retired sources, symmetric --mirror auto / QF_ENGINE_MIRROR,
+    #    --dry-run --source cn fail-closed, plugin_update_required summary,
+    #    and ComfyUI dual Skills + RUNTIME_DEPS_INSTALL.md contract
+    # ------------------------------------------------------------------
+    def test_r2_retired_sources_mirror_auto_dryrun_cn_and_summary(self):
+        mod = _load_update_module("update_r2_cli_test")
+        parser = mod.build_parser()
+
+        # Retired --source github / modelscope fail closed in preflight AND CLI (rc=1, not argparse rc=2) with R2 migration hint
+        for retired in ("github", "modelscope", "GITHUB", "ModelScope"):
+            with self.subTest(retired_source=retired):
+                with self.assertRaises(ValueError) as cm:
+                    mod._preflight_validate_args(parser.parse_args(["--source", retired]), env={})
+                msg = str(cm.exception)
+                self.assertIn("retired", msg.lower())
+                self.assertIn("https://releases.quantfunc.com/engine", msg)
+
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = mod.main(["--source", retired, "--engine-only", "--json"])
+                self.assertEqual(rc, 1)
+                payload = json.loads(buf.getvalue())
+                self.assertFalse(payload["ok"])
+                self.assertIn("releases.quantfunc.com", payload["error"])
+
+        # Active --source values: auto, r2, cn
+        for ok_src in ("auto", "r2", "cn"):
+            v = mod._preflight_validate_args(parser.parse_args(["--source", ok_src]), env={})
+            self.assertEqual(v["source"], ok_src)
+
+        # Symmetric --mirror auto / omitted default=None honors QF_ENGINE_MIRROR=cn; explicit --mirror global overrides env
+        self.assertEqual(
+            mod._preflight_validate_args(parser.parse_args([]), env={"QF_ENGINE_MIRROR": "cn"})["mirror"],
+            "cn",
+        )
+        self.assertEqual(
+            mod._preflight_validate_args(parser.parse_args(["--mirror", "auto"]), env={"QF_ENGINE_MIRROR": "cn"})["mirror"],
+            "cn",
+        )
+        self.assertEqual(
+            mod._preflight_validate_args(parser.parse_args(["--mirror", "auto"]), env={})["mirror"],
+            "global",
+        )
+        self.assertEqual(
+            mod._preflight_validate_args(parser.parse_args(["--mirror", "global"]), env={"QF_ENGINE_MIRROR": "cn"})["mirror"],
+            "global",
+        )
+        with self.assertRaises(ValueError):
+            mod._preflight_validate_args(parser.parse_args(["--mirror", "auto"]), env={"QF_ENGINE_MIRROR": "invalid"})
+
+        # --dry-run --source cn without enabled cn_base fails closed (never propagates None URL)
+        stub_engine = types.SimpleNamespace(
+            engine_choice=lambda device_idx=0, cuda_major=None, sm=None: (13, 89),
+            _installed_pair=lambda device_id=None, cuda_major=None, sm=None: (None, None),
+            _active_static_manifest=lambda _m, requested_version=None, base_url=None: None,
+            _ENGINE_SOURCES={"r2": "https://releases.quantfunc.com/engine"},
+        )
+        args_cn = parser.parse_args(["--dry-run", "--engine-only", "--source", "cn", "--cuda", "13", "--sm", "89"])
+        val_cn = mod._preflight_validate_args(args_cn, env={})
+        with self.assertRaises(ValueError):
+            mod._run_dry_run_engine(stub_engine, args_cn, val_cn, _PLUGIN_ROOT, "0.0.22")
+
+        # --dry-run --source auto resolves R2 URL cleanly
+        args_auto = parser.parse_args(["--dry-run", "--engine-only", "--cuda", "13", "--sm", "89"])
+        val_auto = mod._preflight_validate_args(args_auto, env={})
+        dry_plan = mod._run_dry_run_engine(stub_engine, args_auto, val_auto, _PLUGIN_ROOT, "0.0.22")
+        self.assertEqual(dry_plan["sources"], ["https://releases.quantfunc.com/engine"])
+
+        # _print_engine_summary renders plugin_update_required and release_notes_url
+        out_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf):
+            mod._print_engine_summary(
+                {
+                    "status": "plugin_update_required",
+                    "latest_version": "0.0.35",
+                    "required_plugin_version": "0.0.30",
+                    "release_notes_url": "https://releases.quantfunc.com/engine/0.0.35/RELEASE_NOTES.md",
+                    "detail": "Run python update.py to upgrade plugin first.",
+                }
+            )
+        summary_out = out_buf.getvalue()
+        self.assertIn("plugin_update_required", summary_out)
+        self.assertIn("required_plugin>=0.0.30", summary_out)
+        self.assertIn("https://releases.quantfunc.com/engine/0.0.35/RELEASE_NOTES.md", summary_out)
+
+    def test_comfyui_install_and_update_skills_contract(self):
+        install_skill = _PLUGIN_ROOT / "skills" / "quantfunc_install" / "SKILL.md"
+        update_skill = _PLUGIN_ROOT / "skills" / "quantfunc_update" / "SKILL.md"
+        runtime_doc = _PLUGIN_ROOT / "docs" / "RUNTIME_DEPS_INSTALL.md"
+        for p in (install_skill, update_skill, runtime_doc):
+            self.assertTrue(p.is_file(), f"Missing required ComfyUI doc/skill: {p}")
+
+        install_txt = install_skill.read_text(encoding="utf-8")
+        update_txt = update_skill.read_text(encoding="utf-8")
+        doc_txt = runtime_doc.read_text(encoding="utf-8")
+
+        # Required elements in install skill
+        for token in (
+            "https://releases.quantfunc.com/engine",
+            "python_embeded",
+            "/object_info",
+            "proc.poll()",
+            "taskkill /PID",
+            "qf_version",
+            "qf_kernel_plugin_abi_version",
+            "Microsoft Corporation",
+            "vc_redist.x64.exe",
+            "libcudart.so.*",
+            "libcublas.so.*",
+            "cublas64_*.dll",
+            "QF_NATIVE_ALLOW_UNVERIFIED_TOOLCHAIN=1",
+            "QF_NATIVE_SO_PATH",
+            "redistrib_12.8.1.json",
+            "redistrib_13.0.2.json",
+            "pypi.tuna.tsinghua.edu.cn",
+            "mirrors.aliyun.com",
+            "nvidia-cuda-runtime==13.0.96",
+            "nvidia-cublas==13.1.0.3",
+            "nvidia-cuda-runtime-cu12==12.8.90",
+            "nvidia-cublas-cu12==12.8.4.1",
+            "7f82250d7782aa23b6cfe765ecc7db554bd3c2870c43f3d1821f1d18aebf0548",
+            "ee8722c1f0145ab246bccb9e452153b5e0515fd094c3678df50b2a0888b8b171",
+            "2a3b94a37def342471c59fad7856caee4926809a72dd5270155d6a31b5b277be",
+            "adade8dcbd0edf427b7204d480d6066d33902cab2a4707dcfc48a2d0fd44ab90",
+            "8ac4e771d5a348c551b2a426eda6193c19aa630236b418086020df5ba9667142",
+            "c0c6027f01505bfed6c3b21ec546f69c687689aad5f1a377554bc6ca4aa993a8",
+            "47e9b82132fa8d2b4944e708049229601448aaad7e6f296f630f2d1a32de35af",
+            "nvidia/cu13/lib/libcudart.so.13",
+            "nvidia/cu13/lib/libcublas.so.13",
+            "nvidia/cu13/bin/x86_64/cublas64_13.dll",
+            "nvidia/cuda_runtime/lib/libcudart.so.12",
+            "nvidia/cublas/lib/libcublas.so.12",
+            "nvidia/cuda_runtime/bin/cudart64_12.dll",
+            "nvidia/cublas/bin/cublas64_12.dll",
+        ):
+            self.assertIn(token, install_txt, f"install skill missing {token!r}")
+
+        # Required elements in update skill
+        for token in (
+            "git status --porcelain",
+            "update.py --check --json",
+            "up_to_date",
+            "update_available",
+            "plugin_update_required",
+            "release_notes_url",
+            "python_embeded",
+            "/object_info",
+            "proc.poll()",
+            "taskkill /PID",
+            "qf_version",
+            "qf_kernel_plugin_abi_version",
+            "--version <prev_ver>",
+            "quantfunc_install",
+            "QF_NATIVE_SO_PATH",
+        ):
+            self.assertIn(token, update_txt, f"update skill missing {token!r}")
+
+        # Required elements in human runtime deps guide
+        for token in (
+            "skills/quantfunc_install/SKILL.md",
+            "skills/quantfunc_update/SKILL.md",
+            "https://releases.quantfunc.com/engine",
+            "7f82250d7782aa23b6cfe765ecc7db554bd3c2870c43f3d1821f1d18aebf0548",
+            "2a3b94a37def342471c59fad7856caee4926809a72dd5270155d6a31b5b277be",
+            "47e9b82132fa8d2b4944e708049229601448aaad7e6f296f630f2d1a32de35af",
+            "qf_kernel_plugin_abi_version",
+            "QF_NATIVE_SO_PATH",
+        ):
+            self.assertIn(token, doc_txt, f"RUNTIME_DEPS_INSTALL.md missing {token!r}")
+
+        # Strict forbidden tokens across both skills & human guide (dynamically built so this test never self-matches)
+        forbidden = (
+            "nvidia-cuda-runtime-" + "cu13",
+            "nvidia-cublas-" + "cu13",
+            "12.9.3." + "13",
+            "dep." + "zip",
+            "ed" + "25519",
+            "qf_abi" + "_version",
+            "pru" + "ne",
+            "pending_stage1_" + "release",
+            ".c" + "pp",
+            "/" + "ho" + "me/",
+            "/" + "me" + "dia/",
+            "/" + "Us" + "ers/",
+            "C:\\Us" + "ers\\",
+        )
+        for label, body in (("install", install_txt), ("update", update_txt), ("runtime_doc", doc_txt)):
+            low = body.lower()
+            for bad in forbidden:
+                self.assertNotIn(bad.lower(), low, f"Forbidden token {bad!r} found in {label}")
 
 
 if __name__ == "__main__":

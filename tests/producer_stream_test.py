@@ -267,6 +267,7 @@ class ProducerStreamTests(unittest.TestCase):
             "_qf_dtype": qfm._qf_dtype,
             "_interrupt_poll_end_session_on_raise": lambda _eng: None,
             "_BUSY_BEGIN_RETRY_S": 0.0,
+            "time": types.SimpleNamespace(sleep=lambda _s: None, monotonic=lambda: 0.0),
         }
         for cls_name, meth_name in (
             ("QFSessionModelMixin", "_open_native_session"),
@@ -393,6 +394,290 @@ class ProducerStreamTests(unittest.TestCase):
                 self.assertEqual(queried, [torch.device("cuda:2")])
                 self.assertEqual(av._qf.lib.calls, [("step_av", 0xBEEF0002)])
                 self.assertEqual(syncs, [])
+
+    def test_vsr_common_cuda_stream_ptr_sentinel_color_fix_and_seedvr2_encode(self):
+        pkg_mods = {}
+        for mod_name in ("qf_capi", "qf_file_hints", "qf_engine", "qf_multigpu", "qf_vsr_common"):
+            spec = importlib.util.spec_from_file_location(f"{PKG_NAME}.{mod_name}", PLUGIN_DIR / f"{mod_name}.py")
+            m = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = m
+            spec.loader.exec_module(m)
+            pkg_mods[mod_name] = m
+        capi = pkg_mods["qf_capi"]
+        vsr = pkg_mods["qf_vsr_common"]
+
+        torch.cuda.is_available = lambda: True
+        torch.cuda.current_stream = lambda _d=None: _FakeStream(0, [])
+        self.assertEqual(vsr._cuda_stream_ptr(torch.device("cuda:0"), torch), 1)
+        torch.cuda.current_stream = lambda _d=None: _FakeStream(0xABCDEF01, [])
+        self.assertEqual(vsr._cuda_stream_ptr(torch.device("cuda:0"), torch), 0xABCDEF01)
+        torch.cuda.is_available = lambda: False
+        self.assertEqual(vsr._cuda_stream_ptr(torch.device("cuda:0"), torch), 0)
+        self.assertEqual(vsr._cuda_stream_ptr(torch.device("cpu"), torch), 0)
+
+        captured_cf = []
+        captured_enc = []
+
+        class _ColorEncLib:
+            def qf_version(self):
+                return b"0.0.28"
+
+            def qf_default_step_vsr_params(self):
+                return vsr.QFStepVsrParams(struct_size=ctypes.sizeof(vsr.QFStepVsrParams))
+
+            def qf_default_vae_decode_cond_params(self):
+                return vsr.QFVaeDecodeCondParams(struct_size=ctypes.sizeof(vsr.QFVaeDecodeCondParams))
+
+            def qf_default_upscale_tile_plan_params(self):
+                return vsr.QFUpscaleTilePlanParams(struct_size=ctypes.sizeof(vsr.QFUpscaleTilePlanParams))
+
+            def qf_default_vsr_color_fix_params(self):
+                return vsr.QFVsrColorFixParams(struct_size=ctypes.sizeof(vsr.QFVsrColorFixParams))
+
+            def qf_vsr_color_fix(self, p_ptr):
+                captured_cf.append(int(p_ptr._obj.producer_stream or 0))
+                return capi.QF_OK
+
+            def qf_default_vae_encode_params(self):
+                return capi.QFVaeEncodeParams(struct_size=ctypes.sizeof(capi.QFVaeEncodeParams))
+
+            def qf_vae_encode(self, _v, ep_ptr):
+                captured_enc.append(int(ep_ptr._obj.producer_stream or 0))
+                return capi.QF_OK
+
+            def qf_vae_decode(self, _v, _d):
+                return capi.QF_OK
+
+            def qf_vae_decode_cond(self, _v, _d):
+                return capi.QF_OK
+
+            def qf_xfm_step_vsr(self, _s, _p):
+                return capi.QF_OK
+
+            def qf_upscale_plan_tiles(self, _p):
+                return capi.QF_OK
+
+        fake_lib = _ColorEncLib()
+        src = torch.zeros((1, 8, 8, 3), dtype=torch.float32)
+        ref = torch.zeros((1, 8, 8, 3), dtype=torch.float32)
+        vsr.apply_vsr_color_fix_streaming(
+            src,
+            ref,
+            mode="wavelet",
+            lib=fake_lib,
+            vae_ctx=ctypes.c_void_p(0x1111),
+            torch_mod=torch,
+        )
+        self.assertEqual(captured_cf, [0])
+
+        class _FakeCudaBuf:
+            def __init__(self, t, dev):
+                self._t = t
+                self.shape = t.shape
+                self.ndim = t.ndim
+                self.dtype = t.dtype
+                self.device = dev
+
+            def __getitem__(self, item):
+                sub = self._t[item]
+                return _FakeCudaBuf(sub, self.device)
+
+            def __setitem__(self, item, val):
+                self._t[item] = val._t if isinstance(val, _FakeCudaBuf) else val
+
+            def clone(self):
+                return _FakeCudaBuf(self._t.clone(), self.device)
+
+            def contiguous(self):
+                return self
+
+            def data_ptr(self):
+                return int(self._t.data_ptr())
+
+            def numel(self):
+                return int(self._t.numel())
+
+            def element_size(self):
+                return int(self._t.element_size())
+
+            def to(self, *a, **kw):
+                return self
+
+        class _FakeVaeForEnc:
+            def __init__(self):
+                self.vae = ctypes.c_void_p(0x2222)
+
+            def new_encode_params(self):
+                return capi.QFVaeEncodeParams(struct_size=ctypes.sizeof(capi.QFVaeEncodeParams))
+
+            def query_encode_output_shape(self, _ep):
+                return (1, 16, 1, 4, 4), 16 * 16 * 2
+
+            def encode(self, ep):
+                captured_enc.append(int(ep.producer_stream or 0))
+
+        class _CudaTorchShim:
+            Tensor = _FakeCudaBuf
+            float32 = torch.float32
+            float16 = torch.float16
+            bfloat16 = torch.bfloat16
+
+            class cuda:
+                @staticmethod
+                def is_available():
+                    return True
+
+                @staticmethod
+                def current_stream(_d):
+                    return _FakeStream(0, [])
+
+            @staticmethod
+            def zeros_like(buf):
+                return _FakeCudaBuf(torch.zeros_like(buf._t), buf.device)
+
+            @staticmethod
+            def empty(shape, dtype=None, device=None):
+                return _FakeCudaBuf(torch.zeros(shape, dtype=dtype), device)
+
+            @staticmethod
+            def ones(shape, dtype=None, device=None):
+                return _FakeCudaBuf(torch.ones(shape, dtype=dtype), device)
+
+            @staticmethod
+            def cat(tensors, dim=0):
+                return tensors[0]
+
+            class nn:
+                class functional:
+                    @staticmethod
+                    def interpolate(x, **_kw):
+                        return x
+
+        cuda_dev = types.SimpleNamespace(type="cuda", index=0)
+        tile_fake = _FakeCudaBuf(torch.zeros((1, 8, 8, 3), dtype=torch.bfloat16), cuda_dev)
+        # Exercise color_fix with fake CUDA buffer -> default stream 0 -> sentinel 1
+        vsr.apply_vsr_color_fix_streaming(
+            tile_fake,
+            tile_fake,
+            mode="wavelet",
+            lib=fake_lib,
+            vae_ctx=ctypes.c_void_p(0x1111),
+            torch_mod=_CudaTorchShim,
+        )
+        self.assertEqual(captured_cf[-1], 1)
+
+        lq_bcthw_fake = _FakeCudaBuf(torch.zeros((1, 3, 1, 8, 8), dtype=torch.bfloat16), cuda_dev)
+        orig_resize = vsr._resize_bcthw_video
+        vsr._resize_bcthw_video = lambda *a, **k: _FakeCudaBuf(torch.zeros((1, 3, 1, 16, 16), dtype=torch.bfloat16), cuda_dev)
+        try:
+            vsr._encode_seedvr2_cond_17ch(
+                fake_lib,
+                vae_ctx=_FakeVaeForEnc(),
+                lq_bcthw=lq_bcthw_fake,
+                out_h=16,
+                out_w=16,
+                c_lat=16,
+                t_lat=1,
+                h_lat=4,
+                w_lat=4,
+                qf_dtype=capi.QF_DTYPE_BF16,
+                act_dtype=torch.bfloat16,
+                step_device=cuda_dev,
+                cond_latent=None,
+                torch_mod=_CudaTorchShim,
+            )
+        finally:
+            vsr._resize_bcthw_video = orig_resize
+        self.assertEqual(captured_enc, [1])
+
+    def test_fast_clip_cuda_stream_native_sentinel_and_cpu_none(self):
+        from types import SimpleNamespace as _NS
+        pkg_mods = {}
+        for mod_name in ("qf_capi", "qf_file_hints", "qf_engine", "qf_fast_clip"):
+            spec = importlib.util.spec_from_file_location(f"{PKG_NAME}.{mod_name}", PLUGIN_DIR / f"{mod_name}.py")
+            m = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = m
+            spec.loader.exec_module(m)
+            pkg_mods[mod_name] = m
+        capi = pkg_mods["qf_capi"]
+        fclip = pkg_mods["qf_fast_clip"]
+        captured_streams = []
+
+        class _ClipStreamLib:
+            def qf_clip_encode(self, _h, ep_ptr):
+                ep = ep_ptr._obj
+                captured_streams.append(int(ep.stream_native) if ep.stream_native is not None else None)
+                fill = torch.zeros((int(ep.batch_size), int(ep.seq_len), 16), dtype=torch.bfloat16)
+                ctypes.memmove(int(ep.out_hidden_dev), int(fill.data_ptr()), int(ep.out_hidden_bytes))
+                return capi.QF_OK
+
+            def qf_clip_destroy(self, _h):
+                return capi.QF_OK
+
+        info = capi.QFClipInfo()
+        info.struct_size = ctypes.sizeof(capi.QFClipInfo)
+        info.hidden_size = 16
+        info.num_layers = 2
+        info.act_dtype = capi.QF_DTYPE_BF16
+        holder = fclip._FastClipHandleHolder(
+            lib=_ClipStreamLib(),
+            clip_handle=0xCAFE9901,
+            info=info,
+            device_id=0,
+            unload_after_encode=False,
+        )
+
+        class _OutBuf:
+            def __init__(self, t, dev):
+                self._t = t
+                self.shape = t.shape
+                self.ndim = t.ndim
+                self.dtype = t.dtype
+                self.device = dev
+
+            def data_ptr(self):
+                return int(self._t.data_ptr())
+
+            def numel(self):
+                return int(self._t.numel())
+
+            def element_size(self):
+                return int(self._t.element_size())
+
+            def to(self, *a, **kw):
+                return self._t.to(*a, **kw)
+
+        class _ClipCudaShim:
+            int32 = torch.int32
+            uint8 = torch.uint8
+            bfloat16 = torch.bfloat16
+            float16 = torch.float16
+            float32 = torch.float32
+            raw_ptr = 0
+
+            class cuda:
+                @staticmethod
+                def current_stream(_d):
+                    return _FakeStream(_ClipCudaShim.raw_ptr, [])
+
+            @staticmethod
+            def empty(shape, dtype=None, device=None):
+                return _OutBuf(torch.zeros(shape, dtype=dtype), device)
+
+        cuda_dev = _NS(type="cuda", index=0)
+        ids = torch.ones((1, 4), dtype=torch.int32)
+        for raw_ptr, expected in ((0, 1), (0xCAFE1234, 0xCAFE1234)):
+            _ClipCudaShim.raw_ptr = raw_ptr
+            holder.encode(
+                input_ids_host=ids,
+                execution_device=cuda_dev,
+                torch_mod=_ClipCudaShim,
+            )
+            self.assertEqual(captured_streams[-1], expected)
+
+        holder.encode(input_ids_host=ids, execution_device=torch.device("cpu"), torch_mod=torch)
+        self.assertIsNone(captured_streams[-1])
+        holder.close()
 
 
 if __name__ == "__main__":

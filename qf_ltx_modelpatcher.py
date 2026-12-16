@@ -543,6 +543,35 @@ class QFLTXAVModel(qfmp.QFAVSessionModel, QFLTXModel):
             sig_vals = self._extract_sigma_values(sigma, sig_all)
         out5d = torch.empty_like(xin)
         out_audio = torch.empty_like(x_audio)
+        am = (transformer_options.get("attention_mask") if isinstance(transformer_options, dict) else None)
+        if am is None:
+            am = kwargs.get("attention_mask")
+        am_sym = not (
+            torch.is_tensor(am) and am.ndim >= 1 and int(am.shape[0]) == batch and batch == 2
+            and not bool(torch.equal(am[0], am[1]))
+        )
+        can_b2 = (
+            getattr(self, "_can_cfg_parallel_b2", lambda *_a, **_kw: False)(
+                batch, sig_vals, symmetric=(targets_per_group == 1 and int(vemb.shape[0]) == batch and am_sym)
+            )
+        )
+        if can_b2:
+            self._out = self._ensure_scratch("_out", (2, n_tok, c), xin.dtype, dev)
+            self._out_audio = self._ensure_scratch("_out_audio", (2, la, ca * fa), torch.float32, dev)
+            tokens = xin[0:2].contiguous().reshape(2, c, n_tok).transpose(1, 2).contiguous()
+            arows = x_audio[0:2].float().permute(0, 2, 1, 3).reshape(2, la, ca * fa).contiguous()
+            vi = vemb[0:2].contiguous()
+            cuid = cuuids[0] if (cuuids is not None and len(cuuids) > 0) else None
+            ctx_key = self._ctx_key_assigner.key(cuid)
+            self._execute_av_group_step(
+                vid_in=tokens, vid_dims=(2, n_tok, c), vid_out=self._out,
+                aud_in=arows, aud_dims=(2, la, ca * fa), aud_out=self._out_audio,
+                vi=vi, sig_i=sig_vals[0], step_index=step_index, ctx_key=ctx_key,
+                audio_scale=1.0, ref_active=ref_active, group_i=0,
+            )
+            out5d[0:2] = self._out.transpose(1, 2).reshape(2, c, f_dim, h, w).to(xin.dtype)
+            out_audio[0:2] = self._out_audio.reshape(2, la, ca, fa).permute(0, 2, 1, 3).to(out_audio.dtype)
+            return out5d, out_audio
         for i in range(batch):
             xi = xin[i:i + 1].contiguous()
             tokens = xi.reshape(1, c, n_tok).transpose(1, 2).contiguous()

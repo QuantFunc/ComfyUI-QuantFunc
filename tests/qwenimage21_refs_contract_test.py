@@ -27,10 +27,10 @@ if not root or not (Path(root) / "comfy/model_management.py").is_file():
     raise SystemExit(77)
 sys.path.insert(0, root)
 sys.argv = [sys.argv[0], "--cpu"]
-import comfy.options
+import comfy.options  # noqa: E402
 comfy.options.enable_args_parsing()
-import comfy.supported_models
-import torch
+import comfy.supported_models  # noqa: E402
+import torch  # noqa: E402
 
 pkg = types.ModuleType("qf_qi21_contract")
 pkg.__path__ = [str(Path(__file__).resolve().parents[1])]

@@ -2186,4 +2186,4 @@ def test_engine_version_strict_legacy_pc_and_marker_gate(monkeypatch):
 
 
 if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-q"]))
+    sys.exit(pytest.main(["-p", "no:cacheprovider", __file__, "-q"]))

@@ -101,10 +101,13 @@ def _mutate_callsite(callsite, override):
 # ---- INLINE mutants (the rejected schemes) — used to prove each arm discriminates ---------------------
 class _PosOnlyMutant:
     """The REJECTED positional fallback (per-step ordinal) — SHIFTS a survivor's key on a drop = stale reuse."""
-    def __init__(self): self._s = None; self._r = 0
+    def __init__(self):
+        self._s = None
+        self._r = 0
     def key(self, cond_uuid, step_index):
         if step_index != self._s:
-            self._s = step_index; self._r = 0
+            self._s = step_index
+            self._r = 0
         self._r += 1
         return self._r
 
@@ -243,18 +246,21 @@ def main():
     if len(set(prod[0].values())) == 3 and all(v != 0 for v in prod[0].values()):
         print(f"  [OK ] distinct-conds: distinct conditionings -> DISTINCT non-zero keys ({prod[0]})")
     else:
-        print(f"  [FAIL] distinct-conds: a collision/zero ({prod[0]}) -> fix broken"); bad += 1
+        print(f"  [FAIL] distinct-conds: a collision/zero ({prod[0]}) -> fix broken")
+        bad += 1
     m = [_ConstMutant().key(u) for u in (uA, uB, uN)]
     if len(set(m)) == 1:
         print("  [OK ] mutation: a constant/role-index key COLLIDES them (the defect the uuid fixes)")
     else:
-        print("  [FAIL] the constant mutant did not collide"); bad += 1
+        print("  [FAIL] the constant mutant did not collide")
+        bad += 1
 
     # (2) CONTENT-INDEPENDENT: distinct entries (even identical CONTENT) get distinct keys.
     if prod[0][uA] != prod[0][uB]:
         print("  [OK ] content-independent: distinct-uuid entries get distinct keys regardless of content -> no shared cache slot")
     else:
-        print("  [FAIL] content-independent: two distinct entries collided"); bad += 1
+        print("  [FAIL] content-independent: two distinct entries collided")
+        bad += 1
 
     # (3) COMPOSITION-CHANGE STABILITY (uuid path): a cond is DROPPED mid-generation; survivors keep keys.
     prod2 = _drive(Assigner(), [[uA, uB, uN], [uB, uN]])
@@ -262,19 +268,22 @@ def main():
         print(f"  [OK ] composition-change: survivors keep stable keys across a drop "
               f"(uB {prod2[0][uB]}=={prod2[1][uB]}, uN {prod2[0][uN]}=={prod2[1][uN]})")
     else:
-        print(f"  [FAIL] composition-change: a survivor's key SHIFTED ({prod2}) -> stale cached reuse"); bad += 1
+        print(f"  [FAIL] composition-change: a survivor's key SHIFTED ({prod2}) -> stale cached reuse")
+        bad += 1
     mp = _drive_pos(_PosOnlyMutant(), [[uA, uB, uN], [uB, uN]])
     if mp[0][uB] != mp[1][uB]:
         print(f"  [OK ] mutation: a position-only key SHIFTS a survivor on a drop (uB {mp[0][uB]}->{mp[1][uB]})"
               f" -> the reordering defect the uuid fixes")
     else:
-        print("  [FAIL] the position-only mutant did not shift"); bad += 1
+        print("  [FAIL] the position-only mutant did not shift")
+        bad += 1
 
     # (4) FALLBACK = kNoCtxKey: no uuid -> 0 (engine disables its step caches, recompute bit-exact).
     if Assigner().key(None) == 0:
         print("  [OK ] fallback: uuid=None -> 0 (kNoCtxKey) -> engine disables all step caches (safe recompute)")
     else:
-        print("  [FAIL] fallback did not return 0/kNoCtxKey"); bad += 1
+        print("  [FAIL] fallback did not return 0/kNoCtxKey")
+        bad += 1
 
     # (5) FALLBACK + COMPOSITION CHANGE (the required arm): with NO uuid the production must emit 0 for EVERY
     #     group so caching is OFF regardless of how the composition changes — never a position-derived
@@ -284,16 +293,21 @@ def main():
     if all(k == 0 for k in fb_keys):
         print("  [OK ] fallback+composition-change: no-uuid -> ALL keys 0 (kNoCtxKey) -> caches OFF -> no reuse")
     else:
-        print(f"  [FAIL] fallback emitted a NON-zero key ({fb_keys}) -> position-derived stale-reuse risk"); bad += 1
+        print(f"  [FAIL] fallback emitted a NON-zero key ({fb_keys}) -> position-derived stale-reuse risk")
+        bad += 1
     if mp[0][uB] != mp[1][uB]:   # same _PosOnlyMutant run — it is the rejected positional fallback
         print("  [OK ] mutation: a position-derived fallback SHIFTS on a drop (the c0eb7f4 defect 0/kNoCtxKey avoids)")
 
     # (6) PER-GENERATION RESET: reset() restarts first-seen numbering + prevents cross-gen leak.
-    a = Assigner(); a.key(uA); a.key(uB); a.reset()
+    a = Assigner()
+    a.key(uA)
+    a.key(uB)
+    a.reset()
     if a.key(uN) == 1:
         print("  [OK ] reset: per-generation reset restarts numbering at 1 (no cross-gen key leak)")
     else:
-        print("  [FAIL] reset did not restart numbering"); bad += 1
+        print("  [FAIL] reset did not restart numbering")
+        bad += 1
 
     # (7) CALL-SITE BEHAVIOURAL arm — ALL rejected key schemes this churny site has historically risked (each
     #     reintroduced-and-reverted here) are covered by BEHAVIOUR through the ACTUAL on-disk _apply_model
@@ -564,7 +578,8 @@ def main():
     if wired and no_hash and reset_wired and kno_wired:
         print("  [OK ] wiring: _apply_model reads uuids + keys via the assigner; per-gen reset + kNoCtxKey present; no content hash")
     else:
-        print(f"  [FAIL] wiring: uuid={wired} no_hash={no_hash} reset={reset_wired} kno={kno_wired}"); bad += 1
+        print(f"  [FAIL] wiring: uuid={wired} no_hash={no_hash} reset={reset_wired} kno={kno_wired}")
+        bad += 1
 
     # (9) REACHABILITY: stock ConditioningCombine really puts 2 conds in ONE bucket (SKIP without comfy).
     reach = _conditioning_combine_reachability()
@@ -573,7 +588,8 @@ def main():
     elif reach == 2:
         print("  [OK ] reachability: stock ConditioningCombine yields 2 entries in ONE bucket (multi-cond collision scenario is real)")
     else:
-        print(f"  [FAIL] ConditioningCombine yielded {reach} entries, expected 2 (comfy API changed?)"); bad += 1
+        print(f"  [FAIL] ConditioningCombine yielded {reach} entries, expected 2 (comfy API changed?)")
+        bad += 1
 
     # (10) ★ M6 cou>=2 REACHABILITY (companion to the M6 key-derivation battery above, which drives a SYNTHETIC
     #      cou=[0,2,2]): show cou>=2 is a REAL comfy path, not an adversarial construction — DualCFGGuider +
@@ -590,7 +606,8 @@ def main():
               "check discriminates (pair absent from the calc_cond_batch dispatch wrapper) -> M6's cou>=2 is REACHABLE, not synthetic")
     else:
         print(f"  [FAIL] cou>=2 reachability: dualcfg_3cond={r_cou2[0]} perpneg_3cond={r_cou2[1]} "
-              f"cou_uuid_aligned={r_cou2[2]} cou_check_discriminates={r_cou2[3]} (comfy API changed?)"); bad += 1
+              f"cou_uuid_aligned={r_cou2[2]} cou_check_discriminates={r_cou2[3]} (comfy API changed?)")
+        bad += 1
 
     print("CFG_CONTEXT_KEY_COLLISION:", "PASS" if bad == 0 else f"FAIL ({bad} wrong)")
     return 1 if bad else 0

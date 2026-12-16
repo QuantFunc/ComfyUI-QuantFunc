@@ -14,7 +14,6 @@ import copy
 import importlib.util
 import inspect
 import json
-import math
 import os
 from pathlib import Path
 import struct
@@ -1486,15 +1485,16 @@ class TestH3LatentUpscaleNode(unittest.TestCase):
                 self.assertTrue(torch.equal(an, audio))
                 self.assertGreater(float((v1 - vn).abs().max().item()), 1e-3)
 
-                # 4-widget INPUT_TYPES signature lock (no 5th widget added) + SHARPNESS_DEFAULT == 1
+                # 4-widget INPUT_TYPES signature lock (plus pure-wire parallel_config socket) + SHARPNESS_DEFAULT == 1
                 self.assertEqual(up_mod.SHARPNESS_DEFAULT, 1)
                 it = plugin.NODE_CLASS_MAPPINGS["QuantFuncH3LatentUpscale"].INPUT_TYPES()
                 self.assertEqual(it["optional"]["sharpness"][1]["default"], 1)
+                self.assertEqual(it["optional"]["parallel_config"][0], "QF_PARALLEL_CONFIG")
                 widget_keys = [
                     k for sec in ("required", "optional")
                     for k, spec in it.get(sec, {}).items()
                     if not (isinstance(spec, tuple) and len(spec) >= 2 and isinstance(spec[1], dict) and spec[1].get("forceInput"))
-                    and k != "samples"
+                    and k not in ("samples", "parallel_config")
                 ]
                 self.assertEqual(widget_keys, ["scale_by", "upscale_method", "upscale_model", "sharpness"])
 
@@ -2356,13 +2356,16 @@ class TestMutations(unittest.TestCase):
         cls = plugin.NODE_CLASS_MAPPINGS["QuantFuncH3LatentUpscale"]
         init_src = INIT_PATH.read_text(encoding="utf-8")
         def_start = init_src.index(
-            "        def upscale(self, samples, scale_by, upscale_method, target_width=None, target_height=None, upscale_model=qfh3up.UPSCALE_MODEL_NONE, sharpness=qfh3up.SHARPNESS_DEFAULT):"
+            "        def upscale(self, samples, scale_by, upscale_method, target_width=None, target_height=None, upscale_model=qfh3up.UPSCALE_MODEL_NONE, sharpness=qfh3up.SHARPNESS_DEFAULT, parallel_config=None):"
         )
         def_end = init_src.index("            return (out, out_w, out_h)", def_start) + len(
             "            return (out, out_w, out_h)"
         )
         upscale_src = textwrap.dedent(init_src[def_start:def_end])
-        target_call = "video = qfh3up.upscale_video_latent(video, out_h // px, out_w // px, model_path, sharpness=sharp)"
+        target_call = (
+            "video = qfh3up.upscale_video_latent(video, out_h // px, out_w // px, model_path, sharpness=sharp,\n"
+            "                                             parallel_config=parallel_config)"
+        )
         self.assertIn(target_call, upscale_src)
         mut_upscale_src = upscale_src.replace(
             target_call,
@@ -2574,6 +2577,457 @@ class TestMutations(unittest.TestCase):
         with mock.patch.object(sys.modules[__name__], "up_mod", m_no_auto_chunk):
             with self.assertRaises((AssertionError, RuntimeError)):
                 TestChunkingAndMemory("test_oom_chunk_halving_retry_and_exhaustion").debug()
+
+    # M05: Native upscaler C-API auth, non-finite guard, backend gate, and unsupported fail-closed mutations
+    def test_mutation_m05_native_upscaler_guards_caught(self):
+        m_drop_run_auth = self._exec_mutated(
+            lambda s: s.replace("if st_run == _qfc.QF_ERR_AUTH:", "if False:", 1)
+        )
+        with mock.patch.object(sys.modules[__name__], "up_mod", m_drop_run_auth):
+            with self.assertRaises(AssertionError):
+                TestNativeH3LatentUpscaler("test_native_upscaler_run_auth_failure_emits_guidance").debug()
+
+        m_drop_finite = self._exec_mutated(
+            lambda s: s.replace(
+                "out = out_buf.float() * norm_std + norm_mean\n            if not bool(torch_mod.isfinite(out).all()):",
+                "out = out_buf.float() * norm_std + norm_mean\n            if False:",
+                1,
+            )
+        )
+        with mock.patch.object(sys.modules[__name__], "up_mod", m_drop_finite):
+            with self.assertRaises(AssertionError):
+                TestNativeH3LatentUpscaler("test_native_upscaler_nonfinite_output_rejected").debug()
+
+        m_drop_py = self._exec_mutated(
+            lambda s: s.replace('if backend_mode == "python":', "if False:", 1)
+        )
+        with mock.patch.object(sys.modules[__name__], "up_mod", m_drop_py):
+            with self.assertRaises(AssertionError):
+                TestNativeH3LatentUpscaler("test_native_upscaler_backend_policies_and_fallback").debug()
+
+        m_drop_req = self._exec_mutated(
+            lambda s: s.replace(
+                "if st_run == spec.err_unsupported:\n                detail = _qfe.last_err(lib)\n                if require_native:",
+                "if st_run == spec.err_unsupported:\n                detail = _qfe.last_err(lib)\n                if False:",
+                1,
+            )
+        )
+        with mock.patch.object(sys.modules[__name__], "up_mod", m_drop_req):
+            with self.assertRaises(AssertionError):
+                TestNativeH3LatentUpscaler("test_native_upscaler_unsupported_auto_vs_native").debug()
+
+
+class TestNativeH3LatentUpscaler(unittest.TestCase):
+    """Positive, negative, boundary & parallel_config coverage for _try_native_upscale_video_latent."""
+
+    @staticmethod
+    def _make_torch_proxy(seen_devices=None):
+        class _FakeCudaTorch:
+            float32 = torch.float32
+            float16 = torch.float16
+            bfloat16 = torch.bfloat16
+            cuda = types.SimpleNamespace(
+                is_available=lambda: True,
+                device_count=lambda: 2,
+                get_device_capability=lambda _d: (8, 9),
+                current_stream=lambda _d: types.SimpleNamespace(cuda_stream=0xCAFE),
+            )
+
+            @staticmethod
+            def device(kind, index=0):
+                if seen_devices is not None:
+                    seen_devices.append((kind, int(index)))
+                return torch.device("cpu")
+
+            def __getattr__(self, name):
+                return getattr(torch, name)
+
+        return _FakeCudaTorch()
+
+    @staticmethod
+    def _make_mock_lib(
+        qfc,
+        *,
+        run_status=0,
+        create_status=0,
+        fill_value=0.25,
+        poison_nan=False,
+        last_err_msg=b"",
+    ):
+        import ctypes  # noqa: PLC0415
+
+        state = {
+            "create_configs": [],
+            "create_devs": [],
+            "run_params": [],
+            "destroyed": [],
+        }
+
+        class _MockLib:
+            def qf_version(self):
+                return b"0.0.28"
+
+            def qf_auth_configure(self, _c):
+                return qfc.QF_OK
+
+            def qf_last_error(self):
+                return last_err_msg
+
+            def qf_default_upscaler_create_params(self):
+                return qfc.QFUpscalerCreateParams(struct_size=ctypes.sizeof(qfc.QFUpscalerCreateParams))
+
+            def qf_default_upscaler_run_params(self):
+                return qfc.QFUpscalerRunParams(struct_size=ctypes.sizeof(qfc.QFUpscalerRunParams))
+
+            def qf_upscaler_create(self, p_ptr, out_h):
+                p = ctypes.cast(p_ptr, ctypes.POINTER(qfc.QFUpscalerCreateParams)).contents
+                state["create_devs"].append(int(p.device_id))
+                raw_cfg = p.config_json.decode("utf-8") if p.config_json else "{}"
+                state["create_configs"].append(json.loads(raw_cfg))
+                if create_status != 0:
+                    return int(create_status)
+                out_h._obj.value = 0x5150
+                return qfc.QF_OK
+
+            def qf_upscaler_run(self, _h, r_ptr):
+                import ctypes as _ct  # noqa: PLC0415
+
+                rp = _ct.cast(r_ptr, _ct.POINTER(qfc.QFUpscalerRunParams)).contents
+                state["run_params"].append(
+                    {
+                        "in_dims": tuple(int(rp.in_dims[i]) for i in range(5)),
+                        "target_h": int(rp.target_latent_h),
+                        "target_w": int(rp.target_latent_w),
+                        "in_dtype": int(rp.in_dtype),
+                        "out_dtype": int(rp.out_dtype),
+                        "sharpness": int(rp.sharpness),
+                        "chunk_t": int(rp.chunk_t),
+                        "producer_stream": int(rp.producer_stream),
+                    }
+                )
+                if run_status != 0:
+                    return int(run_status)
+                dt_map = {
+                    int(qfc.QF_DTYPE_FP32): torch.float32,
+                    int(qfc.QF_DTYPE_FP16): torch.float16,
+                    int(qfc.QF_DTYPE_BF16): torch.bfloat16,
+                }
+                out_dt = dt_map[int(rp.out_dtype)]
+                b, c, t, _ih, _iw = (int(rp.in_dims[i]) for i in range(5))
+                shape = (b, c, t, int(rp.target_latent_h), int(rp.target_latent_w))
+                val = float("nan") if poison_nan else float(fill_value)
+                buf = torch.full(shape, val, dtype=out_dt).contiguous()
+                nbytes = min(int(rp.latent_out_capacity), int(buf.numel()) * int(buf.element_size()))
+                _ct.memmove(int(rp.latent_out), int(buf.data_ptr()), nbytes)
+                return qfc.QF_OK
+
+            def qf_upscaler_destroy(self, handle):
+                state["destroyed"].append(int(getattr(handle, "value", handle) or 0))
+
+        return _MockLib(), state
+
+    def test_native_upscaler_ok_execution_and_dtype_modes(self):
+        import qf_capi as qfc  # noqa: PLC0415
+        import qf_engine as qfe  # noqa: PLC0415
+
+        env = _get_comfy_env()
+        norm_mean = torch.tensor(env["minimax_vae"].LATENTS_MEAN, dtype=torch.float32).view(1, -1, 1, 1, 1)
+        norm_std = torch.tensor(env["minimax_vae"].LATENTS_STD, dtype=torch.float32).view(1, -1, 1, 1, 1)
+        c = len(env["minimax_vae"].LATENTS_MEAN)
+        video = torch.randn((1, c, 2, 4, 6), dtype=torch.float16)
+
+        for mode, native_bf16, exp_cfg_dt, exp_qf_dt in (
+            ("auto", True, "fp32", 0),
+            ("fp32", True, "fp32", 0),
+            ("bf16", True, "bf16", 2),
+            ("bf16", False, "fp16", 1),
+            ("fp16", True, "fp16", 1),
+        ):
+            with self.subTest(dtype_mode=mode, native_bf16=native_bf16):
+                lib, st = self._make_mock_lib(qfc, fill_value=0.25)
+                soft_empties = []
+                mm_mod = types.SimpleNamespace(soft_empty_cache=lambda: soft_empties.append(1))
+                torch_proxy = self._make_torch_proxy()
+                with (
+                    mock.patch.dict(os.environ, {"QF_UPSCALER_BACKEND": "auto", "QF_UPSCALER_DTYPE": mode}),
+                    mock.patch.object(qfe, "has_ready_so", return_value=True),
+                    mock.patch.object(qfe, "load_lib", return_value=lib),
+                    mock.patch.object(qfe, "has_native_upscaler_api", return_value=True),
+                    mock.patch.object(qfe, "reclaim_comfy_vram_for_stage", return_value=None),
+                    mock.patch.object(qfe, "device_supports_native_bf16", return_value=native_bf16),
+                ):
+                    out = up_mod._try_native_upscale_video_latent(
+                        video,
+                        8,
+                        12,
+                        "/tmp/upscaler.safetensors",
+                        sharpness=3,
+                        enable_chunking=True,
+                        chunk_frames=2,
+                        dev=types.SimpleNamespace(type="cuda", index=0),
+                        mm_mod=mm_mod,
+                        torch_mod=torch_proxy,
+                    )
+                self.assertIsNotNone(out)
+                self.assertEqual(tuple(out.shape), (1, c, 2, 8, 12))
+                self.assertEqual(out.dtype, torch.float16)
+                expected = (0.25 * norm_std + norm_mean).expand(1, c, 2, 8, 12).to(torch.float16)
+                self.assertTrue(torch.allclose(out, expected, atol=2e-2, rtol=2e-2))
+                self.assertEqual(st["create_configs"][0]["compute_dtype"], exp_cfg_dt)
+                self.assertEqual(st["run_params"][0]["in_dtype"], exp_qf_dt)
+                self.assertEqual(st["run_params"][0]["out_dtype"], exp_qf_dt)
+                self.assertEqual(st["run_params"][0]["sharpness"], 3)
+                self.assertEqual(st["run_params"][0]["chunk_t"], 2)
+                self.assertEqual(st["run_params"][0]["producer_stream"], 0xCAFE)
+                self.assertEqual(len(st["destroyed"]), 1)
+                self.assertEqual(len(soft_empties), 1)
+
+        # Invalid QF_UPSCALER_DTYPE rejected
+        with mock.patch.dict(os.environ, {"QF_UPSCALER_DTYPE": "int8"}):
+            with self.assertRaises(ValueError):
+                up_mod._resolve_upscaler_env_dtype(types.SimpleNamespace(type="cuda", index=0), torch)
+
+    def test_native_upscaler_backend_policies_and_fallback(self):
+        import qf_engine as qfe  # noqa: PLC0415
+
+        _get_comfy_env()
+        x = torch.zeros((1, 48, 2, 4, 6), dtype=torch.float32)
+        cuda_dev = types.SimpleNamespace(type="cuda", index=0)
+        cpu_dev = types.SimpleNamespace(type="cpu", index=None)
+
+        # python mode short-circuits without touching qf_engine
+        with (
+            mock.patch.dict(os.environ, {"QF_UPSCALER_BACKEND": "python"}),
+            mock.patch.object(qfe, "has_ready_so", return_value=True),
+            mock.patch.object(qfe, "load_lib", side_effect=RuntimeError("sentinel")) as mock_load_lib,
+        ):
+            self.assertIsNone(
+                up_mod._try_native_upscale_video_latent(
+                    x,
+                    8,
+                    12,
+                    "/tmp/u.safetensors",
+                    sharpness=1,
+                    enable_chunking=False,
+                    chunk_frames=None,
+                    dev=cuda_dev,
+                    mm_mod=None,
+                    torch_mod=self._make_torch_proxy(),
+                )
+            )
+            mock_load_lib.assert_not_called()
+
+        # auto mode skips gracefully when native engine is not ready
+        with (
+            mock.patch.dict(os.environ, {"QF_UPSCALER_BACKEND": "auto"}),
+            mock.patch.object(qfe, "has_ready_so", return_value=False),
+        ):
+            self.assertIsNone(
+                up_mod._try_native_upscale_video_latent(
+                    x,
+                    8,
+                    12,
+                    "/tmp/u.safetensors",
+                    sharpness=1,
+                    enable_chunking=False,
+                    chunk_frames=None,
+                    dev=cuda_dev,
+                    mm_mod=None,
+                    torch_mod=self._make_torch_proxy(),
+                )
+            )
+
+        # native mode fails closed on CPU device & invalid backend
+        with mock.patch.dict(os.environ, {"QF_UPSCALER_BACKEND": "native"}):
+            with self.assertRaises(RuntimeError):
+                up_mod._try_native_upscale_video_latent(
+                    x,
+                    8,
+                    12,
+                    "/tmp/u.safetensors",
+                    sharpness=1,
+                    enable_chunking=False,
+                    chunk_frames=None,
+                    dev=cpu_dev,
+                    mm_mod=None,
+                    torch_mod=self._make_torch_proxy(),
+                )
+        with mock.patch.dict(os.environ, {"QF_UPSCALER_BACKEND": "vulkan"}):
+            with self.assertRaises(ValueError):
+                up_mod._resolve_upscaler_env_backend()
+
+    def test_native_upscaler_unsupported_auto_vs_native(self):
+        import qf_capi as qfc  # noqa: PLC0415
+        import qf_engine as qfe  # noqa: PLC0415
+
+        env = _get_comfy_env()
+        c = len(env["minimax_vae"].LATENTS_MEAN)
+        video = torch.randn((1, c, 2, 4, 6), dtype=torch.float32)
+
+        for backend, expect_raise in (("auto", False), ("native", True)):
+            lib, st = self._make_mock_lib(qfc, run_status=qfc.QF_ERR_UNSUPPORTED, last_err_msg=b"tile unsupported")
+            soft_empties = []
+            mm_mod = types.SimpleNamespace(soft_empty_cache=lambda: soft_empties.append(1))
+            with (
+                mock.patch.dict(os.environ, {"QF_UPSCALER_BACKEND": backend, "QF_UPSCALER_DTYPE": "fp32"}),
+                mock.patch.object(qfe, "has_ready_so", return_value=True),
+                mock.patch.object(qfe, "load_lib", return_value=lib),
+                mock.patch.object(qfe, "has_native_upscaler_api", return_value=True),
+                mock.patch.object(qfe, "reclaim_comfy_vram_for_stage", return_value=None),
+            ):
+                if expect_raise:
+                    with self.assertRaisesRegex(RuntimeError, "qf_upscaler_run unsupported"):
+                        up_mod._try_native_upscale_video_latent(
+                            video,
+                            8,
+                            12,
+                            "/tmp/u.safetensors",
+                            sharpness=1,
+                            enable_chunking=False,
+                            chunk_frames=None,
+                            dev=types.SimpleNamespace(type="cuda", index=0),
+                            mm_mod=mm_mod,
+                            torch_mod=self._make_torch_proxy(),
+                        )
+                else:
+                    res = up_mod._try_native_upscale_video_latent(
+                        video,
+                        8,
+                        12,
+                        "/tmp/u.safetensors",
+                        sharpness=1,
+                        enable_chunking=False,
+                        chunk_frames=None,
+                        dev=types.SimpleNamespace(type="cuda", index=0),
+                        mm_mod=mm_mod,
+                        torch_mod=self._make_torch_proxy(),
+                    )
+                    self.assertIsNone(res)
+            self.assertEqual(len(st["destroyed"]), 1)
+            self.assertEqual(len(soft_empties), 1)
+
+    def test_native_upscaler_nonfinite_output_rejected(self):
+        import qf_capi as qfc  # noqa: PLC0415
+        import qf_engine as qfe  # noqa: PLC0415
+
+        env = _get_comfy_env()
+        c = len(env["minimax_vae"].LATENTS_MEAN)
+        video = torch.randn((1, c, 2, 4, 6), dtype=torch.float32)
+        lib, st = self._make_mock_lib(qfc, poison_nan=True)
+        soft_empties = []
+        mm_mod = types.SimpleNamespace(soft_empty_cache=lambda: soft_empties.append(1))
+        with (
+            mock.patch.dict(os.environ, {"QF_UPSCALER_BACKEND": "auto", "QF_UPSCALER_DTYPE": "fp32"}),
+            mock.patch.object(qfe, "has_ready_so", return_value=True),
+            mock.patch.object(qfe, "load_lib", return_value=lib),
+            mock.patch.object(qfe, "has_native_upscaler_api", return_value=True),
+            mock.patch.object(qfe, "reclaim_comfy_vram_for_stage", return_value=None),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "non-finite"):
+                up_mod._try_native_upscale_video_latent(
+                    video,
+                    8,
+                    12,
+                    "/tmp/u.safetensors",
+                    sharpness=1,
+                    enable_chunking=False,
+                    chunk_frames=None,
+                    dev=types.SimpleNamespace(type="cuda", index=0),
+                    mm_mod=mm_mod,
+                    torch_mod=self._make_torch_proxy(),
+                )
+        self.assertEqual(len(st["destroyed"]), 1)
+        self.assertEqual(len(soft_empties), 1)
+
+    def test_native_upscaler_run_auth_failure_emits_guidance(self):
+        import qf_capi as qfc  # noqa: PLC0415
+        import qf_engine as qfe  # noqa: PLC0415
+
+        env = _get_comfy_env()
+        c = len(env["minimax_vae"].LATENTS_MEAN)
+        video = torch.randn((1, c, 2, 4, 6), dtype=torch.float32)
+        secret = "qf_" + "0123456789abcdef" * 4
+        msg = (
+            f"[QF_GUIDANCE:INVALID_API_KEY] Rejected token {secret} "
+            "(pricing: https://www.quantfunc.com/#pricing | account: https://www.quantfunc.com/account)"
+        ).encode("utf-8")
+        lib, st = self._make_mock_lib(qfc, run_status=qfc.QF_ERR_AUTH, last_err_msg=msg)
+        emitted = []
+        srv_mod = types.SimpleNamespace(
+            PromptServer=types.SimpleNamespace(
+                instance=types.SimpleNamespace(send_sync=lambda ev, data: emitted.append((ev, data)))
+            )
+        )
+        soft_empties = []
+        mm_mod = types.SimpleNamespace(soft_empty_cache=lambda: soft_empties.append(1))
+        with (
+            mock.patch.dict(os.environ, {"QF_UPSCALER_BACKEND": "auto", "QF_UPSCALER_DTYPE": "fp32"}),
+            mock.patch.dict(sys.modules, {"server": srv_mod}),
+            mock.patch.object(qfe, "has_ready_so", return_value=True),
+            mock.patch.object(qfe, "load_lib", return_value=lib),
+            mock.patch.object(qfe, "has_native_upscaler_api", return_value=True),
+            mock.patch.object(qfe, "reclaim_comfy_vram_for_stage", return_value=None),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                up_mod._try_native_upscale_video_latent(
+                    video,
+                    8,
+                    12,
+                    "/tmp/u.safetensors",
+                    sharpness=1,
+                    enable_chunking=False,
+                    chunk_frames=None,
+                    dev=types.SimpleNamespace(type="cuda", index=0),
+                    mm_mod=mm_mod,
+                    torch_mod=self._make_torch_proxy(),
+                )
+        err = str(ctx.exception)
+        self.assertTrue(err.startswith("[QF_GUIDANCE:INVALID_API_KEY]"), err)
+        self.assertNotIn(secret, err)
+        self.assertEqual(len(emitted), 1)
+        self.assertEqual(emitted[0][0], "quantfunc.auth_guidance")
+        self.assertNotIn(secret, emitted[0][1]["message"])
+        self.assertEqual(len(st["destroyed"]), 1)
+        self.assertEqual(len(soft_empties), 1)
+
+    def test_native_upscaler_parallel_config_propagation(self):
+        import qf_capi as qfc  # noqa: PLC0415
+        import qf_engine as qfe  # noqa: PLC0415
+
+        env = _get_comfy_env()
+        c = len(env["minimax_vae"].LATENTS_MEAN)
+        video = torch.randn((1, c, 2, 4, 6), dtype=torch.float32)
+        seen_devices = []
+        lib, st = self._make_mock_lib(qfc, fill_value=0.1)
+        mm_mod = types.SimpleNamespace(soft_empty_cache=lambda: None)
+        par_cfg = {"devices": [1, 2], "strategy": "auto", "vae_strategy": "auto"}
+        with (
+            mock.patch.dict(os.environ, {"QF_UPSCALER_BACKEND": "auto", "QF_UPSCALER_DTYPE": "fp32"}),
+            mock.patch.object(torch.cuda, "device_count", return_value=4),
+            mock.patch.object(torch.cuda, "get_device_capability", return_value=(8, 9)),
+            mock.patch.object(qfe, "has_ready_so", return_value=True),
+            mock.patch.object(qfe, "load_lib", return_value=lib),
+            mock.patch.object(qfe, "has_native_upscaler_api", return_value=True),
+            mock.patch.object(qfe, "engine_version_tuple", return_value=(0, 0, 28)),
+            mock.patch.object(qfe, "reclaim_comfy_vram_for_stage", return_value=None),
+        ):
+            out = up_mod._try_native_upscale_video_latent(
+                video,
+                8,
+                12,
+                "/tmp/u.safetensors",
+                sharpness=1,
+                enable_chunking=False,
+                chunk_frames=None,
+                dev=types.SimpleNamespace(type="cuda", index=0),
+                mm_mod=mm_mod,
+                torch_mod=self._make_torch_proxy(seen_devices),
+                parallel_config=par_cfg,
+            )
+        self.assertIsNotNone(out)
+        self.assertEqual(st["create_devs"], [1])
+        self.assertEqual(seen_devices, [("cuda", 1)])
+        self.assertEqual(st["create_configs"][0]["parallel"]["devices"], [1, 2])
 
 
 if __name__ == "__main__":

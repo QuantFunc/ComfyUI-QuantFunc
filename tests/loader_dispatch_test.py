@@ -19,7 +19,6 @@ import struct
 import sys
 import tempfile
 import types
-import weakref
 from unittest import mock
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -367,19 +366,20 @@ def main():
               for v in _real.values()))
 
     _sparse_common = ["model_config", "attention_backend", "sparse_attn"]
-    check("LTX, Krea2 & Wan22 node surfaces match Layout 7 spec (caches, no refs_speedup)",
+    _cache_parallel = ["step_cache", "block_cache", "parallel_config"]
+    check("LTX, Krea2 & Wan22 node surfaces match Layout 7 spec (caches + parallel_config, no refs_speedup)",
           all(list(cls.INPUT_TYPES()["required"]) == ["transformer"]
-              and list(cls.INPUT_TYPES()["optional"]) == _sparse_common + ["step_cache", "block_cache", "quality_enhance", "pinned_memory"]
+              and list(cls.INPUT_TYPES()["optional"]) == _sparse_common + _cache_parallel + ["quality_enhance", "pinned_memory"]
               and "refs_speedup" not in cls.INPUT_TYPES()["optional"]
               for cls in (LtxL, KreaL, Wan22L)))
-    check("H3 node surface matches Layout 7 spec (refs_speedup before pinned_memory, default False)",
+    check("H3 node surface matches Layout 7 spec (parallel_config + refs_speedup before pinned_memory, default False)",
           list(H3L.INPUT_TYPES()["required"]) == ["transformer"]
-          and list(H3L.INPUT_TYPES()["optional"]) == _sparse_common + ["step_cache", "block_cache", "quality_enhance", "audio_enhance", "refs_speedup", "pinned_memory"]
+          and list(H3L.INPUT_TYPES()["optional"]) == _sparse_common + _cache_parallel + ["quality_enhance", "audio_enhance", "refs_speedup", "pinned_memory"]
           and H3L.INPUT_TYPES()["optional"]["refs_speedup"][0] == "BOOLEAN"
           and H3L.INPUT_TYPES()["optional"]["refs_speedup"][1]["default"] is False)
-    check("All 9 image ref-capable loaders match Layout 7 spec (caches + refs_speedup before pinned_memory, default False)",
+    check("All 9 image ref-capable loaders match Layout 7 spec (caches + parallel_config + refs_speedup before pinned_memory, default False)",
           all(list(cls.INPUT_TYPES()["required"]) == ["transformer"]
-              and list(cls.INPUT_TYPES()["optional"]) == _sparse_common + ["step_cache", "block_cache", "quality_enhance", "refs_speedup", "pinned_memory"]
+              and list(cls.INPUT_TYPES()["optional"]) == _sparse_common + _cache_parallel + ["quality_enhance", "refs_speedup", "pinned_memory"]
               and cls.INPUT_TYPES()["optional"]["step_cache"][1]["default"] == 0.0
               and cls.INPUT_TYPES()["optional"]["block_cache"][1]["default"] == 0.0
               and cls.INPUT_TYPES()["optional"]["refs_speedup"][0] == "BOOLEAN"
@@ -979,8 +979,8 @@ def main():
     # ── 8) Shipped presets file_hints completeness + H3 latent upscale ──
     real_cfg = os.path.join(_PLUGIN, "configs")
     presets = [d for d in sorted(os.listdir(real_cfg)) if os.path.isfile(os.path.join(real_cfg, d, "qf_native.json"))]
-    check("exactly 13 shipped model presets with valid file_hints",
-          len(presets) == 13 and all(
+    check("exactly 17 shipped model presets with valid file_hints",
+          len(presets) == 17 and {"pssr", "seedvr2", "relayvsr", "flashvsr"} < set(presets) and all(
               isinstance(json.load(open(os.path.join(real_cfg, d, "qf_native.json"), encoding="utf-8")).get("file_hints"), dict)
               for d in presets), f"-> {presets}")
     for d in presets:

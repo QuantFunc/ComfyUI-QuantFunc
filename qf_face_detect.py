@@ -24,6 +24,7 @@ import math
 import os
 import re
 import threading
+from typing import NamedTuple
 
 import numpy as np
 
@@ -37,6 +38,10 @@ except Exception:  # noqa: BLE001
     except Exception:  # noqa: BLE001
         _log = logging.getLogger(__name__)
 
+# InsightFace SCRFD-2.5G code is MIT-licensed, whereas the default pretrained ONNX
+# weights below (2.5g_bnkps.onnx / det_2.5g.onnx in buffalo_m.zip) are strictly
+# Non-Commercial Research Only. Commercial production deployments must obtain
+# appropriate upstream licensing or substitute commercially licensed weights.
 DEFAULT_DETECTOR = "2.5g_bnkps.onnx"
 DEFAULT_DETECTOR_DOWNLOAD_URL = (
     "https://huggingface.co/RuteNL/SCRFD-face-detection-ONNX/resolve/main/2.5g_bnkps.onnx"
@@ -61,12 +66,79 @@ SHOT_CUT_PIXEL_THRESH = 0.18
 SHOT_CUT_HIST_PURE_THRESH = 0.62
 SHOT_CUT_MAD_K = 4.5
 SHOT_CUT_MIN_FRAMES = 6
-KPTS_MIN_EYE_PX = 6.0
-KPTS_MIN_EYE_RATIO = 0.18
+KPTS_MIN_EYE_PX = 2.0
+KPTS_MIN_EYE_RATIO = 0.14
 KPTS_ROLL_SPIKE_DEG = 18.0
 KPTS_ROLL_SMOOTH_WINDOW = 9
 KPTS_MAX_ROLL_DEG = 35.0
 _GPU_PREP_MAX_UPLOAD_BYTES = 96 * 1024 * 1024
+
+
+class _DetectV2Policy(NamedTuple):
+    min_engine_version: tuple
+    min_roll_eye_px: float
+    tiny_no_kpts_area: float
+    tiny_no_kpts_conf: float
+    sahi_trigger_min_dim: int
+    sahi_primary_face_px: float
+    sahi_primary_frame_frac: float
+    sahi_distant_min_px: int
+    sahi_tile_side: int
+    sahi_overlap: float
+    sahi_nms_iou: float
+    sahi_seam_edge_px: float
+    sahi_seam_ios: float
+    sahi_max_tiles_batch: int
+    sahi_min_tiles_batch: int
+    sahi_low_vram_tiles: int
+    sahi_low_vram_bytes: int
+    v2_flag_tracker: int
+    min_track_frames_video: int
+    max_track_frames: int
+    single_frame_conf_floor: float
+    max_scale_ratio: float
+    reach_frame_floor_frac: float
+    rep_area_p90_weight: float
+    small_face_crop_px: float
+    small_face_crop_factor: float
+    default_min_face_px: int
+    max_aspect_ratio: float
+    sahi_max_tile_fill: float
+
+
+def _detect_v2_policy():
+    """Return immutable v0.0.28 face-detection policy constants (avoids bare module constants)."""
+    return _DetectV2Policy(
+        min_engine_version=(0, 0, 28),
+        min_roll_eye_px=6.0,
+        tiny_no_kpts_area=1600.0,
+        tiny_no_kpts_conf=0.42,
+        sahi_trigger_min_dim=960,
+        sahi_primary_face_px=48.0,
+        sahi_primary_frame_frac=0.75,
+        sahi_distant_min_px=12,
+        sahi_tile_side=640,
+        sahi_overlap=0.20,
+        sahi_nms_iou=0.45,
+        sahi_seam_edge_px=4.0,
+        sahi_seam_ios=0.55,
+        sahi_max_tiles_batch=20,
+        sahi_min_tiles_batch=4,
+        sahi_low_vram_tiles=8,
+        sahi_low_vram_bytes=7 * 1024 * 1024 * 1024,
+        v2_flag_tracker=(1 << 1),
+        min_track_frames_video=2,
+        max_track_frames=16,
+        single_frame_conf_floor=0.75,
+        max_scale_ratio=2.2,
+        reach_frame_floor_frac=0.025,
+        rep_area_p90_weight=0.5,
+        small_face_crop_px=48.0,
+        small_face_crop_factor=1.65,
+        default_min_face_px=24,
+        max_aspect_ratio=3.0,
+        sahi_max_tile_fill=0.80,
+    )
 
 _DETECTOR_CACHE = OrderedDict()
 _DETECTOR_CACHE_LOCK = threading.Lock()
@@ -199,6 +271,28 @@ def _require_enhance_lib(lib=None):
             f"(run 'python update.py --engine-only')."
         )
     return lib
+
+
+def _engine_supports_enhance_v2(lib=None):
+    """Return True when the native engine exposes v0.0.28 enhance flags/options."""
+    if lib is None:
+        return False
+    min_ver = _detect_v2_policy().min_engine_version
+    _, qfe = _import_qf_modules()
+    if qfe is not None and callable(getattr(qfe, "engine_version_tuple", None)):
+        try:
+            ver = qfe.engine_version_tuple(lib)
+            if ver is not None:
+                return tuple(int(v) for v in ver[:3]) >= min_ver
+        except Exception:  # noqa: BLE001
+            pass
+    override = getattr(lib, "_qf_engine_version", None)
+    if isinstance(override, (tuple, list)) and len(override) >= 3:
+        try:
+            return tuple(int(v) for v in override[:3]) >= min_ver
+        except (TypeError, ValueError):
+            return False
+    return callable(getattr(lib, "qf_enhance_flow_lock", None))
 
 
 def _last_err_text(lib):
@@ -535,6 +629,16 @@ def _sanitize_five_point_kpts(box, kpts):
     return np.ascontiguousarray(arr, dtype=np.float32)
 
 
+def _kpts_eye_dist(kpts):
+    """Return Euclidean eye-to-eye distance in pixels, or 0.0 when landmarks are missing/invalid."""
+    if kpts is None:
+        return 0.0
+    arr = np.asarray(kpts, dtype=np.float32).reshape(-1)
+    if arr.shape != (10,) or not np.all(np.isfinite(arr[:4])):
+        return 0.0
+    return float(math.hypot(float(arr[2]) - float(arr[0]), float(arr[3]) - float(arr[1])))
+
+
 def _kpts_roll_deg(kpts):
     """Compute signed eye-line roll angle in degrees from 5-point landmarks."""
     return math.degrees(math.atan2(float(kpts[3]) - float(kpts[1]), float(kpts[2]) - float(kpts[0])))
@@ -594,6 +698,7 @@ def _filter_roll_spikes_per_shot(detections, *, max_spike_deg=KPTS_ROLL_SPIKE_DE
         return out
 
     spike_thresh = float(max_spike_deg)
+    min_roll_eye = _detect_v2_policy().min_roll_eye_px
     strip_indices = []
     for fi, frame_idx in enumerate(frame_list):
         prev_cands = [d for _, d in by_frame[frame_list[fi - 1]]] if fi > 0 else None
@@ -603,7 +708,7 @@ def _filter_roll_spikes_per_shot(detections, *, max_spike_deg=KPTS_ROLL_SPIKE_DE
 
         for idx, d in by_frame[frame_idx]:
             kpts = d.get("kpts")
-            if kpts is None:
+            if kpts is None or _kpts_eye_dist(kpts) < min_roll_eye:
                 continue
             roll_d = _kpts_roll_deg(kpts)
             prev_r = _det_match_neighbor_roll(d, prev_cands) if prev_cands is not None else None
@@ -964,6 +1069,7 @@ def _validate_and_pack_dets(boxes, scores, kpts_list, *, frame_index, conf_thres
     v_boxes = boxes[v_idx]
     v_scores = np.clip(scores[v_idx], 0.0, 1.0)
     kept_local = _nms_xyxy(v_boxes, v_scores, iou_thresh=iou_thresh)
+    pol = _detect_v2_policy()
     results = []
     for li in kept_local.tolist():
         gi = int(v_idx[li])
@@ -971,6 +1077,8 @@ def _validate_and_pack_dets(boxes, scores, kpts_list, *, frame_index, conf_thres
         sc = float(v_scores[li])
         bw = float(box[2] - box[0])
         bh = float(box[3] - box[1])
+        if bw <= 0.0 or bh <= 0.0 or max(bw / bh, bh / bw) > pol.max_aspect_ratio:
+            continue
         kpts = None
         if kpts_list is not None:
             raw_k = kpts_list[gi]
@@ -984,8 +1092,12 @@ def _validate_and_pack_dets(boxes, scores, kpts_list, *, frame_index, conf_thres
                     continue
                 kpts = _sanitize_five_point_kpts(box, arr_k)
                 # Tiny detections (< 40x40 px) lacking clear eye-separation / valid 5-pt geometry
-                # require stronger confidence (>= 0.55) to reject distant hair/back-of-head FPs.
-                if kpts is None and (bw * bh) < 1600.0 and sc < max(float(conf_thresh), 0.55):
+                # use relaxed confidence floor 0.42 in v0.0.28 so 12-31px faces survive.
+                if (
+                    kpts is None
+                    and (bw * bh) < pol.tiny_no_kpts_area
+                    and sc < max(float(conf_thresh), pol.tiny_no_kpts_conf)
+                ):
                     continue
         results.append({
             "x0": float(box[0]),
@@ -2049,19 +2161,20 @@ def _lookup_cached_detector(detector_name=None):
     return None, None
 
 
-def try_detect_single_face_crops(
+def try_detect_all_face_crops(
     ref_images_rgb_f32,
     detector_name=None,
     *,
     crop_factor=2.0,
     confidence=0.35,
 ):
-    """Detect and square-crop the largest face in each reference image using ONLY an in-memory cached detector.
+    """Detect and square-crop ALL faces in each reference image using ONLY an in-memory cached detector.
 
     Strictly zero disk reads, zero model loading, and zero network activity:
-    returns None immediately if no matching detector session is already cached in _DETECTOR_CACHE.
-    When cached, returns a list[np.ndarray | None] of length R (each contiguous float32 [side, side, C],
-    preserving RGBA channels if C == 4), or None if no face is found in any reference image.
+    returns None immediately if no matching detector session is already cached in _DETECTOR_CACHE,
+    or if no face is found in any reference image.
+    Returns list[list[dict]] of length R with keys {"crop", "box", "kpts", "confidence"} ordered
+    by descending face area per reference image (preserving RGBA alpha when C == 4).
     """
     kind, cached = _lookup_cached_detector(detector_name=detector_name)
     if kind is None or cached is None:
@@ -2085,7 +2198,7 @@ def try_detect_single_face_crops(
 
     cf = max(1.1, float(crop_factor))
     conf_f = float(confidence)
-    crops = [None] * n_refs
+    crops_per_ref = [[] for _ in range(n_refs)]
     any_found = False
 
     try:
@@ -2104,34 +2217,752 @@ def try_detect_single_face_crops(
                     if xyxy_raw is not None and conf_raw is not None and len(xyxy_raw) > 0:
                         xyxy = xyxy_raw.detach().cpu().numpy().astype(np.float32)
                         confs = conf_raw.detach().cpu().numpy().astype(np.float32).reshape(-1)
-                        dets = _validate_and_pack_dets(xyxy, confs, None, frame_index=0, conf_thresh=conf_f)
+                        kps_obj = getattr(res, "keypoints", None)
+                        kps_xy = None
+                        if kps_obj is not None and getattr(kps_obj, "xy", None) is not None:
+                            raw_xy = kps_obj.xy.detach().cpu().numpy().astype(np.float32)
+                            if (
+                                raw_xy.ndim == 3
+                                and raw_xy.shape[0] == xyxy.shape[0]
+                                and raw_xy.shape[1] >= 5
+                                and raw_xy.shape[2] >= 2
+                            ):
+                                kps_xy = raw_xy[:, :5, :2].reshape(xyxy.shape[0], 10)
+                        dets = _validate_and_pack_dets(xyxy, confs, kps_xy, frame_index=0, conf_thresh=conf_f)
             if not dets:
                 continue
-            best = max(
+            ordered = sorted(
                 dets,
                 key=lambda d: (
                     max(0.0, float(d["x1"]) - float(d["x0"])) * max(0.0, float(d["y1"]) - float(d["y0"])),
                     float(d["confidence"]),
                 ),
+                reverse=True,
             )
-            bw = max(1.0, float(best["x1"]) - float(best["x0"]))
-            bh = max(1.0, float(best["y1"]) - float(best["y0"]))
-            cx = 0.5 * (float(best["x0"]) + float(best["x1"]))
-            cy = 0.5 * (float(best["y0"]) + float(best["y1"]))
-            side = min(max(max(bw, bh) * cf, 16.0), float(min(src_h, src_w)))
-            iside = max(1, min(int(round(side)), src_h, src_w))
-            bx0 = max(0, min(src_w - iside, int(round(cx - 0.5 * iside))))
-            by0 = max(0, min(src_h - iside, int(round(cy - 0.5 * iside))))
-            crops[ridx] = np.ascontiguousarray(
-                src_f32[ridx, by0 : by0 + iside, bx0 : bx0 + iside, :],
-                dtype=np.float32,
-            )
-            any_found = True
+            for det in ordered:
+                bw = max(1.0, float(det["x1"]) - float(det["x0"]))
+                bh = max(1.0, float(det["y1"]) - float(det["y0"]))
+                cx = 0.5 * (float(det["x0"]) + float(det["x1"]))
+                cy = 0.5 * (float(det["y0"]) + float(det["y1"]))
+                side = min(max(max(bw, bh) * cf, 16.0), float(min(src_h, src_w)))
+                iside = max(1, min(int(round(side)), src_h, src_w))
+                bx0 = max(0, min(src_w - iside, int(round(cx - 0.5 * iside))))
+                by0 = max(0, min(src_h - iside, int(round(cy - 0.5 * iside))))
+                kpts = det.get("kpts")
+                crops_per_ref[ridx].append({
+                    "crop": np.ascontiguousarray(
+                        src_f32[ridx, by0 : by0 + iside, bx0 : bx0 + iside, :],
+                        dtype=np.float32,
+                    ),
+                    "box": (float(det["x0"]), float(det["y0"]), float(det["x1"]), float(det["y1"])),
+                    "kpts": np.ascontiguousarray(kpts, dtype=np.float32) if kpts is not None else None,
+                    "confidence": float(det["confidence"]),
+                })
+                any_found = True
     except Exception as exc:  # noqa: BLE001
-        _log.debug("try_detect_single_face_crops fallback: %s", exc)
+        _log.debug("try_detect_all_face_crops fallback: %s", exc)
         return None
 
-    return crops if any_found else None
+    return crops_per_ref if any_found else None
+
+
+def try_detect_single_face_crops(
+    ref_images_rgb_f32,
+    detector_name=None,
+    *,
+    crop_factor=2.0,
+    confidence=0.35,
+):
+    """Detect and square-crop the largest face in each reference image using ONLY an in-memory cached detector.
+
+    Strictly zero disk reads, zero model loading, and zero network activity:
+    returns None immediately if no matching detector session is already cached in _DETECTOR_CACHE.
+    When cached, returns a list[np.ndarray | None] of length R (each contiguous float32 [side, side, C],
+    preserving RGBA channels if C == 4), or None if no face is found in any reference image.
+    """
+    all_crops = try_detect_all_face_crops(
+        ref_images_rgb_f32,
+        detector_name=detector_name,
+        crop_factor=crop_factor,
+        confidence=confidence,
+    )
+    if all_crops is None:
+        return None
+    return [(items[0]["crop"] if items else None) for items in all_crops]
+
+
+# -- On-demand streaming SAHI Pass 2 for distant small faces (zero close-up overhead) --
+
+def _resolve_sahi_mode():
+    raw = os.environ.get("QF_FACE_DETECT_SAHI_MODE", "auto").strip().lower()
+    if raw in ("off", "0", "false", "no", "disabled"):
+        return "off"
+    if raw in ("always", "on", "1", "true", "yes"):
+        return "always"
+    return "auto"
+
+
+def _resolve_min_track_frames(num_frames):
+    if int(num_frames) <= 1:
+        return 1
+    pol = _detect_v2_policy()
+    raw = os.environ.get("QF_FACE_DETECT_MIN_TRACK_FRAMES", "").strip()
+    if raw:
+        try:
+            return max(1, min(pol.max_track_frames, int(raw)))
+        except ValueError:
+            pass
+    return pol.min_track_frames_video
+
+
+def _cuda_total_bytes(torch_mod, device_id):
+    if torch_mod is None:
+        return None
+    try:
+        if hasattr(torch_mod, "cuda") and torch_mod.cuda.is_available():
+            _free_b, total_b = torch_mod.cuda.mem_get_info(int(device_id))
+            return int(total_b)
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _sahi_primary_frames(pass1_dets, pol):
+    return {
+        int(d["frame_index"])
+        for d in pass1_dets
+        if min(float(d["x1"]) - float(d["x0"]), float(d["y1"]) - float(d["y0"])) >= pol.sahi_primary_face_px
+    }
+
+
+def _filter_sahi_sample_indices(pass1_dets, sample_indices, min_face_px, sahi_mode):
+    """In auto mode without explicit low min_face_px, run SAHI only on frames lacking a primary face."""
+    pol = _detect_v2_policy()
+    explicit_low_min_px = int(min_face_px) < pol.default_min_face_px
+    if sahi_mode == "always" or explicit_low_min_px:
+        return list(sample_indices)
+    primary_frames = _sahi_primary_frames(pass1_dets, pol)
+    return [fi for fi in sample_indices if int(fi) not in primary_frames]
+
+
+def _should_enable_distant_recall(pass1_dets, sample_indices, src_w, src_h, min_face_px, sahi_mode):
+    """Evaluate zero-regression distant-recall + SAHI Pass 2 trigger purely from upstream state."""
+    pol = _detect_v2_policy()
+    min_px = int(min_face_px)
+    explicit_low_min_px = min_px < pol.default_min_face_px
+
+    primary_frames = _sahi_primary_frames(pass1_dets, pol)
+    n_samp = max(1, len(sample_indices))
+    has_primary_face = (len(primary_frames) / float(n_samp)) > pol.sahi_primary_frame_frac
+
+    if sahi_mode == "off":
+        return bool(explicit_low_min_px), False, min_px
+
+    sahi_always = (sahi_mode == "always")
+    enable_distant = bool(
+        explicit_low_min_px
+        or sahi_always
+        or (max(int(src_w), int(src_h)) >= pol.sahi_trigger_min_dim and not has_primary_face)
+    )
+    tiles = _build_sahi_tiles(src_w, src_h) if enable_distant else []
+    run_sahi = bool(enable_distant and len(tiles) > 1)
+    eff_min_px = min(min_px, pol.sahi_distant_min_px) if enable_distant else min_px
+    return enable_distant, run_sahi, int(eff_min_px)
+
+
+def _sahi_axis_tile_count(dim):
+    d = int(dim)
+    if d <= 640:
+        return 1
+    if d < 1600:
+        return 2
+    if d < 2800:
+        return 3
+    return 4
+
+
+def _build_sahi_tiles(src_w, src_h, *, overlap=None):
+    """Build 20%-overlap tile windows [(x0, y0, x1, y1)] yielding 768p->2x2, 1080p->3x2, 4K->4x2."""
+    w = int(src_w)
+    h = int(src_h)
+    ov = _detect_v2_policy().sahi_overlap if overlap is None else float(overlap)
+    nx = _sahi_axis_tile_count(w)
+    ny = _sahi_axis_tile_count(h)
+    if nx * ny <= 1:
+        return []
+
+    def _axis_spans(dim, count):
+        if count <= 1:
+            return [(0, dim)]
+        t_len = min(dim, int(math.ceil(float(dim) / (1.0 + (count - 1) * (1.0 - ov)))))
+        t_len = max(1, t_len)
+        max_start = max(0, dim - t_len)
+        spans = []
+        for idx in range(count):
+            start = max_start if idx == count - 1 else int(round(idx * max_start / float(count - 1)))
+            spans.append((start, min(dim, start + t_len)))
+        return spans
+
+    xs = _axis_spans(w, nx)
+    ys = _axis_spans(h, ny)
+    return [(tx0, ty0, tx1, ty1) for (ty0, ty1) in ys for (tx0, tx1) in xs]
+
+
+def _compute_sahi_batch_cap(tile_w, tile_h, in_h, in_w, *, total_vram_bytes=None):
+    """Bound SAHI Pass 2 tile batch strictly <= _GPU_PREP_MAX_UPLOAD_BYTES (96 MiB) and <= 8 on 6 GB VRAM."""
+    pol = _detect_v2_policy()
+    prep_bytes = max(1, int(in_h) * int(in_w) * 3 * 4)
+    raw_bytes = max(1, int(tile_w) * int(tile_h) * 3 * 4)
+    cap_prep = max(1, int(_GPU_PREP_MAX_UPLOAD_BYTES) // prep_bytes)
+    cap_raw = max(1, int(_GPU_PREP_MAX_UPLOAD_BYTES) // raw_bytes)
+    cap = min(
+        pol.sahi_max_tiles_batch,
+        max(pol.sahi_min_tiles_batch, cap_prep) if cap_prep >= pol.sahi_min_tiles_batch else cap_prep,
+    )
+    cap = min(cap, cap_raw)
+    if total_vram_bytes is not None and 0 < int(total_vram_bytes) <= pol.sahi_low_vram_bytes:
+        cap = min(cap, pol.sahi_low_vram_tiles)
+    return max(1, int(cap))
+
+
+def _normalize_resize_single_tile_np(tile_hwc, in_h, in_w, backend, pad_fill):
+    th, tw = int(tile_hwc.shape[0]), int(tile_hwc.shape[1])
+    scale = min(float(in_w) / float(tw), float(in_h) / float(th))
+    new_w = max(1, int(round(tw * scale)))
+    new_h = max(1, int(round(th * scale)))
+    ys = np.linspace(0.0, max(th - 1, 0), new_h, dtype=np.float32)
+    xs = np.linspace(0.0, max(tw - 1, 0), new_w, dtype=np.float32)
+    y0 = np.floor(ys).astype(np.int32)
+    x0 = np.floor(xs).astype(np.int32)
+    y1 = np.minimum(y0 + 1, th - 1)
+    x1 = np.minimum(x0 + 1, tw - 1)
+    wy = (ys - y0)[:, None, None]
+    wx = (xs - x0)[None, :, None]
+    top = (1.0 - wx) * tile_hwc[y0[:, None], x0[None, :]] + wx * tile_hwc[y0[:, None], x1[None, :]]
+    bot = (1.0 - wx) * tile_hwc[y1[:, None], x0[None, :]] + wx * tile_hwc[y1[:, None], x1[None, :]]
+    resized = (1.0 - wy) * top + wy * bot
+    if backend == "onnx_yunet":
+        proc = resized[:, :, ::-1] * 255.0
+    elif backend == "onnx_scrfd":
+        proc = (resized * 255.0 - 127.5) / 128.0
+    else:
+        proc = resized
+    out = np.full((3, in_h, in_w), float(pad_fill), dtype=np.float32)
+    out[:, :new_h, :new_w] = np.transpose(proc, (2, 0, 1))
+    return out, scale
+
+
+def _prepare_sahi_tile_batch_cpu(frames_rgb_f32, tile_specs, *, in_h, in_w, backend):
+    """Slice and normalize a bounded SAHI tile batch into contiguous float32 [B, 3, in_h, in_w]."""
+    cur_b = len(tile_specs)
+    pad_fill = _onnx_pad_fill(backend)
+    is_tensor = hasattr(frames_rgb_f32, "detach") and callable(getattr(frames_rgb_f32, "detach", None))
+    torch_mod = None
+    f_nn = None
+    try:
+        import torch as torch_mod  # noqa: PLC0415
+        import torch.nn.functional as f_nn  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        torch_mod = None
+        f_nn = None
+
+    batch_blob = np.full((cur_b, 3, in_h, in_w), float(pad_fill), dtype=np.float32)
+    scales = []
+    src_t = frames_rgb_f32.detach() if is_tensor else None
+    for bi, (fidx, (tx0, ty0, tx1, ty1)) in enumerate(tile_specs):
+        th = max(1, int(ty1 - ty0))
+        tw = max(1, int(tx1 - tx0))
+        scale = min(float(in_w) / float(tw), float(in_h) / float(th))
+        new_w = max(1, int(round(tw * scale)))
+        new_h = max(1, int(round(th * scale)))
+        scales.append(scale)
+        if torch_mod is not None and f_nn is not None and is_tensor:
+            with torch_mod.no_grad():
+                t_nhwc = src_t[fidx, ty0:ty1, tx0:tx1, :3].unsqueeze(0).to(dtype=torch_mod.float32)
+                if not bool(torch_mod.isfinite(t_nhwc).all().item()):
+                    raise ValueError("QuantFuncFaceDetect: input images contain NaN or Inf values")
+                t_nchw = t_nhwc.permute(0, 3, 1, 2)
+                if new_h != th or new_w != tw:
+                    t_res = f_nn.interpolate(t_nchw, size=(new_h, new_w), mode="bilinear", align_corners=False)
+                else:
+                    t_res = t_nchw
+                if backend == "onnx_yunet":
+                    t_res = t_res[:, [2, 1, 0], :, :] * 255.0
+                elif backend == "onnx_scrfd":
+                    t_res = (t_res * 255.0 - 127.5) / 128.0
+                batch_blob[bi, :, :new_h, :new_w] = t_res[0].to(device="cpu", dtype=torch_mod.float32).numpy()
+        else:
+            raw_tile = (
+                src_t[fidx, ty0:ty1, tx0:tx1, :3].to("cpu").numpy()
+                if is_tensor
+                else frames_rgb_f32[fidx, ty0:ty1, tx0:tx1, :3]
+            )
+            tile_np = np.asarray(raw_tile, dtype=np.float32)
+            if not np.all(np.isfinite(tile_np)):
+                raise ValueError("QuantFuncFaceDetect: input images contain NaN or Inf values")
+            tile_blob, _ = _normalize_resize_single_tile_np(tile_np, in_h, in_w, backend, pad_fill)
+            batch_blob[bi] = tile_blob
+    return np.ascontiguousarray(batch_blob, dtype=np.float32), scales
+
+
+def _process_sahi_tile_group_gpu(
+    t_nchw,
+    g_indices,
+    *,
+    th,
+    tw,
+    new_h,
+    new_w,
+    backend,
+    gpu_blob,
+    all_finite,
+    dev,
+    torch_mod,
+    f_nn,
+):
+    """Finite-check, batch-interpolate, normalize, and scatter a uniform-size SAHI tile group."""
+    all_finite = all_finite & torch_mod.isfinite(t_nchw).all()
+    if new_h != th or new_w != tw:
+        t_res = f_nn.interpolate(t_nchw, size=(new_h, new_w), mode="bilinear", align_corners=False)
+    else:
+        t_res = t_nchw
+    if backend == "onnx_yunet":
+        t_res = t_res[:, [2, 1, 0], :, :] * 255.0
+    elif backend == "onnx_scrfd":
+        t_res = (t_res * 255.0 - 127.5) / 128.0
+    if len(g_indices) == 1:
+        bi = g_indices[0]
+        gpu_blob[bi : bi + 1, :, :new_h, :new_w] = t_res
+    elif g_indices == list(range(g_indices[0], g_indices[0] + len(g_indices))):
+        lo = g_indices[0]
+        gpu_blob[lo : lo + len(g_indices), :, :new_h, :new_w] = t_res
+    else:
+        idx_out = torch_mod.as_tensor(g_indices, dtype=torch_mod.long, device=dev)
+        gpu_blob[idx_out, :, :new_h, :new_w] = t_res
+    del t_res
+    return all_finite
+
+
+def _prepare_sahi_tile_batch_gpu(
+    frames_rgb_f32,
+    tile_specs,
+    *,
+    in_h,
+    in_w,
+    backend,
+    device_id=0,
+    device=None,
+    torch_mod=None,
+):
+    """Slice and normalize a bounded SAHI tile batch on GPU (<= 96 MiB upload & blob)."""
+    if torch_mod is None:
+        import torch as torch_mod  # noqa: PLC0415
+    import torch.nn.functional as f_nn  # noqa: PLC0415
+
+    cur_b = len(tile_specs)
+    pad_fill = _onnx_pad_fill(backend)
+    is_tensor = hasattr(frames_rgb_f32, "detach") and callable(getattr(frames_rgb_f32, "detach", None))
+    dev = torch_mod.device(device) if device is not None else torch_mod.device(f"cuda:{int(device_id)}")
+    if cur_b == 0:
+        return torch_mod.empty((0, 3, in_h, in_w), dtype=torch_mod.float32, device=dev), []
+
+    scales = []
+    meta = []
+    for bi, (fidx, (tx0, ty0, tx1, ty1)) in enumerate(tile_specs):
+        fi = int(fidx)
+        x0, y0, x1, y1 = int(tx0), int(ty0), int(tx1), int(ty1)
+        th = max(1, y1 - y0)
+        tw = max(1, x1 - x0)
+        scale = min(float(in_w) / float(tw), float(in_h) / float(th))
+        new_w = max(1, int(round(tw * scale)))
+        new_h = max(1, int(round(th * scale)))
+        scales.append(scale)
+        meta.append((bi, fi, x0, y0, x1, y1, th, tw, new_h, new_w))
+
+    src_h, src_w = int(frames_rgb_f32.shape[1]), int(frames_rgb_f32.shape[2])
+    frame_bytes = max(1, src_h * src_w * 3 * 4)
+    sub_f = int(_GPU_PREP_MAX_UPLOAD_BYTES) // frame_bytes
+
+    with torch_mod.no_grad():
+        gpu_blob = torch_mod.full((cur_b, 3, in_h, in_w), float(pad_fill), dtype=torch_mod.float32, device=dev)
+        all_finite = torch_mod.ones((), dtype=torch_mod.bool, device=dev)
+        src_t = frames_rgb_f32.detach() if is_tensor else None
+
+        if is_tensor and src_t.device == dev:
+            groups = {}
+            for item in meta:
+                groups.setdefault((item[6], item[7], item[8], item[9]), []).append(item)
+            for (th, tw, new_h, new_w), items in groups.items():
+                t_nhwc = torch_mod.stack(
+                    [src_t[it[1], it[3] : it[5], it[2] : it[4], :3] for it in items],
+                    dim=0,
+                ).to(dtype=torch_mod.float32)
+                t_nchw = t_nhwc.permute(0, 3, 1, 2)
+                all_finite = _process_sahi_tile_group_gpu(
+                    t_nchw,
+                    [it[0] for it in items],
+                    th=th,
+                    tw=tw,
+                    new_h=new_h,
+                    new_w=new_w,
+                    backend=backend,
+                    gpu_blob=gpu_blob,
+                    all_finite=all_finite,
+                    dev=dev,
+                    torch_mod=torch_mod,
+                    f_nn=f_nn,
+                )
+                del t_nhwc, t_nchw
+        elif sub_f >= 1:
+            unique_fidxs = list(dict.fromkeys(it[1] for it in meta))
+            for s0 in range(0, len(unique_fidxs), sub_f):
+                u_chunk = unique_fidxs[s0 : s0 + sub_f]
+                u_pos = {fi: pos for pos, fi in enumerate(u_chunk)}
+                if is_tensor:
+                    idx_t = torch_mod.as_tensor(u_chunk, dtype=torch_mod.long, device=src_t.device)
+                    u_nhwc = src_t.index_select(0, idx_t)[..., :3].to(
+                        device=dev, dtype=torch_mod.float32, non_blocking=True
+                    )
+                else:
+                    if len(u_chunk) == 1:
+                        fi0 = u_chunk[0]
+                        u_raw = frames_rgb_f32[fi0 : fi0 + 1, ..., :3]
+                    else:
+                        u_raw = frames_rgb_f32[u_chunk, ..., :3]
+                    u_nhwc = torch_mod.from_numpy(_writable_contiguous_f32(u_raw)).to(device=dev, non_blocking=True)
+                u_nchw = u_nhwc.permute(0, 3, 1, 2)
+                del u_nhwc
+                groups = {}
+                for item in meta:
+                    if item[1] in u_pos:
+                        groups.setdefault((item[6], item[7], item[8], item[9]), []).append(item)
+                for (th, tw, new_h, new_w), items in groups.items():
+                    t_nchw = torch_mod.stack(
+                        [u_nchw[u_pos[it[1]], :, it[3] : it[5], it[2] : it[4]] for it in items],
+                        dim=0,
+                    )
+                    all_finite = _process_sahi_tile_group_gpu(
+                        t_nchw,
+                        [it[0] for it in items],
+                        th=th,
+                        tw=tw,
+                        new_h=new_h,
+                        new_w=new_w,
+                        backend=backend,
+                        gpu_blob=gpu_blob,
+                        all_finite=all_finite,
+                        dev=dev,
+                        torch_mod=torch_mod,
+                        f_nn=f_nn,
+                    )
+                    del t_nchw
+                del u_nchw
+        else:
+            groups = {}
+            for item in meta:
+                groups.setdefault((item[6], item[7], item[8], item[9]), []).append(item)
+            for (th, tw, new_h, new_w), items in groups.items():
+                tile_bytes = max(1, th * tw * 3 * 4)
+                sub_t = max(1, int(_GPU_PREP_MAX_UPLOAD_BYTES) // tile_bytes)
+                for t0 in range(0, len(items), sub_t):
+                    sub_items = items[t0 : t0 + sub_t]
+                    if is_tensor:
+                        t_nhwc = torch_mod.stack(
+                            [src_t[it[1], it[3] : it[5], it[2] : it[4], :3] for it in sub_items],
+                            dim=0,
+                        ).to(device=dev, dtype=torch_mod.float32, non_blocking=True)
+                    else:
+                        np_tiles = np.stack(
+                            [frames_rgb_f32[it[1], it[3] : it[5], it[2] : it[4], :3] for it in sub_items],
+                            axis=0,
+                        )
+                        t_nhwc = torch_mod.from_numpy(_writable_contiguous_f32(np_tiles)).to(
+                            device=dev, non_blocking=True
+                        )
+                    t_nchw = t_nhwc.permute(0, 3, 1, 2)
+                    del t_nhwc
+                    all_finite = _process_sahi_tile_group_gpu(
+                        t_nchw,
+                        [it[0] for it in sub_items],
+                        th=th,
+                        tw=tw,
+                        new_h=new_h,
+                        new_w=new_w,
+                        backend=backend,
+                        gpu_blob=gpu_blob,
+                        all_finite=all_finite,
+                        dev=dev,
+                        torch_mod=torch_mod,
+                        f_nn=f_nn,
+                    )
+                    del t_nchw
+
+        if not bool(all_finite.item()):
+            del gpu_blob
+            raise ValueError("QuantFuncFaceDetect: input images contain NaN or Inf values")
+    return gpu_blob, scales
+
+
+def _run_sahi_pass2(entry, frames_rgb_f32, sample_indices, confidence):
+    """Run streaming <= 96 MiB overlapping SAHI Pass 2 over sampled frames and return (dets, any_kpts)."""
+    if not sample_indices or entry.get("kind") == "cv2_yunet":
+        return [], False
+    src_h, src_w = int(frames_rgb_f32.shape[1]), int(frames_rgb_f32.shape[2])
+    tiles = _build_sahi_tiles(src_w, src_h)
+    if len(tiles) <= 1:
+        return [], False
+
+    sess = entry["session"]
+    input_name = entry["input_name"]
+    input_shape = entry["input_shape"]
+    backend = entry["backend"]
+    tile_w = max(1, int(tiles[0][2] - tiles[0][0]))
+    tile_h = max(1, int(tiles[0][3] - tiles[0][1]))
+    in_h, in_w = _resolve_onnx_input_hw(input_shape, tile_h, tile_w, backend)
+
+    using_cuda = bool(entry.get("using_cuda", False))
+    cuda_dev_id = int(entry.get("cuda_device_id", 0))
+    output_names = entry.get("output_names")
+    if not output_names and callable(getattr(sess, "get_outputs", None)):
+        try:
+            output_names = [o.name for o in sess.get_outputs()]
+        except Exception:  # noqa: BLE001
+            output_names = None
+
+    torch_mod = None
+    if using_cuda:
+        try:
+            import torch as torch_mod  # noqa: PLC0415
+        except Exception:  # noqa: BLE001
+            torch_mod = None
+
+    can_use_gpu_iob, _free_vram = _can_use_gpu_iobinding(entry, sess, output_names, torch_mod)
+    total_vram = _cuda_total_bytes(torch_mod, cuda_dev_id) if can_use_gpu_iob else None
+    batch_cap = _compute_sahi_batch_cap(tile_w, tile_h, in_h, in_w, total_vram_bytes=total_vram)
+    can_batch = _onnx_supports_dynamic_batch(input_shape) and (entry.get("dynamic_batch_ok") is not False)
+    eff_cap = batch_cap if can_batch else 1
+
+    # Lazy streaming iterator over (frame_idx, tile_box) — never materializes full-video tile arrays.
+    def _tile_spec_iter():
+        for fidx in sample_indices:
+            fi = int(fidx)
+            for tbox in tiles:
+                yield (fi, tbox)
+
+    sahi_dets = []
+    any_kpts = False
+    it = _tile_spec_iter()
+    while True:
+        chunk_specs = []
+        for _ in range(eff_cap):
+            try:
+                chunk_specs.append(next(it))
+            except StopIteration:
+                break
+        if not chunk_specs:
+            break
+
+        cur_b = len(chunk_specs)
+        per_item_outs = None
+        scales = None
+
+        if can_use_gpu_iob:
+            gpu_blob = None
+            try:
+                gpu_blob, scales = _prepare_sahi_tile_batch_gpu(
+                    frames_rgb_f32,
+                    chunk_specs,
+                    in_h=in_h,
+                    in_w=in_w,
+                    backend=backend,
+                    device_id=cuda_dev_id,
+                    torch_mod=torch_mod,
+                )
+                if torch_mod is not None and getattr(gpu_blob, "is_cuda", False):
+                    if hasattr(torch_mod, "cuda") and hasattr(torch_mod.cuda, "current_stream"):
+                        torch_mod.cuda.current_stream(cuda_dev_id).synchronize()
+                if cur_b > 1 and can_batch:
+                    try:
+                        raw_outs = _run_ort_session_iobinding(
+                            sess,
+                            input_name,
+                            output_names,
+                            gpu_blob,
+                            cuda_dev_id=cuda_dev_id,
+                            torch_mod=torch_mod,
+                            pre_synced=True,
+                        )
+                        per_item_outs = _split_batched_onnx_outputs(raw_outs, cur_b, backend, input_hw=(in_h, in_w))
+                    except Exception:  # noqa: BLE001
+                        per_item_outs = None
+                if per_item_outs is None:
+                    per_item_outs = []
+                    for bi in range(cur_b):
+                        per_item_outs.append(
+                            _run_ort_session_iobinding(
+                                sess,
+                                input_name,
+                                output_names,
+                                gpu_blob[bi : bi + 1],
+                                cuda_dev_id=cuda_dev_id,
+                                torch_mod=torch_mod,
+                                pre_synced=True,
+                            )
+                        )
+                    if cur_b > 1 and can_batch:
+                        entry["dynamic_batch_ok"] = False
+                        can_batch = False
+                        eff_cap = 1
+            except ValueError:
+                raise
+            except Exception:  # noqa: BLE001
+                per_item_outs = None
+                can_use_gpu_iob = False
+            finally:
+                gpu_blob = None
+
+        if per_item_outs is None:
+            batch_blob, scales = _prepare_sahi_tile_batch_cpu(
+                frames_rgb_f32,
+                chunk_specs,
+                in_h=in_h,
+                in_w=in_w,
+                backend=backend,
+            )
+            try:
+                if cur_b > 1 and can_batch:
+                    try:
+                        raw_outs = sess.run(None, {input_name: batch_blob})
+                        per_item_outs = _split_batched_onnx_outputs(raw_outs, cur_b, backend, input_hw=(in_h, in_w))
+                    except Exception:  # noqa: BLE001
+                        per_item_outs = None
+                    if per_item_outs is None:
+                        entry["dynamic_batch_ok"] = False
+                        can_batch = False
+                        eff_cap = 1
+                        per_item_outs = [
+                            sess.run(None, {input_name: batch_blob[bi : bi + 1]}) for bi in range(cur_b)
+                        ]
+                else:
+                    per_item_outs = [
+                        sess.run(None, {input_name: batch_blob[bi : bi + 1]}) for bi in range(cur_b)
+                    ]
+            finally:
+                batch_blob = None
+
+        pol = _detect_v2_policy()
+        for bi, (fidx, tbox) in enumerate(chunk_specs):
+            tx0, ty0, tx1, ty1 = tbox
+            tw = max(1.0, float(tx1 - tx0))
+            th = max(1.0, float(ty1 - ty0))
+            is_subtile = (tw < float(src_w) - 0.5) or (th < float(src_h) - 0.5)
+            parsed = _decode_onnx_single_frame(
+                per_item_outs[bi],
+                backend=backend,
+                input_hw=(in_h, in_w),
+                scale=scales[bi],
+                frame_index=fidx,
+                confidence=confidence,
+            )
+            for item in parsed:
+                bw = float(item["x1"]) - float(item["x0"])
+                bh = float(item["y1"]) - float(item["y0"])
+                if is_subtile and (bw >= pol.sahi_max_tile_fill * tw or bh >= pol.sahi_max_tile_fill * th):
+                    continue
+                translated = dict(item)
+                translated["x0"] = float(item["x0"]) + float(tx0)
+                translated["y0"] = float(item["y0"]) + float(ty0)
+                translated["x1"] = float(item["x1"]) + float(tx0)
+                translated["y1"] = float(item["y1"]) + float(ty0)
+                if item.get("kpts") is not None:
+                    k_arr = np.asarray(item["kpts"], dtype=np.float32).copy()
+                    k_arr[0::2] += float(tx0)
+                    k_arr[1::2] += float(ty0)
+                    translated["kpts"] = k_arr
+                    any_kpts = True
+                translated["_tile_box"] = tbox
+                sahi_dets.append(translated)
+
+    return sahi_dets, any_kpts
+
+
+def _suppress_sahi_internal_seams(frame_dets, frame_w, frame_h):
+    """Suppress partial face fragments cut by internal SAHI tile seams when covered by a full box (IoS >= 0.55)."""
+    if len(frame_dets) <= 1:
+        return frame_dets
+    pol = _detect_v2_policy()
+    edge_px = pol.sahi_seam_edge_px
+    ios_thresh = pol.sahi_seam_ios
+    w_f = float(frame_w)
+    h_f = float(frame_h)
+
+    def _near_internal_seam(d):
+        tbox = d.get("_tile_box")
+        if tbox is None:
+            return False
+        tx0, ty0, tx1, ty1 = (float(v) for v in tbox)
+        return (
+            (tx0 > 0.0 and abs(float(d["x0"]) - tx0) < edge_px)
+            or (ty0 > 0.0 and abs(float(d["y0"]) - ty0) < edge_px)
+            or (tx1 < w_f and abs(float(d["x1"]) - tx1) < edge_px)
+            or (ty1 < h_f and abs(float(d["y1"]) - ty1) < edge_px)
+        )
+
+    keep = []
+    for idx, d in enumerate(frame_dets):
+        if not _near_internal_seam(d):
+            keep.append(d)
+            continue
+        x0, y0, x1, y1 = float(d["x0"]), float(d["y0"]), float(d["x1"]), float(d["y1"])
+        area_d = max(1e-6, (x1 - x0) * (y1 - y0))
+        suppressed = False
+        for oidx, other in enumerate(frame_dets):
+            if oidx == idx:
+                continue
+            ox0, oy0, ox1, oy1 = float(other["x0"]), float(other["y0"]), float(other["x1"]), float(other["y1"])
+            area_o = max(0.0, (ox1 - ox0) * (oy1 - oy0))
+            if area_o <= area_d * 1.02:
+                continue
+            iw = max(0.0, min(x1, ox1) - max(x0, ox0))
+            ih = max(0.0, min(y1, oy1) - max(y0, oy0))
+            if (iw * ih) / area_d >= ios_thresh:
+                suppressed = True
+                break
+        if not suppressed:
+            keep.append(d)
+    return keep
+
+
+def _merge_pass1_and_sahi_dets(pass1_dets, sahi_dets, frame_w, frame_h):
+    """Merge Pass 1 global detections with SAHI Pass 2 detections via internal seam suppression + NMS."""
+    if not sahi_dets:
+        return pass1_dets, any(d.get("kpts") is not None for d in pass1_dets)
+    pol = _detect_v2_policy()
+    by_frame = {}
+    for d in pass1_dets:
+        by_frame.setdefault(int(d["frame_index"]), []).append(dict(d))
+    for d in sahi_dets:
+        by_frame.setdefault(int(d["frame_index"]), []).append(dict(d))
+
+    merged = []
+    any_kpts = False
+    for fidx in sorted(by_frame.keys()):
+        f_dets = _suppress_sahi_internal_seams(by_frame[fidx], frame_w, frame_h)
+        if not f_dets:
+            continue
+        boxes = np.asarray(
+            [[d["x0"], d["y0"], d["x1"], d["y1"]] for d in f_dets],
+            dtype=np.float32,
+        )
+        scores = np.asarray([float(d["confidence"]) for d in f_dets], dtype=np.float32)
+        keep_idx = _nms_xyxy(boxes, scores, iou_thresh=pol.sahi_nms_iou)
+        for ki in keep_idx.tolist():
+            item = dict(f_dets[int(ki)])
+            item.pop("_tile_box", None)
+            if item.get("kpts") is not None:
+                any_kpts = True
+            merged.append(item)
+    return merged, any_kpts
 
 
 # -- Native planning invocation --
@@ -2182,13 +3013,25 @@ def _images_to_rgb_f32(images):
     return rgb
 
 
-def _encode_plan_options_json(options_json):
-    """Normalize planning options_json into UTF-8 bytes with default roll-smoothing guardrails."""
+def _encode_plan_options_json(options_json, *, enable_v2=False, num_frames=1):
+    """Normalize planning options_json into UTF-8 bytes with default roll-smoothing and v0.0.28 guardrails."""
     if options_json is None:
         payload = {
             "smooth_roll_window": int(KPTS_ROLL_SMOOTH_WINDOW),
             "max_roll_deg": float(KPTS_MAX_ROLL_DEG),
         }
+        if enable_v2:
+            pol = _detect_v2_policy()
+            payload.update({
+                "min_track_frames": int(_resolve_min_track_frames(num_frames)),
+                "single_frame_conf_floor": float(pol.single_frame_conf_floor),
+                "max_scale_ratio": float(pol.max_scale_ratio),
+                "reach_frame_floor_frac": float(pol.reach_frame_floor_frac),
+                "min_roll_eye_px": float(pol.min_roll_eye_px),
+                "rep_area_p90_weight": float(pol.rep_area_p90_weight),
+                "small_face_crop_px": float(pol.small_face_crop_px),
+                "small_face_crop_factor": float(pol.small_face_crop_factor),
+            })
         return json.dumps(payload, separators=(",", ":")).encode("utf-8")
     if isinstance(options_json, dict):
         return json.dumps(options_json, separators=(",", ":")).encode("utf-8")
@@ -2199,6 +3042,67 @@ def _encode_plan_options_json(options_json):
     raise ValueError(
         f"QuantFuncFaceDetect: options_json must be dict/str/bytes/None, got {type(options_json).__name__}"
     )
+
+
+def _attach_kpts_and_small_roll_gate(detections, out_crop_boxes, out_frame_weights, out_roll_angles, k, n_frames):
+    """Gate tiny-face roll alignment (eye_dist < 6.0) and build aligned crop-normalized kpts_norm [K, N, 10]."""
+    if k <= 0 or not detections:
+        return None
+    by_frame = {}
+    for d in detections:
+        if d.get("kpts") is not None:
+            by_frame.setdefault(int(d["frame_index"]), []).append(d)
+    if not by_frame:
+        return None
+    det_frames = sorted(by_frame.keys())
+    min_roll_eye = _detect_v2_policy().min_roll_eye_px
+    kpts_norm = np.full((k, n_frames, 10), np.nan, dtype=np.float32)
+    any_valid = False
+
+    for ti in range(k):
+        for f in range(n_frames):
+            if float(out_frame_weights[ti, f]) <= 1e-4:
+                continue
+            bx, by, bw, bh = (float(v) for v in out_crop_boxes[ti, f])
+            if bw <= 1e-3 or bh <= 1e-3:
+                continue
+            cx = bx + 0.5 * bw
+            cy = by + 0.5 * bh
+            cand_frames = [f] if f in by_frame else sorted(det_frames, key=lambda df: abs(df - f))[:2]
+            best_det = None
+            best_d2 = None
+            for df in cand_frames:
+                for d in by_frame.get(df, ()):
+                    dcx = 0.5 * (float(d["x0"]) + float(d["x1"]))
+                    dcy = 0.5 * (float(d["y0"]) + float(d["y1"]))
+                    if not (bx <= dcx <= bx + bw and by <= dcy <= by + bh):
+                        continue
+                    d2 = (dcx - cx) ** 2 + (dcy - cy) ** 2
+                    if best_d2 is None or d2 < best_d2:
+                        best_d2 = d2
+                        best_det = d
+                if best_det is not None:
+                    break
+            if best_det is None:
+                continue
+            dk = np.asarray(best_det["kpts"], dtype=np.float32).reshape(-1)
+            if dk.shape != (10,) or not np.all(np.isfinite(dk)):
+                continue
+            if _kpts_eye_dist(dk) < min_roll_eye and out_roll_angles is not None:
+                out_roll_angles[ti, f] = 0.0
+            roll_rad = float(out_roll_angles[ti, f]) if out_roll_angles is not None else 0.0
+            cos_r = math.cos(roll_rad)
+            sin_r = math.sin(roll_rad)
+            for p_idx in range(5):
+                dx = float(dk[2 * p_idx]) - cx
+                dy = float(dk[2 * p_idx + 1]) - cy
+                du = dx * cos_r + dy * sin_r
+                dv = -dx * sin_r + dy * cos_r
+                kpts_norm[ti, f, 2 * p_idx] = 0.5 + du / bw
+                kpts_norm[ti, f, 2 * p_idx + 1] = 0.5 + dv / bh
+            any_valid = True
+
+    return np.ascontiguousarray(kpts_norm, dtype=np.float32) if any_valid else None
 
 
 def plan_region_tracks_native(
@@ -2263,7 +3167,9 @@ def plan_region_tracks_native(
     out_track_areas = np.zeros((max_k,), dtype=np.float32)
     out_num_tracks = ctypes.c_int32(0)
 
-    opts_bytes = _encode_plan_options_json(options_json)
+    supports_v2 = _engine_supports_enhance_v2(native)
+    opts_bytes = _encode_plan_options_json(options_json, enable_v2=supports_v2, num_frames=n_frames)
+    v2_flags = _detect_v2_policy().v2_flag_tracker if supports_v2 else 0
 
     params = params_cls()
     ctypes.memset(ctypes.byref(params), 0, ctypes.sizeof(params))
@@ -2281,7 +3187,7 @@ def plan_region_tracks_native(
     params.smooth_pos_window = 0 if n_frames == 1 else 5
     params.smooth_size_window = 0 if n_frames == 1 else 7
     params.smooth_weight_window = 0 if n_frames == 1 else 5
-    params.flags = flag_align_roll if align_face else 0
+    params.flags = (flag_align_roll if align_face else 0) | v2_flags
     params.options_json = opts_bytes
 
     f_ptr = ctypes.POINTER(ctypes.c_float)
@@ -2316,6 +3222,15 @@ def plan_region_tracks_native(
     # Keep det_arr and opts_bytes alive across C call above.
     _ = (det_arr, opts_bytes)
 
+    roll_slice = (
+        np.ascontiguousarray(out_roll_angles[:k], dtype=np.float32)
+        if out_roll_angles is not None
+        else None
+    )
+    kpts_norm = _attach_kpts_and_small_roll_gate(
+        detections, out_crop_boxes, out_frame_weights, roll_slice, k, n_frames
+    )
+
     return {
         "schema_version": 1,
         "kind": "face",
@@ -2325,11 +3240,8 @@ def plan_region_tracks_native(
         "crop_boxes": np.ascontiguousarray(out_crop_boxes[:k], dtype=np.float32),
         "region_rects_norm": np.ascontiguousarray(out_region_rects[:k], dtype=np.float32),
         "frame_weights": np.ascontiguousarray(out_frame_weights[:k], dtype=np.float32),
-        "roll_angles": (
-            np.ascontiguousarray(out_roll_angles[:k], dtype=np.float32)
-            if out_roll_angles is not None
-            else None
-        ),
+        "roll_angles": roll_slice,
+        "kpts_norm": kpts_norm,
         "track_areas": [float(v) for v in out_track_areas[:k].tolist()],
         "meta": {
             "detector": str(detector_name),
@@ -2469,6 +3381,7 @@ def plan_region_tracks_by_shots(
             "region_rects_norm": seg_plan["region_rects_norm"],
             "frame_weights": seg_plan["frame_weights"],
             "roll_angles": seg_plan["roll_angles"],
+            "kpts_norm": seg_plan.get("kpts_norm"),
             "track_areas": seg_plan["track_areas"],
         })
 
@@ -2533,6 +3446,9 @@ class QuantFuncFaceDetect:
                             f"{DEFAULT_DETECTOR_DOWNLOAD_URL} (fallback: det_2.5g.onnx in "
                             f"{DEFAULT_DETECTOR_FALLBACK_URL}) and save to "
                             f"ComfyUI/models/facedetection/{DEFAULT_DETECTOR}. "
+                            f"InsightFace code is MIT; default SCRFD-2.5G pretrained ONNX weights "
+                            f"are strictly Non-Commercial Research Only (obtain upstream licensing "
+                            f"or substitute commercially licensed weights for commercial production). "
                             f"Also supports scrfd_2.5g*.onnx, YuNet, YOLO-face ONNX, and legacy local .pt files."
                         ),
                     },
@@ -2616,6 +3532,15 @@ class QuantFuncFaceDetect:
                         ),
                     },
                 ),
+                "parallel_config": (
+                    "QF_PARALLEL_CONFIG",
+                    {
+                        "tooltip": (
+                            "Optional QuantFuncMultiGPUConfig for multi-GPU architecture validation "
+                            "(zero overhead when disconnected or world==1)."
+                        ),
+                    },
+                ),
             },
         }
 
@@ -2627,7 +3552,9 @@ class QuantFuncFaceDetect:
         f"Detects faces across images or video frames using a local ONNX (recommended) or legacy PT "
         f"detector and plans area-prioritized, temporally smoothed region tracks for QuantFuncRegionRefine. "
         f"Download {DEFAULT_DETECTOR} from {DEFAULT_DETECTOR_DOWNLOAD_URL} and place it in "
-        f"ComfyUI/models/facedetection/."
+        f"ComfyUI/models/facedetection/. Note: InsightFace default pretrained weights "
+        f"({DEFAULT_DETECTOR} / det_2.5g.onnx) are strictly Non-Commercial Research Only; "
+        f"commercial production requires upstream licensing or commercially licensed detector weights."
     )
 
     def detect(
@@ -2642,6 +3569,7 @@ class QuantFuncFaceDetect:
         min_face_px=24,
         max_face_ratio=1.0,
         shot_cut_detect=True,
+        parallel_config=None,
     ):
         max_faces_i = _validate_numeric_arg(max_faces, "max_faces", 1, 16, as_int=True)
         stride_i = _validate_numeric_arg(detect_stride, "detect_stride", 1, 16, as_int=True)
@@ -2652,8 +3580,24 @@ class QuantFuncFaceDetect:
         align_b = bool(align_face)
         shot_cut_b = bool(shot_cut_detect)
 
+        norm_parallel = None
+        _qf_mg = None
+        if parallel_config is not None:
+            try:
+                from . import qf_multigpu as _qf_mg  # noqa: PLC0415
+            except ImportError:
+                import qf_multigpu as _qf_mg  # noqa: PLC0415
+            norm_parallel = _qf_mg.normalize_parallel_config(parallel_config)
+
         # Fail closed on missing native enhancement API before running detection work.
         native = _require_enhance_lib()
+        if norm_parallel is not None and _qf_mg is not None and len(norm_parallel.get("devices", ())) > 1:
+            _, qfe = _import_qf_modules()
+            if qfe is not None and callable(getattr(qfe, "engine_version_tuple", None)):
+                eng_ver = qfe.engine_version_tuple(native)
+                if eng_ver is not None:
+                    _qf_mg.assert_multigpu_engine_version(eng_ver)
+
         real_path, ext = resolve_detector_path(detector)
         rgb = _validate_images_view(images)
         n_frames, src_h, src_w, _ = (int(d) for d in rgb.shape)
@@ -2670,18 +3614,35 @@ class QuantFuncFaceDetect:
             }
         )
 
+        sahi_mode = _resolve_sahi_mode()
         active_provider = None
+        sahi_ran = False
+        eff_min_px = min_px_i
         if ext == ".onnx":
             entry = _load_onnx_detector(real_path)
             backend_name = entry["backend"]
             active_provider = entry.get("active_provider")
             try:
                 dets, any_kpts = _run_onnx_on_frames(entry, rgb, sample_indices, conf_f)
+                _enable_dist, run_sahi, eff_min_px = _should_enable_distant_recall(
+                    dets, sample_indices, src_w, src_h, min_px_i, sahi_mode
+                )
+                if run_sahi and entry.get("kind") != "cv2_yunet":
+                    sahi_indices = _filter_sahi_sample_indices(dets, sample_indices, min_px_i, sahi_mode)
+                    if sahi_indices:
+                        sahi_dets, sahi_kpts = _run_sahi_pass2(entry, rgb, sahi_indices, conf_f)
+                        sahi_ran = True
+                        if sahi_dets:
+                            dets, merged_kpts = _merge_pass1_and_sahi_dets(dets, sahi_dets, src_w, src_h)
+                            any_kpts = bool(any_kpts or sahi_kpts or merged_kpts)
             finally:
                 _soft_empty_comfy_cache()
         else:
             backend_name = "ultralytics_pt"
             dets, any_kpts = _run_ultralytics_pt_on_frames(real_path, rgb, sample_indices, conf_f)
+            _enable_dist, _run_sahi, eff_min_px = _should_enable_distant_recall(
+                dets, sample_indices, src_w, src_h, min_px_i, sahi_mode
+            )
 
         track = plan_region_tracks_by_shots(
             detections=dets,
@@ -2691,7 +3652,7 @@ class QuantFuncFaceDetect:
             frame_height=src_h,
             max_faces=max_faces_i,
             crop_factor=crop_f,
-            min_face_px=min_px_i,
+            min_face_px=eff_min_px,
             max_face_ratio=max_ratio_f,
             confidence=conf_f,
             align_face=align_b,
@@ -2701,6 +3662,14 @@ class QuantFuncFaceDetect:
             has_kpts=any_kpts,
             lib=native,
         )
-        if active_provider and isinstance(track.get("meta"), dict):
-            track["meta"]["provider"] = str(active_provider)
+        if isinstance(track.get("meta"), dict):
+            if active_provider:
+                track["meta"]["provider"] = str(active_provider)
+            track["meta"]["sahi_pass2"] = "executed" if sahi_ran else "skipped"
+            track["meta"]["eff_min_face_px"] = int(eff_min_px)
+            if norm_parallel is not None and norm_parallel.get("devices"):
+                track["meta"]["parallel"] = {
+                    "devices": list(norm_parallel["devices"]),
+                    "strategy": str(norm_parallel.get("strategy", "auto")),
+                }
         return (track,)

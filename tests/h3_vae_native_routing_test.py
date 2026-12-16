@@ -1077,12 +1077,46 @@ class TestNativeRoutingAndFallback(unittest.TestCase):
         self.assertEqual(len(lib37_leak.created_configs), 1)
         self.assertEqual(lib37_leak.handles, {})
 
+    def test_auto_backend_qf_err_auth_fails_closed_no_python_fallback(self):
+        """QF_ERR_AUTH under backend='auto' (require_native=False) must fail closed without Python fallback."""
+        lib_auth = _MockEngineLibrary(self.qfe, include_oom_cb=True, include_vae=True, create_rc=self.qfe.QF_ERR_AUTH)
+        lib_auth.last_error_text = (
+            "[QF_GUIDANCE:SUBSCRIPTION_REQUIRED] Subscription required "
+            "(pricing: https://www.quantfunc.com/#pricing | account: https://www.quantfunc.com/account)"
+        )
+        self.qfe._bind(lib_auth)
+        ckpt_vit2d = self.tmp_dir / "img_vit2d_auth_fc.safetensors"
+        h3_vae_test._write_synthetic_h3_vae(
+            ckpt_vit2d, arch="vit2d", vae_ratio_t=1, num_layers=2, post_quant_conv_ndim=4, include_mask_token=True, include_encoder=False
+        )
+        with (
+            mock.patch.object(self.qfe, "has_ready_so", return_value=True),
+            mock.patch.object(self.qfe, "load_lib", return_value=lib_auth),
+            mock.patch.object(
+                self.qfh3,
+                "_build_python_vae_model",
+                side_effect=AssertionError("QF_ERR_AUTH must never fall back to Python VAE"),
+            ),
+            mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "auto"}),
+        ):
+            with self.assertRaises(RuntimeError) as ctx_eager:
+                self.qfh3.load_h3_vae_model(ckpt_vit2d, device=torch.device("cuda", 0), dtype="bf16", lazy=False)
+            self.assertTrue(str(ctx_eager.exception).startswith("[QF_GUIDANCE:SUBSCRIPTION_REQUIRED]"), ctx_eager.exception)
+
+            m_lazy, _, _, _ = self.qfh3.load_h3_vae_model(ckpt_vit2d, device=torch.device("cuda", 0), dtype="bf16", lazy=True)
+            with self.assertRaises(RuntimeError) as ctx_lazy:
+                m_lazy.decode(torch.zeros((1, 24, 1, 2, 2)))
+            self.assertTrue(str(ctx_lazy.exception).startswith("[QF_GUIDANCE:SUBSCRIPTION_REQUIRED]"), ctx_lazy.exception)
+            m_lazy._qf.destroy()
+
     def test_single_dropdown_quantfunc_h3_vae_auto_routes_all_four_archs_natively(self):
         """Official-style single-widget QuantFuncH3VAE routes all four video and image VAE arch variants via auto."""
         cls = self.env["plugin"].NODE_CLASS_MAPPINGS["QuantFuncH3VAE"]
         it = cls.INPUT_TYPES()
-        self.assertEqual(list(it.keys()), ["required"])
+        self.assertEqual(set(it.keys()), {"required", "optional"})
         self.assertEqual(list(it["required"].keys()), ["vae_name"])
+        self.assertEqual(list(it["optional"].keys()), ["parallel_config"])
+        self.assertEqual(it["optional"]["parallel_config"][0], "QF_PARALLEL_CONFIG")
         self.assertEqual(cls.RETURN_TYPES, ("VAE",))
         self.assertEqual(cls.RETURN_NAMES, ("VAE",))
 

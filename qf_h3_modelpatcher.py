@@ -21,35 +21,40 @@ _AUDIO_ENHANCE_DEPRECATION_WARNED = False
 _H3_PAYLOAD_COND_CACHE = {}
 
 
-def _validate_audio_cond_noise_aug(val):
-    """Validate minimax_audio_cond_noise_aug as a finite scalar float in [0.0, 1.0]."""
+def _validate_cond_noise_aug(val, key_name="minimax_audio_cond_noise_aug"):
+    """Validate conditioning noise aug key as a finite scalar float in [0.0, 1.0]."""
     if isinstance(val, bool):
         raise RuntimeError(
-            f"qf_native H3: minimax_audio_cond_noise_aug must be a finite scalar in [0.0, 1.0], got bool {val!r}")
+            f"qf_native H3: {key_name} must be a finite scalar in [0.0, 1.0], got bool {val!r}")
     if torch.is_tensor(val):
         if val.dtype == torch.bool or val.ndim != 0 or val.numel() != 1:
             raise RuntimeError(
-                f"qf_native H3: minimax_audio_cond_noise_aug tensor must be a 0-D non-bool scalar, "
+                f"qf_native H3: {key_name} tensor must be a 0-D non-bool scalar, "
                 f"got dtype={val.dtype} shape={tuple(val.shape)}")
         try:
             fval = float(val.item())
         except Exception as exc:  # noqa: BLE001
             raise RuntimeError(
-                f"qf_native H3: minimax_audio_cond_noise_aug tensor unreadable: {exc}") from exc
+                f"qf_native H3: {key_name} tensor unreadable: {exc}") from exc
     elif isinstance(val, (int, float)):
         try:
             fval = float(val)
         except OverflowError as exc:
             raise RuntimeError(
-                f"qf_native H3: minimax_audio_cond_noise_aug out of float range: {val!r}") from exc
+                f"qf_native H3: {key_name} out of float range: {val!r}") from exc
     else:
         raise RuntimeError(
-            f"qf_native H3: minimax_audio_cond_noise_aug must be a finite scalar in [0.0, 1.0], "
+            f"qf_native H3: {key_name} must be a finite scalar in [0.0, 1.0], "
             f"got {type(val).__name__}")
     if not math.isfinite(fval) or fval < 0.0 or fval > 1.0:
         raise RuntimeError(
-            f"qf_native H3: minimax_audio_cond_noise_aug must be finite and in [0.0, 1.0], got {fval!r}")
+            f"qf_native H3: {key_name} must be finite and in [0.0, 1.0], got {fval!r}")
     return fval
+
+
+def _validate_audio_cond_noise_aug(val):
+    """Validate minimax_audio_cond_noise_aug as a finite scalar float in [0.0, 1.0]."""
+    return _validate_cond_noise_aug(val, "minimax_audio_cond_noise_aug")
 
 
 def _payload_has_audio_refs(payload):
@@ -156,7 +161,6 @@ class QFH3Model(qfmp.QFAVSessionModel, comfy.model_base.MiniMaxH3):
     _ENGINE_IGNORED_COND_KEYS = (
         "denoise_mask", "concat_mask", "noise_concat",
         "concat_latent_image", "cross_attn_controlnet",
-        "minimax_visual_cond_noise_aug",
     )
 
     def _reset_run_cond_state(self):
@@ -166,6 +170,7 @@ class QFH3Model(qfmp.QFAVSessionModel, comfy.model_base.MiniMaxH3):
         self._frozen_av_visual_sig = None
         self._frozen_av_full_sig = None
         self._run_audio_cond_noise_aug = None
+        self._run_video_cond_noise_aug = None
         self._run_seen_audio_split = False
         self._session_audio_ref_gating = False
 
@@ -265,6 +270,16 @@ class QFH3Model(qfmp.QFAVSessionModel, comfy.model_base.MiniMaxH3):
                         f"({prev_aug!r} vs {aug!r}) - audio_cond_noise_aug binds session-wide.")
                 self._run_audio_cond_noise_aug = aug
                 payload["audio_cond_noise_aug"] = aug
+            raw_vis_aug = kwargs.get("minimax_visual_cond_noise_aug")
+            if raw_vis_aug is not None:
+                vis_aug = _validate_cond_noise_aug(raw_vis_aug, "minimax_visual_cond_noise_aug")
+                prev_vis_aug = getattr(self, "_run_video_cond_noise_aug", None)
+                if prev_vis_aug is not None and prev_vis_aug != vis_aug:
+                    raise RuntimeError(
+                        f"qf_native H3: minimax_visual_cond_noise_aug differs across cond branches "
+                        f"({prev_vis_aug!r} vs {vis_aug!r}) - video_cond_noise_aug binds session-wide.")
+                self._run_video_cond_noise_aug = vis_aug
+                payload["video_cond_noise_aug"] = vis_aug
             self._reject_ignored_conds(kwargs, "H3")
             has_aud = _payload_has_audio_refs(payload)
             vis_sig, full_sig = _payload_sigs(payload)
@@ -342,6 +357,18 @@ class QFH3Model(qfmp.QFAVSessionModel, comfy.model_base.MiniMaxH3):
         if raw_aug is None and isinstance(av_payload, dict):
             raw_aug = av_payload.get("audio_cond_noise_aug")
         aug = _validate_audio_cond_noise_aug(raw_aug) if raw_aug is not None else None
+        raw_vis_aug = getattr(self, "_run_video_cond_noise_aug", None)
+        if raw_vis_aug is None:
+            raw_vis_aug = pl.get("video_cond_noise_aug")
+        if raw_vis_aug is None and isinstance(av_payload, dict):
+            raw_vis_aug = av_payload.get("video_cond_noise_aug")
+        vis_aug = (
+            _validate_cond_noise_aug(raw_vis_aug, "minimax_visual_cond_noise_aug")
+            if raw_vis_aug is not None else None
+        )
+        raw_freeze_audio = pl.get("freeze_clean_audio")
+        if raw_freeze_audio is None and isinstance(av_payload, dict):
+            raw_freeze_audio = av_payload.get("freeze_clean_audio")
         if aug is not None and aug != 1.0 and not supports_track6:
             raise RuntimeError(
                 f"qf_native H3: minimax_audio_cond_noise_aug={aug!r} (!= 1.0) is not supported by this "
@@ -362,6 +389,10 @@ class QFH3Model(qfmp.QFAVSessionModel, comfy.model_base.MiniMaxH3):
             opts["audio_ref_step_gating"] = True
         if aug is not None and aug != 1.0:
             opts["audio_cond_noise_aug"] = aug
+        if vis_aug is not None and vis_aug != 1.0:
+            opts["video_cond_noise_aug"] = vis_aug
+        if bool(raw_freeze_audio):
+            opts["freeze_clean_audio"] = True
         self._session_audio_ref_gating = bool(supports_track6)
         self._bound_av_has_audio = _payload_has_audio_refs(pl)
         self._bound_av_visual_sig, self._bound_av_full_sig = _payload_sigs(pl)
@@ -520,6 +551,50 @@ class QFH3Model(qfmp.QFAVSessionModel, comfy.model_base.MiniMaxH3):
             sig_vals = self._extract_sigma_values(sigma, sig_all)
         out_video = torch.empty_like(x_video)
         out_audio = torch.empty_like(x_audio)
+        min_ctx_seq = getattr(self, "_min_ctx_seq", None)
+        ctx_len_sym = min_ctx_seq is None or int(min_ctx_seq) == int(vemb.shape[1])
+        am = transformer_options.get("attention_mask") if isinstance(transformer_options, dict) else None
+        if am is None:
+            am = kwargs.get("attention_mask")
+        am_sym = not (
+            torch.is_tensor(am) and am.ndim >= 1 and int(am.shape[0]) == batch and batch == 2
+            and not bool(torch.equal(am[0], am[1]))
+        )
+        can_b2 = getattr(self, "_can_cfg_parallel_b2", lambda *_a, **_kw: False)(
+            batch,
+            sig_vals,
+            symmetric=(
+                int(vemb.shape[0]) == batch
+                and not getattr(self, "_run_seen_audio_split", False)
+                and ctx_len_sym
+                and am_sym
+            ),
+        )
+        if can_b2:
+            self._out_video = self._ensure_scratch("_out_video", (2, ntok, pch), torch.float32, dev)
+            self._out_audio = self._ensure_scratch("_out_audio", (2, n_rows, ca), torch.float32, dev)
+            vid_tok = torch.cat(
+                [patchify_video(x_video[i:i + 1]).to(torch.float32).reshape(1, ntok, pch) for i in range(2)],
+                dim=0,
+            ).contiguous()
+            xi_audio = torch.stack(
+                [pack_audio(x_audio[i:i + 1].float()) for i in range(2)],
+                dim=0,
+            ).contiguous()
+            vi = vemb[0:2].contiguous()
+            cuid = cuuids[0] if (cuuids is not None and len(cuuids) > 0) else None
+            ctx_key = self._ctx_key_assigner.key(cuid)
+            self._execute_av_group_step(
+                vid_in=vid_tok, vid_dims=(2, ntok, pch), vid_out=self._out_video,
+                aud_in=xi_audio, aud_dims=(2, n_rows, ca), aud_out=self._out_audio,
+                vi=vi, sig_i=sig_vals[0], step_index=step_index, ctx_key=ctx_key,
+                audio_scale=audio_scale, ref_active=ref_active, group_i=0,
+            )
+            for i in range(2):
+                out_video[i:i + 1] = unpatchify_video(
+                    self._out_video[i].reshape(ntok, pch), tt, th, tw, cv, patch_size=_H3_PATCH).to(out_video.dtype)
+                out_audio[i:i + 1] = unpack_audio(self._out_audio[i], ch=ka).to(out_audio.dtype)
+            return out_video, out_audio
         for i in range(batch):
             vid_tok = patchify_video(x_video[i:i + 1]).to(torch.float32).contiguous().reshape(1, ntok, pch)
             xi_audio = pack_audio(x_audio[i:i + 1].float()).unsqueeze(0).contiguous()

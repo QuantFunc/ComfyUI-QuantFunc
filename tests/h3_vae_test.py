@@ -10,7 +10,6 @@ Run:
 
 import ast
 import builtins
-from contextlib import contextmanager
 import importlib.util
 import json
 import math
@@ -1896,9 +1895,10 @@ class TestComfyCompliance(unittest.TestCase):
         self.assertEqual(cls.RETURN_NAMES, ("VAE",))
         self.assertEqual(cls.CATEGORY, "model/loaders")
         it = cls.INPUT_TYPES()
-        self.assertEqual(list(it.keys()), ["required"])
+        self.assertEqual(list(it.keys()), ["required", "optional"])
         self.assertEqual(list(it["required"].keys()), ["vae_name"])
-        self.assertNotIn("optional", it)
+        self.assertEqual(list(it["optional"].keys()), ["parallel_config"])
+        self.assertEqual(it["optional"]["parallel_config"][0], "QF_PARALLEL_CONFIG")
         self.assertNotIn("hidden", it)
         all_keys = set(it.get("required", {})) | set(it.get("optional", {})) | set(it.get("hidden", {}))
         self.assertNotIn("api_key", all_keys)

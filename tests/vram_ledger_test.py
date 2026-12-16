@@ -17,8 +17,6 @@ Every branch, BOTH directions, against fake engine handles (no GPU, no comfy mod
 
 Run:  python tests/vram_ledger_test.py   (needs comfy importable — the ComfyUI env; SKIPs (77) without it)
 """
-import ast
-import copy
 import inspect
 import io
 import os
@@ -112,7 +110,8 @@ def _patcher(model):
     return Patcher(model, model.device, model.device)
 
 
-m = _Model(); m._qf = _engine(need_mb=12000)
+m = _Model()
+m._qf = _engine(need_mb=12000)
 side = m._qf_comfy_side_bytes(SHAPE, COND)
 check(side > 64 * MB, "comfy-side bytes are geometry-proportional (> the 64 MB floor for this shape)")
 
@@ -131,18 +130,23 @@ check(log3 == "" and r3 > 0, "arm1: at the production level (warning) the ledger
 
 # ---- arm 1b: a PACKED AV latent [B,1,N] (H3 / LTX-AV) is unpacked to the VIDEO stream's engine geometry ------------
 PACKED = [2, 1, 24 * 31 * 48 * 50 + 32 * 2 * 207]          # comfy.utils.pack_latents(video, audio) → [B,1,N]
-m = _Model(); m._qf = _engine(need_mb=12000); m.latent_shapes = [(1, 24, 31, 48, 50), (1, 32, 2, 207)]
+m = _Model()
+m._qf = _engine(need_mb=12000)
+m.latent_shapes = [(1, 24, 31, 48, 50), (1, 32, 2, 207)]
 _quiet(m.memory_required, PACKED, cond_shapes=COND)
 check(m._qf.vram_need_bytes.asked == [[2, 24, 31, 48, 50]],
       "arm1b: packed [B,1,N] + comfy latent_shapes → engine asked with [B] + video stream dims")
-m = _Model(); m._qf = _engine(need_mb=12000); m.latent_shapes = [(1, 24, 31, 48, 51), (1, 32, 2, 207)]  # stale/other geometry
+m = _Model()
+m._qf = _engine(need_mb=12000)
+m.latent_shapes = [(1, 24, 31, 48, 51), (1, 32, 2, 207)]  # stale/other geometry
 try:
     _quiet(m.memory_required, PACKED, cond_shapes=COND)
 except RuntimeError:
     check(m._qf.vram_need_bytes.asked == [], "arm1b: stale geometry refuses before native query")
 else:
     check(False, "arm1b: stale packed geometry was accepted")
-m = _Model(); m._qf = _engine(need_mb=12000)                                                  # first run: unset
+m = _Model()
+m._qf = _engine(need_mb=12000)                                                  # first run: unset
 try:
     _quiet(m.memory_required, PACKED, cond_shapes=COND)
 except RuntimeError:
@@ -151,7 +155,8 @@ else:
     check(False, "arm1b: missing packed geometry was accepted")
 
 # ---- arm 2: engine UNKNOWN -----------------------------------------------------------------------------------
-m = _Model(); m._qf = _engine(need_mb=0)
+m = _Model()
+m._qf = _engine(need_mb=0)
 r, log = _quiet(m.memory_required, SHAPE, cond_shapes=COND)
 check(r == side and "nothing measured yet" in log, "arm2: engine 0 → comfy-side only, logged as covered-or-unmeasured")
 
@@ -161,23 +166,28 @@ check(r == side and "nothing measured yet" in log, "arm2: engine 0 → comfy-sid
 #  prepare_resource/Prepared cache path.)
 real = _engine(need_mb=9000)
 proxy = SimpleNamespace(vram_need_bytes=lambda s: 0, ensure_if_cached=lambda: real, current_session=None)
-m = _Model(); m._qf = proxy
+m = _Model()
+m._qf = proxy
 r, _ = _quiet(m.memory_required, SHAPE, cond_shapes=COND)
 check(r == side + 9000 * MB and real.vram_need_bytes.asked == [SHAPE], "arm4a: cache HIT → the REAL handle's need is used")
 created = []
 proxy = SimpleNamespace(vram_need_bytes=lambda s: 0, ensure_if_cached=lambda: None,
                         ensure=lambda: created.append(1), current_session=None,
                         cold_vram_need_bytes=lambda: qfmp.qfe.ColdNeed(None, None))   # an engine without the entry
-m = _Model(); m._qf = proxy
+m = _Model()
+m._qf = proxy
 r, log = _quiet(m.memory_required, SHAPE, cond_shapes=COND)
 check(r == FLOOR_MB * MB and created == [] and "cold: no pipeline yet" in log and f"{FLOOR_MB} MB is the floor" in log
       and _TorchBase.asked[-1:] == [SHAPE],
       "arm4b: cache MISS → comfy's own estimate is the floor (#716), ensure() NOT called (no create ahead of eviction)")
-m = _Model(); m._qf = proxy; m._floor_mb = 1
+m = _Model()
+m._qf = proxy
+m._floor_mb = 1
 r, _ = _quiet(m.memory_required, SHAPE, cond_shapes=COND)
 check(r == side, "arm4b: a cold floor below the comfy-side bytes never lowers them (max)")
 proxy.cold_vram_need_bytes = lambda: qfmp.qfe.ColdNeed(None, "unknown (engine status 5: resource busy)")
-m = _Model(); m._qf = proxy
+m = _Model()
+m._qf = proxy
 r, log = _quiet(m.memory_required, SHAPE, cond_shapes=COND)
 check(r == FLOOR_MB * MB and "the engine's need is unknown (engine status 5: resource busy)" in log
       and f"{FLOOR_MB} MB is the floor" in log,
@@ -200,7 +210,8 @@ check(lz.vram_need_bytes(SHAPE) == 7 * MB and calls == [1],
       "arm4d: hot retained handle → native need is used without another create")
 
 # ---- arm 5: engine raises → host sees failure, not a zero estimate ---------------------------------------------
-m = _Model(); m._qf = _engine(raise_need=True)
+m = _Model()
+m._qf = _engine(raise_need=True)
 try:
     _quiet(m.memory_required, SHAPE, cond_shapes=COND)
 except RuntimeError as error:
@@ -250,7 +261,8 @@ _h3 = _families.get("qf_h3_modelpatcher")
 if _h3 is not None:
     H3 = _h3.QFH3Model
     h = H3.__new__(H3)                    # memory_required reads only mixin attrs — no comfy ctor needed
-    h._qf = _engine(need_mb=12000); h.latent_shapes = [(1, 24, 31, 48, 50), (1, 32, 2, 207)]
+    h._qf = _engine(need_mb=12000)
+    h.latent_shapes = [(1, 24, 31, 48, 50), (1, 32, 2, 207)]
     side_p = h._qf_comfy_side_bytes(PACKED, COND)
     r, _ = _quiet(h.memory_required, PACKED, cond_shapes=COND)
     check(r == side_p + 12000 * MB and h._qf.vram_need_bytes.asked == [[2, 24, 31, 48, 50]],

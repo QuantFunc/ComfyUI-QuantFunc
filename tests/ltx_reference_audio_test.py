@@ -7,6 +7,7 @@ import itertools
 import json
 import math
 import operator
+import os
 from pathlib import Path
 import types
 import unittest
@@ -20,8 +21,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def production_namespace(source=None, engine_source=None, shared_source=None, capi_source=None):
     ns = dict(torch=torch, ctypes=ctypes, math=math, json=json, operator=operator, itertools=itertools,
-              ContextVar=ContextVar, weakref=weakref, NamedTuple=NamedTuple,
-              time=types.SimpleNamespace(sleep=lambda _: None))
+              os=os, ContextVar=ContextVar, weakref=weakref, NamedTuple=NamedTuple,
+              time=types.SimpleNamespace(sleep=lambda _: None, monotonic=lambda: 0.0))
     capi_text = capi_source if capi_source is not None else (ROOT / "qf_capi.py").read_text(encoding="utf-8")
     capi_tree = ast.parse(capi_text)
     capi_body = [n for n in capi_tree.body if getattr(n, "name", None) in {
