@@ -114,6 +114,8 @@ def audit_manifests_and_workflows(root: Path) -> list[str]:
             errors.append("publish-registry.yml missing Comfy-Org/publish-node-action")
         if "REGISTRY_ACCESS_TOKEN" not in wf_text:
             errors.append("publish-registry.yml missing REGISTRY_ACCESS_TOKEN")
+        if "steps.registry_token.outputs.configured == 'true'" not in wf_text:
+            errors.append("publish-registry.yml missing optional REGISTRY_ACCESS_TOKEN presence guard")
     return errors
 
 
@@ -161,6 +163,7 @@ class RegistryComplianceAuditTests(unittest.TestCase):
             self.assertTrue(any("eval()" in e for e in ast_errs), ast_errs)
             self.assertTrue(any("pip install" in e for e in ast_errs), ast_errs)
             self.assertTrue(any("api.github.com" in e for e in mf_errs), mf_errs)
+            self.assertTrue(any("presence guard" in e for e in mf_errs), mf_errs)
 
 
 if __name__ == "__main__":
