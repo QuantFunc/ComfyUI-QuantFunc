@@ -2206,8 +2206,13 @@ def device_supports_native_bf16(device=None, lib=None):
     return bool(sm is not None and int(sm) >= _MIN_NATIVE_BF16_SM)
 
 
-def _assert_allowed_ip(ip, *, allow_private_mirror=False):
+_TUN_FAKE_IP_V4 = ipaddress.IPv4Network("198.18.0.0/15")
+
+
+def _assert_allowed_ip(ip, *, allow_private_mirror=False, allow_tun_fake_ip=False):
     """Enforce IP-level Anti-SSRF with mapped/tunnelled IPv4 unpacking and unconditional IMDS block."""
+    if allow_tun_fake_ip and isinstance(ip, ipaddress.IPv4Address) and ip in _TUN_FAKE_IP_V4:
+        return
     alibaba_imds = ipaddress.ip_address("100.100.100.200")
     aws_v6_imds = ipaddress.ip_address("fd00:ec2::254")
     candidates = [ip]
@@ -2321,7 +2326,11 @@ def _resolve_and_validate_host_ips(host, port, *, allow_private_mirror=False):
         raw_ip = str(sockaddr[0]).split("%", 1)[0]
         try:
             addr = ipaddress.ip_address(raw_ip)
-            _assert_allowed_ip(addr, allow_private_mirror=allow_private_mirror)
+            _assert_allowed_ip(
+                addr,
+                allow_private_mirror=allow_private_mirror,
+                allow_tun_fake_ip=(ip_obj is None),
+            )
         except ValueError as exc:
             raise RuntimeError(f"DNS resolved {clean_host!r} to blocked IP {raw_ip}: {exc}") from exc
     return infos

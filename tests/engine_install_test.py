@@ -3953,15 +3953,86 @@ def main():
         finally:
             urllib.request.build_opener = orig_bo
         proxy_bypass_ok = any(isinstance(h, urllib.request.ProxyHandler) and h.proxies == {} for h in seen_handlers)
+        # (e) RFC 2544 TUN Fake-IP (198.18.0.0/15, e.g. Clash/Mihomo/sing-box):
+        # allowed ONLY when resolved via DNS for a validated public hostname (both direct TUN and HTTPS_PROXY),
+        # while IP literal https://198.18.0.192/... and IPv6-mapped ::ffff:198.18.0.192 remain fail-closed rejected.
+        fake_tun_attempts, fake_tun_sni = [], []
+        _sock.getaddrinfo = lambda h, p, type=0: [(_sock.AF_INET, _sock.SOCK_STREAM, 6, "", ("198.18.0.192", p))]
+
+        class _FakeTunSock:
+            def __init__(self, fam, stype, proto=0):
+                pass
+            def settimeout(self, t):
+                pass
+            def setsockopt(self, *a):
+                pass
+            def connect(self, sa):
+                fake_tun_attempts.append(sa[0])
+            def close(self):
+                pass
+
+        _sock.socket = lambda fam, stype, proto=0: _FakeTunSock(fam, stype, proto)
+        conn_tun = qfe._SafeHTTPSConnection("releases.quantfunc.com", 443, allow_private_mirror=False)
+        conn_tun._context = types.SimpleNamespace(
+            wrap_socket=lambda s, server_hostname=None: (fake_tun_sni.append(server_hostname), s)[1]
+        )
+        conn_tun.connect()
+        proxy_conns.clear()
+        proxy_sni.clear()
+        conn_tun_px = qfe._SafeHTTPSConnection("127.0.0.1", 7891, allow_private_mirror=False)
+        conn_tun_px.set_tunnel("releases.quantfunc.com", 443)
+        conn_tun_px._context = types.SimpleNamespace(
+            wrap_socket=lambda s, server_hostname=None: (proxy_sni.append(server_hostname), s)[1]
+        )
+        conn_tun_px.connect()
+        fake_ip_literal_blocked = False
+        try:
+            qfe.validate_https_url("https://198.18.0.192/engine/latest_manifest.json", allow_private_mirror=False)
+        except ValueError:
+            fake_ip_literal_blocked = True
+        fake_ip_default_blocked = False
+        try:
+            qfe._assert_allowed_ip(qfe.ipaddress.ip_address("198.18.0.192"), allow_private_mirror=False)
+        except ValueError:
+            fake_ip_default_blocked = True
+        fake_ip_v6mapped_blocked = False
+        _sock.getaddrinfo = lambda h, p, type=0: [
+            (_sock.AF_INET6, _sock.SOCK_STREAM, 6, "", ("::ffff:198.18.0.192", p, 0, 0))
+        ]
+        try:
+            qfe._resolve_and_validate_host_ips("releases.quantfunc.com", 443, allow_private_mirror=False)
+        except RuntimeError:
+            fake_ip_v6mapped_blocked = True
+        fake_ip_mut_blocked = False
+        _sock.getaddrinfo = lambda h, p, type=0: [(_sock.AF_INET, _sock.SOCK_STREAM, 6, "", ("198.18.0.192", p))]
+        _orig_tun_net = qfe._TUN_FAKE_IP_V4
+        try:
+            qfe._TUN_FAKE_IP_V4 = qfe.ipaddress.IPv4Network("0.0.0.0/32")
+            try:
+                qfe._resolve_and_validate_host_ips("releases.quantfunc.com", 443, allow_private_mirror=False)
+            except RuntimeError:
+                fake_ip_mut_blocked = True
+        finally:
+            qfe._TUN_FAKE_IP_V4 = _orig_tun_net
+        tun_fake_ip_ok = (
+            fake_tun_attempts == ["198.18.0.192"]
+            and fake_tun_sni == ["releases.quantfunc.com"]
+            and proxy_conns == [("127.0.0.1", "releases.quantfunc.com")]
+            and proxy_sni == ["releases.quantfunc.com"]
+            and fake_ip_literal_blocked
+            and fake_ip_default_blocked
+            and fake_ip_v6mapped_blocked
+            and fake_ip_mut_blocked
+        )
     finally:
         _sock.getaddrinfo = orig_getaddrinfo
         _sock.socket = orig_socket
         qfe.http.client.HTTPConnection.connect = orig_http_connect
 
-    check("C12 IP+DNS Anti-SSRF, dual-stack IPv6->IPv4 fallback, HTTPS_PROXY tunnel & private mirror ProxyHandler({})",
+    check("C12 IP+DNS Anti-SSRF, dual-stack IPv6->IPv4 fallback, HTTPS_PROXY tunnel, RFC2544 TUN Fake-IP & private mirror",
           not ssrf_missed and priv_ok and dns_bad_ok and dualstack_ok
-          and proxy_pub_ok and proxy_blocked_ok and proxy_bypass_ok,
-          (ssrf_missed, priv_ok, dns_bad_ok, dualstack_ok, proxy_pub_ok, proxy_blocked_ok, proxy_bypass_ok))
+          and proxy_pub_ok and proxy_blocked_ok and proxy_bypass_ok and tun_fake_ip_ok,
+          (ssrf_missed, priv_ok, dns_bad_ok, dualstack_ok, proxy_pub_ok, proxy_blocked_ok, proxy_bypass_ok, tun_fake_ip_ok))
 
     # C12b: Parent bin/ symlink refusal + atomic containment checks
     rel_c12b = Release("0.0.14")
