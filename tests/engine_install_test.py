@@ -1567,6 +1567,82 @@ def _test_r2_hardening_and_coverage_gaps():
         ),
     )
 
+    # R2-#21: Python 3.12+/3.13+ compatibility for _SafeHTTPSHandler (no removed _check_hostname attr)
+    h_default = qfe._SafeHTTPSHandler(allow_private_mirror=False)
+    h_explicit_false = qfe._SafeHTTPSHandler(allow_private_mirror=False, check_hostname=False)
+    # Simulate Python 3.12+/3.13+ HTTPSHandler where _check_hostname does not exist on self
+    if hasattr(h_default, "_check_hostname"):
+        delattr(h_default, "_check_hostname")
+    captured_open_kw = {}
+
+    def _fake_do_open(factory, req, **kw):
+        captured_open_kw.update(kw)
+        return "OPEN_OK"
+
+    h_default.do_open = _fake_do_open
+    r21_res = h_default.https_open(urllib.request.Request("https://releases.quantfunc.com/engine/latest_manifest.json"))
+    # Verify _engine_http_open sends a custom QuantFunc-ComfyUI/* User-Agent (avoids Cloudflare 403 on bare Python-urllib)
+    ua_seen = {}
+
+    class _CaptureOpener:
+        def __init__(self):
+            self.addheaders = []
+
+        def open(self, req_obj, timeout=None):
+            ua_seen["addheaders"] = list(self.addheaders)
+            ua_seen["req_type"] = type(req_obj).__name__
+            if isinstance(req_obj, str):
+                url_str = req_obj
+            else:
+                url_str = req_obj.full_url
+                ua_seen["req_ua"] = req_obj.get_header("User-agent")
+                ua_seen["req_custom_hdr"] = req_obj.get_header("Range")
+
+            class _FakeR:
+                def geturl(self):
+                    return url_str
+
+                def close(self):
+                    pass
+
+            return _FakeR()
+
+    saved_build_opener = qfe.urllib.request.build_opener
+    try:
+        qfe.urllib.request.build_opener = lambda *h: _CaptureOpener()
+        qfe._engine_http_open("https://releases.quantfunc.com/engine/latest_manifest.json", headers={"Range": "bytes=0-1"})
+        ua_default_ok = (
+            ua_seen.get("req_custom_hdr") == "bytes=0-1"
+            and any(
+                k.lower() == "user-agent" and v.startswith("QuantFunc-ComfyUI/") and "python-urllib" not in v.lower()
+                for k, v in ua_seen.get("addheaders", [])
+            )
+        )
+        ua_seen.clear()
+        qfe._engine_http_open("https://releases.quantfunc.com/engine/latest_manifest.json")
+        ua_plain_ok = (
+            ua_seen.get("req_type") == "str"
+            and any(k.lower() == "user-agent" and v.startswith("QuantFunc-ComfyUI/") for k, v in ua_seen.get("addheaders", []))
+        )
+        ua_seen.clear()
+        qfe._engine_http_open("https://releases.quantfunc.com/engine/latest_manifest.json", headers={"User-Agent": "Custom-Agent/1.0"})
+        ua_override_ok = ua_seen.get("req_ua") == "Custom-Agent/1.0"
+    finally:
+        qfe.urllib.request.build_opener = saved_build_opener
+
+    check(
+        "R2-#21 _SafeHTTPSHandler Python 3.12+/3.13+ compat & Cloudflare-safe custom User-Agent",
+        r21_res == "OPEN_OK"
+        and "check_hostname" not in captured_open_kw
+        and captured_open_kw.get("context") is h_default._context
+        and h_default._context.check_hostname is True
+        and h_explicit_false._context.check_hostname is False
+        and ua_default_ok
+        and ua_plain_ok
+        and ua_override_ok,
+        (r21_res, captured_open_kw, h_default._context.check_hostname, h_explicit_false._context.check_hostname, ua_default_ok, ua_plain_ok, ua_override_ok),
+    )
+
 
 def main():
     print("=== PC Engine installer + resolver + zero-CUDA host guard ===")

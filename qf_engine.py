@@ -2408,7 +2408,9 @@ class _SafeHTTPSHandler(urllib.request.HTTPSHandler):
         self._allow_private_mirror = allow_private_mirror
         if context is None:
             context = ssl.create_default_context()
-        super().__init__(context=context, check_hostname=check_hostname)
+        if check_hostname is not None:
+            context.check_hostname = bool(check_hostname)
+        super().__init__(context=context)
 
     def https_open(self, req):
         allow_pm = (
@@ -2420,7 +2422,6 @@ class _SafeHTTPSHandler(urllib.request.HTTPSHandler):
             lambda host, **kw: _SafeHTTPSConnection(host, allow_private_mirror=allow_pm, **kw),
             req,
             context=self._context,
-            check_hostname=self._check_hostname,
         )
 
 
@@ -2433,6 +2434,9 @@ class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+_ENGINE_HTTP_USER_AGENT = f"QuantFunc-ComfyUI/{_TARGET_ENGINE_VERSION}"
+
+
 def _engine_http_open(url, headers=None):
     allow_private = bool(_ALLOW_PRIVATE_MIRROR_CTX.get())
     _validate_redirect_url(url, allow_private_mirror=allow_private)
@@ -2442,6 +2446,7 @@ def _engine_http_open(url, headers=None):
     handlers.append(_HttpsOnlyRedirectHandler)
     handlers.append(_SafeHTTPSHandler(allow_private_mirror=allow_private))
     opener = urllib.request.build_opener(*handlers)
+    opener.addheaders = [("User-Agent", _ENGINE_HTTP_USER_AGENT)]
     req = urllib.request.Request(url, headers=dict(headers)) if headers else url
     resp = opener.open(req, timeout=_ENGINE_HTTP_TIMEOUT_S)
     try:
