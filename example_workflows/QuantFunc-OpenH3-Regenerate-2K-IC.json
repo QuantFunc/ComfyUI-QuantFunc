@@ -22,10 +22,10 @@
       "outputs": [],
       "properties": {},
       "widgets_values": [
-        "### QuantFunc Open-H3-Regenerate-2K-IC (2560x1440 Audio-Video Regeneration)\n\n#### Usage (English)\n1. **QuantFunc H3 Loader** loads the single-expert MiniMax-H3 checkpoint (`minimax_h3_fl2va_6step_quantfunc_int8convRot.safetensors`) once and **QuantFunc Universal Fast VAE** loads `fast_h3_vae_v2_24l.safetensors` — **QuantFunc Open-H3 Regenerate** reuses both directly with zero duplicate model memory.\n2. Attach `open_h3_regenerate_2k_ic_lora.safetensors` (or `minimax_h3_hyperflow_8step_v1.0.safetensors`) via **QuantFunc Native LoRA** and optionally select `minimax_h3_lms_v1.0_r64.safetensors` or `sharp_curve_branches.safetensors` in `sharp_model`.\n3. Stage 1 generates a `1344x768` draft AV latent (`124` frames); **QuantFunc Open-H3 Regenerate** upscales it via `minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors` to `2560x1440` (`2k`) and refines with `up3`/`up4`/`hf8` passes (`refine_steps = 3`, `4`, or `8`).\n4. Keep `freeze_clean_audio = true` to preserve Stage 1 audio tracks verbatim, or connect `silence_audio_124f.safetensors` when refining video-only drafts. Wire **QuantFunc Multi-GPU Config** to `parallel_config` for multi-GPU scaling.\n\n---\n\n#### 用法说明（中文）\n1. **QuantFunc H3 Loader** 加载一次主干权重（`minimax_h3_fl2va_6step_quantfunc_int8convRot.safetensors`），**QuantFunc Universal Fast VAE** 加载 `fast_h3_vae_v2_24l.safetensors`；下游 **QuantFunc Open-H3 Regenerate** 直接复用两者，零双倍显存。\n2. 通过 **QuantFunc Native LoRA** 挂载 `open_h3_regenerate_2k_ic_lora.safetensors`（或 HyperFlow LoRA），并在 `sharp_model` 中可选挂载 `minimax_h3_lms_v1.0_r64.safetensors` 或 `sharp_curve_branches.safetensors`。\n3. Stage 1 生成 `1344x768` 124 帧音视频潜空间；**QuantFunc Open-H3 Regenerate** 通过 `minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors` 放大至 `2560x1440`（`2k`）并运行 `up3` / `up4` / `hf8` 精修。\n4. 开启 `freeze_clean_audio` 可原样锁死清洁音轨；纯视频潜空间自动读取 `silence_audio_124f.safetensors`。多卡环境可连接 **QuantFunc Multi-GPU Config** 至 `parallel_config`。"
+        "### QuantFunc Open-H3-Regenerate-2K-IC (2560x1440 Audio-Video Regeneration)\n\n#### Usage (English)\n1. **QuantFunc H3 Loader** loads the single-expert MiniMax-H3 checkpoint (`minimax_h3_fl2va_6step_quantfunc_int4.safetensors`) once and **QuantFunc Universal Fast VAE** loads `minimax_h3_fast_vae_24L_quantfunc_int4.safetensors` — **QuantFunc Open-H3 Regenerate** reuses both directly with zero duplicate model memory.\n2. Attach `open_h3_regenerate_2k_ic_lora.safetensors` (or `minimax_h3_hyperflow_8step_v1.0.safetensors`) via **QuantFunc Native LoRA** and optionally select `minimax_h3_lms_v1.0_r64.safetensors` or `sharp_curve_branches.safetensors` in `sharp_model`.\n3. Stage 1 generates a `1344x768` draft AV latent (`124` frames); **QuantFunc Open-H3 Regenerate** upscales it via `minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors` to `2560x1440` (`2k`) and refines with `up3`/`up4`/`hf8` passes (`refine_steps = 3`, `4`, or `8`).\n4. Keep `freeze_clean_audio = true` to preserve Stage 1 audio tracks verbatim, or connect `silence_audio_124f.safetensors` when refining video-only drafts. Wire **QuantFunc Multi-GPU Config** to `parallel_config` for multi-GPU scaling.\n\n---\n\n#### 用法说明（中文）\n1. **QuantFunc H3 Loader** 加载一次主干权重（`minimax_h3_fl2va_6step_quantfunc_int4.safetensors`），**QuantFunc Universal Fast VAE** 加载 `minimax_h3_fast_vae_24L_quantfunc_int4.safetensors`；下游 **QuantFunc Open-H3 Regenerate** 直接复用两者，零双倍显存。\n2. 通过 **QuantFunc Native LoRA** 挂载 `open_h3_regenerate_2k_ic_lora.safetensors`（或 HyperFlow LoRA），并在 `sharp_model` 中可选挂载 `minimax_h3_lms_v1.0_r64.safetensors` 或 `sharp_curve_branches.safetensors`。\n3. Stage 1 生成 `1344x768` 124 帧音视频潜空间；**QuantFunc Open-H3 Regenerate** 通过 `minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors` 放大至 `2560x1440`（`2k`）并运行 `up3` / `up4` / `hf8` 精修。\n4. 开启 `freeze_clean_audio` 可原样锁死清洁音轨；纯视频潜空间自动读取 `silence_audio_124f.safetensors`。多卡环境可连接 **QuantFunc Multi-GPU Config** 至 `parallel_config`。"
       ],
       "widgets_values_named": {
-        "text": "### QuantFunc Open-H3-Regenerate-2K-IC (2560x1440 Audio-Video Regeneration)\n\n#### Usage (English)\n1. **QuantFunc H3 Loader** loads the single-expert MiniMax-H3 checkpoint (`minimax_h3_fl2va_6step_quantfunc_int8convRot.safetensors`) once and **QuantFunc Universal Fast VAE** loads `fast_h3_vae_v2_24l.safetensors` — **QuantFunc Open-H3 Regenerate** reuses both directly with zero duplicate model memory.\n2. Attach `open_h3_regenerate_2k_ic_lora.safetensors` (or `minimax_h3_hyperflow_8step_v1.0.safetensors`) via **QuantFunc Native LoRA** and optionally select `minimax_h3_lms_v1.0_r64.safetensors` or `sharp_curve_branches.safetensors` in `sharp_model`.\n3. Stage 1 generates a `1344x768` draft AV latent (`124` frames); **QuantFunc Open-H3 Regenerate** upscales it via `minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors` to `2560x1440` (`2k`) and refines with `up3`/`up4`/`hf8` passes (`refine_steps = 3`, `4`, or `8`).\n4. Keep `freeze_clean_audio = true` to preserve Stage 1 audio tracks verbatim, or connect `silence_audio_124f.safetensors` when refining video-only drafts. Wire **QuantFunc Multi-GPU Config** to `parallel_config` for multi-GPU scaling.\n\n---\n\n#### 用法说明（中文）\n1. **QuantFunc H3 Loader** 加载一次主干权重（`minimax_h3_fl2va_6step_quantfunc_int8convRot.safetensors`），**QuantFunc Universal Fast VAE** 加载 `fast_h3_vae_v2_24l.safetensors`；下游 **QuantFunc Open-H3 Regenerate** 直接复用两者，零双倍显存。\n2. 通过 **QuantFunc Native LoRA** 挂载 `open_h3_regenerate_2k_ic_lora.safetensors`（或 HyperFlow LoRA），并在 `sharp_model` 中可选挂载 `minimax_h3_lms_v1.0_r64.safetensors` 或 `sharp_curve_branches.safetensors`。\n3. Stage 1 生成 `1344x768` 124 帧音视频潜空间；**QuantFunc Open-H3 Regenerate** 通过 `minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors` 放大至 `2560x1440`（`2k`）并运行 `up3` / `up4` / `hf8` 精修。\n4. 开启 `freeze_clean_audio` 可原样锁死清洁音轨；纯视频潜空间自动读取 `silence_audio_124f.safetensors`。多卡环境可连接 **QuantFunc Multi-GPU Config** 至 `parallel_config`。"
+        "text": "### QuantFunc Open-H3-Regenerate-2K-IC (2560x1440 Audio-Video Regeneration)\n\n#### Usage (English)\n1. **QuantFunc H3 Loader** loads the single-expert MiniMax-H3 checkpoint (`minimax_h3_fl2va_6step_quantfunc_int4.safetensors`) once and **QuantFunc Universal Fast VAE** loads `minimax_h3_fast_vae_24L_quantfunc_int4.safetensors` — **QuantFunc Open-H3 Regenerate** reuses both directly with zero duplicate model memory.\n2. Attach `open_h3_regenerate_2k_ic_lora.safetensors` (or `minimax_h3_hyperflow_8step_v1.0.safetensors`) via **QuantFunc Native LoRA** and optionally select `minimax_h3_lms_v1.0_r64.safetensors` or `sharp_curve_branches.safetensors` in `sharp_model`.\n3. Stage 1 generates a `1344x768` draft AV latent (`124` frames); **QuantFunc Open-H3 Regenerate** upscales it via `minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors` to `2560x1440` (`2k`) and refines with `up3`/`up4`/`hf8` passes (`refine_steps = 3`, `4`, or `8`).\n4. Keep `freeze_clean_audio = true` to preserve Stage 1 audio tracks verbatim, or connect `silence_audio_124f.safetensors` when refining video-only drafts. Wire **QuantFunc Multi-GPU Config** to `parallel_config` for multi-GPU scaling.\n\n---\n\n#### 用法说明（中文）\n1. **QuantFunc H3 Loader** 加载一次主干权重（`minimax_h3_fl2va_6step_quantfunc_int4.safetensors`），**QuantFunc Universal Fast VAE** 加载 `minimax_h3_fast_vae_24L_quantfunc_int4.safetensors`；下游 **QuantFunc Open-H3 Regenerate** 直接复用两者，零双倍显存。\n2. 通过 **QuantFunc Native LoRA** 挂载 `open_h3_regenerate_2k_ic_lora.safetensors`（或 HyperFlow LoRA），并在 `sharp_model` 中可选挂载 `minimax_h3_lms_v1.0_r64.safetensors` 或 `sharp_curve_branches.safetensors`。\n3. Stage 1 生成 `1344x768` 124 帧音视频潜空间；**QuantFunc Open-H3 Regenerate** 通过 `minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors` 放大至 `2560x1440`（`2k`）并运行 `up3` / `up4` / `hf8` 精修。\n4. 开启 `freeze_clean_audio` 可原样锁死清洁音轨；纯视频潜空间自动读取 `silence_audio_124f.safetensors`。多卡环境可连接 **QuantFunc Multi-GPU Config** 至 `parallel_config`。"
       }
     },
     {
@@ -59,7 +59,7 @@
         "qf_sol_version": 3
       },
       "widgets_values": [
-        "minimax_h3_fl2va_6step_quantfunc_int8convRot.safetensors",
+        "minimax_h3_fl2va_6step_quantfunc_int4.safetensors",
         "minimax-h3-fl2va",
         "int8",
         "balanced",
@@ -111,16 +111,18 @@
       },
       "widgets_values": [
         "open_h3_regenerate_2k_ic_lora.safetensors",
-        1.0
+        1.0,
+        "auto"
       ],
       "widgets_values_named": {
         "lora_name": "open_h3_regenerate_2k_ic_lora.safetensors",
-        "strength_model": 1.0
+        "strength": 1.0,
+        "scope": "auto"
       }
     },
     {
       "id": 4,
-      "type": "QuantFuncFastCLIP",
+      "type": "CLIPLoader",
       "pos": [
         600,
         500
@@ -144,20 +146,23 @@
         }
       ],
       "properties": {
-        "Node name for S&R": "QuantFuncFastCLIP"
+        "Node name for S&R": "CLIPLoader",
+        "models": [
+          {
+            "name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+            "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+            "directory": "text_encoders"
+          }
+        ]
       },
       "widgets_values": [
-        "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
         "minimax",
-        "auto",
-        "off",
         "default"
       ],
       "widgets_values_named": {
-        "clip_name": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
         "type": "minimax",
-        "attention_backend": "auto",
-        "sparse_attn": "off",
         "device": "default"
       }
     },
@@ -191,10 +196,10 @@
         "Node name for S&R": "QuantFuncFastVAE"
       },
       "widgets_values": [
-        "fast_h3_vae_v2_24l.safetensors"
+        "minimax_h3_fast_vae_24L_quantfunc_int4.safetensors"
       ],
       "widgets_values_named": {
-        "vae_name": "fast_h3_vae_v2_24l.safetensors"
+        "vae_name": "minimax_h3_fast_vae_24L_quantfunc_int4.safetensors"
       }
     },
     {
@@ -567,6 +572,7 @@
         "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors",
         3,
         42,
+        "randomize",
         "minimax_h3_lms_v1.0_r64.safetensors",
         1.0,
         "none",
@@ -589,6 +595,7 @@
         "upscale_model": "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors",
         "refine_steps": 3,
         "seed": 42,
+        "control_after_generate": "randomize",
         "sharp_model": "minimax_h3_lms_v1.0_r64.safetensors",
         "sharp_strength": 1.0,
         "sharp_curve_file": "none",
@@ -687,10 +694,18 @@
         "Node name for S&R": "CreateVideo"
       },
       "widgets_values": [
-        24
+        24,
+        "auto",
+        "sRGB",
+        "auto",
+        "none"
       ],
       "widgets_values_named": {
-        "fps": 24
+        "fps": 24,
+        "bit_depth": "auto",
+        "color_space": "sRGB",
+        "chroma_subsampling": "auto",
+        "codec": "none"
       }
     },
     {

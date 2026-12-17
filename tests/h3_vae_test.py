@@ -18,6 +18,7 @@ from pathlib import Path
 import struct
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from unittest import mock
@@ -2034,8 +2035,12 @@ class TestMutations(unittest.TestCase):
             "test_int8_linear_dtype_lock_and_fallbacks",
         )
         self._assert_mutation_red(
-            '        if self.weight_scale is not None:\n            self._buffers["weight_scale"] = self.weight_scale.to(\n                device=target_device, dtype=torch.float32\n            )',
-            '        if self.weight_scale is not None:\n            self._buffers["weight_scale"] = fn(self.weight_scale)',
+            '            if self.weight_scale is not None:\n'
+            '                self._buffers["weight_scale"] = _as_non_inference(\n'
+            '                    self.weight_scale, device=target_device, dtype=torch.float32\n'
+            '                )',
+            '            if self.weight_scale is not None:\n'
+            '                self._buffers["weight_scale"] = fn(self.weight_scale)',
             TestQuantOps,
             "test_int8_linear_dtype_lock_and_fallbacks",
         )
@@ -2636,8 +2641,8 @@ class TestImageVAEMutations(unittest.TestCase):
     def test_m20_conv3d_4d_unsqueeze_and_detect_rank_parity(self):
         """M20a/b: Removing 4D unsqueeze(2) or quant_conv rank-parity guard kills Image VAE tests."""
         self._assert_mutation_red(
-            "    elif w.ndim == 4:\n        w = w.unsqueeze(2)",
-            "    elif w.ndim == 99:\n        w = w.unsqueeze(2)",
+            "        elif w.ndim == 4:\n            w = w.unsqueeze(2)",
+            "        elif w.ndim == 99:\n            w = w.unsqueeze(2)",
             TestImageVAEVariants,
             "test_vit2d_and_ph3_rope_and_proj_out_fp32_parity",
             (AssertionError, RuntimeError, ValueError),
@@ -2720,13 +2725,165 @@ class TestImageVAEMutations(unittest.TestCase):
             "test_vit2d_and_ph3_rope_and_proj_out_fp32_parity",
         )
         self._assert_mutation_red(
-            "    proj_out_fp32 = _check_proj_out_fp16_safety(proj_w, proj_b, target_dtype) or (\n"
-            '        spec.arch in ("vit2d", "ph3_vit")\n'
-            "    )",
-            "    proj_out_fp32 = _check_proj_out_fp16_safety(proj_w, proj_b, target_dtype)",
+            "        proj_out_fp32 = _check_proj_out_fp16_safety(proj_w, proj_b, target_dtype) or (\n"
+            '            spec.arch in ("vit2d", "ph3_vit")\n'
+            "        )",
+            "        proj_out_fp32 = _check_proj_out_fp16_safety(proj_w, proj_b, target_dtype)",
             TestImageVAEVariants,
             "test_vit2d_and_ph3_rope_and_proj_out_fp32_parity",
         )
+        self._assert_mutation_red(
+            "                out = self.process_output(out)\n                return out.movedim(1, -1)",
+            "                self.process_output(out)\n                return out.movedim(1, -1)",
+            TestH3VAEInferenceModeAndProcessOutput,
+            "test_decode_rank_local_returns_process_output_result",
+        )
+        self._assert_mutation_red(
+            "        if dev is not None:\n            with torch.inference_mode(False), torch.no_grad():",
+            "        if dev is not None:\n            if True:",
+            TestH3VAEInferenceModeAndProcessOutput,
+            "test_ensure_h3_encoder_and_patcher_unload_inside_inference_mode",
+        )
+        self._assert_mutation_red(
+            "                            with torch.inference_mode(False), torch.no_grad():\n"
+            "                                _ensure_non_inference_module(fb)\n"
+            "                                fb.to(offload_dev)",
+            "                            if True:\n"
+            "                                _ensure_non_inference_module(fb)\n"
+            "                                fb.to(offload_dev)",
+            TestH3VAEInferenceModeAndProcessOutput,
+            "test_ensure_h3_encoder_and_patcher_unload_inside_inference_mode",
+        )
+
+
+class TestH3VAEInferenceModeAndProcessOutput(unittest.TestCase):
+    def test_ensure_h3_encoder_and_patcher_unload_inside_inference_mode(self):
+        """v0.0.22 hotfix: _ensure_h3_encoder & patcher unload inside torch.inference_mode keep non-inference params."""
+        _get_comfy_env()
+        enc = torch.nn.Sequential(torch.nn.Conv2d(3, 4, 1)).to(dtype=torch.float16)
+        qc = torch.nn.Conv2d(4, 4, 1).to(dtype=torch.float16)
+        for p in list(enc.parameters()) + list(qc.parameters()):
+            p.requires_grad_(False)
+        mod = torch.nn.Module()
+        mod._encoder_lock = threading.Lock()
+        mod.encoder = enc
+        mod.quant_conv = qc
+        mod._qf_patchers = []
+        mod.has_encoder = True
+        mod.compute_dtype = torch.float16
+        mod.spec = types.SimpleNamespace(arch="video3d", has_encoder=True, encoder_is_2d=False)
+
+        to_inf_states = []
+        orig_enc_to = enc.to
+        orig_qc_to = qc.to
+
+        def _spy_enc_to(*a, **kw):
+            to_inf_states.append(bool(torch.is_inference_mode_enabled()))
+            return orig_enc_to(*a, **kw)
+
+        def _spy_qc_to(*a, **kw):
+            to_inf_states.append(bool(torch.is_inference_mode_enabled()))
+            return orig_qc_to(*a, **kw)
+
+        enc.to = _spy_enc_to
+        qc.to = _spy_qc_to
+
+        with (
+            mock.patch.object(hv, "_require_5d_encoder_weights", return_value=None),
+            torch.inference_mode(),
+        ):
+            # Force float16 -> float32 move on cpu to exercise .to() inside _ensure_h3_encoder
+            hv._ensure_h3_encoder(mod, torch.device("cpu"))
+        self.assertTrue(len(to_inf_states) >= 2 and all(s is False for s in to_inf_states))
+        for p in list(enc.parameters()) + list(qc.parameters()):
+            self.assertFalse(p.is_inference())
+            self.assertFalse(p.requires_grad)
+
+        # Native VAE patcher partially_unload & detach inside inference_mode disable inference_mode around fallback .to()
+        import comfy.model_management as mm  # noqa: PLC0415
+        import comfy.model_patcher as mp  # noqa: PLC0415
+
+        _v36_cls, vae_cls = hv._get_comfy_vae_classes()
+
+        class _DummyNativeVae(torch.nn.Module):
+            _qf_is_native_vae = True
+            vae_ratio = 8
+            vae_ratio_t = 4
+            latent_channels = 24
+            out_channels = 3
+
+            def __init__(self):
+                super().__init__()
+                self._qf = None
+                self._qf_patchers = set()
+                self._python_fallback = torch.nn.Conv2d(3, 4, 1)
+                for p in self._python_fallback.parameters():
+                    p.requires_grad_(False)
+                self.model_loaded_weight_memory = 0
+
+        dummy_m = _DummyNativeVae()
+        fb_to_states = []
+        orig_fb_to = dummy_m._python_fallback.to
+
+        def _spy_fb_to(*a, **kw):
+            fb_to_states.append(bool(torch.is_inference_mode_enabled()))
+            return orig_fb_to("cpu")
+
+        dummy_m._python_fallback.to = _spy_fb_to
+
+        # Construct real _QuantFuncNativeVaePatcher via _QuantFuncH3ComfyVAE init path
+        with mock.patch.object(mm, "archive_model_dtypes", lambda _m: None):
+            vae_inst = vae_cls(dummy_m, device=torch.device("cpu"), vae_dtype=torch.float32)
+        patcher = vae_inst.patcher
+        # Exercise partially_unload & detach fallback offload branch inside torch.inference_mode()
+        fake_offload = types.SimpleNamespace(type="cuda", index=0)
+        patcher.offload_device = fake_offload
+        with (
+            mock.patch.object(mp.ModelPatcher, "partially_unload", lambda *_a, **_kw: 0),
+            mock.patch.object(mp.ModelPatcher, "detach", lambda self_, **_kw: self_.model),
+            torch.inference_mode(),
+        ):
+            patcher.partially_unload(fake_offload, memory_to_free=1 << 30)
+            patcher.detach(unpatch_all=True)
+        self.assertTrue(len(fb_to_states) >= 2 and all(s is False for s in fb_to_states))
+        for p in dummy_m._python_fallback.parameters():
+            self.assertFalse(p.is_inference())
+            self.assertFalse(p.requires_grad)
+
+    def test_decode_rank_local_returns_process_output_result(self):
+        """v0.0.22 hotfix: decode_rank_local must return the transformed tensor from self.process_output(out)."""
+        _get_comfy_env()
+        _v36_cls, cls = hv._get_comfy_vae_classes()
+        vae = object.__new__(cls)
+        vae.latent_dim = 3
+        vae.device = torch.device("cpu")
+        vae.vae_dtype = torch.float32
+        vae.output_device = torch.device("cpu")
+        vae.throw_exception_if_invalid = lambda: None
+        vae.vae_output_dtype = lambda: torch.float32
+        vae.process_output = lambda t: t * 2.0 + 1.0
+
+        class _FakeNativeFsm:
+            _qf_is_native_vae = True
+            _backend_lock = threading.Lock()
+
+            def _pin_device_id(self, pin):
+                return int(pin)
+
+            def _ensure_native_handle_or_fallback(self, _dev):
+                return True
+
+            def _reclaim_vram_for_op(self, *_a, **_kw):
+                return None
+
+            def decode(self, z_in, parallel_rank_pin=0):
+                return torch.full((1, 3, 2, 4, 4), 0.25, dtype=torch.float32)
+
+        vae.first_stage_model = _FakeNativeFsm()
+        out = vae.decode_rank_local(torch.zeros((1, 24, 1, 2, 2), dtype=torch.float32), parallel_rank_pin=0)
+        self.assertEqual(tuple(out.shape), (1, 2, 4, 4, 3))
+        # Expected value is 0.25 * 2.0 + 1.0 = 1.5 (if process_output return value were discarded, would be 0.25!)
+        self.assertLess(float((out - 1.5).abs().max().item()), 1e-6)
 
 
 def tearDownModule():

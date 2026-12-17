@@ -2448,7 +2448,7 @@ class TestMutations(unittest.TestCase):
         # (a) Drop finally offload -> U06 fails
         m_no_offload = self._exec_mutated(
             lambda s: s.replace(
-                '        if is_accel:\n            model.to("cpu")\n            mm.soft_empty_cache()',
+                '        if is_accel:\n            with torch.inference_mode(False), torch.no_grad():\n                model.to("cpu")\n            mm.soft_empty_cache()',
                 "        pass",
                 1,
             )
@@ -3032,6 +3032,93 @@ class TestNativeH3LatentUpscaler(unittest.TestCase):
         self.assertEqual(st["create_devs"], [1])
         self.assertEqual(seen_devices, [("cuda", 1)])
         self.assertEqual(st["create_configs"][0]["parallel"]["devices"], [1, 2])
+
+    def test_cached_upscaler_loaded_inside_inference_mode_produces_non_inference_params(self):
+        """v0.0.22 hotfix: _load_cached_upscaler inside torch.inference_mode() yields non-inference, non-grad params."""
+        up_mod.clear_upscaler_cache()
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "inf_mode_upscaler.safetensors"
+            _save_safetensors(p, _make_tiny_state_dict(seed=77, dtype=torch.float32))
+            with torch.inference_mode():
+                model = up_mod._load_cached_upscaler(str(p), 24, torch.float32)
+            params = list(model.parameters())
+            self.assertGreater(len(params), 0)
+            for param in params:
+                self.assertFalse(param.is_inference(), "cached upscaler parameter must not be an inference tensor")
+                self.assertFalse(param.requires_grad, "cached upscaler parameter must have requires_grad=False")
+            # Outside inference_mode(), moving and executing the cached model MUST succeed cleanly.
+            model.to(device="cpu", dtype=torch.float32)
+            x = torch.randn(1, 24, 2, 4, 6, dtype=torch.float32)
+            with torch.no_grad():
+                y = model(x, target_hw=(6, 9), enable_chunking=False, tier=1)
+            self.assertEqual(tuple(y.shape), (1, 24, 2, 6, 9))
+            self.assertFalse(y.is_inference())
+        up_mod.clear_upscaler_cache()
+
+    def test_upscale_video_latent_inside_inference_mode_wraps_runtime_to_moves(self):
+        """v0.0.22 hotfix: runtime model.to(dev)/model.to('cpu') in upscale_video_latent runs outside inference_mode."""
+        up_mod.clear_upscaler_cache()
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "inf_mode_runtime_upscaler.safetensors"
+            _save_safetensors(p, _make_tiny_state_dict(seed=91, dtype=torch.float32))
+            env = _get_comfy_env()
+            c = len(env["minimax_vae"].LATENTS_MEAN)
+            video = torch.randn(1, c, 2, 4, 6, dtype=torch.float32)
+
+            # Preload cached model, then spy on .to() to verify inference_mode is disabled during runtime moves
+            cached = up_mod._load_cached_upscaler(str(p), c, torch.float32)
+            to_inf_states = []
+            orig_to = cached.to
+
+            def _spy_to(dest, *args, **kwargs):
+                to_inf_states.append(bool(torch.is_inference_mode_enabled()))
+                if dest is fake_dev:
+                    return cached
+                return orig_to("cpu")
+
+            orig_tensor_to = torch.Tensor.to
+
+            def _patched_tensor_to(self_t, *a, **kw):
+                if kw.get("device") is fake_dev:
+                    kw = dict(kw, device="cpu")
+                if a and a[0] is fake_dev:
+                    a = ("cpu",) + a[1:]
+                return orig_tensor_to(self_t, *a, **kw)
+
+            fake_dev = types.SimpleNamespace(type="cuda")
+            mm_stub = types.SimpleNamespace(
+                get_torch_device=lambda: fake_dev,
+                free_memory=lambda *_a, **_kw: None,
+                get_free_memory=lambda *_a, **_kw: 8 * 1024**3,
+                soft_empty_cache=lambda: None,
+            )
+            with (
+                mock.patch.object(cached, "to", side_effect=_spy_to),
+                mock.patch.object(torch.Tensor, "to", _patched_tensor_to),
+                mock.patch.object(up_mod, "_try_native_upscale_video_latent", return_value=None),
+                mock.patch.object(
+                    up_mod,
+                    "_get_minimax_norm_stats",
+                    return_value=(torch.zeros(1, c, 1, 1, 1), torch.ones(1, c, 1, 1, 1)),
+                ),
+                mock.patch.dict(sys.modules, {"comfy.model_management": mm_stub}),
+                mock.patch.object(sys.modules["comfy"], "model_management", mm_stub, create=True),
+                torch.inference_mode(),
+            ):
+                y = up_mod.upscale_video_latent(
+                    video,
+                    target_h=8,
+                    target_w=12,
+                    model_path=str(p),
+                    sharpness=1,
+                    enable_chunking=False,
+                )
+            self.assertEqual(tuple(y.shape), (1, c, 2, 8, 12))
+            self.assertEqual(to_inf_states, [False, False], "runtime model.to(dev)/to('cpu') must disable inference_mode")
+            for param in cached.parameters():
+                self.assertFalse(param.is_inference())
+                self.assertFalse(param.requires_grad)
+        up_mod.clear_upscaler_cache()
 
 
 if __name__ == "__main__":

@@ -761,9 +761,21 @@ class QuantFuncH3ProgressiveSampler:
 
         if "x0" in stage2_x0:
             x0_last = stage2_x0["x0"]
-            inner_high = getattr(getattr(guider_high, "model_patcher", None), "model", None)
-            proc_out = getattr(inner_high, "process_latent_out", None)
-            x0_storage = proc_out(x0_last) if callable(proc_out) else x0_last
+            if bool(getattr(x0_last, "is_nested", False)):
+                vid_x0_last, aud_x0_last = x0_last.unbind()
+                vid_x0_out = (
+                    latent_format.process_out(vid_x0_last)
+                    if latent_format is not None and callable(getattr(latent_format, "process_out", None))
+                    else vid_x0_last
+                )
+                aud_x0_out = aud_x0_last / float(audio_scale) if float(audio_scale) != 1.0 else aud_x0_last
+                x0_storage = _make_nested((vid_x0_out, aud_x0_out))
+            else:
+                x0_storage = (
+                    latent_format.process_out(x0_last)
+                    if latent_format is not None and callable(getattr(latent_format, "process_out", None))
+                    else x0_last
+                )
             out_denoised = latent_high_template.copy()
             out_denoised.pop("downscale_ratio_spacial", None)
             out_denoised.pop("downscale_ratio_temporal", None)

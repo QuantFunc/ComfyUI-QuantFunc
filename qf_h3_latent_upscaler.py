@@ -1435,65 +1435,70 @@ def _load_cached_upscaler(path, expected_in_channels, compute_dtype):
         )
 
         sd = {}
-        try:
-            with safetensors.safe_open(real_path, framework="pt", device="cpu") as sf:
-                for raw_k in header_meta:
-                    t = sf.get_tensor(raw_k)
-                    if fp8_dtypes and t.dtype in fp8_dtypes:
-                        t = t.to(torch.float32)
-                    if not t.is_floating_point():
-                        raise ValueError(
-                            f"QuantFunc MiniMax-H3 Latent Upscale: non-floating weight tensor {raw_k!r} ({t.dtype})"
-                        )
-                    if not bool(torch.isfinite(t).all()):
-                        raise ValueError(
-                            f"QuantFunc MiniMax-H3 Latent Upscale: non-finite values in weight tensor {raw_k!r}"
-                        )
-                    out_k = raw_k[len(strip_prefix):] if strip_prefix else raw_k
-                    if tuple(t.shape) != expected_shapes[out_k]:
-                        raise ValueError(
-                            f"QuantFunc MiniMax-H3 Latent Upscale: loaded shape mismatch for {out_k!r}: "
-                            f"{tuple(t.shape)} != {expected_shapes[out_k]}"
-                        )
-                    sd[out_k] = t.to(dtype=compute_dtype)
-        except ValueError:
-            raise
-        except st_exc_types as exc:
-            raise ValueError(
-                f"QuantFunc MiniMax-H3 Latent Upscale: failed to load safetensors weights: {exc}"
-            ) from exc
+        with torch.inference_mode(False), torch.no_grad():
+            try:
+                with safetensors.safe_open(real_path, framework="pt", device="cpu") as sf:
+                    for raw_k in header_meta:
+                        t = sf.get_tensor(raw_k)
+                        if fp8_dtypes and t.dtype in fp8_dtypes:
+                            t = t.to(torch.float32)
+                        if not t.is_floating_point():
+                            raise ValueError(
+                                f"QuantFunc MiniMax-H3 Latent Upscale: non-floating weight tensor {raw_k!r} ({t.dtype})"
+                            )
+                        if not bool(torch.isfinite(t).all()):
+                            raise ValueError(
+                                f"QuantFunc MiniMax-H3 Latent Upscale: non-finite values in weight tensor {raw_k!r}"
+                            )
+                        out_k = raw_k[len(strip_prefix):] if strip_prefix else raw_k
+                        if tuple(t.shape) != expected_shapes[out_k]:
+                            raise ValueError(
+                                f"QuantFunc MiniMax-H3 Latent Upscale: loaded shape mismatch for {out_k!r}: "
+                                f"{tuple(t.shape)} != {expected_shapes[out_k]}"
+                            )
+                        t_cast = t.to(dtype=compute_dtype)
+                        if callable(getattr(t_cast, "is_inference", None)) and t_cast.is_inference():
+                            t_cast = t_cast.clone()
+                        sd[out_k] = t_cast
+            except ValueError:
+                raise
+            except st_exc_types as exc:
+                raise ValueError(
+                    f"QuantFunc MiniMax-H3 Latent Upscale: failed to load safetensors weights: {exc}"
+                ) from exc
 
-        nn_classes = _ensure_nn_classes()
-        try:
-            with torch.device("meta"):
-                if cfg.get("arch") == "3d":
-                    model = nn_classes["LatentResizer3D"](
-                        in_channels=cfg["in_channels"],
-                        in_blocks=cfg["in_blocks"],
-                        out_blocks=cfg["out_blocks"],
-                        channels=cfg["channels"],
-                        embed_dim=cfg["embed_dim"],
-                        temporal_every=cfg["temporal_every"],
-                        temporal_kernel=cfg["temporal_kernel"],
-                    )
-                else:
-                    model = nn_classes["VideoLatentResizer"](
-                        in_channels=cfg["in_channels"],
-                        in_blocks=cfg["in_blocks"],
-                        out_blocks=cfg["out_blocks"],
-                        channels=cfg["channels"],
-                        embed_dim=cfg["embed_dim"],
-                        num_frequencies=cfg["num_frequencies"],
-                        tier_dim=cfg["tier_dim"],
-                        temporal_every=cfg["temporal_every"],
-                        temporal_kernel=cfg["temporal_kernel"],
-                    )
-            model.load_state_dict(sd, strict=True, assign=True)
-            model.eval().requires_grad_(False)
-        except RuntimeError as exc:
-            raise ValueError(
-                f"QuantFunc MiniMax-H3 Latent Upscale: strict weight binding failed: {exc}"
-            ) from exc
+            nn_classes = _ensure_nn_classes()
+            try:
+                with torch.device("meta"):
+                    if cfg.get("arch") == "3d":
+                        model = nn_classes["LatentResizer3D"](
+                            in_channels=cfg["in_channels"],
+                            in_blocks=cfg["in_blocks"],
+                            out_blocks=cfg["out_blocks"],
+                            channels=cfg["channels"],
+                            embed_dim=cfg["embed_dim"],
+                            temporal_every=cfg["temporal_every"],
+                            temporal_kernel=cfg["temporal_kernel"],
+                        )
+                    else:
+                        model = nn_classes["VideoLatentResizer"](
+                            in_channels=cfg["in_channels"],
+                            in_blocks=cfg["in_blocks"],
+                            out_blocks=cfg["out_blocks"],
+                            channels=cfg["channels"],
+                            embed_dim=cfg["embed_dim"],
+                            num_frequencies=cfg["num_frequencies"],
+                            tier_dim=cfg["tier_dim"],
+                            temporal_every=cfg["temporal_every"],
+                            temporal_kernel=cfg["temporal_kernel"],
+                        )
+                model.eval().requires_grad_(False)
+                model.load_state_dict(sd, strict=True, assign=True)
+                model.eval().requires_grad_(False)
+            except RuntimeError as exc:
+                raise ValueError(
+                    f"QuantFunc MiniMax-H3 Latent Upscale: strict weight binding failed: {exc}"
+                ) from exc
 
         while len(_MODEL_CACHE) >= _MAX_MODEL_CACHE_ENTRIES:
             _MODEL_CACHE.popitem(last=False)
@@ -2027,7 +2032,8 @@ def upscale_video_latent(
 
     try:
         if is_accel:
-            model.to(dev)
+            with torch.inference_mode(False), torch.no_grad():
+                model.to(dev)
         with torch.no_grad():
             x = video.to(device=dev, dtype=compute_dtype, copy=True)
             x_norm = (x - norm_mean) / norm_std
@@ -2094,7 +2100,8 @@ def upscale_video_latent(
             out = out.to(device=orig_device, dtype=orig_dtype)
     finally:
         if is_accel:
-            model.to("cpu")
+            with torch.inference_mode(False), torch.no_grad():
+                model.to("cpu")
             mm.soft_empty_cache()
 
     return out

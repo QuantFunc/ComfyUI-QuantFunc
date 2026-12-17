@@ -248,6 +248,9 @@ class TestProgressiveSampler(unittest.TestCase):
                 stage2_observed["audio_start"] = s0 * n_a + (1.0 - s0) * a_in
                 if callback is not None:
                     callback(len(sigs) - 2, lat_in, lat_in, len(sigs) - 1)
+                stage2_observed["last_x0"] = lat_in
+                # Simulate real ComfyUI clearing transient latent_shapes before node return
+                inner.latent_shapes = None
                 return inner.process_latent_out(lat_in)
 
         low_lat = {"samples": _TestNestedTensor([torch.zeros(1, 24, 2, 8, 8), torch.zeros(1, 32, 2, 16)])}
@@ -282,6 +285,7 @@ class TestProgressiveSampler(unittest.TestCase):
         # Changing Stage 2 seed changes video noise but leaves Stage 2 audio start bit-identical (zero audio restart)
         aud_start_seed42 = stage2_observed["audio_start"].clone()
         vid_start_seed42 = stage2_observed["video_start"].clone()
+        last_x0_seed42 = stage2_observed["last_x0"]
         with (
             mock.patch.dict(sys.modules, _make_fake_comfy_modules()),
             mock.patch.object(sampler_mod, "_require_enhance_lib", return_value=fake_lib),
@@ -303,6 +307,19 @@ class TestProgressiveSampler(unittest.TestCase):
         self.assertGreater(float((stage2_observed["video_start"] - vid_start_seed42).abs().max().item()), 1e-3)
         self.assertIn("samples", out)
         self.assertIn("samples", out_den)
+        # Verify denoised_output exact numerical parity (video process_out AND audio / 4.0) even with latent_shapes=None
+        v_den, a_den = out_den["samples"].unbind()
+        v_x0_ref, a_x0_ref = last_x0_seed42.unbind()
+        self.assertLess(
+            float((v_den - inner.latent_format.process_out(v_x0_ref)).abs().max().item()),
+            1e-5,
+            "denoised video latent must use latent_format.process_out",
+        )
+        self.assertLess(
+            float((a_den - (a_x0_ref / 4.0)).abs().max().item()),
+            1e-5,
+            "denoised audio latent must be divided by audio_scale=4.0 without relying on latent_shapes",
+        )
 
     # C10 (video-only audio=None / audio_numel=0)
     def test_video_only_progressive_handoff(self):
@@ -323,6 +340,8 @@ class TestProgressiveSampler(unittest.TestCase):
             model_patcher = model
 
             def sample(self, noise, latent_image, sampler, sigs, denoise_mask=None, callback=None, disable_pbar=False, seed=None):
+                if callback is not None:
+                    callback(0, latent_image, latent_image, len(sigs) - 1)
                 return latent_image
 
         low_lat = {"samples": torch.zeros(1, 24, 2, 8, 8)}
@@ -332,7 +351,7 @@ class TestProgressiveSampler(unittest.TestCase):
             mock.patch.dict(sys.modules, _make_fake_comfy_modules()),
             mock.patch.object(sampler_mod, "_require_enhance_lib", return_value=fake_lib),
         ):
-            out, _ = node.sample(
+            out, out_den = node.sample(
                 model=model, guider_low=_VidGuiderLow(), guider_high=_VidGuiderHigh(),
                 sigmas=sigmas, latent_low=low_lat, latent_high_template=hi_tpl,
                 noise_seed=1, split_step=1, upscale_method="bilinear",
@@ -340,6 +359,11 @@ class TestProgressiveSampler(unittest.TestCase):
         self.assertEqual(fake_lib._calls[0]["audio_numel"], 0)
         self.assertTrue(fake_lib._calls[0]["audio_ptrs_null"])
         self.assertEqual(tuple(out["samples"].shape), (1, 24, 2, 16, 16))
+        self.assertLess(
+            float((out_den["samples"] - inner.latent_format.process_out(out["samples"])).abs().max().item()),
+            1e-5,
+            "video-only denoised output must apply latent_format.process_out",
+        )
 
     # C10 (negative validation guards)
     def test_invalid_inputs_rejected(self):

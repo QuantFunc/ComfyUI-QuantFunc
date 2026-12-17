@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Mapping
+import contextlib
 import ctypes
 import json
+import math
 import mmap
 import os
 import re
@@ -75,6 +78,7 @@ _GRAPH_MODES = ("auto", "off", "on")
 _DEVICE_MODES = ("default", "cpu")
 
 _STANDARD_FP8_FORMATS = frozenset({"float8_e4m3fn", "float8_e5m2"})
+_COMFY_EMULATED_NVFP4_FORMATS = frozenset({"nvfp4", "int8_tensorwise", "float8_e4m3fn", "float8_e5m2"})
 _PACKED_LEGACY_SUFFIXES = (
     ".qweight",
     ".qweight_n64",
@@ -95,7 +99,22 @@ _TEXT_AUX_PREFIXES = (
     "model.text_connector.",
     "audio_projector.",
     "model.audio_projector.",
+    "audio_model.",
+    "model.audio_model.",
+    "audio_tower.",
+    "model.audio_tower.",
 )
+_EMBED_WEIGHT_PREFIXES = (
+    "model.embed_tokens",
+    "embed_tokens",
+    "model.language_model.embed_tokens",
+    "encoder.embed_tokens",
+    "shared",
+    "model.shared",
+    "wte",
+    "transformer.wte",
+)
+_EMBED_SCALE_SUFFIXES = (".weight_scale", ".scale_weight")
 _VISION_AUX_PREFIXES = (
     "visual.",
     "model.visual.",
@@ -174,6 +193,9 @@ def _clip_limits() -> SimpleNamespace:
         qwen3_vl_rope_theta=5000000.0,
         mistral3_24b_rope_theta=1000000000.0,
         mistral3_full_num_layers=40,
+        embed_cache_max_rows=2048,
+        h256_inv_scale=0.0625,
+        fp16_finite_max=65504.0,
     )
 
 
@@ -740,6 +762,7 @@ class _FastClipHandleHolder:
         self._scratch_out_key: tuple[Any, ...] | None = None
         self._scratch_pooled_buf: Any = None
         self._scratch_pooled_key: tuple[Any, ...] | None = None
+        self._post_unload_cb: Any = None
         self._fin = weakref.finalize(self, _destroy_clip_handle, lib, clip_handle)
 
     def _clear_scratch(self) -> None:
@@ -962,7 +985,8 @@ class _FastClipHandleHolder:
                 or self._scratch_out_key != out_key
                 or getattr(self._scratch_out_buf, "device", None) != run_dev
             ):
-                self._scratch_out_buf = torch_mod.empty(out_shape, dtype=buf_dtype, device=run_dev)
+                with _non_inference_ctx(torch_mod):
+                    self._scratch_out_buf = torch_mod.empty(out_shape, dtype=buf_dtype, device=run_dev)
                 self._scratch_out_key = out_key
             out_buf = self._scratch_out_buf
 
@@ -975,7 +999,8 @@ class _FastClipHandleHolder:
                     or self._scratch_pooled_key != pooled_key
                     or getattr(self._scratch_pooled_buf, "device", None) != run_dev
                 ):
-                    self._scratch_pooled_buf = torch_mod.empty(pooled_shape, dtype=buf_dtype, device=run_dev)
+                    with _non_inference_ctx(torch_mod):
+                        self._scratch_pooled_buf = torch_mod.empty(pooled_shape, dtype=buf_dtype, device=run_dev)
                     self._scratch_pooled_key = pooled_key
                 pooled_buf = self._scratch_pooled_buf
 
@@ -1063,6 +1088,12 @@ class _FastClipHandleHolder:
                         self.unload_vram()
                     except Exception as exc:  # noqa: BLE001
                         _LOG.warning("QuantFuncFastCLIP: unload_vram after encode failed: %s", exc)
+                    post_cb = getattr(self, "_post_unload_cb", None)
+                    if callable(post_cb):
+                        try:
+                            post_cb()
+                        except Exception as exc:  # noqa: BLE001
+                            _LOG.warning("QuantFuncFastCLIP: aux offload after encode failed: %s", exc)
 
             target_dt = out_dtype if out_dtype is not None else torch_mod.float32
             if all_pad:
@@ -1275,29 +1306,419 @@ def _read_small_aux_tensors(
     fh, file_size = _open_regular_ro(real_path)
     mm = _open_mmap_ro(fh, file_size)
     try:
-        for k, info, is_tok in to_read:
-            t = _read_single_st_tensor(fh, data_start, info, k, torch_mod, mm=mm, file_size=file_size)
-            if is_tok:
-                tokenizer_data[k] = t
-            else:
-                if info["dtype"] in _FP8_ST_DTYPES:
-                    sc_t = None
-                    sc_k = fp8_aux_scales.get(k)
-                    if sc_k is not None:
-                        sc_info = tensors[sc_k]
-                        sc_lo, sc_hi = sc_info["data_offsets"]
-                        sc_bytes = int(sc_hi) - int(sc_lo)
-                        if 0 <= sc_bytes <= lim.max_aux_tensor_bytes:
-                            sc_t = _read_single_st_tensor(
-                                fh, data_start, sc_info, sc_k, torch_mod, mm=mm, file_size=file_size
-                            )
-                    t = _dequant_fp8_aux_to_bf16(t, sc_t, torch_mod)
-                aux_sd[k] = t
+        with _non_inference_ctx(torch_mod):
+            for k, info, is_tok in to_read:
+                t = _read_single_st_tensor(fh, data_start, info, k, torch_mod, mm=mm, file_size=file_size)
+                if is_tok:
+                    tokenizer_data[k] = t
+                else:
+                    if info["dtype"] in _FP8_ST_DTYPES:
+                        sc_t = None
+                        sc_k = fp8_aux_scales.get(k)
+                        if sc_k is not None:
+                            sc_info = tensors[sc_k]
+                            sc_lo, sc_hi = sc_info["data_offsets"]
+                            sc_bytes = int(sc_hi) - int(sc_lo)
+                            if 0 <= sc_bytes <= lim.max_aux_tensor_bytes:
+                                sc_t = _read_single_st_tensor(
+                                    fh, data_start, sc_info, sc_k, torch_mod, mm=mm, file_size=file_size
+                                )
+                        t = _dequant_fp8_aux_to_bf16(t, sc_t, torch_mod)
+                    aux_sd[k] = t
     finally:
         if mm is not None:
             mm.close()
         fh.close()
     return tokenizer_data, aux_sd
+
+
+def _safe_tensor_version(t: Any) -> int | None:
+    is_inf = getattr(t, "is_inference", None)
+    if callable(is_inf) and bool(is_inf()):
+        return None
+    return int(t._version)  # noqa: SLF001
+
+
+def _find_embed_prefix(tensors: Mapping[str, Any]) -> str | None:
+    for pfx in _EMBED_WEIGHT_PREFIXES:
+        if f"{pfx}.weight" in tensors:
+            return pfx
+    return None
+
+
+def _embed_dtype_spec(dt_name: str, torch_mod: Any) -> tuple[Any, int, str]:
+    table = {
+        "BF16": ("bfloat16", 2, "BF16"),
+        "F16": ("float16", 2, "F16"),
+        "FP16": ("float16", 2, "F16"),
+        "F32": ("float32", 4, "F32"),
+        "FP32": ("float32", 4, "F32"),
+        "F8_E4M3": ("float8_e4m3fn", 1, "F8_E4M3"),
+        "I8": ("int8", 1, "I8"),
+    }
+    entry = table.get(str(dt_name))
+    if entry is None:
+        raise ValueError(f"QuantFuncFastCLIP: unsupported embedding dtype {dt_name!r}")
+    attr, elem_bytes, canonical = entry
+    torch_dt = getattr(torch_mod, attr, None)
+    if torch_dt is None:
+        raise ValueError(f"QuantFuncFastCLIP: torch has no dtype {attr!r} for embedding {dt_name!r}")
+    return torch_dt, elem_bytes, canonical
+
+
+def _non_inference_ctx(torch_mod: Any) -> contextlib.ExitStack:
+    stack = contextlib.ExitStack()
+    inf_fn = getattr(torch_mod, "inference_mode", None)
+    if callable(inf_fn):
+        stack.enter_context(inf_fn(False))
+    ng_fn = getattr(torch_mod, "no_grad", None)
+    if callable(ng_fn):
+        stack.enter_context(ng_fn())
+    return stack
+
+
+def _apply_regular_diamond_h256_f32(x: Any, torch_mod: Any) -> Any:
+    """Inverse 4-stage Radix-4 H_256 transform matching the native host embedding table."""
+    lim = _clip_limits()
+    gs = int(lim.convrot_gs)
+    inv_16 = float(lim.h256_inv_scale)
+    orig_shape = tuple(int(d) for d in x.shape)
+    h = orig_shape[-1]
+    if h <= 0 or (h % gs) != 0:
+        raise ValueError(f"QuantFuncFastCLIP: embedding convrot requires hidden_size % {gs} == 0, got {h}")
+    n_rows = int(x.numel()) // h
+    if n_rows == 0:
+        return x
+    y = x.reshape(n_rows, h // gs, gs)
+    stride = 1
+    while stride < gs:
+        step = stride * 4
+        n_groups = gs // step
+        v = y.reshape(n_rows, h // gs, n_groups, 4, stride)
+        a = v[..., 0, :]
+        b = v[..., 1, :]
+        c = v[..., 2, :]
+        d = v[..., 3, :]
+        s = (a + b) + (c + d)
+        y = torch_mod.stack((s - 2.0 * d, s - 2.0 * c, s - 2.0 * b, s - 2.0 * a), dim=-2).reshape(
+            n_rows, h // gs, gs
+        )
+        stride *= 4
+    return (y * inv_16).reshape(orig_shape)
+
+
+@_qfe.console_safe_methods
+class _HostEmbedRowReader:
+    """Zero-VRAM, zero-full-table-copy token-sliced embedding reader mirroring C++ HostEmbedTable."""
+
+    def __init__(
+        self,
+        *,
+        real_path: str,
+        hdr_info: Mapping[str, Any],
+        embed_prefix: str,
+        scale_by_sqrt_h: bool,
+        torch_mod: Any,
+    ) -> None:
+        lim = _clip_limits()
+        tensors = hdr_info["tensors"]
+        data_start = int(hdr_info["data_start"])
+        w_key = f"{embed_prefix}.weight"
+        w_info = tensors.get(w_key)
+        if not isinstance(w_info, Mapping):
+            raise ValueError(f"QuantFuncFastCLIP: missing embedding tensor {w_key!r}")
+        shape = list(w_info["shape"])
+        if len(shape) != 2 or int(shape[0]) <= 0 or int(shape[1]) <= 0:
+            raise ValueError(f"QuantFuncFastCLIP: embedding weight {w_key!r} must be 2D, got {shape!r}")
+        vocab_size = int(shape[0])
+        hidden_size = int(shape[1])
+        w_torch_dt, w_elem_bytes, w_canon_dt = _embed_dtype_spec(w_info["dtype"], torch_mod)
+        w_lo, w_hi = int(w_info["data_offsets"][0]), int(w_info["data_offsets"][1])
+        row_bytes = hidden_size * w_elem_bytes
+        total_bytes = vocab_size * row_bytes
+        if w_lo < 0 or (w_hi - w_lo) < total_bytes:
+            raise ValueError(f"QuantFuncFastCLIP: truncated embedding payload {w_key!r}")
+
+        fh, file_size = _open_regular_ro(real_path)
+        try:
+            if data_start + w_hi > file_size:
+                raise ValueError(f"QuantFuncFastCLIP: truncated embedding payload {w_key!r}")
+
+            # Optional <prefix>.comfy_quant JSON for Regular Diamond ConvRot-256.
+            has_convrot_h256 = False
+            cq_key = f"{embed_prefix}.comfy_quant"
+            cq_obj: dict[str, Any] | None = None
+            for cname, cdict in hdr_info.get("comfy_quant_entries") or ():
+                if cname == cq_key and isinstance(cdict, Mapping):
+                    cq_obj = dict(cdict)
+                    break
+            if cq_obj is None and cq_key in tensors:
+                cq_info = tensors[cq_key]
+                cq_lo, cq_hi = int(cq_info["data_offsets"][0]), int(cq_info["data_offsets"][1])
+                cq_nbytes = cq_hi - cq_lo
+                if cq_nbytes < 2 or cq_nbytes > lim.max_comfy_quant_bytes or data_start + cq_hi > file_size:
+                    raise ValueError(f"QuantFuncFastCLIP: invalid .comfy_quant tensor {cq_key!r}")
+                fh.seek(data_start + cq_lo)
+                cq_raw = fh.read(cq_nbytes)
+                if len(cq_raw) != cq_nbytes:
+                    raise ValueError(f"QuantFuncFastCLIP: truncated .comfy_quant tensor {cq_key!r}")
+                parsed = _qfh.strict_json_loads(cq_raw.decode("utf-8"), context=cq_key)
+                if isinstance(parsed, dict):
+                    cq_obj = parsed
+            if cq_obj is not None and cq_obj.get("convrot") is True:
+                raw_gs = cq_obj.get("convrot_groupsize", lim.convrot_gs)
+                if isinstance(raw_gs, bool) or int(raw_gs) != int(lim.convrot_gs) or (hidden_size % int(lim.convrot_gs)) != 0:
+                    raise ValueError(
+                        "QuantFuncFastCLIP: embedding convrot requires convrot_groupsize==256 and H % 256 == 0"
+                    )
+                has_convrot_h256 = True
+
+            # Optional scale tensor (.weight_scale or .scale_weight).
+            scale_kind = "none"
+            scale_torch_dt: Any = None
+            scale_elem_bytes = 0
+            scale_abs_offset = 0
+            scalar_scale_f32 = 1.0
+
+            sc_key: str | None = None
+            sc_info: Mapping[str, Any] | None = None
+            for sfx in _EMBED_SCALE_SUFFIXES:
+                cand = f"{embed_prefix}{sfx}"
+                if cand in tensors:
+                    sc_key = cand
+                    sc_info = tensors[cand]
+                    break
+
+            if sc_info is not None and sc_key is not None:
+                sc_torch_dt, sc_elem_bytes, sc_canon_dt = _embed_dtype_spec(sc_info["dtype"], torch_mod)
+                if sc_canon_dt not in ("F32", "BF16", "F16"):
+                    raise ValueError(f"QuantFuncFastCLIP: embedding scale {sc_key!r} must be float, got {sc_canon_dt!r}")
+                sc_shape = [int(d) for d in sc_info["shape"]]
+                sc_lo, sc_hi = int(sc_info["data_offsets"][0]), int(sc_info["data_offsets"][1])
+                if sc_lo < 0 or data_start + sc_hi > file_size:
+                    raise ValueError(f"QuantFuncFastCLIP: truncated embedding scale {sc_key!r}")
+                if sc_shape in ([], [1], [1, 1]):
+                    if (sc_hi - sc_lo) < sc_elem_bytes:
+                        raise ValueError(f"QuantFuncFastCLIP: truncated scalar embedding scale {sc_key!r}")
+                    fh.seek(data_start + sc_lo)
+                    sc_raw = fh.read(sc_elem_bytes)
+                    if len(sc_raw) != sc_elem_bytes:
+                        raise ValueError(f"QuantFuncFastCLIP: truncated scalar embedding scale {sc_key!r}")
+                    with _non_inference_ctx(torch_mod):
+                        scalar_scale_f32 = float(
+                            torch_mod.frombuffer(bytearray(sc_raw), dtype=sc_torch_dt)
+                            .to(dtype=torch_mod.float32)
+                            .item()
+                        )
+                    if not math.isfinite(scalar_scale_f32):
+                        raise ValueError(f"QuantFuncFastCLIP: non-finite scalar embedding scale {sc_key!r}")
+                    scale_kind = "scalar"
+                elif sc_shape in ([vocab_size], [vocab_size, 1]):
+                    if (sc_hi - sc_lo) < vocab_size * sc_elem_bytes:
+                        raise ValueError(f"QuantFuncFastCLIP: truncated per-token embedding scale {sc_key!r}")
+                    scale_kind = "per_token"
+                    scale_torch_dt = sc_torch_dt
+                    scale_elem_bytes = sc_elem_bytes
+                    scale_abs_offset = data_start + sc_lo
+                else:
+                    raise ValueError(
+                        f"QuantFuncFastCLIP: embedding scale {sc_key!r} must be scalar, [V], or [V,1], got {sc_shape!r}"
+                    )
+            elif w_canon_dt == "I8":
+                raise ValueError(
+                    f"QuantFuncFastCLIP: INT8 embedding {w_key!r} requires .weight_scale or .scale_weight"
+                )
+        finally:
+            fh.close()
+
+        self._real_path = real_path
+        self.embed_prefix = embed_prefix
+        self.vocab_size = vocab_size
+        self.hidden_size = hidden_size
+        self._weight_torch_dt = w_torch_dt
+        self._weight_canon_dt = w_canon_dt
+        self._weight_row_bytes = row_bytes
+        self._weight_abs_offset = data_start + w_lo
+        self._has_convrot_h256 = has_convrot_h256
+        self._scale_kind = scale_kind
+        self._scale_torch_dt = scale_torch_dt
+        self._scale_elem_bytes = scale_elem_bytes
+        self._scale_abs_offset = scale_abs_offset
+        self._scalar_scale_f32 = scalar_scale_f32
+        self._scale_by_sqrt_h = bool(scale_by_sqrt_h)
+        self._embed_scale_factor = float(math.sqrt(float(hidden_size))) if self._scale_by_sqrt_h else 1.0
+        self._fp16_finite_max = float(lim.fp16_finite_max)
+        self._cache_max_rows = int(lim.embed_cache_max_rows)
+        self._cache: OrderedDict[tuple[Any, int], Any] = OrderedDict()
+        self._lock = threading.Lock()
+
+    @classmethod
+    def try_create(
+        cls,
+        *,
+        real_path: str | None,
+        hdr_info: Mapping[str, Any] | None,
+        holder: _FastClipHandleHolder,
+        torch_mod: Any,
+    ) -> _HostEmbedRowReader | None:
+        if not real_path or not isinstance(hdr_info, Mapping):
+            return None
+        tensors = hdr_info.get("tensors")
+        if not isinstance(tensors, Mapping) or "data_start" not in hdr_info:
+            return None
+        embed_prefix = _find_embed_prefix(tensors)
+        if embed_prefix is None:
+            return None
+        if not os.path.isfile(real_path):
+            return None
+        scale_by_sqrt_h = int(getattr(holder.info, "arch", _qf_capi.QF_CLIP_ARCH_UNKNOWN)) in (
+            _qf_capi.QF_CLIP_ARCH_GEMMA3,
+            _qf_capi.QF_CLIP_ARCH_GEMMA4,
+        )
+        return cls(
+            real_path=real_path,
+            hdr_info=hdr_info,
+            embed_prefix=embed_prefix,
+            scale_by_sqrt_h=scale_by_sqrt_h,
+            torch_mod=torch_mod,
+        )
+
+    def _read_and_decode_rows(self, tids: list[int], *, out_dtype: Any, torch_mod: Any) -> Any:
+        n = len(tids)
+        raw_u8 = torch_mod.empty((n, self._weight_row_bytes), dtype=torch_mod.uint8)
+        sc_u8 = (
+            torch_mod.empty((n, self._scale_elem_bytes), dtype=torch_mod.uint8)
+            if self._scale_kind == "per_token"
+            else None
+        )
+        fh, _file_size = _open_regular_ro(self._real_path)
+        try:
+            use_readinto = hasattr(raw_u8, "numpy") and hasattr(fh, "readinto")
+            for i, tid in enumerate(tids):
+                off = self._weight_abs_offset + tid * self._weight_row_bytes
+                fh.seek(off)
+                if use_readinto:
+                    mv = memoryview(raw_u8[i].numpy())
+                    try:
+                        got = fh.readinto(mv)
+                    finally:
+                        mv.release()
+                    if got is None or int(got) != self._weight_row_bytes:
+                        raise RuntimeError(f"QuantFuncFastCLIP: truncated embedding row tid={tid}")
+                else:
+                    chunk = fh.read(self._weight_row_bytes)
+                    if len(chunk) != self._weight_row_bytes:
+                        raise RuntimeError(f"QuantFuncFastCLIP: truncated embedding row tid={tid}")
+                    raw_u8[i].copy_(torch_mod.frombuffer(bytearray(chunk), dtype=torch_mod.uint8))
+
+            if sc_u8 is not None:
+                use_sc_readinto = hasattr(sc_u8, "numpy") and hasattr(fh, "readinto")
+                for i, tid in enumerate(tids):
+                    sc_off = self._scale_abs_offset + tid * self._scale_elem_bytes
+                    fh.seek(sc_off)
+                    if use_sc_readinto:
+                        mv = memoryview(sc_u8[i].numpy())
+                        try:
+                            got = fh.readinto(mv)
+                        finally:
+                            mv.release()
+                        if got is None or int(got) != self._scale_elem_bytes:
+                            raise RuntimeError(f"QuantFuncFastCLIP: truncated embedding scale row tid={tid}")
+                    else:
+                        chunk = fh.read(self._scale_elem_bytes)
+                        if len(chunk) != self._scale_elem_bytes:
+                            raise RuntimeError(f"QuantFuncFastCLIP: truncated embedding scale row tid={tid}")
+                        sc_u8[i].copy_(torch_mod.frombuffer(bytearray(chunk), dtype=torch_mod.uint8))
+        finally:
+            fh.close()
+
+        raw_rows = raw_u8.view(self._weight_torch_dt).reshape(n, self.hidden_size)
+        if (
+            self._weight_torch_dt == out_dtype
+            and self._scale_kind == "none"
+            and not self._has_convrot_h256
+            and not self._scale_by_sqrt_h
+            and out_dtype != torch_mod.float16
+        ):
+            return raw_rows
+
+        row_scales: Any = None
+        if self._scale_kind == "scalar":
+            row_scales = self._scalar_scale_f32
+        elif sc_u8 is not None:
+            row_scales = sc_u8.view(self._scale_torch_dt).reshape(n, 1).to(dtype=torch_mod.float32)
+            if not bool(torch_mod.isfinite(row_scales).all().item()):
+                raise ValueError("QuantFuncFastCLIP: non-finite per-token embedding scale")
+
+        if self._weight_canon_dt == "F8_E4M3":
+            y = raw_rows.to(dtype=torch_mod.float32)
+            scaled = y * row_scales if row_scales is not None else y
+            y = torch_mod.where(torch_mod.isfinite(y), scaled, torch_mod.zeros_like(y))
+        else:
+            y = raw_rows.to(dtype=torch_mod.float32)
+            if row_scales is not None:
+                y = y * row_scales
+
+        if self._has_convrot_h256:
+            y = _apply_regular_diamond_h256_f32(y, torch_mod)
+        if self._scale_by_sqrt_h:
+            y = y * self._embed_scale_factor
+        if out_dtype == torch_mod.float16:
+            y = torch_mod.where(
+                torch_mod.isfinite(y),
+                y.clamp(-self._fp16_finite_max, self._fp16_finite_max),
+                y,
+            )
+            return y.to(dtype=torch_mod.float16)
+        return y.to(dtype=out_dtype)
+
+    def lookup(self, ids_cpu: Any, *, out_dtype: Any, device: Any, torch_mod: Any) -> Any:
+        with _non_inference_ctx(torch_mod):
+            if ids_cpu.ndim != 2:
+                raise ValueError(f"QuantFuncFastCLIP: embedding lookup expects 2D input_ids, got {tuple(ids_cpu.shape)}")
+            bsz, seq_len = int(ids_cpu.shape[0]), int(ids_cpu.shape[1])
+            if bsz == 0 or seq_len == 0:
+                return torch_mod.empty((bsz, seq_len, self.hidden_size), dtype=out_dtype, device=device)
+            flat_ids = ids_cpu.reshape(-1)
+            min_id = int(flat_ids.min().item())
+            max_id = int(flat_ids.max().item())
+            if min_id < 0 or max_id >= self.vocab_size:
+                raise ValueError(
+                    f"QuantFuncFastCLIP: token_id out of [0, {self.vocab_size}): min={min_id}, max={max_id}"
+                )
+            uniq_ids, inv_idx = torch_mod.unique(flat_ids, sorted=True, return_inverse=True)
+            uniq_list = [int(x) for x in uniq_ids.tolist()]
+            resolved_rows: list[Any] = [None] * len(uniq_list)
+            missing_pos: list[int] = []
+            missing_tids: list[int] = []
+            with self._lock:
+                for pos, tid in enumerate(uniq_list):
+                    key = (out_dtype, tid)
+                    cached = self._cache.get(key)
+                    if cached is not None:
+                        self._cache.move_to_end(key)
+                        resolved_rows[pos] = cached
+                    else:
+                        missing_pos.append(pos)
+                        missing_tids.append(tid)
+
+            if missing_tids:
+                decoded_batch = self._read_and_decode_rows(missing_tids, out_dtype=out_dtype, torch_mod=torch_mod)
+                with self._lock:
+                    for idx_m, (pos, tid) in enumerate(zip(missing_pos, missing_tids)):
+                        row_t = decoded_batch[idx_m].clone()
+                        resolved_rows[pos] = row_t
+                        key = (out_dtype, tid)
+                        self._cache[key] = row_t
+                        self._cache.move_to_end(key)
+                    while len(self._cache) > self._cache_max_rows:
+                        self._cache.popitem(last=False)
+
+            table_u = torch_mod.stack(resolved_rows, dim=0)
+            out_cpu = table_u.index_select(0, inv_idx.to(dtype=torch_mod.long)).reshape(bsz, seq_len, self.hidden_size)
+            if device is not None and out_cpu.device != device:
+                return out_cpu.to(device=device)
+            return out_cpu
 
 
 def _find_clip_submodules(cond_stage_model: Any) -> list[Any]:
@@ -1322,14 +1743,22 @@ def _normalize_aux_state_dict(aux_sd: Mapping[str, Any], *, include_aggregate_al
     return out
 
 
-def _assign_aux_state_dicts(orig_trs: list[Any], cond_stage_model: Any, aux_sd: Mapping[str, Any]) -> None:
+def _assign_aux_state_dicts(
+    orig_trs: list[Any],
+    cond_stage_model: Any,
+    aux_sd: Mapping[str, Any],
+    torch_mod: Any = None,
+) -> None:
     if not aux_sd:
         return
+    if torch_mod is None:
+        import torch as torch_mod  # noqa: PLC0415
     norm_aux = _normalize_aux_state_dict(aux_sd, include_aggregate_alias=False)
-    for tr_mod in orig_trs:
-        tr_mod.load_state_dict(norm_aux, strict=False, assign=True)
     cond_aux = _normalize_aux_state_dict(aux_sd, include_aggregate_alias=True)
-    cond_stage_model.load_state_dict(cond_aux, strict=False, assign=True)
+    with _non_inference_ctx(torch_mod):
+        for tr_mod in orig_trs:
+            tr_mod.load_state_dict(norm_aux, strict=False, assign=True)
+        cond_stage_model.load_state_dict(cond_aux, strict=False, assign=True)
 
 
 def _materialize_remaining_meta_params(
@@ -1338,18 +1767,19 @@ def _materialize_remaining_meta_params(
     *,
     skip_mod_ids: set[int] | None = None,
 ) -> None:
-    for mod in root_mod.modules():
-        if skip_mod_ids is not None and id(mod) in skip_mod_ids:
-            continue
-        for pname, param in list(mod._parameters.items()):  # noqa: SLF001
-            if param is not None and getattr(param.device, "type", None) == "meta":
-                mod.register_parameter(
-                    pname,
-                    torch_mod.nn.Parameter(
-                        torch_mod.zeros(param.shape, dtype=param.dtype, device="cpu"),
-                        requires_grad=False,
-                    ),
-                )
+    with _non_inference_ctx(torch_mod):
+        for mod in root_mod.modules():
+            if skip_mod_ids is not None and id(mod) in skip_mod_ids:
+                continue
+            for pname, param in list(mod._parameters.items()):  # noqa: SLF001
+                if param is not None and getattr(param.device, "type", None) == "meta":
+                    mod.register_parameter(
+                        pname,
+                        torch_mod.nn.Parameter(
+                            torch_mod.zeros(param.shape, dtype=param.dtype, device="cpu"),
+                            requires_grad=False,
+                        ),
+                    )
 
 
 def _attach_fast_clip_adapters(
@@ -1394,47 +1824,105 @@ def _attach_fast_clip_adapters(
         with vision_state["lock"]:
             if vision_state["loaded"]:
                 return
-            if real_path and isinstance(hdr_info, dict):
-                _tok_unused, vis_sd = _read_small_aux_tensors(
-                    real_path,
-                    hdr_info,
-                    torch_mod,
-                    include_text=False,
-                    include_vision=True,
-                )
-                if vis_sd:
-                    _assign_aux_state_dicts(orig_trs, clip.cond_stage_model, vis_sd)
-            for v_root in vision_roots:
-                _materialize_remaining_meta_params(v_root, torch_mod)
+            with _non_inference_ctx(torch_mod):
+                if real_path and isinstance(hdr_info, dict):
+                    _tok_unused, vis_sd = _read_small_aux_tensors(
+                        real_path,
+                        hdr_info,
+                        torch_mod,
+                        include_text=False,
+                        include_vision=True,
+                    )
+                    if vis_sd:
+                        _assign_aux_state_dicts(orig_trs, clip.cond_stage_model, vis_sd, torch_mod)
+                for v_root in vision_roots:
+                    _materialize_remaining_meta_params(v_root, torch_mod)
             vision_state["loaded"] = True
+
+    def _offload_aux_modules(offload_dev: Any = None) -> None:
+        dst_dev = offload_dev if offload_dev is not None else torch_mod.device("cpu")
+        if isinstance(dst_dev, str):
+            dst_dev = torch_mod.device(dst_dev)
+        with _non_inference_ctx(torch_mod):
+            if vision_state["loaded"]:
+                for v_root in vision_roots:
+                    if any(
+                        getattr(t, "device", None) != dst_dev
+                        for t in (*v_root.parameters(), *v_root.buffers())
+                        if t is not None
+                    ):
+                        v_root.to(dst_dev)
+            for proxy_obj in proxies:
+                tc_mod = getattr(proxy_obj, "text_connector", None)
+                if tc_mod is not None and any(
+                    getattr(t, "device", None) != dst_dev
+                    for t in (*tc_mod.parameters(), *tc_mod.buffers())
+                    if t is not None
+                ):
+                    tc_mod.to(dst_dev)
 
     if has_deferred_vision:
         for v_root in vision_roots:
             if hasattr(v_root, "register_forward_pre_hook"):
                 v_root.register_forward_pre_hook(lambda _mod, _args: _load_deferred_vision())
 
+    row_reader = _HostEmbedRowReader.try_create(
+        real_path=real_path,
+        hdr_info=hdr_info,
+        holder=holder,
+        torch_mod=torch_mod,
+    )
+
     @_qfe.console_safe_methods
     class _FastClipEmbedShim(nn.Module):
-        def __init__(self, hidden_size: int) -> None:
+        def __init__(self, hidden_size: int, reader: _HostEmbedRowReader | None = None) -> None:
             super().__init__()
             self.hidden_size = int(hidden_size)
+            self._row_reader = reader
             self._alloc_records: list[Any] = []
-            self.weight = nn.Parameter(torch_mod.empty((1,), dtype=torch_mod.float32, device="cpu"), requires_grad=False)
+            with _non_inference_ctx(torch_mod):
+                self.weight = nn.Parameter(
+                    torch_mod.empty((1,), dtype=torch_mod.float32, device="cpu"),
+                    requires_grad=False,
+                )
 
         def forward(self, input_ids: Any, out_dtype: Any = None) -> Any:
-            ids_cpu = input_ids.detach().to(device="cpu", dtype=torch_mod.int32).contiguous()
-            dt = out_dtype if out_dtype is not None else torch_mod.float32
-            out = torch_mod.zeros(
-                (int(input_ids.shape[0]), int(input_ids.shape[1]), self.hidden_size),
-                dtype=dt,
-                device=input_ids.device,
+            in_inf_mode = bool(
+                callable(getattr(torch_mod, "is_inference_mode_enabled", None))
+                and torch_mod.is_inference_mode_enabled()
             )
-            self._alloc_records.append(SimpleNamespace(ids=ids_cpu, tensor=out, version=int(out._version)))
-            return out
+            with _non_inference_ctx(torch_mod):
+                ids_cpu = input_ids.detach().to(device="cpu", dtype=torch_mod.int32).contiguous()
+                dt = out_dtype if out_dtype is not None else torch_mod.float32
+                if self._row_reader is not None:
+                    out = self._row_reader.lookup(
+                        ids_cpu,
+                        out_dtype=dt,
+                        device=input_ids.device,
+                        torch_mod=torch_mod,
+                    )
+                    has_real = True
+                else:
+                    out = torch_mod.zeros(
+                        (int(input_ids.shape[0]), int(input_ids.shape[1]), self.hidden_size),
+                        dtype=dt,
+                        device=input_ids.device,
+                    )
+                    has_real = False
+                self._alloc_records.append(
+                    SimpleNamespace(
+                        ids=ids_cpu,
+                        tensor=out,
+                        version=_safe_tensor_version(out),
+                        has_real_embeds=bool(has_real),
+                        in_inference_mode=in_inf_mode,
+                    )
+                )
+                return out
 
     for sub in _find_clip_submodules(clip.cond_stage_model):
         orig_tr = sub.transformer
-        embed_shim = _FastClipEmbedShim(int(holder.info.hidden_size))
+        embed_shim = _FastClipEmbedShim(int(holder.info.hidden_size), row_reader)
         orig_forward = orig_tr.forward
 
         @_qfe.console_safe_methods
@@ -1451,13 +1939,31 @@ def _attach_fast_clip_adapters(
                 for attr in ("preprocess_embed", "build_image_inputs"):
                     raw_fn = getattr(wrapped, attr, None)
                     if callable(raw_fn):
-                        def _make_mm_guard(fn: Any = raw_fn) -> Any:
+                        def _make_mm_guard(fn: Any = raw_fn, attr_name: str = attr) -> Any:
                             def _guarded(*args: Any, **kwargs: Any) -> Any:
                                 _load_deferred_vision()
+                                if attr_name == "preprocess_embed":
+                                    target_dev = kwargs.get("device")
+                                    if target_dev is None and len(args) >= 2:
+                                        target_dev = args[1]
+                                    if isinstance(target_dev, str):
+                                        target_dev = torch_mod.device(target_dev)
+                                    if getattr(target_dev, "type", None) == "cuda":
+                                        if (
+                                            getattr(target_dev, "index", None) is None
+                                            and hasattr(torch_mod, "cuda")
+                                            and callable(getattr(torch_mod.cuda, "current_device", None))
+                                        ):
+                                            target_dev = torch_mod.device("cuda", int(torch_mod.cuda.current_device()))
+                                        with _non_inference_ctx(torch_mod):
+                                            for v_root in vision_roots:
+                                                first_vp = next(v_root.parameters(), None)
+                                                if first_vp is not None and getattr(first_vp, "device", None) != target_dev:
+                                                    v_root.to(target_dev)
                                 return fn(*args, **kwargs)
                             return _guarded
                         setattr(self, attr, _make_mm_guard())
-                for mod_attr in ("text_connector", *_VISION_CHILD_ATTRS, "audio_projector"):
+                for mod_attr in ("text_connector", *_VISION_CHILD_ATTRS, "audio_projector", "audio_model", "audio_tower"):
                     mod_val = getattr(wrapped, mod_attr, None)
                     if isinstance(mod_val, nn.Module):
                         setattr(self, mod_attr, mod_val)
@@ -1509,8 +2015,24 @@ def _attach_fast_clip_adapters(
                 deepstack = kwargs.get("deepstack_embeds", None)
                 if has_images:
                     _load_deferred_vision()
-                if has_images and embeds is not None and pos_ids is None and hasattr(wrapped, "build_image_inputs"):
-                    pos_ids, vis_mask, deepstack = wrapped.build_image_inputs(embeds, embeds_info)
+                if has_images and embeds is not None and pos_ids is None:
+                    if hasattr(wrapped, "build_image_inputs"):
+                        pos_ids, vis_mask, deepstack = wrapped.build_image_inputs(embeds, embeds_info)
+                    elif (
+                        "Qwen25_7BVLI" in mro_names
+                        or "Qwen35" in mro_names
+                        or any(
+                            isinstance(e.get("extra"), (dict, list, tuple)) or hasattr(e.get("extra"), "shape")
+                            for e in embeds_info
+                            if e.get("type") == "image"
+                        )
+                    ):
+                        try:
+                            from comfy.text_encoders.qwen_vl import qwen2vl_mrope_position_ids  # noqa: PLC0415
+
+                            pos_ids = qwen2vl_mrope_position_ids(embeds_info, int(embeds.shape[1]), embeds.device)
+                        except Exception:  # noqa: BLE001
+                            pass
                 bsz_cur = int(embeds.shape[0]) if embeds is not None else (int(x.shape[0]) if x is not None else 0)
                 seq_cur = int(embeds.shape[1]) if embeds is not None else (int(x.shape[1]) if x is not None else 0)
                 if (
@@ -1539,9 +2061,41 @@ def _attach_fast_clip_adapters(
                     if x is not None:
                         ids_host = x
                     elif embeds is not None:
-                        all_recs_unmodified = bool(recs) and all(
-                            int(r.tensor._version) == int(r.version) for r in recs
+                        in_inf_mode = bool(
+                            callable(getattr(torch_mod, "is_inference_mode_enabled", None))
+                            and torch_mod.is_inference_mode_enabled()
                         )
+                        any_rec_inf = any(bool(getattr(r, "in_inference_mode", False)) for r in recs)
+                        need_value_verify = in_inf_mode or any_rec_inf
+                        all_recs_real = bool(recs) and all(bool(getattr(r, "has_real_embeds", False)) for r in recs)
+
+                        def _pristine_rec_ref(r: Any) -> Any:
+                            if getattr(r, "has_real_embeds", False) and self._shim._row_reader is not None:
+                                return self._shim._row_reader.lookup(
+                                    r.ids,
+                                    out_dtype=r.tensor.dtype,
+                                    device=torch_mod.device("cpu"),
+                                    torch_mod=torch_mod,
+                                )
+                            return torch_mod.zeros(
+                                tuple(r.tensor.shape),
+                                dtype=r.tensor.dtype,
+                                device=r.tensor.device,
+                            )
+
+                        def _rec_is_unmodified(r: Any) -> bool:
+                            cur_ver = _safe_tensor_version(r.tensor)
+                            if r.version is None or cur_ver is None or cur_ver != int(r.version):
+                                return False
+                            if need_value_verify:
+                                exp = _pristine_rec_ref(r)
+                                if exp.device != r.tensor.device or exp.dtype != r.tensor.dtype:
+                                    exp = exp.to(device=r.tensor.device, dtype=r.tensor.dtype)
+                                return bool(torch_mod.equal(r.tensor, exp))
+                            return True
+
+                        rec_unmod_flags = [_rec_is_unmodified(r) for r in recs]
+                        all_recs_unmodified = bool(recs) and all(rec_unmod_flags)
                         is_single_exact = len(recs) == 1 and embeds is recs[0].tensor
                         is_derived_batch = (
                             bool(recs)
@@ -1550,10 +2104,27 @@ def _attach_fast_clip_adapters(
                             and sum(int(r.ids.shape[0]) for r in recs) == int(embeds.shape[0])
                             and all(int(r.ids.shape[1]) == int(embeds.shape[1]) for r in recs)
                         )
+                        embeds_ver = _safe_tensor_version(embeds)
+                        if not need_value_verify and embeds_ver is not None:
+                            embeds_unmodified = embeds_ver == 0
+                        elif no_mm_inject and all_recs_unmodified and (is_single_exact or is_derived_batch):
+                            if is_single_exact:
+                                embeds_unmodified = True
+                            else:
+                                ref = recs[0].tensor if len(recs) == 1 else torch_mod.cat([r.tensor for r in recs], dim=0)
+                                ref_cmp = (
+                                    ref.to(device=embeds.device, dtype=embeds.dtype)
+                                    if (ref.device != embeds.device or ref.dtype != embeds.dtype)
+                                    else ref
+                                )
+                                embeds_unmodified = bool(torch_mod.equal(embeds, ref_cmp))
+                        else:
+                            embeds_unmodified = False
+
                         if (
                             no_mm_inject
                             and all_recs_unmodified
-                            and int(embeds._version) == 0
+                            and embeds_unmodified
                             and (is_single_exact or is_derived_batch)
                         ):
                             ids_host = recs[0].ids if len(recs) == 1 else torch_mod.cat([r.ids for r in recs], dim=0)
@@ -1561,7 +2132,8 @@ def _attach_fast_clip_adapters(
                             not has_images
                             and not embeds_info
                             and recs
-                            and any(int(r.tensor._version) == int(r.version) for r in recs)
+                            and not all_recs_real
+                            and any(rec_unmod_flags)
                         ):
                             # Check meta skeleton proactively before orig_forward: PyTorch Meta dispatch on ops like F.linear
                             # can return dummy meta tensors without raising, silently corrupting downstream state.
@@ -1648,8 +2220,13 @@ def _attach_fast_clip_adapters(
                 if tc is not None and inter_h is not None:
                     first_p = next(tc.parameters(), None)
                     if first_p is not None and getattr(first_p, "device", None) != inter_h.device:
-                        tc.to(inter_h.device)
-                    inter_h = tc(inter_h)
+                        with _non_inference_ctx(torch_mod):
+                            tc.to(inter_h.device)
+                    try:
+                        inter_h = tc(inter_h)
+                    finally:
+                        if self._holder.unload_after_encode:
+                            _offload_aux_modules()
                 if pooled_h is not None:
                     return out_h, inter_h, pooled_h
                 return out_h, inter_h
@@ -1658,7 +2235,7 @@ def _attach_fast_clip_adapters(
         sub.transformer = proxy_mod
         proxies.append(proxy_mod)
 
-    _assign_aux_state_dicts(orig_trs, clip.cond_stage_model, aux_sd)
+    _assign_aux_state_dicts(orig_trs, clip.cond_stage_model, aux_sd, torch_mod)
     _materialize_remaining_meta_params(
         clip.cond_stage_model,
         torch_mod,
@@ -1780,9 +2357,10 @@ def _attach_fast_clip_adapters(
             self._sync_native_accounting()
 
         def partially_unload(self, device_to: Any, memory_to_free: int = 0, force_patch_weights: bool = False) -> int:
-            del device_to, memory_to_free, force_patch_weights
+            del memory_to_free, force_patch_weights
             hld = getattr(self, "_qf_clip_holder", None)
             freed = int(hld.unload_vram()) if hld is not None else 0
+            _offload_aux_modules(device_to if device_to is not None else self.offload_device)
             self._sync_native_accounting()
             return freed
 
@@ -1796,6 +2374,7 @@ def _attach_fast_clip_adapters(
                         hld.unload_vram()
                     except Exception:  # noqa: BLE001
                         pass
+                _offload_aux_modules(self.offload_device)
                 self.unpatch_model(self.offload_device, unpatch_weights=True)
             else:
                 self._sync_native_accounting()
@@ -1820,6 +2399,7 @@ def _attach_fast_clip_adapters(
     )
     patcher.hook_mode = getattr(base_p, "hook_mode", patcher.hook_mode)
     clip.patcher = patcher
+    holder._post_unload_cb = lambda: _offload_aux_modules(patcher.offload_device)  # noqa: SLF001
     patcher_ref = weakref.ref(patcher)
     for proxy_mod in proxies:
         proxy_mod._patcher_ref = patcher_ref  # noqa: SLF001
@@ -1849,35 +2429,39 @@ def _build_skeleton_ops(cops: Any) -> Any:
                 if _is_wrapper_aux_prefix(prefix):
                     import torch as _torch_mod  # noqa: PLC0415
 
-                    for pname, param in list(self._parameters.items()):  # noqa: SLF001
-                        full_k = f"{prefix}{pname}"
-                        if (
-                            param is not None
-                            and getattr(getattr(param, "device", None), "type", None) == "meta"
-                            and full_k in state_dict
-                            and getattr(getattr(state_dict[full_k], "device", None), "type", None) != "meta"
+                    with _non_inference_ctx(_torch_mod):
+                        for pname, param in list(self._parameters.items()):  # noqa: SLF001
+                            full_k = f"{prefix}{pname}"
+                            if (
+                                param is not None
+                                and getattr(getattr(param, "device", None), "type", None) == "meta"
+                                and full_k in state_dict
+                                and getattr(getattr(state_dict[full_k], "device", None), "type", None) != "meta"
+                            ):
+                                src_t = state_dict[full_k].detach()
+                                if callable(getattr(src_t, "is_inference", None)) and src_t.is_inference():
+                                    src_t = src_t.clone()
+                                self.register_parameter(
+                                    pname,
+                                    _torch_mod.nn.Parameter(src_t, requires_grad=False),
+                                )
+                        direct_keys = {
+                            f"{prefix}{n}" for n in (*self._parameters.keys(), *self._buffers.keys())  # noqa: SLF001
+                        }
+                        direct_keys.update(
+                            k for k in state_dict
+                            if isinstance(k, str) and k.startswith(prefix) and "." not in k[len(prefix):]
+                        )
+                        if any(
+                            getattr(state_dict[k], "is_meta", False)
+                            or getattr(getattr(state_dict[k], "device", None), "type", None) == "meta"
+                            for k in direct_keys
+                            if k in state_dict
                         ):
-                            self.register_parameter(
-                                pname,
-                                _torch_mod.nn.Parameter(state_dict[full_k].detach(), requires_grad=False),
-                            )
-                    direct_keys = {
-                        f"{prefix}{n}" for n in (*self._parameters.keys(), *self._buffers.keys())  # noqa: SLF001
-                    }
-                    direct_keys.update(
-                        k for k in state_dict
-                        if isinstance(k, str) and k.startswith(prefix) and "." not in k[len(prefix):]
-                    )
-                    if any(
-                        getattr(state_dict[k], "is_meta", False)
-                        or getattr(getattr(state_dict[k], "device", None), "type", None) == "meta"
-                        for k in direct_keys
-                        if k in state_dict
-                    ):
-                        return None
-                    return super()._load_from_state_dict(
-                        state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
-                    )
+                            return None
+                        return super()._load_from_state_dict(
+                            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+                        )
                 return None
 
         return _SkipBackboneLoadOp
@@ -1917,35 +2501,36 @@ def _build_native_fast_clip(
     load_dev = torch.device("cuda", int(device_id)) if torch.cuda.is_available() else torch.device("cpu")
     clamp_to_fp32 = not cmm.supports_cast(load_dev, torch.bfloat16)
 
-    tokenizer_data, aux_sd = _read_small_aux_tensors(real_path, hdr_info, torch, include_vision=False)
-    meta_sd: dict[str, Any] = {}
-    for k, info in hdr_info["tensors"].items():
-        if k in _TINY_STRING_TENSORS or k.endswith("_tokenizer_json"):
-            if k in tokenizer_data:
-                meta_sd[k] = tokenizer_data[k]
-            continue
-        meta_dt = _safetensors_dtype_to_torch(info["dtype"], torch)
-        if clamp_to_fp32 and meta_dt.is_floating_point:
-            meta_dt = torch.float32
-        meta_sd[k] = torch.empty(tuple(info["shape"]), dtype=meta_dt, device="meta")
+    with torch.inference_mode(False), torch.no_grad():
+        tokenizer_data, aux_sd = _read_small_aux_tensors(real_path, hdr_info, torch, include_vision=False)
+        meta_sd: dict[str, Any] = {}
+        for k, info in hdr_info["tensors"].items():
+            if k in _TINY_STRING_TENSORS or k.endswith("_tokenizer_json"):
+                if k in tokenizer_data:
+                    meta_sd[k] = tokenizer_data[k]
+                continue
+            meta_dt = _safetensors_dtype_to_torch(info["dtype"], torch)
+            if clamp_to_fp32 and meta_dt.is_floating_point:
+                meta_dt = torch.float32
+            meta_sd[k] = torch.empty(tuple(info["shape"]), dtype=meta_dt, device="meta")
 
-    model_options: dict[str, Any] = {
-        "initial_device": torch.device("meta"),
-        "load_device": load_dev,
-        "offload_device": torch.device("cpu"),
-        "custom_operations": _build_skeleton_ops(cops),
-    }
-    if clamp_to_fp32:
-        model_options["dtype"] = torch.float32
-    clip = csd.load_text_encoder_state_dicts(
-        state_dicts=[meta_sd],
-        embedding_directory=embedding_directory,
-        clip_type=clip_type,
-        model_options=model_options,
-        disable_dynamic=True,
-        tokenizer_data=tokenizer_data,
-    )
-    clip = _attach_fast_clip_adapters(clip, holder, aux_sd, torch, real_path=real_path, hdr_info=hdr_info)
+        model_options: dict[str, Any] = {
+            "initial_device": torch.device("meta"),
+            "load_device": load_dev,
+            "offload_device": torch.device("cpu"),
+            "custom_operations": _build_skeleton_ops(cops),
+        }
+        if clamp_to_fp32:
+            model_options["dtype"] = torch.float32
+        clip = csd.load_text_encoder_state_dicts(
+            state_dicts=[meta_sd],
+            embedding_directory=embedding_directory,
+            clip_type=clip_type,
+            model_options=model_options,
+            disable_dynamic=True,
+            tokenizer_data=tokenizer_data,
+        )
+        clip = _attach_fast_clip_adapters(clip, holder, aux_sd, torch, real_path=real_path, hdr_info=hdr_info)
     clip._qf_fast_clip_holder = holder
     clip._qf_clip_type = resolved_type
     if not holder.unload_after_encode:
@@ -2162,12 +2747,29 @@ class QuantFuncFastCLIP:
             )
         if st_probe != _qf_capi.QF_OK or int(info.supports_current_sm) == 0:
             diag = _format_diag(lib, "QuantFuncFastCLIP: qf_clip_probe rejected checkpoint", st_probe)
-            if is_std and (
+            is_unsup_or_sm = (
                 int(info.supports_current_sm) == 0
                 or st_probe == _qf_capi.QF_ERR_UNSUPPORTED
                 or "TE_FMT_UNSUP" in diag
                 or "TE_ARCH_UNSUP" in diag
-            ):
+                or "K_NVFP4_SM" in diag
+            )
+            q_fmts = set(hdr_info.get("quant_formats") or ())
+            is_comfy_nvfp4_sm_fallback = (
+                "nvfp4" in q_fmts
+                and q_fmts <= _COMFY_EMULATED_NVFP4_FORMATS
+                and not bool(hdr_info.get("has_bare_int_linear"))
+                and is_unsup_or_sm
+                and st_probe not in (_qf_capi.QF_ERR_IO, _qf_capi.QF_ERR_INVALID_ARG)
+            )
+            if (is_std and is_unsup_or_sm) or is_comfy_nvfp4_sm_fallback:
+                if is_comfy_nvfp4_sm_fallback:
+                    _LOG.info(
+                        "[qf_native] QuantFuncFastCLIP: %r uses NVFP4 (native FP4 Tensor Cores require SM120+); "
+                        "falling back to ComfyUI emulated NVFP4 on this GPU. "
+                        "For native QuantFunc acceleration on RTX 20/30/40 (SM75/SM86/SM89), use int8_convrot.",
+                        os.path.basename(real_path),
+                    )
                 return (
                     _fallback_stock_clip(
                         real_path=fallback_path,
@@ -2175,7 +2777,7 @@ class QuantFuncFastCLIP:
                         device_choice=device,
                         embedding_directory=emb_dir,
                         comfy_load_clip=_comfy_load_clip,
-                        emit_convert_hint=True,
+                        emit_convert_hint=is_std,
                     ),
                 )
             raise RuntimeError(

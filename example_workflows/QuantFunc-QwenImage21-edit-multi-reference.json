@@ -103,7 +103,8 @@
       },
       "widgets_values": [
         "qwen_image_21_lightning_v2_rl_4steps_lora_rank64.safetensors",
-        1.0
+        1.0,
+        "auto"
       ]
     },
     {

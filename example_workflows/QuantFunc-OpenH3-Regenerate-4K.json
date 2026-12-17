@@ -22,10 +22,10 @@
       "outputs": [],
       "properties": {},
       "widgets_values": [
-        "### QuantFunc Open-H3-Regenerate Native 4K (3840x2160 Spatial Tiled + Multi-GPU)\n\n#### Usage (English)\n1. Reuses a single **QuantFunc H3 Loader** (`MODEL`) and **QuantFunc Universal Fast VAE** (`VAE`) to upscale Stage-1 `1344x768` audio-video latents cleanly to native `3840x2160` (`4k`).\n2. Handles odd 4K latent height automatically (`2160px`) with zero bottom border artifacts, spatial multi-tile blending (`tile_mode = auto`, `latent_tile_size = 64`, `latent_tile_overlap = 8`), and streaming 4K VAE decode.\n3. For FL2VA refinement, fallback `upscale_method` enforces smooth `bilinear`/`bicubic` or neural `minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors` (`nearest-exact` is blocked).\n4. Wire **QuantFunc Multi-GPU Config** into `parallel_config` on both the loader and **QuantFunc Open-H3 Regenerate** for multi-GPU 4K acceleration.\n\n---\n\n#### 用法说明（中文）\n1. 复用同一个 **QuantFunc H3 Loader** 与 **QuantFunc Universal Fast VAE**，将 Stage 1 `1344x768` 音视频潜空间直接升级精修为原生 **4K（`3840x2160`）** 输出，避免显存双倍占用。\n2. 自动处理 `3840x2160` 奇数潜空间高度对齐（底部无黑边拉伸），通过步级空间分块羽化与流式 4K VAE 解码确保主流消费级显卡稳定出片。\n3. `upscale_model` 推荐选用 `minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors`，回退插值严禁选 `nearest-exact`（已自动防护拦截）。\n4. 多卡环境可将 **QuantFunc Multi-GPU Config** 同时连线接入 `parallel_config` 实现多卡 4K 并行推理。"
+        "### QuantFunc Open-H3-Regenerate Native 4K (3840x2160 Spatial Tiled + Multi-GPU)\n\n#### Usage (English)\n1. Reuses a single **QuantFunc H3 Loader** (`MODEL`) and **QuantFunc Universal Fast VAE** (`VAE`) to upscale Stage-1 `1344x768` audio-video latents cleanly to native `3840x2160` (`4k`).\n2. Handles odd 4K latent height automatically (`2160px`) with zero bottom border artifacts, spatial multi-tile blending (`tile_mode = tiled`, `latent_tile_size = 64`, `latent_tile_overlap = 8`), and streaming 4K VAE decode.\n3. For FL2VA refinement, fallback `upscale_method` enforces smooth `bilinear`/`bicubic` or neural `minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors` (`nearest-exact` is blocked).\n4. Wire **QuantFunc Multi-GPU Config** into `parallel_config` on both the loader and **QuantFunc Open-H3 Regenerate** for multi-GPU 4K acceleration.\n\n---\n\n#### 用法说明（中文）\n1. 复用同一个 **QuantFunc H3 Loader** 与 **QuantFunc Universal Fast VAE**，将 Stage 1 `1344x768` 音视频潜空间直接升级精修为原生 **4K（`3840x2160`）** 输出，避免显存双倍占用。\n2. 自动处理 `3840x2160` 奇数潜空间高度对齐（底部无黑边拉伸），通过步级空间分块羽化与流式 4K VAE 解码确保主流消费级显卡稳定出片。\n3. `upscale_model` 推荐选用 `minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors`，回退插值严禁选 `nearest-exact`（已自动防护拦截）。\n4. 多卡环境可将 **QuantFunc Multi-GPU Config** 同时连线接入 `parallel_config` 实现多卡 4K 并行推理。"
       ],
       "widgets_values_named": {
-        "text": "### QuantFunc Open-H3-Regenerate Native 4K (3840x2160 Spatial Tiled + Multi-GPU)\n\n#### Usage (English)\n1. Reuses a single **QuantFunc H3 Loader** (`MODEL`) and **QuantFunc Universal Fast VAE** (`VAE`) to upscale Stage-1 `1344x768` audio-video latents cleanly to native `3840x2160` (`4k`).\n2. Handles odd 4K latent height automatically (`2160px`) with zero bottom border artifacts, spatial multi-tile blending (`tile_mode = auto`, `latent_tile_size = 64`, `latent_tile_overlap = 8`), and streaming 4K VAE decode.\n3. For FL2VA refinement, fallback `upscale_method` enforces smooth `bilinear`/`bicubic` or neural `minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors` (`nearest-exact` is blocked).\n4. Wire **QuantFunc Multi-GPU Config** into `parallel_config` on both the loader and **QuantFunc Open-H3 Regenerate** for multi-GPU 4K acceleration.\n\n---\n\n#### 用法说明（中文）\n1. 复用同一个 **QuantFunc H3 Loader** 与 **QuantFunc Universal Fast VAE**，将 Stage 1 `1344x768` 音视频潜空间直接升级精修为原生 **4K（`3840x2160`）** 输出，避免显存双倍占用。\n2. 自动处理 `3840x2160` 奇数潜空间高度对齐（底部无黑边拉伸），通过步级空间分块羽化与流式 4K VAE 解码确保主流消费级显卡稳定出片。\n3. `upscale_model` 推荐选用 `minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors`，回退插值严禁选 `nearest-exact`（已自动防护拦截）。\n4. 多卡环境可将 **QuantFunc Multi-GPU Config** 同时连线接入 `parallel_config` 实现多卡 4K 并行推理。"
+        "text": "### QuantFunc Open-H3-Regenerate Native 4K (3840x2160 Spatial Tiled + Multi-GPU)\n\n#### Usage (English)\n1. Reuses a single **QuantFunc H3 Loader** (`MODEL`) and **QuantFunc Universal Fast VAE** (`VAE`) to upscale Stage-1 `1344x768` audio-video latents cleanly to native `3840x2160` (`4k`).\n2. Handles odd 4K latent height automatically (`2160px`) with zero bottom border artifacts, spatial multi-tile blending (`tile_mode = tiled`, `latent_tile_size = 64`, `latent_tile_overlap = 8`), and streaming 4K VAE decode.\n3. For FL2VA refinement, fallback `upscale_method` enforces smooth `bilinear`/`bicubic` or neural `minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors` (`nearest-exact` is blocked).\n4. Wire **QuantFunc Multi-GPU Config** into `parallel_config` on both the loader and **QuantFunc Open-H3 Regenerate** for multi-GPU 4K acceleration.\n\n---\n\n#### 用法说明（中文）\n1. 复用同一个 **QuantFunc H3 Loader** 与 **QuantFunc Universal Fast VAE**，将 Stage 1 `1344x768` 音视频潜空间直接升级精修为原生 **4K（`3840x2160`）** 输出，避免显存双倍占用。\n2. 自动处理 `3840x2160` 奇数潜空间高度对齐（底部无黑边拉伸），通过步级空间分块羽化与流式 4K VAE 解码确保主流消费级显卡稳定出片。\n3. `upscale_model` 推荐选用 `minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors`，回退插值严禁选 `nearest-exact`（已自动防护拦截）。\n4. 多卡环境可将 **QuantFunc Multi-GPU Config** 同时连线接入 `parallel_config` 实现多卡 4K 并行推理。"
       }
     },
     {
@@ -59,7 +59,7 @@
         "qf_sol_version": 3
       },
       "widgets_values": [
-        "minimax_h3_fl2va_6step_quantfunc_int8convRot.safetensors",
+        "minimax_h3_fl2va_6step_quantfunc_int4.safetensors",
         "minimax-h3-fl2va",
         "int8",
         "balanced",
@@ -111,16 +111,18 @@
       },
       "widgets_values": [
         "open_h3_regenerate_2k_lora.safetensors",
-        1.0
+        1.0,
+        "auto"
       ],
       "widgets_values_named": {
         "lora_name": "open_h3_regenerate_2k_lora.safetensors",
-        "strength_model": 1.0
+        "strength": 1.0,
+        "scope": "auto"
       }
     },
     {
       "id": 4,
-      "type": "QuantFuncFastCLIP",
+      "type": "CLIPLoader",
       "pos": [
         600,
         500
@@ -144,20 +146,23 @@
         }
       ],
       "properties": {
-        "Node name for S&R": "QuantFuncFastCLIP"
+        "Node name for S&R": "CLIPLoader",
+        "models": [
+          {
+            "name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+            "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+            "directory": "text_encoders"
+          }
+        ]
       },
       "widgets_values": [
-        "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
         "minimax",
-        "auto",
-        "off",
         "default"
       ],
       "widgets_values_named": {
-        "clip_name": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
         "type": "minimax",
-        "attention_backend": "auto",
-        "sparse_attn": "off",
         "device": "default"
       }
     },
@@ -191,10 +196,10 @@
         "Node name for S&R": "QuantFuncFastVAE"
       },
       "widgets_values": [
-        "fast_h3_vae_v2_24l.safetensors"
+        "minimax_h3_fast_vae_24L_quantfunc_int4.safetensors"
       ],
       "widgets_values_named": {
-        "vae_name": "fast_h3_vae_v2_24l.safetensors"
+        "vae_name": "minimax_h3_fast_vae_24L_quantfunc_int4.safetensors"
       }
     },
     {
@@ -567,6 +572,7 @@
         "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors",
         3,
         42,
+        "randomize",
         "sharp_curve_branches.safetensors",
         1.0,
         "none",
@@ -589,6 +595,7 @@
         "upscale_model": "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors",
         "refine_steps": 3,
         "seed": 42,
+        "control_after_generate": "randomize",
         "sharp_model": "sharp_curve_branches.safetensors",
         "sharp_strength": 1.0,
         "sharp_curve_file": "none",
@@ -687,10 +694,18 @@
         "Node name for S&R": "CreateVideo"
       },
       "widgets_values": [
-        24
+        24,
+        "auto",
+        "sRGB",
+        "auto",
+        "none"
       ],
       "widgets_values_named": {
-        "fps": 24
+        "fps": 24,
+        "bit_depth": "auto",
+        "color_space": "sRGB",
+        "chroma_subsampling": "auto",
+        "codec": "none"
       }
     },
     {

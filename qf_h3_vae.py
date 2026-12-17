@@ -1817,33 +1817,37 @@ class Int8ConvRotLinear(nn.Module):
         self.out_features = int(out_features)
         self.convrot = bool(convrot)
         self.convrot_groupsize = int(convrot_groupsize) if self.convrot else 0
-        self.register_buffer(
-            "weight",
-            torch.zeros((self.out_features, self.in_features), dtype=torch.int8),
-        )
-        self.register_buffer(
-            "weight_scale",
-            torch.ones((self.out_features, 1), dtype=torch.float32),
-        )
-        if bias:
-            self.bias = nn.Parameter(torch.zeros(self.out_features, dtype=dtype))
-        else:
-            self.register_parameter("bias", None)
+        with torch.inference_mode(False), torch.no_grad():
+            self.register_buffer(
+                "weight",
+                torch.zeros((self.out_features, self.in_features), dtype=torch.int8),
+            )
+            self.register_buffer(
+                "weight_scale",
+                torch.ones((self.out_features, 1), dtype=torch.float32),
+            )
+            if bias:
+                self.bias = nn.Parameter(torch.zeros(self.out_features, dtype=dtype), requires_grad=False)
+            else:
+                self.register_parameter("bias", None)
 
     def _apply(self, fn, recurse=True):
-        probe_dev = self.weight.device if self.weight is not None else torch.device("cpu")
-        target_device = fn(torch.empty(0, dtype=torch.float32, device=probe_dev)).device
-        if self.weight is not None:
-            self._buffers["weight"] = self.weight.to(device=target_device, dtype=torch.int8)
-        if self.weight_scale is not None:
-            self._buffers["weight_scale"] = self.weight_scale.to(
-                device=target_device, dtype=torch.float32
-            )
-        if self.bias is not None:
-            with torch.no_grad():
-                self.bias.data = fn(self.bias.data)
-                if self.bias.grad is not None:
-                    self.bias.grad.data = fn(self.bias.grad.data)
+        with torch.inference_mode(False), torch.no_grad():
+            probe_dev = self.weight.device if self.weight is not None else torch.device("cpu")
+            target_device = fn(torch.empty(0, dtype=torch.float32, device=probe_dev)).device
+            if self.weight is not None:
+                self._buffers["weight"] = _as_non_inference(self.weight, device=target_device, dtype=torch.int8)
+            if self.weight_scale is not None:
+                self._buffers["weight_scale"] = _as_non_inference(
+                    self.weight_scale, device=target_device, dtype=torch.float32
+                )
+            if self.bias is not None:
+                if callable(getattr(self.bias, "is_inference", None)) and self.bias.is_inference():
+                    self.register_parameter("bias", nn.Parameter(fn(self.bias.clone()), requires_grad=False))
+                else:
+                    self.bias.data = fn(self.bias.data)
+                    if self.bias.grad is not None:
+                        self.bias.grad.data = fn(self.bias.grad.data)
         return self
 
     def forward(
@@ -2394,77 +2398,105 @@ class _H3DecoderBlock(nn.Module):
         self.eps = float(eps)
         self.is_int8 = any(q is not None for q in block_qdescs.values())
 
-        self.norm1 = nn.Module()
-        self.norm1.weight = nn.Parameter(torch.ones(self.dim, dtype=dtype))
-        self.norm2 = nn.Module()
-        self.norm2.weight = nn.Parameter(torch.ones(self.dim, dtype=dtype))
-        self.scale1 = nn.Parameter(torch.ones(self.dim, dtype=dtype))
-        self.scale2 = nn.Parameter(torch.ones(self.dim, dtype=dtype))
+        with torch.inference_mode(False), torch.no_grad():
+            self.norm1 = nn.Module()
+            self.norm1.weight = nn.Parameter(torch.ones(self.dim, dtype=dtype), requires_grad=False)
+            self.norm2 = nn.Module()
+            self.norm2.weight = nn.Parameter(torch.ones(self.dim, dtype=dtype), requires_grad=False)
+            self.scale1 = nn.Parameter(torch.ones(self.dim, dtype=dtype), requires_grad=False)
+            self.scale2 = nn.Parameter(torch.ones(self.dim, dtype=dtype), requires_grad=False)
 
-        self.to_qkv = _make_linear_slot(
-            self.dim, 3 * self.dim, has_biases["attn.to_qkv"], block_qdescs["attn.to_qkv"], dtype
-        )
-        self.to_out = _make_linear_slot(
-            self.dim, self.dim, has_biases["attn.to_out"], block_qdescs["attn.to_out"], dtype
-        )
-        self.ff_w1 = _make_linear_slot(
-            self.dim, 2 * self.ffn_dim, has_biases["ff.w1"], block_qdescs["ff.w1"], dtype
-        )
-        self.ff_w2 = _make_linear_slot(
-            self.ffn_dim, self.dim, has_biases["ff.w2"], block_qdescs["ff.w2"], dtype
-        )
+            self.to_qkv = _make_linear_slot(
+                self.dim, 3 * self.dim, has_biases["attn.to_qkv"], block_qdescs["attn.to_qkv"], dtype
+            )
+            self.to_out = _make_linear_slot(
+                self.dim, self.dim, has_biases["attn.to_out"], block_qdescs["attn.to_out"], dtype
+            )
+            self.ff_w1 = _make_linear_slot(
+                self.dim, 2 * self.ffn_dim, has_biases["ff.w1"], block_qdescs["ff.w1"], dtype
+            )
+            self.ff_w2 = _make_linear_slot(
+                self.ffn_dim, self.dim, has_biases["ff.w2"], block_qdescs["ff.w2"], dtype
+            )
+            self.requires_grad_(False)
+
+
+def _as_non_inference(t, *, dtype=None, device=None):
+    with torch.inference_mode(False), torch.no_grad():
+        if dtype is not None or device is not None:
+            out = t.to(device=device, dtype=dtype).contiguous()
+        else:
+            out = t.contiguous()
+        if callable(getattr(out, "is_inference", None)) and out.is_inference():
+            out = out.clone()
+        return out
+
+
+def _ensure_non_inference_module(mod):
+    with torch.inference_mode(False), torch.no_grad():
+        for sub in mod.modules():
+            for pname, p in list(sub._parameters.items()):  # noqa: SLF001
+                if p is not None and callable(getattr(p, "is_inference", None)) and p.is_inference():
+                    sub.register_parameter(pname, nn.Parameter(p.clone(), requires_grad=False))
+            for bname, b in list(sub._buffers.items()):  # noqa: SLF001
+                if b is not None and callable(getattr(b, "is_inference", None)) and b.is_inference():
+                    sub._buffers[bname] = b.clone()  # noqa: SLF001
 
 
 def _load_linear_slot_from_sd(mod, sd, layer_base, target_dtype):
     wk = f"{layer_base}.weight"
     bk = f"{layer_base}.bias"
     w = sd[wk]
-    if isinstance(mod, Int8ConvRotLinear):
-        sk = f"{layer_base}.weight_scale"
-        s = sd[sk].float()
-        if not bool(torch.isfinite(s).all()) or not bool((s > 0).all()):
-            raise ValueError(f"QuantFuncH3VAE: non-positive or non-finite weight_scale on {sk!r}")
-        if s.ndim == 0 or s.numel() == 1:
-            s = s.reshape(1, 1).expand(mod.out_features, 1).contiguous()
-        elif s.ndim == 1 and s.numel() == mod.out_features:
-            s = s.reshape(mod.out_features, 1).contiguous()
-        elif s.shape == (mod.out_features, 1):
-            s = s.contiguous()
+    with torch.inference_mode(False), torch.no_grad():
+        if isinstance(mod, Int8ConvRotLinear):
+            sk = f"{layer_base}.weight_scale"
+            s = sd[sk].float()
+            if not bool(torch.isfinite(s).all()) or not bool((s > 0).all()):
+                raise ValueError(f"QuantFuncH3VAE: non-positive or non-finite weight_scale on {sk!r}")
+            if s.ndim == 0 or s.numel() == 1:
+                s = s.reshape(1, 1).expand(mod.out_features, 1).contiguous()
+            elif s.ndim == 1 and s.numel() == mod.out_features:
+                s = s.reshape(mod.out_features, 1).contiguous()
+            elif s.shape == (mod.out_features, 1):
+                s = s.contiguous()
+            else:
+                raise ValueError(f"QuantFuncH3VAE: invalid weight_scale shape {tuple(s.shape)} on {sk!r}")
+            mod._buffers["weight"] = _as_non_inference(w, dtype=torch.int8)
+            mod._buffers["weight_scale"] = _as_non_inference(s, dtype=torch.float32)
         else:
-            raise ValueError(f"QuantFuncH3VAE: invalid weight_scale shape {tuple(s.shape)} on {sk!r}")
-        mod._buffers["weight"] = w.to(dtype=torch.int8).contiguous()
-        mod._buffers["weight_scale"] = s.to(dtype=torch.float32)
-    else:
-        with torch.no_grad():
-            mod.weight.data = w.to(dtype=target_dtype).contiguous()
-    if bk in sd:
-        if mod.bias is None:
-            mod.bias = nn.Parameter(sd[bk].to(dtype=target_dtype).contiguous())
+            mod.weight.data = _as_non_inference(w, dtype=target_dtype)
+            mod.weight.requires_grad_(False)
+        if bk in sd:
+            b_val = _as_non_inference(sd[bk], dtype=target_dtype)
+            if mod.bias is None:
+                mod.bias = nn.Parameter(b_val, requires_grad=False)
+            else:
+                mod.bias.data = b_val
+                mod.bias.requires_grad_(False)
         else:
-            with torch.no_grad():
-                mod.bias.data = sd[bk].to(dtype=target_dtype).contiguous()
-    else:
-        mod.register_parameter("bias", None)
+            mod.register_parameter("bias", None)
 
 
 def _load_conv3d_1x1_from_sd(conv, sd, prefix, name, target_dtype):
-    w = sd[f"{prefix}{name}.weight"]
-    if w.ndim == 2:
-        w = w.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
-    elif w.ndim == 4:
-        w = w.unsqueeze(2)
-    with torch.no_grad():
-        conv.weight.data = w.to(dtype=target_dtype).contiguous()
-    bk = f"{prefix}{name}.bias"
-    if bk in sd:
-        if conv.bias is None:
-            conv.bias = nn.Parameter(sd[bk].to(dtype=target_dtype).contiguous())
+    with torch.inference_mode(False), torch.no_grad():
+        w = sd[f"{prefix}{name}.weight"]
+        if w.ndim == 2:
+            w = w.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
+        elif w.ndim == 4:
+            w = w.unsqueeze(2)
+        conv.weight.data = _as_non_inference(w, dtype=target_dtype)
+        conv.weight.requires_grad_(False)
+        bk = f"{prefix}{name}.bias"
+        if bk in sd:
+            b_val = _as_non_inference(sd[bk], dtype=target_dtype)
+            if conv.bias is None:
+                conv.bias = nn.Parameter(b_val, requires_grad=False)
+            else:
+                conv.bias.data = b_val
+                conv.bias.requires_grad_(False)
         else:
-            with torch.no_grad():
-                conv.bias.data = sd[bk].to(dtype=target_dtype).contiguous()
-    else:
-        # Never retain uninitialized torch.empty bias when optional bias is omitted.
-        conv.register_parameter("bias", None)
+            # Never retain uninitialized torch.empty bias when optional bias is omitted.
+            conv.register_parameter("bias", None)
 
 
 def _check_proj_out_fp16_safety(proj_w, proj_b, target_dtype):
@@ -2488,119 +2520,124 @@ def _build_and_load_decoder_core(spec, target_dtype, sd):
     eps = float(spec.eps)
     dp = spec.decoder_prefix
 
-    has_xe_b = f"{dp}x_embedder.bias" in sd
-    x_embedder = nn.Linear(spec.latent_channels, dim, bias=has_xe_b, dtype=target_dtype)
-    with torch.no_grad():
-        x_embedder.weight.data = sd[f"{dp}x_embedder.weight"].to(dtype=target_dtype).contiguous()
+    with torch.inference_mode(False), torch.no_grad():
+        has_xe_b = f"{dp}x_embedder.bias" in sd
+        x_embedder = nn.Linear(spec.latent_channels, dim, bias=has_xe_b, dtype=target_dtype)
+        x_embedder.weight.data = _as_non_inference(sd[f"{dp}x_embedder.weight"], dtype=target_dtype)
         if has_xe_b:
-            x_embedder.bias.data = sd[f"{dp}x_embedder.bias"].to(dtype=target_dtype).contiguous()
+            x_embedder.bias.data = _as_non_inference(sd[f"{dp}x_embedder.bias"], dtype=target_dtype)
+        x_embedder.requires_grad_(False)
 
-    reg_k = f"{dp}register_tokens"
-    if spec.register_count > 0 and reg_k in sd:
-        rt = sd[reg_k].to(dtype=target_dtype).contiguous()
-        if rt.ndim == 2:
-            rt = rt.unsqueeze(0)
-        register_tokens = nn.Parameter(rt)
-    else:
-        register_tokens = None
+        reg_k = f"{dp}register_tokens"
+        if spec.register_count > 0 and reg_k in sd:
+            rt = _as_non_inference(sd[reg_k], dtype=target_dtype)
+            if rt.ndim == 2:
+                rt = rt.unsqueeze(0)
+            register_tokens = nn.Parameter(rt, requires_grad=False)
+        else:
+            register_tokens = None
 
-    blocks = []
-    for idx in range(spec.num_layers):
-        bp = f"{spec.block_prefix}{idx}."
-        bq = {
-            rel: spec.layer_quants[bp + rel]
-            for rel in ("attn.to_qkv", "attn.to_out", "ff.w1", "ff.w2")
-        }
-        hb = {
-            rel: (f"{bp}{rel}.bias" in sd)
-            for rel in ("attn.to_qkv", "attn.to_out", "ff.w1", "ff.w2")
-        }
-        blk = _H3DecoderBlock(dim, ffn_dim, heads, dim_head, eps, bq, hb, target_dtype)
-        with torch.no_grad():
-            blk.norm1.weight.data = sd[f"{bp}norm1.weight"].to(dtype=target_dtype).contiguous()
-            blk.norm2.weight.data = sd[f"{bp}norm2.weight"].to(dtype=target_dtype).contiguous()
-            blk.scale1.data = sd[f"{bp}scale1"].to(dtype=target_dtype).contiguous()
-            blk.scale2.data = sd[f"{bp}scale2"].to(dtype=target_dtype).contiguous()
-        _load_linear_slot_from_sd(blk.to_qkv, sd, f"{bp}attn.to_qkv", target_dtype)
-        _load_linear_slot_from_sd(blk.to_out, sd, f"{bp}attn.to_out", target_dtype)
-        _load_linear_slot_from_sd(blk.ff_w1, sd, f"{bp}ff.w1", target_dtype)
-        _load_linear_slot_from_sd(blk.ff_w2, sd, f"{bp}ff.w2", target_dtype)
-        blocks.append(blk)
-    blocks_list = nn.ModuleList(blocks)
+        blocks = []
+        for idx in range(spec.num_layers):
+            bp = f"{spec.block_prefix}{idx}."
+            bq = {
+                rel: spec.layer_quants[bp + rel]
+                for rel in ("attn.to_qkv", "attn.to_out", "ff.w1", "ff.w2")
+            }
+            hb = {
+                rel: (f"{bp}{rel}.bias" in sd)
+                for rel in ("attn.to_qkv", "attn.to_out", "ff.w1", "ff.w2")
+            }
+            blk = _H3DecoderBlock(dim, ffn_dim, heads, dim_head, eps, bq, hb, target_dtype)
+            blk.norm1.weight.data = _as_non_inference(sd[f"{bp}norm1.weight"], dtype=target_dtype)
+            blk.norm2.weight.data = _as_non_inference(sd[f"{bp}norm2.weight"], dtype=target_dtype)
+            blk.scale1.data = _as_non_inference(sd[f"{bp}scale1"], dtype=target_dtype)
+            blk.scale2.data = _as_non_inference(sd[f"{bp}scale2"], dtype=target_dtype)
+            _load_linear_slot_from_sd(blk.to_qkv, sd, f"{bp}attn.to_qkv", target_dtype)
+            _load_linear_slot_from_sd(blk.to_out, sd, f"{bp}attn.to_out", target_dtype)
+            _load_linear_slot_from_sd(blk.ff_w1, sd, f"{bp}ff.w1", target_dtype)
+            _load_linear_slot_from_sd(blk.ff_w2, sd, f"{bp}ff.w2", target_dtype)
+            blk.requires_grad_(False)
+            blocks.append(blk)
+        blocks_list = nn.ModuleList(blocks)
 
-    has_no_b = f"{dp}norm_out.bias" in sd
-    norm_out = nn.LayerNorm(dim, eps=eps, elementwise_affine=True, bias=has_no_b, dtype=target_dtype)
-    with torch.no_grad():
-        norm_out.weight.data = sd[f"{dp}norm_out.weight"].to(dtype=target_dtype).contiguous()
+        has_no_b = f"{dp}norm_out.bias" in sd
+        norm_out = nn.LayerNorm(dim, eps=eps, elementwise_affine=True, bias=has_no_b, dtype=target_dtype)
+        norm_out.weight.data = _as_non_inference(sd[f"{dp}norm_out.weight"], dtype=target_dtype)
         if has_no_b and norm_out.bias is not None:
-            norm_out.bias.data = sd[f"{dp}norm_out.bias"].to(dtype=target_dtype).contiguous()
+            norm_out.bias.data = _as_non_inference(sd[f"{dp}norm_out.bias"], dtype=target_dtype)
+        norm_out.requires_grad_(False)
 
-    proj_w = sd[f"{dp}proj_out.weight"]
-    proj_b = sd.get(f"{dp}proj_out.bias")
-    proj_out_fp32 = _check_proj_out_fp16_safety(proj_w, proj_b, target_dtype) or (
-        spec.arch in ("vit2d", "ph3_vit")
-    )
-    proj_dt = torch.float32 if proj_out_fp32 else target_dtype
-    out_proj_dim = int(spec.out_channels) * int(spec.vae_ratio_t) * int(spec.vae_ratio) * int(spec.vae_ratio)
-    proj_out = nn.Linear(dim, out_proj_dim, bias=(proj_b is not None), dtype=proj_dt)
-    with torch.no_grad():
-        proj_out.weight.data = proj_w.to(dtype=proj_dt).contiguous()
+        proj_w = sd[f"{dp}proj_out.weight"]
+        proj_b = sd.get(f"{dp}proj_out.bias")
+        proj_out_fp32 = _check_proj_out_fp16_safety(proj_w, proj_b, target_dtype) or (
+            spec.arch in ("vit2d", "ph3_vit")
+        )
+        proj_dt = torch.float32 if proj_out_fp32 else target_dtype
+        out_proj_dim = int(spec.out_channels) * int(spec.vae_ratio_t) * int(spec.vae_ratio) * int(spec.vae_ratio)
+        proj_out = nn.Linear(dim, out_proj_dim, bias=(proj_b is not None), dtype=proj_dt)
+        proj_out.weight.data = _as_non_inference(proj_w, dtype=proj_dt)
         if proj_b is not None:
-            proj_out.bias.data = proj_b.to(dtype=proj_dt).contiguous()
+            proj_out.bias.data = _as_non_inference(proj_b, dtype=proj_dt)
+        proj_out.requires_grad_(False)
 
     return x_embedder, register_tokens, blocks_list, norm_out, proj_out, proj_out_fp32
 
 
 def _apply_with_fp32_guard(module, super_apply_fn, fn, recurse, proj_out_mod):
     """Shared _apply implementation protecting FP32 norm/stat buffers and FP32-locked proj_out."""
-    protected = ("latents_mean", "latents_std", "pixel_mean", "pixel_std")
-    saved = {k: module._buffers[k] for k in protected if module._buffers.get(k) is not None}
-    probe_dev = next((b.device for b in saved.values()), torch.device("cpu"))
-    target_device = fn(torch.empty(0, dtype=torch.float32, device=probe_dev)).device
-    proj_saved = None
-    if getattr(module, "_proj_out_fp32", False) and proj_out_mod is not None:
-        proj_saved = (
-            proj_out_mod.weight.data.clone(),
-            None if proj_out_mod.bias is None else proj_out_mod.bias.data.clone(),
-        )
-    super_apply_fn(fn, recurse=recurse)
-    for k, buf in saved.items():
-        module._buffers[k] = buf.to(device=target_device, dtype=torch.float32)
-    if proj_saved is not None:
-        pw, pb = proj_saved
-        with torch.no_grad():
-            proj_out_mod.weight.data = pw.to(device=target_device, dtype=torch.float32)
+    with torch.inference_mode(False), torch.no_grad():
+        _ensure_non_inference_module(module)
+        protected = ("latents_mean", "latents_std", "pixel_mean", "pixel_std")
+        saved = {k: module._buffers[k] for k in protected if module._buffers.get(k) is not None}
+        probe_dev = next((b.device for b in saved.values()), torch.device("cpu"))
+        target_device = fn(torch.empty(0, dtype=torch.float32, device=probe_dev)).device
+        proj_saved = None
+        if getattr(module, "_proj_out_fp32", False) and proj_out_mod is not None:
+            proj_saved = (
+                proj_out_mod.weight.data.clone(),
+                None if proj_out_mod.bias is None else proj_out_mod.bias.data.clone(),
+            )
+        super_apply_fn(fn, recurse=recurse)
+        for k, buf in saved.items():
+            module._buffers[k] = _as_non_inference(buf, device=target_device, dtype=torch.float32)
+        if proj_saved is not None:
+            pw, pb = proj_saved
+            proj_out_mod.weight.data = _as_non_inference(pw, device=target_device, dtype=torch.float32)
             if pb is not None and proj_out_mod.bias is not None:
-                proj_out_mod.bias.data = pb.to(device=target_device, dtype=torch.float32)
+                proj_out_mod.bias.data = _as_non_inference(pb, device=target_device, dtype=torch.float32)
     return module
 
 
 def _build_upstream_encoder(encoder_cfg, target_dtype):
     from comfy.ldm.minimax.vae import EncoderFCN3D  # noqa: PLC0415
-    enc = EncoderFCN3D(
-        ch=int(encoder_cfg["ch"]),
-        ch_mult=list(encoder_cfg["ch_mult"]),
-        space_down=list(encoder_cfg["space_down"]),
-        time_down=list(encoder_cfg["time_down"]),
-        num_res_blocks=encoder_cfg["num_res_blocks"],
-        in_channels=int(encoder_cfg["in_channels"]),
-        z_channels=int(encoder_cfg["z_channels"]),
-        double_z=True,
-    )
-    return enc.to(dtype=target_dtype)
+    with torch.inference_mode(False), torch.no_grad():
+        enc = EncoderFCN3D(
+            ch=int(encoder_cfg["ch"]),
+            ch_mult=list(encoder_cfg["ch_mult"]),
+            space_down=list(encoder_cfg["space_down"]),
+            time_down=list(encoder_cfg["time_down"]),
+            num_res_blocks=encoder_cfg["num_res_blocks"],
+            in_channels=int(encoder_cfg["in_channels"]),
+            z_channels=int(encoder_cfg["z_channels"]),
+            double_z=True,
+        )
+        return enc.to(dtype=target_dtype).requires_grad_(False)
 
 
 def _load_encoder_state(encoder, sd, target_dtype):
-    enc_sd = {
-        k[len("encoder."):]: v.to(dtype=target_dtype).contiguous()
-        for k, v in sd.items()
-        if k.startswith("encoder.")
-    }
-    missing, unexpected = encoder.load_state_dict(enc_sd, strict=True)
-    if missing or unexpected:
-        raise ValueError(
-            f"QuantFuncH3VAE: encoder state_dict mismatch missing={missing[:4]} unexpected={unexpected[:4]}"
-        )
+    with torch.inference_mode(False), torch.no_grad():
+        enc_sd = {
+            k[len("encoder."):]: _as_non_inference(v, dtype=target_dtype)
+            for k, v in sd.items()
+            if k.startswith("encoder.")
+        }
+        missing, unexpected = encoder.load_state_dict(enc_sd, strict=True)
+        if missing or unexpected:
+            raise ValueError(
+                f"QuantFuncH3VAE: encoder state_dict mismatch missing={missing[:4]} unexpected={unexpected[:4]}"
+            )
+        encoder.requires_grad_(False)
 
 
 def _load_selective_safetensors(path, key_predicate, *, required_keys=()):
@@ -2609,15 +2646,16 @@ def _load_selective_safetensors(path, key_predicate, *, required_keys=()):
     from safetensors import safe_open  # noqa: PLC0415
 
     sd = {}
-    with safe_open(path_s, framework="pt", device="cpu") as sf:
-        available = list(sf.keys())
-        avail_set = set(available)
-        for req in required_keys:
-            if req not in avail_set:
-                raise ValueError(f"QuantFuncH3VAE: missing required tensor {req!r} in {path_s!r}")
-        for key in available:
-            if key_predicate(key):
-                sd[key] = sf.get_tensor(key)
+    with torch.inference_mode(False), torch.no_grad():
+        with safe_open(path_s, framework="pt", device="cpu") as sf:
+            available = list(sf.keys())
+            avail_set = set(available)
+            for req in required_keys:
+                if req not in avail_set:
+                    raise ValueError(f"QuantFuncH3VAE: missing required tensor {req!r} in {path_s!r}")
+            for key in available:
+                if key_predicate(key):
+                    sd[key] = sf.get_tensor(key)
     return sd
 
 
@@ -2751,12 +2789,13 @@ def _ensure_h3_encoder(module, target_device=None):
             module.quant_conv = qc.eval()
             created = True
         if dev is not None:
-            cur_p = next(module.encoder.parameters(), None)
-            if cur_p is None or cur_p.device != dev or (dev.type == "cpu" and cur_p.dtype == torch.float16):
-                module.encoder.to(device=dev, dtype=dt)
-            cur_q = module.quant_conv.weight
-            if cur_q.device != dev or (dev.type == "cpu" and cur_q.dtype == torch.float16):
-                module.quant_conv.to(device=dev, dtype=dt)
+            with torch.inference_mode(False), torch.no_grad():
+                cur_p = next(module.encoder.parameters(), None)
+                if cur_p is None or cur_p.device != dev or (dev.type == "cpu" and cur_p.dtype == torch.float16):
+                    module.encoder.to(device=dev, dtype=dt)
+                cur_q = module.quant_conv.weight
+                if cur_q.device != dev or (dev.type == "cpu" and cur_q.dtype == torch.float16):
+                    module.quant_conv.to(device=dev, dtype=dt)
         if created:
             for patcher in list(getattr(module, "_qf_patchers", ())):
                 patcher.size = 0
@@ -2784,13 +2823,14 @@ def _attach_patcher_clone_tracker(patcher, model):
 
 def _build_and_load_h3_encoder(spec, sd, target_dtype):
     """Construct upstream EncoderFCN3D + 1x1x1 quant_conv from checkpoint state_dict."""
-    enc = _build_upstream_encoder(spec.encoder_config, target_dtype)
-    _load_encoder_state(enc, sd, target_dtype)
-    latent_ch = int(spec.latent_channels)
-    has_qc_b = f"{spec.quant_conv_prefix}quant_conv.bias" in sd
-    qc = nn.Conv3d(2 * latent_ch, 2 * latent_ch, 1, bias=has_qc_b, dtype=target_dtype)
-    _load_conv3d_1x1_from_sd(qc, sd, spec.quant_conv_prefix, "quant_conv", target_dtype)
-    return enc, qc
+    with torch.inference_mode(False), torch.no_grad():
+        enc = _build_upstream_encoder(spec.encoder_config, target_dtype)
+        _load_encoder_state(enc, sd, target_dtype)
+        latent_ch = int(spec.latent_channels)
+        has_qc_b = f"{spec.quant_conv_prefix}quant_conv.bias" in sd
+        qc = nn.Conv3d(2 * latent_ch, 2 * latent_ch, 1, bias=has_qc_b, dtype=target_dtype)
+        _load_conv3d_1x1_from_sd(qc, sd, spec.quant_conv_prefix, "quant_conv", target_dtype)
+        return enc, qc
 
 
 def _h3_decode_output_shape(input_shape, *, latent_channels, out_channels, time_block, vae_ratio_t, vae_ratio):
@@ -2869,18 +2909,20 @@ def _encode_moments_safe(encoder, quant_conv, x):
     ):
         # PyTorch CPU backend rejects cudnn_convolution on BFloat16 inside CausalConv3d;
         # bf16 -> fp32 -> bf16 is bit-exact and keeps CPU dtype="bf16" encode working cleanly.
+        _ensure_non_inference_module(encoder)
         orig_dtypes = {p: p.dtype for p in encoder.parameters()}
         try:
-            encoder.float()
+            with torch.inference_mode(False), torch.no_grad():
+                encoder.float()
             h = encoder(x.float())
             qw = quant_conv.weight.to(device=h.device, dtype=torch.float32)
             qb = None if quant_conv.bias is None else quant_conv.bias.to(device=h.device, dtype=torch.float32)
             return F.conv3d(h, qw, qb)
         finally:
-            with torch.no_grad():
+            with torch.inference_mode(False), torch.no_grad():
                 for p, dt in orig_dtypes.items():
                     if p.dtype != dt:
-                        p.data = p.data.to(dtype=dt)
+                        p.data = _as_non_inference(p.data, dtype=dt)
     h = encoder(x)
     qw = quant_conv.weight.to(device=h.device, dtype=h.dtype)
     qb = None if quant_conv.bias is None else quant_conv.bias.to(device=h.device, dtype=h.dtype)
@@ -4232,15 +4274,17 @@ def _get_comfy_vae_classes():
                                     seen_ptrs.add(ptr)
                                     mod_bytes += int(b.nbytes)
                         has_children = any(True for _ in m.children())
-                        if not has_children:
-                            m.to(device_to)
-                        else:
-                            for _pname, p in direct_params:
-                                if p is not None and p.device != device_to:
-                                    p.data = p.data.to(device=device_to)
-                            for bname, b in direct_bufs:
-                                if b is not None and b.device != device_to:
-                                    m._buffers[bname] = b.to(device=device_to)
+                        with torch.inference_mode(False), torch.no_grad():
+                            _ensure_non_inference_module(m)
+                            if not has_children:
+                                m.to(device_to)
+                            else:
+                                for pname, p in list(m._parameters.items()):
+                                    if p is not None and p.device != device_to:
+                                        p.data = _as_non_inference(p.data, device=device_to)
+                                for bname, b in list(m._buffers.items()):
+                                    if b is not None and b.device != device_to:
+                                        m._buffers[bname] = _as_non_inference(b, device=device_to)
                         if hasattr(m, "comfy_patched_weights"):
                             m.comfy_patched_weights = False
                         extra_freed += mod_bytes
@@ -4282,7 +4326,9 @@ def _get_comfy_vae_classes():
                             for t in (*fb.parameters(), *fb.buffers())
                             if t is not None
                         ):
-                            fb.to(offload_dev)
+                            with torch.inference_mode(False), torch.no_grad():
+                                _ensure_non_inference_module(fb)
+                                fb.to(offload_dev)
                             for mod in fb.modules():
                                 if hasattr(mod, "comfy_patched_weights"):
                                     del mod.comfy_patched_weights
@@ -4463,7 +4509,7 @@ def _get_comfy_vae_classes():
                     with fsm._backend_lock:
                         out = fsm.decode(z_in)
                 out = out.to(device=self.output_device, dtype=self.vae_output_dtype())
-                self.process_output(out)
+                out = self.process_output(out)
                 return out.movedim(1, -1)
 
             def decode(self, samples_in, vae_options=None, *, parallel_rank_pin=None):

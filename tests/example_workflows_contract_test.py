@@ -584,8 +584,8 @@ H3_FAST_VIDEO_VAE_FILE = "minimax_h3_fast_vae_24L_quantfunc_int4.safetensors"
 H3_FAST_VIDEO_VAE_NVFP4_FILE = "minimax_h3_fast_vae_24L_quantfunc_nvfp4.safetensors"
 H3_FAST_VAE_REPO = "QuantFunc/Minimax-H3-Quantfunc-4bit"
 H3_AUDIO_VAE_FILE = "minimax_h3_audio_vae_fp32.safetensors"
-H3_TEXT_ENCODER_FILE = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
-H3_STALE_TEXT_ENCODER_FILE = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+H3_TEXT_ENCODER_FILE = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+H3_STALE_TEXT_ENCODER_FILE = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
 _PATH_WIDGET_NODES = {
     "CLIPLoader": 0,
     "QuantFuncFastCLIP": 0,
@@ -741,6 +741,8 @@ def _check_safe_relpath(val, label):
 def _check_hygiene(name, raw_text, doc):
     if _QF_KEY_RE.search(raw_text):
         raise ValueError(f"{name}: forbidden literal QuantFunc API key detected")
+    if "ComfyUI_temp_" in raw_text:
+        raise ValueError(f"{name}: forbidden temporary ComfyUI_temp_ filename detected")
 
     def _walk_keys(obj, path):
         if isinstance(obj, dict):
@@ -1577,19 +1579,22 @@ def _validate_h3_lora_and_model_chain(
             f"for pre-fused QuantFunc checkpoints, got mode={lora.get('mode', 0)!r}"
         )
     lwv = lora.get("widgets_values")
-    if not isinstance(lwv, list) or len(lwv) != 2:
+    if not isinstance(lwv, list) or len(lwv) != 3:
         raise ValueError(f"{name}: malformed QuantFuncNativeLoRA widgets_values {lwv!r}")
     if lwv[0] != expected_lora:
         raise ValueError(f"{name}: QuantFuncNativeLoRA lora_name={lwv[0]!r} != {expected_lora!r}")
     if not _is_finite_number(lwv[1]) or lwv[1] != 1.0:
         raise ValueError(f"{name}: QuantFuncNativeLoRA strength={lwv[1]!r} != 1.0")
+    if lwv[2] != "auto":
+        raise ValueError(f"{name}: QuantFuncNativeLoRA scope={lwv[2]!r} != 'auto'")
     lwvn = lora.get("widgets_values_named")
     if (
         not isinstance(lwvn, dict)
-        or set(lwvn) != {"lora_name", "strength"}
+        or set(lwvn) != {"lora_name", "strength", "scope"}
         or lwvn["lora_name"] != lwv[0]
         or not _is_finite_number(lwvn["strength"])
         or lwvn["strength"] != lwv[1]
+        or lwvn["scope"] != lwv[2]
     ):
         raise ValueError(f"{name}: QuantFuncNativeLoRA widgets_values_named={lwvn!r} out of sync with {lwv!r}")
 
@@ -1741,18 +1746,18 @@ def _validate_minimax_h3(name, raw_text, doc, loaders):
     if wvn != {"vae_name": H3_AUDIO_VAE_FILE}:
         raise ValueError(f"{name}: VAELoader node {audio_vae['id']} widgets_values_named mismatch: {wvn!r}")
 
-    clip_nodes = [n for n in doc["nodes"] if n.get("type") == "QuantFuncFastCLIP"]
+    clip_nodes = [n for n in doc["nodes"] if n.get("type") == "CLIPLoader"]
     if len(clip_nodes) != 1 or clip_nodes[0].get("mode", 0) != 0:
-        raise ValueError(f"{name}: expected 1 active QuantFuncFastCLIP node")
+        raise ValueError(f"{name}: expected 1 active CLIPLoader node")
     clip_wv = clip_nodes[0].get("widgets_values") or []
-    if len(clip_wv) != 5 or clip_wv[0] != H3_TEXT_ENCODER_FILE or clip_wv[1] != "minimax":
+    if len(clip_wv) != 3 or clip_wv[0] != H3_TEXT_ENCODER_FILE or clip_wv[1] != "minimax":
         raise ValueError(
-            f"{name}: QuantFuncFastCLIP must use cross-platform {H3_TEXT_ENCODER_FILE!r} with type 'minimax', got {clip_wv!r}"
+            f"{name}: CLIPLoader must use {H3_TEXT_ENCODER_FILE!r} with type 'minimax', got {clip_wv!r}"
         )
     clip_wvn = clip_nodes[0].get("widgets_values_named")
     if isinstance(clip_wvn, dict) and clip_wvn.get("clip_name") != H3_TEXT_ENCODER_FILE:
         raise ValueError(
-            f"{name}: QuantFuncFastCLIP widgets_values_named['clip_name']={clip_wvn.get('clip_name')!r} != {H3_TEXT_ENCODER_FILE!r}"
+            f"{name}: CLIPLoader widgets_values_named['clip_name']={clip_wvn.get('clip_name')!r} != {H3_TEXT_ENCODER_FILE!r}"
         )
 
     note = next((n for n in doc["nodes"] if n.get("id") == 1 and n.get("type") == "MarkdownNote"), None)
@@ -1776,7 +1781,7 @@ def _validate_minimax_h3(name, raw_text, doc, loaders):
     if H3_TEXT_ENCODER_FILE not in text:
         raise ValueError(f"{name}: MarkdownNote id=1 must mention {H3_TEXT_ENCODER_FILE!r}")
     if H3_STALE_TEXT_ENCODER_FILE in text:
-        raise ValueError(f"{name}: MarkdownNote id=1 contains stale Blackwell-only {H3_STALE_TEXT_ENCODER_FILE!r}")
+        raise ValueError(f"{name}: MarkdownNote id=1 contains stale {H3_STALE_TEXT_ENCODER_FILE!r}")
     if "QuantFuncFastVAE" not in text:
         raise ValueError(f"{name}: MarkdownNote id=1 must document 'QuantFuncFastVAE'")
     if "attention_mode = sparse" in text:
@@ -2182,11 +2187,13 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
                 f"{name}: {H3_FLEX_SCHEDULER_TYPE} widgets_values_named={swvn!r} != {expected_swvn!r}"
             )
     else:
-        if not isinstance(swv, list) or len(swv) != 1 or swv[0] != H3_FLEX_DEFAULT_STEPS:
+        expected_swv = [H3_FLEX_DEFAULT_STEPS, "standard"]
+        expected_swvn = {"steps": H3_FLEX_DEFAULT_STEPS, "schedule": "standard"}
+        if not isinstance(swv, list) or swv != expected_swv:
             raise ValueError(
-                f"{name}: {H3_FLEX_SCHEDULER_TYPE} widgets_values={swv!r} != [{H3_FLEX_DEFAULT_STEPS!r}]"
+                f"{name}: {H3_FLEX_SCHEDULER_TYPE} widgets_values={swv!r} != {expected_swv!r}"
             )
-        if not isinstance(swvn, dict) or set(swvn) != {"steps"} or swvn["steps"] != H3_FLEX_DEFAULT_STEPS:
+        if not isinstance(swvn, dict) or swvn != expected_swvn:
             raise ValueError(
                 f"{name}: {H3_FLEX_SCHEDULER_TYPE} widgets_values_named={swvn!r} out of sync with {swv!r}"
             )
@@ -2870,7 +2877,7 @@ def _validate_h3_image(name, doc, loaders):
 
     _check_loader_clip_vae_models(name, doc, (
         ("QuantFuncH3ImageLoader", "diffusion_models", "minimax_h3_image_pruned_int8_convrot.safetensors"),
-        ("QuantFuncFastCLIP", "text_encoders", "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"),
+        ("CLIPLoader", "text_encoders", H3_TEXT_ENCODER_FILE),
         ("QuantFuncFastVAE", "vae", "minimax_h3_image_vae_fp16.safetensors"),
     ))
     if any(n.get("type") in ("VAELoader", "QuantFuncH3VAE") for n in doc["nodes"]):
@@ -2890,9 +2897,9 @@ def _validate_h3_image(name, doc, loaders):
         raise ValueError(
             f"{name}: H3-Image MarkdownNote id=1 must reference 'QuantFunc Universal Fast VAE' (not 'QuantFunc MiniMax-H3 VAE')"
         )
-    clip_node = next(n for n in doc["nodes"] if n.get("type") == "QuantFuncFastCLIP")
+    clip_node = next(n for n in doc["nodes"] if n.get("type") == "CLIPLoader")
     if clip_node.get("widgets_values", [None, None])[1] != "minimax":
-        raise ValueError(f"{name}: H3-Image QuantFuncFastCLIP type != 'minimax'")
+        raise ValueError(f"{name}: H3-Image CLIPLoader type != 'minimax'")
     cond = next((n for n in doc["nodes"] if n.get("type") == "MiniMaxH3ImageConditioning" and n.get("mode", 0) == 0), None)
     if cond is None:
         raise ValueError(f"{name}: missing active MiniMaxH3ImageConditioning")
@@ -3282,8 +3289,8 @@ def _validate_embedded_muted_face_refine(name, doc, loaders, fd_nodes, rr_nodes)
         raise ValueError(f"{name}: embedded FaceRefine must reuse existing active QuantFuncFastVAE")
     if len([n for n in doc["nodes"] if n.get("type") == "VAELoader"]) != 1:
         raise ValueError(f"{name}: embedded FaceRefine must not duplicate VAELoader")
-    if len([n for n in doc["nodes"] if n.get("type") == "QuantFuncFastCLIP"]) != 1:
-        raise ValueError(f"{name}: embedded FaceRefine must not duplicate QuantFuncFastCLIP")
+    if len([n for n in doc["nodes"] if n.get("type") == "CLIPLoader"]) != 1:
+        raise ValueError(f"{name}: embedded FaceRefine must not duplicate CLIPLoader")
     if any(n.get("type") == "CLIPTextEncode" for n in doc["nodes"]):
         raise ValueError(f"{name}: embedded FaceRefine must reuse MiniMax-H3 conditioning (no duplicate CLIPTextEncode)")
 
@@ -3522,19 +3529,19 @@ def _validate_face_detect_region_refine(name, doc, loaders=None):
     if "vae_title" in spec and active_qf_vaes[0].get("title") != spec["vae_title"]:
         raise ValueError(f"{name}: QuantFuncFastVAE title={active_qf_vaes[0].get('title')!r} != {spec['vae_title']!r}")
 
-    clip_nodes = [n for n in doc["nodes"] if n.get("type") == "QuantFuncFastCLIP" and n.get("mode", 0) == 0]
+    clip_nodes = [n for n in doc["nodes"] if n.get("type") == "CLIPLoader" and n.get("mode", 0) == 0]
     if len(clip_nodes) != 1:
-        raise ValueError(f"{name}: expected unique active QuantFuncFastCLIP")
+        raise ValueError(f"{name}: expected unique active CLIPLoader")
     clip_wv = clip_nodes[0].get("widgets_values") or []
-    if len(clip_wv) != 5 or clip_wv[0] != H3_TEXT_ENCODER_FILE or clip_wv[1] != "minimax":
+    if len(clip_wv) != 3 or clip_wv[0] != H3_TEXT_ENCODER_FILE or clip_wv[1] != "minimax":
         raise ValueError(
-            f"{name}: QuantFuncFastCLIP must use cross-platform {H3_TEXT_ENCODER_FILE!r} with type 'minimax', got {clip_wv!r}"
+            f"{name}: CLIPLoader must use {H3_TEXT_ENCODER_FILE!r} with type 'minimax', got {clip_wv!r}"
         )
 
     if spec["kind"] == "image":
         _check_loader_clip_vae_models(name, doc, (
             ("QuantFuncH3ImageLoader", "diffusion_models", spec["loader_transformer"]),
-            ("QuantFuncFastCLIP", "text_encoders", H3_TEXT_ENCODER_FILE),
+            ("CLIPLoader", "text_encoders", H3_TEXT_ENCODER_FILE),
             ("QuantFuncFastVAE", "vae", spec["vae_file"]),
         ))
 
@@ -3676,21 +3683,36 @@ _MOSS_STOCK_CLIP_WORKFLOWS = frozenset({
     "QuantFunc-MOSS-Image-t2i.json",
     "QuantFunc-MOSS-Image-edit.json",
 })
+_MINIMAX_STOCK_CLIP_WORKFLOWS = frozenset({
+    "QuantFunc-MiniMaxH3-fl2va-flex-6step.json",
+    "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json",
+    "QuantFunc-MiniMaxH3-ref2va-4step.json",
+    "QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json",
+    "QuantFunc-MiniMaxH3-ref2va-flex-6step.json",
+    "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json",
+    "QuantFunc-MiniMaxH3-Image-t2i.json",
+    "QuantFunc-MiniMaxH3-Image-edit.json",
+    "QuantFunc-FaceRefine-Video.json",
+    "QuantFunc-FaceRefine-Image.json",
+    "QuantFunc-OpenH3-Regenerate-2K-IC.json",
+    "QuantFunc-OpenH3-Regenerate-4K.json",
+})
+_STOCK_CLIP_WORKFLOWS = _MOSS_STOCK_CLIP_WORKFLOWS | _MINIMAX_STOCK_CLIP_WORKFLOWS
 _FAST_CLIP_WIDGET_KEYS = ["clip_name", "type", "attention_backend", "sparse_attn", "device"]
 
 
 def _validate_clip_nodes(name, doc):
-    """Enforce QuantFuncFastCLIP migration across all 36 non-MOSS CLIP workflows and CLIPLoader on MOSS."""
+    """Enforce stock CLIPLoader on MOSS + MiniMax-H3 family workflows (14) and QuantFuncFastCLIP on all others (24)."""
     fast_clips = [n for n in doc["nodes"] if n.get("type") == "QuantFuncFastCLIP"]
     stock_clips = [n for n in doc["nodes"] if n.get("type") == "CLIPLoader"]
-    if name in _MOSS_STOCK_CLIP_WORKFLOWS:
+    if name in _STOCK_CLIP_WORKFLOWS:
         if fast_clips:
-            raise ValueError(f"{name}: MOSS-Image workflow must keep stock CLIPLoader (not QuantFuncFastCLIP)")
+            raise ValueError(f"{name}: workflow must keep stock CLIPLoader (not QuantFuncFastCLIP)")
         if len(stock_clips) != 1 or stock_clips[0].get("mode", 0) != 0:
-            raise ValueError(f"{name}: MOSS-Image workflow expected 1 active CLIPLoader, got {len(stock_clips)}")
+            raise ValueError(f"{name}: workflow expected 1 active CLIPLoader, got {len(stock_clips)}")
         return
     if stock_clips:
-        raise ValueError(f"{name}: non-MOSS workflow must use QuantFuncFastCLIP instead of stock CLIPLoader")
+        raise ValueError(f"{name}: non-MOSS/non-MiniMax workflow must use QuantFuncFastCLIP instead of stock CLIPLoader")
     for node in fast_clips:
         nid = node.get("id")
         props = node.get("properties")
@@ -3880,13 +3902,15 @@ def validate_vsr_workflow(name, raw_text, loader_schemas):
             raise ValueError(f"{name}: QuantFuncH3Loader pinned_memory={by_name.get('pinned_memory')!r} != False")
         if by_name.get("attention_backend") != "int8" or by_name.get("sparse_attn") != "balanced":
             raise ValueError(f"{name}: unexpected H3 loader dials {by_name!r}")
-        fast_clips = [n for n in doc["nodes"] if n.get("type") == "QuantFuncFastCLIP" and n.get("mode", 0) == 0]
-        if len(fast_clips) != 1:
-            raise ValueError(f"{name}: expected 1 active QuantFuncFastCLIP, got {len(fast_clips)}")
+        stock_clips = [n for n in doc["nodes"] if n.get("type") == "CLIPLoader" and n.get("mode", 0) == 0]
+        if len(stock_clips) != 1:
+            raise ValueError(f"{name}: expected 1 active CLIPLoader, got {len(stock_clips)}")
+        if (stock_clips[0].get("widgets_values") or [None])[0] != H3_TEXT_ENCODER_FILE:
+            raise ValueError(f"{name}: OpenH3 CLIPLoader must use {H3_TEXT_ENCODER_FILE!r}")
         qf_vaes = [n for n in doc["nodes"] if n.get("type") == "QuantFuncFastVAE"]
         if len(qf_vaes) != 1:
             raise ValueError(f"{name}: expected 1 QuantFuncFastVAE, got {len(qf_vaes)}")
-        _validate_quantfunc_fast_vae_node(name, doc, qf_vaes[0], "fast_h3_vae_v2_24l.safetensors")
+        _validate_quantfunc_fast_vae_node(name, doc, qf_vaes[0], H3_FAST_VIDEO_VAE_FILE)
         ksel = next((n for n in doc["nodes"] if n.get("type") == "KSamplerSelect"), None)
         if ksel is None or (ksel.get("widgets_values") or [None])[0] != "euler":
             raise ValueError(f"{name}: OpenH3 workflow must wire KSamplerSelect='euler'")
@@ -3894,15 +3918,20 @@ def validate_vsr_workflow(name, raw_text, loader_schemas):
         if len(regens) != 1:
             raise ValueError(f"{name}: expected 1 QuantFuncOpenH3Regenerate, got {len(regens)}")
         rnode = regens[0]
+        rwv = rnode.get("widgets_values") or []
         rwvn = rnode.get("widgets_values_named") or {}
-        if len(rnode.get("widgets_values") or []) != 20 or len(rwvn) != 20:
-            raise ValueError(f"{name}: QuantFuncOpenH3Regenerate malformed widgets")
+        if len(rwv) != 21 or len(rwvn) != 21:
+            raise ValueError(f"{name}: QuantFuncOpenH3Regenerate malformed widgets (expected 21)")
+        if rwv[5] not in ("fixed", "increment", "decrement", "randomize") or rwvn.get("control_after_generate") != rwv[5]:
+            raise ValueError(f"{name}: QuantFuncOpenH3Regenerate missing/invalid control_after_generate after seed")
         if rwvn.get("variant") != spec["h3_variant"]:
             raise ValueError(f"{name}: OpenH3 variant={rwvn.get('variant')!r} != {spec['h3_variant']!r}")
         if rwvn.get("target_resolution") != spec["target_resolution"]:
             raise ValueError(f"{name}: OpenH3 target_resolution={rwvn.get('target_resolution')!r} != {spec['target_resolution']!r}")
         if rwvn.get("tile_mode") != spec["tile_mode"]:
             raise ValueError(f"{name}: OpenH3 tile_mode={rwvn.get('tile_mode')!r} != {spec['tile_mode']!r}")
+        if list(rwvn.values()) != rwv:
+            raise ValueError(f"{name}: QuantFuncOpenH3Regenerate widgets_values_named out of sync with widgets_values")
         return doc
 
     for role_key, keys_key in (("loader_type", "loader_keys"), ("upscale_type", "upscale_keys")):
@@ -4033,13 +4062,13 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         )
         self.assertEqual(
             stock_clip_workflows,
-            _MOSS_STOCK_CLIP_WORKFLOWS,
-            "only the 2 MOSS-Image workflows should stay on stock CLIPLoader",
+            EXPECTED_WORKFLOWS & _STOCK_CLIP_WORKFLOWS,
+            "MOSS-Image and MiniMax-H3/FaceRefine workflows should stay on stock CLIPLoader",
         )
         self.assertEqual(
             fast_clip_workflows,
-            EXPECTED_WORKFLOWS - _MOSS_STOCK_CLIP_WORKFLOWS,
-            "all 34 non-MOSS DiT/FaceRefine workflows must wire QuantFuncFastCLIP",
+            EXPECTED_WORKFLOWS - _STOCK_CLIP_WORKFLOWS,
+            "all other DiT workflows must wire QuantFuncFastCLIP",
         )
         self.assertEqual(len(minimax_h3_vae_files), 8)
         video_vaes = [(w, v) for w, v in minimax_h3_vae_files if "Image-" not in w]
@@ -4057,17 +4086,17 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         self.assertEqual(len(set(img_prefixes)), 4, f"Duplicate MOSS/H3-Image SaveImage prefixes: {img_prefixes!r}")
 
     def test_all_6_vsr_and_openh3_workflows_pass_contract(self):
-        vsr_fast_clip = set()
+        vsr_stock_clip = set()
         for wf_name, raw_text in sorted(self.vsr_raw_workflows.items()):
             with self.subTest(workflow=wf_name):
                 doc = validate_vsr_workflow(wf_name, raw_text, self.schemas)
                 self.assertIsInstance(doc, dict)
-                if any(n.get("type") == "QuantFuncFastCLIP" and n.get("mode", 0) == 0 for n in doc["nodes"]):
-                    vsr_fast_clip.add(wf_name)
+                if any(n.get("type") == "CLIPLoader" and n.get("mode", 0) == 0 for n in doc["nodes"]):
+                    vsr_stock_clip.add(wf_name)
         self.assertEqual(
-            vsr_fast_clip,
+            vsr_stock_clip,
             {"QuantFunc-OpenH3-Regenerate-2K-IC.json", "QuantFunc-OpenH3-Regenerate-4K.json"},
-            "both OpenH3-Regenerate workflows must wire QuantFuncFastCLIP (34 + 2 = 36 total across repo)",
+            "both OpenH3-Regenerate workflows must wire stock CLIPLoader with NVFP4 text encoder",
         )
 
         # Negative mutation arms proving fail-closed VSR/OpenH3 contract enforcement:
@@ -4146,8 +4175,8 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     validate_workflow("QuantFunc-MiniMaxH3-ref2va-4step.json", raw_inp, self.schemas)
 
     def test_mutation_fast_clip_migration_and_refine_algo_removal_rejected(self):
-        # 1) Reverting a non-MOSS workflow back to CLIPLoader or 3-widget layout fails closed
-        for wf in ("QuantFunc-Krea2-t2i.json", "QuantFunc-MiniMaxH3-ref2va-4step.json", "QuantFunc-LTX25-t2v.json"):
+        # 1) Reverting a FastCLIP workflow back to CLIPLoader or 3-widget layout fails closed
+        for wf in ("QuantFunc-Krea2-t2i.json", "QuantFunc-LTX25-t2v.json"):
             with self.subTest(case="revert_to_cliploader", wf=wf):
                 def mut_revert(doc):
                     c = next(n for n in doc["nodes"] if n["type"] == "QuantFuncFastCLIP")
@@ -4175,29 +4204,30 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "empty inputs"):
                 validate_workflow("QuantFunc-Krea2-t2i.json", self._mutate_doc("QuantFunc-Krea2-t2i.json", mut_inp), self.schemas)
 
-        with self.subTest(case="openh3_revert_to_cliploader"):
+        with self.subTest(case="openh3_forbids_fast_clip"):
             def mut_openh3_clip(doc):
-                c = next(n for n in doc["nodes"] if n["type"] == "QuantFuncFastCLIP")
-                c["type"] = "CLIPLoader"
-                c["properties"]["Node name for S&R"] = "CLIPLoader"
+                c = next(n for n in doc["nodes"] if n["type"] == "CLIPLoader")
+                c["type"] = "QuantFuncFastCLIP"
+                c["properties"]["Node name for S&R"] = "QuantFuncFastCLIP"
 
-            with self.assertRaisesRegex(ValueError, "QuantFuncFastCLIP instead of stock CLIPLoader"):
+            with self.assertRaisesRegex(ValueError, "must keep stock CLIPLoader"):
                 validate_vsr_workflow(
                     "QuantFunc-OpenH3-Regenerate-4K.json",
                     self._mutate_doc("QuantFunc-OpenH3-Regenerate-4K.json", mut_openh3_clip),
                     self.schemas,
                 )
 
-        # 3) Switching MOSS-Image away from stock CLIPLoader fails closed
-        with self.subTest(case="moss_forbids_fast_clip"):
-            def mut_moss(doc):
-                c = next(n for n in doc["nodes"] if n["type"] == "CLIPLoader")
-                c["type"] = "QuantFuncFastCLIP"
-                c["properties"]["Node name for S&R"] = "QuantFuncFastCLIP"
-                c["widgets_values"] = [c["widgets_values"][0], c["widgets_values"][1], "auto", "off", c["widgets_values"][2]]
+        # 3) Switching MOSS-Image or MiniMax-H3 away from stock CLIPLoader fails closed
+        for stock_wf in ("QuantFunc-MOSS-Image-t2i.json", "QuantFunc-MiniMaxH3-ref2va-4step.json"):
+            with self.subTest(case="stock_clip_forbids_fast_clip", wf=stock_wf):
+                def mut_stock(doc):
+                    c = next(n for n in doc["nodes"] if n["type"] == "CLIPLoader")
+                    c["type"] = "QuantFuncFastCLIP"
+                    c["properties"]["Node name for S&R"] = "QuantFuncFastCLIP"
+                    c["widgets_values"] = [c["widgets_values"][0], c["widgets_values"][1], "auto", "off", c["widgets_values"][2]]
 
-            with self.assertRaisesRegex(ValueError, "must keep stock CLIPLoader"):
-                validate_workflow("QuantFunc-MOSS-Image-t2i.json", self._mutate_doc("QuantFunc-MOSS-Image-t2i.json", mut_moss), self.schemas)
+                with self.assertRaisesRegex(ValueError, "must keep stock CLIPLoader"):
+                    validate_workflow(stock_wf, self._mutate_doc(stock_wf, mut_stock), self.schemas)
 
     def test_mutation_stale_attention_backend_rejected(self):
         attn_idx = self._widget_index("QuantFuncH3Loader", "attention_backend")
@@ -5316,7 +5346,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             validate_workflow(wf, self._mutate_doc(wf, path_traversal), self.schemas)
 
         def abs_path(doc):
-            clip = next(n for n in doc["nodes"] if n["type"] == "QuantFuncFastCLIP")
+            clip = next(n for n in doc["nodes"] if n["type"] in ("CLIPLoader", "QuantFuncFastCLIP"))
             clip["widgets_values"][0] = "/etc/passwd.safetensors"
 
         with self.assertRaisesRegex(ValueError, "absolute path"):
@@ -5799,8 +5829,8 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             with self.subTest(case="flex_sched_steps", bad_steps=bad_steps):
                 def mut_sched_steps(doc, s=bad_steps):
                     ms = next(n for n in doc["nodes"] if n["type"] == H3_FLEX_SCHEDULER_TYPE)
-                    ms["widgets_values"] = [s]
-                    ms["widgets_values_named"] = {"steps": s}
+                    ms["widgets_values"] = [s, "standard"]
+                    ms["widgets_values_named"] = {"steps": s, "schedule": "standard"}
 
                 with self.assertRaisesRegex(ValueError, H3_FLEX_SCHEDULER_TYPE):
                     validate_workflow(wf_sched, self._mutate_doc(wf_sched, mut_sched_steps), self.schemas)
@@ -5808,7 +5838,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         for mut_fn in (
             lambda doc: next(n for n in doc["nodes"] if n["type"] == H3_FLEX_SCHEDULER_TYPE).__setitem__("mode", 4),
             lambda doc: next(n for n in doc["nodes"] if n["type"] == H3_FLEX_SCHEDULER_TYPE).__setitem__(
-                "widgets_values_named", {"steps": "8"}
+                "widgets_values_named", {"steps": "8", "schedule": "standard"}
             ),
         ):
             with self.subTest(case="flex_sched_param_or_bypass"):
@@ -7337,7 +7367,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                         validate_workflow(wf, self._mutate_doc(wf, mut_dial), self.schemas)
 
             vae_cls = "QuantFuncFastVAE"
-            clip_cls = "CLIPLoader" if "MOSS" in wf else "QuantFuncFastCLIP"
+            clip_cls = "CLIPLoader"
             for node_type, mut_kind, pat in (
                 (lcls, "drop_models", "properties.models"),
                 (lcls, "bad_dir", "directory="),
@@ -7394,10 +7424,10 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             if isinstance(cnode.get("widgets_values_named"), dict):
                 cnode["widgets_values_named"]["type"] = new_type
 
-        # H3-Image specifics: QuantFuncFastCLIP type, conditioning node, edit <Picture 1> & image_1, KSampler preset
+        # H3-Image specifics: CLIPLoader type, conditioning node, edit <Picture 1> & image_1, KSampler preset
         for h3_wf in ("QuantFunc-MiniMaxH3-Image-t2i.json", "QuantFunc-MiniMaxH3-Image-edit.json"):
             for case, fn, pat in (
-                ("bad_clip_type", lambda d: _set_clip_type(d, "QuantFuncFastCLIP", "flux"), "type != 'minimax'"),
+                ("bad_clip_type", lambda d: _set_clip_type(d, "CLIPLoader", "flux"), "type != 'minimax'"),
                 ("bypass_cond", lambda d: next(n for n in d["nodes"] if n["type"] == "MiniMaxH3ImageConditioning").__setitem__("mode", 4), "MiniMaxH3ImageConditioning"),
                 ("bad_steps", lambda d: next(n for n in d["nodes"] if n["type"] == "KSampler")["widgets_values"].__setitem__(2, 8), "KSampler"),
                 ("bad_cfg", lambda d: next(n for n in d["nodes"] if n["type"] == "KSampler")["widgets_values"].__setitem__(3, 3.0), "KSampler"),
@@ -7555,15 +7585,15 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "stale stock-VAE phrasing"):
                         validate_workflow(wf, self._mutate_doc(wf, stale_the_vaes_note), self.schemas)
 
-                def revert_clip_to_nvfp4(doc):
-                    clip = next(n for n in doc["nodes"] if n["type"] == "QuantFuncFastCLIP")
+                def revert_clip_to_stale_te(doc):
+                    clip = next(n for n in doc["nodes"] if n["type"] == "CLIPLoader")
                     clip["widgets_values"][0] = H3_STALE_TEXT_ENCODER_FILE
                     if isinstance(clip.get("widgets_values_named"), dict):
                         clip["widgets_values_named"]["clip_name"] = H3_STALE_TEXT_ENCODER_FILE
 
-                with self.subTest(wf=wf, case="revert_clip_to_nvfp4"):
+                with self.subTest(wf=wf, case="revert_clip_to_stale_te"):
                     with self.assertRaisesRegex(ValueError, H3_TEXT_ENCODER_FILE):
-                        validate_workflow(wf, self._mutate_doc(wf, revert_clip_to_nvfp4), self.schemas)
+                        validate_workflow(wf, self._mutate_doc(wf, revert_clip_to_stale_te), self.schemas)
 
                 def stale_note_nvfp4(doc):
                     note = next(n for n in doc["nodes"] if n["id"] == 1)
@@ -8091,6 +8121,101 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     self._mutate_doc("QuantFunc-Krea2-t2i.json", mut_orphan),
                     self.schemas,
                 )
+
+    def test_v022_hotfix_all_42_workflow_invariants(self):
+        """Permanent v0.0.22 contract across all 42 shipped workflows: OpenH3Regenerate 21 slots, LoadVideo 1 slot, zero ComfyUI_temp_, CreateVideo 5 slots."""
+        self.assertEqual(len(self.all_raw_workflows), 42)
+        valid_ctrl = ("fixed", "increment", "decrement", "randomize")
+        seen_openh3 = 0
+        seen_load_video = 0
+        seen_create_video = 0
+        for wf_name, raw_text in sorted(self.all_raw_workflows.items()):
+            with self.subTest(workflow=wf_name):
+                self.assertNotIn("ComfyUI_temp_", raw_text, f"{wf_name}: forbidden ComfyUI_temp_ filename")
+                doc = json.loads(raw_text)
+                for node in doc["nodes"]:
+                    ntype = node.get("type")
+                    wv = node.get("widgets_values")
+                    wvn = node.get("widgets_values_named")
+                    if ntype == "QuantFuncOpenH3Regenerate":
+                        seen_openh3 += 1
+                        self.assertIsInstance(wv, list)
+                        self.assertEqual(len(wv), 21, f"{wf_name}: QuantFuncOpenH3Regenerate must have 21 widgets")
+                        self.assertIn(wv[5], valid_ctrl, f"{wf_name}: missing control_after_generate after seed")
+                        self.assertIsInstance(wvn, dict)
+                        self.assertEqual(len(wvn), 21)
+                        self.assertEqual(wvn.get("control_after_generate"), wv[5])
+                        self.assertEqual(list(wvn.values()), wv)
+                    elif ntype == "LoadVideo":
+                        seen_load_video += 1
+                        self.assertIsInstance(wv, list)
+                        self.assertEqual(len(wv), 1, f"{wf_name}: LoadVideo widgets_values must have 1 slot, got {wv!r}")
+                        self.assertNotIn("image", wv)
+                    elif ntype == "CreateVideo":
+                        seen_create_video += 1
+                        self.assertIsInstance(wv, list)
+                        self.assertEqual(len(wv), 5, f"{wf_name}: CreateVideo must have 5 slots, got {wv!r}")
+                        self.assertEqual(
+                            wv[1:],
+                            ["auto", "sRGB", "auto", "none"],
+                            f"{wf_name}: CreateVideo slots[1:] mismatch: {wv!r}",
+                        )
+                        if isinstance(wvn, dict):
+                            self.assertEqual(
+                                wvn,
+                                {
+                                    "fps": wv[0],
+                                    "bit_depth": "auto",
+                                    "color_space": "sRGB",
+                                    "chroma_subsampling": "auto",
+                                    "codec": "none",
+                                },
+                            )
+                    elif ntype == H3_FLEX_SCHEDULER_TYPE:
+                        self.assertIsInstance(wv, list)
+                        self.assertEqual(len(wv), 2, f"{wf_name}: QuantFuncH3FlexScheduler must have 2 slots, got {wv!r}")
+                    elif ntype == "QuantFuncNativeLoRA":
+                        self.assertIsInstance(wv, list)
+                        self.assertEqual(len(wv), 3, f"{wf_name}: QuantFuncNativeLoRA must have 3 slots, got {wv!r}")
+                        self.assertEqual(wv[2], "auto")
+        self.assertEqual(seen_openh3, 2)
+        self.assertGreaterEqual(seen_load_video, 5)
+        self.assertGreaterEqual(seen_create_video, 17)
+
+        # Packaged reference assets and docs MUST stay aligned with workflow LoadImage filenames
+        assets_dir = WORKFLOW_DIR / "assets"
+        self.assertTrue((assets_dir / "reference_subject.png").is_file())
+        self.assertTrue((assets_dir / "minimax_h3_fl2va_beach_reference.png").is_file())
+        self.assertFalse((assets_dir / "ComfyUI_temp_tupev_00031_.png").exists())
+        for doc_path in (PLUGIN / "README.md", PLUGIN / "README_zh.md", assets_dir / "README.md"):
+            doc_txt = doc_path.read_text(encoding="utf-8")
+            self.assertNotIn("ComfyUI_temp_tupev_00031_.png", doc_txt, f"stale temp image ref in {doc_path}")
+            self.assertIn("reference_subject.png", doc_txt, f"missing reference_subject.png in {doc_path}")
+
+        # Negative mutation arm: removing control_after_generate from OpenH3Regenerate fails closed
+        with self.assertRaisesRegex(ValueError, "malformed widgets"):
+            def mut_openh3_20(doc):
+                n = next(x for x in doc["nodes"] if x["type"] == "QuantFuncOpenH3Regenerate")
+                del n["widgets_values"][5]
+                n["widgets_values_named"].pop("control_after_generate", None)
+
+            validate_vsr_workflow(
+                "QuantFunc-OpenH3-Regenerate-2K-IC.json",
+                self._mutate_doc("QuantFunc-OpenH3-Regenerate-2K-IC.json", mut_openh3_20),
+                self.schemas,
+            )
+
+        # Negative mutation arm: injecting ComfyUI_temp_ filename fails hygiene closed
+        with self.assertRaisesRegex(ValueError, "ComfyUI_temp_"):
+            def mut_temp_img(doc):
+                n = next(x for x in doc["nodes"] if x["type"] == "LoadImage")
+                n["widgets_values"][0] = "ComfyUI_temp_abc_00001_.png"
+
+            validate_workflow(
+                "QuantFunc-MiniMaxH3-ref2va-4step.json",
+                self._mutate_doc("QuantFunc-MiniMaxH3-ref2va-4step.json", mut_temp_img),
+                self.schemas,
+            )
 
 
 if __name__ == "__main__":
