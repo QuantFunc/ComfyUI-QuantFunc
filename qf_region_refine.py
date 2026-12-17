@@ -4358,7 +4358,28 @@ def _enforce_multigpu_entitlement_direct(native, world_size, device_id=0, api_ke
             or str(u_doc.get("server_url") or d_doc.get("server_url") or "").strip()
             or "https://service.quantfunc.com"
         )
-        eff_cache = os.environ.get("QF_CACHE_DIR", "").strip() or os.path.join(pkg_dir, "cache")
+        _qfe_mod = _sibling_import("qf_engine")
+        if _qfe_mod is not None and callable(getattr(_qfe_mod, "_default_cache_dir", None)):
+            eff_cache = _qfe_mod._default_cache_dir()
+        else:
+            eff_cache = os.environ.get("QF_CACHE_DIR", "").strip()
+            if not eff_cache:
+                if os.name == "nt":
+                    _la = os.environ.get("LOCALAPPDATA", "").strip()
+                    eff_cache = os.path.join(_la, "quantfunc") if _la else ""
+                else:
+                    _xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+                    eff_cache = os.path.join(_xdg, "quantfunc") if _xdg else ""
+            if not eff_cache:
+                try:
+                    _home = os.path.expanduser("~")
+                except Exception:  # noqa: BLE001
+                    _home = ""
+                eff_cache = (
+                    os.path.join(_home, ".cache", "quantfunc")
+                    if (_home and _home != "~")
+                    else os.path.join(pkg_dir, "cache")
+                )
         try:
             os.makedirs(eff_cache, exist_ok=True)
         except OSError:

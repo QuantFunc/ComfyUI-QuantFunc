@@ -4252,9 +4252,16 @@ def main():
         qfe.validate_session_options({"bogus_session_opt": 1})
     except ValueError:
         bad_sess_refused = True
+    bad_algo_refused = False
+    try:
+        qfe.validate_session_options({"refine_step_pct": 25.0, "refine_algo": "2xq4", "refine_step_anchor": "first"})
+    except ValueError:
+        bad_algo_refused = True
     norm_sess = qfe.validate_session_options({"refine_step_pct": 25.0, "refine_algo": "INT8CONVROT", "refine_step_anchor": "LAST"})
-    check("T9d CREATE_CONFIG_ALLOWLIST (22) & SESSION_OPTIONS_ALLOWLIST (43) fail-closed guards",
-          allowlist_counts and bad_create_refused and bad_xfm_create_refused and bad_sess_refused
+    check("T9d CREATE_CONFIG_ALLOWLIST (22) & SESSION_OPTIONS_ALLOWLIST (43) fail-closed guards (2xq4 rejected)",
+          allowlist_counts and bad_create_refused and bad_xfm_create_refused and bad_sess_refused and bad_algo_refused
+          and qfe.VALID_REFINE_ALGOS == frozenset({"int8convrot"})
+          and qfe.DEFAULT_REFINE_ALGO == "int8convrot"
           and norm_sess["refine_algo"] == "int8convrot" and norm_sess["refine_step_anchor"] == "last",
           (len(qfe.CREATE_CONFIG_ALLOWLIST), len(qfe.SESSION_OPTIONS_ALLOWLIST), norm_sess))
 

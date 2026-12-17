@@ -205,15 +205,21 @@ def test_ui_schema_33_types_boolean_order_and_zero_api_key() -> None:
     assert req["sparse_attn"][0] == ["off", "balanced", "fast"]
     assert req["sparse_attn"][1]["default"] == "off"
 
-    # M18: all BOOLEAN inputs strictly after non-BOOLEAN inputs
+    # Slimmed 5-widget UI: clip_name, type, attention_backend, sparse_attn, device ONLY (no hidden/api_key/vram_budget/graph/unload)
+    assert list(req.keys()) == ["clip_name", "type", "attention_backend", "sparse_attn"]
+    assert list(opt.keys()) == ["device"]
+    assert "hidden" not in it
+    for removed in ("vram_budget_mb", "enable_cuda_graph", "unload_after_encode"):
+        assert removed not in req and removed not in opt
     ordered = [(k, v[0]) for k, v in list(req.items()) + list(opt.items())]
+    assert [k for k, _ in ordered] == ["clip_name", "type", "attention_backend", "sparse_attn", "device"]
     first_bool = next((i for i, (_k, t) in enumerate(ordered) if t == "BOOLEAN"), len(ordered))
     assert all(t == "BOOLEAN" for _k, t in ordered[first_bool:])
-    assert ordered[-1] == ("unload_after_encode", "BOOLEAN")
 
     assert cls.VALIDATE_INPUTS(type="flux2", attention_backend="auto", sparse_attn="off") is True
     assert isinstance(cls.VALIDATE_INPUTS(sparse_attn="bogus"), str)
     assert isinstance(cls.VALIDATE_INPUTS(attention_backend="invalid_attn"), str)
+    assert isinstance(cls.VALIDATE_INPUTS(device="tpu"), str)
 
     # Registration in plugin __init__.py when ComfyUI imports cleanly
     spec = importlib.util.spec_from_file_location("qfn_clip_reg_chk", os.path.join(_PLUGIN_DIR, "__init__.py"))
@@ -2279,14 +2285,15 @@ def test_default_keep_resident_load_models_gpu_noop_and_teardown() -> None:
             return x, x
 
     def _run_t27(mod: Any) -> None:
-        # 1) Node schema: unload_after_encode defaults to False and stays strictly last
+        # 1) Node schema: slimmed to 5 widgets (no vram_budget_mb / enable_cuda_graph / unload_after_encode in UI)
         it = mod.QuantFuncFastCLIP.INPUT_TYPES()
         req = it["required"]
         opt = it["optional"]
-        assert opt["unload_after_encode"][0] == "BOOLEAN"
-        assert opt["unload_after_encode"][1]["default"] is False
-        ordered = [(k, v[0]) for k, v in list(req.items()) + list(opt.items())]
-        assert ordered[-1] == ("unload_after_encode", "BOOLEAN")
+        assert list(req.keys()) == ["clip_name", "type", "attention_backend", "sparse_attn"]
+        assert list(opt.keys()) == ["device"]
+        assert "hidden" not in it
+        for removed in ("vram_budget_mb", "enable_cuda_graph", "unload_after_encode"):
+            assert removed not in req and removed not in opt
 
         # 2) Default load_clip (omitting unload_after_encode) stays resident across consecutive encodes
         with tempfile.TemporaryDirectory() as tmp:
@@ -2543,10 +2550,14 @@ def test_default_keep_resident_load_models_gpu_noop_and_teardown() -> None:
     _run_t27(qf_fast_clip)
 
     # T29 mutation arms: each production rule mutation MUST turn T27 RED
-    def _mut_default_unload_ui(src: str) -> str:
-        t = '"unload_after_encode": ("BOOLEAN", {"default": False}),'
+    def _mut_reexpose_removed_ui_widget(src: str) -> str:
+        t = '"device": (list(_DEVICE_MODES), {"default": "default"}),'
         assert t in src
-        return src.replace(t, '"unload_after_encode": ("BOOLEAN", {"default": True}),', 1)
+        return src.replace(
+            t,
+            t + '\n                "unload_after_encode": ("BOOLEAN", {"default": False}),',
+            1,
+        )
 
     def _mut_default_unload_fn(src: str) -> str:
         t = "        unload_after_encode: bool = False,"
@@ -2573,7 +2584,7 @@ def test_default_keep_resident_load_models_gpu_noop_and_teardown() -> None:
         return src.replace(t, "            return 0", 1)
 
     for m_fn in (
-        _mut_default_unload_ui,
+        _mut_reexpose_removed_ui_widget,
         _mut_default_unload_fn,
         _mut_drop_partially_load,
         _mut_drop_load,
@@ -2909,6 +2920,125 @@ def test_single_copy_mmap_aux_zero_warnings_and_0d_scalar() -> None:
         assert torch.equal(aux_vis["visual.merger.norm.weight"], bf16_w[0])
 
 
+def test_fallback_preserves_safetensors_symlink_path_for_extensionless_blobs() -> None:
+    """Fallback stock CLIP loader must receive the .safetensors symlink when realpath is an extensionless blob."""
+    loader = qf_fast_clip.QuantFuncFastCLIP()
+
+    class _ProbeUnsupLib:
+        def __init__(self) -> None:
+            self.probed: list[str] = []
+
+        def qf_last_error(self) -> bytes:
+            return b"QF:TE_ARCH_UNSUP: fallback to stock"
+
+        def qf_clip_probe(self, path_b: bytes, _c: Any, _i: Any) -> int:
+            self.probed.append(path_b.decode("utf-8"))
+            return qf_capi.QF_ERR_UNSUPPORTED
+
+        def qf_clip_create(self, *_a: Any) -> int:
+            return qf_capi.QF_ERR_UNSUPPORTED
+
+        def qf_clip_destroy(self, *_a: Any) -> None:
+            return None
+
+        def qf_clip_get_info(self, *_a: Any) -> int:
+            return 0
+
+        def qf_clip_encode(self, *_a: Any) -> int:
+            return 0
+
+        def qf_clip_set_runtime_options(self, *_a: Any) -> int:
+            return 0
+
+        def qf_clip_unload_vram(self, *_a: Any) -> int:
+            return 0
+
+        def qf_clip_resident_vram_bytes(self, *_a: Any) -> int:
+            return 0
+
+        def qf_clip_get_stats(self, *_a: Any) -> int:
+            return 0
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        blobs = root / "blobs"
+        blobs.mkdir()
+        fp = _stub_fp(root)
+
+        # Case 1: .safetensors symlink -> extensionless blob (e.g. hub cache blobs/<64hex>)
+        blob_target = _write_safetensors(
+            blobs / ("a1b2c3d4" * 8),
+            {"model.layers.0.self_attn.q_proj.weight": ("F8_E4M3", [4, 4], b"\x00" * 16)},
+        )
+        sym_blob = root / "clip_fp8.safetensors"
+        os.symlink(str(blob_target), sym_blob)
+        real_blob = os.path.realpath(str(blob_target))
+        assert not real_blob.lower().endswith(".safetensors")
+
+        # Case 2: .safetensors symlink -> target that already ends with .safetensors
+        real_st_file = _write_safetensors(
+            blobs / "clip_target_bf16.safetensors",
+            {"model.layers.0.self_attn.q_proj.weight": ("BF16", [4, 4], b"\x00" * 32)},
+        )
+        sym_st = root / "clip_bf16.safetensors"
+        os.symlink(str(real_st_file), sym_st)
+        real_st = os.path.realpath(str(real_st_file))
+        assert real_st.lower().endswith(".safetensors")
+
+        fb_calls: list[dict[str, Any]] = []
+
+        def _fake_stock_load(**kwargs: Any) -> Any:
+            fb_calls.append(kwargs)
+            return SimpleNamespace(tag="stock_fallback", ckpt_paths=kwargs["ckpt_paths"])
+
+        legacy_lib = types.SimpleNamespace(qf_version=lambda: b"0.0.27")
+
+        for clip_name, expected_fb_path, expected_probe_path in (
+            ("clip_fp8.safetensors", str(sym_blob), real_blob),
+            ("clip_bf16.safetensors", real_st, real_st),
+        ):
+            # 1) device="cpu" fallback
+            fb_calls.clear()
+            (res_cpu,) = loader.load_clip(
+                clip_name,
+                type="flux2",
+                device="cpu",
+                _folder_paths=fp,
+                _comfy_load_clip=_fake_stock_load,
+            )
+            assert res_cpu.tag == "stock_fallback" and len(fb_calls) == 1
+            assert fb_calls[0]["ckpt_paths"] == [expected_fb_path]
+            assert fb_calls[0]["ckpt_paths"][0].lower().endswith(".safetensors")
+
+            # 2) missing native clip API fallback
+            fb_calls.clear()
+            (res_nolib,) = loader.load_clip(
+                clip_name,
+                type="flux2",
+                _folder_paths=fp,
+                _lib=legacy_lib,
+                _comfy_load_clip=_fake_stock_load,
+            )
+            assert res_nolib.tag == "stock_fallback" and len(fb_calls) == 1
+            assert fb_calls[0]["ckpt_paths"] == [expected_fb_path]
+            assert fb_calls[0]["ckpt_paths"][0].lower().endswith(".safetensors")
+
+            # 3) qf_clip_probe unsupported fallback
+            fb_calls.clear()
+            probe_lib = _ProbeUnsupLib()
+            (res_probe,) = loader.load_clip(
+                clip_name,
+                type="flux2",
+                _folder_paths=fp,
+                _lib=probe_lib,
+                _comfy_load_clip=_fake_stock_load,
+            )
+            assert res_probe.tag == "stock_fallback" and len(fb_calls) == 1
+            assert probe_lib.probed == [expected_probe_path]
+            assert fb_calls[0]["ckpt_paths"] == [expected_fb_path]
+            assert fb_calls[0]["ckpt_paths"][0].lower().endswith(".safetensors")
+
+
 def run_all() -> None:
     test_capi_structs_enums_and_old_engine_compat()
     test_ui_schema_33_types_boolean_order_and_zero_api_key()
@@ -2926,7 +3056,8 @@ def run_all() -> None:
     test_gemma3_and_config_json_passthrough()
     test_skip_backbone_aux_prefix_meta_tensor_copy_safe()
     test_single_copy_mmap_aux_zero_warnings_and_0d_scalar()
-    print("OK: fast_clip_node_test passed (16/16)")
+    test_fallback_preserves_safetensors_symlink_path_for_extensionless_blobs()
+    print("OK: fast_clip_node_test passed (17/17)")
 
 
 if __name__ == "__main__":

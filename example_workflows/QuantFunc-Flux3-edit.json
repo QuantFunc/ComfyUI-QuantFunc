@@ -20,10 +20,10 @@
       "outputs": [],
       "properties": {},
       "widgets_values": [
-        "## QuantFunc FLUX.3 Image (Multi-Reference Edit / 多图参考编辑)\n\n### Usage (English)\n- **QuantFunc FLUX.3 Loader** (`QuantFuncFlux3Loader`) runs FLUX.3 Image 5.6B (`models/diffusion_models/flux3_image_int8_convrot.safetensors`); **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`, `models/vae/flux2-vae.safetensors`) accelerates both reference `VAEEncode` and final `VAEDecode`.\n- Two `LoadImage -> VAEEncode -> ReferenceLatent` stages attach multi-reference latents to `CLIPTextEncode` (`CLIPLoader` type `flux3`).\n- Default settings: `1024x1024`, `28` steps, `CFG 3.5`, `res_multistep` / `simple`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`). Switch to `int8` or `fp16` for finest edit details.\n- **`quality_enhance`**: ON (default) keeps highest edit fidelity without reloading.\n- **`sparse_attn`**: keep `off` at 1K resolution.\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n- **Reference Speedup (`refs_speedup = true`):** Enabled by default on the loader to speed up multi-reference conditioning automatically. Set `refs_speedup = false` for full reference conditioning, or attach a downstream `QuantFuncConditionSelect` node for custom masks.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc FLUX.3 Loader**（`QuantFuncFlux3Loader`）运行 FLUX.3 Image 5.6B（`flux3_image_int8_convrot.safetensors` 放入 `models/diffusion_models`）；**QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`，`flux2-vae.safetensors`）加速参考图编码与输出解码。\n- 两路 `LoadImage → VAEEncode → ReferenceLatent` 串联接入多图参考条件。\n- 默认参数：`1024x1024`、`28` 步、`CFG 3.5`、`res_multistep` / `simple`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`）；如需更锐利细节可切换 **`int8`** 或 **`fp16`**。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以获得最佳编辑画质，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。\n- **参考条件加速**（`refs_speedup = true`）：默认开启，自动对多图参考条件提速并保留主体细节；如需全量参考条件可设为 `false`，或串联 `QuantFuncConditionSelect` 自定义蒙版。"
+        "## QuantFunc FLUX.3 Image (Multi-Reference Edit / 多图参考编辑)\n\n### Usage (English)\n- **QuantFunc FLUX.3 Loader** (`QuantFuncFlux3Loader`) runs FLUX.3 Image 5.6B (`models/diffusion_models/flux3_image_int8_convrot.safetensors`); **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`, `models/vae/flux2-vae.safetensors`) accelerates both reference `VAEEncode` and final `VAEDecode`.\n- Two `LoadImage -> VAEEncode -> ReferenceLatent` stages attach multi-reference latents to `CLIPTextEncode` (`QuantFuncFastCLIP` type `flux3`).\n- Default settings: `1024x1024`, `28` steps, `CFG 3.5`, `res_multistep` / `simple`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`). Switch to `int8` or `fp16` for finest edit details.\n- **`quality_enhance`**: ON (default) keeps highest edit fidelity without reloading.\n- **`sparse_attn`**: keep `off` at 1K resolution.\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n- **Reference Speedup (`refs_speedup = true`):** Enabled by default on the loader to speed up multi-reference conditioning automatically. Set `refs_speedup = false` for full reference conditioning, or attach a downstream `QuantFuncConditionSelect` node for custom masks.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc FLUX.3 Loader**（`QuantFuncFlux3Loader`）运行 FLUX.3 Image 5.6B（`flux3_image_int8_convrot.safetensors` 放入 `models/diffusion_models`）；**QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`，`flux2-vae.safetensors`）加速参考图编码与输出解码。\n- 两路 `LoadImage → VAEEncode → ReferenceLatent` 串联接入多图参考条件。\n- 默认参数：`1024x1024`、`28` 步、`CFG 3.5`、`res_multistep` / `simple`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`）；如需更锐利细节可切换 **`int8`** 或 **`fp16`**。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以获得最佳编辑画质，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。\n- **参考条件加速**（`refs_speedup = true`）：默认开启，自动对多图参考条件提速并保留主体细节；如需全量参考条件可设为 `false`，或串联 `QuantFuncConditionSelect` 自定义蒙版。"
       ],
       "widgets_values_named": {
-        "text": "## QuantFunc FLUX.3 Image (Multi-Reference Edit / 多图参考编辑)\n\n### Usage (English)\n- **QuantFunc FLUX.3 Loader** (`QuantFuncFlux3Loader`) runs FLUX.3 Image 5.6B (`models/diffusion_models/flux3_image_int8_convrot.safetensors`); **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`, `models/vae/flux2-vae.safetensors`) accelerates both reference `VAEEncode` and final `VAEDecode`.\n- Two `LoadImage -> VAEEncode -> ReferenceLatent` stages attach multi-reference latents to `CLIPTextEncode` (`CLIPLoader` type `flux3`).\n- Default settings: `1024x1024`, `28` steps, `CFG 3.5`, `res_multistep` / `simple`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`). Switch to `int8` or `fp16` for finest edit details.\n- **`quality_enhance`**: ON (default) keeps highest edit fidelity without reloading.\n- **`sparse_attn`**: keep `off` at 1K resolution.\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n- **Reference Speedup (`refs_speedup = true`):** Enabled by default on the loader to speed up multi-reference conditioning automatically. Set `refs_speedup = false` for full reference conditioning, or attach a downstream `QuantFuncConditionSelect` node for custom masks.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc FLUX.3 Loader**（`QuantFuncFlux3Loader`）运行 FLUX.3 Image 5.6B（`flux3_image_int8_convrot.safetensors` 放入 `models/diffusion_models`）；**QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`，`flux2-vae.safetensors`）加速参考图编码与输出解码。\n- 两路 `LoadImage → VAEEncode → ReferenceLatent` 串联接入多图参考条件。\n- 默认参数：`1024x1024`、`28` 步、`CFG 3.5`、`res_multistep` / `simple`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`）；如需更锐利细节可切换 **`int8`** 或 **`fp16`**。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以获得最佳编辑画质，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。\n- **参考条件加速**（`refs_speedup = true`）：默认开启，自动对多图参考条件提速并保留主体细节；如需全量参考条件可设为 `false`，或串联 `QuantFuncConditionSelect` 自定义蒙版。"
+        "text": "## QuantFunc FLUX.3 Image (Multi-Reference Edit / 多图参考编辑)\n\n### Usage (English)\n- **QuantFunc FLUX.3 Loader** (`QuantFuncFlux3Loader`) runs FLUX.3 Image 5.6B (`models/diffusion_models/flux3_image_int8_convrot.safetensors`); **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`, `models/vae/flux2-vae.safetensors`) accelerates both reference `VAEEncode` and final `VAEDecode`.\n- Two `LoadImage -> VAEEncode -> ReferenceLatent` stages attach multi-reference latents to `CLIPTextEncode` (`QuantFuncFastCLIP` type `flux3`).\n- Default settings: `1024x1024`, `28` steps, `CFG 3.5`, `res_multistep` / `simple`.\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`). Switch to `int8` or `fp16` for finest edit details.\n- **`quality_enhance`**: ON (default) keeps highest edit fidelity without reloading.\n- **`sparse_attn`**: keep `off` at 1K resolution.\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n- **Reference Speedup (`refs_speedup = true`):** Enabled by default on the loader to speed up multi-reference conditioning automatically. Set `refs_speedup = false` for full reference conditioning, or attach a downstream `QuantFuncConditionSelect` node for custom masks.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc FLUX.3 Loader**（`QuantFuncFlux3Loader`）运行 FLUX.3 Image 5.6B（`flux3_image_int8_convrot.safetensors` 放入 `models/diffusion_models`）；**QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`，`flux2-vae.safetensors`）加速参考图编码与输出解码。\n- 两路 `LoadImage → VAEEncode → ReferenceLatent` 串联接入多图参考条件。\n- 默认参数：`1024x1024`、`28` 步、`CFG 3.5`、`res_multistep` / `simple`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`）；如需更锐利细节可切换 **`int8`** 或 **`fp16`**。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以获得最佳编辑画质，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。\n- **参考条件加速**（`refs_speedup = true`）：默认开启，自动对多图参考条件提速并保留主体细节；如需全量参考条件可设为 `false`，或串联 `QuantFuncConditionSelect` 自定义蒙版。"
       }
     },
     {
@@ -52,7 +52,7 @@
         }
       ],
       "properties": {
-        "qf_layout": 8,
+        "qf_layout": 9,
         "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncFlux3Loader"
       },
@@ -67,7 +67,6 @@
         true,
         false,
         0.0,
-        "int8convrot",
         "auto"
       ],
       "widgets_values_named": {
@@ -81,13 +80,12 @@
         "refs_speedup": true,
         "pinned_memory": false,
         "refine_step_pct": 0.0,
-        "refine_algo": "int8convrot",
         "refine_step_anchor": "auto"
       }
     },
     {
       "id": 3,
-      "type": "CLIPLoader",
+      "type": "QuantFuncFastCLIP",
       "pos": [
         120,
         350
@@ -111,16 +109,20 @@
         }
       ],
       "properties": {
-        "Node name for S&R": "CLIPLoader"
+        "Node name for S&R": "QuantFuncFastCLIP"
       },
       "widgets_values": [
         "qwen_3_vl_4b_fp8_scaled.safetensors",
         "flux3",
+        "auto",
+        "off",
         "default"
       ],
       "widgets_values_named": {
         "clip_name": "qwen_3_vl_4b_fp8_scaled.safetensors",
         "type": "flux3",
+        "attention_backend": "auto",
+        "sparse_attn": "off",
         "device": "default"
       }
     },

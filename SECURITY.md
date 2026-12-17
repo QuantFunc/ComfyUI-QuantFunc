@@ -14,18 +14,18 @@ to expect in return.
 > and Multi-GPU parallel inference; ephemeral `QF_LICENSE_MODE=cloud_lease` support;
 > zero background startup downloads and zero telemetry).
 
-## Privacy & Device Identification (`machine_name`)
+## Privacy & Anonymous Device Identification (`[QuantFunc] Device ID`)
 
 - **Zero Collection on Single-GPU Free / Community Inference:** Running official weights,
   community-standard 4-bit weights, or strictly non-commercial models on a single GPU
   makes **zero network requests** and never collects or transmits hostnames, device IDs,
   or usage data.
-- **Transparent Hostname Reporting (`machine_name`) on Authenticated Flows Only:** When
-  activating a trial, binding a device, or renewing a subscription for **`QuantFunc Pro 4-bit`**
-  or **Multi-GPU parallel inference** (`QuantFuncMultiGPUConfig` / `world_size > 1`), the
-  engine may include your OS hostname (`machine_name`, control-character sanitized and
-  truncated to `<= 128` UTF-8 bytes) strictly so the [Account Portal](https://www.quantfunc.com/account)
-  and seat-limit errors can display clear machine names for accurate self-service unbinding.
+- **Anonymous GPU-Hardware Device ID (Zero OS Hostname Collection):** QuantFunc **never**
+  collects or transmits your OS hostname on any path. When activating a trial, binding a
+  device, or renewing a subscription for **`QuantFunc Pro 4-bit`** or **Multi-GPU parallel
+  inference** (`QuantFuncMultiGPUConfig` / `world_size > 1`), only an anonymous
+  GPU-hardware-derived UUID (printed locally as `[QuantFunc] Device ID: <uuid>`) is used
+  so you can match and unbind machines accurately in the [Account Portal](https://www.quantfunc.com/account).
 - **Ephemeral Cloud Containers (`QF_LICENSE_MODE=cloud_lease`):** On stateless cloud GPU
   instances (such as AutoDL, RunPod, or Modal), setting `QF_LICENSE_MODE=cloud_lease` with
   `QUANTFUNC_API_KEY` issues temporary cloud leases that automatically release seats upon

@@ -22,11 +22,44 @@ import hashlib
 import hmac
 import inspect
 import json
+import logging
 import os
 import re
 import sys
 import tempfile
 from urllib.parse import urlsplit
+
+
+class _ConsoleSafe(logging.Filter):
+    """Fallback console-safe filter when qf_api_key is imported without qf_engine."""
+
+    def filter(self, record):
+        try:
+            text = record.getMessage()
+        except (TypeError, ValueError):
+            return True
+        enc = getattr(sys.stderr, "encoding", None) or getattr(sys.stdout, "encoding", None) or "utf-8"
+        try:
+            text.encode(enc)
+        except LookupError:
+            text = text.encode("ascii", "backslashreplace").decode("ascii")
+        except UnicodeEncodeError:
+            text = text.encode(enc, "backslashreplace").decode(enc, "replace")
+        record.msg, record.args = text, None
+        return True
+
+
+def _get_logger():
+    """Return this module's console-safe logger without creating a bare logger on import."""
+    qfe_mod = (
+        sys.modules.get(f"{__package__}.qf_engine") if __package__ else None
+    ) or sys.modules.get("qf_engine")
+    if qfe_mod is not None and callable(getattr(qfe_mod, "logger", None)):
+        return qfe_mod.logger(__name__)
+    log = logging.getLogger(__name__)
+    if not any(type(f).__name__ == "_ConsoleSafe" for f in log.filters):
+        log.addFilter(_ConsoleSafe())
+    return log
 
 # QuantFunc API keys follow the format "qf_" + 64 lowercase hex digits (32 random bytes).
 # Any other shape is treated as a typo and refused locally, never sent.
@@ -505,20 +538,35 @@ def emit_auth_guidance(guidance):
         return False
 
 
+def _log_auth_guidance(message, device_id=""):
+    """Emit a redacted actionable guidance warning to the ComfyUI server console."""
+    clean_msg = redact_api_keys(str(message or "")).strip()
+    if not clean_msg:
+        return
+    clean_dev = sanitize_device_id(device_id)
+    log = _get_logger()
+    if clean_dev:
+        log.warning("[QuantFunc] %s (Device ID: %s)", clean_msg, clean_dev)
+    else:
+        log.warning("[QuantFunc] %s", clean_msg)
+
+
 def format_license_auth_error(detail, *, keyfile_hint="bin/linux/config.json", emit_event=False, device_id=None):
     """Format actionable license/auth guidance without exposing internal details."""
     clean_dev = sanitize_device_id(device_id)
     parsed = parse_auth_guidance(detail)
     if parsed is not None:
+        out = (
+            f"[QF_GUIDANCE:{parsed['error_code']}] {parsed['message']} "
+            f"(pricing: {parsed['upgrade_url']} | account: {parsed['account_url']})"
+        )
         if emit_event:
             ev = dict(parsed)
             if clean_dev:
                 ev["device_id"] = clean_dev
             emit_auth_guidance(ev)
-        return (
-            f"[QF_GUIDANCE:{parsed['error_code']}] {parsed['message']} "
-            f"(pricing: {parsed['upgrade_url']} | account: {parsed['account_url']})"
-        )
+        _log_auth_guidance(out, clean_dev)
+        return out
 
     msg = redact_api_keys(detail)
     low = msg.lower()
@@ -542,6 +590,7 @@ def format_license_auth_error(detail, *, keyfile_hint="bin/linux/config.json", e
             if clean_dev:
                 ev["device_id"] = clean_dev
             emit_auth_guidance(ev)
+        _log_auth_guidance(out, clean_dev)
         return out
     if "409" in msg or "MACHINE_LIMIT_REACHED" in msg or "slots_used" in low:
         used_m = re.search(r'"?slots_used"?\s*[:=]\s*(\d+)', msg)
@@ -573,6 +622,7 @@ def format_license_auth_error(detail, *, keyfile_hint="bin/linux/config.json", e
             if clean_dev:
                 ev["device_id"] = clean_dev
             emit_auth_guidance(ev)
+        _log_auth_guidance(out, clean_dev)
         return out
     if "LIC_" in msg or "license" in low or "QF_ERR_AUTH" in msg:
         out = (
@@ -595,6 +645,7 @@ def format_license_auth_error(detail, *, keyfile_hint="bin/linux/config.json", e
             if clean_dev:
                 ev["device_id"] = clean_dev
             emit_auth_guidance(ev)
+        _log_auth_guidance(out, clean_dev)
         return out
     out = (
         f"QuantFunc API key or subscription check failed: enter a valid key (qf_...) in the loader's api_key "
@@ -615,4 +666,5 @@ def format_license_auth_error(detail, *, keyfile_hint="bin/linux/config.json", e
         if clean_dev:
             ev["device_id"] = clean_dev
         emit_auth_guidance(ev)
+    _log_auth_guidance(out, clean_dev)
     return out

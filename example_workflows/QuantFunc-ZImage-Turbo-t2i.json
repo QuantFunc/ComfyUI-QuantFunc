@@ -20,10 +20,10 @@
       "outputs": [],
       "properties": {},
       "widgets_values": [
-        "## QuantFunc Z-Image Turbo (Text-to-Image / 8 步极速文生图)\n\n### Usage (English)\n- **QuantFunc Z-Image Loader** (`QuantFuncZImageLoader`) runs Z-Image Turbo or Base (`models/diffusion_models/z_image_turbo_int8_convrot.safetensors`); **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`, `models/vae/ae.safetensors`) accelerates the 16-channel Flux-style VAE.\n- `CLIPLoader` (type `lumina2`, `models/text_encoders/qwen_3_4b.safetensors`), `CLIPTextEncode`, `ConditioningZeroOut`, `EmptySD3LatentImage`, and `KSampler` stay stock ComfyUI.\n- Default settings (Z-Image Turbo): `1024x1024`, `8` steps, `CFG 1.0`, `res_multistep` / `simple` (for Z-Image Base, use `28` steps & `CFG 4.0`).\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`). Switch to `int8` for sharper fine details or `fp16` for full-fidelity attention.\n- **`quality_enhance`**: ON (default) keeps highest rendering fidelity without reloading.\n- **`sparse_attn`**: keep `off` at 1K resolution; switch to `balanced` only for higher resolutions.\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n- **Optional Face / Region Post-Processing:** For dedicated face refinement with optional reference identity anchoring and lossless RGBA alpha pass-through, run the standalone `QuantFunc-FaceRefine-Image.json` workflow on the saved image.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc Z-Image Loader**（`QuantFuncZImageLoader`）运行 Z-Image Turbo 或 Base 主干（`z_image_turbo_int8_convrot.safetensors` 放入 `models/diffusion_models`）；**QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`，`ae.safetensors` 放入 `models/vae`）加速 16 通道 VAE 解码。\n- `CLIPLoader`（类型 `lumina2`，`qwen_3_4b.safetensors`）、`EmptySD3LatentImage` 与 `KSampler` 保持原生节点。\n- 默认参数（Turbo 版）：`1024x1024`、`8` 步、`CFG 1.0`、`res_multistep` / `simple`（Base 版请改 `28` 步与 `CFG 4.0`）。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`）；如需更锐利细节可切换 **`int8`** 或 **`fp16`**。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以获得最佳画质，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**；更高分辨率可按需切换 **`balanced`** 加速。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。\n- **可选人脸 / 区域精修后处理**：如需对生成图像做独立人脸精修（支持可选参考图身份锚定与 RGBA 透明通道无损保留），请直接使用独立后处理工作流 `QuantFunc-FaceRefine-Image.json`。"
+        "## QuantFunc Z-Image Turbo (Text-to-Image / 8 步极速文生图)\n\n### Usage (English)\n- **QuantFunc Z-Image Loader** (`QuantFuncZImageLoader`) runs Z-Image Turbo or Base (`models/diffusion_models/z_image_turbo_int8_convrot.safetensors`); **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`, `models/vae/ae.safetensors`) accelerates the 16-channel Flux-style VAE.\n- `QuantFuncFastCLIP` (type `lumina2`, `models/text_encoders/qwen_3_4b.safetensors`, automatic fallback for official BF16/FP8) loads the text encoder; `CLIPTextEncode`, `ConditioningZeroOut`, `EmptySD3LatentImage`, and `KSampler` stay stock ComfyUI.\n- Default settings (Z-Image Turbo): `1024x1024`, `8` steps, `CFG 1.0`, `res_multistep` / `simple` (for Z-Image Base, use `28` steps & `CFG 4.0`).\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`). Switch to `int8` for sharper fine details or `fp16` for full-fidelity attention.\n- **`quality_enhance`**: ON (default) keeps highest rendering fidelity without reloading.\n- **`sparse_attn`**: keep `off` at 1K resolution; switch to `balanced` only for higher resolutions.\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n- **Optional Face / Region Post-Processing:** For dedicated face refinement with optional reference identity anchoring and lossless RGBA alpha pass-through, run the standalone `QuantFunc-FaceRefine-Image.json` workflow on the saved image.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc Z-Image Loader**（`QuantFuncZImageLoader`）运行 Z-Image Turbo 或 Base 主干（`z_image_turbo_int8_convrot.safetensors` 放入 `models/diffusion_models`）；**QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`，`ae.safetensors` 放入 `models/vae`）加速 16 通道 VAE 解码。\n- `QuantFuncFastCLIP`（类型 `lumina2`，`qwen_3_4b.safetensors`，官方 BF16/FP8 自动透明回退）加载文本编码器，`EmptySD3LatentImage` 与 `KSampler` 保持原生节点。\n- 默认参数（Turbo 版）：`1024x1024`、`8` 步、`CFG 1.0`、`res_multistep` / `simple`（Base 版请改 `28` 步与 `CFG 4.0`）。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`）；如需更锐利细节可切换 **`int8`** 或 **`fp16`**。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以获得最佳画质，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**；更高分辨率可按需切换 **`balanced`** 加速。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。\n- **可选人脸 / 区域精修后处理**：如需对生成图像做独立人脸精修（支持可选参考图身份锚定与 RGBA 透明通道无损保留），请直接使用独立后处理工作流 `QuantFunc-FaceRefine-Image.json`。"
       ],
       "widgets_values_named": {
-        "text": "## QuantFunc Z-Image Turbo (Text-to-Image / 8 步极速文生图)\n\n### Usage (English)\n- **QuantFunc Z-Image Loader** (`QuantFuncZImageLoader`) runs Z-Image Turbo or Base (`models/diffusion_models/z_image_turbo_int8_convrot.safetensors`); **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`, `models/vae/ae.safetensors`) accelerates the 16-channel Flux-style VAE.\n- `CLIPLoader` (type `lumina2`, `models/text_encoders/qwen_3_4b.safetensors`), `CLIPTextEncode`, `ConditioningZeroOut`, `EmptySD3LatentImage`, and `KSampler` stay stock ComfyUI.\n- Default settings (Z-Image Turbo): `1024x1024`, `8` steps, `CFG 1.0`, `res_multistep` / `simple` (for Z-Image Base, use `28` steps & `CFG 4.0`).\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`). Switch to `int8` for sharper fine details or `fp16` for full-fidelity attention.\n- **`quality_enhance`**: ON (default) keeps highest rendering fidelity without reloading.\n- **`sparse_attn`**: keep `off` at 1K resolution; switch to `balanced` only for higher resolutions.\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n- **Optional Face / Region Post-Processing:** For dedicated face refinement with optional reference identity anchoring and lossless RGBA alpha pass-through, run the standalone `QuantFunc-FaceRefine-Image.json` workflow on the saved image.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc Z-Image Loader**（`QuantFuncZImageLoader`）运行 Z-Image Turbo 或 Base 主干（`z_image_turbo_int8_convrot.safetensors` 放入 `models/diffusion_models`）；**QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`，`ae.safetensors` 放入 `models/vae`）加速 16 通道 VAE 解码。\n- `CLIPLoader`（类型 `lumina2`，`qwen_3_4b.safetensors`）、`EmptySD3LatentImage` 与 `KSampler` 保持原生节点。\n- 默认参数（Turbo 版）：`1024x1024`、`8` 步、`CFG 1.0`、`res_multistep` / `simple`（Base 版请改 `28` 步与 `CFG 4.0`）。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`）；如需更锐利细节可切换 **`int8`** 或 **`fp16`**。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以获得最佳画质，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**；更高分辨率可按需切换 **`balanced`** 加速。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。\n- **可选人脸 / 区域精修后处理**：如需对生成图像做独立人脸精修（支持可选参考图身份锚定与 RGBA 透明通道无损保留），请直接使用独立后处理工作流 `QuantFunc-FaceRefine-Image.json`。"
+        "text": "## QuantFunc Z-Image Turbo (Text-to-Image / 8 步极速文生图)\n\n### Usage (English)\n- **QuantFunc Z-Image Loader** (`QuantFuncZImageLoader`) runs Z-Image Turbo or Base (`models/diffusion_models/z_image_turbo_int8_convrot.safetensors`); **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`, `models/vae/ae.safetensors`) accelerates the 16-channel Flux-style VAE.\n- `QuantFuncFastCLIP` (type `lumina2`, `models/text_encoders/qwen_3_4b.safetensors`, automatic fallback for official BF16/FP8) loads the text encoder; `CLIPTextEncode`, `ConditioningZeroOut`, `EmptySD3LatentImage`, and `KSampler` stay stock ComfyUI.\n- Default settings (Z-Image Turbo): `1024x1024`, `8` steps, `CFG 1.0`, `res_multistep` / `simple` (for Z-Image Base, use `28` steps & `CFG 4.0`).\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`). Switch to `int8` for sharper fine details or `fp16` for full-fidelity attention.\n- **`quality_enhance`**: ON (default) keeps highest rendering fidelity without reloading.\n- **`sparse_attn`**: keep `off` at 1K resolution; switch to `balanced` only for higher resolutions.\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n- **Optional Face / Region Post-Processing:** For dedicated face refinement with optional reference identity anchoring and lossless RGBA alpha pass-through, run the standalone `QuantFunc-FaceRefine-Image.json` workflow on the saved image.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc Z-Image Loader**（`QuantFuncZImageLoader`）运行 Z-Image Turbo 或 Base 主干（`z_image_turbo_int8_convrot.safetensors` 放入 `models/diffusion_models`）；**QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`，`ae.safetensors` 放入 `models/vae`）加速 16 通道 VAE 解码。\n- `QuantFuncFastCLIP`（类型 `lumina2`，`qwen_3_4b.safetensors`，官方 BF16/FP8 自动透明回退）加载文本编码器，`EmptySD3LatentImage` 与 `KSampler` 保持原生节点。\n- 默认参数（Turbo 版）：`1024x1024`、`8` 步、`CFG 1.0`、`res_multistep` / `simple`（Base 版请改 `28` 步与 `CFG 4.0`）。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`）；如需更锐利细节可切换 **`int8`** 或 **`fp16`**。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以获得最佳画质，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**；更高分辨率可按需切换 **`balanced`** 加速。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。\n- **可选人脸 / 区域精修后处理**：如需对生成图像做独立人脸精修（支持可选参考图身份锚定与 RGBA 透明通道无损保留），请直接使用独立后处理工作流 `QuantFunc-FaceRefine-Image.json`。"
       }
     },
     {
@@ -52,7 +52,7 @@
         }
       ],
       "properties": {
-        "qf_layout": 8,
+        "qf_layout": 9,
         "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncZImageLoader"
       },
@@ -67,7 +67,6 @@
         false,
         false,
         0.0,
-        "int8convrot",
         "auto"
       ],
       "widgets_values_named": {
@@ -81,13 +80,12 @@
         "refs_speedup": false,
         "pinned_memory": false,
         "refine_step_pct": 0.0,
-        "refine_algo": "int8convrot",
         "refine_step_anchor": "auto"
       }
     },
     {
       "id": 3,
-      "type": "CLIPLoader",
+      "type": "QuantFuncFastCLIP",
       "pos": [
         120,
         350
@@ -111,16 +109,20 @@
         }
       ],
       "properties": {
-        "Node name for S&R": "CLIPLoader"
+        "Node name for S&R": "QuantFuncFastCLIP"
       },
       "widgets_values": [
         "qwen_3_4b.safetensors",
         "lumina2",
+        "auto",
+        "off",
         "default"
       ],
       "widgets_values_named": {
         "clip_name": "qwen_3_4b.safetensors",
         "type": "lumina2",
+        "attention_backend": "auto",
+        "sparse_attn": "off",
         "device": "default"
       }
     },

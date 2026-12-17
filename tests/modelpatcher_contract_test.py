@@ -3628,11 +3628,13 @@ class ModelPatcherContract(unittest.TestCase):
             qfe.QF_BF16,
             64,
             64,
-            {"refine_step_pct": 25.0, "refine_algo": "2XQ4", "refine_step_anchor": "FIRST"},
+            {"refine_step_pct": 25.0, "refine_algo": "INT8CONVROT", "refine_step_anchor": "FIRST"},
         )
         self.assertEqual(seen_opts[-1]["refine_step_pct"], 25.0)
-        self.assertEqual(seen_opts[-1]["refine_algo"], "2xq4")
+        self.assertEqual(seen_opts[-1]["refine_algo"], "int8convrot")
         self.assertEqual(seen_opts[-1]["refine_step_anchor"], "first")
+        with self.assertRaises(ValueError):
+            m._open_native_session("TEST", (1, 8, 16), qfe.QF_BF16, 64, 64, {"refine_algo": "2XQ4"})
         with self.assertRaises(ValueError):
             m._open_native_session("TEST", (1, 8, 16), qfe.QF_BF16, 64, 64, {"unregistered_knob": 1})
 

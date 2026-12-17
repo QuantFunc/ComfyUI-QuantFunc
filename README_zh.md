@@ -24,11 +24,11 @@
 <p align="center">
   <a href="#核心亮点">核心亮点</a> &nbsp;·&nbsp;
   <a href="#quantfunc-int4-v3">INT4 v3</a> &nbsp;·&nbsp;
+  <a href="#安装与更新">安装与更新</a> &nbsp;·&nbsp;
   <a href="#支持的模型与核心能力">支持模型 (18 系列 / 40 款)</a> &nbsp;·&nbsp;
   <a href="#性能基准测试">性能基准</a> &nbsp;·&nbsp;
   <a href="#画质与音视频实测">画质实测</a> &nbsp;·&nbsp;
   <a href="#支持的格式与模型">支持格式</a> &nbsp;·&nbsp;
-  <a href="#快速开始">快速开始</a> &nbsp;·&nbsp;
   <a href="#minimax-h3-工作流">工作流</a> &nbsp;·&nbsp;
   <a href="#网络离线模式与用户条款">离线与条款</a>
 </p>
@@ -56,6 +56,54 @@
 - **纯 INT4 性能突破（`QuantFunc INT4 v3`）：** 单份统一 4-SM 权重（`SM75` / `SM86` / `SM89` / `SM120`）彻底消除旧代额外辅助分支开销 —— 4-bit DiT 分块较 `INT8 ConvRot` 提速 **`1.41×–2.12×`**，GEMM 达 **`1,007.5 TFLOPS`**（`36/36`），量化注意力达 **`1,065 TFLOPS`**（`48/48`，较 ComfyUI `INT8` 快 **`1.75×`** / 较 SDPA 快 **`5.33×`**），保持近无损 `INT8 ConvRot` 级音画质。
 - **旧版 `QuantFunc INT4 v2` 淘汰说明：** 早期第一代 **`QuantFunc INT4 v2`** 系列权重已**进入淘汰阶段，后续版本不再提供支持**；所有新发布及后续 4-bit 权重均统一升级至 **`QuantFunc INT4 v3`**。
 - **参数切换零重载：** 切换 `quality_enhance`、注意力、缓存或 LoRA 均原地复用权重（仅更换底模或切换 `pinned_memory` 时重载）。
+
+---
+
+<a id="快速开始"></a>
+
+## 安装与更新
+
+> **零后台自动下载：** ComfyUI 启动绝不自动联网或下载二进制文件。Engine `0.0.28` 仅在你显式运行更新脚本时从 **Cloudflare R2（`https://releases.quantfunc.com/engine`）** 拉取，并通过离线签名清单与全文件 SHA-256 校验。
+
+### 首次安装
+
+1. 克隆到 `ComfyUI/custom_nodes`：
+   ```bash
+   cd ComfyUI/custom_nodes
+   git clone https://github.com/QuantFunc/ComfyUI-QuantFunc.git
+   cd ComfyUI-QuantFunc
+   ```
+2. 一键安装经签名与 SHA-256 校验的原生引擎（`0.0.28`，自动匹配显卡架构与 CUDA 12/13）：
+   ```bash
+   # Linux / 标准 Python 环境
+   python3 update.py --engine-only
+
+   # 国内镜像优先（当签名清单启用国内镜像时直切国内源，否则自动使用 R2）
+   python3 update.py --engine-only --mirror cn
+
+   # Windows ComfyUI 整合包（在 ComfyUI\custom_nodes\ComfyUI-QuantFunc 目录内运行）
+   ..\..\..\python_embeded\python.exe update.py --engine-only
+   ```
+3. 重启 ComfyUI —— 启动日志会打印本机匿名设备 ID（`[QuantFunc] Device ID: <uuid>`，与 [`https://www.quantfunc.com/account`](https://www.quantfunc.com/account) 对应，零主机名展示）。将模型放入 `ComfyUI/models/diffusion_models/` 并导入 **42 份 [示例工作流](example_workflows/)** 之一（带参考图工作流请将 [内置参考图](example_workflows/assets/README.md) 放入 `ComfyUI/input`）。
+
+### 一键更新与版本回退
+
+```bash
+# Linux / 标准 Python —— 同时更新插件代码（git pull --ff-only）与原生引擎
+python3 update.py
+
+# Windows ComfyUI 整合包
+..\..\..\python_embeded\python.exe update.py
+
+# 常用参数：只读检查 / 预演 / 仅更新引擎 / 国内镜像 / 签名版本回退
+python3 update.py --check
+python3 update.py --dry-run
+python3 update.py --engine-only --mirror cn
+python3 update.py --engine-only --version 0.0.28
+```
+
+- **AI Agent Skills（一键自动安装与安全更新）：** 直接让 Claude Code / Codex / Cursor 读取执行 [`skills/quantfunc_install/SKILL.md`](skills/quantfunc_install/SKILL.md)（自动安装 + 官方 CUDA 12/13 依赖校验 + 临时端口启动验收）或 [`skills/quantfunc_update/SKILL.md`](skills/quantfunc_update/SKILL.md)（安全更新 + 验签回退）。
+- **环境要求与完整文档：** **6 GB 以上显存** NVIDIA GPU（SM75 / SM86 / SM89 / SM120）、Linux 或 Windows、CUDA 12/13（无需 `cuDNN 9.x`）。详见 [`docs/RUNTIME_DEPS_INSTALL.md`](docs/RUNTIME_DEPS_INSTALL.md)（官方 CUDA 12/13 依赖、自定义镜像源、离线部署）及 [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md)。
 
 ---
 
@@ -602,34 +650,6 @@
 
 ---
 
-## 快速开始
-
-1. 克隆到 `ComfyUI/custom_nodes`：
-   ```bash
-   cd ComfyUI/custom_nodes
-   git clone https://github.com/QuantFunc/ComfyUI-QuantFunc.git
-   cd ComfyUI-QuantFunc
-   ```
-2. 执行一键命令从 **Cloudflare R2（`https://releases.quantfunc.com/engine`）** 安装或更新经加密签名与 SHA-256 校验的原生引擎（**ComfyUI 启动绝不自动联网或后台下载**）：
-   ```bash
-   # Linux / 标准 Python 环境
-   python3 update.py --engine-only
-
-   # 国内镜像优先（当签名清单启用国内镜像时直切国内源，否则自动使用 R2）
-   python3 update.py --engine-only --mirror cn
-
-   # Windows ComfyUI 整合包（在 ComfyUI\custom_nodes\ComfyUI-QuantFunc 目录内运行）
-   ..\..\..\python_embeded\python.exe update.py --engine-only
-   ```
-   后续如需同时更新插件代码（`git pull --ff-only`）与原生引擎，直接运行 `python3 update.py`（Windows 运行 `..\..\..\python_embeded\python.exe update.py`）；可加 `--check`、`--dry-run`、`--version <X.Y.Z>` 或 `--print-gpu-id` 检查或回退版本。
-   - **AI Agent Skills（一键自动安装与安全更新）：** 直接让 Claude Code / Codex / Cursor 读取执行 [`skills/quantfunc_install/SKILL.md`](skills/quantfunc_install/SKILL.md)（自动安装 + 官方 CUDA 12/13 依赖校验 + 临时端口启动验收）或 [`skills/quantfunc_update/SKILL.md`](skills/quantfunc_update/SKILL.md)（安全更新 + 验签回退）。
-   - **完整安装、官方 CUDA 12/13 依赖（零 `cuDNN 9.x`）与更新教程：** [`docs/RUNTIME_DEPS_INSTALL.md`](docs/RUNTIME_DEPS_INSTALL.md)
-3. 重启 ComfyUI，将模型放入 `ComfyUI/models/diffusion_models/` 并导入仓库内 **42 份 [示例工作流](example_workflows/)** 之一（36 份 DiT/人脸精修 + 6 份 VSR/重绘；带参考图工作流请先将 [内置参考图](example_workflows/assets/README.md) 放入 `ComfyUI/input`）。
-
-**环境要求：** **6 GB 以上显存** NVIDIA GPU（SM75 / SM86 / SM89 / SM120）、Linux 或 Windows、CUDA 12/13（无需 `cuDNN 9.x`）。自定义镜像源、离线部署与排障见 [安装与依赖教程](docs/RUNTIME_DEPS_INSTALL.md) 及 [安装与使用指南](docs/USER_GUIDE.md)。
-
----
-
 ## MiniMax-H3 工作流
 
 <table width="100%">
@@ -653,7 +673,7 @@
     </tr>
     <tr>
       <td align="left"><a href="example_workflows/QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json">Ref2VA · 4 步双采</a></td>
-      <td align="left">2+2 渐进纯潜空间双采（<code>QuantFuncH3ProgressiveSampler</code> 单流无重启音频衔接 + FP32 神经超分 <code>sharpness = 1</code>，QuantFunc 4-bit <code>INT4</code> + 静音 SM120 <code>NVFP4</code> 双加载器 + Bypass LoRA 演示位 + <code>QuantFuncFastVAE</code> 4-bit 视频 VAE，<code>euler</code> + <code>curved_4step</code>，预置 <code>sparse_attn = fast</code>、<code>quality_enhance = false</code>、<code>refs_speedup = true</code>，推荐 <code>768p</code>/<code>1080p</code> 宽屏或 <code>1080p 1:1</code>；ComfyUI Ref2VA 工作流为兼容既有工作流沿用 <code>1.5×</code> 默认 [<code>896×512 -&gt; 1344×768</code>]，而 <code>QuantFuncH3LatentUpscale</code> 支持 <code>1.5×</code>/<code>2.0×</code> 且 Python SDK 默认 <code>2.0×</code>）</td>
+      <td align="left">2+2 渐进纯潜空间双采（<code>QuantFuncH3ProgressiveSampler</code> 单流无重启音频衔接 + FP32 神经超分 <code>sharpness = 1</code>，QuantFunc 4-bit <code>INT4</code> + 静音 SM120 <code>NVFP4</code> 双加载器 + Bypass LoRA 演示位 + <code>QuantFuncFastVAE</code> 4-bit 视频 VAE，<code>euler</code> + <code>curved_4step</code>，预置 <code>sparse_attn = fast</code>、<code>quality_enhance = false</code>、<code>refs_speedup = true</code>，推荐 <code>768p</code>/<code>1080p</code> 宽屏或 <code>1080p 1:1</code>；默认 <code>2.0×</code> [<code>672×384 -&gt; 1344×768</code>]，<code>QuantFuncH3LatentUpscale</code> 同样支持 <code>1.5×</code>）</td>
     </tr>
     <tr>
       <td align="left"><a href="example_workflows/QuantFunc-MiniMaxH3-fl2va-flex-6step.json">FL2VA · Flex 6 步</a> / <a href="example_workflows/QuantFunc-MiniMaxH3-ref2va-flex-6step.json">Ref2VA · Flex 6 步</a></td>
@@ -661,18 +681,18 @@
     </tr>
     <tr>
       <td align="left"><a href="example_workflows/QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json">FL2VA · Flex 6 步双采</a> / <a href="example_workflows/QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json">Ref2VA · Flex 6 步双采</a></td>
-      <td align="left">3+3 渐进纯潜空间双采（<code>QuantFuncH3ProgressiveSampler</code> 单流无重启音频衔接 + FP32 神经超分 <code>sharpness = 1</code>，QuantFunc 4-bit <code>INT4</code> + 静音 SM120 <code>NVFP4</code> 双加载器 + Bypass LoRA 演示位 + <code>QuantFuncFastVAE</code> 4-bit 视频 VAE，预置 <code>sparse_attn = balanced</code>、<code>quality_enhance = false</code>、<code>refs_speedup = true</code>，推荐 <code>768p</code>/<code>1080p</code> 宽屏或 <code>1080p 1:1</code>；FL2VA 预置 <code>2.0×</code>，ComfyUI Ref2VA 工作流为兼容既有工作流沿用 <code>1.5×</code> 默认 [<code>896×512 -&gt; 1344×768</code>]，而 <code>QuantFuncH3LatentUpscale</code> 支持 <code>1.5×</code>/<code>2.0×</code> 且 Python SDK 默认 <code>2.0×</code>）</td>
+      <td align="left">3+3 渐进纯潜空间双采（<code>QuantFuncH3ProgressiveSampler</code> 单流无重启音频衔接 + FP32 神经超分 <code>sharpness = 1</code>，QuantFunc 4-bit <code>INT4</code> + 静音 SM120 <code>NVFP4</code> 双加载器 + Bypass LoRA 演示位 + <code>QuantFuncFastVAE</code> 4-bit 视频 VAE，预置 <code>sparse_attn = balanced</code>、<code>quality_enhance = false</code>、<code>refs_speedup = true</code>，推荐 <code>768p</code>/<code>1080p</code> 宽屏或 <code>1080p 1:1</code>；FL2VA 与 Ref2VA 统一默认 <code>2.0×</code> [<code>672×384 -&gt; 1344×768</code>]，<code>QuantFuncH3LatentUpscale</code> 同样支持 <code>1.5×</code>）</td>
     </tr>
   </tbody>
 </table>
 
-**双采 FP32 2D/3D 神经超分模型与 `QuantFuncVideoResolution` 档位：** 下载 [`minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors`](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler/resolve/main/minimax_h3_latent_upscaler_2d_conv_v1/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors)（Apache-2.0，[模型仓库](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler)）至 `ComfyUI/models/latent_upscale_models/`。`QuantFuncH3ProgressiveSampler`（用于全部 3 份双采工作流 — 4 步 `2+2` 与 Flex 6 步 `3+3` — 确保音画单流无重启）与独立 `QuantFuncH3LatentUpscale` 均全 **FP32** 执行、自动识别 **2D / 3D** 权重、支持 **`1.5×` / `2.0×`**（ComfyUI Ref2VA 示例工作流为保持既有工作流兼容沿用 `1.5×` 默认 [`896×512 -> 1344×768`]，Python SDK 默认 `2.0×`）、默认 `sharpness = 1`（零 VAE 解码/重编码，解码后自动清晰度增强），设为 `none` 可回退 `nearest-exact`；`QuantFuncVideoResolution` 统一收拢 `resolution`（`320p` / `480p` / `720p` / `768p` / `1080p` / `2k` / `4k`）、`aspect_ratio`、`upscale_ratio` 与 `upscale_method`。[查看全部示例工作流 →](example_workflows/)
+**双采 FP32 2D/3D 神经超分模型与 `QuantFuncVideoResolution` 档位：** 下载 [`minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors`](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler/resolve/main/minimax_h3_latent_upscaler_3d_conv_v1/minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors)（Apache-2.0，[模型仓库](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler)）至 `ComfyUI/models/latent_upscale_models/`。`QuantFuncH3ProgressiveSampler`（用于全部 3 份双采工作流 — 4 步 `2+2` 与 Flex 6 步 `3+3` — 确保音画单流无重启）与独立 `QuantFuncH3LatentUpscale` 均全 **FP32** 执行、自动识别 **2D / 3D** 权重、支持 **`1.5×` / `2.0×`**（FL2VA、Ref2VA 与 Python SDK 统一默认 **`2.0×`** [`672×384 -> 1344×768`]）、默认 `sharpness = 1`（零 VAE 解码/重编码，解码后自动清晰度增强），设为 `none` 可回退 `nearest-exact`；`QuantFuncVideoResolution` 统一收拢 `resolution`（`320p` / `480p` / `720p` / `768p` / `1080p` / `2k` / `4k`）、`aspect_ratio`、`upscale_ratio` 与 `upscale_method`。[查看全部示例工作流 →](example_workflows/)
 
 **工作流内按需静音 + 独立人脸 / 区域精修（`QuantFuncFaceDetect` → `QuantFuncRegionRefine`）：** 全部 **6 份 MiniMax-H3 视频生成工作流**右侧内置蓝色 **`Optional Face Refine`** 分组，默认静音屏蔽（`mode: 2`，日常出片零额外开销），100% 复用当前工作流已加载的模型、`QuantFuncFastVAE`、条件与音轨（零重复加载器）；如需继续修脸，右键分组选择 **Set Group Nodes to Always**（或按 `Ctrl+M` 取消静音）即可并排输出 `_face_refined` 视频（将上游种子设为 `fixed` 可复用 ComfyUI 缓存直接精修而无需重新扩散）。其余 28 份生成工作流保持纯净，同时保留 2 份独立后处理工作流处理磁盘已有素材：[`QuantFunc-FaceRefine-Video.json`](example_workflows/QuantFunc-FaceRefine-Video.json)（`LoadVideo -> GetVideoComponents -> QuantFuncFaceDetect -> QuantFuncRegionRefine -> CreateVideo -> SaveVideo`，完整无损保留原片 `audio`/`fps`/`bit_depth`/`color_space`，默认 `QuantFuncH3Loader` Ref2VA 4 步 INT4 + 静音 SM120 NVFP4 双加载器与 4-bit 视频 VAE，可自由换 6 步 Flex / Wan 2.2 / LTX-2.5）与 [`QuantFunc-FaceRefine-Image.json`](example_workflows/QuantFunc-FaceRefine-Image.json)（`LoadImage -> QuantFuncFaceDetect -> QuantFuncRegionRefine -> SaveImage`，RGBA 透明通道无损保留，默认 `QuantFuncH3ImageLoader`，可自由换 MOSS / FLUX / Qwen-Image / Z-Image / FIBO 2.0）。请下载纯 ONNX 检测权重 [`2.5g_bnkps.onnx`](https://huggingface.co/RuteNL/SCRFD-face-detection-ONNX/resolve/main/2.5g_bnkps.onnx)（~3.3 MB 推荐 SCRFD-2.5G；备用官方包 [`buffalo_m.zip`](https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_m.zip) 内 `det_2.5g.onnx` 与可选特征权重 `w600k_mbf.onnx`；零自动下载；兼容 `.pt` 仅限本地可信权重）并放入 `ComfyUI/models/facedetection/2.5g_bnkps.onnx`（若启用特征识别将 `w600k_mbf.onnx` 放入 `ComfyUI/models/insightface/`）。**InsightFace 许可提示：** InsightFace 代码遵循 MIT 协议，但其默认预训练 ONNX 权重（`2.5g_bnkps.onnx` / `det_2.5g.onnx` SCRFD-2.5G 及 `w600k_mbf.onnx` ArcFace / `buffalo_m.zip`）严格仅限**非商业研究用途（Non-Commercial Research Only）**；商业生产部署需自行获取上游授权、替换为可商用授权权重，或使用插件内置 256 维 OKLab 服饰/顺序匹配模式。内置硬切分镜（`shot_cut_detect`）、自适应清晰度降噪（`adaptive_denoise`）、同视频近景自锚定及可选 `ref_images` 身份锚定（`identity_anchor`）与时域分块（`chunk_frames`/`overlap_frames`）。
 
-**全系通用高速 VAE（36/36 DiT 工作流全覆盖 `QuantFuncFastVAE`）与 INT4 / SM120 NVFP4 双加载器：** 全部 8 份 MiniMax-H3 工作流（6 份视频 + 2 份图像）、LTX-2.5（视频与 48 kHz 音频 VAE）、2 份独立人脸精修工作流、MOSS-Image、Krea-2、Qwen-Image-2.1 及全部 16 份 v0.0.27 工作流均统一接入 **QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`）——与原生 `VAELoader` 同样只需选择 VAE 文件，内置与 `QuantFuncH3VAE` 一致的默认最优加速配方、无需手动调参（并支持纯连线 `parallel_config`）；仅 MiniMax-H3 音频 VAE 保留原生 `VAELoader`。全部 6 份 MiniMax-H3 视频工作流与 `QuantFunc-FaceRefine-Video.json` 默认启用 QuantFunc 4-bit **INT4** DiT（兼容 SM75 / SM86 / SM89 / SM120）与 4-bit 标准视频 VAE（`minimax_h3_video_vae_36L_quantfunc_int4.safetensors`，另可选轻量高速版 `minimax_h3_fast_vae_24L_quantfunc_int4.safetensors`），并在右侧附带默认静音（`mode: 2`）且含完整下载清单的 **SM120 NVFP4** 备用节点（RTX 50 / SM120 用户推荐直接在左侧已连线节点下拉框切换 `_nvfp4.safetensors`，无需重新连线）；全部 6 份 MiniMax-H3 视频工作流同步将文本编码器统一为跨全四平台 `qwen3vl_32b_minimax_h3_int8_convrot.safetensors`，并保留 `QuantFuncNativeLoRA` 默认 **Bypass（`mode: 4`）** 作为接入演示。2 份 MOSS-Image 工作流同步升级为 4 步 / `CFG 1.0` + `INT4`/`NVFP4` 双加载器（默认 `refine_step_pct = 5.0`、`refine_algo = int8convrot`、`refine_step_anchor = first`）。
+**全系通用高速 VAE（36/36 DiT 工作流全覆盖 `QuantFuncFastVAE`）、36 份非 MOSS 工作流全接入 `QuantFuncFastCLIP` 与 INT4 / SM120 NVFP4 双加载器：** 全部 8 份 MiniMax-H3 工作流（6 份视频 + 2 份图像）、LTX-2.5（视频与 48 kHz 音频 VAE）、2 份独立人脸精修工作流、MOSS-Image、Krea-2、Qwen-Image-2.1 及全部 16 份 v0.0.27 工作流均统一接入 **QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`）——与原生 `VAELoader` 同样只需选择 VAE 文件，内置与 `QuantFuncH3VAE` 一致的默认最优加速配方、无需手动调参（并支持纯连线 `parallel_config`）；仅 MiniMax-H3 音频 VAE 保留原生 `VAELoader`。全部 36 份非 MOSS 文本编码工作流同步接入 **QuantFunc Fast CLIP**（`QuantFuncFastCLIP`，原生加速 MiniMax-H3 `qwen3vl_32b_minimax_h3_int8_convrot.safetensors`、LTX-2.5 `gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors` 等量化权重，官方 BF16/FP8 自动透明回退；仅 MOSS-Image 因 GPTQ `qwen3.5_9b_w4a8_gptq.safetensors` 保留原生 `CLIPLoader`）。全部 6 份 MiniMax-H3 视频工作流与 `QuantFunc-FaceRefine-Video.json` 默认启用 QuantFunc 4-bit **INT4** DiT（兼容 SM75 / SM86 / SM89 / SM120）与 4-bit 标准视频 VAE（`minimax_h3_video_vae_36L_quantfunc_int4.safetensors`，另可选轻量高速版 `minimax_h3_fast_vae_24L_quantfunc_int4.safetensors`），并在右侧附带默认静音（`mode: 2`）且含完整下载清单的 **SM120 NVFP4** 备用节点（RTX 50 / SM120 用户推荐直接在左侧已连线节点下拉框切换 `_nvfp4.safetensors`，无需重新连线）；全部 6 份 MiniMax-H3 视频工作流同步将文本编码器统一为跨全四平台 `qwen3vl_32b_minimax_h3_int8_convrot.safetensors`，并保留 `QuantFuncNativeLoRA` 默认 **Bypass（`mode: 4`）** 作为接入演示。2 份 MOSS-Image 工作流同步升级为 4 步 / `CFG 1.0` + `INT4`/`NVFP4` 双加载器（默认 `refine_step_pct = 5.0`、`refine_step_anchor = first`）。
 
-**加载器显式步级精修控件（`qf_layout: 8`）：** 全部 **13** 款 DiT 加载器末尾新增 `refine_step_pct`（`0.0–100.0`）、`refine_algo`（`int8convrot` / `2xq4`）与 `refine_step_anchor`（`auto` / `first` / `last`），MOSS 默认 `5.0` / `int8convrot` / `first`，其余 12 款默认 `0.0` / `int8convrot` / `auto`（自动无损迁移 `qf_layout: 7` 旧工作流；启用非零精修需 Engine `>= 0.0.28`）。
+**加载器显式步级精修控件（`qf_layout: 9`）：** 全部 **13** 款 DiT 加载器末尾新增 `refine_step_pct`（`0.0–100.0`）与 `refine_step_anchor`（`auto` / `first` / `last`），MOSS 默认 `5.0` / `first`，其余 12 款默认 `0.0` / `auto`（自动无损迁移 `qf_layout: 7` 与 `qf_layout: 8` 旧工作流；启用非零精修需 Engine `>= 0.0.28`）。
 
 > **调优提示：** MiniMax-H3 4 步与 6 步工作流默认关闭 `quality_enhance`（**建议文戏关闭提速、武戏开启保细节**；图像工作流默认开启）；追求极限画质可将 `attention_backend` 调为 `int8`/`fp16`、`sparse_attn` 调为 `quality`/`off`，并在全部 13 款加载器上关闭 `block_cache`/`step_cache`（`0.0`）。
 
@@ -735,9 +755,9 @@
       <td align="left">加权 GPU 席位（<code>1 席 = 最多 2 张 GPU</code>，消耗 <code>max(1, ceil(gpu_count / 2))</code> 席）：<br>• <b>Personal 个人版：</b><b>$12/月</b>（$120/年）· <b>1 席</b> · 单机 <code>&lt;= 2</code> 张消费级 GPU（GeForce RTX 20/30/40/50 含 4090D/5090D + 入门 Tesla T4；不含专业卡）。<br>• <b>Studio 工作室版：</b><b>$69/月</b>（$690/年）· <b>6 席</b> · 单机 <code>&lt;= 4</code> 卡 · 支持全部 4-SM 专业工作站卡（RTX PRO 6000–2000、L40S/L40/L20/L4/L2、RTX Ada、A40/A10/A10G/A16/A2、RTX A / Quadro RTX）与 30 天锁槽离线运行。<br>• <b>Team 团队版：</b><b>$219/月</b>（$2,190/年）· <b>20 席</b> · 单机 <code>&lt;= 8</code> 卡（8 卡机占 4 席），含 Studio 全部专业卡与离线能力。<br>• <b>Enterprise 企业定制：</b>数据中心 GPU 架构与大规模集群定制授权（<code>quantfunc@myndeer.net</code>）。</td>
     </tr>
     <tr>
-      <td align="left"><b>无状态云容器（<code>cloud_lease</code>）与 <code>machine_name</code> 主机名隐私披露</b></td>
+      <td align="left"><b>无状态云容器（<code>cloud_lease</code>）与匿名设备 ID 隐私</b></td>
       <td align="left"><b>仅限联网鉴权路径</b></td>
-      <td align="left"><b>云租卡模式（<code>QF_LICENSE_MODE=cloud_lease</code>）：</b>在 AutoDL / RunPod / Modal 等无状态容器设置该环境变量及 <code>QUANTFUNC_API_KEY</code>，可获到期自动释放席位、不耗永久解绑配额的临时云租约。<br><b>主机名隐私（<code>machine_name</code>）：</b>仅在 <code>QuantFunc Pro 4-bit</code> 或多卡并行的联网鉴权/试用/绑机/续签请求中，随请求可选上报经控制字符清洗且截断至 <code>&lt;= 128</code> 字节的本机 OS 主机名，<b>仅用于在 <a href="https://www.quantfunc.com/account">官网账户门户</a> 与超限提示中帮助您精准识别并自助解绑机器</b>；单卡免费/社区模型绝不联网亦绝不采集主机名，推理期零遥测。</td>
+      <td align="left"><b>云租卡模式（<code>QF_LICENSE_MODE=cloud_lease</code>）：</b>在 AutoDL / RunPod / Modal 等无状态容器设置该环境变量及 <code>QUANTFUNC_API_KEY</code>，可获到期自动释放席位、不耗永久解绑配额的临时云租约。<br><b>匿名设备 ID（零 OS 主机名采集）：</b>QuantFunc <b>绝不采集或上传</b>本机 OS 主机名；仅在 <code>QuantFunc Pro 4-bit</code> 或多卡并行的联网鉴权/试用/绑机/续签请求中使用基于 GPU 硬件生成的匿名 UUID（本机日志打印为 <code>[QuantFunc] Device ID: &lt;uuid&gt;</code>），用于在 <a href="https://www.quantfunc.com/account">官网账户门户</a> 精准识别并自助解绑设备；单卡免费/社区模型绝不联网，推理期零遥测。</td>
     </tr>
   </tbody>
 </table>
@@ -751,12 +771,12 @@
 ### Engine 0.0.28 · Plugin 0.0.22
 
 - **通用高速文本编码器（`QuantFuncFastCLIP` —— 7 大原生架构，全 4 代卡实测 `1.87×–29.41×`）与离线转换工具：** 单引擎原生加速 **7 大原生文本编码器架构**（`Qwen3-4B/8B`、`Qwen3-VL-4B/8B/32B`、`Qwen2.5-VL-7B`、`Mistral-Small-3.1-24B`、`Llama-3-8B`、`Gemma-3-12B`、`Gemma-4-12B/31B`、`UMT5-XXL`；`Qwen3.5-9B` 等自动透明回退原生），支持 INT8 注意力、可选精度（`NVFP4` / `INT8 ConvRot` / `A8W4`）、可选稀疏注意力（`off` / `balanced` / `fast`）、6 GB 以上低显存流式运行（`1.11–1.39 GiB` 6 GB 增量峰值，零 OOM）及非 NVFP4 权重离线一键转换工具 `scripts/qf_clip_convert.py`，覆盖 SM75 / SM86 / SM89 / SM120 全四代 GPU 提速 **`1.87×–29.41×`**（`Gemma3-12B` 在 T4 上 `881.2 ms` 跑通且零 OOM，原生 ComfyUI OOM）。
-- **LTX-2.5 完整 3-VAE 原生加速（`13/13` FastVAE 全覆盖）与 4-SM 原生 `LatentResizer3D`：** **`QuantFuncFastVAE`** 原生接入 LTX-2.5 Video NA、Video Conv 与 48 kHz Audio VAE（含 HiFi-GAN BWE、分块解码及纯连线 `parallel_config`；SM86 A10 实测提速 **`1.26×–1.43×`** 且峰值显存 `<= 5,632 MiB`，SM75/SM89/SM120 合并实测待最终实测补齐），并统一 4-SM 原生 3D 潜空间放大（`LatentResizer3D`：`QuantFuncH3LatentUpscale` 支持 `1.5×`/`2.0×`，Python SDK 默认 `2.0×`，ComfyUI FL2VA 为 `2.0×`，ComfyUI Ref2VA 示例工作流为保持既有工作流兼容沿用 `1.5×` 默认值 [`896×512 -> 1344×768`]）。
+- **LTX-2.5 完整 3-VAE 原生加速（`13/13` FastVAE 全覆盖）与 4-SM 原生 `LatentResizer3D`：** **`QuantFuncFastVAE`** 原生接入 LTX-2.5 Video NA、Video Conv 与 48 kHz Audio VAE（含 HiFi-GAN BWE、分块解码及纯连线 `parallel_config`；SM86 A10 实测提速 **`1.26×–1.43×`** 且峰值显存 `<= 5,632 MiB`，SM75/SM89/SM120 合并实测待最终实测补齐），并统一 4-SM 原生 3D 潜空间放大（`LatentResizer3D`：`QuantFuncH3LatentUpscale` 支持 `1.5×`/`2.0×`，ComfyUI FL2VA、Ref2VA 与 Python SDK 统一默认 3D `minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors` 与 `2.0×` [`672×384 -> 1344×768`]）。
 - **模块化多显卡并行（`QuantFuncMultiGPUConfig`）：** 纯连线多卡并行推理覆盖 MiniMax-H3、LTX-2.5、Wan 2.2、全 5 大视频超分/4K 放大模型、`QuantFuncFastVAE`、`QuantFuncH3LatentUpscale` 与 `QuantFuncRegionRefine`（`auto` / `ulysses_sp` / `cfg_parallel` / `stage_split`），消费级无 NVLink 多卡最高提速 **`1.6–1.8×`**（`2× L40S` 实测 MiniMax-H3 FL2VA **`1.85×`**、PS-SR **`1.27×`** `47.00 dB`、Face Refine v2 **`1.15×`** `99.0 dB`；`Open-H3 4K` 双卡待最终实测补齐）。
 - **全 5 大视频超分与 4K 放大模型（新增 6 份工作流，全仓共 42 份）：** 新增 **NVIDIA `Open-H3-Regenerate`**（`2K` / `2K-IC` / 原生空间分块 `4K`，已验证 SM120/SM89/SM86：SM120 **`1.74×`** 热启 / **`1.67×`** 冷启、SM89 **`1.57×`** 热启 [`1.44×` 冷启、`73.93 s` vs `115.97 s`、`25.78 dB` PSNR / `0.8962` SSIM / `0.054` LPIPS，48 GB 双分块 VAE 解码，6 GB `4.78 GiB` 增量 / `5.75 GiB` 总峰值 零 OOM]、SM86 `226.39 s` 零 OOM；SM75 `UNVERIFIED:` [原生 OOM 且 T4 超出 40m 上限]）、**`PS-SR`**（`fast` / `quality`，SM120 **`1.90×`** / SM89 **`2.02×`**，单卡 **`40.70 dB`** / `2× L40S` **`47.00 dB`** PSNR，SM86/SM75 零 OOM）、**`SeedVR2`**（`3B` / `7B` / `7B-sharp`，SM120 **`2.63×`** / SM89 **`2.72×`** / SM86 **`1.09×` 热启（`1.38×` 冷启）** / SM75 `96.74 s` 零 OOM，4/4 SM 6 GB **`4.83–5.55 GiB`** 通过）、**`RelayVSR`**（`x2` / `x4`，`x4` 全 4 代卡热启 **`1.32×–1.57×` / 冷启 `1.75×–8.12×`**，最高 **`47.03 dB`** PSNR）与 **`FlashVSR` / `FlashVSR+`**（`tiny_long` / `full` + 原生 `TCDecoder`，SM120 **`7.98×`** / SM89 **`4.66×`**，SM86/SM75 零 OOM），内置安全权重转换护栏、`2k`/`4k` 预设与无损音轨/RGBA 透传。
-- **0.0.22 热修补丁 —— 显式步级精修控件（`qf_layout: 8`）、4-bit H3 视频 VAE 与双加载器工作流（全仓共 42 份）：** 全 13 款 DiT 加载器新增 `refine_step_pct` / `refine_algo` / `refine_step_anchor`（MOSS 默认 `5.0` / `int8convrot` / `first`，支持 `qf_layout: 7 -> 8` 自动迁移与 `< 0.0.28` 版本门禁）；`QuantFuncFastVAE` / `QuantFuncH3VAE` 补齐封装与未封装 4-bit MiniMax-H3 视频 VAE 原生路由及 Fail-Closed 保护；6 份 MiniMax-H3 视频工作流、`QuantFunc-FaceRefine-Video.json` 与 2 份 MOSS-Image 工作流（4 步、`CFG 1.0`）升级为激活 `INT4` + 静音 SM120 `NVFP4` 双加载器及 4-bit 视频 VAE；退役下架的 2 份 `fl2va-4step` 工作流（`44 -> 42`）。
+- **0.0.22 热修补丁 —— 显式步级精修控件（`qf_layout: 9`）、`QuantFuncFastCLIP` 工作流全面切换、3D 潜空间超分（`2.0×`）、4-bit H3 视频 VAE 与双加载器工作流（全仓共 42 份）：** 全 13 款 DiT 加载器提供 `refine_step_pct` / `refine_step_anchor`（MOSS 默认 `5.0` / `first`，支持 `qf_layout: 7/8 -> 9` 自动迁移与 `< 0.0.28` 版本门禁）；`QuantFuncFastCLIP` 精简为 5 控件面板并迁入全部 36 份非 MOSS 文本编码工作流；3 份 MiniMax-H3 双采工作流全面切至 3D `minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors` 与 `2.0×` 默认；`QuantFuncFastVAE` / `QuantFuncH3VAE` 补齐封装与未封装 4-bit MiniMax-H3 视频 VAE 原生路由、Fail-Closed 保护、`I8` 次级缩放因子校验与共享鉴权透传；6 份 MiniMax-H3 视频工作流、`QuantFunc-FaceRefine-Video.json` 与 2 份 MOSS-Image 工作流（4 步、`CFG 1.0`）升级为激活 `INT4` + 静音 SM120 `NVFP4` 双加载器及 4-bit 视频 VAE；退役下架的 2 份 `fl2va-4step` 工作流（`44 -> 42`）。
 - **Face Refine v2（`QuantFuncFaceDetect` / `QuantFuncRegionRefine`）：** 升级多人物 1:1 参考图锁脸、远景小脸自适应精细修复、RePaint 时域接缝混合、15 控件面板（`refine_mode`、`face_id_model`）及多卡并行调度（`2× L40S` **`1.15×`**），保持单卡性能零退化与默认静音（`mode: 2`）零开销。
-- **Plan A 加权席位授权、云租卡模式、`machine_name` 隐私披露、Cloudflare R2 签名更新器、AI Agent Skills、FLUX.2 Klein 9B（全 4 代卡实测）与合规完善：** 官方编译产物全面迁至 **Cloudflare R2（`https://releases.quantfunc.com/engine`）** —— **现已上线（`v0.0.28`）**：离线固定公钥验签单文件加密签名发布指针 + 严防降级 + 强 `ETag` HTTP 字节区间断点续传（206 Partial Content） + 全文件 SHA-256 + `--source auto|r2|cn` + `--mirror auto|global|cn` + `--version` 验签回退 + `--print-gpu-id`；**Coming soon（下个版本上线）**：由 **Google Cloud 与 SSL.com** 联合签发认证的 Windows Authenticode 代码签名（`MYNDEER LLC` + RFC 3161 时间戳，签名清单开启后即自动通过原生 Win32 `WinVerifyTrust` 强制核验，无需升级客户端）—— 配套推出独立 AI Agent Skills（[`skills/quantfunc_install/SKILL.md`](skills/quantfunc_install/SKILL.md)、[`skills/quantfunc_update/SKILL.md`](skills/quantfunc_update/SKILL.md)）与完整安装更新手册 [`docs/RUNTIME_DEPS_INSTALL.md`](docs/RUNTIME_DEPS_INSTALL.md)；将 **`QuantFunc Pro 4-bit`** 与 **多卡并行推理** 升级为 **Plan A 加权 GPU 席位制**（`1 席 = 最多 2 张 GPU`；新机器自带 **7 天免 API Key GPU 硬件绑定免费试用**；**免费 `$0`** / **Personal `$12/月` (`$120/年`) 1 席 `<= 2` 张消费卡含 T4** / **Studio `$69/月` (`$690/年`) 6 席 `<= 4` 卡含 4-SM 专业卡与 30 天锁槽离线运行** / **Team `$219/月` (`$2,190/年`) 20 席 `<= 8` 卡** / **Enterprise 企业定制**），支持无状态云租卡（`QF_LICENSE_MODE=cloud_lease`）及联网鉴权路径透明 `machine_name` 披露（单卡官方权重、既有免费 4-bit 与 4 大严格非商用模型保持全程永久免费、纯离线零校验、无需 API Key）；补齐步级精修透传、**`FLUX.2 Klein 9B`** 全四代 GPU 实测（**`2.04×`** T4 / **`1.99×`** A10G / **`3.32×`** L40S / **`23.46×`** SM120）与 4-bit DiT 分块实测提速（`1.41×–2.12×` 对比 `INT8 ConvRot`），并在 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) 完善全部第三方许可与 InsightFace 预训练权重披露。
+- **Plan A 加权席位授权、云租卡模式、匿名设备 ID、Cloudflare R2 签名更新器、AI Agent Skills、FLUX.2 Klein 9B（全 4 代卡实测）与合规完善：** 官方编译产物全面迁至 **Cloudflare R2（`https://releases.quantfunc.com/engine`）** —— **现已上线（`v0.0.28`）**：离线固定公钥验签单文件加密签名发布指针 + 严防降级 + 强 `ETag` HTTP 字节区间断点续传（206 Partial Content） + 全文件 SHA-256 + `--source auto|r2|cn` + `--mirror auto|global|cn` + `--version` 验签回退 + `--print-gpu-id`；**Coming soon（下个版本上线）**：由 **Google Cloud 与 SSL.com** 联合签发认证的 Windows Authenticode 代码签名（`MYNDEER LLC` + RFC 3161 时间戳，签名清单开启后即自动通过原生 Win32 `WinVerifyTrust` 强制核验，无需升级客户端）—— 配套推出独立 AI Agent Skills（[`skills/quantfunc_install/SKILL.md`](skills/quantfunc_install/SKILL.md)、[`skills/quantfunc_update/SKILL.md`](skills/quantfunc_update/SKILL.md)）与完整安装更新手册 [`docs/RUNTIME_DEPS_INSTALL.md`](docs/RUNTIME_DEPS_INSTALL.md)；将 **`QuantFunc Pro 4-bit`** 与 **多卡并行推理** 升级为 **Plan A 加权 GPU 席位制**（`1 席 = 最多 2 张 GPU`；新机器自带 **7 天免 API Key GPU 硬件绑定免费试用**；**免费 `$0`** / **Personal `$12/月` (`$120/年`) 1 席 `<= 2` 张消费卡含 T4** / **Studio `$69/月` (`$690/年`) 6 席 `<= 4` 卡含 4-SM 专业卡与 30 天锁槽离线运行** / **Team `$219/月` (`$2,190/年`) 20 席 `<= 8` 卡** / **Enterprise 企业定制**），支持无状态云租卡（`QF_LICENSE_MODE=cloud_lease`）与基于 GPU 硬件派生的匿名 `[QuantFunc] Device ID` 标识（零 OS 主机名采集与上传；单卡官方权重、既有免费 4-bit 与 4 大严格非商用模型保持全程永久免费、纯离线零校验、无需 API Key）；补齐步级精修透传、**`FLUX.2 Klein 9B`** 全四代 GPU 实测（**`2.04×`** T4 / **`1.99×`** A10G / **`3.32×`** L40S / **`23.46×`** SM120）与 4-bit DiT 分块实测提速（`1.41×–2.12×` 对比 `INT8 ConvRot`），并在 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) 完善全部第三方许可与 InsightFace 预训练权重披露。
 
 ### Engine 0.0.27 · Plugin 0.0.21
 

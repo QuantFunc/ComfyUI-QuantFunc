@@ -72,7 +72,7 @@ def current_orders():
 ORDERS = current_orders()
 BOOLEANS = {"quality_enhance", "audio_enhance", "refs_speedup", "pinned_memory"}
 NUMBERS = {"step_cache", "block_cache", "refine_step_pct"}
-REFINE_TAIL = ["refine_step_pct", "refine_algo", "refine_step_anchor"]
+REFINE_TAIL = ["refine_step_pct", "refine_step_anchor"]
 
 # Saved exactly as the earlier plugins saved them (Layout 1, 1-RC, 2, 3, 4), with distinct values per widget.
 SAVED = {
@@ -245,7 +245,6 @@ for label, want in WANT.items():
         want.setdefault("refs_speedup", False)
     _is_moss = SAVED[label][0] == "QuantFuncMOSSImageLoader"
     want.setdefault("refine_step_pct", 5.0 if _is_moss else 0.0)
-    want.setdefault("refine_algo", "int8convrot")
     want.setdefault("refine_step_anchor", "first" if _is_moss else "auto")
     if any(tok in label for tok in ("_layout3", "_layout4", "_layout5", "_layout6")):
         continue
@@ -267,7 +266,6 @@ function widgets(cls) {
     name,
     value: name === "sparse_attn" ? (isVideo ? "balanced" : "off")
       : name === "refine_step_pct" ? (isMoss ? 5.0 : 0.0)
-      : name === "refine_algo" ? "int8convrot"
       : name === "refine_step_anchor" ? (isMoss ? "first" : "auto")
       : (DEFAULTS[name] ?? "DEFAULT_" + name),
   }));
@@ -314,11 +312,11 @@ const namedL4 = {
 };
 out.namedL4 = values("QuantFuncLTXLoader", widgets("QuantFuncLTXLoader"),
   remappedValues("QuantFuncLTXLoader", widgets("QuantFuncLTXLoader"), namedL4));
-// L3: Layout 8 marked + unmarked currentShape + v3 quality/fast idempotency + H3 len-10 & Krea2 Layout 7 -> 8 migration
+// L3: Layout 9 marked + unmarked currentShape + v3 quality/fast idempotency + Layout 7/8 -> 9 migration
 const current = ORDERS.QuantFuncLTXLoader.map(n => (%s.includes(n) ? false : %s.includes(n) ? 0.5 : "x"));
 current[ORDERS.QuantFuncLTXLoader.indexOf("sparse_attn")] = "quality";
 out.untouched.marked = remappedValues("QuantFuncLTXLoader", widgets("QuantFuncLTXLoader"),
-                                      { widgets_values: current, properties: { qf_layout: 8, qf_sol_version: 3 } });
+                                      { widgets_values: current, properties: { qf_layout: 9, qf_sol_version: 3 } });
 out.untouched.currentShape = remappedValues("QuantFuncLTXLoader", widgets("QuantFuncLTXLoader"),
                                             { widgets_values: current, properties: {} });
 // Krea2 Layout 7 shares 8-slot [str,str,str,str,num,num,bool,bool] shape with Layout 4; Branch 2 qf_layout===7 must win!
@@ -350,11 +348,11 @@ out.untouched.currentShape = remappedValues("QuantFuncLTXLoader", widgets("Quant
     stamp: n4.properties.qf_layout,
   };
 }
-// All 13 loaders Layout 7 -> Layout 8 migration (appending refine defaults; MOSS gets 5.0/int8convrot/first)
+// All 13 loaders Layout 7 -> Layout 9 migration (appending 2-widget refine defaults; MOSS gets 5.0/first)
 out.layout7All = {};
 for (const cls of Object.keys(ORDERS)) {
   const ws = widgets(cls);
-  const l7Order = ORDERS[cls].slice(0, -3);
+  const l7Order = ORDERS[cls].slice(0, -2);
   const l7Vals = l7Order.map(name => (
     name === "transformer" ? cls + ".safetensors"
       : name === "model_config" ? "cfg"
@@ -378,6 +376,56 @@ for (const cls of Object.keys(ORDERS)) {
     idempotent: JSON.stringify(i1) === JSON.stringify(i2),
   };
 }
+// All 13 loaders Layout 8 -> Layout 9 migration (drops refine_algo & stale input slot, preserves pct & anchor)
+out.layout8All = {};
+for (const cls of Object.keys(ORDERS)) {
+  const ws = widgets(cls);
+  const l7Order = ORDERS[cls].slice(0, -2);
+  const isMoss = cls === "QuantFuncMOSSImageLoader";
+  const l7Vals = l7Order.map(name => (
+    name === "transformer" ? cls + ".safetensors"
+      : name === "model_config" ? "cfg"
+      : name === "attention_backend" ? "int8"
+      : name === "sparse_attn" ? "fast"
+      : name === "step_cache" ? 0.05
+      : name === "block_cache" ? 0.03
+      : name === "quality_enhance" ? true
+      : name === "audio_enhance" ? false
+      : name === "refs_speedup" ? true
+      : false
+  ));
+  const l8Vals = [...l7Vals, isMoss ? 12.5 : 25.0, isMoss ? "int8convrot" : "2xq4", "last"];
+  const staleInputs = [
+    { name: "parallel_config", type: "QF_PARALLEL_CONFIG", link: null },
+    { name: "refine_algo", type: "COMBO", link: null },
+  ];
+  const n = { comfyClass: cls, widgets: ws, properties: {} };
+  types[cls].prototype.configure.call(n, {
+    inputs: staleInputs,
+    widgets_values: l8Vals,
+    properties: { qf_layout: 8, qf_sol_version: 3 },
+  });
+  const i1 = types[cls].got.at(-1);
+  types[cls].prototype.configure.call(n, i1);
+  const i2 = types[cls].got.at(-1);
+  // Unmarked Layout 8 (savedLayout === 0) must also migrate cleanly
+  const nUnm = { comfyClass: cls, widgets: ws, properties: {} };
+  types[cls].prototype.configure.call(nUnm, {
+    inputs: staleInputs,
+    widgets_values: l8Vals,
+    properties: {},
+  });
+  const iUnm = types[cls].got.at(-1);
+  out.layout8All[cls] = {
+    values: values(cls, ws, i1.widgets_values),
+    named: i1.widgets_values_named,
+    inputNames: (i1.inputs ?? []).map(s => s.name),
+    stamp: n.properties.qf_layout,
+    idempotent: JSON.stringify(i1) === JSON.stringify(i2),
+    unmarkedValues: values(cls, ws, iUnm.widgets_values),
+    unmarkedStamp: nUnm.properties.qf_layout,
+  };
+}
 const h3Current = ["h3.safetensors", "minimax-h3", "int8", "fast", 0.05, 0.02, true, false, true, false];
 {
   const ws = widgets("QuantFuncH3Loader");
@@ -396,7 +444,7 @@ out.layout6 = {};
 for (const [k, vals] of [["quality", current], ["fast", fastValues]]) {
   const ws = widgets("QuantFuncLTXLoader");
   const n = { comfyClass: "QuantFuncLTXLoader", widgets: ws, properties: {} };
-  types.QuantFuncLTXLoader.prototype.configure.call(n, { widgets_values: vals, properties: { qf_layout: 8, qf_sol_version: 3 } });
+  types.QuantFuncLTXLoader.prototype.configure.call(n, { widgets_values: vals, properties: { qf_layout: 9, qf_sol_version: 3 } });
   const i1 = types.QuantFuncLTXLoader.got.at(-1);
   types.QuantFuncLTXLoader.prototype.configure.call(n, i1);
   const i2 = types.QuantFuncLTXLoader.got.at(-1);
@@ -450,7 +498,6 @@ function realWidgets(cls) {
     name,
     value: name === "sparse_attn" ? (isVideo ? "balanced" : "off")
       : name === "refine_step_pct" ? (isMoss ? 5.0 : 0.0)
-      : name === "refine_algo" ? "int8convrot"
       : name === "refine_step_anchor" ? (isMoss ? "first" : "auto")
       : (%s.includes(name) ? false : name === "block_cache" ? 0.03 : "DEFAULT_" + name),
   }));
@@ -629,14 +676,15 @@ class LoaderLayout(unittest.TestCase):
     def test_the_current_orders_put_the_switches_last(self):
         self.assertEqual(sorted(ORDERS), sorted(LOADERS))
         for cls, order in ORDERS.items():
-            self.assertEqual(order[-3:], REFINE_TAIL, cls)
-            main_order = order[:-3]
+            self.assertEqual(order[-2:], REFINE_TAIL, cls)
+            main_order = order[:-2]
             self.assertEqual(main_order[-1], "pinned_memory", cls)
             kinds = ["switch" if n in BOOLEANS else "value" for n in main_order]
             self.assertEqual(kinds, sorted(kinds, key=lambda k: k == "switch"), cls)
             self.assertNotIn("allow_partial_denoise", order, cls)
             self.assertNotIn("sol_start_percent", order, cls)
             self.assertNotIn("sol_end_percent", order, cls)
+            self.assertNotIn("refine_algo", order, cls)
             self.assertIn("sparse_attn", order, cls)
 
     def test_l1_every_earlier_saved_order_loads_by_name(self):
@@ -646,7 +694,7 @@ class LoaderLayout(unittest.TestCase):
                 got = self.out["loaded"][label]
                 self.assertEqual(got["values"], want)
                 self.assertEqual(got["length"], len(ORDERS[cls]))
-                self.assertEqual(got.get("stamp"), 8)
+                self.assertEqual(got.get("stamp"), 9)
                 self.assertEqual(got.get("propSolVersion"), 3)
                 self.assertEqual(got["named"], want)
                 self.assertEqual(got["version"], 3)
@@ -654,6 +702,7 @@ class LoaderLayout(unittest.TestCase):
                 self.assertNotIn("api_key", got["named"])
                 self.assertNotIn("sol_start_percent", got["named"])
                 self.assertNotIn("sol_end_percent", got["named"])
+                self.assertNotIn("refine_algo", got["named"])
 
     def test_l2_a_node_saved_by_name_is_placed_by_name(self):
         self.assertIsNotNone(self.out["named"])
@@ -669,7 +718,7 @@ class LoaderLayout(unittest.TestCase):
             "transformer": "n.safetensors", "model_config": "ltx2", "attention_backend": "i4xi8",
             "step_cache": 0.2, "block_cache": 0.05, "sparse_attn": "fast",
             "quality_enhance": True, "pinned_memory": False,
-            "refine_step_pct": 0.0, "refine_algo": "int8convrot", "refine_step_anchor": "auto",
+            "refine_step_pct": 0.0, "refine_step_anchor": "auto",
         })
 
     def test_l3_nothing_else_is_remapped(self):
@@ -678,48 +727,64 @@ class LoaderLayout(unittest.TestCase):
         for profile in ("quality", "fast"):
             entry = self.out["layout6"][profile]
             self.assertEqual(entry["sparse_attn"], profile)
-            self.assertEqual(entry["stamp"], 8)
+            self.assertEqual(entry["stamp"], 9)
             self.assertEqual(entry["propSolVersion"], 3)
             self.assertEqual(entry["infoSolVersion"], 3)
             self.assertTrue(entry["idempotent"])
         for tag in ("withSolVer", "layoutOnly"):
             krea_l7 = self.out["krea2Layout7"][tag]
-            self.assertEqual(krea_l7["stamp"], 8)
+            self.assertEqual(krea_l7["stamp"], 9)
             self.assertEqual(krea_l7["solVersion"], 3)
             self.assertTrue(krea_l7["idempotent"])
             self.assertEqual(krea_l7["values"], {
                 "transformer": "k.safetensors", "model_config": "krea2", "attention_backend": "fp16",
                 "step_cache": 0.05, "block_cache": 0.03, "sparse_attn": "fast",
                 "quality_enhance": True, "pinned_memory": False,
-                "refine_step_pct": 0.0, "refine_algo": "int8convrot", "refine_step_anchor": "auto",
+                "refine_step_pct": 0.0, "refine_step_anchor": "auto",
             })
         krea_l4_unm = self.out["krea2UnmarkedLayout4"]
-        self.assertEqual(krea_l4_unm["stamp"], 8)
+        self.assertEqual(krea_l4_unm["stamp"], 9)
         self.assertEqual(krea_l4_unm["values"]["step_cache"], "DEFAULT_step_cache")
         self.assertEqual(krea_l4_unm["values"]["block_cache"], "DEFAULT_block_cache")
         self.assertEqual(krea_l4_unm["values"]["refine_step_pct"], 0.0)
         for cls, l7_entry in self.out["layout7All"].items():
-            with self.subTest(layout7_to_8=cls):
+            with self.subTest(layout7_to_9=cls):
                 is_moss = cls == "QuantFuncMOSSImageLoader"
-                self.assertEqual(l7_entry["stamp"], 8)
+                self.assertEqual(l7_entry["stamp"], 9)
                 self.assertTrue(l7_entry["idempotent"])
                 self.assertEqual(l7_entry["values"]["step_cache"], 0.05)
                 self.assertEqual(l7_entry["values"]["block_cache"], 0.03)
                 self.assertEqual(l7_entry["values"]["refine_step_pct"], 5.0 if is_moss else 0.0)
-                self.assertEqual(l7_entry["values"]["refine_algo"], "int8convrot")
+                self.assertNotIn("refine_algo", l7_entry["values"])
                 self.assertEqual(l7_entry["values"]["refine_step_anchor"], "first" if is_moss else "auto")
+        for cls, l8_entry in self.out["layout8All"].items():
+            with self.subTest(layout8_to_9=cls):
+                is_moss = cls == "QuantFuncMOSSImageLoader"
+                exp_pct = 12.5 if is_moss else 25.0
+                self.assertEqual(l8_entry["stamp"], 9)
+                self.assertTrue(l8_entry["idempotent"])
+                self.assertNotIn("refine_algo", l8_entry["values"])
+                self.assertNotIn("refine_algo", l8_entry["named"])
+                self.assertEqual(l8_entry["inputNames"], ["parallel_config"])
+                self.assertEqual(l8_entry["values"]["step_cache"], 0.05)
+                self.assertEqual(l8_entry["values"]["block_cache"], 0.03)
+                self.assertEqual(l8_entry["values"]["refine_step_pct"], exp_pct)
+                self.assertEqual(l8_entry["values"]["refine_step_anchor"], "last")
+                self.assertEqual(l8_entry["unmarkedStamp"], 9)
+                self.assertEqual(l8_entry["unmarkedValues"]["refine_step_pct"], exp_pct)
+                self.assertEqual(l8_entry["unmarkedValues"]["refine_step_anchor"], "last")
         h3_unmarked = self.out["h3UnmarkedLayout6"]
-        self.assertEqual(h3_unmarked["stamp"], 8)
+        self.assertEqual(h3_unmarked["stamp"], 9)
         self.assertEqual(h3_unmarked["solVersion"], 3)
         self.assertEqual(h3_unmarked["values"], {
             "transformer": "h3.safetensors", "model_config": "minimax-h3", "attention_backend": "int8",
             "step_cache": 0.05, "block_cache": 0.02, "sparse_attn": "fast",
             "quality_enhance": True, "audio_enhance": False, "refs_speedup": True, "pinned_memory": False,
-            "refine_step_pct": 0.0, "refine_algo": "int8convrot", "refine_step_anchor": "auto",
+            "refine_step_pct": 0.0, "refine_step_anchor": "auto",
         })
 
     def test_l4_loader_nodes_are_stamped_when_created(self):
-        self.assertEqual(self.out["stamped"], {**{cls: 8 for cls in LOADERS}, "KSampler": None})
+        self.assertEqual(self.out["stamped"], {**{cls: 9 for cls in LOADERS}, "KSampler": None})
         self.assertEqual(
             self.out["stampedSol"],
             {**{cls: (3 if cls in _LEGACY_SOL_LOADERS else None) for cls in LOADERS}, "KSampler": None},
@@ -746,7 +811,7 @@ class LoaderLayout(unittest.TestCase):
 
     def test_l5_anomalous_layout2_tail_coercion_and_block_cache_reset(self):
         ltx = self.out["anomalous"]["ltx_shifted"]
-        self.assertEqual(ltx["stamp"], 8)
+        self.assertEqual(ltx["stamp"], 9)
         self.assertEqual(ltx["solVersion"], 3)
         self.assertEqual(ltx["values"]["sparse_attn"], "balanced")
         self.assertIs(ltx["values"]["quality_enhance"], False)
@@ -757,7 +822,7 @@ class LoaderLayout(unittest.TestCase):
         self.assertIs(ltx_no_def["values"]["pinned_memory"], False)
 
         h3 = self.out["anomalous"]["h3_shifted"]
-        self.assertEqual(h3["stamp"], 8)
+        self.assertEqual(h3["stamp"], 9)
         self.assertEqual(h3["solVersion"], 3)
         self.assertEqual(h3["values"]["sparse_attn"], "balanced")
         self.assertIs(h3["values"]["quality_enhance"], False)
@@ -767,7 +832,7 @@ class LoaderLayout(unittest.TestCase):
         self.assertAlmostEqual(h3["values"]["block_cache"], 0.03, places=6)
 
         unshifted = self.out["anomalous"]["h3_unshifted_high_bc"]
-        self.assertEqual(unshifted["stamp"], 8)
+        self.assertEqual(unshifted["stamp"], 9)
         self.assertEqual(unshifted["solVersion"], 3)
         self.assertEqual(unshifted["values"]["sparse_attn"], "balanced")
         self.assertAlmostEqual(unshifted["values"]["block_cache"], 0.8, places=6)
@@ -808,7 +873,7 @@ class LoaderLayout(unittest.TestCase):
             for entry in nodes:
                 with self.subTest(workflow=wf_name, node_id=entry["id"]):
                     vals = entry["values"]
-                    self.assertEqual(entry["stamp"], 8)
+                    self.assertEqual(entry["stamp"], 9)
                     self.assertEqual(entry["solVersion"], 3)
                     self.assertTrue(entry["idempotent"])
                     for sw in ("quality_enhance", "audio_enhance", "refs_speedup", "pinned_memory"):
@@ -817,10 +882,10 @@ class LoaderLayout(unittest.TestCase):
                     self.assertIs(vals["pinned_memory"], False, f"{wf_name}.pinned_memory={vals['pinned_memory']!r}")
                     self.assertNotIn("sol_start_percent", vals)
                     self.assertNotIn("sol_end_percent", vals)
+                    self.assertNotIn("refine_algo", vals)
                     self.assertIn(vals["sparse_attn"], ("off", "balanced", "quality", "fast"))
                     is_moss_wf = wf_name.startswith("QuantFunc-MOSS-Image-")
                     self.assertEqual(vals["refine_step_pct"], 5.0 if is_moss_wf else 0.0)
-                    self.assertEqual(vals["refine_algo"], "int8convrot")
                     self.assertEqual(vals["refine_step_anchor"], "first" if is_moss_wf else "auto")
                     if "block_cache" in vals:
                         self.assertLessEqual(vals["block_cache"], 0.5, f"{wf_name}.block_cache={vals['block_cache']!r}")
@@ -1036,12 +1101,37 @@ class LoaderLayout(unittest.TestCase):
         finally:
             shutil.rmtree(d2, ignore_errors=True)
 
-        # M-C3: inserting refine_step_pct BEFORE pinned_memory violates Layout 8 prefix identity & trailing invariant
+        # M-C3d: dropping savedLayout === 8 branch breaks marked Layout 8 -> 9 migration!
+        anchor_l8 = "else if (savedLayout === 8 && LAYOUT_8[comfyClass] && matchesOrder(LAYOUT_8[comfyClass], values)) {"
+        self.assertIn(anchor_l8, src, "M-C3d Layout 8 mutation anchor missing in web/quantfunc_loader_layout.js")
+        mut_l8 = src.replace(anchor_l8, "else if (false) {", 1)
+        moss_l8 = ["m.safetensors", "moss", "auto", "off", 0.0, 0.0, True, False, False, 5.0, "int8convrot", "first"]
+        probe_l8 = (
+            'const { remappedValues } = await import("./extensions/ComfyUI-QuantFunc/quantfunc_loader_layout.js");\n'
+            'const ORDERS = %s, saved = %s;\n'
+            'const ws = ORDERS.QuantFuncMOSSImageLoader.map(name => ({ name, value: name === "refine_step_pct" ? 5.0 : "DEF_" + name }));\n'
+            'remappedValues("QuantFuncMOSSImageLoader", ws, { widgets_values: saved, properties: { qf_layout: 8, qf_sol_version: 3 } });\n'
+        )
+        d3 = tempfile.mkdtemp(prefix="qf_layout_mc3d_")
+        try:
+            (Path(d3) / "package.json").write_text('{"type": "module"}', encoding="utf-8")
+            (Path(d3) / "scripts").mkdir()
+            (Path(d3) / "scripts" / "app.js").write_text(_APP_STUB, encoding="utf-8")
+            ext = Path(d3) / "extensions" / "ComfyUI-QuantFunc"
+            ext.mkdir(parents=True)
+            (ext / "quantfunc_loader_layout.js").write_text(mut_l8, encoding="utf-8")
+            (Path(d3) / "probe.mjs").write_text(probe_l8 % (json.dumps(ORDERS), json.dumps(moss_l8)), encoding="utf-8")
+            r3 = subprocess.run([node, "probe.mjs"], cwd=d3, capture_output=True, encoding="utf-8", timeout=30)
+            self.assertNotEqual(r3.returncode, 0, "M-C3d mutant unexpectedly migrated Layout 8 without LAYOUT_8 branch")
+        finally:
+            shutil.rmtree(d3, ignore_errors=True)
+
+        # M-C3: inserting refine_step_pct BEFORE pinned_memory violates Layout 9 prefix identity & trailing invariant
         mut_order = list(ORDERS["QuantFuncH3Loader"])
         mut_order.remove("refine_step_pct")
         mut_order.insert(mut_order.index("pinned_memory"), "refine_step_pct")
-        self.assertNotEqual(mut_order[-3:], REFINE_TAIL)
-        self.assertNotEqual(mut_order[:len(ORDERS["QuantFuncH3Loader"]) - 3], ORDERS["QuantFuncH3Loader"][:-3])
+        self.assertNotEqual(mut_order[-2:], REFINE_TAIL)
+        self.assertNotEqual(mut_order[:len(ORDERS["QuantFuncH3Loader"]) - 2], ORDERS["QuantFuncH3Loader"][:-2])
 
 
 if __name__ == "__main__":

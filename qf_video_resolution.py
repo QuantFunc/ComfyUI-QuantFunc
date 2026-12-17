@@ -32,7 +32,7 @@ MIN_OUTPUT_DIM = 128
 STAGE1_MULTIPLE = 32
 UPSCALE_RATIO_MIN = 1.0
 UPSCALE_RATIO_MAX = 4.0
-UPSCALE_RATIO_DEFAULT = 1.5
+UPSCALE_RATIO_DEFAULT = 2.0
 UPSCALE_RATIO_STEP = 0.05
 UPSCALE_METHOD_CHOICES = ("nearest-exact", "bilinear", "area", "bicubic", "bislerp")
 UPSCALE_METHOD_DEFAULT = "nearest-exact"
@@ -133,7 +133,7 @@ class QuantFuncVideoResolution:
                         "step": UPSCALE_RATIO_STEP,
                         "tooltip": (
                             "Stage 1 to final upscale ratio used to derive Stage 1 dimensions "
-                            "(1.5 for MiniMax-H3 two-stage; 2.0 for 2x spatial upscalers)."
+                            "(2.0 default for 2x spatial upscalers including MiniMax-H3 3D latent upscaler; 1.5 optional)."
                         ),
                     },
                 ),

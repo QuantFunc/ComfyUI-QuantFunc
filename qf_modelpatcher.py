@@ -526,7 +526,6 @@ class QFSessionModelMixin:
         self._qf_target_device_id = None
         self._qf_parallel_cfg = None
         self._qf_refine_step_pct = None
-        self._qf_refine_algo = None
         self._qf_refine_step_anchor = None
         self._qf_sess_t0 = None
         self._reset_run_cond_state()
@@ -563,25 +562,21 @@ class QFSessionModelMixin:
             return False
         return len(sig_vals) < 2 or abs(float(sig_vals[0]) - float(sig_vals[1])) <= 1e-6
 
-    def set_refine_options(self, refine_step_pct=None, refine_algo=None, refine_step_anchor=None):
+    def set_refine_options(self, refine_step_pct=None, refine_step_anchor=None):
         """Configure step-level precision refine options (seq=92)."""
         norm = qfe.normalize_refine_options(
             {
                 "refine_step_pct": refine_step_pct,
-                "refine_algo": refine_algo,
                 "refine_step_anchor": refine_step_anchor,
             }
         )
         self._qf_refine_step_pct = norm.get("refine_step_pct")
-        self._qf_refine_algo = norm.get("refine_algo")
         self._qf_refine_step_anchor = norm.get("refine_step_anchor")
 
     def _effective_refine_opts(self):
         explicit_pct = getattr(self, "_qf_refine_step_pct", None)
-        explicit_algo = getattr(self, "_qf_refine_algo", None)
         explicit_anc = getattr(self, "_qf_refine_step_anchor", None)
         raw_env_pct = os.environ.get("QF_REFINE_STEP_PCT", "").strip()
-        raw_env_algo = os.environ.get("QF_REFINE_ALGO", "").strip()
         raw_env_anc = os.environ.get("QF_REFINE_STEP_ANCHOR", "").strip()
         pct = explicit_pct
         if pct is None and raw_env_pct:
@@ -591,14 +586,12 @@ class QFSessionModelMixin:
                 raise ValueError(
                     f"CA_OPT_RPCT: invalid QF_REFINE_STEP_PCT={raw_env_pct!r}; expected finite number in [0, 100]"
                 ) from exc
-        algo = explicit_algo if explicit_algo is not None else (raw_env_algo or None)
         anc = explicit_anc if explicit_anc is not None else (raw_env_anc or None)
-        if pct is None and algo is None and anc is None:
+        if pct is None and anc is None:
             return {}
         norm = qfe.normalize_refine_options(
             {
                 "refine_step_pct": pct,
-                "refine_algo": algo,
                 "refine_step_anchor": anc,
             }
         )
@@ -615,6 +608,7 @@ class QFSessionModelMixin:
             return {}
         if is_real_or_ver:
             qfe.assert_engine_supports_v028(lib, "step-level precision refinement")
+        norm["refine_algo"] = qfe.DEFAULT_REFINE_ALGO
         return norm
 
     def _clear_schedule_cache(self):
@@ -1026,7 +1020,7 @@ class QFSessionModelMixin:
     _SESSION_DIALS = (
         "_step_cache", "_block_cache", "_attn_backend", "_sol_tau",
         "_sol_options", "_video_enhance", "_cond_select_options", "_loader_refs_speedup",
-        "_qf_parallel_cfg", "_qf_refine_step_pct", "_qf_refine_algo", "_qf_refine_step_anchor",
+        "_qf_parallel_cfg", "_qf_refine_step_pct", "_qf_refine_step_anchor",
     )
 
     def _effective_cat_ratio(self, quality_enhance):

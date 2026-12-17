@@ -1505,6 +1505,25 @@ def ensure_safetensors_artifact(
     if not roots:
         raise ValueError("No allowed model directories configured for artifact resolution")
 
+    raw_ext = os.path.splitext(raw_src)[1].lower()
+    raw_abs = os.path.abspath(raw_src)
+    raw_logical = os.path.join(os.path.realpath(os.path.dirname(raw_abs)), os.path.basename(raw_abs))
+    if raw_ext == ".safetensors":
+        if not _is_contained_in_roots(raw_logical, roots):
+            raise ValueError(f"Artifact path escapes registered model directories: {raw_src!r}")
+        if not os.path.lexists(raw_src):
+            raise ValueError(f"Safetensors artifact does not exist: {raw_src!r}")
+        src_real = os.path.realpath(raw_src)
+        if not os.path.exists(src_real):
+            raise ValueError(f"Dangling safetensors symlink: {raw_src!r}")
+        st_st = os.stat(src_real)
+        if not stat.S_ISREG(st_st.st_mode) or st_st.st_size <= 0 or _is_reparse_point(os.lstat(src_real)):
+            raise ValueError(f"Safetensors artifact is not a non-empty regular file: {raw_src!r}")
+        if not _is_contained_in_roots(src_real, roots) or not src_real.lower().endswith(".safetensors"):
+            # Allow HF Hub .safetensors symlinks to extensionless blobs once header-validated (matches PSSR policy).
+            read_safetensors_header_safe(raw_src)
+        return src_real
+
     src_real = os.path.realpath(raw_src)
     if not _is_contained_in_roots(src_real, roots):
         raise ValueError(f"Artifact path escapes registered model directories: {raw_src!r}")

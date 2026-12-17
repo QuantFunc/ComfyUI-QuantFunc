@@ -2,7 +2,6 @@ import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 
 const API_KEY_ROUTE = "/quantfunc/api_key";
-const MODAL_ROLE = "auth-guidance-modal";
 const DEDUP_WINDOW_MS = 1500;
 const GUIDANCE_URL_MAX_LEN = 256;
 const ALLOWED_GUIDANCE_HOSTS = new Set(["www.quantfunc.com", "quantfunc.com"]);
@@ -28,14 +27,14 @@ const CODE_META = {
     en: {
       title: "QuantFunc 7-Day Trial Ended",
       summary:
-        "Your 7-day GPU trial for commercial acceleration / multi-GPU features has ended. Single-GPU open/free models remain free. Subscribe on QuantFunc and paste your API key below to continue.",
+        "Your 7-day GPU trial for commercial acceleration / multi-GPU features has ended. Single-GPU open/free models remain free. Subscribe on QuantFunc and set your API key in the loader api_key field, QUANTFUNC_API_KEY, or config.json to continue.",
       upgradeLabel: "View Plans & Subscribe",
       accountLabel: "Manage Account & Keys",
     },
     zh: {
       title: "QuantFunc 7 天免费试用已结束",
       summary:
-        "本机商用加速 / 多卡并行的 7 天试用已结束（单卡免费与非商用模型仍可永久免费使用）。请订阅套餐并在下方保存您的 API Key 以继续使用。",
+        "本机商用加速 / 多卡并行的 7 天试用已结束（单卡免费与非商用模型仍可永久免费使用）。请订阅套餐并在加载器 api_key 栏、QUANTFUNC_API_KEY 或 config.json 中填写您的 API Key 以继续使用。",
       upgradeLabel: "查看套餐并订阅",
       accountLabel: "前往账户获取 Key",
     },
@@ -48,14 +47,14 @@ const CODE_META = {
     en: {
       title: "QuantFunc API Key Required",
       summary:
-        "An active QuantFunc API key is required for this resource or offline multi-GPU activation. Enter your personal API key (qf_...) below or inspect your account.",
+        "An active QuantFunc API key is required for this resource or offline multi-GPU activation. Set your personal API key (qf_...) in the loader api_key field, QUANTFUNC_API_KEY, or config.json, or inspect your account.",
       upgradeLabel: "View Plans",
       accountLabel: "Open Account & API Keys",
     },
     zh: {
       title: "需要 QuantFunc API Key",
       summary:
-        "当前资源或授权模式需要有效的个人 QuantFunc API Key。请在下方输入并保存您的 API Key（qf_...），或前往账户页面查看。",
+        "当前资源或授权模式需要有效的个人 QuantFunc API Key。请在加载器 api_key 栏、QUANTFUNC_API_KEY 或 config.json 中填写您的 API Key（qf_...），或前往账户页面查看。",
       upgradeLabel: "查看套餐",
       accountLabel: "账户与 API Key",
     },
@@ -68,14 +67,14 @@ const CODE_META = {
     en: {
       title: "Invalid or Revoked API Key",
       summary:
-        "The configured QuantFunc API key was rejected or has been revoked. Please check your key in your QuantFunc account and enter a valid API key below.",
+        "The configured QuantFunc API key was rejected or has been revoked. Please check your key in your QuantFunc account and update the loader api_key field, QUANTFUNC_API_KEY, or config.json.",
       upgradeLabel: "View Plans",
       accountLabel: "Check API Key in Account",
     },
     zh: {
       title: "API Key 无效或已失效",
       summary:
-        "当前配置的 QuantFunc API Key 无效或已被停用。请前往账户核对有效密钥，并在下方重新保存。",
+        "当前配置的 QuantFunc API Key 无效或已被停用。请前往账户核对有效密钥，并在加载器 api_key 栏、QUANTFUNC_API_KEY 或 config.json 中重新填写。",
       upgradeLabel: "查看套餐",
       accountLabel: "前往账户核对 Key",
     },
@@ -258,33 +257,24 @@ export function isAllowedGuidanceUrl(url) {
     }
   }
   const authority = rest.slice(0, cut);
-  const suffix = rest.slice(cut);
-  if (!ALLOWED_GUIDANCE_HOSTS.has(authority)) {
+  if (!authority || authority.includes("@") || authority.includes(":")) {
     return false;
   }
-  if (suffix.length > 0) {
-    if (!GUIDANCE_URL_SUFFIX_RE.test(suffix)) {
-      return false;
-    }
-    const qFirst = suffix.indexOf("?");
-    const qLast = suffix.lastIndexOf("?");
-    if (qFirst !== qLast) {
-      return false;
-    }
-    const hFirst = suffix.indexOf("#");
-    const hLast = suffix.lastIndexOf("#");
-    if (hFirst !== hLast) {
-      return false;
-    }
-    if (qFirst !== -1 && hFirst !== -1 && qFirst > hFirst) {
-      return false;
-    }
-    const pathOnly = suffix.split("#", 1)[0].split("?", 1)[0];
-    if (pathOnly.split("/").includes("..")) {
-      return false;
-    }
+  const host = authority.toLowerCase();
+  if (!ALLOWED_GUIDANCE_HOSTS.has(host)) {
+    return false;
   }
-  return true;
+  const suffix = rest.slice(cut);
+  if (suffix.includes("%") || suffix.includes("\\") || suffix.includes("..")) {
+    return false;
+  }
+  if (!suffix) {
+    return true;
+  }
+  if (suffix[0] === "?" || suffix[0] === "#") {
+    return GUIDANCE_URL_SUFFIX_RE.test("/" + suffix);
+  }
+  return GUIDANCE_URL_SUFFIX_RE.test(suffix);
 }
 
 export function sanitizeGuidanceUrl(url, fallback = DEFAULT_ACCOUNT_URL) {
@@ -301,52 +291,46 @@ export function redactApiKeys(text) {
   return String(text)
     .replace(ANSI_ESCAPE_RE, "")
     .replace(CTRL_CHARS_RE, " ")
-    .replace(/[\r\n\t]+/g, " ")
     .replace(API_KEY_ANY_RE, "qf_***");
 }
 
 export function sanitizeDeviceId(value) {
-  const s = typeof value === "string" ? value.trim().toLowerCase() : "";
+  const s = String(value ?? "").trim().toLowerCase();
   return DEVICE_ID_RE.test(s) ? s : "";
 }
 
 function sanitizeAction(action) {
-  const s = typeof action === "string" ? action.trim().toLowerCase() : "";
-  return /^[a-z0-9_-]{1,64}$/.test(s) ? s : "";
+  const s = String(action ?? "").trim();
+  return /^[a-z0-9_]{1,64}$/.test(s) ? s : "";
 }
 
 export function parseAuthGuidance(detail) {
-  const raw = String(detail ?? "").replace(/\s+$/, "");
+  const raw = redactApiKeys(detail).trim();
+  if (!raw || raw.includes("\n") || raw.includes("\r")) {
+    return null;
+  }
   const m = GUIDANCE_PREFIX_RE.exec(raw);
   if (!m) {
     return null;
   }
-  const errorCode = m[1];
-  const meta = CODE_META[errorCode];
-  const cleanedMsg = redactApiKeys(m[2])
-    .replace(/\[QF_GUIDANCE:[^\]]*\]/g, "")
-    .replace(/\s{2,}/g, " ")
-    .trim();
+  const code = m[1];
+  const meta = CODE_META[code];
+  const msg = redactApiKeys(m[2]).trim();
+  const upgradeUrl = sanitizeGuidanceUrl(m[3], meta ? meta.upgradeUrl : DEFAULT_UPGRADE_URL);
+  const accountUrl = sanitizeGuidanceUrl(m[4], meta ? meta.accountUrl : DEFAULT_ACCOUNT_URL);
   const out = {
-    error_code: errorCode,
+    error_code: code,
     known_code: Boolean(meta),
     requires_api_key: meta ? meta.requiresApiKey : false,
     action: meta ? meta.action : "",
-    message: cleanedMsg,
-    upgrade_url: sanitizeGuidanceUrl(m[3], meta ? meta.upgradeUrl : DEFAULT_UPGRADE_URL),
-    account_url: sanitizeGuidanceUrl(m[4], meta ? meta.accountUrl : DEFAULT_ACCOUNT_URL),
+    message: msg,
+    upgrade_url: upgradeUrl,
+    account_url: accountUrl,
   };
-  const usedMatch = /"?slots_used"?\s*[:=]\s*(\d+)/.exec(cleanedMsg);
-  const limitMatch = /"?slots_limit"?\s*[:=]\s*(\d+)/.exec(cleanedMsg);
-  if (usedMatch && limitMatch) {
-    out.slots_used = Number(usedMatch[1]);
-    out.slots_limit = Number(limitMatch[1]);
-  } else {
-    const pairMatch = /\b(\d+)\/(\d+)\s+(?:seats?|devices?)\b/.exec(cleanedMsg);
-    if (pairMatch) {
-      out.slots_used = Number(pairMatch[1]);
-      out.slots_limit = Number(pairMatch[2]);
-    }
+  const slotsM = /(\d+)\s*\/\s*(\d+)\s*(?:seats|slots|machines)/i.exec(msg);
+  if (slotsM) {
+    out.slots_used = Number.parseInt(slotsM[1], 10);
+    out.slots_limit = Number.parseInt(slotsM[2], 10);
   }
   return out;
 }
@@ -425,415 +409,91 @@ function unknownCopy(lang) {
   };
 }
 
-let activeModalEl = null;
-let escapeHandler = null;
+export function buildGuidanceNotice(rawPayload) {
+  const payload = normalizeGuidancePayload(rawPayload);
+  if (!payload) {
+    return null;
+  }
+  const lang = detectLang(payload);
+  const meta = CODE_META[payload.error_code];
+  const copy = meta ? meta[lang] || meta.en : unknownCopy(lang);
+  const isZh = lang === "zh";
+  const quotaText =
+    payload.slots_used !== undefined && payload.slots_limit !== undefined
+      ? isZh
+        ? `当前已用授权席位：${payload.slots_used}/${payload.slots_limit} 席`
+        : `Seats used: ${payload.slots_used}/${payload.slots_limit}`
+      : "";
+  const trialText = payload.trial_ended_at
+    ? isZh
+      ? `试用到期时间：${payload.trial_ended_at}`
+      : `Trial ended: ${payload.trial_ended_at}`
+    : "";
+  const deviceLabel = isZh ? "本机设备 ID：" : "Device ID:";
+  const lines = [
+    `[QuantFunc] ${copy.title} (${payload.error_code})`,
+    copy.summary,
+  ];
+  if (payload.message) {
+    lines.push(payload.message);
+  }
+  if (quotaText) {
+    lines.push(quotaText);
+  }
+  if (trialText) {
+    lines.push(trialText);
+  }
+  if (payload.device_id) {
+    lines.push(`${deviceLabel} ${payload.device_id}`);
+  }
+  lines.push(`${copy.upgradeLabel}: ${payload.upgrade_url}`);
+  lines.push(`${copy.accountLabel}: ${payload.account_url}`);
+  return {
+    code: payload.error_code,
+    lang,
+    requires_api_key: payload.requires_api_key,
+    title: copy.title,
+    summary: copy.summary,
+    message: payload.message,
+    quotaText,
+    trialText,
+    deviceLabel,
+    deviceId: payload.device_id,
+    upgradeUrl: payload.upgrade_url,
+    accountUrl: payload.account_url,
+    text: lines.join("\n"),
+  };
+}
+
+export function formatConsoleGuidance(rawPayload) {
+  return buildGuidanceNotice(rawPayload)?.text ?? "";
+}
+
 let lastEventKey = "";
 let lastEventAt = 0;
 
 export function closeActiveModal(resetDedup = false) {
-  if (escapeHandler && typeof document !== "undefined" && typeof document.removeEventListener === "function") {
-    document.removeEventListener("keydown", escapeHandler);
-  }
-  escapeHandler = null;
-  if (activeModalEl && typeof activeModalEl.remove === "function") {
-    activeModalEl.remove();
-  }
-  activeModalEl = null;
-  if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
-    for (const stale of document.querySelectorAll(`[data-qf-role="${MODAL_ROLE}"]`)) {
-      stale.remove?.();
-    }
-  }
   if (resetDedup) {
     lastEventKey = "";
     lastEventAt = 0;
   }
 }
 
-function makeTextEl(tag, text, role = null, styleText = "") {
-  const el = document.createElement(tag);
-  if (role) {
-    el.setAttribute("data-qf-role", role);
-  }
-  if (styleText) {
-    el.setAttribute("style", styleText);
-  }
-  if (text !== undefined && text !== null) {
-    el.textContent = String(text);
-  }
-  return el;
-}
-
-function makeLinkEl(href, text, role, styleText) {
-  const link = document.createElement("a");
-  link.setAttribute("data-qf-role", role);
-  link.setAttribute("style", styleText);
-  link.href = sanitizeGuidanceUrl(href);
-  link.target = "_blank";
-  link.rel = "noopener noreferrer";
-  link.textContent = String(text);
-  return link;
-}
-
-function renderAuthGuidanceModal(rawPayload) {
-  if (typeof document === "undefined" || !document.body) {
+function logAuthGuidanceToConsole(payload) {
+  const notice = buildGuidanceNotice(payload);
+  if (!notice) {
     return false;
   }
-  const payload = normalizeGuidancePayload(rawPayload);
-  if (!payload) {
-    return false;
+  if (typeof console !== "undefined" && typeof console.warn === "function") {
+    console.warn(notice.text);
   }
-
-  closeActiveModal();
-
-  let lang = detectLang(payload);
-  const meta = CODE_META[payload.error_code];
-
-  const overlay = document.createElement("div");
-  overlay.id = "qf-auth-guidance-modal";
-  overlay.setAttribute("data-qf-role", MODAL_ROLE);
-  overlay.setAttribute("data-qf-code", payload.error_code);
-  overlay.setAttribute(
-    "style",
-    "position:fixed;inset:0;z-index:99999;background:rgba(10,12,18,0.72);display:flex;" +
-      "align-items:center;justify-content:center;padding:20px;font-family:system-ui,-apple-system,sans-serif;",
-  );
-
-  const card = document.createElement("div");
-  card.setAttribute("data-qf-role", "auth-guidance-card");
-  card.setAttribute(
-    "style",
-    "width:min(520px,100%);background:#171a21;color:#eef2f7;border:1px solid #2e3646;" +
-      "border-radius:12px;padding:20px 22px;box-shadow:0 20px 48px rgba(0,0,0,0.55);",
-  );
-
-  const headerRow = document.createElement("div");
-  headerRow.setAttribute(
-    "style",
-    "display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:10px;",
-  );
-
-  const titleEl = makeTextEl("h3", "", "title", "margin:0;font-size:17px;font-weight:600;color:#ffffff;");
-  const headerControls = document.createElement("div");
-  headerControls.setAttribute("style", "display:flex;gap:8px;align-items:center;");
-
-  const langBtn = makeTextEl(
-    "button",
-    "",
-    "lang-toggle",
-    "background:#232936;color:#cbd5e1;border:1px solid #364154;border-radius:6px;" +
-      "padding:4px 9px;font-size:12px;cursor:pointer;",
-  );
-  langBtn.type = "button";
-
-  const closeBtn = makeTextEl(
-    "button",
-    "×",
-    "close-btn",
-    "background:transparent;color:#94a3b8;border:none;font-size:20px;line-height:1;cursor:pointer;padding:2px 6px;",
-  );
-  closeBtn.type = "button";
-  closeBtn.addEventListener("click", () => closeActiveModal(true));
-
-  headerControls.appendChild(langBtn);
-  headerControls.appendChild(closeBtn);
-  headerRow.appendChild(titleEl);
-  headerRow.appendChild(headerControls);
-
-  const codeBadge = makeTextEl(
-    "div",
-    payload.error_code,
-    "code",
-    "display:inline-block;font-family:monospace;font-size:11px;padding:2px 7px;border-radius:4px;" +
-      "background:#242b38;color:#93c5fd;margin-bottom:10px;",
-  );
-
-  const summaryEl = makeTextEl(
-    "p",
-    "",
-    "summary",
-    "margin:0 0 10px 0;font-size:13.5px;line-height:1.55;color:#dbe2ea;",
-  );
-
-  const quotaEl = makeTextEl(
-    "div",
-    "",
-    "quota",
-    "margin:0 0 10px 0;font-size:13px;color:#fcd34d;display:none;",
-  );
-
-  let currentDeviceId = payload.device_id || "";
-  let deviceIdCopied = false;
-  const deviceIdRow = document.createElement("div");
-  deviceIdRow.setAttribute("data-qf-role", "device-id-row");
-  deviceIdRow.setAttribute(
-    "style",
-    currentDeviceId
-      ? "margin:0 0 12px 0;padding:8px 10px;border-radius:8px;background:#121620;border:1px solid #262d3b;" +
-          "display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:12px;color:#cbd5e1;"
-      : "display:none;",
-  );
-  const deviceIdLabel = makeTextEl("span", "", "device-id-label", "font-weight:600;color:#94a3b8;");
-  const deviceIdCode = makeTextEl(
-    "code",
-    currentDeviceId,
-    "device-id",
-    "font-family:monospace;font-size:12px;color:#e2e8f0;background:#0d1017;padding:2px 6px;" +
-      "border-radius:4px;word-break:break-all;",
-  );
-  const deviceIdCopyBtn = makeTextEl(
-    "button",
-    "",
-    "device-id-copy",
-    "background:#232936;color:#cbd5e1;border:1px solid #364154;border-radius:5px;" +
-      "padding:2px 8px;font-size:11.5px;cursor:pointer;",
-  );
-  deviceIdCopyBtn.type = "button";
-  const deviceIdHint = makeTextEl(
-    "div",
-    "",
-    "device-id-hint",
-    "flex-basis:100%;font-size:11.5px;color:#94a3b8;",
-  );
-  deviceIdRow.appendChild(deviceIdLabel);
-  deviceIdRow.appendChild(deviceIdCode);
-  deviceIdRow.appendChild(deviceIdCopyBtn);
-  deviceIdRow.appendChild(deviceIdHint);
-
-  const detailEl = makeTextEl(
-    "div",
-    payload.message,
-    "message",
-    "margin:0 0 14px 0;padding:10px 12px;border-radius:8px;background:#11141a;border:1px solid #262d3b;" +
-      "font-size:12.5px;line-height:1.45;color:#cbd5e1;word-break:break-word;",
-  );
-  if (!payload.message) {
-    detailEl.setAttribute("style", "display:none;");
-  }
-
-  let keyInput = null;
-  let saveBtn = null;
-  let statusEl = null;
-  let formBox = null;
-
-  if (payload.requires_api_key) {
-    formBox = document.createElement("div");
-    formBox.setAttribute("data-qf-role", "api-key-section");
-    formBox.setAttribute(
-      "style",
-      "margin:0 0 14px 0;padding:12px;border-radius:8px;background:#121620;border:1px solid #2a3345;",
-    );
-
-    const inputRow = document.createElement("div");
-    inputRow.setAttribute("style", "display:flex;gap:8px;align-items:center;");
-
-    keyInput = document.createElement("input");
-    keyInput.type = "password";
-    keyInput.autocomplete = "off";
-    keyInput.setAttribute("data-qf-role", "api-key-input");
-    keyInput.setAttribute(
-      "style",
-      "flex:1;min-width:0;padding:8px 10px;border-radius:6px;border:1px solid #39445a;" +
-        "background:#0d1017;color:#f8fafc;font-size:13px;",
-    );
-
-    saveBtn = makeTextEl(
-      "button",
-      "",
-      "api-key-save",
-      "padding:8px 14px;border-radius:6px;border:none;background:#3b82f6;color:#ffffff;" +
-        "font-size:13px;font-weight:600;cursor:pointer;white-space:nowrap;",
-    );
-    saveBtn.type = "button";
-
-    statusEl = makeTextEl(
-      "div",
-      "",
-      "api-key-status",
-      "margin-top:8px;font-size:12px;color:#f87171;min-height:16px;",
-    );
-
-    inputRow.appendChild(keyInput);
-    inputRow.appendChild(saveBtn);
-    formBox.appendChild(inputRow);
-    formBox.appendChild(statusEl);
-
-    saveBtn.addEventListener("click", async () => {
-      const candidate = String(keyInput.value ?? "").trim();
-      if (!candidate) {
-        statusEl.textContent =
-          lang === "zh" ? "请输入有效的 API Key（qf_...）。" : "Please enter a valid API key (qf_...).";
-        return;
-      }
-      saveBtn.disabled = true;
-      statusEl.textContent = lang === "zh" ? "正在保存..." : "Saving...";
-      try {
-        const res = await api.fetchApi(API_KEY_ROUTE, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ key: candidate }),
-        });
-        let answer = {};
-        try {
-          answer = await res.json();
-        } catch {
-          answer = {};
-        }
-        if (res.ok && answer?.saved === true) {
-          keyInput.value = "";
-          lastEventKey = "";
-          lastEventAt = 0;
-          if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
-            const evPayload = { detail: { shown: answer.shown ?? "" } };
-            const ev =
-              typeof CustomEvent === "function"
-                ? new CustomEvent("quantfunc:api_key_updated", evPayload)
-                : Object.assign(new Event("quantfunc:api_key_updated"), evPayload);
-            window.dispatchEvent(ev);
-          }
-          closeActiveModal(true);
-          return;
-        }
-        statusEl.textContent =
-          lang === "zh"
-            ? "API Key 未能保存，请检查格式（qf_ 后接 64 位十六进制字符）并重试。"
-            : "Could not save API key. Check the key format (qf_ followed by 64 hex chars) and try again.";
-      } catch {
-        statusEl.textContent =
-          lang === "zh"
-            ? "保存 API Key 请求失败，请确认 ComfyUI 服务运行正常后重试。"
-            : "Failed to contact ComfyUI to save API key. Please try again.";
-      } finally {
-        saveBtn.disabled = false;
-      }
-    });
-  }
-
-  const actionsRow = document.createElement("div");
-  actionsRow.setAttribute("style", "display:flex;flex-wrap:wrap;gap:10px;justify-content:flex-end;");
-
-  const accountLink = makeLinkEl(
-    payload.account_url,
-    "",
-    "account-link",
-    "padding:8px 14px;border-radius:6px;background:#232a38;color:#e2e8f0;text-decoration:none;font-size:13px;",
-  );
-  const upgradeLink = makeLinkEl(
-    payload.upgrade_url,
-    "",
-    "upgrade-link",
-    "padding:8px 14px;border-radius:6px;background:#10b981;color:#06231a;font-weight:600;" +
-      "text-decoration:none;font-size:13px;",
-  );
-
-  actionsRow.appendChild(accountLink);
-  actionsRow.appendChild(upgradeLink);
-
-  const applyCopy = () => {
-    const copy = meta ? meta[lang] : unknownCopy(lang);
-    titleEl.textContent = copy.title;
-    summaryEl.textContent = copy.summary;
-    accountLink.textContent = copy.accountLabel;
-    upgradeLink.textContent = copy.upgradeLabel;
-    langBtn.textContent = lang === "zh" ? "EN" : "中文";
-    if (
-      payload.slots_used !== undefined &&
-      payload.slots_limit !== undefined &&
-      payload.error_code === "MACHINE_LIMIT_REACHED"
-    ) {
-      quotaEl.setAttribute("style", "margin:0 0 10px 0;font-size:13px;color:#fcd34d;display:block;");
-      quotaEl.textContent =
-        lang === "zh"
-          ? `当前已用授权席位：${payload.slots_used}/${payload.slots_limit} 席`
-          : `Seats used: ${payload.slots_used}/${payload.slots_limit}`;
-    }
-    if (keyInput && saveBtn) {
-      keyInput.placeholder = lang === "zh" ? "输入个人 API Key (qf_...)" : "Paste QuantFunc API key (qf_...)";
-      saveBtn.textContent = lang === "zh" ? "保存 Key" : "Save Key";
-    }
-    if (currentDeviceId) {
-      deviceIdRow.setAttribute(
-        "style",
-        "margin:0 0 12px 0;padding:8px 10px;border-radius:8px;background:#121620;border:1px solid #262d3b;" +
-          "display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:12px;color:#cbd5e1;",
-      );
-      deviceIdLabel.textContent = lang === "zh" ? "本机设备 ID：" : "Device ID:";
-      deviceIdCode.textContent = currentDeviceId;
-      deviceIdCopyBtn.textContent = deviceIdCopied
-        ? lang === "zh"
-          ? "已复制"
-          : "Copied"
-        : lang === "zh"
-          ? "复制"
-          : "Copy";
-      deviceIdHint.textContent =
-        lang === "zh"
-          ? "可在官网账户页对应此匿名设备 ID。"
-          : "Match this anonymous ID in your Account portal.";
-    }
-  };
-
-  deviceIdCopyBtn.addEventListener("click", async () => {
-    if (!currentDeviceId) {
-      return;
-    }
-    const writeText = navigator?.clipboard?.writeText;
-    if (typeof writeText !== "function") {
-      return;
-    }
-    try {
-      await writeText.call(navigator.clipboard, currentDeviceId);
-      deviceIdCopied = true;
-      applyCopy();
-    } catch {
-      // Clipboard API may be unavailable in restricted contexts.
-    }
-  });
-
-  langBtn.addEventListener("click", () => {
-    lang = lang === "zh" ? "en" : "zh";
-    applyCopy();
-  });
-
-  applyCopy();
-
-  card.appendChild(headerRow);
-  card.appendChild(codeBadge);
-  card.appendChild(summaryEl);
-  card.appendChild(quotaEl);
-  card.appendChild(deviceIdRow);
-  card.appendChild(detailEl);
-  if (formBox) {
-    card.appendChild(formBox);
-  }
-  card.appendChild(actionsRow);
-  overlay.appendChild(card);
-
-  overlay.addEventListener("click", (ev) => {
-    if (ev.target === overlay) {
-      closeActiveModal(true);
-    }
-  });
-
-  escapeHandler = (ev) => {
-    if (ev?.key === "Escape") {
-      closeActiveModal(true);
-    }
-  };
-  if (typeof document.addEventListener === "function") {
-    document.addEventListener("keydown", escapeHandler);
-  }
-
-  document.body.appendChild(overlay);
-  activeModalEl = overlay;
-  if (!currentDeviceId && typeof api?.fetchApi === "function") {
+  if (!notice.deviceId && typeof api?.fetchApi === "function") {
     Promise.resolve(api.fetchApi(API_KEY_ROUTE))
       .then((res) => (res?.ok ? res.json() : {}))
       .then((answer) => {
         const fetched = sanitizeDeviceId(answer?.device_id);
-        if (fetched && activeModalEl === overlay) {
-          currentDeviceId = fetched;
-          applyCopy();
+        if (fetched && typeof console !== "undefined" && typeof console.warn === "function") {
+          console.warn(`[QuantFunc] ${notice.deviceLabel} ${fetched}`);
         }
       })
       .catch(() => {});
@@ -852,7 +512,7 @@ export function handleAuthGuidancePayload(rawPayload) {
   }
   lastEventKey = payload.error_code;
   lastEventAt = now;
-  return renderAuthGuidanceModal(payload);
+  return logAuthGuidanceToConsole(payload);
 }
 
 export function handleExecutionErrorDetail(rawDetail) {

@@ -52,7 +52,7 @@
         }
       ],
       "properties": {
-        "qf_layout": 8,
+        "qf_layout": 9,
         "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncFlux2Loader"
       },
@@ -67,7 +67,6 @@
         true,
         false,
         0.0,
-        "int8convrot",
         "auto"
       ],
       "widgets_values_named": {
@@ -81,13 +80,12 @@
         "refs_speedup": true,
         "pinned_memory": false,
         "refine_step_pct": 0.0,
-        "refine_algo": "int8convrot",
         "refine_step_anchor": "auto"
       }
     },
     {
       "id": 3,
-      "type": "CLIPLoader",
+      "type": "QuantFuncFastCLIP",
       "pos": [
         120,
         350
@@ -111,16 +109,20 @@
         }
       ],
       "properties": {
-        "Node name for S&R": "CLIPLoader"
+        "Node name for S&R": "QuantFuncFastCLIP"
       },
       "widgets_values": [
         "qwen_3_4b.safetensors",
         "flux2",
+        "auto",
+        "off",
         "default"
       ],
       "widgets_values_named": {
         "clip_name": "qwen_3_4b.safetensors",
         "type": "flux2",
+        "attention_backend": "auto",
+        "sparse_attn": "off",
         "device": "default"
       }
     },

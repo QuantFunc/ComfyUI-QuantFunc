@@ -88,7 +88,7 @@ _ENV_VAE_BACKEND = "QF_VAE_BACKEND"
 _UNSET = object()
 _DENSE_SAFETENSORS_DTYPES = frozenset({"F16", "BF16", "F32"})
 _SCALE_SAFETENSORS_DTYPES = frozenset({"F16", "BF16", "F32"})
-_FOURBIT_SCALE_SAFETENSORS_DTYPES = frozenset({"F8_E4M3", "U8", "F16", "BF16", "F32"})
+_FOURBIT_SCALE_SAFETENSORS_DTYPES = frozenset({"F8_E4M3", "U8", "I8", "F16", "BF16", "F32"})
 _SUPPORTED_QUANT_FORMATS = frozenset({"int8_tensorwise"})
 _CONVROT_4BIT_FMT_HASH = "05fd57d66f96f870e282f42a00df88f472c07531ff92984aedcc9b8fcc0e5e75"
 _SUPPORTED_4BIT_QUANT_FORMAT_HASHES = frozenset({
@@ -521,7 +521,7 @@ def validate_vae_name(vae_name):
     return tuple(parts)
 
 
-def _verify_vae_candidate(candidate, real_roots, vae_name):
+def _verify_vae_candidate(candidate, real_roots, vae_name, *, preserve_safetensors_symlink=False):
     if os.path.isdir(candidate):
         raise ValueError(
             f"QuantFuncH3VAE: vae_name {vae_name!r} resolves to a directory, not a .safetensors file"
@@ -549,10 +549,16 @@ def _verify_vae_candidate(candidate, real_roots, vae_name):
         raise ValueError(
             f"QuantFuncH3VAE: vae_name {vae_name!r} resolves outside registered {VAE_FOLDER} directories"
         )
+    if (
+        preserve_safetensors_symlink
+        and not cand_real.lower().endswith(".safetensors")
+        and os.fspath(candidate).lower().endswith(".safetensors")
+    ):
+        return os.path.abspath(candidate)
     return cand_real
 
 
-def resolve_vae_path(vae_name, folder_paths_mod=None):
+def resolve_vae_path(vae_name, folder_paths_mod=None, *, preserve_safetensors_symlink=False):
     """Resolve vae_name to a validated real file path confined within registered vae roots."""
     parts = validate_vae_name(vae_name)
     rel_os = os.path.join(*parts)
@@ -581,7 +587,9 @@ def resolve_vae_path(vae_name, folder_paths_mod=None):
     for root in roots:
         candidate = os.path.join(root, rel_os)
         if os.path.lexists(candidate):
-            return _verify_vae_candidate(candidate, real_roots, vae_name)
+            return _verify_vae_candidate(
+                candidate, real_roots, vae_name, preserve_safetensors_symlink=preserve_safetensors_symlink
+            )
 
     if fp is not None and hasattr(fp, "get_full_path"):
         full = None
@@ -593,7 +601,9 @@ def resolve_vae_path(vae_name, folder_paths_mod=None):
             if full:
                 break
         if full and os.path.lexists(full):
-            return _verify_vae_candidate(full, real_roots, vae_name)
+            return _verify_vae_candidate(
+                full, real_roots, vae_name, preserve_safetensors_symlink=preserve_safetensors_symlink
+            )
 
     raise FileNotFoundError(
         f"QuantFuncH3VAE: VAE checkpoint {vae_name!r} was not found in ComfyUI/models/{VAE_FOLDER}/."
@@ -5925,7 +5935,7 @@ def _try_load_native_vae_model(
         mean_vals, std_vals = _validate_latent_stats(spec.latents_mean, spec.latents_std, int(spec.latent_channels))
         create_cfg["latents_mean"] = mean_vals
         create_cfg["latents_std"] = std_vals
-    else:
+    if is_sealed or is_4bit:
         auth_reader = getattr(qfe, "_read_auth_config_defaults", None)
         if callable(auth_reader):
             eff_key, eff_url, eff_cache = auth_reader()

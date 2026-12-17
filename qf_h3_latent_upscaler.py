@@ -21,7 +21,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-Weights (minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors, Apache-2.0)
+Weights (minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors, Apache-2.0)
 are downloaded separately by the user into ComfyUI/models/latent_upscale_models/.
 """
 
@@ -60,7 +60,7 @@ except Exception:  # noqa: BLE001
 
 LATENT_UPSCALE_FOLDER = "latent_upscale_models"
 UPSCALE_MODEL_NONE = "none"
-RECOMMENDED_UPSCALER_FILENAME = "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors"
+RECOMMENDED_UPSCALER_FILENAME = "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"
 RECOMMENDED_UPSCALER_URL = "https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler"
 
 SHARPNESS_MIN = 1

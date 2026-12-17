@@ -5,7 +5,7 @@
 // layout it is saved with, so a remapped or new node is never remapped again.
 import { app } from "../../scripts/app.js";
 
-const LAYOUT = 8;                  // node.properties.qf_layout of a loader saved with the current order
+const LAYOUT = 9;                  // node.properties.qf_layout of a loader saved with the current order
 const SOL_VERSION = 3;             // node.properties.qf_sol_version of the unified sparse_attn widget schema
 // Earlier saved orders the loaders may meet, with the type each number / switch / dropdown value had: a saved workflow
 // is remapped only when its values have exactly one of these shapes. Layout 3 trailing switch slots leave type empty
@@ -39,6 +39,12 @@ const LAYOUT_7 = {
   QuantFuncZImageLoader: LAYOUT_7_REFS,
   QuantFuncFibo2Loader: LAYOUT_7_REFS,
 };
+const LAYOUT_8_TAIL = [
+  V("refine_step_pct", "number"), V("refine_algo", "string"), V("refine_step_anchor", "string"),
+];
+const LAYOUT_8 = Object.fromEntries(
+  Object.entries(LAYOUT_7).map(([name, order]) => [name, [...order, ...LAYOUT_8_TAIL]])
+);
 const EARLIER = {
   QuantFuncLTXLoader: [
     [V("transformer"), V("model_config"), V("attention_backend"), V("sol_tau", "number"),
@@ -156,9 +162,10 @@ const TRAILING_SWITCHES = ["quality_enhance", "audio_enhance", "refs_speedup", "
 const entryOrder = (entry) => (Array.isArray(entry) ? entry : entry.order);
 const matchesOrder = (order, vals) => Array.isArray(vals) && vals.length === order.length
   && order.every(([, type], i) => !type || typeof vals[i] === type);
-const KNOWN_LEGACY_WIDGETS = new Set(
-  Object.values(EARLIER).flatMap(entries => entries.flatMap(entry => entryOrder(entry).map(([name]) => name)))
-);
+const KNOWN_LEGACY_WIDGETS = new Set([
+  ...Object.values(EARLIER).flatMap(entries => entries.flatMap(entry => entryOrder(entry).map(([name]) => name))),
+  "refine_algo",
+]);
 
 function coerceTrailingSwitches(comfyClass, serialized, byName, savedLayout) {
   if ((savedLayout ?? 0) >= 3) return;
@@ -227,6 +234,8 @@ function migratedInfo(comfyClass, widgets, info) {
     if (values === undefined) return null;
     if (savedLayout >= LAYOUT && Array.isArray(values) && values.length === serialized.length) {
       byName = Object.fromEntries(serialized.map((w, i) => [w.name, values[i]]));
+    } else if (savedLayout === 8 && LAYOUT_8[comfyClass] && matchesOrder(LAYOUT_8[comfyClass], values)) {
+      byName = Object.fromEntries(LAYOUT_8[comfyClass].map(([name], i) => [name, values[i]]));
     } else if (savedLayout === 7 && LAYOUT_7[comfyClass] && matchesOrder(LAYOUT_7[comfyClass], values)) {
       byName = Object.fromEntries(LAYOUT_7[comfyClass].map(([name], i) => [name, values[i]]));
     } else {
@@ -236,6 +245,8 @@ function migratedInfo(comfyClass, widgets, info) {
       });
       if (earlierEntry) {
         byName = Object.fromEntries(entryOrder(earlierEntry).map(([name], i) => [name, values[i]]));
+      } else if (savedLayout === 0 && LAYOUT_8[comfyClass] && matchesOrder(LAYOUT_8[comfyClass], values)) {
+        byName = Object.fromEntries(LAYOUT_8[comfyClass].map(([name], i) => [name, values[i]]));
       } else if (savedLayout === 0 && LAYOUT_7[comfyClass] && matchesOrder(LAYOUT_7[comfyClass], values)) {
         byName = Object.fromEntries(LAYOUT_7[comfyClass].map(([name], i) => [name, values[i]]));
       } else if (Array.isArray(values) && values.length === serialized.length) {

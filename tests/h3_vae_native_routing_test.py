@@ -2282,7 +2282,7 @@ class TestH3Vae4BitAndSealed(unittest.TestCase):
     _FMT_INT4 = bytes.fromhex("773461345f62666c79325f73796d37").decode("ascii")
     _FMT_NVFP4 = bytes.fromhex("773461345f6e766670345f68323536").decode("ascii")
     _FMT_CONVROT_4B = bytes.fromhex("636f6e76726f745f77346134").decode("ascii")
-    _BPE = {"U8": 1, "I8": 1, "F8_E4M3": 1, "F16": 2, "BF16": 2, "F32": 4}
+    _BPE = {"U8": 1, "I8": 1, "BOOL": 1, "F8_E4M3": 1, "F16": 2, "BF16": 2, "F32": 4, "I32": 4}
 
     def setUp(self):
         self.env, self.qfe, self.qfh3 = _load_plugin_modules()
@@ -2350,10 +2350,15 @@ class TestH3Vae4BitAndSealed(unittest.TestCase):
         self,
         name,
         *,
+        block_prefix="decoder.transformer_blocks.",
         weight_suffix=".weight",
         weight_dtype="U8",
         scale_suffix=".weight_scale",
         scale_dtype="F32",
+        scale2_suffix=None,
+        scale2_dtype=None,
+        include_input_scale=False,
+        extra_metadata=None,
         qdesc_obj=None,
         bad_packed_cols=False,
         omit_scales=False,
@@ -2373,6 +2378,8 @@ class TestH3Vae4BitAndSealed(unittest.TestCase):
                 },
             }),
         }
+        if isinstance(extra_metadata, dict):
+            meta.update(extra_metadata)
         specs = [
             ("decoder.x_embedder.weight", "BF16", (dim, lat_ch), None),
             ("decoder.norm_out.weight", "BF16", (dim,), None),
@@ -2381,10 +2388,10 @@ class TestH3Vae4BitAndSealed(unittest.TestCase):
             ("encoder.conv_in.weight", "BF16", (8, 3, 3, 3, 3), None),
             ("encoder.conv_out.weight", "BF16", (2 * lat_ch, 8, 3, 3, 3), None),
             ("quant_conv.weight", "BF16", (2 * lat_ch, 2 * lat_ch, 1, 1, 1), None),
-            ("decoder.transformer_blocks.0.norm1.weight", "BF16", (dim,), None),
-            ("decoder.transformer_blocks.0.norm2.weight", "BF16", (dim,), None),
-            ("decoder.transformer_blocks.0.scale1", "BF16", (dim,), None),
-            ("decoder.transformer_blocks.0.scale2", "BF16", (dim,), None),
+            (f"{block_prefix}0.norm1.weight", "BF16", (dim,), None),
+            (f"{block_prefix}0.norm2.weight", "BF16", (dim,), None),
+            (f"{block_prefix}0.scale1", "BF16", (dim,), None),
+            (f"{block_prefix}0.scale2", "BF16", (dim,), None),
         ]
         for proj_rel, exp_out, exp_in in (
             ("attn.to_qkv", 3 * dim, dim),
@@ -2392,11 +2399,15 @@ class TestH3Vae4BitAndSealed(unittest.TestCase):
             ("ff.w1", 2 * ffn_dim, dim),
             ("ff.w2", dim, ffn_dim),
         ):
-            base = f"decoder.transformer_blocks.0.{proj_rel}"
+            base = f"{block_prefix}0.{proj_rel}"
             cols = exp_in if unpacked else ((exp_in // 2) + (1 if (bad_packed_cols and proj_rel == "attn.to_qkv") else 0))
             specs.append((f"{base}{weight_suffix}", weight_dtype, (exp_out, cols), None))
             if not omit_scales:
                 specs.append((f"{base}{scale_suffix}", scale_dtype, (exp_out,), None))
+                if scale2_suffix and scale2_dtype:
+                    specs.append((f"{base}{scale2_suffix}", scale2_dtype, (exp_out,), None))
+                if include_input_scale:
+                    specs.append((f"{base}.input_scale", "F32", (1,), None))
             if qdesc_obj is not None:
                 raw_cq = json.dumps(qdesc_obj).encode("utf-8")
                 specs.append((f"{base}.comfy_quant", "U8", (len(raw_cq),), raw_cq))
@@ -2681,6 +2692,174 @@ class TestH3Vae4BitAndSealed(unittest.TestCase):
                 self.assertIn("py_enc_reached", str(ctx_m.exception))
             finally:
                 m_m._qf.destroy()
+
+    def test_c12_unsealed_4bit_i8_scale2_nvfp4_and_auth_forwarding(self):
+        # 1) Positive: standard video VAE (decoder.transformer_blocks.) and lightweight fast VAE (decoder.blocks.) released 4-bit INT4 checkpoint format with I8 weight_scale_2
+        auth_meta = {"quantfunc_metadata_kv": "1", "quantfunc_model_id": "minimax-h3-video-vae-4bit"}
+        for tag, bpfx, exp_arch in (
+            ("36l_int4", "decoder.transformer_blocks.", "vit3d"),
+            ("24l_int4", "decoder.blocks.", "sol"),
+        ):
+            with self.subTest(int4_case=tag):
+                p_i4 = self._make_unsealed_4bit_h3(
+                    f"h3_{tag}_i8_s2.safetensors",
+                    block_prefix=bpfx,
+                    weight_suffix=".weight",
+                    weight_dtype="U8",
+                    scale_suffix=".weight_scale",
+                    scale_dtype="F32",
+                    scale2_suffix=".weight_scale_2",
+                    scale2_dtype="I8",
+                    include_input_scale=True,
+                    extra_metadata=auth_meta,
+                )
+                spec = self.qfh3.detect_h3_vae_checkpoint(p_i4, validate_scales=True)
+                self.assertEqual(spec.arch, exp_arch)
+                self.assertEqual(spec.quant, "quantfunc_4bit")
+                self.assertTrue(spec.is_4bit)
+                self.assertFalse(spec.is_sealed)
+                self.assertTrue(spec.requires_native)
+                fspec = self.qffv.detect_fast_vae_checkpoint(p_i4)
+                self.assertEqual(fspec.family, "h3")
+                self.assertEqual(fspec.quant, "quantfunc_4bit")
+
+                # Shared auth config MUST be injected for is_4bit=True, is_sealed=False alongside latents_mean/std
+                secret_key = "qf_" + "ab" * 32
+                lib = _MockEngineLibrary(
+                    self.qfe, include_oom_cb=True, include_vae=True, include_vae_encode=True, version_bytes=b"0.0.28",
+                )
+                self.qfe._bind(lib)
+                with (
+                    mock.patch.object(self.qfe, "has_ready_so", return_value=True),
+                    mock.patch.object(self.qfe, "load_lib", return_value=lib),
+                    mock.patch.object(
+                        self.qfe,
+                        "_read_auth_config_defaults",
+                        return_value=(secret_key, "https://api.example.test", str(self.tmp_dir / "lic_cache")),
+                    ),
+                    mock.patch.object(
+                        self.qfe,
+                        "resolve_license_path",
+                        return_value=str(self.tmp_dir / "lic.json"),
+                    ),
+                    mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "auto"}),
+                ):
+                    vae = self.qfh3.load_h3_comfy_vae(p_i4, device=torch.device("cuda", 0), dtype="bf16")
+                    model = vae.first_stage_model
+                    try:
+                        model._qf.ensure()
+                        self.assertEqual(len(lib.created_configs), 1)
+                        cfg = lib.created_configs[0]["config"]
+                        self.assertIn("latents_mean", cfg)
+                        self.assertIn("latents_std", cfg)
+                        self.assertEqual(cfg["api_key"], secret_key)
+                        self.assertEqual(cfg["server_url"], "https://api.example.test")
+                        self.assertIn("cache_dir", cfg)
+                        self.assertIn("license_path", cfg)
+                        self.assertNotIn(secret_key, repr(model._qf._create_cfg))
+                        self.assertNotIn(secret_key, repr(self.qfh3._vae_cache_key(lib, p_i4, 0, cfg)))
+                    finally:
+                        model._qf.destroy()
+
+                # QF_ERR_AUTH on unsealed 4-bit VAE raises formatted auth error without Python fallback
+                lib_auth = _MockEngineLibrary(
+                    self.qfe, include_oom_cb=True, include_vae=True,
+                    create_rc=self.qfe.QF_ERR_AUTH, version_bytes=b"0.0.28",
+                )
+                self.qfe._bind(lib_auth)
+                with (
+                    mock.patch.object(self.qfe, "has_ready_so", return_value=True),
+                    mock.patch.object(self.qfe, "load_lib", return_value=lib_auth),
+                    mock.patch.object(self.qfh3, "_build_python_vae_model", side_effect=AssertionError("must not fall back on auth error")),
+                    mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "auto"}),
+                ):
+                    vae_a = self.qfh3.load_h3_comfy_vae(p_i4, device=torch.device("cuda", 0), dtype="bf16")
+                    m_a = vae_a.first_stage_model
+                    try:
+                        with self.assertRaises(self.qfe._AuthRuntimeError):
+                            m_a._qf.ensure()
+                    finally:
+                        m_a._qf.destroy()
+
+        # 2) Positive: standard video VAE and lightweight fast VAE released 4-bit NVFP4 checkpoint format (weight: U8, weight_scale: U8, weight_scale_2: F32, input_scale: F32)
+        for tag, bpfx in (("36l_nvfp4", "decoder.transformer_blocks."), ("24l_nvfp4", "decoder.blocks.")):
+            with self.subTest(nvfp4_case=tag):
+                p_nv = self._make_unsealed_4bit_h3(
+                    f"h3_{tag}_u8_f32.safetensors",
+                    block_prefix=bpfx,
+                    weight_suffix=".weight",
+                    weight_dtype="U8",
+                    scale_suffix=".weight_scale",
+                    scale_dtype="U8",
+                    scale2_suffix=".weight_scale_2",
+                    scale2_dtype="F32",
+                    include_input_scale=True,
+                    extra_metadata=auth_meta,
+                )
+                spec_nv = self.qfh3.detect_h3_vae_checkpoint(p_nv, validate_scales=True)
+                self.assertTrue(spec_nv.is_4bit)
+                self.assertFalse(spec_nv.is_sealed)
+                fspec_nv = self.qffv.detect_fast_vae_checkpoint(p_nv)
+                self.assertEqual(fspec_nv.family, "h3")
+                self.assertEqual(fspec_nv.quant, "quantfunc_4bit")
+
+        # 3) Negative: unsupported 4-bit scale dtypes (I32, BOOL) must raise ValueError
+        for bad_dt in ("I32", "BOOL"):
+            with self.subTest(bad_scale2_dtype=bad_dt):
+                p_bad = self._make_unsealed_4bit_h3(
+                    f"h3_4b_bad_s2_{bad_dt}.safetensors",
+                    scale2_suffix=".weight_scale_2",
+                    scale2_dtype=bad_dt,
+                )
+                with self.assertRaisesRegex(ValueError, "unsupported dtype"):
+                    self.qfh3.detect_h3_vae_checkpoint(p_bad, validate_scales=True)
+
+        # 4) Mutation: removing "I8" from _FOURBIT_SCALE_SAFETENSORS_DTYPES turns INT4 I8 weight_scale_2 detection RED
+        p_mut = self._make_unsealed_4bit_h3(
+            "h3_4b_mut_i8.safetensors",
+            scale2_suffix=".weight_scale_2",
+            scale2_dtype="I8",
+            include_input_scale=True,
+        )
+        with mock.patch.object(
+            self.qfh3,
+            "_FOURBIT_SCALE_SAFETENSORS_DTYPES",
+            self.qfh3._FOURBIT_SCALE_SAFETENSORS_DTYPES - {"I8"},
+        ):
+            with self.assertRaisesRegex(ValueError, "unsupported dtype"):
+                self.qfh3.detect_h3_vae_checkpoint(p_mut, validate_scales=True)
+
+        # 5) Mutation: clearing is_4bit=False on spec omits shared auth injection (proves is_sealed or is_4bit gate)
+        spec_mut = self.qfh3.detect_h3_vae_checkpoint(p_mut, validate_scales=True)
+        spec_mut.is_4bit = False
+        lib_mut = _MockEngineLibrary(
+            self.qfe, include_oom_cb=True, include_vae=True, version_bytes=b"0.0.28",
+        )
+        self.qfe._bind(lib_mut)
+        with (
+            mock.patch.object(self.qfe, "has_ready_so", return_value=True),
+            mock.patch.object(self.qfe, "load_lib", return_value=lib_mut),
+            mock.patch.object(
+                self.qfe,
+                "_read_auth_config_defaults",
+                return_value=("qf_" + "cd" * 32, "https://api.example.test", str(self.tmp_dir / "lic_cache")),
+            ),
+            mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "native"}),
+        ):
+            m_no4b = self.qfh3._try_load_native_vae_model(
+                spec_mut,
+                torch.device("cuda", 0),
+                torch.bfloat16,
+                dtype="bf16",
+                attention_mode="auto",
+                backend="native",
+                lazy=False,
+            )
+            try:
+                self.assertEqual(len(lib_mut.created_configs), 1)
+                self.assertNotIn("api_key", lib_mut.created_configs[0]["config"])
+            finally:
+                m_no4b._qf.destroy()
 
 
 class TestBannedTermsInNativeVaeDiff(unittest.TestCase):

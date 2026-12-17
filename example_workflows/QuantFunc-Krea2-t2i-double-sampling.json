@@ -107,7 +107,7 @@
       ],
       "title": "Loader 1: fast (first pass)",
       "properties": {
-        "qf_layout": 8,
+        "qf_layout": 9,
         "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncKrea2Loader"
       },
@@ -121,13 +121,12 @@
         false,
         false,
         0.0,
-        "int8convrot",
         "auto"
       ]
     },
     {
       "id": 3,
-      "type": "CLIPLoader",
+      "type": "QuantFuncFastCLIP",
       "pos": [
         0,
         754
@@ -139,36 +138,7 @@
       "flags": {},
       "order": 2,
       "mode": 0,
-      "inputs": [
-        {
-          "localized_name": "clip_name",
-          "name": "clip_name",
-          "type": "COMBO",
-          "widget": {
-            "name": "clip_name"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "type",
-          "name": "type",
-          "type": "COMBO",
-          "widget": {
-            "name": "type"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "device",
-          "name": "device",
-          "shape": 7,
-          "type": "COMBO",
-          "widget": {
-            "name": "device"
-          },
-          "link": null
-        }
-      ],
+      "inputs": [],
       "outputs": [
         {
           "localized_name": "CLIP",
@@ -180,16 +150,20 @@
         }
       ],
       "properties": {
-        "Node name for S&R": "CLIPLoader"
+        "Node name for S&R": "QuantFuncFastCLIP"
       },
       "widgets_values": [
         "qwen3vl_4b_fp8_scaled.safetensors",
         "krea2",
+        "auto",
+        "off",
         "default"
       ],
       "widgets_values_named": {
         "clip_name": "qwen3vl_4b_fp8_scaled.safetensors",
         "type": "krea2",
+        "attention_backend": "auto",
+        "sparse_attn": "off",
         "device": "default"
       }
     },
@@ -588,7 +562,7 @@
       ],
       "title": "Loader 2: quality (second pass)",
       "properties": {
-        "qf_layout": 8,
+        "qf_layout": 9,
         "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncKrea2Loader"
       },
@@ -602,7 +576,6 @@
         true,
         false,
         0.0,
-        "int8convrot",
         "auto"
       ]
     },

@@ -296,7 +296,8 @@ SESSION_OPTIONS_ALLOWLIST = frozenset({
     "hyperflow_endpoint_mode", "vsr_lcsa", "vsr_tile_index",
     "parallel_rank_pin", "refine_step_pct", "refine_algo", "refine_step_anchor",
 })
-VALID_REFINE_ALGOS = frozenset(("int8convrot", "2xq4"))
+DEFAULT_REFINE_ALGO = "int8convrot"
+VALID_REFINE_ALGOS = frozenset((DEFAULT_REFINE_ALGO,))
 VALID_REFINE_STEP_ANCHORS = frozenset(("auto", "first", "last"))
 
 
@@ -6018,6 +6019,28 @@ def _read_json_dict_best_effort(path):
         return {}
 
 
+def _default_cache_dir():
+    """Resolve default QuantFunc cache directory matching C++ TrustedCacheFile and Python SDK."""
+    env_cache = os.environ.get("QF_CACHE_DIR", "").strip()
+    if env_cache:
+        return env_cache
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            return os.path.join(local_app, "quantfunc")
+    else:
+        xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+        if xdg_cache:
+            return os.path.join(xdg_cache, "quantfunc")
+    try:
+        home = os.path.expanduser("~")
+    except Exception:  # noqa: BLE001
+        home = ""
+    if home and home != "~":
+        return os.path.join(home, ".cache", "quantfunc")
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
+
+
 def _read_auth_config_defaults():
     override = os.environ.get(_ENV_KEYFILE_OVERRIDE, "").strip()
     raw_keyfile = override or os.path.join(_engine_bin_dir(), _KEYFILE_BASENAME)
@@ -6034,9 +6057,7 @@ def _read_auth_config_defaults():
     d_url = default_doc.get("server_url", "") if isinstance(default_doc.get("server_url"), str) else ""
     eff_url = env_url or u_url.strip() or d_url.strip() or "https://service.quantfunc.com"
 
-    cache_dir = os.environ.get("QF_CACHE_DIR", "").strip() or os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "cache"
-    )
+    cache_dir = _default_cache_dir()
     try:
         os.makedirs(cache_dir, exist_ok=True)
     except OSError:
@@ -6175,7 +6196,7 @@ def make_create_params(*, weights_path, device_id=0, config_json=None):
     if config_json is not None:
         config_json = validate_create_config(config_json)
     try:
-        cdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
+        cdir = _default_cache_dir()
         os.makedirs(cdir, exist_ok=True)
         env_lp = os.environ.get(_ENV_LICENSE_PATH, "").strip()
         if config_json is None:

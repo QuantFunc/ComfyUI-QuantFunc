@@ -609,9 +609,9 @@ def test_phase2_cfg_parallel_session_dials_and_refine_opts():
     h.set_parallel_config(None)
     assert h._qf_parallel_cfg is None
 
-    # Regression proof: set_refine_options + _effective_refine_opts pass dict to normalize_refine_options
+    # Regression proof: set_refine_options + _effective_refine_opts pass dict to normalize_refine_options and hardcode int8convrot
     h.set_parallel_config({"strategy": "cfg_parallel", "devices": [1, 2]})
-    h.set_refine_options(refine_step_pct=25.0, refine_algo="2xq4", refine_step_anchor="first")
+    h.set_refine_options(refine_step_pct=25.0, refine_step_anchor="first")
     h._qf_rank_pin = 2
     clone = _Harness()
     clone.adopt_session_dials_from(h)
@@ -619,7 +619,7 @@ def test_phase2_cfg_parallel_session_dials_and_refine_opts():
     assert clone._qf_parallel_cfg == {"strategy": "cfg_parallel", "devices": [1, 2]}
     ro = clone.residency_opts()
     assert ro["refine_step_pct"] == 25.0
-    assert ro["refine_algo"] == "2xq4"
+    assert ro["refine_algo"] == "int8convrot"
     assert ro["refine_step_anchor"] == "first"
     assert ro["parallel_rank_pin"] == 2
     assert ro["attention_backend"] == "i4xi8"

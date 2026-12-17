@@ -20,10 +20,10 @@
       "outputs": [],
       "properties": {},
       "widgets_values": [
-        "## QuantFunc FIBO 2.0 Dev (Multi-Reference Edit / 多图参考编辑)\n\n### Usage (English)\n- **QuantFunc FIBO-2.0 Loader** runs the 44-layer FIBO 2.0 Dev transformer (`models/diffusion_models/fibo2_dev_int8_convrot.safetensors`); `CLIPLoader` (`fibo2`, `models/text_encoders/qwen_3_vl_4b_fp8_scaled.safetensors`), **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`, `models/vae/flux2-vae.safetensors`), and `TextEncodeFibo2` stay stock ComfyUI.\n- Wire 2 to 16 reference images (`images.image_1`, `images.image_2`, ...) into `TextEncodeFibo2` and refer to them as `<image_1>`, `<image_2>`, etc. in the edit instruction. Multiple images are each sized to their own trained aspect ratio.\n- Default settings: `50` steps, `CFG 5.0`, `res_multistep` / `simple`, `width=0, height=0` (auto trained size from `<image_1>`).\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`). Switch to `int8` or `fp16` when testing subtle multi-reference composition details.\n- **`quality_enhance`**: ON (default) keeps full rendering quality across edit passes without reloading.\n- **`sparse_attn`**: keep `off` at 1K resolution to protect reference subject fidelity.\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n- **Reference Speedup (`refs_speedup = true`):** Enabled by default on the loader to automatically speed up multi-reference conditioning in exact wiring order. Set `refs_speedup = false` for full reference conditioning, or wire a downstream `QuantFuncConditionSelect` node for custom masks.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc FIBO-2.0 Loader** 运行 FIBO 2.0 Dev 44 层主干（`fibo2_dev_int8_convrot.safetensors` 放入 `models/diffusion_models`）；`CLIPLoader`（类型 `fibo2`，`qwen_3_vl_4b_fp8_scaled.safetensors`）、**QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`，`flux2-vae.safetensors`）与 `TextEncodeFibo2` 保持 ComfyUI 原生节点。\n- 将 2–16 张参考图接入 `TextEncodeFibo2`（`images.image_1`、`images.image_2` 等），并在编辑指令中以 `<image_1>`、`<image_2>` 引用；多张参考图各自按训练尺寸独立编码。\n- 默认参数：`50` 步、`CFG 5.0`、`res_multistep` / `simple`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`）；需要更高多图融合细节可切换 **`int8`** 或 **`fp16`**。\n- **`quality_enhance`**：默认开启（`ON`）以维持完整编辑质量，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。\n- **参考条件加速**（`refs_speedup = true`）：加载器默认开启，按参考图连线顺序自动提速多图参考条件；如需全量参考条件可设为 `false`，或串联 `QuantFuncConditionSelect` 自定义蒙版。"
+        "## QuantFunc FIBO 2.0 Dev (Multi-Reference Edit / 多图参考编辑)\n\n### Usage (English)\n- **QuantFunc FIBO-2.0 Loader** runs the 44-layer FIBO 2.0 Dev transformer (`models/diffusion_models/fibo2_dev_int8_convrot.safetensors`); `QuantFuncFastCLIP` (`fibo2`, `models/text_encoders/qwen_3_vl_4b_fp8_scaled.safetensors`, automatic stock fallback for FP8/BF16) and **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`, `models/vae/flux2-vae.safetensors`) run text/VAE while `TextEncodeFibo2` stays stock ComfyUI.\n- Wire 2 to 16 reference images (`images.image_1`, `images.image_2`, ...) into `TextEncodeFibo2` and refer to them as `<image_1>`, `<image_2>`, etc. in the edit instruction. Multiple images are each sized to their own trained aspect ratio.\n- Default settings: `50` steps, `CFG 5.0`, `res_multistep` / `simple`, `width=0, height=0` (auto trained size from `<image_1>`).\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`). Switch to `int8` or `fp16` when testing subtle multi-reference composition details.\n- **`quality_enhance`**: ON (default) keeps full rendering quality across edit passes without reloading.\n- **`sparse_attn`**: keep `off` at 1K resolution to protect reference subject fidelity.\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n- **Reference Speedup (`refs_speedup = true`):** Enabled by default on the loader to automatically speed up multi-reference conditioning in exact wiring order. Set `refs_speedup = false` for full reference conditioning, or wire a downstream `QuantFuncConditionSelect` node for custom masks.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc FIBO-2.0 Loader** 运行 FIBO 2.0 Dev 44 层主干（`fibo2_dev_int8_convrot.safetensors` 放入 `models/diffusion_models`）；`QuantFuncFastCLIP`（类型 `fibo2`，`qwen_3_vl_4b_fp8_scaled.safetensors`，FP8/BF16 自动透明回退）与 **QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`，`flux2-vae.safetensors`）负责文本与 VAE，`TextEncodeFibo2` 保持 ComfyUI 原生节点。\n- 将 2–16 张参考图接入 `TextEncodeFibo2`（`images.image_1`、`images.image_2` 等），并在编辑指令中以 `<image_1>`、`<image_2>` 引用；多张参考图各自按训练尺寸独立编码。\n- 默认参数：`50` 步、`CFG 5.0`、`res_multistep` / `simple`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`）；需要更高多图融合细节可切换 **`int8`** 或 **`fp16`**。\n- **`quality_enhance`**：默认开启（`ON`）以维持完整编辑质量，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。\n- **参考条件加速**（`refs_speedup = true`）：加载器默认开启，按参考图连线顺序自动提速多图参考条件；如需全量参考条件可设为 `false`，或串联 `QuantFuncConditionSelect` 自定义蒙版。"
       ],
       "widgets_values_named": {
-        "text": "## QuantFunc FIBO 2.0 Dev (Multi-Reference Edit / 多图参考编辑)\n\n### Usage (English)\n- **QuantFunc FIBO-2.0 Loader** runs the 44-layer FIBO 2.0 Dev transformer (`models/diffusion_models/fibo2_dev_int8_convrot.safetensors`); `CLIPLoader` (`fibo2`, `models/text_encoders/qwen_3_vl_4b_fp8_scaled.safetensors`), **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`, `models/vae/flux2-vae.safetensors`), and `TextEncodeFibo2` stay stock ComfyUI.\n- Wire 2 to 16 reference images (`images.image_1`, `images.image_2`, ...) into `TextEncodeFibo2` and refer to them as `<image_1>`, `<image_2>`, etc. in the edit instruction. Multiple images are each sized to their own trained aspect ratio.\n- Default settings: `50` steps, `CFG 5.0`, `res_multistep` / `simple`, `width=0, height=0` (auto trained size from `<image_1>`).\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`). Switch to `int8` or `fp16` when testing subtle multi-reference composition details.\n- **`quality_enhance`**: ON (default) keeps full rendering quality across edit passes without reloading.\n- **`sparse_attn`**: keep `off` at 1K resolution to protect reference subject fidelity.\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n- **Reference Speedup (`refs_speedup = true`):** Enabled by default on the loader to automatically speed up multi-reference conditioning in exact wiring order. Set `refs_speedup = false` for full reference conditioning, or wire a downstream `QuantFuncConditionSelect` node for custom masks.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc FIBO-2.0 Loader** 运行 FIBO 2.0 Dev 44 层主干（`fibo2_dev_int8_convrot.safetensors` 放入 `models/diffusion_models`）；`CLIPLoader`（类型 `fibo2`，`qwen_3_vl_4b_fp8_scaled.safetensors`）、**QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`，`flux2-vae.safetensors`）与 `TextEncodeFibo2` 保持 ComfyUI 原生节点。\n- 将 2–16 张参考图接入 `TextEncodeFibo2`（`images.image_1`、`images.image_2` 等），并在编辑指令中以 `<image_1>`、`<image_2>` 引用；多张参考图各自按训练尺寸独立编码。\n- 默认参数：`50` 步、`CFG 5.0`、`res_multistep` / `simple`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`）；需要更高多图融合细节可切换 **`int8`** 或 **`fp16`**。\n- **`quality_enhance`**：默认开启（`ON`）以维持完整编辑质量，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。\n- **参考条件加速**（`refs_speedup = true`）：加载器默认开启，按参考图连线顺序自动提速多图参考条件；如需全量参考条件可设为 `false`，或串联 `QuantFuncConditionSelect` 自定义蒙版。"
+        "text": "## QuantFunc FIBO 2.0 Dev (Multi-Reference Edit / 多图参考编辑)\n\n### Usage (English)\n- **QuantFunc FIBO-2.0 Loader** runs the 44-layer FIBO 2.0 Dev transformer (`models/diffusion_models/fibo2_dev_int8_convrot.safetensors`); `QuantFuncFastCLIP` (`fibo2`, `models/text_encoders/qwen_3_vl_4b_fp8_scaled.safetensors`, automatic stock fallback for FP8/BF16) and **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`, `models/vae/flux2-vae.safetensors`) run text/VAE while `TextEncodeFibo2` stays stock ComfyUI.\n- Wire 2 to 16 reference images (`images.image_1`, `images.image_2`, ...) into `TextEncodeFibo2` and refer to them as `<image_1>`, `<image_2>`, etc. in the edit instruction. Multiple images are each sized to their own trained aspect ratio.\n- Default settings: `50` steps, `CFG 5.0`, `res_multistep` / `simple`, `width=0, height=0` (auto trained size from `<image_1>`).\n\n### Best Quality Tips (English)\n- **`attention_backend`**: default `auto` (`i4xi8`). Switch to `int8` or `fp16` when testing subtle multi-reference composition details.\n- **`quality_enhance`**: ON (default) keeps full rendering quality across edit passes without reloading.\n- **`sparse_attn`**: keep `off` at 1K resolution to protect reference subject fidelity.\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n- **Reference Speedup (`refs_speedup = true`):** Enabled by default on the loader to automatically speed up multi-reference conditioning in exact wiring order. Set `refs_speedup = false` for full reference conditioning, or wire a downstream `QuantFuncConditionSelect` node for custom masks.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc FIBO-2.0 Loader** 运行 FIBO 2.0 Dev 44 层主干（`fibo2_dev_int8_convrot.safetensors` 放入 `models/diffusion_models`）；`QuantFuncFastCLIP`（类型 `fibo2`，`qwen_3_vl_4b_fp8_scaled.safetensors`，FP8/BF16 自动透明回退）与 **QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`，`flux2-vae.safetensors`）负责文本与 VAE，`TextEncodeFibo2` 保持 ComfyUI 原生节点。\n- 将 2–16 张参考图接入 `TextEncodeFibo2`（`images.image_1`、`images.image_2` 等），并在编辑指令中以 `<image_1>`、`<image_2>` 引用；多张参考图各自按训练尺寸独立编码。\n- 默认参数：`50` 步、`CFG 5.0`、`res_multistep` / `simple`。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：默认 `auto`（`i4xi8`）；需要更高多图融合细节可切换 **`int8`** 或 **`fp16`**。\n- **`quality_enhance`**：默认开启（`ON`）以维持完整编辑质量，切换无需重载模型。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。\n- **参考条件加速**（`refs_speedup = true`）：加载器默认开启，按参考图连线顺序自动提速多图参考条件；如需全量参考条件可设为 `false`，或串联 `QuantFuncConditionSelect` 自定义蒙版。"
       }
     },
     {
@@ -52,7 +52,7 @@
         }
       ],
       "properties": {
-        "qf_layout": 8,
+        "qf_layout": 9,
         "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncFibo2Loader",
         "models": [
@@ -74,13 +74,12 @@
         true,
         false,
         0.0,
-        "int8convrot",
         "auto"
       ]
     },
     {
       "id": 3,
-      "type": "CLIPLoader",
+      "type": "QuantFuncFastCLIP",
       "pos": [
         120,
         340
@@ -104,7 +103,7 @@
         }
       ],
       "properties": {
-        "Node name for S&R": "CLIPLoader",
+        "Node name for S&R": "QuantFuncFastCLIP",
         "models": [
           {
             "name": "qwen_3_vl_4b_fp8_scaled.safetensors",
@@ -116,8 +115,17 @@
       "widgets_values": [
         "qwen_3_vl_4b_fp8_scaled.safetensors",
         "fibo2",
+        "auto",
+        "off",
         "default"
-      ]
+      ],
+      "widgets_values_named": {
+        "clip_name": "qwen_3_vl_4b_fp8_scaled.safetensors",
+        "type": "fibo2",
+        "attention_backend": "auto",
+        "sparse_attn": "off",
+        "device": "default"
+      }
     },
     {
       "id": 4,

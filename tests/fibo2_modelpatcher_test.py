@@ -667,10 +667,10 @@ def test_fibo2_example_workflows_contract():
         loaders = [n for n in nodes if n["type"] == "QuantFuncFibo2Loader"]
         assert len(loaders) == 1
         loader = loaders[0]
-        assert loader["properties"]["qf_layout"] == 8
+        assert loader["properties"]["qf_layout"] == 9
         assert loader["properties"]["qf_sol_version"] == 3
         wv = loader["widgets_values"]
-        assert len(wv) == 12
+        assert len(wv) == 11
         assert wv[1] == "fibo2"
         assert wv[2] == "auto"
         assert wv[3] == "off"
@@ -680,8 +680,7 @@ def test_fibo2_example_workflows_contract():
         assert wv[7] is exp_refs_speedup
         assert wv[8] is False
         assert wv[9] == 0.0
-        assert wv[10] == "int8convrot"
-        assert wv[11] == "auto"
+        assert wv[10] == "auto"
 
         samplers = [n for n in nodes if n["type"] == "KSampler"]
         assert len(samplers) == 1

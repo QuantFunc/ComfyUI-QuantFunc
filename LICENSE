@@ -50,10 +50,9 @@ Network, licensing, and offline policy:
     $2,190/yr; 20 weighted seats, up to 8 GPUs), and Enterprise (Custom)
     plans (1 seat covers up to 2 GPUs; seats consumed = max(1, ceil(gpus/2))),
     with self-service device unbinding via https://www.quantfunc.com/account,
-    ephemeral cloud container leases via QF_LICENSE_MODE=cloud_lease, optional
-    sanitized OS hostname (machine_name, <= 128 bytes) display strictly on
-    network-authenticated flows for device identification, and zero
-    background inference telemetry.
+    ephemeral cloud container leases via QF_LICENSE_MODE=cloud_lease, anonymous
+    GPU-hardware-derived Device ID identification (zero OS hostname collection
+    or transmission), and zero background inference telemetry.
 See docs/NETWORK.md for the full network and offline policy.
 
 You may not reverse-engineer, decompile, disassemble, or redistribute the engine

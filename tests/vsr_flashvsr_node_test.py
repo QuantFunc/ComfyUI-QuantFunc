@@ -98,11 +98,39 @@ def test_u27_u28_legacy_ckpt_pth_security_bridge() -> None:
                 allowed_roots=[models_dir],
             )
 
-            # 4) POSIX symlink rejected by os.lstat
+            # 4) POSIX symlink rejected by os.lstat for legacy .pth/.ckpt checkpoints
             sym = os.path.join(models_dir, "link.pth")
             os.symlink(prompt_pth, sym)
             msg_sym = _assert_raises(ValueError, qf_vsr_common.ensure_safetensors_artifact, sym, allowed_roots=[models_dir])
             assert "symlink" in msg_sym.lower() or "reparse" in msg_sym.lower()
+
+            # 4b) HF Hub .safetensors symlink -> extensionless blob (outside or inside root) succeeds when header-valid,
+            # while non-safetensors or dangling .safetensors symlinks fail closed
+            hf_blobs = os.path.join(tmp, "hf_hub", "blobs")
+            os.makedirs(hf_blobs)
+            ext_blob = os.path.join(hf_blobs, "a1b2c3d4" * 8)
+            _write_safetensors_dict(ext_blob, {"w": ("BF16", [2, 2], b"\x00" * 8)})
+            st_ext_sym = os.path.join(models_dir, "hub_model.safetensors")
+            os.symlink(ext_blob, st_ext_sym)
+            resolved_ext = qf_vsr_common.ensure_safetensors_artifact(st_ext_sym, allowed_roots=[models_dir])
+            assert resolved_ext == os.path.realpath(ext_blob)
+
+            in_blob = os.path.join(models_dir, "f0e1d2c3" * 8)
+            _write_safetensors_dict(in_blob, {"w": ("BF16", [2, 2], b"\x00" * 8)})
+            st_in_sym = os.path.join(models_dir, "in_root_blob.safetensors")
+            os.symlink(in_blob, st_in_sym)
+            assert qf_vsr_common.ensure_safetensors_artifact(st_in_sym, allowed_roots=[models_dir]) == os.path.realpath(in_blob)
+
+            non_st = os.path.join(hf_blobs, "not_safetensors_blob")
+            with open(non_st, "wb") as nf:
+                nf.write(b"plain text file not a safetensors header")
+            bad_st_sym = os.path.join(models_dir, "spoofed.safetensors")
+            os.symlink(non_st, bad_st_sym)
+            _assert_raises(ValueError, qf_vsr_common.ensure_safetensors_artifact, bad_st_sym, allowed_roots=[models_dir])
+
+            dangling_st = os.path.join(models_dir, "dangling.safetensors")
+            os.symlink(os.path.join(hf_blobs, "missing_blob"), dangling_st)
+            _assert_raises(ValueError, qf_vsr_common.ensure_safetensors_artifact, dangling_st, allowed_roots=[models_dir])
 
             # 5) Windows FILE_ATTRIBUTE_REPARSE_POINT (0x0400) rejected
             orig_lstat = os.lstat

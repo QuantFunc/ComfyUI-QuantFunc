@@ -1446,6 +1446,100 @@ class AuthGuidancePython(unittest.TestCase):
                         self.assertIn("failed: device launch failed", str(ctx.exception))
                         self.assertEqual(emitted, [])
 
+    def test_make_create_params_honors_qf_cache_dir_env(self):
+        qfe = _load_plugin_mod("qf_engine", "qf_engine.py")
+        plugin_fallback = os.path.join(os.path.dirname(os.path.abspath(qfe.__file__)), "cache")
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(qfe, "_refuse_second_arch", return_value=None),
+        ):
+            custom_cache = os.path.join(tmp, "custom_cache")
+            explicit_cache = os.path.join(tmp, "explicit_cache")
+            xdg_root = os.path.join(tmp, "xdg_cache")
+            local_app = os.path.join(tmp, "local_app")
+            fake_home = os.path.join(tmp, "fake_home")
+
+            # 1) Explicit QF_CACHE_DIR wins across _default_cache_dir / _read_auth_config_defaults / make_create_params
+            with mock.patch.dict(os.environ, {"QF_CACHE_DIR": f"  {custom_cache}  "}, clear=False):
+                self.assertEqual(qfe._default_cache_dir(), custom_cache)
+                _k, _u, auth_cache = qfe._read_auth_config_defaults()
+                p_none = qfe.make_create_params(weights_path="/tmp/m.safetensors")
+                p_dict = qfe.make_create_params(
+                    weights_path="/tmp/m.safetensors", config_json={"offload_mode": "auto"}
+                )
+                p_explicit = qfe.make_create_params(
+                    weights_path="/tmp/m.safetensors", config_json={"cache_dir": explicit_cache}
+                )
+            cfg_none = json.loads(p_none.config_json.decode("utf-8"))
+            cfg_dict = json.loads(p_dict.config_json.decode("utf-8"))
+            cfg_explicit = json.loads(p_explicit.config_json.decode("utf-8"))
+            self.assertEqual(auth_cache, custom_cache)
+            self.assertEqual(cfg_none["cache_dir"], custom_cache)
+            self.assertEqual(cfg_dict["cache_dir"], custom_cache)
+            self.assertEqual(cfg_explicit["cache_dir"], explicit_cache)
+            self.assertTrue(os.path.isdir(custom_cache))
+
+            # 2) POSIX XDG_CACHE_HOME when QF_CACHE_DIR is unset
+            exp_xdg = os.path.join(xdg_root, "quantfunc")
+            with (
+                mock.patch.object(qfe.os, "name", "posix"),
+                mock.patch.dict(os.environ, {"QF_CACHE_DIR": "", "XDG_CACHE_HOME": xdg_root}, clear=False),
+            ):
+                os.environ.pop("QF_CACHE_DIR", None)
+                self.assertEqual(qfe._default_cache_dir(), exp_xdg)
+                _k2, _u2, auth_xdg = qfe._read_auth_config_defaults()
+                p_xdg = qfe.make_create_params(weights_path="/tmp/m.safetensors")
+            self.assertEqual(auth_xdg, exp_xdg)
+            self.assertEqual(json.loads(p_xdg.config_json.decode("utf-8"))["cache_dir"], exp_xdg)
+
+            # 3) POSIX ~/.cache/quantfunc when QF_CACHE_DIR and XDG_CACHE_HOME are unset
+            exp_home = os.path.join(fake_home, ".cache", "quantfunc")
+            with (
+                mock.patch.object(qfe.os, "name", "posix"),
+                mock.patch.object(qfe.os.path, "expanduser", return_value=fake_home),
+                mock.patch.dict(os.environ, {"QF_CACHE_DIR": "", "XDG_CACHE_HOME": ""}, clear=False),
+            ):
+                os.environ.pop("QF_CACHE_DIR", None)
+                os.environ.pop("XDG_CACHE_HOME", None)
+                self.assertEqual(qfe._default_cache_dir(), exp_home)
+                _k3, _u3, auth_home = qfe._read_auth_config_defaults()
+                p_home = qfe.make_create_params(weights_path="/tmp/m.safetensors")
+            self.assertEqual(auth_home, exp_home)
+            self.assertEqual(json.loads(p_home.config_json.decode("utf-8"))["cache_dir"], exp_home)
+
+            # 4) Windows LOCALAPPDATA/quantfunc (and fallback to ~/.cache/quantfunc when LOCALAPPDATA is unset)
+            exp_win = os.path.join(local_app, "quantfunc")
+            with (
+                mock.patch.object(qfe.os, "name", "nt"),
+                mock.patch.object(qfe.os.path, "expanduser", return_value=fake_home),
+                mock.patch.dict(os.environ, {"QF_CACHE_DIR": "", "LOCALAPPDATA": local_app}, clear=False),
+            ):
+                os.environ.pop("QF_CACHE_DIR", None)
+                self.assertEqual(qfe._default_cache_dir(), exp_win)
+                _k4, _u4, auth_win = qfe._read_auth_config_defaults()
+                p_win = qfe.make_create_params(weights_path="/tmp/m.safetensors")
+            self.assertEqual(auth_win, exp_win)
+            self.assertEqual(json.loads(p_win.config_json.decode("utf-8"))["cache_dir"], exp_win)
+
+            with (
+                mock.patch.object(qfe.os, "name", "nt"),
+                mock.patch.object(qfe.os.path, "expanduser", return_value=fake_home),
+                mock.patch.dict(os.environ, {"QF_CACHE_DIR": "", "LOCALAPPDATA": ""}, clear=False),
+            ):
+                os.environ.pop("QF_CACHE_DIR", None)
+                os.environ.pop("LOCALAPPDATA", None)
+                self.assertEqual(qfe._default_cache_dir(), exp_home)
+
+            # 5) Last-resort fallback to <plugin_dir>/cache only when home/env resolution fails
+            with (
+                mock.patch.object(qfe.os, "name", "posix"),
+                mock.patch.object(qfe.os.path, "expanduser", return_value="~"),
+                mock.patch.dict(os.environ, {"QF_CACHE_DIR": "", "XDG_CACHE_HOME": ""}, clear=False),
+            ):
+                os.environ.pop("QF_CACHE_DIR", None)
+                os.environ.pop("XDG_CACHE_HOME", None)
+                self.assertEqual(qfe._default_cache_dir(), plugin_fallback)
+
 
 class Reference(unittest.TestCase):
     def test_a_reference_holds_no_key_material(self):
@@ -3127,7 +3221,12 @@ for (const ext of app.extensions) {
 }
 await tick();
 
-const out = { all7: [], zhTitles: {}, zhQuotas: {}, urlTests: {}, xssAndDedup: {}, saveTests: {}, metaKeys: Object.keys(guidanceMod.CODE_META || {}) };
+const out = { all7: [], zhTitles: {}, zhQuotas: {}, urlTests: {}, xssAndDedup: {}, domChecks: {}, deviceIdTests: {} };
+const warns = [];
+const origWarn = console.warn;
+console.warn = (...args) => { warns.push(args.map((a) => String(a)).join(" ")); };
+const clearWarns = () => { warns.length = 0; };
+
 const codes7 = [
   "TRIAL_EXPIRED_SUBSCRIBE_REQUIRED",
   "API_KEY_REQUIRED",
@@ -3145,71 +3244,46 @@ const codes7 = [
 
 for (const code of codes7) {
   guidanceMod.closeActiveModal(true);
+  clearWarns();
   navigator.language = "en-US";
   navigator.languages = ["en-US"];
-  api.emit("quantfunc.auth_guidance", {
+  const payload = {
     error_code: code,
     user_message: "Detail for " + code,
     slots_used: code === "MACHINE_LIMIT_REACHED" ? 2 : undefined,
     slots_limit: code === "MACHINE_LIMIT_REACHED" ? 2 : undefined,
-  });
-  const m = document.querySelector('[data-qf-role="auth-guidance-modal"]');
-  const inp = m.querySelector('[data-qf-role="api-key-input"]');
-  const quota = m.querySelector('[data-qf-role="quota"]');
+  };
+  api.emit("quantfunc.auth_guidance", payload);
+  const enNotice = guidanceMod.buildGuidanceNotice({ ...payload, lang: "en" });
+  const zhNotice = guidanceMod.buildGuidanceNotice({ ...payload, lang: "zh" });
   out.all7.push({
     code,
-    hasModal: Boolean(m),
-    hasInput: Boolean(inp),
-    inputType: inp ? inp.type : null,
-    quotaText: quota ? quota.textContent : "",
-    titleEn: m.querySelector('[data-qf-role="title"]').textContent,
-    summaryEn: m.querySelector('[data-qf-role="summary"]').textContent,
+    modals: document.querySelectorAll('[data-qf-role="auth-guidance-modal"]').length,
+    bodyChildren: document.body.children.length,
+    warnCount: warns.length,
+    warnText: warns[0] ?? "",
+    requiresApiKey: Boolean(enNotice?.requires_api_key),
+    quotaText: enNotice?.quotaText ?? "",
+    titleEn: enNotice?.title ?? "",
+    summaryEn: enNotice?.summary ?? "",
   });
-  m.querySelector('[data-qf-role="lang-toggle"]').dispatchEvent({ type: "click" });
-  out.zhTitles[code] = m.querySelector('[data-qf-role="title"]').textContent;
-  out.zhQuotas[code] = quota ? quota.textContent : "";
+  guidanceMod.closeActiveModal(true);
+  clearWarns();
+  navigator.language = "zh-CN";
+  navigator.languages = ["zh-CN"];
+  api.emit("quantfunc.auth_guidance", payload);
+  out.zhTitles[code] = zhNotice?.title ?? "";
+  out.zhQuotas[code] = zhNotice?.quotaText ?? "";
+  out.zhWarns ??= {};
+  out.zhWarns[code] = warns[0] ?? "";
   guidanceMod.closeActiveModal(true);
 }
 
-// C06: saved:false / HTTP 500 vs saved:true
-api.emit("quantfunc.auth_guidance", { error_code: "API_KEY_REQUIRED" });
-const modalSave = document.querySelector('[data-qf-role="auth-guidance-modal"]');
-const keyInp = modalSave.querySelector('[data-qf-role="api-key-input"]');
-const saveBtn = modalSave.querySelector('[data-qf-role="api-key-save"]');
-const statusEl = modalSave.querySelector('[data-qf-role="api-key-status"]');
-keyInp.value = CFG.KEY;
-
-api.postMode = "unsaved";
-saveBtn.dispatchEvent({ type: "click" });
-await tick(); await tick();
-out.saveTests.afterUnsaved = {
-  modals: document.querySelectorAll('[data-qf-role="auth-guidance-modal"]').length,
-  updatedCount: updatedEvents.length,
-  statusHasText: statusEl.textContent.length > 0,
-  statusLeaksKey: statusEl.textContent.includes(CFG.KEY),
-};
-
-api.postMode = "http500";
-saveBtn.dispatchEvent({ type: "click" });
-await tick(); await tick();
-out.saveTests.afterHttp500 = {
-  modals: document.querySelectorAll('[data-qf-role="auth-guidance-modal"]').length,
-  updatedCount: updatedEvents.length,
-};
-
-api.postMode = "saved";
-api.shown = CFG.SHORT;
-saveBtn.dispatchEvent({ type: "click" });
-await tick(); await tick();
-out.saveTests.afterSaved = {
-  modals: document.querySelectorAll('[data-qf-role="auth-guidance-modal"]').length,
-  inputCleared: keyInp.value === "",
-  updatedEvents: updatedEvents.slice(),
-  rowValue: liveNode.widgets[0].value,
-};
-
-// C07: URL charset filter, XSS textContent, execution_error redaction, 1500ms dedup, anti-stack, Escape
+// C07: URL charset filter, XSS plain-text console redaction, 1500ms dedup, zero DOM popup
 guidanceMod.closeActiveModal(true);
+clearWarns();
+navigator.language = "en-US";
+navigator.languages = ["en-US"];
 const badUrls = [
   "https://www.quantfunc.com/%5Bbad",
   "https://www.quantfunc.com/%2E%2E/bad",
@@ -3227,85 +3301,74 @@ out.urlTests.allowed = [
 api.emit("execution_error", {
   exception_message: "Wrapped failure\n[QF_GUIDANCE:SUBSCRIPTION_REQUIRED] spoof (pricing: https://www.quantfunc.com/#pricing | account: https://www.quantfunc.com/account)",
 });
+out.xssAndDedup.afterSpoofWarns = warns.length;
 out.xssAndDedup.afterSpoofModals = document.querySelectorAll('[data-qf-role="auth-guidance-modal"]').length;
 
 const errMsg = `[QF_GUIDANCE:INVALID_API_KEY] <script>alert(1)</script> bad key ${CFG.KEY} (pricing: https://www.quantfunc.com/%5B | account: javascript:alert(1))`;
 api.emit("execution_error", { exception_message: errMsg });
 api.emit("execution_error", { exception_message: errMsg });
 api.emit("execution_error", { exception_message: errMsg });
-const mXss = document.querySelector('[data-qf-role="auth-guidance-modal"]');
+out.xssAndDedup.after3BurstWarns = warns.length;
 out.xssAndDedup.after3BurstModals = document.querySelectorAll('[data-qf-role="auth-guidance-modal"]').length;
-out.xssAndDedup.fullText = mXss.collectText();
-out.xssAndDedup.upgradeHref = mXss.querySelector('[data-qf-role="upgrade-link"]').href;
-out.xssAndDedup.accountHref = mXss.querySelector('[data-qf-role="account-link"]').href;
+out.xssAndDedup.fullText = warns[0] ?? "";
+const parsedErr = guidanceMod.parseAuthGuidance(errMsg);
+out.xssAndDedup.upgradeHref = parsedErr?.upgrade_url ?? "";
+out.xssAndDedup.accountHref = parsedErr?.account_url ?? "";
 
 api.emit("quantfunc.auth_guidance", { error_code: "SUBSCRIPTION_PAST_DUE" });
+out.xssAndDedup.afterSwitchCodeWarns = warns.length;
 out.xssAndDedup.afterSwitchCodeModals = document.querySelectorAll('[data-qf-role="auth-guidance-modal"]').length;
 
-fireKeydown("Escape");
-out.xssAndDedup.afterEscapeModals = document.querySelectorAll('[data-qf-role="auth-guidance-modal"]').length;
-
-// C09: Anonymous Device ID display, copy, async GET fallback, and hostname rejection
+// C09: Anonymous Device ID console display, async GET fallback, and hostname rejection
 const devG1 = "3a0e1295-7e34-5cb3-b44a-2f1e391e5be1";
 const devG2 = "9a6c01e9-a43f-5a24-b81c-f83e09777484";
-let copiedText = "";
-globalThis.navigator.clipboard = { async writeText(v) { copiedText = v; } };
 guidanceMod.closeActiveModal(true);
+clearWarns();
 navigator.language = "en-US";
 navigator.languages = ["en-US"];
 api.deviceId = "";
 api.emit("quantfunc.auth_guidance", { error_code: "MACHINE_LIMIT_REACHED", device_id: devG1.toUpperCase() });
-const mDev = document.querySelector('[data-qf-role="auth-guidance-modal"]');
-const devLabelEn = mDev.querySelector('[data-qf-role="device-id-label"]').textContent;
-const devCodeDirect = mDev.querySelector('[data-qf-role="device-id"]').textContent;
-mDev.querySelector('[data-qf-role="device-id-copy"]').dispatchEvent({ type: "click" });
-await tick();
-const copyBtnAfterEn = mDev.querySelector('[data-qf-role="device-id-copy"]').textContent;
-mDev.querySelector('[data-qf-role="lang-toggle"]').dispatchEvent({ type: "click" });
-const devLabelZh = mDev.querySelector('[data-qf-role="device-id-label"]').textContent;
-const copyBtnAfterZh = mDev.querySelector('[data-qf-role="device-id-copy"]').textContent;
+const devWarnEn = warns[0] ?? "";
+
+guidanceMod.closeActiveModal(true);
+clearWarns();
+navigator.language = "zh-CN";
+navigator.languages = ["zh-CN"];
+api.emit("quantfunc.auth_guidance", { error_code: "MACHINE_LIMIT_REACHED", device_id: devG1.toUpperCase() });
+const devWarnZh = warns[0] ?? "";
 
 // Async fallback from GET /quantfunc/api_key when event omits device_id
 guidanceMod.closeActiveModal(true);
+clearWarns();
+navigator.language = "en-US";
+navigator.languages = ["en-US"];
 api.deviceId = devG2;
 api.emit("quantfunc.auth_guidance", { error_code: "TRIAL_EXPIRED_SUBSCRIBE_REQUIRED" });
 await tick(); await tick();
-const mDevFetch = document.querySelector('[data-qf-role="auth-guidance-modal"]');
-const devCodeFetched = mDevFetch.querySelector('[data-qf-role="device-id"]').textContent;
-
-// Clipboard missing (e.g. plain HTTP LAN) must NOT falsely flip button to "Copied"
-guidanceMod.closeActiveModal(true);
-globalThis.navigator.clipboard = undefined;
-api.deviceId = "";
-api.emit("quantfunc.auth_guidance", { error_code: "MACHINE_LIMIT_REACHED", device_id: devG1 });
-const mNoClip = document.querySelector('[data-qf-role="auth-guidance-modal"]');
-mNoClip.querySelector('[data-qf-role="device-id-copy"]').dispatchEvent({ type: "click" });
-await tick();
-const copyBtnNoClip = mNoClip.querySelector('[data-qf-role="device-id-copy"]').textContent;
+const devWarnsFetched = warns.slice();
 
 // Reject OS hostname / XSS in device_id
 guidanceMod.closeActiveModal(true);
+clearWarns();
 api.deviceId = "DESKTOP-ALICE";
 api.emit("quantfunc.auth_guidance", { error_code: "SUBSCRIPTION_REQUIRED", device_id: "DESKTOP-ALICE" });
 await tick(); await tick();
-const mDevBad = document.querySelector('[data-qf-role="auth-guidance-modal"]');
-const devCodeBad = mDevBad.querySelector('[data-qf-role="device-id"]').textContent;
-const devRowBadStyle = mDevBad.querySelector('[data-qf-role="device-id-row"]').getAttribute("style") ?? "";
+const devWarnsBad = warns.slice();
+
+out.domChecks = {
+  bodyChildrenTotal: document.body.children.length,
+  keydownListeners: (docListeners.keydown ?? []).length,
+};
 out.deviceIdTests = {
-  devLabelEn,
-  devLabelZh,
-  devCodeDirect,
-  copiedText,
-  copyBtnAfterEn,
-  copyBtnAfterZh,
-  copyBtnNoClip,
-  devCodeFetched,
-  devCodeBad,
-  devRowBadHidden: devRowBadStyle.includes("display:none"),
+  devWarnEn,
+  devWarnZh,
+  devWarnsFetched,
+  devWarnsBad,
   sanitizedBad: guidanceMod.sanitizeDeviceId("DESKTOP-ALICE"),
   sanitizedGood: guidanceMod.sanitizeDeviceId(devG1.toUpperCase()),
 };
 guidanceMod.closeActiveModal(true);
+console.warn = origWarn;
 
 console.log(JSON.stringify(out));
 """
@@ -3359,12 +3422,15 @@ class AuthGuidanceJs(unittest.TestCase):
         if self.out is None:
             skip(self, "node is not installed")
 
-    def test_zero_inner_html_sink_in_source(self):
+    def test_zero_inner_html_sink_and_zero_modal_popup_in_source(self):
         self.assertNotIn("innerHTML", self.js_src)
         self.assertNotIn("outerHTML", self.js_src)
         self.assertNotIn("insertAdjacentHTML", self.js_src)
+        self.assertNotIn("auth-guidance-modal", self.js_src)
+        self.assertNotIn("createElement", self.js_src)
+        self.assertNotIn("appendChild", self.js_src)
 
-    def test_c05_all_7_codes_unknown_and_bilingual(self):
+    def test_c05_all_7_codes_unknown_and_bilingual_console_only(self):
         by_code = {row["code"]: row for row in self.out["all7"]}
         expected_known = {
             "TRIAL_EXPIRED_SUBSCRIBE_REQUIRED",
@@ -3387,9 +3453,11 @@ class AuthGuidanceJs(unittest.TestCase):
         self.assertNotIn("设备名额", self.js_src)
         self.assertNotIn("已绑定设备", self.js_src)
         for code in ("TRIAL_EXPIRED_SUBSCRIBE_REQUIRED", "API_KEY_REQUIRED", "INVALID_API_KEY"):
-            self.assertTrue(by_code[code]["hasModal"], code)
-            self.assertTrue(by_code[code]["hasInput"], code)
-            self.assertEqual(by_code[code]["inputType"], "password", code)
+            self.assertEqual(by_code[code]["modals"], 0, code)
+            self.assertEqual(by_code[code]["bodyChildren"], 0, code)
+            self.assertEqual(by_code[code]["warnCount"], 1, code)
+            self.assertTrue(by_code[code]["requiresApiKey"], code)
+            self.assertIn(f"[QuantFunc] {by_code[code]['titleEn']} ({code})", by_code[code]["warnText"])
         for code in (
             "SUBSCRIPTION_REQUIRED",
             "SUBSCRIPTION_PAST_DUE",
@@ -3401,11 +3469,16 @@ class AuthGuidanceJs(unittest.TestCase):
             "K_SM120_USE_NVFP4",
             "FUTURE_UNKNOWN_V9",
         ):
-            self.assertTrue(by_code[code]["hasModal"], code)
-            self.assertFalse(by_code[code]["hasInput"], code)
+            self.assertEqual(by_code[code]["modals"], 0, code)
+            self.assertEqual(by_code[code]["bodyChildren"], 0, code)
+            self.assertEqual(by_code[code]["warnCount"], 1, code)
+            self.assertFalse(by_code[code]["requiresApiKey"], code)
             self.assertTrue(self.out["zhTitles"].get(code), code)
+            self.assertIn(self.out["zhTitles"][code], self.out["zhWarns"][code])
         self.assertEqual(by_code["MACHINE_LIMIT_REACHED"]["quotaText"], "Seats used: 2/2")
         self.assertEqual(self.out["zhQuotas"]["MACHINE_LIMIT_REACHED"], "当前已用授权席位：2/2 席")
+        self.assertIn("Seats used: 2/2", by_code["MACHINE_LIMIT_REACHED"]["warnText"])
+        self.assertIn("当前已用授权席位：2/2 席", self.out["zhWarns"]["MACHINE_LIMIT_REACHED"])
         self.assertIn("NVFP4", by_code["K_SM120_USE_NVFP4"]["titleEn"])
         self.assertIn("nvfp4.safetensors", by_code["K_SM120_USE_NVFP4"]["summaryEn"].lower())
         self.assertIn("NVFP4", self.out["zhTitles"]["K_SM120_USE_NVFP4"])
@@ -3413,30 +3486,54 @@ class AuthGuidanceJs(unittest.TestCase):
         self.assertEqual(self.out["zhTitles"]["FUTURE_UNKNOWN_V9"], "QuantFunc \u6388\u6743\u63d0\u793a")
         self.assertEqual(self.out["zhTitles"]["TRIAL_EXPIRED_SUBSCRIBE_REQUIRED"], "QuantFunc 7 \u5929\u514d\u8d39\u8bd5\u7528\u5df2\u7ed3\u675f")
 
-    def test_c06_save_key_requires_ok_and_saved_true(self):
-        st = self.out["saveTests"]
-        self.assertEqual(st["afterUnsaved"], {
-            "modals": 1,
-            "updatedCount": 0,
-            "statusHasText": True,
-            "statusLeaksKey": False,
-        })
-        self.assertEqual(st["afterHttp500"], {"modals": 1, "updatedCount": 0})
-        self.assertEqual(st["afterSaved"], {
-            "modals": 0,
-            "inputCleared": True,
-            "updatedEvents": [{"shown": SHORT}],
-            "rowValue": SHORT,
-        })
+    def test_c06_server_console_warning_is_emitted_and_redacted(self):
+        records = []
+        handler = logging.Handler(logging.WARNING)
+        handler.emit = lambda rec: records.append(rec.getMessage())
+        logger = pak._get_logger()
+        self.assertTrue(
+            any(type(f).__name__ == "_ConsoleSafe" for f in logger.filters),
+            "qf_api_key logger must carry _ConsoleSafe filter",
+        )
+        logger.addHandler(handler)
+        prev_level = logger.level
+        prev_propagate = logger.propagate
+        logger.setLevel(logging.WARNING)
+        logger.propagate = False
+        try:
+            dev_id = "3a0e1295-7e34-5cb3-b44a-2f1e391e5be1"
+            msg = pak.format_license_auth_error(
+                f"[QF_GUIDANCE:TRIAL_EXPIRED_SUBSCRIBE_REQUIRED] trial ended for {KEY} "
+                "(pricing: https://www.quantfunc.com/#pricing | account: https://www.quantfunc.com/account)",
+                emit_event=False,
+                device_id=dev_id,
+            )
+        finally:
+            logger.removeHandler(handler)
+            logger.setLevel(prev_level)
+            logger.propagate = prev_propagate
+        self.assertIn("https://www.quantfunc.com/#pricing", msg)
+        self.assertNotIn(KEY, msg)
+        self.assertTrue(records, "format_license_auth_error must emit a server console warning")
+        joined = "\n".join(records)
+        self.assertIn("[QuantFunc]", joined)
+        self.assertIn("https://www.quantfunc.com/#pricing", joined)
+        self.assertIn(dev_id, joined)
+        self.assertIn("qf_***", joined)
+        self.assertNotIn(KEY, joined)
 
-    def test_c07_url_charset_xss_redaction_dedup_and_escape(self):
+    def test_c07_url_charset_xss_redaction_dedup_and_zero_dom_popup(self):
         self.assertEqual(self.out["urlTests"]["rejected"], [False] * 6)
         self.assertEqual(self.out["urlTests"]["allowed"], [True, True])
         xd = self.out["xssAndDedup"]
+        self.assertEqual(xd["afterSpoofWarns"], 0)
         self.assertEqual(xd["afterSpoofModals"], 0)
-        self.assertEqual(xd["after3BurstModals"], 1)
-        self.assertEqual(xd["afterSwitchCodeModals"], 1)
-        self.assertEqual(xd["afterEscapeModals"], 0)
+        self.assertEqual(xd["after3BurstWarns"], 1)
+        self.assertEqual(xd["after3BurstModals"], 0)
+        self.assertEqual(xd["afterSwitchCodeWarns"], 2)
+        self.assertEqual(xd["afterSwitchCodeModals"], 0)
+        self.assertEqual(self.out["domChecks"]["bodyChildrenTotal"], 0)
+        self.assertEqual(self.out["domChecks"]["keydownListeners"], 0)
         self.assertEqual(xd["upgradeHref"], "https://www.quantfunc.com/#pricing")
         self.assertEqual(xd["accountHref"], "https://www.quantfunc.com/account")
         self.assertNotIn(KEY, xd["fullText"])
@@ -3445,16 +3542,16 @@ class AuthGuidanceJs(unittest.TestCase):
 
     def test_c09_device_id_display_fallback_and_hostname_rejection(self):
         dt = self.out["deviceIdTests"]
-        self.assertEqual(dt["devCodeDirect"], "3a0e1295-7e34-5cb3-b44a-2f1e391e5be1")
-        self.assertEqual(dt["copiedText"], "3a0e1295-7e34-5cb3-b44a-2f1e391e5be1")
-        self.assertEqual(dt["devLabelEn"], "Device ID:")
-        self.assertEqual(dt["devLabelZh"], "本机设备 ID：")
-        self.assertEqual(dt["copyBtnAfterEn"], "Copied")
-        self.assertEqual(dt["copyBtnAfterZh"], "已复制")
-        self.assertEqual(dt["copyBtnNoClip"], "Copy")
-        self.assertEqual(dt["devCodeFetched"], "9a6c01e9-a43f-5a24-b81c-f83e09777484")
-        self.assertEqual(dt["devCodeBad"], "")
-        self.assertTrue(dt["devRowBadHidden"])
+        self.assertIn("Device ID: 3a0e1295-7e34-5cb3-b44a-2f1e391e5be1", dt["devWarnEn"])
+        self.assertIn("本机设备 ID： 3a0e1295-7e34-5cb3-b44a-2f1e391e5be1", dt["devWarnZh"])
+        self.assertTrue(
+            any("9a6c01e9-a43f-5a24-b81c-f83e09777484" in line for line in dt["devWarnsFetched"]),
+            dt["devWarnsFetched"],
+        )
+        self.assertFalse(
+            any("DESKTOP-ALICE" in line or "desktop-alice" in line for line in dt["devWarnsBad"]),
+            dt["devWarnsBad"],
+        )
         self.assertEqual(dt["sanitizedBad"], "")
         self.assertEqual(dt["sanitizedGood"], "3a0e1295-7e34-5cb3-b44a-2f1e391e5be1")
 
@@ -4026,14 +4123,14 @@ class ClientAuthMutations(unittest.TestCase):
         finally:
             sys.modules.pop("public_opsec_under_mc3", None)
 
-        # 2. Executable JS XSS/URL, saved===true gate, and window guard mutations under Node
+        # 2. Executable JS URL scheme guard, redaction, and window guard mutations under Node
         node = shutil.which("node")
         if node is None:
             return
         guidance_src = (PLUGIN / "web" / "quantfunc_auth_guidance.js").read_text(encoding="utf-8")
         self.assertIn('if (!url.startsWith("https://")) {', guidance_src)
         self.assertIn('const rest = url.slice("https://".length);', guidance_src)
-        self.assertIn("res.ok && answer?.saved === true", guidance_src)
+        self.assertIn('.replace(API_KEY_ANY_RE, "qf_***")', guidance_src)
         mut_guid_src = guidance_src.replace(
             'if (!url.startsWith("https://")) {\n    return false;\n  }',
             "// mutated: scheme guard disabled",
@@ -4042,7 +4139,11 @@ class ClientAuthMutations(unittest.TestCase):
             'const rest = url.slice("https://".length);',
             'const rest = url.replace(/^https?:\\/\\//, "");',
             1,
-        ).replace("res.ok && answer?.saved === true", "res.ok", 1)
+        ).replace(
+            '.replace(API_KEY_ANY_RE, "qf_***")',
+            "// mutated: api key redaction disabled",
+            1,
+        )
         self.assertNotIn("innerHTML", guidance_src)
         self.assertIn("innerHTML", mut_guid_src + "\n// innerHTML sink canary\n")
 
@@ -4074,21 +4175,18 @@ class ClientAuthMutations(unittest.TestCase):
             dom_driver = prelude + (
                 "const g = await import('./extensions/ComfyUI-QuantFunc/quantfunc_auth_guidance.js');\n"
                 "const httpAllowed = g.isAllowedGuidanceUrl('http://www.quantfunc.com/account');\n"
-                "g.handleAuthGuidancePayload({ error_code: 'API_KEY_REQUIRED' });\n"
-                "document.querySelector('[data-qf-role=\"api-key-input\"]').value = CFG.KEY;\n"
-                "document.querySelector('[data-qf-role=\"api-key-save\"]').dispatchEvent({ type: 'click' });\n"
-                "await tick(); await tick();\n"
-                "const unsavedClosed = document.querySelectorAll('[data-qf-role=\"auth-guidance-modal\"]').length === 0;\n"
-                "const unsavedBroadcast = updatedEvents.length;\n"
-                "console.log(JSON.stringify({ httpAllowed, unsavedClosed, unsavedBroadcast }));\n"
+                "const leakedText = g.formatConsoleGuidance({ error_code: 'API_KEY_REQUIRED', user_message: 'bad ' + CFG.KEY });\n"
+                "const keyLeaked = leakedText.includes(CFG.KEY);\n"
+                "const modalsCreated = document.body.children.length;\n"
+                "console.log(JSON.stringify({ httpAllowed, keyLeaked, modalsCreated }));\n"
             )
             (Path(d) / "mut_dom_driver.mjs").write_text(dom_driver, encoding="utf-8")
             r_dom = subprocess.run([node, "mut_dom_driver.mjs"], cwd=d, capture_output=True, encoding="utf-8", timeout=30)
             self.assertEqual(r_dom.returncode, 0, r_dom.stderr)
             res_dom = json.loads(r_dom.stdout.strip().splitlines()[-1])
             self.assertTrue(res_dom["httpAllowed"], "M-C3 caught: scheme downgrade allowed")
-            self.assertTrue(res_dom["unsavedClosed"], "M-C3 caught: saved:false wrongly closed modal")
-            self.assertEqual(res_dom["unsavedBroadcast"], 1, "M-C3 caught: saved:false wrongly broadcast update")
+            self.assertTrue(res_dom["keyLeaked"], "M-C3 caught: api key redaction disabled")
+            self.assertEqual(res_dom["modalsCreated"], 0)
 
             win_driver = (
                 "let winErr = '';\n"

@@ -1627,6 +1627,10 @@ class TestH3LatentUpscaleNode(unittest.TestCase):
                     )
                     self.assertTrue(ok, f"{tag} failed: err={err}, node_errs={node_errs}")
 
+                self.assertEqual(
+                    up_mod.RECOMMENDED_UPSCALER_FILENAME,
+                    "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors",
+                )
                 # Missing recommended model -> immediate custom_validation_failed with actionable guidance
                 ok, err, _o, node_errs = run_validate(
                     {

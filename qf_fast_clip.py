@@ -2001,7 +2001,6 @@ class QuantFuncFastCLIP:
     def INPUT_TYPES(cls) -> dict[str, Any]:
         import folder_paths  # noqa: PLC0415
 
-        lim = _clip_limits()
         return {
             "required": {
                 "clip_name": (folder_paths.get_filename_list("text_encoders"),),
@@ -2029,13 +2028,6 @@ class QuantFuncFastCLIP:
             },
             "optional": {
                 "device": (list(_DEVICE_MODES), {"default": "default"}),
-                "vram_budget_mb": (
-                    "INT",
-                    {"default": 0, "min": 0, "max": lim.max_vram_budget_mb, "step": lim.vram_budget_step},
-                ),
-                "enable_cuda_graph": (list(_GRAPH_MODES), {"default": "auto"}),
-                # BOOLEAN inputs strictly last per loader_dispatch_test contract.
-                "unload_after_encode": ("BOOLEAN", {"default": False}),
             },
         }
 
@@ -2047,7 +2039,6 @@ class QuantFuncFastCLIP:
         attention_backend: str = "auto",
         sparse_attn: str = "off",
         device: str = "default",
-        enable_cuda_graph: str = "auto",
         **_kwargs: Any,
     ) -> Any:
         if type not in _CLIP_TYPES:
@@ -2058,8 +2049,6 @@ class QuantFuncFastCLIP:
             return f"Unsupported sparse_attn {sparse_attn!r}"
         if device not in _DEVICE_MODES:
             return f"Unsupported device {device!r}"
-        if enable_cuda_graph not in _GRAPH_MODES:
-            return f"Unsupported enable_cuda_graph {enable_cuda_graph!r}"
         return True
 
     def load_clip(
@@ -2092,6 +2081,11 @@ class QuantFuncFastCLIP:
         clip_path = _folder_paths.get_full_path_or_raise("text_encoders", clip_name)
         hdr_info = inspect_clip_checkpoint(clip_path, type_name=type)
         real_path = str(hdr_info["real_path"])
+        fallback_path = (
+            str(clip_path)
+            if (not real_path.lower().endswith(".safetensors") and str(clip_path).lower().endswith(".safetensors"))
+            else real_path
+        )
         resolved_type = str(hdr_info["resolved_type"])
         is_std = bool(hdr_info["is_standard_fp_or_fp8"])
 
@@ -2106,7 +2100,7 @@ class QuantFuncFastCLIP:
                 )
             return (
                 _fallback_stock_clip(
-                    real_path=real_path,
+                    real_path=fallback_path,
                     resolved_type=resolved_type,
                     device_choice="cpu",
                     embedding_directory=emb_dir,
@@ -2120,7 +2114,7 @@ class QuantFuncFastCLIP:
             if is_std:
                 return (
                     _fallback_stock_clip(
-                        real_path=real_path,
+                        real_path=fallback_path,
                         resolved_type=resolved_type,
                         device_choice=device,
                         embedding_directory=emb_dir,
@@ -2176,7 +2170,7 @@ class QuantFuncFastCLIP:
             ):
                 return (
                     _fallback_stock_clip(
-                        real_path=real_path,
+                        real_path=fallback_path,
                         resolved_type=resolved_type,
                         device_choice=device,
                         embedding_directory=emb_dir,

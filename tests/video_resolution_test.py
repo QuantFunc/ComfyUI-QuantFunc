@@ -216,20 +216,21 @@ class VideoResolutionCoreTest(unittest.TestCase):
         for res in vres_mod.RESOLUTION_CHOICES:
             for ar in vres_mod.ASPECT_RATIO_CHOICES:
                 seen.add((res, ar))
-                expected = GOLDEN_63[(res, ar)]
-                exp_w, exp_h, exp_s1w, exp_s1h = expected
+                expected_15 = GOLDEN_63[(res, ar)]
+                exp_w, exp_h, exp_s1w_15, exp_s1h_15 = expected_15
+                expected_default = (exp_w, exp_h, exp_w // 2, exp_h // 2)
                 got_fn = vres_mod.compute_video_resolution(res, ar)
                 got_fn_15 = vres_mod.compute_video_resolution(res, ar, 1.5)
                 got_node = node.resolve(res, ar)
                 got_node_15 = node.resolve(res, ar, 1.5)
-                self.assertEqual(got_fn, expected, (res, ar))
-                self.assertEqual(got_fn_15, expected, (res, ar))
-                self.assertEqual(got_node, (exp_s1w, exp_s1h, exp_w, exp_h, "nearest-exact"), (res, ar))
-                self.assertEqual(got_node_15, (exp_s1w, exp_s1h, exp_w, exp_h, "nearest-exact"), (res, ar))
+                self.assertEqual(got_fn, expected_default, (res, ar))
+                self.assertEqual(got_fn_15, expected_15, (res, ar))
+                self.assertEqual(got_node, (exp_w // 2, exp_h // 2, exp_w, exp_h, "nearest-exact"), (res, ar))
+                self.assertEqual(got_node_15, (exp_s1w_15, exp_s1h_15, exp_w, exp_h, "nearest-exact"), (res, ar))
                 for m in vres_mod.UPSCALE_METHOD_CHOICES:
                     self.assertEqual(
                         node.resolve(res, ar, 1.5, m),
-                        (exp_s1w, exp_s1h, exp_w, exp_h, m),
+                        (exp_s1w_15, exp_s1h_15, exp_w, exp_h, m),
                         (res, ar, m),
                     )
                     self.assertEqual(vres_mod.validate_upscale_method(m), m)
@@ -672,8 +673,8 @@ class VideoResolutionCoreTest(unittest.TestCase):
         rows = json.loads(proc.stdout)
         self.assertEqual(len(rows), 63)
         for res, ar, got in rows:
-            w, h, s1w, s1h = GOLDEN_63[(res, ar)]
-            self.assertEqual(tuple(got), (s1w, s1h, w, h, "nearest-exact"))
+            w, h, _s1w_15, _s1h_15 = GOLDEN_63[(res, ar)]
+            self.assertEqual(tuple(got), (w // 2, h // 2, w, h, "nearest-exact"))
 
     # M05
     def test_python_mutations_caught(self):
@@ -744,7 +745,7 @@ class VideoResolutionNodeSchemaTest(unittest.TestCase):
         self.assertEqual(list(opt), ["upscale_ratio", "upscale_method"])
         ratio_typ, ratio_opts = opt["upscale_ratio"]
         self.assertEqual(ratio_typ, "FLOAT")
-        self.assertEqual(ratio_opts["default"], 1.5)
+        self.assertEqual(ratio_opts["default"], 2.0)
         self.assertEqual(ratio_opts["min"], 1.0)
         self.assertEqual(ratio_opts["max"], 4.0)
         self.assertEqual(ratio_opts["step"], 0.05)
@@ -1155,8 +1156,9 @@ for (const res of Object.keys(mod.RESOLUTIONS)) {{
     }}
   }}
 }}
+assert.equal(mod.UPSCALE_RATIO_DEFAULT, 2.0);
 const rDefault = mod.computeVideoResolution("720p", "16:9 (Widescreen)");
-assert.deepEqual([rDefault.outputWidth, rDefault.outputHeight, rDefault.stage1Width, rDefault.stage1Height], [1280, 704, 864, 480]);
+assert.deepEqual([rDefault.outputWidth, rDefault.outputHeight, rDefault.stage1Width, rDefault.stage1Height], [1280, 704, 640, 352]);
 const fp768 = mod.formatResolutionPreview("768p", "16:9 (Widescreen)", 1.5, "nearest-exact");
 assert.equal(fp768.stage1Label, "Stage 1 (1.5x \\u00b7 nearest-exact): ");
 assert.equal(fp768.stage1Value, "896 \\u00d7 512");
@@ -1349,10 +1351,10 @@ ext.afterConfigureGraph();
 assert.ok(pw.element.textContent.includes("Output: 640 \\u00d7 640 (0.39 MP)"), pw.element.textContent);
 assert.ok(pw.element.textContent.includes("Stage 1 (1.5x \\u00b7 nearest-exact): 416 \\u00d7 416"), pw.element.textContent);
 
-// 5b. Absent / uninitialized upscale_ratio and upscale_method widgets default to 1.5 and nearest-exact
-const nNoRatio = makeVideoNode("720p", "16:9 (Widescreen)", 1.5, false, "nearest-exact", false);
+// 5b. Absent / uninitialized upscale_ratio and upscale_method widgets default to 2.0 and nearest-exact
+const nNoRatio = makeVideoNode("720p", "16:9 (Widescreen)", 2.0, false, "nearest-exact", false);
 ext.nodeCreated(nNoRatio);
-assert.ok(nNoRatio.domWidgets[0].element.textContent.includes("Stage 1 (1.5x \\u00b7 nearest-exact): 864 \\u00d7 480"), nNoRatio.domWidgets[0].element.textContent);
+assert.ok(nNoRatio.domWidgets[0].element.textContent.includes("Stage 1 (2x \\u00b7 nearest-exact): 640 \\u00d7 352"), nNoRatio.domWidgets[0].element.textContent);
 
 // 6. Unrelated node untouched
 const other = { comfyClass: "KSampler", widgets: [{ name: "steps", value: 20 }], addDOMWidget() { throw Error("should not attach"); } };

@@ -714,14 +714,19 @@ class TestMossRefineOptions(unittest.TestCase):
     def test_c02_loader_default_emits_step0_refine(self):
         patcher, eng = self._build_patcher(version_bytes=b"0.0.28")
         loader = qf_init.NODE_CLASS_MAPPINGS["QuantFuncMOSSImageLoader"]()
-        with mock.patch.object(qf_init, "_run_family_load", return_value=patcher):
-            (out_p,) = loader.load(self.default_st)
-        x1 = torch.randn((1, 128, 32, 32), dtype=torch.float32)
-        ctx1 = torch.randn((1, 6, 4096), dtype=torch.bfloat16)
-        out_p.model._apply_model(
-            x1, torch.tensor([1.0]), c_crossattn=ctx1,
-            transformer_options={"sample_sigmas": [1.0, 0.75, 0.5, 0.25, 0.0], "uuids": ["c02"]},
-        )
+        it = loader.INPUT_TYPES()
+        self.assertNotIn("refine_algo", it.get("required", {}))
+        self.assertNotIn("refine_algo", it.get("optional", {}))
+        self.assertNotIn("refine_algo", it.get("hidden", {}))
+        with mock.patch.dict(os.environ, {"QF_REFINE_ALGO": "2xq4"}, clear=False):
+            with mock.patch.object(qf_init, "_run_family_load", return_value=patcher):
+                (out_p,) = loader.load(self.default_st)
+            x1 = torch.randn((1, 128, 32, 32), dtype=torch.float32)
+            ctx1 = torch.randn((1, 6, 4096), dtype=torch.bfloat16)
+            out_p.model._apply_model(
+                x1, torch.tensor([1.0]), c_crossattn=ctx1,
+                transformer_options={"sample_sigmas": [1.0, 0.75, 0.5, 0.25, 0.0], "uuids": ["c02"]},
+            )
         opts = [d for k, d in eng.lib.events if k == "begin"][-1]["options"]
         self.assertEqual(opts["refine_step_pct"], 5.0)
         self.assertEqual(opts["refine_algo"], "int8convrot")
@@ -759,7 +764,7 @@ class TestMossRefineOptions(unittest.TestCase):
         ):
             with self.subTest(case=label):
                 patcher, _ = self._build_patcher(**kw)
-                patcher.model.set_refine_options(refine_step_pct=5.0, refine_algo="int8convrot", refine_step_anchor="first")
+                patcher.model.set_refine_options(refine_step_pct=5.0, refine_step_anchor="first")
                 with self.assertRaises(RuntimeError) as ctx:
                     patcher.model.residency_opts()
                 msg = str(ctx.exception)
@@ -775,7 +780,7 @@ class TestMossRefineOptions(unittest.TestCase):
 
         # 3) minimal non-CDLL stub without qf_version stays compatible
         p_stub, _ = self._build_patcher(no_version=True)
-        p_stub.model.set_refine_options(refine_step_pct=5.0, refine_algo="int8convrot", refine_step_anchor="first")
+        p_stub.model.set_refine_options(refine_step_pct=5.0, refine_step_anchor="first")
         ro_stub = p_stub.model.residency_opts()
         self.assertEqual(ro_stub["refine_step_pct"], 5.0)
         self.assertEqual(ro_stub["refine_algo"], "int8convrot")
@@ -783,13 +788,15 @@ class TestMossRefineOptions(unittest.TestCase):
 
     def test_c06_validate_inputs_and_bad_env_code(self):
         cls = qf_init.NODE_CLASS_MAPPINGS["QuantFuncMOSSImageLoader"]
-        self.assertIs(cls.VALIDATE_INPUTS("auto", refine_step_pct=5.0, refine_algo="int8convrot", refine_step_anchor="first"), True)
-        self.assertIs(cls.VALIDATE_INPUTS("auto", refine_step_pct=0.0, refine_algo="2xq4", refine_step_anchor="last"), True)
+        self.assertIs(cls.VALIDATE_INPUTS("auto", refine_step_pct=5.0, refine_step_anchor="first"), True)
+        self.assertIs(cls.VALIDATE_INPUTS("auto", refine_step_pct=0.0, refine_step_anchor="last"), True)
         for bad_pct in (True, False, float("nan"), float("inf"), float("-inf"), -0.1, 100.1, "abc"):
             res = cls.VALIDATE_INPUTS("auto", refine_step_pct=bad_pct)
             self.assertIsInstance(res, str, f"expected str error for refine_step_pct={bad_pct!r}")
-        for bad_algo in ("fp16", "invalid", True):
-            self.assertIsInstance(cls.VALIDATE_INPUTS("auto", refine_algo=bad_algo), str)
+        for bad_algo in ("2xq4", "2XQ4", "fp16", "invalid", True):
+            with self.assertRaises(ValueError):
+                qfe.normalize_refine_options({"refine_algo": bad_algo})
+        self.assertEqual(qfe.normalize_refine_options({"refine_algo": "INT8CONVROT"}), {"refine_algo": "int8convrot"})
         for bad_anchor in ("middle", "invalid", True):
             self.assertIsInstance(cls.VALIDATE_INPUTS("auto", refine_step_anchor=bad_anchor), str)
 
@@ -812,7 +819,7 @@ class TestMossRefineOptions(unittest.TestCase):
 
         # M-C2: lowering _MIN_ENGINE_VERSION_V028 to (0, 0, 27) lets 0.0.27 slip past the gate
         p2, _ = self._build_patcher(version_bytes=b"0.0.27")
-        p2.model.set_refine_options(refine_step_pct=5.0, refine_algo="int8convrot", refine_step_anchor="first")
+        p2.model.set_refine_options(refine_step_pct=5.0, refine_step_anchor="first")
         with self.assertRaises(RuntimeError):
             p2.model.residency_opts()
         with mock.patch.object(qfe, "_MIN_ENGINE_VERSION_V028", (0, 0, 27)):

@@ -1353,6 +1353,15 @@ class _PerChannelStatisticsProxy(nn.Module):
 
 # -- Stock ComfyUI fallback loader --------------------------------------------
 
+def _stock_fallback_vae_path(logical_path, resolved_path=None):
+    """Preserve a .safetensors symlink path when its realpath target is an extensionless blob."""
+    lp = os.fspath(logical_path)
+    rp = os.path.realpath(lp) if resolved_path is None else os.path.realpath(os.fspath(resolved_path))
+    if not rp.lower().endswith(".safetensors") and lp.lower().endswith(".safetensors"):
+        return lp
+    return rp
+
+
 def _load_stock_comfy_vae(path, *, spec=None, device=None, dtype=None):
     """Load checkpoint through stock comfy.sd.VAE, remapping Diffusers Wan keys when needed."""
     if spec is not None and (
@@ -1737,7 +1746,15 @@ class _QuantFuncFastVaeModel(nn.Module):
         hop = int(getattr(self, "mel_hop_length", _ltx25_defaults().audio_hop))
         ds = int(getattr(self, "latent_downsample_factor", _ltx25_defaults().audio_ds))
         freq_bins = int(getattr(self, "latent_frequency_bins", _ltx25_defaults().audio_freq_bins))
-        n_target = max(1, int(math.ceil(n_samples * (float(target_sr) / float(sr_in))))) if sr_in != target_sr else n_samples
+        if sr_in != target_sr:
+            g = math.gcd(int(sr_in), int(target_sr))
+            f_len = struct.unpack(
+                "<f",
+                struct.pack("<f", float((int(target_sr) // g) * int(n_samples)) / float(int(sr_in) // g)),
+            )[0]
+            n_target = max(1, int(math.ceil(f_len)))
+        else:
+            n_target = n_samples
         mel_frames = (n_target // hop) + 1
         t_lat = max(1, (mel_frames + ds - 1) // ds)
 
@@ -3080,14 +3097,15 @@ def load_fast_comfy_vae(
         family=spec.family,
     )
 
+    fallback_path = _stock_fallback_vae_path(path, spec.path)
     if spec.family == "unsupported":
         _log.info(
             "[qf_native] QuantFuncFastVAE checkpoint %s (%s) not natively accelerated; "
             "falling back to stock ComfyUI VAE.",
-            os.path.basename(spec.path),
+            os.path.basename(fallback_path),
             spec.unsupported_reason,
         )
-        return _load_stock_comfy_vae(spec.path, spec=spec, device=target_device, dtype=target_dtype)
+        return _load_stock_comfy_vae(fallback_path, spec=spec, device=target_device, dtype=target_dtype)
 
     native_pair = _try_build_native_fast_vae(
         spec,
@@ -3116,7 +3134,7 @@ def load_fast_comfy_vae(
         )
         return vae
 
-    return _load_stock_comfy_vae(spec.path, spec=spec, device=target_device, dtype=target_dtype)
+    return _load_stock_comfy_vae(fallback_path, spec=spec, device=target_device, dtype=target_dtype)
 
 
 # -- ComfyUI Node (no 'Loader' suffix -> local, zero API-key) -----------------
@@ -3176,7 +3194,7 @@ class QuantFuncFastVAE:
         validate_backend_choice(backend)
         validate_precision_choice(precision)
         validate_attention_mode(attention_mode)
-        path = qfh3.resolve_vae_path(vae_name, _folder_paths)
+        path = qfh3.resolve_vae_path(vae_name, _folder_paths, preserve_safetensors_symlink=True)
         return (
             load_fast_comfy_vae(
                 path,

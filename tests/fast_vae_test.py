@@ -1512,5 +1512,111 @@ def test_fast_vae_auth_error_fail_closed_no_stock_fallback(tmp_path):
             vae_lazy.first_stage_model.decode(z_f2)
 
 
+def test_fast_vae_stock_fallback_preserves_safetensors_symlink_for_extensionless_blob(tmp_path):
+    """Stock ComfyUI VAE fallback must keep the .safetensors symlink path when realpath is an extensionless blob."""
+    vae_root = tmp_path / "models_vae"
+    in_blobs = vae_root / "blobs"
+    ext_blobs = tmp_path / "hf_blobs"
+    in_blobs.mkdir(parents=True)
+    ext_blobs.mkdir(parents=True)
+
+    # 1) FP8 checkpoint in extensionless blob (unsupported native -> stock fallback)
+    fp8_blob = _write_safetensors(
+        ext_blobs / ("a1b2c3d4" * 8),
+        {"decoder.conv1.weight": ("F8_E4M3", [8, 16, 3, 3, 3])},
+    )
+    fp8_sym = vae_root / "fp8_hub.safetensors"
+    os.symlink(str(fp8_blob), fp8_sym)
+
+    # 2) BF16 checkpoint in extensionless blob inside vae_root (CPU/python fallback & QuantFuncFastVAE.load_vae)
+    t_f2, r_f2 = _flux2_diffusers_tensors()
+    in_bf16_blob = _write_safetensors(in_blobs / ("b2c3d4e5" * 8), t_f2, raw_payloads=r_f2)
+    in_bf16_sym = vae_root / "flux2_hub.safetensors"
+    os.symlink(str(in_bf16_blob), in_bf16_sym)
+
+    # 3) Normal symlink whose resolved target already ends in .safetensors keeps realpath
+    real_bf16 = _write_safetensors(in_blobs / "flux2_real.safetensors", t_f2, raw_payloads=r_f2)
+    real_bf16_sym = vae_root / "flux2_link.safetensors"
+    os.symlink(str(real_bf16), real_bf16_sym)
+
+    seen_paths = []
+
+    def _capture_stock(path, **_kw):
+        seen_paths.append(os.fspath(path))
+        return types.SimpleNamespace(tag="stock", path=os.fspath(path))
+
+    with mock.patch.object(qfv, "_load_stock_comfy_vae", side_effect=_capture_stock):
+        # Direct load_fast_comfy_vae on FP8 unsupported extensionless blob -> preserves .safetensors symlink
+        seen_paths.clear()
+        res_fp8 = qfv.load_fast_comfy_vae(fp8_sym, device=torch.device("cpu"), backend="auto")
+        assert res_fp8.tag == "stock"
+        assert seen_paths == [str(fp8_sym)]
+        assert seen_paths[0].lower().endswith(".safetensors")
+
+        # Direct load_fast_comfy_vae on BF16 extensionless blob (python fallback) -> preserves .safetensors symlink
+        seen_paths.clear()
+        res_py = qfv.load_fast_comfy_vae(in_bf16_sym, device=torch.device("cpu"), backend="python")
+        assert res_py.tag == "stock"
+        assert seen_paths == [str(in_bf16_sym)]
+        assert seen_paths[0].lower().endswith(".safetensors")
+
+        # Node QuantFuncFastVAE.load_vae -> resolve_vae_path(preserve_safetensors_symlink=True) -> preserves symlink
+        fake_fp = types.SimpleNamespace(
+            get_folder_paths=lambda _cat: [str(vae_root)],
+            get_full_path=lambda _cat, rel: str(vae_root / rel),
+        )
+        seen_paths.clear()
+        with mock.patch.object(qfv, "_folder_paths", fake_fp):
+            (res_node,) = qfv.QuantFuncFastVAE().load_vae("flux2_hub.safetensors", backend="python")
+        assert res_node.tag == "stock"
+        assert seen_paths == [os.path.abspath(str(in_bf16_sym))]
+        assert seen_paths[0].lower().endswith(".safetensors")
+
+        # Normal symlink whose target already ends in .safetensors still resolves to realpath
+        seen_paths.clear()
+        qfv.load_fast_comfy_vae(real_bf16_sym, device=torch.device("cpu"), backend="python")
+        assert seen_paths == [os.path.realpath(str(real_bf16))]
+
+
+def test_ltx25_audio_encode_resampled_len_matches_cpp_gcd_fp32_ceil():
+    """AudioVAE encode output frame count matches C++ gcd + FP32 ceil resampled length formula."""
+    import math  # noqa: PLC0415
+
+    recorded = []
+
+    class _FakeAudioHandle:
+        def new_audio_encode_ex_params(self):
+            return types.SimpleNamespace()
+
+        def encode_audio_ex(self, params):
+            recorded.append(params)
+
+    model = qfv._QuantFuncFastVaeModel.__new__(qfv._QuantFuncFastVaeModel)
+    torch.nn.Module.__init__(model)
+    model._qf = _FakeAudioHandle()
+    model.latent_channels = 8
+    model.sample_rate = 16000
+    model.mel_hop_length = 160
+    model.latent_downsample_factor = 4
+    model.latent_frequency_bins = 16
+    model._pin_device_id = lambda _p: 0
+    model._reclaim_vram_for_op = lambda *a, **kw: None
+    model._stage_keep_objects = lambda: ()
+
+    for sr_in, n_samples in ((48000, 1920), (44100, 441), (44100, 1764), (16000, 640)):
+        recorded.clear()
+        pcm = torch.zeros((1, 2, n_samples), dtype=torch.float32)
+        out = model._encode_audio_native_impl(pcm, sample_rate=sr_in, output_device=torch.device("cpu"))
+        if sr_in != 16000:
+            g = math.gcd(sr_in, 16000)
+            f_len = struct.unpack("<f", struct.pack("<f", float((16000 // g) * n_samples) / float(sr_in // g)))[0]
+            n_target = max(1, int(math.ceil(f_len)))
+        else:
+            n_target = n_samples
+        exp_t_lat = max(1, (((n_target // 160) + 1) + 4 - 1) // 4)
+        assert tuple(out.shape) == (1, 8, exp_t_lat, 16)
+        assert len(recorded) == 1 and recorded[0].input_sample_rate == sr_in
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main(["-p", "no:cacheprovider", __file__]))
