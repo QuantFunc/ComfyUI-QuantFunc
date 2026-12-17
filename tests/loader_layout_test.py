@@ -847,14 +847,17 @@ class LoaderLayout(unittest.TestCase):
         }
         expected_video_sol = {
             "QuantFunc-LTX25-t2v.json": "fast",
+            "QuantFunc-Wan22-i2v-14B.json": "fast",
+            "QuantFunc-Wan22-t2v-14B.json": "fast",
+            "QuantFunc-Wan22-ti2v-5B.json": "fast",
             "QuantFunc-MiniMaxH3-ref2va-4step.json": "fast",
             "QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json": "fast",
-            "QuantFunc-MiniMaxH3-fl2va-flex-6step.json": "balanced",
-            "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json": "balanced",
-            "QuantFunc-MiniMaxH3-ref2va-flex-6step.json": "balanced",
-            "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json": "balanced",
-            "QuantFunc-OpenH3-Regenerate-2K-IC.json": "balanced",
-            "QuantFunc-OpenH3-Regenerate-4K.json": "balanced",
+            "QuantFunc-MiniMaxH3-fl2va-flex-6step.json": "fast",
+            "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json": "fast",
+            "QuantFunc-MiniMaxH3-ref2va-flex-6step.json": "fast",
+            "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json": "fast",
+            "QuantFunc-OpenH3-Regenerate-2K-IC.json": "fast",
+            "QuantFunc-OpenH3-Regenerate-4K.json": "fast",
             "QuantFunc-FaceRefine-Video.json": "fast",
         }
         zero_bc_h3 = {
@@ -910,20 +913,23 @@ class LoaderLayout(unittest.TestCase):
             "QuantFunc-Upscale-RelayVSR-4K.json",
             "QuantFunc-Upscale-FlashVSR-4K.json",
         }
-        euler_wfs = {
-            "QuantFunc-MiniMaxH3-ref2va-4step.json",
-            "QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json",
+        lcm_wfs = {
             "QuantFunc-MiniMaxH3-fl2va-flex-6step.json",
             "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json",
             "QuantFunc-MiniMaxH3-ref2va-flex-6step.json",
             "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json",
+        }
+        euler_wfs = {
             "QuantFunc-OpenH3-Regenerate-2K-IC.json",
             "QuantFunc-OpenH3-Regenerate-4K.json",
             "QuantFunc-MiniMaxH3-Image-t2i.json",
             "QuantFunc-MiniMaxH3-Image-edit.json",
         } | standalone_face_refine_wfs
         for wf_path in wf_files:
-            expected_sampler = "euler" if wf_path.name in euler_wfs else "res_multistep"
+            expected_sampler = (
+                "lcm" if wf_path.name in lcm_wfs
+                else ("euler" if wf_path.name in euler_wfs else "res_multistep")
+            )
             data = json.loads(wf_path.read_text(encoding="utf-8"))
             sampler_hits = 0
             for node in data.get("nodes", []):
@@ -957,8 +963,11 @@ class LoaderLayout(unittest.TestCase):
                 elif ntype == "QuantFuncH3ProgressiveSampler":
                     sampler_hits += 1
                     self.assertEqual(node.get("mode", 0), 0, f"{wf_path.name} node {node.get('id')} bypassed")
-                    self.assertEqual(expected_sampler, "euler", f"{wf_path.name} unexpected progressive sampler")
-                elif ntype == "MarkdownNote" and wf_path.name not in euler_wfs:
+                    self.assertIn(
+                        expected_sampler, ("lcm", "res_multistep"),
+                        f"{wf_path.name} unexpected progressive sampler",
+                    )
+                elif ntype == "MarkdownNote" and wf_path.name not in (euler_wfs | lcm_wfs):
                     note_text = json.dumps(wv) + json.dumps(wvn)
                     self.assertNotIn("euler", note_text.lower(), f"{wf_path.name} MarkdownNote still mentions euler")
             if wf_path.name not in (standalone_face_refine_wfs | vsr_non_sampler_wfs):

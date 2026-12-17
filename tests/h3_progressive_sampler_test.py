@@ -436,6 +436,410 @@ class TestProgressiveSampler(unittest.TestCase):
         for bucket in ("required", "optional", "hidden"):
             self.assertNotIn("api_key", spec.get(bucket, {}))
 
+    def test_input_types_optional_sigmas_and_sampler_sockets(self):
+        spec = sampler_mod.QuantFuncH3ProgressiveSampler.INPUT_TYPES()
+        req = spec["required"]
+        opt = spec["optional"]
+        self.assertNotIn("sigmas", req)
+        self.assertNotIn("sampler", req)
+        self.assertIn("sigmas", opt)
+        self.assertIn("sampler", opt)
+        self.assertEqual(opt["sigmas"][0], "SIGMAS")
+        self.assertEqual(opt["sampler"][0], "SAMPLER")
+        # Widget order must stay invariant (noise_seed, split_step, upscale_method, upscale_model, sharpness)
+        req_widgets = [k for k, v in req.items() if v[0] in ("INT", "FLOAT", "STRING", "BOOLEAN") or isinstance(v[0], list)]
+        opt_widgets = [k for k, v in opt.items() if v[0] in ("INT", "FLOAT", "STRING", "BOOLEAN") or isinstance(v[0], list)]
+        self.assertEqual(req_widgets, ["noise_seed", "split_step", "upscale_method"])
+        self.assertEqual(opt_widgets, ["upscale_model", "sharpness"])
+
+    def test_default_sampler_none_uses_lcm(self):
+        fake_lib = _make_fake_57_handoff_lib()
+        inner = _H3ModelWithAudioScale()
+        model = _H3Patcher(inner)
+        sigmas = torch.tensor([1.0, 0.8, 0.4, 0.0], dtype=torch.float32)
+        seen_samplers = []
+        ksampler_calls = []
+
+        class _GuiderLow:
+            model_patcher = model
+
+            def sample(self, noise, latent_image, sampler, sigs, denoise_mask=None, callback=None, disable_pbar=False, seed=None):
+                seen_samplers.append(("low", sampler))
+                callback(0, torch.full_like(latent_image, 0.25), latent_image, len(sigs) - 1)
+                return latent_image
+
+        class _GuiderHigh:
+            model_patcher = model
+
+            def sample(self, noise, latent_image, sampler, sigs, denoise_mask=None, callback=None, disable_pbar=False, seed=None):
+                seen_samplers.append(("high", sampler))
+                callback(0, latent_image, latent_image, len(sigs) - 1)
+                return latent_image
+
+        fake_mods = _make_fake_comfy_modules()
+        lcm_sentinel = SimpleNamespace(name="lcm")
+
+        def _ksampler(name):
+            ksampler_calls.append(name)
+            return lcm_sentinel
+
+        fake_mods["comfy.samplers"] = SimpleNamespace(ksampler=_ksampler)
+        fake_mods["comfy"].samplers = fake_mods["comfy.samplers"]
+
+        low_v = {"samples": torch.zeros(1, 24, 2, 8, 8)}
+        hi_v = {"samples": torch.zeros(1, 24, 2, 16, 16)}
+        node = sampler_mod.QuantFuncH3ProgressiveSampler()
+        with (
+            mock.patch.dict(sys.modules, fake_mods),
+            mock.patch.object(sampler_mod, "_require_enhance_lib", return_value=fake_lib),
+        ):
+            node.sample(
+                model=model,
+                guider_low=_GuiderLow(),
+                guider_high=_GuiderHigh(),
+                sigmas=sigmas,
+                latent_low=low_v,
+                latent_high_template=hi_v,
+                noise_seed=7,
+                split_step=1,
+                upscale_method="bilinear",
+                sampler=None,
+            )
+
+        self.assertEqual(ksampler_calls, ["lcm"])
+        self.assertEqual(seen_samplers, [("low", lcm_sentinel), ("high", lcm_sentinel)])
+
+    def test_custom_sampler_passed_to_both_stages(self):
+        fake_lib = _make_fake_57_handoff_lib()
+        inner = _H3ModelWithAudioScale()
+        model = _H3Patcher(inner)
+        sigmas = torch.tensor([1.0, 0.8, 0.4, 0.0], dtype=torch.float32)
+        seen_samplers = []
+        ksampler_calls = []
+
+        class _CustomEulerSampler:
+            name = "euler"
+
+            def sample(self, *args, **kwargs):
+                return None
+
+        custom_sampler = _CustomEulerSampler()
+
+        class _GuiderLow:
+            model_patcher = model
+
+            def sample(self, noise, latent_image, sampler, sigs, denoise_mask=None, callback=None, disable_pbar=False, seed=None):
+                seen_samplers.append(("low", sampler))
+                callback(0, torch.full_like(latent_image, 0.25), latent_image, len(sigs) - 1)
+                return latent_image
+
+        class _GuiderHigh:
+            model_patcher = model
+
+            def sample(self, noise, latent_image, sampler, sigs, denoise_mask=None, callback=None, disable_pbar=False, seed=None):
+                seen_samplers.append(("high", sampler))
+                callback(0, latent_image, latent_image, len(sigs) - 1)
+                return latent_image
+
+        fake_mods = _make_fake_comfy_modules()
+
+        def _ksampler(name):
+            ksampler_calls.append(name)
+            return SimpleNamespace(name=name)
+
+        fake_mods["comfy.samplers"] = SimpleNamespace(ksampler=_ksampler)
+        fake_mods["comfy"].samplers = fake_mods["comfy.samplers"]
+
+        low_v = {"samples": torch.zeros(1, 24, 2, 8, 8)}
+        hi_v = {"samples": torch.zeros(1, 24, 2, 16, 16)}
+        node = sampler_mod.QuantFuncH3ProgressiveSampler()
+        with (
+            mock.patch.dict(sys.modules, fake_mods),
+            mock.patch.object(sampler_mod, "_require_enhance_lib", return_value=fake_lib),
+        ):
+            node.sample(
+                model=model,
+                guider_low=_GuiderLow(),
+                guider_high=_GuiderHigh(),
+                sigmas=sigmas,
+                latent_low=low_v,
+                latent_high_template=hi_v,
+                noise_seed=11,
+                split_step=1,
+                upscale_method="bilinear",
+                sampler=custom_sampler,
+            )
+
+        self.assertEqual(ksampler_calls, [])
+        self.assertEqual(len(seen_samplers), 2)
+        self.assertIs(seen_samplers[0][1], custom_sampler)
+        self.assertIs(seen_samplers[1][1], custom_sampler)
+
+    def test_invalid_sampler_rejected(self):
+        inner = _H3ModelWithAudioScale()
+        model = _H3Patcher(inner)
+        dummy_guider = SimpleNamespace(
+            model_patcher=model,
+            sample=lambda *a, **k: (_ for _ in ()).throw(AssertionError("should fail before stage 1")),
+        )
+        valid_sig = torch.tensor([1.0, 0.7, 0.3, 0.0], dtype=torch.float32)
+        low_v = {"samples": torch.zeros(1, 24, 2, 8, 8)}
+        hi_v = {"samples": torch.zeros(1, 24, 2, 16, 16)}
+        node = sampler_mod.QuantFuncH3ProgressiveSampler()
+
+        with mock.patch.dict(sys.modules, _make_fake_comfy_modules()):
+            for bad_sampler in ("lcm", 123, object(), SimpleNamespace(), SimpleNamespace(sample="not-callable")):
+                with self.subTest(bad_sampler=bad_sampler):
+                    with self.assertRaisesRegex(ValueError, "callable \\.sample"):
+                        node.sample(
+                            model=model,
+                            guider_low=dummy_guider,
+                            guider_high=dummy_guider,
+                            sigmas=valid_sig,
+                            latent_low=low_v,
+                            latent_high_template=hi_v,
+                            split_step=1,
+                            sampler=bad_sampler,
+                        )
+
+    def test_sigmas_none_auto_fallback_4step_and_6step(self):
+        fake_lib = _make_fake_57_handoff_lib()
+        inner = _H3ModelWithAudioScale()
+        model = _H3Patcher(inner)
+        low_v = {"samples": torch.zeros(1, 24, 2, 8, 8)}
+        hi_v = {"samples": torch.zeros(1, 24, 2, 16, 16)}
+        node = sampler_mod.QuantFuncH3ProgressiveSampler()
+
+        sched_table = {
+            ("4", "curved_4step"): [1.0, 0.96, 0.84, 0.55, 0.0],
+            ("6", "two_stage_sharp"): [1.0, 0.95, 0.88, 0.76, 0.45, 0.14, 0.0],
+        }
+
+        for split_step, exp_steps, exp_sched in (
+            (2, "4", "curved_4step"),
+            (3, "6", "two_stage_sharp"),
+        ):
+            with self.subTest(split_step=split_step, exp_steps=exp_steps, exp_sched=exp_sched):
+                sched_calls = []
+                stage_sigmas = {}
+
+                def _fake_compute(m, steps="6", schedule="standard"):
+                    sched_calls.append((m, steps, schedule))
+                    return list(sched_table[(steps, schedule)])
+
+                class _GuiderLow:
+                    model_patcher = model
+
+                    def sample(self, noise, latent_image, sampler, sigs, denoise_mask=None, callback=None, disable_pbar=False, seed=None):
+                        stage_sigmas["low"] = sigs.clone()
+                        callback(split_step - 1, torch.full_like(latent_image, 0.25), latent_image, len(sigs) - 1)
+                        return latent_image
+
+                class _GuiderHigh:
+                    model_patcher = model
+
+                    def sample(self, noise, latent_image, sampler, sigs, denoise_mask=None, callback=None, disable_pbar=False, seed=None):
+                        stage_sigmas["high"] = sigs.clone()
+                        callback(len(sigs) - 2, latent_image, latent_image, len(sigs) - 1)
+                        return latent_image
+
+                with (
+                    mock.patch.dict(sys.modules, _make_fake_comfy_modules()),
+                    mock.patch.object(sampler_mod, "_require_enhance_lib", return_value=fake_lib),
+                    mock.patch.object(
+                        sampler_mod,
+                        "_import_flex_scheduler",
+                        return_value=SimpleNamespace(compute_sigmas_list=_fake_compute),
+                    ),
+                ):
+                    node.sample(
+                        model=model,
+                        guider_low=_GuiderLow(),
+                        guider_high=_GuiderHigh(),
+                        sigmas=None,
+                        latent_low=low_v,
+                        latent_high_template=hi_v,
+                        noise_seed=19,
+                        split_step=split_step,
+                        upscale_method="bilinear",
+                    )
+
+                self.assertEqual(sched_calls, [(model, exp_steps, exp_sched)])
+                ref = torch.tensor(sched_table[(exp_steps, exp_sched)], dtype=torch.float32, device="cpu")
+                self.assertEqual(stage_sigmas["low"].dtype, torch.float32)
+                self.assertEqual(stage_sigmas["low"].device.type, "cpu")
+                self.assertTrue(torch.equal(stage_sigmas["low"], ref[: split_step + 1]))
+                self.assertTrue(torch.equal(stage_sigmas["high"], ref[split_step:]))
+
+        # Invalid split_step with sigmas=None fails fast before invoking scheduler
+        called_on_bad = []
+        dummy_guider = SimpleNamespace(model_patcher=model, sample=lambda *a, **k: None)
+        with (
+            mock.patch.dict(sys.modules, _make_fake_comfy_modules()),
+            mock.patch.object(
+                sampler_mod,
+                "_import_flex_scheduler",
+                return_value=SimpleNamespace(compute_sigmas_list=lambda *a, **k: called_on_bad.append((a, k))),
+            ),
+        ):
+            for bad_split in (0, -1, True):
+                with self.assertRaises(ValueError):
+                    node.sample(
+                        model=model,
+                        guider_low=dummy_guider,
+                        guider_high=dummy_guider,
+                        sigmas=None,
+                        latent_low=low_v,
+                        latent_high_template=hi_v,
+                        split_step=bad_split,
+                    )
+        self.assertEqual(called_on_bad, [])
+
+    def test_sigmas_none_missing_flex_scheduler_raises_runtime_error(self):
+        inner = _H3ModelWithAudioScale()
+        model = _H3Patcher(inner)
+        dummy_guider = SimpleNamespace(
+            model_patcher=model,
+            sample=lambda *a, **k: (_ for _ in ()).throw(AssertionError("should fail before stage 1")),
+        )
+        low_v = {"samples": torch.zeros(1, 24, 2, 8, 8)}
+        hi_v = {"samples": torch.zeros(1, 24, 2, 16, 16)}
+        node = sampler_mod.QuantFuncH3ProgressiveSampler()
+
+        for bad_mod in (None, SimpleNamespace(), SimpleNamespace(compute_sigmas_list="not-callable")):
+            with self.subTest(bad_mod=bad_mod):
+                with (
+                    mock.patch.dict(sys.modules, _make_fake_comfy_modules()),
+                    mock.patch.object(sampler_mod, "_import_flex_scheduler", return_value=bad_mod),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "qf_h3_flex_scheduler"):
+                        node.sample(
+                            model=model,
+                            guider_low=dummy_guider,
+                            guider_high=dummy_guider,
+                            sigmas=None,
+                            latent_low=low_v,
+                            latent_high_template=hi_v,
+                            split_step=2,
+                        )
+
+    def test_unmocked_import_flex_scheduler_and_default_sigmas_integration(self):
+        # Directly exercise real _import_flex_scheduler() without mocking it
+        real_flex = sampler_mod._import_flex_scheduler()
+        self.assertIsNotNone(real_flex)
+        self.assertTrue(callable(getattr(real_flex, "compute_sigmas_list", None)))
+
+        # Build a live model_sampling stub supporting percent_to_sigma + sigma_max
+        inner = _H3ModelWithAudioScale(shift=12.0, audio_shift=3.0)
+        inner.model_sampling.sigma_max = 1.0
+        inner.model_sampling.percent_to_sigma = lambda p: max(0.0, 1.0 - float(p))
+        model = _H3Patcher(inner)
+        low_v = {"samples": torch.zeros(1, 24, 2, 8, 8)}
+        hi_v = {"samples": torch.zeros(1, 24, 2, 16, 16)}
+        node = sampler_mod.QuantFuncH3ProgressiveSampler()
+
+        # 1) Pure-Python two_stage_sharp path (split_step=3 -> 6-step) completely unmocked scheduler
+        fake_lib_handoff = _make_fake_57_handoff_lib()
+        obs_6 = {}
+
+        class _GuiderLow6:
+            model_patcher = model
+
+            def sample(self, noise, latent_image, sampler, sigs, denoise_mask=None, callback=None, disable_pbar=False, seed=None):
+                obs_6["low"] = sigs.clone()
+                callback(2, torch.full_like(latent_image, 0.25), latent_image, len(sigs) - 1)
+                return latent_image
+
+        class _GuiderHigh6:
+            model_patcher = model
+
+            def sample(self, noise, latent_image, sampler, sigs, denoise_mask=None, callback=None, disable_pbar=False, seed=None):
+                obs_6["high"] = sigs.clone()
+                callback(len(sigs) - 2, latent_image, latent_image, len(sigs) - 1)
+                return latent_image
+
+        with (
+            mock.patch.dict(sys.modules, _make_fake_comfy_modules()),
+            mock.patch.object(sampler_mod, "_require_enhance_lib", return_value=fake_lib_handoff),
+        ):
+            node.sample(
+                model=model,
+                guider_low=_GuiderLow6(),
+                guider_high=_GuiderHigh6(),
+                sigmas=None,
+                latent_low=low_v,
+                latent_high_template=hi_v,
+                noise_seed=23,
+                split_step=3,
+                upscale_method="bilinear",
+            )
+        ref_6 = torch.tensor(
+            real_flex.compute_sigmas_list(model, steps="6", schedule="two_stage_sharp"),
+            dtype=torch.float32,
+            device="cpu",
+        )
+        self.assertTrue(torch.equal(obs_6["low"], ref_6[:4]))
+        self.assertTrue(torch.equal(obs_6["high"], ref_6[3:]))
+
+        # 2) Native curved_4step path (split_step=1 <= 2 -> 4-step) through real _import_flex_scheduler()
+        curved_vals = [1.0, 0.96, 0.84, 0.55, 0.0]
+
+        def _dual_prog(params_ptr):
+            p = params_ptr.contents
+            if int(p.mode) == 0:
+                cap = int(p.sigmas_capacity)
+                for i in range(min(cap, len(curved_vals))):
+                    p.out_video_sigmas[i] = curved_vals[i]
+                    p.out_audio_sigmas[i] = curved_vals[i]
+                return 0
+            return fake_lib_handoff.qf_enhance_progressive_step(params_ptr)
+
+        dual_lib = SimpleNamespace(
+            qf_enhance_plan_regions=lambda _p: 0,
+            qf_enhance_crop_regions=lambda _p: 0,
+            qf_enhance_stitch_regions=lambda _p: 0,
+            qf_enhance_progressive_step=_dual_prog,
+            qf_last_error=lambda: b"",
+        )
+        obs_4 = {}
+
+        class _GuiderLow4:
+            model_patcher = model
+
+            def sample(self, noise, latent_image, sampler, sigs, denoise_mask=None, callback=None, disable_pbar=False, seed=None):
+                obs_4["low"] = sigs.clone()
+                callback(0, torch.full_like(latent_image, 0.25), latent_image, len(sigs) - 1)
+                return latent_image
+
+        class _GuiderHigh4:
+            model_patcher = model
+
+            def sample(self, noise, latent_image, sampler, sigs, denoise_mask=None, callback=None, disable_pbar=False, seed=None):
+                obs_4["high"] = sigs.clone()
+                callback(len(sigs) - 2, latent_image, latent_image, len(sigs) - 1)
+                return latent_image
+
+        with (
+            mock.patch.dict(sys.modules, _make_fake_comfy_modules()),
+            mock.patch.dict(sys.modules, {"qf_h3_flex_scheduler": real_flex}),
+            mock.patch.object(real_flex, "_require_enhance_lib", return_value=dual_lib),
+            mock.patch.object(sampler_mod, "_require_enhance_lib", return_value=dual_lib),
+        ):
+            node.sample(
+                model=model,
+                guider_low=_GuiderLow4(),
+                guider_high=_GuiderHigh4(),
+                sigmas=None,
+                latent_low=low_v,
+                latent_high_template=hi_v,
+                noise_seed=29,
+                split_step=1,
+                upscale_method="bilinear",
+            )
+        ref_4 = torch.tensor(curved_vals, dtype=torch.float32, device="cpu")
+        self.assertTrue(torch.equal(obs_4["low"], ref_4[:2]))
+        self.assertTrue(torch.equal(obs_4["high"], ref_4[1:]))
+
 
 class TestMutations(unittest.TestCase):
     # M-C6
@@ -452,6 +856,20 @@ class TestMutations(unittest.TestCase):
         with mock.patch.object(sys.modules[__name__], "sampler_mod", mut_mod):
             with self.assertRaises(AssertionError):
                 TestProgressiveSampler("test_handoff_av_parity_with_h3_process_latent_in_audio_scale_4").debug()
+
+    def test_mutation_dropping_sampler_passthrough_caught(self):
+        orig = SAMPLER_PATH.read_text(encoding="utf-8")
+        target = 'active_sampler = csamplers.ksampler("lcm") if sampler is None else sampler'
+        self.assertIn(target, orig)
+        mutated = orig.replace(target, 'active_sampler = csamplers.ksampler("lcm")', 1)
+        self.assertNotEqual(mutated, orig)
+
+        mut_mod = types.ModuleType("qf_h3_progressive_sampler_mutated_sampler")
+        mut_mod.__file__ = str(SAMPLER_PATH)
+        exec(compile(mutated, str(SAMPLER_PATH), "exec"), mut_mod.__dict__)
+        with mock.patch.object(sys.modules[__name__], "sampler_mod", mut_mod):
+            with self.assertRaises(AssertionError):
+                TestProgressiveSampler("test_custom_sampler_passed_to_both_stages").debug()
 
 
 if __name__ == "__main__":

@@ -672,7 +672,7 @@ def test_fibo2_example_workflows_contract():
         wv = loader["widgets_values"]
         assert len(wv) == 11
         assert wv[1] == "fibo2"
-        assert wv[2] == "auto"
+        assert wv[2] == "int8"
         assert wv[3] == "off"
         assert wv[4] == 0.0
         assert wv[5] == 0.0

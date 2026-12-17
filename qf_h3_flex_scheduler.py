@@ -7,10 +7,12 @@ STEP_CHOICES = ("4", "6", "7", "8", "9", "10")
 DEFAULT_FLEX_ANCHORS = "1.0, 0.75, 0.5, 0.25, 0.1, 0.04, 0.0"
 DEFAULT_SCHEDULE = "standard"
 TWO_STAGE_SHARP_ANCHORS = "1.0, 0.80, 0.60, 0.42, 0.15, 0.03, 0.0"
-SCHEDULE_CHOICES = ("standard", "two_stage_sharp", "curved_4step")
+SIMPLE_ANCHORS = "1.0, 0.0"
+SCHEDULE_CHOICES = ("standard", "two_stage_sharp", "curved_4step", "simple")
 SCHEDULE_ANCHORS = {
     "standard": DEFAULT_FLEX_ANCHORS,
     "two_stage_sharp": TWO_STAGE_SHARP_ANCHORS,
+    "simple": SIMPLE_ANCHORS,
 }
 _ENHANCE_REQUIRED_SYMBOLS = (
     "qf_enhance_plan_regions",
@@ -333,7 +335,8 @@ class QuantFuncH3FlexScheduler:
                         "tooltip": (
                             "Sigma curve preset (standard = recommended default 6-step low-noise audio/video Flex curve; "
                             "two_stage_sharp = sharper Stage 1->2 handoff curve for double-sampling workflows; "
-                            "curved_4step = native low-tail curve solver supporting arbitrary step counts)."
+                            "curved_4step = native low-tail curve solver supporting arbitrary step counts; "
+                            "simple = uniform q-grid matching BasicScheduler(simple) / LightX2V 4-step, safe with res_multistep)."
                         ),
                     },
                 ),

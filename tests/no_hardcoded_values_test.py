@@ -215,6 +215,7 @@ ALLOWED = {
     ("qf_engine.py", "_STAGE_SAFETY_MARGIN_MAX_BYTES"): "maximum 1536 MiB engine reserve headroom for cross-stage VRAM eviction (host/VRAM policy)",
     ("qf_engine.py", "_STAGE_SAFETY_MARGIN_PCT"): "percentage of total GPU VRAM used for cross-stage engine safety margin (host/VRAM policy)",
     ("qf_engine.py", "_STAGE_COMFY_RESERVE_CAP_DIV"): "denominator capping ComfyUI extra_reserved_memory floor at total_vram // 4 (host/VRAM policy)",
+    ("qf_engine.py", "_BUNDLE_SYNC_CUTOFF_TS"): "UTC cutoff timestamp for one-time stale local cache bundle sync (host cache policy)",
     ("qf_file_hints.py", "_MAX_SAFETENSORS_HEADER_BYTES"): "upper bound on safetensors JSON header read (input validation)",
     ("qf_file_hints.py", "_MAX_COMFY_QUANT_PAYLOAD_BYTES"): "upper bound on per-tensor .comfy_quant JSON payload read (input validation)",
     ("qf_file_hints.py", "_SUPPORTED_CONVROT_GROUPSIZE"): "canonical ConvRot rotation block size (256) supported by the engine's ConvRot kernels (format ABI, not a model fact)",

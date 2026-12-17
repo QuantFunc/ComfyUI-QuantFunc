@@ -2,8 +2,9 @@
 
 Single-pass two-stage progressive sampler for MiniMax-H3 audio+video (and video-only)
 workflows that eliminates Stage 2 audio re-noising and audio_scale double-scaling:
-  1. Stage 1 runs deterministic `euler` over `sigmas[:split_step + 1]`, capturing
-     `(x_km1, x0_km1)` at `step == split_step - 1` (in model-input coordinates).
+  1. Stage 1 runs the selected sampler (default `lcm`, or any wired
+     ComfyUI `SAMPLER`) over `sigmas[:split_step + 1]`, capturing `(x_km1, x0_km1)`
+     at `step == split_step - 1` (in model-input coordinates).
   2. Video `x0_km1` is mapped to storage space, upscaled via `qf_h3_latent_upscaler`
      (FP32 3D/2D neural upscaler or classic interpolation), and mapped back to model-input
      coordinates to form `video_x0_high`.
@@ -11,7 +12,7 @@ workflows that eliminates Stage 2 audio re-noising and audio_scale double-scalin
      the Stage 2 video resume state and the zero-restart storage-space audio resume state
      (`audio_x_k / ((1 - sigma_k) * audio_scale)`), preventing `audio_scale` double-scaling
      when Stage 2 `CFGGuider.inner_sample` invokes `process_latent_in`.
-  4. Stage 2 continues deterministic `euler` over `sigmas[split_step:]` with all-zero noise.
+  4. Stage 2 continues the same sampler over `sigmas[split_step:]` with all-zero noise.
 """
 
 import ctypes
@@ -93,6 +94,36 @@ def _import_qf_modules():
         except Exception:  # noqa: BLE001
             qfh3up = None
     return qfc, qfe, qfh3up
+
+
+def _import_flex_scheduler():
+    if __package__:
+        try:
+            from . import qf_h3_flex_scheduler as qf_flex  # noqa: PLC0415
+
+            return qf_flex
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        import qf_h3_flex_scheduler as qf_flex  # noqa: PLC0415
+
+        return qf_flex
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import importlib.util  # noqa: PLC0415
+        from pathlib import Path  # noqa: PLC0415
+
+        sched_path = Path(__file__).resolve().with_name("qf_h3_flex_scheduler.py")
+        if sched_path.is_file():
+            spec = importlib.util.spec_from_file_location("qf_h3_flex_scheduler", sched_path)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod
+    except Exception:  # noqa: BLE001
+        pass
+    return None
 
 
 def _get_progressive_params_cls():
@@ -509,7 +540,6 @@ class QuantFuncH3ProgressiveSampler:
                 "model": ("MODEL", {"tooltip": "Loaded MiniMax-H3 MODEL providing model_sampling and latent_format."}),
                 "guider_low": ("GUIDER", {"tooltip": "Stage 1 low-resolution guider."}),
                 "guider_high": ("GUIDER", {"tooltip": "Stage 2 high-resolution guider."}),
-                "sigmas": ("SIGMAS", {"tooltip": "Strictly decreasing sigma schedule ending at 0.0."}),
                 "latent_low": ("LATENT", {"tooltip": "Stage 1 low-resolution AV or video latent."}),
                 "latent_high_template": (
                     "LATENT",
@@ -531,7 +561,10 @@ class QuantFuncH3ProgressiveSampler:
                         "min": 1,
                         "max": 64,
                         "step": 1,
-                        "tooltip": "Number of Euler steps executed at Stage 1 before progressive handoff to Stage 2.",
+                        "tooltip": (
+                            "Number of Stage 1 passes executed before progressive handoff to Stage 2 "
+                            "(when sigmas is disconnected, <= 2 auto-selects curved_4step and >= 3 selects two_stage_sharp)."
+                        ),
                     },
                 ),
                 "upscale_method": (
@@ -566,6 +599,21 @@ class QuantFuncH3ProgressiveSampler:
                         "tooltip": "Optional Multi-GPU configuration wired from QuantFunc Multi-GPU Config.",
                     },
                 ),
+                "sigmas": (
+                    "SIGMAS",
+                    {
+                        "tooltip": (
+                            "Optional strictly decreasing sigma schedule ending at 0.0. "
+                            "Defaults to curved_4step (split_step <= 2) or two_stage_sharp (split_step >= 3) when disconnected."
+                        ),
+                    },
+                ),
+                "sampler": (
+                    "SAMPLER",
+                    {
+                        "tooltip": "Optional ComfyUI SAMPLER (e.g. from KSamplerSelect: lcm, euler, etc.). Defaults to 'lcm' when disconnected.",
+                    },
+                ),
             },
         }
 
@@ -574,9 +622,10 @@ class QuantFuncH3ProgressiveSampler:
     FUNCTION = "sample"
     CATEGORY = "model/sampling/custom"
     DESCRIPTION = (
-        "Executes two-stage progressive Euler sampling for MiniMax-H3: upscales Stage 1 video "
-        "denoised latents to Stage 2 resolution while continuing the audio ODE seamlessly "
-        "without audio noise restart or audio_scale double-scaling."
+        "Executes two-stage progressive sampling for MiniMax-H3 with user-selectable sampler "
+        "(defaults to lcm) and optional sigma schedule (auto-fallback when disconnected): "
+        "upscales Stage 1 video denoised latents to Stage 2 resolution while continuing the audio "
+        "ODE seamlessly without audio noise restart or audio_scale double-scaling."
     )
 
     def sample(
@@ -584,15 +633,16 @@ class QuantFuncH3ProgressiveSampler:
         model,
         guider_low,
         guider_high,
-        sigmas,
-        latent_low,
-        latent_high_template,
+        sigmas=None,
+        latent_low=None,
+        latent_high_template=None,
         noise_seed=0,
         split_step=1,
         upscale_method="nearest-exact",
         upscale_model="none",
         sharpness=1,
         parallel_config=None,
+        sampler=None,
     ):
         import torch  # noqa: PLC0415
         import comfy.model_management as mm  # noqa: PLC0415
@@ -614,6 +664,28 @@ class QuantFuncH3ProgressiveSampler:
             if isinstance(sharpness, bool) or not isinstance(sharpness, int) or not (1 <= sharpness <= 6):
                 raise ValueError(f"QuantFuncH3ProgressiveSampler: sharpness must be an int in [1, 6], got {sharpness!r}")
             sharp = int(sharpness)
+
+        if sampler is not None and not callable(getattr(sampler, "sample", None)):
+            raise ValueError(
+                "QuantFuncH3ProgressiveSampler: sampler must provide a callable .sample(...) method "
+                "(wire KSamplerSelect or leave disconnected for default lcm)"
+            )
+        if isinstance(split_step, bool) or not isinstance(split_step, int) or split_step < 1:
+            raise ValueError(
+                f"QuantFuncH3ProgressiveSampler: split_step must be a positive integer, got {split_step!r}"
+            )
+        if sigmas is None:
+            qf_flex = _import_flex_scheduler()
+            if qf_flex is None or not callable(getattr(qf_flex, "compute_sigmas_list", None)):
+                raise RuntimeError(
+                    "QuantFuncH3ProgressiveSampler: default sigma schedule requires qf_h3_flex_scheduler"
+                )
+            default_steps, default_sched = ("4", "curved_4step") if int(split_step) <= 2 else ("6", "two_stage_sharp")
+            sigmas = torch.tensor(
+                qf_flex.compute_sigmas_list(model, steps=default_steps, schedule=default_sched),
+                dtype=torch.float32,
+                device="cpu",
+            )
 
         _total_steps, sigma_km1, sigma_k = _validate_sigmas_and_split(sigmas, split_step)
 
@@ -650,7 +722,7 @@ class QuantFuncH3ProgressiveSampler:
 
         sigmas_stage1 = sigmas[: split_step + 1]
         sigmas_stage2 = sigmas[split_step:]
-        sampler = csamplers.ksampler("euler")
+        active_sampler = csamplers.ksampler("lcm") if sampler is None else sampler
         disable_pbar = not bool(getattr(cutils, "PROGRESS_BAR_ENABLED", True))
 
         captured = {}
@@ -664,7 +736,7 @@ class QuantFuncH3ProgressiveSampler:
         guider_low.sample(
             noise_low,
             samples_low,
-            sampler,
+            active_sampler,
             sigmas_stage1,
             denoise_mask=None,
             callback=_stage1_cb,
@@ -744,7 +816,7 @@ class QuantFuncH3ProgressiveSampler:
         samples_out = guider_high.sample(
             zero_noise,
             stage2_latent,
-            sampler,
+            active_sampler,
             sigmas_stage2,
             denoise_mask=None,
             callback=_stage2_cb,

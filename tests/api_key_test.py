@@ -3724,7 +3724,7 @@ class ClientAuthMutations(unittest.TestCase):
         def mut_eng_vae_sync(src):
             anchor = "    @classmethod\n    def create(\n"
             self.assertIn(anchor, src)
-            target = "        _sync_native_auth_config(lib, api_key_override=api_key_override, device_id=max(0, int(device_id)))"
+            target = "        _sync_native_auth_config(lib, api_key_override=api_key_override, cache_dir=ov_cache, device_id=max(0, int(device_id)))"
             self.assertIn(target, src)
             return src.replace(target, "        pass", 1)
 

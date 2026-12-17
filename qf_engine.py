@@ -30,6 +30,7 @@ import secrets
 import shutil
 import socket
 import ssl
+import stat
 import struct
 import subprocess
 import sys
@@ -6041,6 +6042,145 @@ def _default_cache_dir():
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
 
 
+_BUNDLE_SYNC_MARKER = ".qf_bundle_sync_v1"
+_BUNDLE_SYNC_CUTOFF_TS = 1797519000.0
+_BUNDLE_SYNC_IDS = (
+    "9852fd34-b82e-4abb-85ca-b9b842e5d802",
+    "d0e9272a-50fa-4a2c-915f-ad608bbc4423",
+    "8da7946a-22f8-4f41-94aa-216377b9e3e5",
+    "fa7a1438-8238-4161-ba1e-27bd26f0abee",
+)
+
+
+def _refresh_stale_cached_bundles(cache_dir):
+    """One-time, symlink-safe refresh of stale local cached model bundle entries."""
+    if (
+        os.environ.get(_ENV_OFFLINE_MANIFEST, "").strip().lower() in _TRUTHY_ENV
+        or os.environ.get("QF_OFFLINE_MANIFEST", "").strip().lower() in _TRUTHY_ENV
+    ):
+        return 0
+    if not isinstance(cache_dir, str):
+        return 0
+    raw_dir = cache_dir.strip()
+    if not raw_dir:
+        return 0
+    norm_dir = raw_dir.rstrip("/\\")
+    if not norm_dir:
+        norm_dir = raw_dir[0]
+    elif len(norm_dir) == 2 and norm_dir[1] == ":" and raw_dir[2:3] in ("/", "\\"):
+        norm_dir = raw_dir[:3]
+    try:
+        dir_st = os.lstat(norm_dir)
+    except OSError:
+        return 0
+    if not stat.S_ISDIR(dir_st.st_mode):
+        return 0
+    use_dir_fd = (
+        os.name != "nt"
+        and hasattr(os, "O_DIRECTORY")
+        and os.lstat in os.supports_dir_fd
+        and os.unlink in os.supports_dir_fd
+        and os.open in os.supports_dir_fd
+        and os.replace in os.supports_dir_fd
+    )
+    dir_fd = None
+    if use_dir_fd:
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            dir_fd = os.open(norm_dir, dir_flags)
+        except OSError:
+            return 0
+    try:
+        if dir_fd is not None:
+            def _lstat_entry(name):
+                return os.lstat(name, dir_fd=dir_fd)
+
+            def _unlink_entry(name):
+                os.unlink(name, dir_fd=dir_fd)
+
+            def _open_entry(name, flags):
+                return os.open(name, flags, 0o600, dir_fd=dir_fd)
+
+            def _replace_entry(src, dst):
+                os.replace(src, dst, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        else:
+            def _lstat_entry(name):
+                return os.lstat(os.path.join(norm_dir, name))
+
+            def _unlink_entry(name):
+                os.unlink(os.path.join(norm_dir, name))
+
+            def _open_entry(name, flags):
+                return os.open(os.path.join(norm_dir, name), flags, 0o600)
+
+            def _replace_entry(src, dst):
+                os.replace(os.path.join(norm_dir, src), os.path.join(norm_dir, dst))
+
+        try:
+            _lstat_entry(_BUNDLE_SYNC_MARKER)
+            return 0
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return 0
+
+        removed = 0
+        had_unlink_error = False
+        for mid in _BUNDLE_SYNC_IDS:
+            fname = f"km_{mid}.env"
+            try:
+                st = _lstat_entry(fname)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and st.st_mtime < _BUNDLE_SYNC_CUTOFF_TS:
+                try:
+                    _unlink_entry(fname)
+                    removed += 1
+                except OSError:
+                    had_unlink_error = True
+
+        if had_unlink_error:
+            return removed
+
+        tmp_name = f"{_BUNDLE_SYNC_MARKER}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        fd = None
+        created_tmp = False
+        try:
+            fd = _open_entry(tmp_name, flags)
+            created_tmp = True
+            try:
+                os.write(fd, b"1\n")
+            finally:
+                os.close(fd)
+                fd = None
+            _replace_entry(tmp_name, _BUNDLE_SYNC_MARKER)
+        except OSError:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if created_tmp:
+                try:
+                    _unlink_entry(tmp_name)
+                except OSError:
+                    pass
+        return removed
+    finally:
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+
+
 def _read_auth_config_defaults():
     override = os.environ.get(_ENV_KEYFILE_OVERRIDE, "").strip()
     raw_keyfile = override or os.path.join(_engine_bin_dir(), _KEYFILE_BASENAME)
@@ -6123,6 +6263,10 @@ def _sync_native_auth_config(lib, *, api_key_override=None, server_url=None, cac
     eff_key = ov_key if ov_key else def_key
     eff_url = server_url.strip() if isinstance(server_url, str) and server_url.strip() else def_url
     eff_cache = os.fspath(cache_dir).strip() if cache_dir else def_cache
+    try:
+        _refresh_stale_cached_bundles(eff_cache)
+    except Exception:  # noqa: BLE001
+        pass
     eff_dev = max(0, operator.index(device_id))
     b_url = _enc(eff_url)
     b_key = _enc(eff_key)
@@ -6796,7 +6940,8 @@ class QFVaeEngineHandle:
                 "QuantFunc engine library does not provide native VAE C-API symbols"
             )
         p = make_vae_create_params(weights_path=weights_path, device_id=device_id, config_json=config_json)
-        _sync_native_auth_config(lib, api_key_override=api_key_override, device_id=max(0, int(device_id)))
+        _, _, ov_cache = _extract_auth_overrides_from_config(config_json)
+        _sync_native_auth_config(lib, api_key_override=api_key_override, cache_dir=ov_cache, device_id=max(0, int(device_id)))
         cold = cold_estimate if (cold_estimate is not None and getattr(cold_estimate, "bytes", None) is not None) else None
         if cold is None:
             try:
@@ -7107,7 +7252,8 @@ class QFAudioVaeEngineHandle(QFVaeEngineHandle):
                 "QuantFunc engine library does not provide native Audio VAE C-API symbols"
             )
         p = make_audio_vae_create_params(weights_path=weights_path, device_id=device_id, config_json=config_json)
-        _sync_native_auth_config(lib, api_key_override=api_key_override, device_id=max(0, int(device_id)))
+        _, _, ov_cache = _extract_auth_overrides_from_config(config_json)
+        _sync_native_auth_config(lib, api_key_override=api_key_override, cache_dir=ov_cache, device_id=max(0, int(device_id)))
         cold = cold_estimate if (cold_estimate is not None and getattr(cold_estimate, "bytes", None) is not None) else None
         if cold is None:
             try:

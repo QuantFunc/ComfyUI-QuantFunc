@@ -399,7 +399,7 @@ class TestSchedules(unittest.TestCase):
 
     def test_4step_and_curved_4step_native_solver(self):
         # Pure-Python 4-step standard and two_stage_sharp remain strictly decreasing length-5 schedules
-        for sched_name in ("standard", "two_stage_sharp"):
+        for sched_name in ("standard", "two_stage_sharp", "simple"):
             (sig4,) = self.node.get_sigmas(self.h3_model, "4", sched_name)
             self.assertEqual(sig4.shape, (5,))
             self.assertEqual(sig4[0].item(), 1.0)
@@ -525,6 +525,41 @@ class TestSchedules(unittest.TestCase):
             self.assertTrue(torch.equal(sig_live, exp_live))
             self.assertGreater(float((sig_live - sig8_sharp).abs().max().item()), 0.03)
 
+    def test_simple_preset_uniform_q_grid_and_pure_python(self):
+        # 4-step simple at shift=12 matches official LightX2V / BasicScheduler(simple, 4) exact sigmas
+        ref4_s12 = torch.tensor(
+            [_time_snr_shift(12.0, q) for q in (1.0, 0.75, 0.5, 0.25, 0.0)],
+            dtype=torch.float32,
+        )
+        with mock.patch.object(
+            sched_mod, "_require_enhance_lib", side_effect=AssertionError("simple must stay pure-Python")
+        ):
+            (sig4,) = self.node.get_sigmas(self.h3_model, "4", "simple")
+        self.assertTrue(torch.equal(sig4, ref4_s12))
+        self.assertAlmostEqual(sig4[1].item(), 12.0 * 0.75 / (1.0 + 11.0 * 0.75), delta=1e-6)
+        self.assertAlmostEqual(sig4[2].item(), 12.0 * 0.5 / (1.0 + 11.0 * 0.5), delta=1e-6)
+        self.assertAlmostEqual(sig4[3].item(), 0.8, delta=1e-6)
+
+        # Tracks live shift (e.g. shift=6 for 768p FL2VA Turbo)
+        m6 = _wrap_model(_FakeModelSamplingAV(shift=6.0, audio_shift=3.0))
+        ref4_s6 = torch.tensor(
+            [_time_snr_shift(6.0, q) for q in (1.0, 0.75, 0.5, 0.25, 0.0)],
+            dtype=torch.float32,
+        )
+        (sig4_s6,) = self.node.get_sigmas(m6, "4", "simple")
+        self.assertTrue(torch.equal(sig4_s6, ref4_s6))
+
+        # All step choices (4/6/7/8/9/10) produce exact uniform q-grid sigmas
+        for choice in sched_mod.STEP_CHOICES:
+            k = int(choice)
+            ref = torch.tensor(
+                [_time_snr_shift(12.0, (k - i) / k) for i in range(k + 1)],
+                dtype=torch.float32,
+            )
+            (sig,) = self.node.get_sigmas(self.h3_model, choice, "simple")
+            self.assertEqual(sig.shape, (k + 1,))
+            self.assertTrue(torch.equal(sig, ref))
+
 
 class TestModelSampling(unittest.TestCase):
     def setUp(self):
@@ -630,7 +665,7 @@ class TestNodeContract(unittest.TestCase):
         self.assertTrue(opts.get("tooltip"))
         self.assertEqual(list(spec["optional"]), ["schedule"])
         s_choices, s_opts = spec["optional"]["schedule"]
-        self.assertEqual(s_choices, ["standard", "two_stage_sharp", "curved_4step"])
+        self.assertEqual(s_choices, ["standard", "two_stage_sharp", "curved_4step", "simple"])
         self.assertEqual(s_opts.get("default"), "standard")
         self.assertIsInstance(s_opts.get("tooltip"), str)
         self.assertTrue(s_opts.get("tooltip"))
@@ -726,7 +761,7 @@ class TestNodeContract(unittest.TestCase):
                     self.assertFalse(ok, f"validate_inputs unexpectedly accepted {bad_choice!r}")
 
                 prompt["12"]["inputs"]["steps"] = "8"
-                for sched_choice in ("standard", "two_stage_sharp", "curved_4step"):
+                for sched_choice in ("standard", "two_stage_sharp", "curved_4step", "simple"):
                     prompt["12"]["inputs"]["schedule"] = sched_choice
                     ok, errs, _ = asyncio.run(
                         comfy_env["execution"].validate_inputs("p", prompt, "12", {"1": (True, [], [])})
@@ -1091,6 +1126,19 @@ class TestMutations(unittest.TestCase):
             mut_bypass_curved,
             TestSchedules,
             "test_4step_and_curved_4step_native_solver",
+        )
+
+    # M10: redirecting simple anchors to standard anchors must fail
+    def test_mutation_simple_anchors_caught(self):
+        def mut_simple_to_std(src):
+            target = '"simple": SIMPLE_ANCHORS,'
+            self.assertIn(target, src)
+            return src.replace(target, '"simple": DEFAULT_FLEX_ANCHORS,', 1)
+
+        self._run_with_mutated_module(
+            mut_simple_to_std,
+            TestSchedules,
+            "test_simple_preset_uniform_q_grid_and_pure_python",
         )
 
 
