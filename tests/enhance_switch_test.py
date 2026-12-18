@@ -148,8 +148,8 @@ for _w, _t in _notes + [(w, p) for w, p in _doc_qe if p]:
     _bad += [(_w, m.group(0)) for m in [_PLAIN.search(_t)] if m]
 for _w, _t in _all_wf_notes + [(w, p) for w, p in _doc_qe if p]:
     _bad += [(_w, x) for x in bt.term_hits(_t) + bt.mode_id_hits(_t) + bt.desc_hits(_t, set(), bt.NOTE_PARTS, set())]
-check(len(_notes) == 5 and len(_all_wf_notes) == 42 and not _bad,
-      "arm1b: all 42 workflow notes, README and USER_GUIDE describe quality_enhance cleanly and carry no banned term, "
+check(len(_notes) == 5 and len(_all_wf_notes) == 44 and not _bad,
+      "arm1b: all 44 workflow notes, README and USER_GUIDE describe quality_enhance cleanly and carry no banned term, "
       "NOTE_PARTS hit, number or earlier option name (%s)" % (_bad or "clean"))
 
 # ---- arm 1c (C03 / M9d): _PLAIN allows exact default "0.0" while rejecting non-zero ratios ----

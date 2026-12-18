@@ -202,9 +202,9 @@ class VerifyIntegrityTests(unittest.TestCase):
         cn_urls = self.mod.build_download_urls(manifest, asset, mirror="cn")
         self.assertEqual([s for s, _ in global_urls], ["r2"])
         self.assertEqual([s for s, _ in cn_urls], ["r2"])
-        self.assertEqual(global_urls[0][1], "https://releases.quantfunc.com/engine/0.0.28/linux/libquantfunc.so")
+        self.assertEqual(global_urls[0][1], "https://releases.quantfunc.com/engine/0.0.29/linux/libquantfunc.so")
         win_urls = self.mod.build_download_urls(manifest, win_asset, mirror="global")
-        self.assertEqual(win_urls, [("r2", "https://releases.quantfunc.com/engine/0.0.28/windows/quantfunc.dll")])
+        self.assertEqual(win_urls, [("r2", "https://releases.quantfunc.com/engine/0.0.29/windows/quantfunc.dll")])
         for _src, url in global_urls + win_urls:
             self.assertNotIn("api." + "github.com", url.lower())
             self.assertNotIn(".r2.dev", url.lower())

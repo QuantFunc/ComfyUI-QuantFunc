@@ -52,7 +52,7 @@
         }
       ],
       "properties": {
-        "qf_layout": 9,
+        "qf_layout": 10,
         "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncWan22Loader"
       },
@@ -66,7 +66,7 @@
         0.0,
         true,
         false,
-        0.0,
+        0,
         "auto"
       ],
       "widgets_values_named": {
@@ -78,7 +78,7 @@
         "step_cache": 0.0,
         "quality_enhance": true,
         "pinned_memory": false,
-        "refine_step_pct": 0.0,
+        "refine_steps": 0,
         "refine_step_anchor": "auto"
       }
     },
@@ -108,7 +108,7 @@
         }
       ],
       "properties": {
-        "qf_layout": 9,
+        "qf_layout": 10,
         "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncWan22Loader"
       },
@@ -122,7 +122,7 @@
         0.0,
         true,
         false,
-        0.0,
+        0,
         "auto"
       ],
       "widgets_values_named": {
@@ -134,7 +134,7 @@
         "step_cache": 0.0,
         "quality_enhance": true,
         "pinned_memory": false,
-        "refine_step_pct": 0.0,
+        "refine_steps": 0,
         "refine_step_anchor": "auto"
       }
     },

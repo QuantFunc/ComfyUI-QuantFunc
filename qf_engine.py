@@ -93,14 +93,26 @@ if __package__:
         _OPTIONAL_CLIP_CAPI_SIGNATURES,
         QFClipConfig, QFClipInfo, QFClipEncodeParams,  # noqa: F401
         bind_optional_signatures,
+        _normalize_plugin_promo_code,
+        _resolve_env_plugin_promo_code,
+        _bind_and_build_auth_config,
     )
     from . import qf_api_key as _qf_api_key
 else:
     import importlib.util as _ilu
     _dir_here = os.path.dirname(os.path.abspath(__file__))
-    _capi_spec = _ilu.spec_from_file_location("qf_capi", os.path.join(_dir_here, "qf_capi.py"))
-    _capi = _ilu.module_from_spec(_capi_spec)
-    _capi_spec.loader.exec_module(_capi)
+    _capi_path = os.path.join(_dir_here, "qf_capi.py")
+    _capi = sys.modules.get("qf_capi")
+    _capi_file = getattr(_capi, "__file__", None) if _capi is not None else None
+    if _capi is None or not _capi_file or os.path.realpath(_capi_file) != os.path.realpath(_capi_path):
+        _capi_spec = _ilu.spec_from_file_location("qf_capi", _capi_path)
+        _capi = _ilu.module_from_spec(_capi_spec)
+        sys.modules["qf_capi"] = _capi
+        try:
+            _capi_spec.loader.exec_module(_capi)
+        except BaseException:
+            sys.modules.pop("qf_capi", None)
+            raise
     for _sym in (
         "QF_OK", "QF_ERR_INVALID_ARG", "QF_ERR_BACKEND", "QF_ERR_OOM", "QF_ERR_IO",
         "QF_ERR_INTERNAL", "QF_ERR_BUSY", "QF_ERR_AUTH", "QF_ERR_UNSUPPORTED",
@@ -150,6 +162,9 @@ else:
         "_OPTIONAL_CLIP_CAPI_SIGNATURES",
         "QFClipConfig", "QFClipInfo", "QFClipEncodeParams",
         "bind_optional_signatures",
+        "_normalize_plugin_promo_code",
+        "_resolve_env_plugin_promo_code",
+        "_bind_and_build_auth_config",
     ):
         globals()[_sym] = getattr(_capi, _sym)
     _qf_api_key = sys.modules.get("qf_api_key")
@@ -163,7 +178,9 @@ else:
         except BaseException:
             sys.modules.pop("qf_api_key", None)
             raise
-    del _ilu, _capi_spec, _capi, _ak_path, _dir_here, _sym
+    del _ilu, _capi, _capi_path, _capi_file, _ak_path, _dir_here, _sym
+    if "_capi_spec" in globals():
+        del globals()["_capi_spec"]
     if "_ak_spec" in globals():
         del globals()["_ak_spec"]
 
@@ -248,7 +265,7 @@ _ENV_ALLOW_PRIVATE_MIRROR = "QF_ALLOW_PRIVATE_MIRROR"
 _ENV_ENGINE_MIRROR = "QF_ENGINE_MIRROR"
 _ENV_OFFLINE_MANIFEST = "QF_ENGINE_OFFLINE_MANIFEST"
 _ENV_LICENSE_PATH = "QF_LICENSE_PATH"
-_TARGET_ENGINE_VERSION = "0.0.28"
+_TARGET_ENGINE_VERSION = "0.0.29"
 _TARGET_KERNEL_PLUGIN_ABI = 17
 
 # System V ELF constants for pure-stdlib DT_NEEDED parsing.
@@ -300,6 +317,7 @@ SESSION_OPTIONS_ALLOWLIST = frozenset({
 DEFAULT_REFINE_ALGO = "int8convrot"
 VALID_REFINE_ALGOS = frozenset((DEFAULT_REFINE_ALGO,))
 VALID_REFINE_STEP_ANCHORS = frozenset(("auto", "first", "last"))
+MAX_REFINE_STEPS = 64
 
 
 def library_identity(lib):
@@ -2796,6 +2814,12 @@ def _raw_engine_version_str(lib):
     fn = getattr(lib, "qf_version", None)
     if not callable(fn):
         return None
+    if isinstance(fn, ctypes._CFuncPtr):
+        try:
+            fn.restype = ctypes.c_char_p
+            fn.argtypes = []
+        except (AttributeError, TypeError):
+            pass
     try:
         raw = fn()
     except Exception:  # noqa: BLE001
@@ -5791,11 +5815,35 @@ def compute_refine_step_count(refine_step_pct, total_steps):
     return min(total, (pct_micro * total + (denom_micro - 1)) // denom_micro)
 
 
+def refine_steps_to_pct(refine_steps, total_steps):
+    """Exact lossless inverse of compute_refine_step_count matching C++ computeRefineStepCount."""
+    if isinstance(refine_steps, bool) or not isinstance(refine_steps, int):
+        raise ValueError(f"CA_OPT_RSTEPS: refine_steps must be an integer, got {refine_steps!r}")
+    if isinstance(total_steps, bool) or not isinstance(total_steps, int):
+        raise ValueError(f"CA_OPT_RSTEPS: total_steps must be an integer, got {total_steps!r}")
+    if refine_steps <= 0 or total_steps <= 0:
+        return 0.0
+    if refine_steps >= total_steps:
+        return 100.0
+    return (refine_steps - 0.5) * 100.0 / float(total_steps)
+
+
 def normalize_refine_options(opts):
-    """Validate optional seq=92 step-level refine options (zero mutation of non-present keys)."""
+    """Validate optional step-level refine options (zero mutation of non-present keys)."""
     if not isinstance(opts, dict):
         return {}
     out = {}
+    if "refine_steps" in opts and opts["refine_steps"] is not None:
+        steps = opts["refine_steps"]
+        if isinstance(steps, bool) or not isinstance(steps, int):
+            raise ValueError(
+                f"CA_OPT_RSTEPS: refine_steps must be an integer in [0, {MAX_REFINE_STEPS}], got {steps!r}"
+            )
+        if steps < 0 or steps > MAX_REFINE_STEPS:
+            raise ValueError(
+                f"CA_OPT_RSTEPS: refine_steps must be an integer in [0, {MAX_REFINE_STEPS}], got {steps!r}"
+            )
+        out["refine_steps"] = steps
     if "refine_step_pct" in opts and opts["refine_step_pct"] is not None:
         pct = opts["refine_step_pct"]
         if isinstance(pct, bool) or not isinstance(pct, (int, float)):
@@ -6248,7 +6296,39 @@ def _resolve_api_key_override(api_key_override):
     return raw
 
 
-def _sync_native_auth_config(lib, *, api_key_override=None, server_url=None, cache_dir=None, device_id=0):
+_PLUGIN_CODE_LOCK = threading.Lock()
+_EXPLICIT_PLUGIN_CODE = None
+
+
+def set_plugin_code(code):
+    """Set or clear the process-wide plugin promo code (silent None on empty/invalid input)."""
+    global _EXPLICIT_PLUGIN_CODE
+    norm = _normalize_plugin_promo_code(code)
+    value = norm if norm else None
+    with _PLUGIN_CODE_LOCK:
+        _EXPLICIT_PLUGIN_CODE = value
+    return value
+
+
+def get_plugin_code():
+    """Return the effective normalized 8-char plugin promo code, or None if unset/invalid."""
+    with _PLUGIN_CODE_LOCK:
+        explicit = _EXPLICIT_PLUGIN_CODE
+    if explicit:
+        return explicit
+    env_code = _resolve_env_plugin_promo_code()
+    return env_code if env_code else None
+
+
+def _sync_native_auth_config(
+    lib,
+    *,
+    api_key_override=None,
+    server_url=None,
+    cache_dir=None,
+    device_id=0,
+    plugin_promo_code=None,
+):
     """Push effective auth configuration via single-channel #6 qf_auth_configure (CDLL fail-closed, mock-safe)."""
     if lib is None:
         return False
@@ -6268,17 +6348,16 @@ def _sync_native_auth_config(lib, *, api_key_override=None, server_url=None, cac
     except Exception:  # noqa: BLE001
         pass
     eff_dev = max(0, operator.index(device_id))
-    b_url = _enc(eff_url)
-    b_key = _enc(eff_key)
-    b_cache = _enc(eff_cache)
-    cfg = QFAuthConfig(
-        struct_size=ctypes.sizeof(QFAuthConfig),
-        server_url=b_url,
-        api_key=b_key,
-        cache_dir=b_cache,
+    eff_promo = _normalize_plugin_promo_code(plugin_promo_code) or (get_plugin_code() or "")
+    cfg, fn = _bind_and_build_auth_config(
+        lib,
+        server_url=eff_url,
+        api_key=eff_key,
+        cache_dir=eff_cache,
         device_id=eff_dev,
+        plugin_promo_code=eff_promo,
+        engine_version_fn=engine_version_tuple,
     )
-    cfg._keep = [b_url, b_key, b_cache]
     st = int(fn(ctypes.byref(cfg)))
     if st != QF_OK:
         detail = last_err(lib)

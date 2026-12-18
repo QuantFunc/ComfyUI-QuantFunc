@@ -525,6 +525,7 @@ class QFSessionModelMixin:
         self._qf_rank_pin = None
         self._qf_target_device_id = None
         self._qf_parallel_cfg = None
+        self._qf_refine_steps = None
         self._qf_refine_step_pct = None
         self._qf_refine_step_anchor = None
         self._qf_sess_t0 = None
@@ -562,22 +563,61 @@ class QFSessionModelMixin:
             return False
         return len(sig_vals) < 2 or abs(float(sig_vals[0]) - float(sig_vals[1])) <= 1e-6
 
-    def set_refine_options(self, refine_step_pct=None, refine_step_anchor=None):
-        """Configure step-level precision refine options (seq=92)."""
+    def set_refine_options(self, refine_steps=None, refine_step_pct=None, refine_step_anchor=None):
+        """Configure step-level precision refine options."""
         norm = qfe.normalize_refine_options(
             {
+                "refine_steps": refine_steps,
                 "refine_step_pct": refine_step_pct,
                 "refine_step_anchor": refine_step_anchor,
             }
         )
+        self._qf_refine_steps = norm.get("refine_steps")
         self._qf_refine_step_pct = norm.get("refine_step_pct")
         self._qf_refine_step_anchor = norm.get("refine_step_anchor")
 
-    def _effective_refine_opts(self):
+    def _effective_refine_opts(self, total_steps=None):
+        explicit_steps = getattr(self, "_qf_refine_steps", None)
         explicit_pct = getattr(self, "_qf_refine_step_pct", None)
         explicit_anc = getattr(self, "_qf_refine_step_anchor", None)
         raw_env_pct = os.environ.get("QF_REFINE_STEP_PCT", "").strip()
         raw_env_anc = os.environ.get("QF_REFINE_STEP_ANCHOR", "").strip()
+        anc = explicit_anc if explicit_anc is not None else (raw_env_anc or None)
+        qf_eng = getattr(self, "_qf", None)
+        lib = getattr(qf_eng, "lib", None) if qf_eng is not None else None
+        is_real_or_ver = qfe.is_real_or_versioned_engine_lib(lib)
+
+        if explicit_steps is not None:
+            norm = qfe.normalize_refine_options(
+                {
+                    "refine_steps": explicit_steps,
+                    "refine_step_anchor": anc,
+                }
+            )
+            eff_steps = norm["refine_steps"]
+            if eff_steps == 0:
+                needs_zero_suppress = bool(getattr(self, "_ENGINE_HAS_DEFAULT_REFINE", False)) or bool(raw_env_pct)
+                if not needs_zero_suppress:
+                    return {}
+                if not is_real_or_ver or qfe.engine_supports_v028(lib):
+                    return {"refine_step_pct": 0.0}
+                return {}
+            if is_real_or_ver:
+                qfe.assert_engine_supports_v028(lib, "step-level precision refinement")
+            ts = total_steps
+            if ts is None:
+                ns = getattr(self, "_num_steps", None)
+                ts = ns if isinstance(ns, int) and not isinstance(ns, bool) and ns > 0 else None
+            if ts is None:
+                return {}
+            out = {
+                "refine_step_pct": qfe.refine_steps_to_pct(eff_steps, ts),
+                "refine_algo": qfe.DEFAULT_REFINE_ALGO,
+            }
+            if "refine_step_anchor" in norm:
+                out["refine_step_anchor"] = norm["refine_step_anchor"]
+            return out
+
         pct = explicit_pct
         if pct is None and raw_env_pct:
             try:
@@ -586,7 +626,6 @@ class QFSessionModelMixin:
                 raise ValueError(
                     f"CA_OPT_RPCT: invalid QF_REFINE_STEP_PCT={raw_env_pct!r}; expected finite number in [0, 100]"
                 ) from exc
-        anc = explicit_anc if explicit_anc is not None else (raw_env_anc or None)
         if pct is None and anc is None:
             return {}
         norm = qfe.normalize_refine_options(
@@ -595,9 +634,6 @@ class QFSessionModelMixin:
                 "refine_step_anchor": anc,
             }
         )
-        qf_eng = getattr(self, "_qf", None)
-        lib = getattr(qf_eng, "lib", None) if qf_eng is not None else None
-        is_real_or_ver = qfe.is_real_or_versioned_engine_lib(lib)
         eff_pct = norm.get("refine_step_pct")
         if eff_pct == 0.0:
             needs_zero_suppress = bool(getattr(self, "_ENGINE_HAS_DEFAULT_REFINE", False)) or bool(raw_env_pct)
@@ -871,6 +907,20 @@ class QFSessionModelMixin:
         bpx.max_context_dims = (ctypes.c_int32 * 3)(*(int(v) for v in max_context_dims))
         self._max_ctx_seq = 0
         bpx.cond_dtype = cond_dtype
+        if (
+            isinstance(opts, dict)
+            and "refine_step_pct" not in opts
+            and getattr(self, "_qf_refine_steps", None) is not None
+            and isinstance(self._num_steps, int)
+            and not isinstance(self._num_steps, bool)
+            and self._num_steps > 0
+        ):
+            ref_fn = getattr(self, "_effective_refine_opts", None)
+            if callable(ref_fn):
+                ref_opts = ref_fn(total_steps=self._num_steps)
+                if ref_opts:
+                    opts = dict(opts)
+                    opts.update(ref_opts)
         validate_sess_fn = getattr(qfe, "validate_session_options", None)
         if callable(validate_sess_fn):
             opts = validate_sess_fn(opts)
@@ -1020,7 +1070,7 @@ class QFSessionModelMixin:
     _SESSION_DIALS = (
         "_step_cache", "_block_cache", "_attn_backend", "_sol_tau",
         "_sol_options", "_video_enhance", "_cond_select_options", "_loader_refs_speedup",
-        "_qf_parallel_cfg", "_qf_refine_step_pct", "_qf_refine_step_anchor",
+        "_qf_parallel_cfg", "_qf_refine_steps", "_qf_refine_step_pct", "_qf_refine_step_anchor",
     )
 
     def _effective_cat_ratio(self, quality_enhance):

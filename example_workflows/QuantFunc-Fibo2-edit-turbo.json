@@ -52,7 +52,7 @@
         }
       ],
       "properties": {
-        "qf_layout": 9,
+        "qf_layout": 10,
         "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncFibo2Loader",
         "models": [
@@ -73,7 +73,7 @@
         true,
         true,
         false,
-        0.0,
+        0,
         "auto"
       ]
     },

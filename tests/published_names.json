@@ -27,6 +27,14 @@
   "Minimax-H3-Quantfunc-4bit": {
    "loader": "native",
    "files": {
+    "minimax_h3_fl2va_4step_quantfunc_int4.safetensors": {
+     "preset": "minimax-h3-fl2va",
+     "arm": "transformer1"
+    },
+    "minimax_h3_fl2va_4step_quantfunc_nvfp4.safetensors": {
+     "preset": "minimax-h3-fl2va",
+     "arm": "transformer1"
+    },
     "minimax_h3_fl2va_6step_quantfunc_int4.safetensors": {
      "preset": "minimax-h3-fl2va",
      "arm": "transformer1"

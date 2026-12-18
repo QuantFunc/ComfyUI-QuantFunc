@@ -59,7 +59,7 @@ MODEL_CARD_CATALOG: dict[str, ModelCardSpec] = {
             "sm86": "UNVERIFIED: pending 4-SM E2E benchmark",
             "sm75": "UNVERIFIED: pending 4-SM E2E benchmark",
         },
-        notes="Supports refine_step_pct / refine_step_anchor with zero extra weight storage.",
+        notes="Supports refine_steps / refine_step_anchor with zero extra weight storage.",
     ),
     "minimax-h3-int4-v2": ModelCardSpec(
         model_id="minimax-h3-int4-v2",

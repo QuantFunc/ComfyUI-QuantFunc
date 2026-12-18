@@ -2,7 +2,7 @@
 
 [Back to README](../README.md) · [User Guide](USER_GUIDE.md) · [Network Policy](NETWORK.md)
 
-Official QuantFunc PC Engine binaries (`0.0.28`, ABI v17) are distributed over HTTPS from **Cloudflare R2 (`https://releases.quantfunc.com/engine`)** — **Live now (`v0.0.28`)**: **cryptographically signed single-file release pointer verified offline against pinned release public keys**, strict anti-downgrade, strong-ETag HTTP Range resume (206 Partial Content) with exponential backoff, and whole-file SHA-256 checksums; **Coming soon (next release)**: Windows Authenticode code signing co-verified by **Google Cloud & SSL.com** (`MYNDEER LLC` + RFC 3161 timestamp, automatically enforced via native Win32 `WinVerifyTrust` once enabled in the signed release manifest — no client update required).
+Official QuantFunc PC Engine binaries (`0.0.29`, ABI v17) are distributed over HTTPS from **Cloudflare R2 (`https://releases.quantfunc.com/engine`)** — **Live now (`v0.0.29`)**: **cryptographically signed single-file release pointer verified offline against pinned release public keys**, strict anti-downgrade, strong-ETag HTTP Range resume (206 Partial Content) with exponential backoff, and whole-file SHA-256 checksums; **Coming soon (next release)**: Windows Authenticode code signing co-verified by **Google Cloud & SSL.com** (`MYNDEER LLC` + RFC 3161 timestamp, automatically enforced via native Win32 `WinVerifyTrust` once enabled in the signed release manifest — no client update required).
 
 > **Important Change in Engine 0.0.28+:**
 > - **Zero legacy monolithic CUDA math/vision runtime archives & zero `cuDNN 9.x`:** Engine `0.0.28` retires all legacy monolithic CUDA math/vision runtime archives and has zero `cuDNN 9.x` requirement. Only NVIDIA CUDA Runtime (`cudart`) and `cuBLAS` (`cublas` + `cublasLt`) are needed — and if your ComfyUI Python environment already ships matching PyTorch CUDA (`12.x` or `13.x`), **zero extra CUDA downloads are required**.
@@ -104,7 +104,7 @@ For standalone C-API verification without PyTorch CUDA loaded, set **both** `QF_
 
 ### Dual-Library Native Verification
 
-Verify both the Host engine library (`qf_version() == "0.0.28"`) and the per-SM Kernel plugin (`qf_kernel_plugin_abi_version() == 17`) *(in Branch B without PyTorch CUDA, export both `QF_NATIVE_ALLOW_UNVERIFIED_TOOLCHAIN=1` and `QF_NATIVE_SO_PATH=<ENGINE_DIR>/<libquantfunc.so|quantfunc.dll>` first)*:
+Verify both the Host engine library (`qf_version() == "0.0.29"`) and the per-SM Kernel plugin (`qf_kernel_plugin_abi_version() == 17`) *(in Branch B without PyTorch CUDA, export both `QF_NATIVE_ALLOW_UNVERIFIED_TOOLCHAIN=1` and `QF_NATIVE_SO_PATH=<ENGINE_DIR>/<libquantfunc.so|quantfunc.dll>` first)*:
 
 ```bash
 python3 -c '
@@ -139,7 +139,7 @@ print("kernel ABI:", klib.qf_kernel_plugin_abi_version())
   - 安装与官方依赖配置：[`skills/quantfunc_install/SKILL.md`](../skills/quantfunc_install/SKILL.md)
   - 安全更新插件与引擎：[`skills/quantfunc_update/SKILL.md`](../skills/quantfunc_update/SKILL.md)
 - **核心变更（Engine 0.0.28+）：**
-  - 编译产物统一托管于 **Cloudflare R2（`https://releases.quantfunc.com/engine`）** —— **现已上线（`v0.0.28`）**：通过离线固定公钥验签的单文件加密签名发布指针 + 严防降级 + 强 `ETag` HTTP 字节区间断点续传（206 Partial Content）与 4 次指数退避重试 + 全文件 SHA-256；**Coming soon（下个版本上线）**：由 **Google Cloud 与 SSL.com** 联合签发认证的 Windows Authenticode 代码签名（`MYNDEER LLC` + RFC 3161 时间戳，签名清单开启后客户端自动通过原生 Win32 `WinVerifyTrust` 强制校验，无需升级客户端）。
+  - 编译产物统一托管于 **Cloudflare R2（`https://releases.quantfunc.com/engine`）** —— **现已上线（`v0.0.29`）**：通过离线固定公钥验签的单文件加密签名发布指针 + 严防降级 + 强 `ETag` HTTP 字节区间断点续传（206 Partial Content）与 4 次指数退避重试 + 全文件 SHA-256；**Coming soon（下个版本上线）**：由 **Google Cloud 与 SSL.com** 联合签发认证的 Windows Authenticode 代码签名（`MYNDEER LLC` + RFC 3161 时间戳，签名清单开启后客户端自动通过原生 Win32 `WinVerifyTrust` 强制校验，无需升级客户端）。
   - **彻底告别历史大体积依赖压缩包与 `cuDNN 9.x`**：若您的 ComfyUI Python 环境已安装对应主版本（CUDA 12 或 CUDA 13）的 PyTorch CUDA，**无需下载任何额外 CUDA 动态库**，且**严禁**向 `bin/<os>/<ver>-<sm>-cu<12|13>/` 重复复制 `libcublas` / `cublas64`（以免触发双 cuBLAS 冲突）。
   - 无 PyTorch CUDA 或独立环境时，请严格按上表 4 组合官方 NVIDIA PyPI 包（Linux/Windows × `cu12`/`cu13`）下载并在解压前强制校验表内官方 SHA-256；注意 CUDA 13 使用无后缀包名（`nvidia-cuda-runtime==13.0.96`、`nvidia-cublas==13.1.0.3`），CUDA 12 请钉选 `nvidia-cublas-cu12==12.8.4.1`（兼容 Linux 与 Windows）。
 - **常用手动命令：**

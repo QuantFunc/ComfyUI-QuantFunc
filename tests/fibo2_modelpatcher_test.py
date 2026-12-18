@@ -667,7 +667,7 @@ def test_fibo2_example_workflows_contract():
         loaders = [n for n in nodes if n["type"] == "QuantFuncFibo2Loader"]
         assert len(loaders) == 1
         loader = loaders[0]
-        assert loader["properties"]["qf_layout"] == 9
+        assert loader["properties"]["qf_layout"] == 10
         assert loader["properties"]["qf_sol_version"] == 3
         wv = loader["widgets_values"]
         assert len(wv) == 11

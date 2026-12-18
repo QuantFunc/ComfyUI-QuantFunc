@@ -52,7 +52,7 @@
         }
       ],
       "properties": {
-        "qf_layout": 9,
+        "qf_layout": 10,
         "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncQwenImageLoader"
       },
@@ -66,7 +66,7 @@
         true,
         false,
         false,
-        0.0,
+        0,
         "auto"
       ],
       "widgets_values_named": {
@@ -79,7 +79,7 @@
         "quality_enhance": true,
         "refs_speedup": false,
         "pinned_memory": false,
-        "refine_step_pct": 0.0,
+        "refine_steps": 0,
         "refine_step_anchor": "auto"
       }
     },

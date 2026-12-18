@@ -4293,7 +4293,9 @@ def _enforce_multigpu_entitlement_direct(native, world_size, device_id=0, api_ke
     if eff_world <= 1:
         return
     is_real_cdll = isinstance(native, ctypes.CDLL)
-    qfc = _import_qf_capi_fallback()
+    qfc, _, _ = _import_qf_modules()
+    if qfc is None:
+        qfc = _import_qf_capi_fallback()
     if qfc is None:
         if is_real_cdll:
             raise RuntimeError("QuantFuncRegionRefine requires qf_capi for multi-GPU authorization")
@@ -4384,17 +4386,19 @@ def _enforce_multigpu_entitlement_direct(native, world_size, device_id=0, api_ke
             os.makedirs(eff_cache, exist_ok=True)
         except OSError:
             pass
-        b_url = eff_url.encode("utf-8")
-        b_key = eff_key.encode("utf-8")
-        b_cache = eff_cache.encode("utf-8")
-        acfg = qfc.QFAuthConfig(
-            struct_size=ctypes.sizeof(qfc.QFAuthConfig),
-            server_url=b_url,
-            api_key=b_key,
-            cache_dir=b_cache,
+        if _qfe_mod is not None and callable(getattr(_qfe_mod, "get_plugin_code", None)):
+            eff_promo = _qfe_mod.get_plugin_code() or ""
+        else:
+            eff_promo = qfc._resolve_env_plugin_promo_code()
+        acfg, auth_fn = qfc._bind_and_build_auth_config(
+            native,
+            server_url=eff_url,
+            api_key=eff_key,
+            cache_dir=eff_cache,
             device_id=max(0, int(device_id)),
+            plugin_promo_code=eff_promo,
+            engine_version_fn=None,
         )
-        acfg._keep = [b_url, b_key, b_cache]
         st_ac = int(auth_fn(ctypes.byref(acfg)))
         if st_ac != qfc.QF_OK:
             detail = _last_err_text()

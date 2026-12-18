@@ -1341,26 +1341,24 @@ if _IMPORT_OK:
         "When enough RAM is free, the model is kept in locked system memory, which the rest of the PC cannot use while "
         "the model is loaded; on a PC with little RAM this can make the system unstable. "
         "Changing it reloads the model.")})
-    _REFINE_STEP_PCT_INPUT = ("FLOAT", {
-        "default": 0.0,
-        "min": 0.0,
-        "max": 100.0,
-        "step": 0.5,
+    _REFINE_STEPS_INPUT = ("INT", {
+        "default": 0,
+        "min": 0,
+        "max": 64,
+        "step": 1,
         "tooltip": (
-            "Share (0-100) of generation passes refined for higher accuracy. "
-            "0 (default) = off; 5.0 refines the first pass for runs up to 20 passes; "
-            "ignored when not applicable. Takes effect on the next run."
+            "Number of generation passes refined for higher accuracy (0 = off). "
+            "Higher values improve fine detail at modest runtime cost. Takes effect on the next run."
         ),
     })
-    _REFINE_STEP_PCT_MOSS_INPUT = ("FLOAT", {
-        "default": 5.0,
-        "min": 0.0,
-        "max": 100.0,
-        "step": 0.5,
+    _REFINE_STEPS_MOSS_INPUT = ("INT", {
+        "default": 1,
+        "min": 0,
+        "max": 64,
+        "step": 1,
         "tooltip": (
-            "Share (0-100) of generation passes refined for higher accuracy. "
-            "5.0 (default) refines the first pass for 1-20 passes; "
-            "set 1.0 for 1 pass up to 100 passes, or 0.0 to disable. Takes effect on the next run."
+            "Number of generation passes refined for higher accuracy (1 = default first-pass refinement; "
+            "0 = off). Higher values improve fine detail at modest runtime cost. Takes effect on the next run."
         ),
     })
     _REFINE_STEP_ANCHOR_CHOICES = ["auto", "first", "last"]
@@ -1390,6 +1388,7 @@ if _IMPORT_OK:
         "sol_end_percent": ("FLOAT", {}),
         "sol_min_tokens": ("INT", {}),
         "sol_sink_conditioning": ("STRING", {}),
+        "refine_step_pct": ("FLOAT", {}),
     }
 
     def _quality_enhance_on(quality_enhance=None, quality=None):
@@ -1526,6 +1525,7 @@ if _IMPORT_OK:
 
         QF_FAMILY = ""
         _DEFAULT_PINNED_MEMORY = False
+        _DEFAULT_REFINE_STEPS = 0
         RETURN_TYPES = ("MODEL",)
         FUNCTION = "load"
         CATEGORY = "loaders"
@@ -1537,7 +1537,7 @@ if _IMPORT_OK:
                             sol_tau=None, sol_version=None, sol_enabled=None,
                             sol_window_enabled=None, sol_min_tokens=None,
                             sol_sink_conditioning=None,
-                            refine_step_pct=None, refine_step_anchor=None):
+                            refine_steps=None, refine_step_pct=None, refine_step_anchor=None):
             try:
                 _attn_backend_to_engine(attention_backend)
                 _validate_cache_thresh("step_cache", step_cache)
@@ -1555,6 +1555,7 @@ if _IMPORT_OK:
                 )
                 qfe.normalize_refine_options(
                     {
+                        "refine_steps": refine_steps,
                         "refine_step_pct": refine_step_pct,
                         "refine_step_anchor": refine_step_anchor,
                     }
@@ -1567,11 +1568,14 @@ if _IMPORT_OK:
                          pinned_memory, sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                          sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
                          *, refs_speedup=False, step_cache=0.0, block_cache=0.0, parallel_config=None,
-                         refine_step_pct=None, refine_step_anchor=None):
+                         refine_steps=None, refine_step_pct=None, refine_step_anchor=None):
             step_cache = _validate_cache_thresh("step_cache", step_cache)
             block_cache = _validate_cache_thresh("block_cache", block_cache)
+            if refine_steps is None and refine_step_pct is None:
+                refine_steps = self._DEFAULT_REFINE_STEPS
             norm_refine = qfe.normalize_refine_options(
                 {
+                    "refine_steps": refine_steps,
                     "refine_step_pct": refine_step_pct,
                     "refine_step_anchor": refine_step_anchor,
                 }
@@ -1589,6 +1593,7 @@ if _IMPORT_OK:
             _arm_session_caches(mm, step_cache, block_cache)
             if mm is not None and norm_refine and hasattr(mm, "set_refine_options"):
                 mm.set_refine_options(
+                    refine_steps=norm_refine.get("refine_steps"),
                     refine_step_pct=norm_refine.get("refine_step_pct"),
                     refine_step_anchor=norm_refine.get("refine_step_anchor"),
                 )
@@ -1613,7 +1618,7 @@ if _IMPORT_OK:
                 "parallel_config": _PARALLEL_CONFIG_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
-                "refine_step_pct": _REFINE_STEP_PCT_INPUT,
+                "refine_steps": _REFINE_STEPS_INPUT,
                 "refine_step_anchor": _REFINE_STEP_ANCHOR_INPUT,
             }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
 
@@ -1628,13 +1633,13 @@ if _IMPORT_OK:
                  quality=None, sol_tau=None, sol_version=None, sol_enabled=None,
                  sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None,
                  parallel_config=None,
-                 refine_step_pct=0.0, refine_step_anchor="auto"):
+                 refine_steps=None, refine_step_anchor="auto", refine_step_pct=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
                 step_cache=step_cache, block_cache=block_cache, parallel_config=parallel_config,
-                refine_step_pct=refine_step_pct, refine_step_anchor=refine_step_anchor)
+                refine_steps=refine_steps, refine_step_pct=refine_step_pct, refine_step_anchor=refine_step_anchor)
             return (p,)
 
     class QuantFuncKrea2Loader(_QuantFuncLoaderBase):
@@ -1656,7 +1661,7 @@ if _IMPORT_OK:
                 "parallel_config": _PARALLEL_CONFIG_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
-                "refine_step_pct": _REFINE_STEP_PCT_INPUT,
+                "refine_steps": _REFINE_STEPS_INPUT,
                 "refine_step_anchor": _REFINE_STEP_ANCHOR_INPUT,
             }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
 
@@ -1669,13 +1674,13 @@ if _IMPORT_OK:
                  quality=None, sol_tau=None, sol_version=None,
                  sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None,
                  parallel_config=None,
-                 refine_step_pct=0.0, refine_step_anchor="auto"):
+                 refine_steps=None, refine_step_anchor="auto", refine_step_pct=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
                 step_cache=step_cache, block_cache=block_cache, parallel_config=parallel_config,
-                refine_step_pct=refine_step_pct, refine_step_anchor=refine_step_anchor)
+                refine_steps=refine_steps, refine_step_pct=refine_step_pct, refine_step_anchor=refine_step_anchor)
             return (p,)
 
     class QuantFuncQwenImage21Loader(_QuantFuncLoaderBase):
@@ -1698,7 +1703,7 @@ if _IMPORT_OK:
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "refs_speedup": _REFS_SPEEDUP_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
-                "refine_step_pct": _REFINE_STEP_PCT_INPUT,
+                "refine_steps": _REFINE_STEPS_INPUT,
                 "refine_step_anchor": _REFINE_STEP_ANCHOR_INPUT,
             }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
 
@@ -1713,14 +1718,14 @@ if _IMPORT_OK:
                  quality=None, sol_tau=None, sol_version=None,
                  sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None,
                  parallel_config=None,
-                 refine_step_pct=0.0, refine_step_anchor="auto"):
+                 refine_steps=None, refine_step_anchor="auto", refine_step_pct=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
                 refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache,
                 parallel_config=parallel_config,
-                refine_step_pct=refine_step_pct, refine_step_anchor=refine_step_anchor)
+                refine_steps=refine_steps, refine_step_pct=refine_step_pct, refine_step_anchor=refine_step_anchor)
             return (p,)
 
     class QuantFuncH3Loader(_QuantFuncLoaderBase):
@@ -1744,7 +1749,7 @@ if _IMPORT_OK:
                 "audio_enhance": _AUDIO_ENHANCE_INPUT,
                 "refs_speedup": _REFS_SPEEDUP_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
-                "refine_step_pct": _REFINE_STEP_PCT_INPUT,
+                "refine_steps": _REFINE_STEPS_INPUT,
                 "refine_step_anchor": _REFINE_STEP_ANCHOR_INPUT,
             }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
 
@@ -1757,7 +1762,7 @@ if _IMPORT_OK:
                  refs_speedup=False, pinned_memory=False, quality=None, sol_tau=None, sol_version=None, sol_enabled=None,
                  sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None,
                  parallel_config=None,
-                 refine_step_pct=0.0, refine_step_anchor="auto"):
+                 refine_steps=None, refine_step_anchor="auto", refine_step_pct=None):
             audio_enhance = _coerce_bool_switch(audio_enhance, False, "audio_enhance")
             p, mm = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
@@ -1765,7 +1770,7 @@ if _IMPORT_OK:
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
                 refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache,
                 parallel_config=parallel_config,
-                refine_step_pct=refine_step_pct, refine_step_anchor=refine_step_anchor)
+                refine_steps=refine_steps, refine_step_pct=refine_step_pct, refine_step_anchor=refine_step_anchor)
             if mm is not None and hasattr(mm, "set_audio_enhance"):
                 mm.set_audio_enhance(audio_enhance)
             return (p,)
@@ -1790,7 +1795,7 @@ if _IMPORT_OK:
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "refs_speedup": _REFS_SPEEDUP_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
-                "refine_step_pct": _REFINE_STEP_PCT_INPUT,
+                "refine_steps": _REFINE_STEPS_INPUT,
                 "refine_step_anchor": _REFINE_STEP_ANCHOR_INPUT,
             }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
 
@@ -1805,20 +1810,21 @@ if _IMPORT_OK:
                  quality=None, sol_tau=None, sol_version=None,
                  sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None,
                  parallel_config=None,
-                 refine_step_pct=0.0, refine_step_anchor="auto"):
+                 refine_steps=None, refine_step_anchor="auto", refine_step_pct=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
                 refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache,
                 parallel_config=parallel_config,
-                refine_step_pct=refine_step_pct, refine_step_anchor=refine_step_anchor)
+                refine_steps=refine_steps, refine_step_pct=refine_step_pct, refine_step_anchor=refine_step_anchor)
             return (p,)
 
     class QuantFuncMOSSImageLoader(_QuantFuncLoaderBase):
         """MOSS-Image (text-to-image + edit + control) loader."""
 
         QF_FAMILY = "moss-image"
+        _DEFAULT_REFINE_STEPS = 1
 
         @classmethod
         def INPUT_TYPES(cls):
@@ -1835,7 +1841,7 @@ if _IMPORT_OK:
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "refs_speedup": _REFS_SPEEDUP_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
-                "refine_step_pct": _REFINE_STEP_PCT_MOSS_INPUT,
+                "refine_steps": _REFINE_STEPS_MOSS_INPUT,
                 "refine_step_anchor": _REFINE_STEP_ANCHOR_MOSS_INPUT,
             }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
 
@@ -1849,14 +1855,14 @@ if _IMPORT_OK:
                  quality=None, sol_tau=None, sol_version=None,
                  sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None,
                  parallel_config=None,
-                 refine_step_pct=5.0, refine_step_anchor="first"):
+                 refine_steps=None, refine_step_anchor="first", refine_step_pct=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
                 refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache,
                 parallel_config=parallel_config,
-                refine_step_pct=refine_step_pct, refine_step_anchor=refine_step_anchor)
+                refine_steps=refine_steps, refine_step_pct=refine_step_pct, refine_step_anchor=refine_step_anchor)
             return (p,)
 
     class QuantFuncFlux2Loader(_QuantFuncLoaderBase):
@@ -1879,7 +1885,7 @@ if _IMPORT_OK:
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "refs_speedup": _REFS_SPEEDUP_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
-                "refine_step_pct": _REFINE_STEP_PCT_INPUT,
+                "refine_steps": _REFINE_STEPS_INPUT,
                 "refine_step_anchor": _REFINE_STEP_ANCHOR_INPUT,
             }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
 
@@ -1893,14 +1899,14 @@ if _IMPORT_OK:
                  quality=None, sol_tau=None, sol_version=None,
                  sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None,
                  parallel_config=None,
-                 refine_step_pct=0.0, refine_step_anchor="auto"):
+                 refine_steps=None, refine_step_anchor="auto", refine_step_pct=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
                 refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache,
                 parallel_config=parallel_config,
-                refine_step_pct=refine_step_pct, refine_step_anchor=refine_step_anchor)
+                refine_steps=refine_steps, refine_step_pct=refine_step_pct, refine_step_anchor=refine_step_anchor)
             return (p,)
 
     class QuantFuncFlux3Loader(_QuantFuncLoaderBase):
@@ -1923,7 +1929,7 @@ if _IMPORT_OK:
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "refs_speedup": _REFS_SPEEDUP_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
-                "refine_step_pct": _REFINE_STEP_PCT_INPUT,
+                "refine_steps": _REFINE_STEPS_INPUT,
                 "refine_step_anchor": _REFINE_STEP_ANCHOR_INPUT,
             }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
 
@@ -1937,14 +1943,14 @@ if _IMPORT_OK:
                  quality=None, sol_tau=None, sol_version=None,
                  sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None,
                  parallel_config=None,
-                 refine_step_pct=0.0, refine_step_anchor="auto"):
+                 refine_steps=None, refine_step_anchor="auto", refine_step_pct=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
                 refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache,
                 parallel_config=parallel_config,
-                refine_step_pct=refine_step_pct, refine_step_anchor=refine_step_anchor)
+                refine_steps=refine_steps, refine_step_pct=refine_step_pct, refine_step_anchor=refine_step_anchor)
             return (p,)
 
     class QuantFuncQwenImageLoader(_QuantFuncLoaderBase):
@@ -1967,7 +1973,7 @@ if _IMPORT_OK:
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "refs_speedup": _REFS_SPEEDUP_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
-                "refine_step_pct": _REFINE_STEP_PCT_INPUT,
+                "refine_steps": _REFINE_STEPS_INPUT,
                 "refine_step_anchor": _REFINE_STEP_ANCHOR_INPUT,
             }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
 
@@ -1982,14 +1988,14 @@ if _IMPORT_OK:
                  quality=None, sol_tau=None, sol_version=None,
                  sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None,
                  parallel_config=None,
-                 refine_step_pct=0.0, refine_step_anchor="auto"):
+                 refine_steps=None, refine_step_anchor="auto", refine_step_pct=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
                 refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache,
                 parallel_config=parallel_config,
-                refine_step_pct=refine_step_pct, refine_step_anchor=refine_step_anchor)
+                refine_steps=refine_steps, refine_step_pct=refine_step_pct, refine_step_anchor=refine_step_anchor)
             return (p,)
 
     class QuantFuncWan22Loader(_QuantFuncLoaderBase):
@@ -2011,7 +2017,7 @@ if _IMPORT_OK:
                 "parallel_config": _PARALLEL_CONFIG_INPUT,
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
-                "refine_step_pct": _REFINE_STEP_PCT_INPUT,
+                "refine_steps": _REFINE_STEPS_INPUT,
                 "refine_step_anchor": _REFINE_STEP_ANCHOR_INPUT,
             }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
 
@@ -2026,13 +2032,13 @@ if _IMPORT_OK:
                  quality=None, sol_tau=None, sol_version=None, sol_enabled=None,
                  sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None,
                  parallel_config=None,
-                 refine_step_pct=0.0, refine_step_anchor="auto"):
+                 refine_steps=None, refine_step_anchor="auto", refine_step_pct=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
                 step_cache=step_cache, block_cache=block_cache, parallel_config=parallel_config,
-                refine_step_pct=refine_step_pct, refine_step_anchor=refine_step_anchor)
+                refine_steps=refine_steps, refine_step_pct=refine_step_pct, refine_step_anchor=refine_step_anchor)
             return (p,)
 
     class QuantFuncIdeogram46Loader(_QuantFuncLoaderBase):
@@ -2055,7 +2061,7 @@ if _IMPORT_OK:
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "refs_speedup": _REFS_SPEEDUP_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
-                "refine_step_pct": _REFINE_STEP_PCT_INPUT,
+                "refine_steps": _REFINE_STEPS_INPUT,
                 "refine_step_anchor": _REFINE_STEP_ANCHOR_INPUT,
             }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
 
@@ -2070,14 +2076,14 @@ if _IMPORT_OK:
                  quality=None, sol_tau=None, sol_version=None,
                  sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None,
                  parallel_config=None,
-                 refine_step_pct=0.0, refine_step_anchor="auto"):
+                 refine_steps=None, refine_step_anchor="auto", refine_step_pct=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
                 refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache,
                 parallel_config=parallel_config,
-                refine_step_pct=refine_step_pct, refine_step_anchor=refine_step_anchor)
+                refine_steps=refine_steps, refine_step_pct=refine_step_pct, refine_step_anchor=refine_step_anchor)
             return (p,)
 
     class QuantFuncZImageLoader(_QuantFuncLoaderBase):
@@ -2100,7 +2106,7 @@ if _IMPORT_OK:
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "refs_speedup": _REFS_SPEEDUP_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
-                "refine_step_pct": _REFINE_STEP_PCT_INPUT,
+                "refine_steps": _REFINE_STEPS_INPUT,
                 "refine_step_anchor": _REFINE_STEP_ANCHOR_INPUT,
             }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
 
@@ -2114,14 +2120,14 @@ if _IMPORT_OK:
                  quality=None, sol_tau=None, sol_version=None,
                  sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None,
                  parallel_config=None,
-                 refine_step_pct=0.0, refine_step_anchor="auto"):
+                 refine_steps=None, refine_step_anchor="auto", refine_step_pct=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
                 refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache,
                 parallel_config=parallel_config,
-                refine_step_pct=refine_step_pct, refine_step_anchor=refine_step_anchor)
+                refine_steps=refine_steps, refine_step_pct=refine_step_pct, refine_step_anchor=refine_step_anchor)
             return (p,)
 
     class QuantFuncFibo2Loader(_QuantFuncLoaderBase):
@@ -2144,7 +2150,7 @@ if _IMPORT_OK:
                 "quality_enhance": _QUALITY_ENHANCE_INPUT,
                 "refs_speedup": _REFS_SPEEDUP_INPUT,
                 "pinned_memory": _PINNED_MEMORY_INPUT,
-                "refine_step_pct": _REFINE_STEP_PCT_INPUT,
+                "refine_steps": _REFINE_STEPS_INPUT,
                 "refine_step_anchor": _REFINE_STEP_ANCHOR_INPUT,
             }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
 
@@ -2159,14 +2165,14 @@ if _IMPORT_OK:
                  quality=None, sol_tau=None, sol_version=None,
                  sol_enabled=None, sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None,
                  parallel_config=None,
-                 refine_step_pct=0.0, refine_step_anchor="auto"):
+                 refine_steps=None, refine_step_anchor="auto", refine_step_pct=None):
             p, _ = self._load_common(
                 transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
                 sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
                 sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
                 refs_speedup=refs_speedup, step_cache=step_cache, block_cache=block_cache,
                 parallel_config=parallel_config,
-                refine_step_pct=refine_step_pct, refine_step_anchor=refine_step_anchor)
+                refine_steps=refine_steps, refine_step_pct=refine_step_pct, refine_step_anchor=refine_step_anchor)
             return (p,)
 
     class QuantFuncNativeLoRA:

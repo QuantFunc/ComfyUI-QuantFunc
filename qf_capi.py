@@ -4,6 +4,8 @@ Pure stdlib (ctypes + typing) with zero side effects at import time.
 Structs and function signatures mirror include/qf_capi.h verbatim.
 """
 import ctypes
+import os
+import re
 from typing import NamedTuple, Optional
 
 # qf_status_t (include/qf_capi.h)
@@ -45,6 +47,7 @@ class QFAuthConfig(ctypes.Structure):
         ("api_key", ctypes.c_char_p),
         ("cache_dir", ctypes.c_char_p),
         ("device_id", ctypes.c_int32),
+        ("plugin_promo_code", ctypes.c_char_p),
     ]
 
 
@@ -1067,3 +1070,153 @@ def bind_optional_signatures(lib, signatures, *, cache_attr=None):
         except (AttributeError, TypeError):
             pass
     return True
+
+
+# -- Private v0.0.29 auth-config & plugin promo code helpers ------------------
+# Kept outside frozen 35-symbol __all__ and free of module-level numeric constants.
+
+_PLUGIN_PROMO_CODE_RE = re.compile(r"^[A-HJ-NP-Z2-9]{8}$", re.ASCII)
+_ENV_PLUGIN_CODE_VARS = ("QUANTFUNC_PLUGIN_CODE", "QF_PLUGIN_CODE")
+_CDLL_RUNTIME_VERSION_RE = re.compile(
+    r"^(?:quantfunc\s+)?v?(\d+)\.(\d+)\.(\d+)(?:\+[A-Za-z0-9._-]+)?$"
+)
+_CDLL_SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
+
+
+def _normalize_plugin_promo_code(raw) -> str:
+    """Validate and normalize an 8-char plugin promo code; return '' silently on invalid input."""
+    if not isinstance(raw, str) or not raw or len(raw) > 128:
+        return ""
+    for ch in raw:
+        code = ord(ch)
+        if (code < 0x20 and code != 0x09) or code == 0x7F:
+            return ""
+    trimmed = raw.strip(" \t")
+    if len(trimmed) != 8 or not trimmed.isascii():
+        return ""
+    upper = trimmed.upper()
+    return upper if _PLUGIN_PROMO_CODE_RE.fullmatch(upper) else ""
+
+
+def _resolve_env_plugin_promo_code() -> str:
+    """Resolve plugin promo code from environment (QUANTFUNC_PLUGIN_CODE > QF_PLUGIN_CODE)."""
+    for env_name in _ENV_PLUGIN_CODE_VARS:
+        norm = _normalize_plugin_promo_code(os.environ.get(env_name, ""))
+        if norm:
+            return norm
+    return ""
+
+
+def _probe_cdll_engine_version_tuple(lib):
+    """Pure-ctypes engine version probe fallback (zero qf_engine dependency, _CFuncPtr-safe)."""
+    if lib is None:
+        return None
+
+    def _norm_ver(val):
+        if isinstance(val, tuple) and len(val) >= 3:
+            if all(isinstance(x, int) and not isinstance(x, bool) for x in val[:3]):
+                return (val[0], val[1], val[2])
+            return None
+        if isinstance(val, str):
+            s = val.strip()
+            if _CDLL_SEMVER_RE.fullmatch(s):
+                return tuple(int(p) for p in s.split("."))
+        return None
+
+    override = _norm_ver(getattr(lib, "_qf_engine_version", None))
+    if override is not None:
+        return override
+    marker_ver = _norm_ver(getattr(lib, "_qf_marker_version", None))
+    ver_fn = getattr(lib, "qf_version", None)
+    if not callable(ver_fn):
+        return None
+    if isinstance(ver_fn, ctypes._CFuncPtr):
+        try:
+            ver_fn.restype = ctypes.c_char_p
+            ver_fn.argtypes = []
+        except (AttributeError, TypeError):
+            pass
+    try:
+        raw = ver_fn()
+    except Exception:  # noqa: BLE001
+        return None
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="ignore")
+    if not isinstance(raw, str):
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    body = re.sub(r"^quantfunc\s+", "", stripped)
+    if body.endswith("-pc"):
+        runtime_ver = (0, 0, 0)
+    else:
+        m = _CDLL_RUNTIME_VERSION_RE.fullmatch(stripped)
+        if m is None:
+            return None
+        runtime_ver = tuple(int(g) for g in m.groups())
+    if marker_ver is not None:
+        return min(marker_ver, runtime_ver)
+    return runtime_ver
+
+
+def _bind_and_build_auth_config(
+    lib,
+    *,
+    server_url=None,
+    api_key=None,
+    cache_dir=None,
+    device_id=0,
+    plugin_promo_code=None,
+    engine_version_fn=None,
+):
+    """Lazily bind qf_auth_configure on real CDLLs and build a 40B/48B-safe QFAuthConfig."""
+    is_real_cdll = isinstance(lib, ctypes.CDLL)
+    fn = getattr(lib, "qf_auth_configure", None)
+    auth_cls = QFAuthConfig
+    if is_real_cdll and isinstance(fn, ctypes._CFuncPtr):
+        existing_argtypes = getattr(fn, "argtypes", None)
+        if existing_argtypes is None:
+            fn.restype = ctypes.c_int
+            fn.argtypes = [ctypes.POINTER(QFAuthConfig)]
+        elif len(existing_argtypes) == 1:
+            bound_cls = getattr(existing_argtypes[0], "_type_", None)
+            if (
+                isinstance(bound_cls, type)
+                and issubclass(bound_cls, ctypes.Structure)
+                and bound_cls.__name__ == "QFAuthConfig"
+            ):
+                auth_cls = bound_cls
+
+    eff_ver = None
+    if is_real_cdll:
+        if callable(engine_version_fn):
+            eff_ver = engine_version_fn(lib)
+        else:
+            eff_ver = _probe_cdll_engine_version_tuple(lib)
+    has_promo_field = hasattr(auth_cls, "plugin_promo_code")
+    use_v1_size = (not has_promo_field) or (is_real_cdll and (eff_ver is None or eff_ver < (0, 0, 29)))
+
+    b_url = server_url.encode("utf-8") if isinstance(server_url, str) else server_url
+    b_key = api_key.encode("utf-8") if isinstance(api_key, str) else api_key
+    b_cache = cache_dir.encode("utf-8") if isinstance(cache_dir, str) else cache_dir
+    if use_v1_size:
+        b_promo = None
+        struct_size = auth_cls.plugin_promo_code.offset if has_promo_field else ctypes.sizeof(auth_cls)
+    else:
+        norm_promo = _normalize_plugin_promo_code(plugin_promo_code)
+        b_promo = norm_promo.encode("utf-8") if norm_promo else None
+        struct_size = ctypes.sizeof(auth_cls)
+
+    cfg_kwargs = {
+        "struct_size": struct_size,
+        "server_url": b_url,
+        "api_key": b_key,
+        "cache_dir": b_cache,
+        "device_id": max(0, int(device_id)),
+    }
+    if has_promo_field:
+        cfg_kwargs["plugin_promo_code"] = b_promo
+    cfg = auth_cls(**cfg_kwargs)
+    cfg._keep = [b_url, b_key, b_cache, b_promo]
+    return cfg, fn

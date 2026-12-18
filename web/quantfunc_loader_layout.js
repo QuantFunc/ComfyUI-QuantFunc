@@ -5,7 +5,7 @@
 // layout it is saved with, so a remapped or new node is never remapped again.
 import { app } from "../../scripts/app.js";
 
-const LAYOUT = 9;                  // node.properties.qf_layout of a loader saved with the current order
+const LAYOUT = 10;                 // node.properties.qf_layout of a loader saved with the current order
 const SOL_VERSION = 3;             // node.properties.qf_sol_version of the unified sparse_attn widget schema
 // Earlier saved orders the loaders may meet, with the type each number / switch / dropdown value had: a saved workflow
 // is remapped only when its values have exactly one of these shapes. Layout 3 trailing switch slots leave type empty
@@ -44,6 +44,12 @@ const LAYOUT_8_TAIL = [
 ];
 const LAYOUT_8 = Object.fromEntries(
   Object.entries(LAYOUT_7).map(([name, order]) => [name, [...order, ...LAYOUT_8_TAIL]])
+);
+const LAYOUT_9_TAIL = [
+  V("refine_step_pct", "number"), V("refine_step_anchor", "string"),
+];
+const LAYOUT_9 = Object.fromEntries(
+  Object.entries(LAYOUT_7).map(([name, order]) => [name, [...order, ...LAYOUT_9_TAIL]])
 );
 const EARLIER = {
   QuantFuncLTXLoader: [
@@ -165,7 +171,23 @@ const matchesOrder = (order, vals) => Array.isArray(vals) && vals.length === ord
 const KNOWN_LEGACY_WIDGETS = new Set([
   ...Object.values(EARLIER).flatMap(entries => entries.flatMap(entry => entryOrder(entry).map(([name]) => name))),
   "refine_algo",
+  "refine_step_pct",
 ]);
+
+function migrateRefine(comfyClass, byName) {
+  if (own(byName, "refine_steps") || !own(byName, "refine_step_pct")) return byName;
+  const val = byName.refine_step_pct;
+  const isMoss = comfyClass === "QuantFuncMOSSImageLoader";
+  let steps = 0;
+  if (typeof val === "number" && Number.isFinite(val) && val > 0) {
+    if (isMoss && val === 5) {
+      steps = 1;
+    } else {
+      steps = Math.min(64, Math.max(1, Math.round((val / 100) * (isMoss ? 4 : 6))));
+    }
+  }
+  return { ...byName, refine_steps: steps };
+}
 
 function coerceTrailingSwitches(comfyClass, serialized, byName, savedLayout) {
   if ((savedLayout ?? 0) >= 3) return;
@@ -234,6 +256,8 @@ function migratedInfo(comfyClass, widgets, info) {
     if (values === undefined) return null;
     if (savedLayout >= LAYOUT && Array.isArray(values) && values.length === serialized.length) {
       byName = Object.fromEntries(serialized.map((w, i) => [w.name, values[i]]));
+    } else if (savedLayout === 9 && LAYOUT_9[comfyClass] && matchesOrder(LAYOUT_9[comfyClass], values)) {
+      byName = Object.fromEntries(LAYOUT_9[comfyClass].map(([name], i) => [name, values[i]]));
     } else if (savedLayout === 8 && LAYOUT_8[comfyClass] && matchesOrder(LAYOUT_8[comfyClass], values)) {
       byName = Object.fromEntries(LAYOUT_8[comfyClass].map(([name], i) => [name, values[i]]));
     } else if (savedLayout === 7 && LAYOUT_7[comfyClass] && matchesOrder(LAYOUT_7[comfyClass], values)) {
@@ -260,6 +284,7 @@ function migratedInfo(comfyClass, widgets, info) {
     byName.quality_enhance = byName.quality === "best_quality";
   }
   coerceTrailingSwitches(comfyClass, serialized, byName, info.properties?.qf_layout);
+  byName = migrateRefine(comfyClass, byName);
   const defaults = Object.fromEntries(serialized.map(w => [w.name, w.value]));
   byName = migrateSol(byName, info.properties?.qf_sol_version, defaults);
   // Update both formats: another extension must not restore old Sol values from the named map.

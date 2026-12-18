@@ -718,6 +718,9 @@ class TestMossRefineOptions(unittest.TestCase):
         self.assertNotIn("refine_algo", it.get("required", {}))
         self.assertNotIn("refine_algo", it.get("optional", {}))
         self.assertNotIn("refine_algo", it.get("hidden", {}))
+        self.assertNotIn("refine_step_pct", it.get("optional", {}))
+        self.assertEqual(it["optional"]["refine_steps"][0], "INT")
+        self.assertEqual(it["optional"]["refine_steps"][1]["default"], 1)
         with mock.patch.dict(os.environ, {"QF_REFINE_ALGO": "2xq4"}, clear=False):
             with mock.patch.object(qf_init, "_run_family_load", return_value=patcher):
                 (out_p,) = loader.load(self.default_st)
@@ -728,66 +731,91 @@ class TestMossRefineOptions(unittest.TestCase):
                 transformer_options={"sample_sigmas": [1.0, 0.75, 0.5, 0.25, 0.0], "uuids": ["c02"]},
             )
         opts = [d for k, d in eng.lib.events if k == "begin"][-1]["options"]
-        self.assertEqual(opts["refine_step_pct"], 5.0)
+        self.assertNotIn("refine_steps", opts)
+        self.assertEqual(opts["refine_step_pct"], qfe.refine_steps_to_pct(1, 4))
+        self.assertEqual(qfe.compute_refine_step_count(opts["refine_step_pct"], 4), 1)
         self.assertEqual(opts["refine_algo"], "int8convrot")
         self.assertEqual(opts["refine_step_anchor"], "first")
 
     def test_c03_explicit_zero_overrides_engine_default(self):
         for env_val in (None, "25"):
-            with self.subTest(env_val=env_val):
-                patcher, eng = self._build_patcher(version_bytes=b"0.0.28")
-                loader = qf_init.NODE_CLASS_MAPPINGS["QuantFuncMOSSImageLoader"]()
-                env_patch = {"QF_REFINE_STEP_PCT": env_val} if env_val is not None else {}
-                with mock.patch.dict(os.environ, env_patch, clear=False):
-                    if env_val is None:
-                        os.environ.pop("QF_REFINE_STEP_PCT", None)
-                    with mock.patch.object(qf_init, "_run_family_load", return_value=patcher):
-                        (out_p,) = loader.load(self.default_st, refine_step_pct=0.0)
-                    x1 = torch.randn((1, 128, 32, 32), dtype=torch.float32)
-                    ctx1 = torch.randn((1, 6, 4096), dtype=torch.bfloat16)
-                    out_p.model._apply_model(
-                        x1, torch.tensor([1.0]), c_crossattn=ctx1,
-                        transformer_options={"sample_sigmas": [1.0, 0.5, 0.0], "uuids": ["c03"]},
-                    )
-                opts = [d for k, d in eng.lib.events if k == "begin"][-1]["options"]
-                self.assertEqual(opts.get("refine_step_pct"), 0.0)
-                self.assertNotIn("refine_algo", opts)
-                self.assertNotIn("refine_step_anchor", opts)
+            for kw in ({"refine_steps": 0}, {"refine_step_pct": 0.0}):
+                with self.subTest(env_val=env_val, kw=kw):
+                    patcher, eng = self._build_patcher(version_bytes=b"0.0.28")
+                    loader = qf_init.NODE_CLASS_MAPPINGS["QuantFuncMOSSImageLoader"]()
+                    env_patch = {"QF_REFINE_STEP_PCT": env_val} if env_val is not None else {}
+                    with mock.patch.dict(os.environ, env_patch, clear=False):
+                        if env_val is None:
+                            os.environ.pop("QF_REFINE_STEP_PCT", None)
+                        with mock.patch.object(qf_init, "_run_family_load", return_value=patcher):
+                            (out_p,) = loader.load(self.default_st, **kw)
+                        x1 = torch.randn((1, 128, 32, 32), dtype=torch.float32)
+                        ctx1 = torch.randn((1, 6, 4096), dtype=torch.bfloat16)
+                        out_p.model._apply_model(
+                            x1, torch.tensor([1.0]), c_crossattn=ctx1,
+                            transformer_options={"sample_sigmas": [1.0, 0.5, 0.0], "uuids": ["c03"]},
+                        )
+                    opts = [d for k, d in eng.lib.events if k == "begin"][-1]["options"]
+                    self.assertEqual(opts.get("refine_step_pct"), 0.0)
+                    self.assertNotIn("refine_steps", opts)
+                    self.assertNotIn("refine_algo", opts)
+                    self.assertNotIn("refine_step_anchor", opts)
 
     def test_c05_engine_version_gate_three_way(self):
-        # 1) <0.0.28, unparsed 0.0.0-pc, garbage, and real ctypes.CDLL missing qf_version all Fail-Closed for pct > 0
+        # 1) <0.0.28, unparsed 0.0.0-pc, garbage, and real ctypes.CDLL missing qf_version all Fail-Closed for steps/pct > 0
         for label, kw in (
             ("v027", {"version_bytes": b"0.0.27"}),
             ("unparsed_pc", {"version_bytes": b"0.0.0-pc"}),
             ("garbage", {"version_bytes": b"garbage"}),
             ("bare_cdll", {"bare_cdll": True}),
         ):
-            with self.subTest(case=label):
-                patcher, _ = self._build_patcher(**kw)
-                patcher.model.set_refine_options(refine_step_pct=5.0, refine_step_anchor="first")
-                with self.assertRaises(RuntimeError) as ctx:
-                    patcher.model.residency_opts()
-                msg = str(ctx.exception)
-                self.assertIn("python update.py --engine-only", msg)
-                self.assertIn("0.0.28", msg)
+            for ref_kw in (
+                {"refine_steps": 1, "refine_step_anchor": "first"},
+                {"refine_step_pct": 5.0, "refine_step_anchor": "first"},
+            ):
+                with self.subTest(case=label, ref_kw=ref_kw):
+                    patcher, _ = self._build_patcher(**kw)
+                    patcher.model.set_refine_options(**ref_kw)
+                    with self.assertRaises(RuntimeError) as ctx:
+                        patcher.model.residency_opts()
+                    msg = str(ctx.exception)
+                    self.assertIn("python update.py --engine-only", msg)
+                    self.assertIn("0.0.28", msg)
 
-        # 2) pct == 0.0 on 0.0.27 cleanly omits refine keys (zero crash)
-        p27, _ = self._build_patcher(version_bytes=b"0.0.27")
-        p27.model.set_refine_options(refine_step_pct=0.0)
-        ro27 = p27.model.residency_opts()
-        self.assertNotIn("refine_step_pct", ro27)
-        self.assertNotIn("refine_algo", ro27)
+        # 2) refine_steps == 0 / pct == 0.0 on 0.0.27 cleanly omits refine keys (zero crash)
+        for ref_kw in ({"refine_steps": 0}, {"refine_step_pct": 0.0}):
+            p27, _ = self._build_patcher(version_bytes=b"0.0.27")
+            p27.model.set_refine_options(**ref_kw)
+            ro27 = p27.model.residency_opts()
+            self.assertNotIn("refine_step_pct", ro27)
+            self.assertNotIn("refine_algo", ro27)
 
-        # 3) minimal non-CDLL stub without qf_version stays compatible
+        # 3) minimal non-CDLL stub without qf_version stays compatible (both refine_steps with _num_steps and legacy pct)
         p_stub, _ = self._build_patcher(no_version=True)
-        p_stub.model.set_refine_options(refine_step_pct=5.0, refine_step_anchor="first")
+        p_stub.model._num_steps = 4
+        p_stub.model.set_refine_options(refine_steps=1, refine_step_anchor="first")
         ro_stub = p_stub.model.residency_opts()
-        self.assertEqual(ro_stub["refine_step_pct"], 5.0)
+        self.assertEqual(ro_stub["refine_step_pct"], 12.5)
         self.assertEqual(ro_stub["refine_algo"], "int8convrot")
         self.assertEqual(ro_stub["refine_step_anchor"], "first")
+        # Without _num_steps staged yet, residency_opts() stays safe (no fake pct guess)
+        p_stub.model._num_steps = 0
+        self.assertNotIn("refine_step_pct", p_stub.model.residency_opts())
+        # Legacy explicit refine_step_pct still works without _num_steps
+        p_stub.model.set_refine_options(refine_step_pct=5.0, refine_step_anchor="first")
+        ro_stub_pct = p_stub.model.residency_opts()
+        self.assertEqual(ro_stub_pct["refine_step_pct"], 5.0)
+        self.assertEqual(ro_stub_pct["refine_algo"], "int8convrot")
+        self.assertEqual(ro_stub_pct["refine_step_anchor"], "first")
 
     def test_c06_validate_inputs_and_bad_env_code(self):
         cls = qf_init.NODE_CLASS_MAPPINGS["QuantFuncMOSSImageLoader"]
+        self.assertIs(cls.VALIDATE_INPUTS("auto", refine_steps=1, refine_step_anchor="first"), True)
+        self.assertIs(cls.VALIDATE_INPUTS("auto", refine_steps=0, refine_step_anchor="last"), True)
+        self.assertIs(cls.VALIDATE_INPUTS("auto", refine_steps=64, refine_step_anchor="auto"), True)
+        for bad_steps in (True, False, -1, 65, 1.5, float("nan"), "1"):
+            res = cls.VALIDATE_INPUTS("auto", refine_steps=bad_steps)
+            self.assertIsInstance(res, str, f"expected str error for refine_steps={bad_steps!r}")
         self.assertIs(cls.VALIDATE_INPUTS("auto", refine_step_pct=5.0, refine_step_anchor="first"), True)
         self.assertIs(cls.VALIDATE_INPUTS("auto", refine_step_pct=0.0, refine_step_anchor="last"), True)
         for bad_pct in (True, False, float("nan"), float("inf"), float("-inf"), -0.1, 100.1, "abc"):
@@ -801,16 +829,16 @@ class TestMossRefineOptions(unittest.TestCase):
             self.assertIsInstance(cls.VALIDATE_INPUTS("auto", refine_step_anchor=bad_anchor), str)
 
         p_env, _ = self._build_patcher(version_bytes=b"0.0.28")
-        p_env.model.set_refine_options(refine_step_pct=None)
+        p_env.model.set_refine_options(refine_steps=None, refine_step_pct=None)
         with mock.patch.dict(os.environ, {"QF_REFINE_STEP_PCT": "abc"}, clear=False):
             with self.assertRaises(ValueError) as ctx:
                 p_env.model.residency_opts()
         self.assertIn("CA_OPT_RPCT", str(ctx.exception))
 
     def test_c07_mutations_zero_override_and_v028_gate(self):
-        # M-C1: mutating _ENGINE_HAS_DEFAULT_REFINE = False breaks MOSS explicit 0.0 override
+        # M-C1: mutating _ENGINE_HAS_DEFAULT_REFINE = False breaks MOSS explicit 0 override
         p1, _ = self._build_patcher(version_bytes=b"0.0.28")
-        p1.model.set_refine_options(refine_step_pct=0.0)
+        p1.model.set_refine_options(refine_steps=0)
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("QF_REFINE_STEP_PCT", None)
             self.assertEqual(p1.model.residency_opts().get("refine_step_pct"), 0.0)
@@ -819,11 +847,12 @@ class TestMossRefineOptions(unittest.TestCase):
 
         # M-C2: lowering _MIN_ENGINE_VERSION_V028 to (0, 0, 27) lets 0.0.27 slip past the gate
         p2, _ = self._build_patcher(version_bytes=b"0.0.27")
-        p2.model.set_refine_options(refine_step_pct=5.0, refine_step_anchor="first")
+        p2.model._num_steps = 4
+        p2.model.set_refine_options(refine_steps=1, refine_step_anchor="first")
         with self.assertRaises(RuntimeError):
             p2.model.residency_opts()
         with mock.patch.object(qfe, "_MIN_ENGINE_VERSION_V028", (0, 0, 27)):
-            self.assertEqual(p2.model.residency_opts().get("refine_step_pct"), 5.0)
+            self.assertEqual(p2.model.residency_opts().get("refine_step_pct"), 12.5)
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ Run:
 
 import ctypes
 import importlib.util
+import os
 from pathlib import Path
 import sys
 import types
@@ -840,6 +841,174 @@ class TestProgressiveSampler(unittest.TestCase):
         self.assertTrue(torch.equal(obs_4["low"], ref_4[:2]))
         self.assertTrue(torch.equal(obs_4["high"], ref_4[1:]))
 
+    def test_shared_model_refine_steps_split_matrix_restore_and_isolation(self):
+        """Global refine_steps splits cleanly across Stage 1/2 for shared model, restores on error, ignores independent loaders."""
+        fake_lib = _make_fake_57_handoff_lib()
+        node = sampler_mod.QuantFuncH3ProgressiveSampler()
+
+        def _run_case(total_steps, split_step, *, low_nested, init_steps=None, init_pct=None, init_anchor=None,
+                      env_patch=None, independent_models=False, fail_stage=None):
+            inner_low = _H3ModelWithAudioScale(shift=12.0, audio_shift=3.0)
+            inner_high = _H3ModelWithAudioScale(shift=12.0, audio_shift=3.0) if independent_models else inner_low
+            if init_steps is not None:
+                inner_low._qf_refine_steps = init_steps
+            if init_pct is not None:
+                inner_low._qf_refine_step_pct = init_pct
+            if init_anchor is not None:
+                inner_low._qf_refine_step_anchor = init_anchor
+            if independent_models:
+                inner_high._qf_refine_steps = 1
+                inner_high._qf_refine_step_pct = None
+                inner_high._qf_refine_step_anchor = "last"
+
+            patcher_low = _H3Patcher(inner_low)
+            patcher_high = _H3Patcher(inner_high)
+            sigmas = torch.linspace(1.0, 0.0, total_steps + 1, dtype=torch.float32)
+
+            if low_nested:
+                low_lat = {"samples": sampler_mod._make_nested((torch.zeros(1, 24, 2, 8, 8), torch.zeros(1, 8, 16, 4)))}
+                hi_lat = {"samples": sampler_mod._make_nested((torch.zeros(1, 24, 2, 16, 16), torch.zeros(1, 8, 16, 4)))}
+            else:
+                low_lat = {"samples": torch.zeros(1, 24, 2, 8, 8)}
+                hi_lat = {"samples": torch.zeros(1, 24, 2, 16, 16)}
+
+            seen = {}
+
+            class _GLow:
+                model_patcher = patcher_low
+
+                def sample(self, noise, latent_image, sampler, sigs, denoise_mask=None, callback=None, disable_pbar=False, seed=None):
+                    seen["s1"] = (
+                        getattr(inner_low, "_qf_refine_steps", None),
+                        getattr(inner_low, "_qf_refine_step_pct", None),
+                        getattr(inner_low, "_qf_refine_step_anchor", None),
+                    )
+                    if fail_stage == 1:
+                        raise RuntimeError("injected stage1 failure")
+                    callback(split_step - 1, latent_image, latent_image, len(sigs) - 1)
+                    return latent_image
+
+            class _GHigh:
+                model_patcher = patcher_high
+
+                def sample(self, noise, latent_image, sampler, sigs, denoise_mask=None, callback=None, disable_pbar=False, seed=None):
+                    seen["s2"] = (
+                        getattr(inner_high, "_qf_refine_steps", None),
+                        getattr(inner_high, "_qf_refine_step_pct", None),
+                        getattr(inner_high, "_qf_refine_step_anchor", None),
+                    )
+                    if fail_stage == 2:
+                        raise RuntimeError("injected stage2 failure")
+                    callback(len(sigs) - 2, latent_image, latent_image, len(sigs) - 1)
+                    return latent_image
+
+            env_cm = mock.patch.dict(os.environ, env_patch or {}, clear=False)
+            with (
+                env_cm,
+                mock.patch.dict(sys.modules, _make_fake_comfy_modules()),
+                mock.patch.object(sampler_mod, "_require_enhance_lib", return_value=fake_lib),
+            ):
+                if not env_patch or "QF_REFINE_STEP_PCT" not in env_patch:
+                    os.environ.pop("QF_REFINE_STEP_PCT", None)
+                if not env_patch or "QF_REFINE_STEP_ANCHOR" not in env_patch:
+                    os.environ.pop("QF_REFINE_STEP_ANCHOR", None)
+                node.sample(
+                    model=patcher_low,
+                    guider_low=_GLow(),
+                    guider_high=_GHigh(),
+                    sigmas=sigmas,
+                    latent_low=low_lat,
+                    latent_high_template=hi_lat,
+                    noise_seed=11,
+                    split_step=split_step,
+                    upscale_method="bilinear",
+                )
+            return seen, inner_low, inner_high
+
+        # 1) Core split matrix: 2+2 R=2 first, 3+3 R=3 first, 3+3 R=1 first, 3+3 R=4 first, 3+3 R=2 last/auto-AV/auto-video, R=0
+        cases = [
+            ("2+2_R2_first", 4, 2, True, 2, None, "first", (2, None, "first"), (0, None, "first")),
+            ("3+3_R3_first", 6, 3, True, 3, None, "first", (3, None, "first"), (0, None, "first")),
+            ("3+3_R1_first", 6, 3, True, 1, None, "first", (1, None, "first"), (0, None, "first")),
+            ("3+3_R4_first", 6, 3, True, 4, None, "first", (3, None, "first"), (1, None, "first")),
+            ("3+3_R2_last", 6, 3, True, 2, None, "last", (0, None, "last"), (2, None, "last")),
+            ("3+3_R4_last", 6, 3, True, 4, None, "last", (1, None, "last"), (3, None, "last")),
+            ("3+3_R2_auto_av", 6, 3, True, 2, None, "auto", (0, None, "last"), (2, None, "last")),
+            ("3+3_R2_auto_video", 6, 3, False, 2, None, "auto", (2, None, "first"), (0, None, "first")),
+            ("3+3_R0_first", 6, 3, True, 0, None, "first", (0, None, "first"), (0, None, "first")),
+            ("3+3_legacy_pct50_first", 6, 3, True, None, 50.0, "first", (3, None, "first"), (0, None, "first")),
+        ]
+        for label, tot, sp, av, rs, rpct, anc, want_s1, want_s2 in cases:
+            with self.subTest(case=label):
+                seen, inner_low, _ = _run_case(tot, sp, low_nested=av, init_steps=rs, init_pct=rpct, init_anchor=anc)
+                self.assertEqual(seen["s1"], want_s1)
+                self.assertEqual(seen["s2"], want_s2)
+                # Original attributes 100% restored after sample()
+                self.assertEqual(getattr(inner_low, "_qf_refine_steps", None), rs)
+                self.assertEqual(getattr(inner_low, "_qf_refine_step_pct", None), rpct)
+                self.assertEqual(getattr(inner_low, "_qf_refine_step_anchor", None), anc)
+
+        # 2) Env-var fallback on model without explicit refine attrs (restores deleted attrs cleanly)
+        seen_env, inner_env, _ = _run_case(
+            6, 3, low_nested=True,
+            env_patch={"QF_REFINE_STEP_PCT": "50", "QF_REFINE_STEP_ANCHOR": "first"},
+        )
+        self.assertEqual(seen_env["s1"], (3, None, "first"))
+        self.assertEqual(seen_env["s2"], (0, None, "first"))
+        self.assertFalse(hasattr(inner_env, "_qf_refine_steps"))
+        self.assertFalse(hasattr(inner_env, "_qf_refine_step_pct"))
+        self.assertFalse(hasattr(inner_env, "_qf_refine_step_anchor"))
+
+        # 3) Exception in Stage 1 or Stage 2 still restores original attributes
+        for fail_st in (1, 2):
+            with self.subTest(fail_stage=fail_st):
+                inner_err = _H3ModelWithAudioScale(shift=12.0, audio_shift=3.0)
+                inner_err._qf_refine_steps = 3
+                inner_err._qf_refine_step_pct = None
+                inner_err._qf_refine_step_anchor = "first"
+                patcher_err = _H3Patcher(inner_err)
+                sigmas = torch.linspace(1.0, 0.0, 7, dtype=torch.float32)
+                low_v = {"samples": torch.zeros(1, 24, 2, 8, 8)}
+                hi_v = {"samples": torch.zeros(1, 24, 2, 16, 16)}
+
+                class _GLowErr:
+                    model_patcher = patcher_err
+
+                    def sample(self, noise, latent_image, sampler, sigs, denoise_mask=None, callback=None, disable_pbar=False, seed=None):
+                        if fail_st == 1:
+                            raise RuntimeError("boom s1")
+                        callback(2, latent_image, latent_image, len(sigs) - 1)
+                        return latent_image
+
+                class _GHighErr:
+                    model_patcher = patcher_err
+
+                    def sample(self, noise, latent_image, sampler, sigs, denoise_mask=None, callback=None, disable_pbar=False, seed=None):
+                        raise RuntimeError("boom s2")
+
+                with (
+                    mock.patch.dict(sys.modules, _make_fake_comfy_modules()),
+                    mock.patch.object(sampler_mod, "_require_enhance_lib", return_value=fake_lib),
+                    self.assertRaisesRegex(RuntimeError, "boom"),
+                ):
+                    node.sample(
+                        model=patcher_err, guider_low=_GLowErr(), guider_high=_GHighErr(),
+                        sigmas=sigmas, latent_low=low_v, latent_high_template=hi_v,
+                        noise_seed=7, split_step=3, upscale_method="bilinear",
+                    )
+                self.assertEqual(inner_err._qf_refine_steps, 3)
+                self.assertIsNone(inner_err._qf_refine_step_pct)
+                self.assertEqual(inner_err._qf_refine_step_anchor, "first")
+
+        # 4) Independent loaders (mm_low is not mm_high) are NOT split
+        seen_ind, inner_ind_low, inner_ind_high = _run_case(
+            6, 3, low_nested=True, init_steps=2, init_anchor="first", independent_models=True
+        )
+        self.assertEqual(seen_ind["s1"], (2, None, "first"))
+        self.assertEqual(seen_ind["s2"], (1, None, "last"))
+        self.assertEqual(inner_ind_low._qf_refine_steps, 2)
+        self.assertEqual(inner_ind_high._qf_refine_steps, 1)
+
 
 class TestMutations(unittest.TestCase):
     # M-C6
@@ -870,6 +1039,20 @@ class TestMutations(unittest.TestCase):
         with mock.patch.object(sys.modules[__name__], "sampler_mod", mut_mod):
             with self.assertRaises(AssertionError):
                 TestProgressiveSampler("test_custom_sampler_passed_to_both_stages").debug()
+
+    def test_mutation_dropping_stage2_refine_split_caught(self):
+        orig = SAMPLER_PATH.read_text(encoding="utf-8")
+        target = "s2_refine = refine_split[1] if refine_split is not None else None"
+        self.assertIn(target, orig)
+        mutated = orig.replace(target, "s2_refine = None", 1)
+        self.assertNotEqual(mutated, orig)
+
+        mut_mod = types.ModuleType("qf_h3_progressive_sampler_mutated_refine")
+        mut_mod.__file__ = str(SAMPLER_PATH)
+        exec(compile(mutated, str(SAMPLER_PATH), "exec"), mut_mod.__dict__)
+        with mock.patch.object(sys.modules[__name__], "sampler_mod", mut_mod):
+            with self.assertRaises(AssertionError):
+                TestProgressiveSampler("test_shared_model_refine_steps_split_matrix_restore_and_isolation").debug()
 
 
 if __name__ == "__main__":

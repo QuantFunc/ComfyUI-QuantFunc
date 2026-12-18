@@ -5,6 +5,24 @@ All notable changes to `ComfyUI-QuantFunc` are documented in this file.
 
 ---
 
+## [0.0.23] - 2026-12-18 (Engine 0.0.29)
+
+### English
+- **MiniMax-H3 FL2VA 4-Step Workflows (44 Total):** Added `QuantFunc-MiniMaxH3-fl2va-4step.json` (single-stage `480p 1:1` = `640×640`) and `QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json` (`2+2` progressive `768p 16:9` = `896×512 -> 1344×768` via `QuantFuncH3ProgressiveSampler` with 2D FP32 neural latent upscaler `1.5×`, `sharpness = 1`, and zero-restart single-stream audio) targeting the newly published `minimax_h3_fl2va_4step_quantfunc_{int4,nvfp4}.safetensors` dual-loader weights + 4-bit Video VAE (`minimax_h3_video_vae_36L_quantfunc_{int4,nvfp4}.safetensors`), `lcm` + `QuantFuncH3FlexScheduler` (`steps = "4"`, `schedule = "standard"`), bypassed `QuantFuncNativeLoRA` demo slot, and default-muted `Optional Face Refine` group (`42 -> 44` workflows).
+- **Integer Step-Count Refinement Control (`refine_steps`, `qf_layout: 10`):** Replaced percentage-based `refine_step_pct` with an intuitive integer `refine_steps` (`0–64`, `step = 1`) widget across all 13 DiT loaders (`QuantFuncMOSSImageLoader` defaults to `1` / `first`; all other 12 loaders and all non-MOSS workflows stay at `0` / `auto`), translating exact step counts on session start with zero engine rebuild required (compatible with Engine `0.0.29` and `>= 0.0.28`), preserving Python `refine_step_pct` compatibility, adding automatic Stage 1 / Stage 2 global `refine_steps` splitting in `QuantFuncH3ProgressiveSampler` when users opt in on shared-loader progressive workflows, and adding automatic lossless `qf_layout: 7/8/9 -> 10` frontend migration.
+- **Plugin Attribution Code Forwarding (`QUANTFUNC_PLUGIN_CODE` / `QF_PLUGIN_CODE` & `qf_engine.set_plugin_code()` / `get_plugin_code()`):** Appended optional `plugin_promo_code` tail field to `QFAuthConfig` (`40B -> 48B`, keeping `qf_capi.__all__` strictly frozen at 35 symbols) with bidirectional `40B`/`48B` ABI compatibility and automatic fail-safe `40B` downgrade for `< 0.0.29` or version-unknown native `ctypes.CDLL` libraries across both `qf_engine._sync_native_auth_config` and `qf_region_refine._enforce_multigpu_entitlement_direct`. Empty, malformed, or control-character inputs are silently ignored without affecting authentication or inference.
+- **Workstation / Pro GPU Seat-Protection Pre-Check (`has_pro_card`):** Paired with Engine `0.0.29` hardware-class pre-check on sealed model envelope requests so Personal subscriptions on workstation/pro GPUs fail fast before consuming a machine seat, with zero OS hostname or GPU model PII transmission.
+- **Engine `0.0.29` Stability & Compatibility:** Targets Engine `0.0.29` (ABI v17 across `SM75` / `SM86` / `SM89` / `SM120`, Linux & Windows, CUDA 12/13), incorporating cross-SM inference stability and spatial consistency improvements while remaining backward compatible with `Plugin 0.0.22` and `SDK 0.1.9`.
+
+### 简体中文
+- **新增 MiniMax-H3 FL2VA 4 步工作流（全仓共 44 份）：** 新增 `QuantFunc-MiniMaxH3-fl2va-4step.json`（单采 `480p 1:1` = `640×640`）与 `QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json`（`2+2` 渐进双采 `768p 16:9` = `896×512 -> 1344×768`，接入 `QuantFuncH3ProgressiveSampler` 2D FP32 神经超分 `1.5×`、`sharpness = 1` 与单流无重启音频衔接），配套公开发布的 `minimax_h3_fl2va_4step_quantfunc_{int4,nvfp4}.safetensors` 双加载器权重与 4-bit 视频 VAE（`minimax_h3_video_vae_36L_quantfunc_{int4,nvfp4}.safetensors`），默认 `lcm` + `QuantFuncH3FlexScheduler`（`steps = "4"`、`schedule = "standard"`）、Bypass `QuantFuncNativeLoRA` 演示位与默认静音 `Optional Face Refine` 分组（`42 -> 44` 份工作流）。
+- **整数步数精修控件（`refine_steps`，`qf_layout: 10`）：** 将全部 13 款 DiT 加载器末尾的百分比精修控件 `refine_step_pct` 替换为更直观的整数步数控件 `refine_steps`（`0–64`，步长 `1`；`QuantFuncMOSSImageLoader` 默认 `1` / `first`，其余 12 款加载器与全部非 MOSS 工作流均保持 `0` / `auto`），会话启动时无损反算精确步数（无需重编引擎，直接兼容 Engine `0.0.29` 与 `>= 0.0.28`），保留 Python `refine_step_pct` 兼容，在 `QuantFuncH3ProgressiveSampler` 中新增单加载器共享双采按需开启精修时的 Stage 1 / Stage 2 全局步数精准切分，并支持前端 `qf_layout: 7/8/9 -> 10` 自动无损迁移。
+- **插件归因码透传与双向 ABI 兼容（`QUANTFUNC_PLUGIN_CODE` / `QF_PLUGIN_CODE` 与 `qf_engine.set_plugin_code()` / `get_plugin_code()`）：** 在 `QFAuthConfig` 尾部扩展可选 `plugin_promo_code` 字段（`40B -> 48B`，严格保持 `qf_capi.__all__` 为 35 个导出符号），并在 `qf_engine._sync_native_auth_config` 与 `qf_region_refine._enforce_multigpu_entitlement_direct` 两条路径统一实现 `ctypes._CFuncPtr` 懒绑定防护及面向 `< 0.0.29` 或未知版本实盘 `ctypes.CDLL` 的自动 `40B` 降级；空值、非法字符或控制字符均静默忽略，绝不影响鉴权或推理。
+- **工作站 / 专业卡席位保护预检（`has_pro_card`）：** 配套 Engine `0.0.29` 在封装模型信封请求中发送硬件类别预检，防止 Personal 订阅在专业工作站卡上误消耗机器席位，零 OS 主机名或型号隐私上传。
+- **Engine `0.0.29` 稳定性与兼容性：** 对应 Engine `0.0.29`（ABI v17，覆盖 `SM75` / `SM86` / `SM89` / `SM120`，Linux & Windows，CUDA 12/13），同步纳入多代 GPU 推理稳定性与画面空间一致性改进，并保持与 `Plugin 0.0.22` 和 `SDK 0.1.9` 的向后兼容。
+
+---
+
 ## [0.0.22] - 2026-12-14 (Engine 0.0.28)
 
 ### Hotfix (Plugin 0.0.22 / Engine 0.0.28) — English

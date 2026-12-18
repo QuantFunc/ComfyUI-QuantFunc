@@ -367,40 +367,48 @@ def main():
 
     _sparse_common = ["model_config", "attention_backend", "sparse_attn"]
     _cache_parallel = ["step_cache", "block_cache", "parallel_config"]
-    _refine_tail = ["refine_step_pct", "refine_step_anchor"]
-    check("LTX, Krea2 & Wan22 node surfaces match Layout 9 spec (caches + parallel_config, no refs_speedup, 2-widget refine tail without refine_algo)",
+    _refine_tail = ["refine_steps", "refine_step_anchor"]
+    check("LTX, Krea2 & Wan22 node surfaces match Layout 10 spec (caches + parallel_config, no refs_speedup, 2-widget integer refine tail)",
           all(list(cls.INPUT_TYPES()["required"]) == ["transformer"]
               and list(cls.INPUT_TYPES()["optional"]) == _sparse_common + _cache_parallel + ["quality_enhance", "pinned_memory"] + _refine_tail
               and "refs_speedup" not in cls.INPUT_TYPES()["optional"]
               and "refine_algo" not in cls.INPUT_TYPES()["optional"]
               and "refine_algo" not in cls.INPUT_TYPES().get("hidden", {})
-              and cls.INPUT_TYPES()["optional"]["refine_step_pct"][1]["default"] == 0.0
+              and "refine_step_pct" not in cls.INPUT_TYPES()["optional"]
+              and cls.INPUT_TYPES()["optional"]["refine_steps"][0] == "INT"
+              and cls.INPUT_TYPES()["optional"]["refine_steps"][1]["default"] == 0
+              and cls.INPUT_TYPES()["optional"]["refine_steps"][1]["max"] == 64
               and cls.INPUT_TYPES()["optional"]["refine_step_anchor"][1]["default"] == "auto"
               for cls in (LtxL, KreaL, Wan22L)))
-    check("H3 node surface matches Layout 9 spec (parallel_config + refs_speedup before pinned_memory + 2-widget refine tail without refine_algo)",
+    check("H3 node surface matches Layout 10 spec (parallel_config + refs_speedup before pinned_memory + 2-widget integer refine tail)",
           list(H3L.INPUT_TYPES()["required"]) == ["transformer"]
           and list(H3L.INPUT_TYPES()["optional"]) == _sparse_common + _cache_parallel + ["quality_enhance", "audio_enhance", "refs_speedup", "pinned_memory"] + _refine_tail
           and "refine_algo" not in H3L.INPUT_TYPES()["optional"]
           and "refine_algo" not in H3L.INPUT_TYPES().get("hidden", {})
+          and "refine_step_pct" not in H3L.INPUT_TYPES()["optional"]
           and H3L.INPUT_TYPES()["optional"]["refs_speedup"][0] == "BOOLEAN"
           and H3L.INPUT_TYPES()["optional"]["refs_speedup"][1]["default"] is False
-          and H3L.INPUT_TYPES()["optional"]["refine_step_pct"][1]["default"] == 0.0
+          and H3L.INPUT_TYPES()["optional"]["refine_steps"][0] == "INT"
+          and H3L.INPUT_TYPES()["optional"]["refine_steps"][1]["default"] == 0
           and H3L.INPUT_TYPES()["optional"]["refine_step_anchor"][1]["default"] == "auto")
-    check("All 9 image ref-capable loaders match Layout 9 spec (caches + parallel_config + refs_speedup + 2-widget refine tail; MOSS defaults 5.0/first)",
+    check("All 9 image ref-capable loaders match Layout 10 spec (caches + parallel_config + refs_speedup + 2-widget integer refine tail; MOSS defaults 1/first)",
           all(list(cls.INPUT_TYPES()["required"]) == ["transformer"]
               and list(cls.INPUT_TYPES()["optional"]) == _sparse_common + _cache_parallel + ["quality_enhance", "refs_speedup", "pinned_memory"] + _refine_tail
               and "refine_algo" not in cls.INPUT_TYPES()["optional"]
               and "refine_algo" not in cls.INPUT_TYPES().get("hidden", {})
+              and "refine_step_pct" not in cls.INPUT_TYPES()["optional"]
               and cls.INPUT_TYPES()["optional"]["step_cache"][1]["default"] == 0.0
               and cls.INPUT_TYPES()["optional"]["block_cache"][1]["default"] == 0.0
               and cls.INPUT_TYPES()["optional"]["refs_speedup"][0] == "BOOLEAN"
               and cls.INPUT_TYPES()["optional"]["refs_speedup"][1]["default"] is False
-              and cls.INPUT_TYPES()["optional"]["refine_step_pct"][1]["default"] == (5.0 if cls is MossL else 0.0)
+              and cls.INPUT_TYPES()["optional"]["refine_steps"][0] == "INT"
+              and cls.INPUT_TYPES()["optional"]["refine_steps"][1]["default"] == (1 if cls is MossL else 0)
               and cls.INPUT_TYPES()["optional"]["refine_step_anchor"][1]["default"] == ("first" if cls is MossL else "auto")
               for cls in (QiL, H3ImgL, MossL, Flux2L, Flux3L, QwenImgL, Ideo46L, ZImgL, Fibo2L)))
     _legacy_hidden_keys = {
         "quality", "sol_tau", "sol_version", "sol_enabled", "sol_window_enabled",
         "sol_start_percent", "sol_end_percent", "sol_min_tokens", "sol_sink_conditioning",
+        "refine_step_pct",
     }
     check("all 13 loaders expose sparse_attn only (no sol_start/end in optional) and place 8 legacy sol_* keys in hidden",
           all(_legacy_hidden_keys <= set(qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES().get("hidden", {}))
@@ -1188,7 +1196,7 @@ def main():
           and _val_refused and _load_refused,
           f"krea={_krea_ro} qi21={_qi21_ro} ideo={_ideo_ro} val={_val_refused} load={_load_refused}")
 
-    # ── 12) C04: Non-MOSS Loader refine_step_* defaults, env suppression (0.028 vs 0.027), explicit override & adopt_session_dials_from ──
+    # ── 12) C04: Non-MOSS Loader refine_steps & legacy refine_step_pct defaults, env suppression (0.028 vs 0.027), explicit override & adopt_session_dials_from ──
     _saved_rpct = os.environ.pop("QF_REFINE_STEP_PCT", None)
     _saved_ralgo = os.environ.pop("QF_REFINE_ALGO", None)
     try:
@@ -1197,17 +1205,26 @@ def main():
         _krea_def_ro = _krea_def_ref.residency_opts()
         _krea_exp_ref = KreaL.load(
             "fx-krea2-turbo-quantfunc-int4.safetensors", "krea2-turbo-int4",
-            refine_step_pct=25.0, refine_step_anchor="last",
+            refine_steps=2, refine_step_anchor="last",
         )[0].model
+        _krea_exp_ref._num_steps = 8
         _krea_exp_ro = _krea_exp_ref.residency_opts()
         _krea_clone = KreaL.load("fx-krea2-turbo-quantfunc-int4.safetensors", "krea2-turbo-int4")[0].model
         _krea_clone.adopt_session_dials_from(_krea_exp_ref)
+        _krea_clone._num_steps = 8
         _krea_clone_ro = _krea_clone.residency_opts()
+
+        # Backward compatibility: direct Python call passing legacy refine_step_pct without refine_steps
+        _krea_legacy_pct = KreaL.load(
+            "fx-krea2-turbo-quantfunc-int4.safetensors", "krea2-turbo-int4",
+            refine_step_pct=25.0, refine_step_anchor="first",
+        )[0].model
+        _krea_legacy_ro = _krea_legacy_pct.residency_opts()
 
         os.environ["QF_REFINE_STEP_PCT"] = "25"
         _krea_env0 = KreaL.load(
             "fx-krea2-turbo-quantfunc-int4.safetensors", "krea2-turbo-int4",
-            refine_step_pct=0.0,
+            refine_steps=0,
         )[0].model
         _krea_env0_lib = _krea_env0._qf.lib
         _krea_env0_lib.qf_version = lambda: b"0.0.28"
@@ -1224,20 +1241,25 @@ def main():
             os.environ.pop("QF_REFINE_ALGO", None)
         else:
             os.environ["QF_REFINE_ALGO"] = _saved_ralgo
-    check("C04 non-MOSS refine options: default 0.0 omits keys, env suppression sends 0.0 on >=0.0.28 and omits on <0.0.28, explicit 25/last hardcodes int8convrot (ignoring QF_REFINE_ALGO=2xq4) and survives adopt_session_dials_from",
+    check("C04 non-MOSS refine options: default 0 omits keys, env suppression sends 0.0 on >=0.0.28 and omits on <0.0.28, explicit refine_steps=2/last at N=8 computes exact 18.75% + int8convrot (ignoring QF_REFINE_ALGO=2xq4) and survives adopt_session_dials_from, and legacy refine_step_pct=25.0 stays compatible",
           "refine_step_pct" not in _krea_def_ro
+          and "refine_steps" not in _krea_def_ro
           and "refine_algo" not in _krea_def_ro
           and "refine_step_anchor" not in _krea_def_ro
-          and _krea_exp_ro.get("refine_step_pct") == 25.0
+          and _krea_exp_ro.get("refine_step_pct") == 18.75
+          and "refine_steps" not in _krea_exp_ro
           and _krea_exp_ro.get("refine_algo") == "int8convrot"
           and _krea_exp_ro.get("refine_step_anchor") == "last"
-          and _krea_clone_ro.get("refine_step_pct") == 25.0
+          and _krea_clone_ro.get("refine_step_pct") == 18.75
           and _krea_clone_ro.get("refine_algo") == "int8convrot"
           and _krea_clone_ro.get("refine_step_anchor") == "last"
+          and _krea_legacy_ro.get("refine_step_pct") == 25.0
+          and _krea_legacy_ro.get("refine_algo") == "int8convrot"
+          and _krea_legacy_ro.get("refine_step_anchor") == "first"
           and _krea_env0_ro28.get("refine_step_pct") == 0.0
           and "refine_algo" not in _krea_env0_ro28
           and "refine_step_pct" not in _krea_env0_ro27,
-          f"def={_krea_def_ro} exp={_krea_exp_ro} clone={_krea_clone_ro} ro28={_krea_env0_ro28} ro27={_krea_env0_ro27}")
+          f"def={_krea_def_ro} exp={_krea_exp_ro} clone={_krea_clone_ro} legacy={_krea_legacy_ro} ro28={_krea_env0_ro28} ro27={_krea_env0_ro27}")
 
     shutil.rmtree(tmp, ignore_errors=True)
     print("LOADER_DISPATCH:", "PASS" if bad == 0 else f"FAIL ({bad} wrong)")

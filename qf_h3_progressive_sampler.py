@@ -15,9 +15,11 @@ workflows that eliminates Stage 2 audio re-noising and audio_scale double-scalin
   4. Stage 2 continues the same sampler over `sigmas[split_step:]` with all-zero noise.
 """
 
+import contextlib
 import ctypes
 import logging
 import math
+import os
 
 import numpy as np
 
@@ -287,6 +289,108 @@ def _validate_sigmas_and_split(sigmas, split_step):
             f"QuantFuncH3ProgressiveSampler: invalid handoff sigmas sigma_km1={sigma_km1!r}, sigma_k={sigma_k!r}"
         )
     return total_steps, sigma_km1, sigma_k
+
+
+def _compute_refine_step_count_fallback(pct, total_steps):
+    """Exact fallback matching qf_engine.compute_refine_step_count when qf_engine is unavailable."""
+    total = int(total_steps)
+    if total <= 0:
+        return 0
+    if isinstance(pct, bool) or not isinstance(pct, (int, float)):
+        raise ValueError(f"CA_OPT_RPCT: refine_step_pct must be numeric in [0, 100], got {pct!r}")
+    fp = float(pct)
+    if not math.isfinite(fp) or fp < 0.0 or fp > 100.0:
+        raise ValueError(f"CA_OPT_RPCT: refine_step_pct must be finite in [0.0, 100.0], got {pct!r}")
+    if fp <= 0.0:
+        return 0
+    if fp >= 100.0:
+        return total
+    scale_micro = 1000000
+    denom_micro = 100 * scale_micro
+    prod_micro = fp * scale_micro
+    floored_micro = math.floor(prod_micro)
+    rounded_micro = int(floored_micro) + (1 if (prod_micro - floored_micro) >= 0.5 else 0)
+    pct_micro = max(1, rounded_micro)
+    return min(total, (pct_micro * total + (denom_micro - 1)) // denom_micro)
+
+
+def _plan_shared_model_refine_split(mm_low, mm_high, total_steps, split_step, *, low_nested):
+    """Split global step-level refinement across Stage 1 / Stage 2 when both guiders share one model."""
+    if mm_low is None or mm_low is not mm_high:
+        return None
+    raw_steps = getattr(mm_low, "_qf_refine_steps", None)
+    raw_pct = getattr(mm_low, "_qf_refine_step_pct", None)
+    raw_anc = getattr(mm_low, "_qf_refine_step_anchor", None)
+    raw_env_pct = os.environ.get("QF_REFINE_STEP_PCT", "").strip()
+    raw_env_anc = os.environ.get("QF_REFINE_STEP_ANCHOR", "").strip()
+
+    _, qfe, _ = _import_qf_modules()
+    count_fn = getattr(qfe, "compute_refine_step_count", None)
+    if not callable(count_fn):
+        count_fn = _compute_refine_step_count_fallback
+
+    total = int(total_steps)
+    s1_total = int(split_step)
+    s2_total = total - s1_total
+
+    if raw_steps is not None:
+        if isinstance(raw_steps, bool) or not isinstance(raw_steps, int):
+            raise ValueError(f"CA_OPT_RSTEPS: refine_steps must be an integer, got {raw_steps!r}")
+        global_r = min(max(raw_steps, 0), total)
+    elif raw_pct is not None:
+        global_r = int(count_fn(raw_pct, total))
+    elif raw_env_pct:
+        try:
+            env_pct = float(raw_env_pct)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"CA_OPT_RPCT: invalid QF_REFINE_STEP_PCT={raw_env_pct!r}; expected finite number in [0, 100]"
+            ) from exc
+        global_r = int(count_fn(env_pct, total))
+    else:
+        return None
+
+    cand_anc = raw_anc if raw_anc is not None else (raw_env_anc or None)
+    norm_anc = cand_anc.strip().lower() if isinstance(cand_anc, str) else ""
+    if norm_anc in ("first", "last"):
+        eff_anc = norm_anc
+    else:
+        # Align with native H3 default: AV resolves "auto" to "last"; video-only resolves to "first".
+        eff_anc = "last" if low_nested else "first"
+
+    if eff_anc == "first":
+        s1_steps = min(global_r, s1_total)
+        s2_steps = max(0, global_r - s1_total)
+    else:
+        s2_steps = min(global_r, s2_total)
+        s1_steps = max(0, global_r - s2_total)
+    return ((s1_steps, eff_anc), (s2_steps, eff_anc))
+
+
+@contextlib.contextmanager
+def _scoped_stage_refine(model, stage_spec):
+    """Temporarily apply per-stage refine_steps/anchor on a shared model and always restore original state."""
+    if model is None or stage_spec is None:
+        yield
+        return
+    stage_steps, stage_anchor = stage_spec
+    sentinel = object()
+    attrs = ("_qf_refine_steps", "_qf_refine_step_pct", "_qf_refine_step_anchor")
+    saved = tuple(getattr(model, attr, sentinel) for attr in attrs)
+    model._qf_refine_steps = int(stage_steps)
+    model._qf_refine_step_pct = None
+    model._qf_refine_step_anchor = stage_anchor
+    try:
+        yield
+    finally:
+        for attr, old_val in zip(attrs, saved):
+            if old_val is sentinel:
+                try:
+                    delattr(model, attr)
+                except AttributeError:
+                    pass
+            else:
+                setattr(model, attr, old_val)
 
 
 def _resolve_model_sampling(model):
@@ -725,6 +829,14 @@ class QuantFuncH3ProgressiveSampler:
         active_sampler = csamplers.ksampler("lcm") if sampler is None else sampler
         disable_pbar = not bool(getattr(cutils, "PROGRESS_BAR_ENABLED", True))
 
+        mm_low = getattr(getattr(guider_low, "model_patcher", None), "model", None)
+        mm_high = getattr(getattr(guider_high, "model_patcher", None), "model", None)
+        refine_split = _plan_shared_model_refine_split(
+            mm_low, mm_high, _total_steps, split_step, low_nested=low_nested
+        )
+        s1_refine = refine_split[0] if refine_split is not None else None
+        s2_refine = refine_split[1] if refine_split is not None else None
+
         captured = {}
 
         def _stage1_cb(step, x0, x, _total):
@@ -733,16 +845,17 @@ class QuantFuncH3ProgressiveSampler:
                 captured["x0_km1"] = _clone_detached_cpu_f32(x0)
 
         noise_low = csample.prepare_noise(samples_low, int(noise_seed))
-        guider_low.sample(
-            noise_low,
-            samples_low,
-            active_sampler,
-            sigmas_stage1,
-            denoise_mask=None,
-            callback=_stage1_cb,
-            disable_pbar=disable_pbar,
-            seed=int(noise_seed),
-        )
+        with _scoped_stage_refine(mm_low, s1_refine):
+            guider_low.sample(
+                noise_low,
+                samples_low,
+                active_sampler,
+                sigmas_stage1,
+                denoise_mask=None,
+                callback=_stage1_cb,
+                disable_pbar=disable_pbar,
+                seed=int(noise_seed),
+            )
 
         if "x_km1" not in captured or "x0_km1" not in captured:
             raise RuntimeError(
@@ -813,16 +926,17 @@ class QuantFuncH3ProgressiveSampler:
         def _stage2_cb(step, x0, _x, _total):
             stage2_x0["x0"] = _clone_detached_cpu_f32(x0)
 
-        samples_out = guider_high.sample(
-            zero_noise,
-            stage2_latent,
-            active_sampler,
-            sigmas_stage2,
-            denoise_mask=None,
-            callback=_stage2_cb,
-            disable_pbar=disable_pbar,
-            seed=int(noise_seed),
-        )
+        with _scoped_stage_refine(mm_high, s2_refine):
+            samples_out = guider_high.sample(
+                zero_noise,
+                stage2_latent,
+                active_sampler,
+                sigmas_stage2,
+                denoise_mask=None,
+                callback=_stage2_cb,
+                disable_pbar=disable_pbar,
+                seed=int(noise_seed),
+            )
         inter_dev = mm.intermediate_device() if callable(getattr(mm, "intermediate_device", None)) else "cpu"
         samples_out = samples_out.to(inter_dev)
 

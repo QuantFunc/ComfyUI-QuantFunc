@@ -146,7 +146,7 @@
         }
       ],
       "properties": {
-        "qf_layout": 9,
+        "qf_layout": 10,
         "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncH3Loader",
         "models": [
@@ -168,7 +168,7 @@
         false,
         true,
         false,
-        0.0,
+        0,
         "auto"
       ]
     },
@@ -1596,7 +1596,7 @@
       ],
       "title": "QuantFunc H3 Loader (SM120 / RTX 50 NVFP4)",
       "properties": {
-        "qf_layout": 9,
+        "qf_layout": 10,
         "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncH3Loader",
         "models": [
@@ -1618,7 +1618,7 @@
         false,
         true,
         false,
-        0.0,
+        0,
         "auto"
       ]
     },

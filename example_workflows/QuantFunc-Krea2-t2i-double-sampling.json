@@ -107,7 +107,7 @@
       ],
       "title": "Loader 1: fast (first pass)",
       "properties": {
-        "qf_layout": 9,
+        "qf_layout": 10,
         "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncKrea2Loader"
       },
@@ -120,7 +120,7 @@
         0.0,
         false,
         false,
-        0.0,
+        0,
         "auto"
       ]
     },
@@ -562,7 +562,7 @@
       ],
       "title": "Loader 2: quality (second pass)",
       "properties": {
-        "qf_layout": 9,
+        "qf_layout": 10,
         "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncKrea2Loader"
       },
@@ -575,7 +575,7 @@
         0.0,
         true,
         false,
-        0.0,
+        0,
         "auto"
       ]
     },

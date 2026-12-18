@@ -611,18 +611,28 @@ def test_phase2_cfg_parallel_session_dials_and_refine_opts():
 
     # Regression proof: set_refine_options + _effective_refine_opts pass dict to normalize_refine_options and hardcode int8convrot
     h.set_parallel_config({"strategy": "cfg_parallel", "devices": [1, 2]})
-    h.set_refine_options(refine_step_pct=25.0, refine_step_anchor="first")
+    h.set_refine_options(refine_steps=2, refine_step_anchor="first")
     h._qf_rank_pin = 2
     clone = _Harness()
     clone.adopt_session_dials_from(h)
     clone._qf_rank_pin = 2
+    clone._num_steps = 8
     assert clone._qf_parallel_cfg == {"strategy": "cfg_parallel", "devices": [1, 2]}
     ro = clone.residency_opts()
-    assert ro["refine_step_pct"] == 25.0
+    assert ro["refine_step_pct"] == 18.75
+    assert "refine_steps" not in ro
     assert ro["refine_algo"] == "int8convrot"
     assert ro["refine_step_anchor"] == "first"
     assert ro["parallel_rank_pin"] == 2
     assert ro["attention_backend"] == "i4xi8"
+    # Legacy refine_step_pct direct API stays compatible without _num_steps
+    h.set_refine_options(refine_step_pct=25.0, refine_step_anchor="last")
+    clone2 = _Harness()
+    clone2.adopt_session_dials_from(h)
+    ro2 = clone2.residency_opts()
+    assert ro2["refine_step_pct"] == 25.0
+    assert ro2["refine_algo"] == "int8convrot"
+    assert ro2["refine_step_anchor"] == "last"
 
 
 def test_phase2_loader_and_patcher_wiring_contracts():

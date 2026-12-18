@@ -5,11 +5,11 @@ description: "Install ComfyUI-QuantFunc, fetch the verified QuantFunc PC Engine 
 
 # ComfyUI-QuantFunc Automated Installation & Runtime Dependency Skill
 
-Use this skill to install **ComfyUI-QuantFunc** and the **QuantFunc PC Engine** (`0.0.28`, ABI v17) on **Linux (`x86_64`)** or **Windows (`AMD64`)**, configure official NVIDIA CUDA 12 / 13 runtime libraries from authoritative sources, and perform an isolated end-to-end ComfyUI startup verification before cleanly terminating the temporary verification process.
+Use this skill to install **ComfyUI-QuantFunc** and the **QuantFunc PC Engine** (`0.0.29`, ABI v17) on **Linux (`x86_64`)** or **Windows (`AMD64`)**, configure official NVIDIA CUDA 12 / 13 runtime libraries from authoritative sources, and perform an isolated end-to-end ComfyUI startup verification before cleanly terminating the temporary verification process.
 
-> **Architecture Notice (Engine 0.0.28+):**
-> - Official compiled engine binaries are distributed exclusively from **Cloudflare R2 (`https://releases.quantfunc.com/engine`)** — **Live now (`v0.0.28`)**: cryptographically signed single-file release pointer verified offline against pinned release public keys, strict anti-downgrade, strong-ETag HTTP Range resume (206 Partial Content), and whole-file SHA-256; **Coming soon (next release)**: Windows Authenticode code signing co-verified by **Google Cloud & SSL.com** (`MYNDEER LLC` + RFC 3161 timestamp, automatically enforced via native Win32 `WinVerifyTrust` once enabled in the signed release manifest — no client update required).
-> - **Legacy monolithic CUDA math/vision runtime archives and `cuDNN 9.x` are completely retired.** Engine 0.0.28 has zero `cuDNN 9.x` requirement. Never download legacy third-party runtime archives.
+> **Architecture Notice (Engine 0.0.29+):**
+> - Official compiled engine binaries are distributed exclusively from **Cloudflare R2 (`https://releases.quantfunc.com/engine`)** — **Live now (`v0.0.29`)**: cryptographically signed single-file release pointer verified offline against pinned release public keys, strict anti-downgrade, strong-ETag HTTP Range resume (206 Partial Content), and whole-file SHA-256; **Coming soon (next release)**: Windows Authenticode code signing co-verified by **Google Cloud & SSL.com** (`MYNDEER LLC` + RFC 3161 timestamp, automatically enforced via native Win32 `WinVerifyTrust` once enabled in the signed release manifest — no client update required).
+> - **Legacy monolithic CUDA math/vision runtime archives and `cuDNN 9.x` are completely retired.** Engine 0.0.29 has zero `cuDNN 9.x` requirement. Never download legacy third-party runtime archives.
 > - **ComfyUI startup never auto-downloads engine binaries.** Installation is always performed explicitly via `update.py`.
 
 ---
@@ -200,7 +200,7 @@ Never declare installation complete from exit codes alone. Always verify that Co
    - Verify **zero `IMPORT FAILED`** lines for `ComfyUI-QuantFunc` in the startup log (filtering to lines containing both `IMPORT FAILED` and `QuantFunc` so unrelated optional `comfy_extras` modules cannot cause false failures).
    - Verify `/object_info` returns `HTTP 200` and registers at least one QuantFunc node (`len(qf_nodes) >= 1`, e.g., `QuantFuncFastVAE`, `QuantFuncH3Loader`).
 4. **Run the isolated Dual-Library Native Probe**:
-   - **Host library:** `qf_engine.load_lib()` -> call `qf_version()` and assert `"0.0.28"` (and `qf_query_hardware_ids` succeeds when a GPU is visible).
+   - **Host library:** `qf_engine.load_lib()` -> call `qf_version()` and assert `"0.0.29"` (and `qf_query_hardware_ids` succeeds when a GPU is visible).
    - **Kernel plugin:** locate the installed `libquantfunc_kernels*.{so,dll}` inside `<ENGINE_DIR>`, load it via an independent `ctypes.CDLL`, call `qf_kernel_plugin_abi_version()`, and assert `== 17`.
 5. **Unconditional Exact PID Teardown in `finally:`**:
    - Terminate **ONLY `proc.pid`** (Linux: `proc.terminate()` -> wait -> `proc.kill()` strictly on `proc.pid`; Windows: `taskkill /PID <proc.pid> /T /F` strictly on `proc.pid`). **Never run broad `pkill` or `taskkill /IM python.exe`.**
@@ -252,13 +252,13 @@ try:
     qf_nodes = [k for k in obj_info if k.startswith("QuantFunc")]
     assert len(qf_nodes) >= 1, "No QuantFunc nodes registered in /object_info"
 
-    # Dual-library native probe (Host qf_version == "0.0.28" + Kernel qf_kernel_plugin_abi_version() == 17)
+    # Dual-library native probe (Host qf_version == "0.0.29" + Kernel qf_kernel_plugin_abi_version() == 17)
     sys.path.insert(0, str(plugin_dir))
     import qf_engine
     host_lib = qf_engine.load_lib()
     ver = host_lib.qf_version()
     ver_s = ver.decode("utf-8") if isinstance(ver, bytes) else str(ver)
-    assert ver_s == "0.0.28", f"Unexpected host qf_version: {ver_s!r}"
+    assert ver_s == "0.0.29", f"Unexpected host qf_version: {ver_s!r}"
     pair_dir = Path(qf_engine.resolve_so_path()).parent
     k_ext = "dll" if platform.system() == "Windows" else "so"
     k_matches = sorted(pair_dir.glob(f"libquantfunc_kernels*.{k_ext}"))
@@ -295,7 +295,7 @@ finally:
 
 Summarize concisely:
 - Installed plugin path & target Python executable
-- Installed engine version (`0.0.28`), CUDA major (`12`/`13`), GPU target (`SM 75`/`86`/`89`/`120`), and `<ENGINE_DIR>`
+- Installed engine version (`0.0.29`), CUDA major (`12`/`13`), GPU target (`SM 75`/`86`/`89`/`120`), and `<ENGINE_DIR>`
 - Dependency branch taken (Branch A PyTorch CUDA reused vs Branch B official verified wheels extracted)
-- Verification evidence (QuantFunc node count on ephemeral port, Host `qf_version == "0.0.28"`, Kernel `qf_kernel_plugin_abi_version == 17`, clean PID teardown & port release)
+- Verification evidence (QuantFunc node count on ephemeral port, Host `qf_version == "0.0.29"`, Kernel `qf_kernel_plugin_abi_version == 17`, clean PID teardown & port release)
 - Remind the user to restart their normal ComfyUI server (e.g. `:8188`) to start using QuantFunc.

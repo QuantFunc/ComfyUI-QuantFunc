@@ -3618,6 +3618,11 @@ class ModelPatcherContract(unittest.TestCase):
                 "_SUPPORTS_AUDIO_COND_SELECT": False,
                 "_SUPPORTS_COND_SELECT": False,
                 "_stage_last_sigma": None,
+                "_qf_refine_steps": None,
+                "_qf_refine_step_pct": None,
+                "_qf_refine_step_anchor": None,
+                "set_refine_options": qfm.QFSessionModelMixin.set_refine_options,
+                "_effective_refine_opts": qfm.QFSessionModelMixin._effective_refine_opts,
                 "_open_native_session": qfm.QFSessionModelMixin._open_native_session,
             },
         )
@@ -3633,6 +3638,19 @@ class ModelPatcherContract(unittest.TestCase):
         self.assertEqual(seen_opts[-1]["refine_step_pct"], 25.0)
         self.assertEqual(seen_opts[-1]["refine_algo"], "int8convrot")
         self.assertEqual(seen_opts[-1]["refine_step_anchor"], "first")
+        # Raw refine_steps is rejected by C++ SESSION_OPTIONS_ALLOWLIST (must always be converted to refine_step_pct)
+        with self.assertRaises(ValueError):
+            m._open_native_session("TEST", (1, 8, 16), qfe.QF_BF16, 64, 64, {"refine_steps": 1})
+        # Configured _qf_refine_steps auto-converts via _num_steps during _open_native_session
+        m._num_steps = 6
+        m.set_refine_options(refine_steps=2, refine_step_anchor="last")
+        m._open_native_session("TEST", (1, 8, 16), qfe.QF_BF16, 64, 64, {})
+        self.assertNotIn("refine_steps", seen_opts[-1])
+        self.assertAlmostEqual(seen_opts[-1]["refine_step_pct"], qfe.refine_steps_to_pct(2, 6), places=12)
+        self.assertEqual(qfe.compute_refine_step_count(seen_opts[-1]["refine_step_pct"], 6), 2)
+        self.assertEqual(seen_opts[-1]["refine_algo"], "int8convrot")
+        self.assertEqual(seen_opts[-1]["refine_step_anchor"], "last")
+        m.set_refine_options(refine_steps=None, refine_step_pct=None, refine_step_anchor=None)
         with self.assertRaises(ValueError):
             m._open_native_session("TEST", (1, 8, 16), qfe.QF_BF16, 64, 64, {"refine_algo": "2XQ4"})
         with self.assertRaises(ValueError):
