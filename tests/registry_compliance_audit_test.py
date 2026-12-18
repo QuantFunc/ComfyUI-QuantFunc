@@ -129,7 +129,7 @@ class RegistryComplianceAuditTests(unittest.TestCase):
         proj = meta.get("project") or {}
         comfy = (meta.get("tool") or {}).get("comfy") or {}
         self.assertEqual(proj.get("name"), "comfyui-quantfunc")
-        self.assertEqual(proj.get("version"), "0.0.23")
+        self.assertEqual(proj.get("version"), "0.0.24")
         self.assertEqual(proj.get("dependencies"), [])
         self.assertEqual(comfy.get("PublisherId"), "quantfunc")
         self.assertEqual(comfy.get("DisplayName"), "ComfyUI-QuantFunc")

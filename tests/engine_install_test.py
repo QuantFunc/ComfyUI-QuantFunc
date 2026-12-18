@@ -1045,7 +1045,7 @@ def _test_r2_state4_security_strict_downgrade_and_compat():
     # Independent patched 0.0.29 bundled-floor anti-downgrade & 0.0.30 upgrade subtest
     mf30, urls30, _ = _build_static_manifest("0.0.30")
     env30 = _make_signed_envelope(mf30, seed)
-    with Env(Release("0.0.29"), sm=89, plugin_version="0.0.23") as env29_floor:
+    with Env(Release("0.0.29"), sm=89, plugin_version="0.0.24") as env29_floor:
         qfe._MANIFEST_VERIFY_PUBKEYS = {"qf-manifest-ed25519-2026-v1": pub_hex}
         qfe._load_bundled_manifest_info = lambda: (mf29, True, "0.0.29")
         qfe._engine_http_open = lambda u: _Resp(env28, u)
@@ -3397,14 +3397,14 @@ def main():
                   win_rename_ok and skip_cleaned_ok and update_cleaned_ok and rb1_ok and rb2_ok and rb3_ok and rb4_ok,
                   (win_rename_ok, skip_cleaned_ok, update_cleaned_ok, rb1_ok, rb2_ok, rb3_ok, rb4_ok))
 
-    # 24) C09: Plugin 0.0.23 version.json & Engine 0.0.28/0.0.29 release matrix (0.0.08..0.0.23 pick 0.0.28; 0.0.07 rejects)
+    # 24) C09: Plugin 0.0.24 version.json & Engine 0.0.28/0.0.29 release matrix (0.0.08..0.0.24 pick 0.0.28; 0.0.07 rejects)
     shipped_ver = {}
     for plat_dir in ("linux", "windows"):
         vpath = os.path.join(_PLUGIN, "bin", plat_dir, "version.json")
         with open(vpath, encoding="utf-8") as vf:
             shipped_ver[plat_dir] = json.load(vf)
-    check("C09 shipped bin/{linux,windows}/version.json equal {'comfy': '0.0.23'}",
-          shipped_ver == {"linux": {"comfy": "0.0.23"}, "windows": {"comfy": "0.0.23"}}, shipped_ver)
+    check("C09 shipped bin/{linux,windows}/version.json equal {'comfy': '0.0.24'}",
+          shipped_ver == {"linux": {"comfy": "0.0.24"}, "windows": {"comfy": "0.0.24"}}, shipped_ver)
 
     stanza17 = {"comfy": "0.0.07", "comfy-12": "0.0.07", "sdk": "0.0.07", "sdk-12": "0.0.07",
                 "lib": "0.0.17", "lib-12": "0.0.17", "kernel_so": True}
@@ -3436,7 +3436,8 @@ def main():
                    "0.0.28": stanza28}
     pick_ok = True
     pick_details = {}
-    for pver, want_with_17, want_no_17 in (("0.0.23", "0.0.28", "0.0.28"),
+    for pver, want_with_17, want_no_17 in (("0.0.24", "0.0.28", "0.0.28"),
+                                           ("0.0.23", "0.0.28", "0.0.28"),
                                            ("0.0.22", "0.0.28", "0.0.28"),
                                            ("0.0.21", "0.0.28", "0.0.28"),
                                            ("0.0.20", "0.0.28", "0.0.28"),
@@ -3459,10 +3460,10 @@ def main():
             pick_details[(pver, major)] = (got17, got_no17)
             if got17 != want_with_17 or got_no17 != want_no_17:
                 pick_ok = False
-    check("C09 _engine_pick_version matrix: 0.0.08..0.0.23 pick 0.0.28, 0.0.07 rejects 0.0.28..0.0.18 (cu12/cu13)",
+    check("C09 _engine_pick_version matrix: 0.0.08..0.0.24 pick 0.0.28, 0.0.07 rejects 0.0.28..0.0.18 (cu12/cu13)",
           pick_ok, pick_details)
 
-    # Linux & Windows end-to-end 0.0.28 (and legacy 0.0.19) install/upgrade/refusal across 0.0.23 / 0.0.22 / 0.0.21 / 0.0.20 / 0.0.09 / 0.0.08 / 0.0.07
+    # Linux & Windows end-to-end 0.0.28 (and legacy 0.0.19) install/upgrade/refusal across 0.0.24 / 0.0.23 / 0.0.22 / 0.0.21 / 0.0.20 / 0.0.09 / 0.0.08 / 0.0.07
     rel26_27 = Release("0.0.27", plugin_req="0.0.08")
     rel27 = Release("0.0.28", plugin_req="0.0.08")
     rel26_27.files.update({k: v for k, v in rel27.files.items() if k != "version.json"})
@@ -3470,7 +3471,7 @@ def main():
     rel26_27.files["version.json"] = json.dumps({"linux": rel26_27.entries}).encode()
     e2e_lin27 = {}
     for major in (13, 12):
-        for pver in ("0.0.23", "0.0.22", "0.0.21", "0.0.20", "0.0.09", "0.0.08"):
+        for pver in ("0.0.24", "0.0.23", "0.0.22", "0.0.21", "0.0.20", "0.0.09", "0.0.08"):
             with Env(rel26_27, torch_major=major, driver_major=major, sm=89, plugin_version=pver) as env:
                 qfe.install_engine()
                 e2e_lin27[(pver, major)] = env.marker("sm89", major)["version"]
@@ -3480,8 +3481,8 @@ def main():
                 e2e_lin27[("0.0.07", major)] = "installed!"
             except RuntimeError as exc:
                 e2e_lin27[("0.0.07", major)] = type(exc).__name__
-    check("C09 Linux install_engine: 0.0.23, 0.0.22, 0.0.21, 0.0.20, 0.0.09 & 0.0.08 install 0.0.28, 0.0.07 refuses (cu12/cu13)",
-          all(e2e_lin27[(p, m)] == "0.0.28" for p in ("0.0.23", "0.0.22", "0.0.21", "0.0.20", "0.0.09", "0.0.08") for m in (13, 12))
+    check("C09 Linux install_engine: 0.0.24, 0.0.23, 0.0.22, 0.0.21, 0.0.20, 0.0.09 & 0.0.08 install 0.0.28, 0.0.07 refuses (cu12/cu13)",
+          all(e2e_lin27[(p, m)] == "0.0.28" for p in ("0.0.24", "0.0.23", "0.0.22", "0.0.21", "0.0.20", "0.0.09", "0.0.08") for m in (13, 12))
           and all(e2e_lin27[("0.0.07", m)] == "EngineNotInstallable" for m in (13, 12)), e2e_lin27)
 
     with windows():
@@ -3491,7 +3492,7 @@ def main():
         wr26_27.files["version.json"] = json.dumps({"linux": {}, "win32": wr26_27.entries}).encode()
         e2e_win27 = {}
         for major in (13, 12):
-            for pver in ("0.0.23", "0.0.22", "0.0.21", "0.0.20", "0.0.09", "0.0.08"):
+            for pver in ("0.0.24", "0.0.23", "0.0.22", "0.0.21", "0.0.20", "0.0.09", "0.0.08"):
                 with Env(wr26_27, torch_major=major, driver_major=major, sm=120,
                          plugin_version=pver, machine="AMD64") as env:
                     qfe.install_engine()
@@ -3503,8 +3504,8 @@ def main():
                     e2e_win27[("0.0.07", major)] = "installed!"
                 except RuntimeError as exc:
                     e2e_win27[("0.0.07", major)] = type(exc).__name__
-        check("C09 Windows install_engine: 0.0.23, 0.0.22, 0.0.21, 0.0.20, 0.0.09 & 0.0.08 install 0.0.28, 0.0.07 refuses (cu12/cu13)",
-              all(e2e_win27[(p, m)] == "0.0.28" for p in ("0.0.23", "0.0.22", "0.0.21", "0.0.20", "0.0.09", "0.0.08") for m in (13, 12))
+        check("C09 Windows install_engine: 0.0.24, 0.0.23, 0.0.22, 0.0.21, 0.0.20, 0.0.09 & 0.0.08 install 0.0.28, 0.0.07 refuses (cu12/cu13)",
+              all(e2e_win27[(p, m)] == "0.0.28" for p in ("0.0.24", "0.0.23", "0.0.22", "0.0.21", "0.0.20", "0.0.09", "0.0.08") for m in (13, 12))
               and all(e2e_win27[("0.0.07", m)] == "EngineNotInstallable" for m in (13, 12)), e2e_win27)
 
     rel18_19 = Release("0.0.18", plugin_req="0.0.08")

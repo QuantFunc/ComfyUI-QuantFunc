@@ -1032,6 +1032,8 @@ class LoaderLayout(unittest.TestCase):
         lcm_wfs = {
             "QuantFunc-MiniMaxH3-fl2va-4step.json",
             "QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json",
+            "QuantFunc-MiniMaxH3-ref2va-4step.json",
+            "QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json",
             "QuantFunc-MiniMaxH3-fl2va-flex-6step.json",
             "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json",
             "QuantFunc-MiniMaxH3-ref2va-flex-6step.json",
@@ -1081,8 +1083,8 @@ class LoaderLayout(unittest.TestCase):
                 elif ntype == "QuantFuncH3ProgressiveSampler":
                     sampler_hits += 1
                     self.assertEqual(node.get("mode", 0), 0, f"{wf_path.name} node {node.get('id')} bypassed")
-                    self.assertIn(
-                        expected_sampler, ("lcm", "res_multistep"),
+                    self.assertEqual(
+                        expected_sampler, "lcm",
                         f"{wf_path.name} unexpected progressive sampler",
                     )
                 elif ntype == "MarkdownNote" and wf_path.name not in (euler_wfs | lcm_wfs):

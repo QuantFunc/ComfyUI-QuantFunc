@@ -5,6 +5,20 @@ All notable changes to `ComfyUI-QuantFunc` are documented in this file.
 
 ---
 
+## [0.0.24] - 2026-12-18 (Engine 0.0.29)
+
+### English
+- **Unified MiniMax-H3 Generation Sampler & Schedule (`lcm` + `standard`, All 8 Workflows):** Standardized all 8 MiniMax-H3 video generation workflows (`fl2va`/`ref2va` × `4step`/`flex-6step` × single/double-sampling) on `KSamplerSelect` = `lcm` and `QuantFuncH3FlexScheduler` `schedule = "standard"` (updating `ref2va-4step` from `res_multistep` + `simple`, `ref2va-4step-double-sampling` from `res_multistep`, and both Flex 6-step double-sampling workflows from `two_stage_sharp`), and updated `QuantFuncH3ProgressiveSampler`'s disconnected-`sigmas` fallback to `"standard"` for both 4-step (`split_step <= 2`) and 6-step (`split_step >= 3`).
+- **3D Neural Latent Upscaler & Unified `2.0×` Ratio Across MiniMax-H3 Workflows (`672×384 -> 1344×768`):** Switched all 4 MiniMax-H3 double-sampling workflows to the FP32 3D temporal neural latent upscaler `minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors` (`sharpness = 1`) with `QuantFuncVideoResolution` `upscale_ratio = 2.0` (`672×384 -> 1344×768`, updating cached Stage-1 sizes, `properties.models` download URLs, and bilingual `MarkdownNote` guidance), and aligned all 4 single-sampling MiniMax-H3 workflows' `QuantFuncVideoResolution` `upscale_ratio` to `2.0` (matching `QuantFuncVideoResolution`'s default `2.0`).
+- **Engine Compatibility:** Pairs with live Engine `0.0.29` (ABI v17 across `SM75` / `SM86` / `SM89` / `SM120`, Linux & Windows, CUDA 12/13; no engine binary rebuild required).
+
+### 简体中文
+- **全 8 份 MiniMax-H3 生成工作流统一 `lcm` + `standard`：** 将全部 8 份 MiniMax-H3 音视频生成工作流（`fl2va`/`ref2va` × `4step`/`flex-6step` × 单采/双采）统一预置为 `KSamplerSelect = lcm` 与 `QuantFuncH3FlexScheduler`（`schedule = "standard"`；同步调整 `ref2va-4step` 由 `res_multistep` + `simple`、 `ref2va-4step-double-sampling` 由 `res_multistep`、以及两份 Flex 6 步双采工作流由 `two_stage_sharp` 统一切换至 `lcm` + `standard`），并将 `QuantFuncH3ProgressiveSampler` 断开 `sigmas` 时的内置回退调度统一改为 `"standard"`（4 步 `split_step <= 2` 与 6 步 `split_step >= 3` 一致）。
+- **全 4 份 MiniMax-H3 双采工作流升级 3D 神经潜空间超分与 `2.0×` 倍率（`672×384 -> 1344×768`）：** 全部 4 份 MiniMax-H3 双采工作流统一采用 FP32 3D 时域神经潜空间超分权重 `minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors`（`sharpness = 1`）与 `QuantFuncVideoResolution` `upscale_ratio = 2.0`（`672×384 -> 1344×768`，同步更新 Stage 1 缓存尺寸、`properties.models` 下载链接及中英文 `MarkdownNote` 说明），并将全部 4 份单采 MiniMax-H3 工作流的 `QuantFuncVideoResolution` `upscale_ratio` 统一对齐为 `2.0`。
+- **引擎兼容性：** 配套现网 Engine `0.0.29`（ABI v17，覆盖 `SM75` / `SM86` / `SM89` / `SM120`，Linux & Windows，CUDA 12/13，无需重编引擎）。
+
+---
+
 ## [0.0.23] - 2026-12-18 (Engine 0.0.29)
 
 ### English

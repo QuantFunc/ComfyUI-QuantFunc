@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-quantfunc"
 description = "Native CUDA inference acceleration for 13 diffusion video and image model families in ComfyUI."
-version = "0.0.23"
+version = "0.0.24"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = []

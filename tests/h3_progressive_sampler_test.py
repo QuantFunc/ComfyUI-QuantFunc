@@ -611,14 +611,26 @@ class TestProgressiveSampler(unittest.TestCase):
         hi_v = {"samples": torch.zeros(1, 24, 2, 16, 16)}
         node = sampler_mod.QuantFuncH3ProgressiveSampler()
 
+        # Verify INPUT_TYPES tooltips document standard fallback (no stale curved_4step / two_stage_sharp)
+        schema = sampler_mod.QuantFuncH3ProgressiveSampler.INPUT_TYPES()
+        for tip_text in (
+            schema["required"]["split_step"][1]["tooltip"],
+            schema["optional"]["sigmas"][1]["tooltip"],
+        ):
+            self.assertIn("standard", tip_text)
+            self.assertNotIn("curved_4step", tip_text)
+            self.assertNotIn("two_stage_sharp", tip_text)
+
         sched_table = {
-            ("4", "curved_4step"): [1.0, 0.96, 0.84, 0.55, 0.0],
-            ("6", "two_stage_sharp"): [1.0, 0.95, 0.88, 0.76, 0.45, 0.14, 0.0],
+            ("4", "standard"): [1.0, 0.90, 0.72, 0.38, 0.0],
+            ("6", "standard"): [1.0, 0.94, 0.85, 0.70, 0.42, 0.14, 0.0],
         }
 
         for split_step, exp_steps, exp_sched in (
-            (2, "4", "curved_4step"),
-            (3, "6", "two_stage_sharp"),
+            (1, "4", "standard"),
+            (2, "4", "standard"),
+            (3, "6", "standard"),
+            (4, "6", "standard"),
         ):
             with self.subTest(split_step=split_step, exp_steps=exp_steps, exp_sched=exp_sched):
                 sched_calls = []
@@ -739,7 +751,7 @@ class TestProgressiveSampler(unittest.TestCase):
         hi_v = {"samples": torch.zeros(1, 24, 2, 16, 16)}
         node = sampler_mod.QuantFuncH3ProgressiveSampler()
 
-        # 1) Pure-Python two_stage_sharp path (split_step=3 -> 6-step) completely unmocked scheduler
+        # 1) Pure-Python standard path (split_step=3 -> 6-step standard) completely unmocked scheduler
         fake_lib_handoff = _make_fake_57_handoff_lib()
         obs_6 = {}
 
@@ -775,71 +787,88 @@ class TestProgressiveSampler(unittest.TestCase):
                 upscale_method="bilinear",
             )
         ref_6 = torch.tensor(
+            real_flex.compute_sigmas_list(model, steps="6", schedule="standard"),
+            dtype=torch.float32,
+            device="cpu",
+        )
+        ref_6_sharp = torch.tensor(
             real_flex.compute_sigmas_list(model, steps="6", schedule="two_stage_sharp"),
             dtype=torch.float32,
             device="cpu",
         )
         self.assertTrue(torch.equal(obs_6["low"], ref_6[:4]))
         self.assertTrue(torch.equal(obs_6["high"], ref_6[3:]))
+        # Mutation guard: must use standard, NOT stale two_stage_sharp
+        self.assertFalse(torch.equal(obs_6["low"], ref_6_sharp[:4]))
 
-        # 2) Native curved_4step path (split_step=1 <= 2 -> 4-step) through real _import_flex_scheduler()
-        curved_vals = [1.0, 0.96, 0.84, 0.55, 0.0]
+        # 2) Pure-Python 4-step standard path (split_step=1 & split_step=2 <= 2 -> 4-step standard, zero native mode=0 calls)
+        native_mode0_calls = []
 
-        def _dual_prog(params_ptr):
+        def _guard_no_mode0_prog(params_ptr):
             p = params_ptr.contents
             if int(p.mode) == 0:
-                cap = int(p.sigmas_capacity)
-                for i in range(min(cap, len(curved_vals))):
-                    p.out_video_sigmas[i] = curved_vals[i]
-                    p.out_audio_sigmas[i] = curved_vals[i]
-                return 0
+                native_mode0_calls.append(int(p.curve_preset))
+                raise AssertionError("sigmas=None 4-step fallback must use pure-Python 'standard', not native curved_4step")
             return fake_lib_handoff.qf_enhance_progressive_step(params_ptr)
 
-        dual_lib = SimpleNamespace(
+        guarded_lib = SimpleNamespace(
             qf_enhance_plan_regions=lambda _p: 0,
             qf_enhance_crop_regions=lambda _p: 0,
             qf_enhance_stitch_regions=lambda _p: 0,
-            qf_enhance_progressive_step=_dual_prog,
+            qf_enhance_progressive_step=_guard_no_mode0_prog,
             qf_last_error=lambda: b"",
         )
-        obs_4 = {}
+        ref_4 = torch.tensor(
+            real_flex.compute_sigmas_list(model, steps="4", schedule="standard"),
+            dtype=torch.float32,
+            device="cpu",
+        )
+        ref_4_simple = torch.tensor(
+            real_flex.compute_sigmas_list(model, steps="4", schedule="simple"),
+            dtype=torch.float32,
+            device="cpu",
+        )
+        for sp_4 in (1, 2):
+            obs_4 = {}
 
-        class _GuiderLow4:
-            model_patcher = model
+            class _GuiderLow4:
+                model_patcher = model
 
-            def sample(self, noise, latent_image, sampler, sigs, denoise_mask=None, callback=None, disable_pbar=False, seed=None):
-                obs_4["low"] = sigs.clone()
-                callback(0, torch.full_like(latent_image, 0.25), latent_image, len(sigs) - 1)
-                return latent_image
+                def sample(self, noise, latent_image, sampler, sigs, denoise_mask=None, callback=None, disable_pbar=False, seed=None):
+                    obs_4["low"] = sigs.clone()
+                    callback(sp_4 - 1, torch.full_like(latent_image, 0.25), latent_image, len(sigs) - 1)
+                    return latent_image
 
-        class _GuiderHigh4:
-            model_patcher = model
+            class _GuiderHigh4:
+                model_patcher = model
 
-            def sample(self, noise, latent_image, sampler, sigs, denoise_mask=None, callback=None, disable_pbar=False, seed=None):
-                obs_4["high"] = sigs.clone()
-                callback(len(sigs) - 2, latent_image, latent_image, len(sigs) - 1)
-                return latent_image
+                def sample(self, noise, latent_image, sampler, sigs, denoise_mask=None, callback=None, disable_pbar=False, seed=None):
+                    obs_4["high"] = sigs.clone()
+                    callback(len(sigs) - 2, latent_image, latent_image, len(sigs) - 1)
+                    return latent_image
 
-        with (
-            mock.patch.dict(sys.modules, _make_fake_comfy_modules()),
-            mock.patch.dict(sys.modules, {"qf_h3_flex_scheduler": real_flex}),
-            mock.patch.object(real_flex, "_require_enhance_lib", return_value=dual_lib),
-            mock.patch.object(sampler_mod, "_require_enhance_lib", return_value=dual_lib),
-        ):
-            node.sample(
-                model=model,
-                guider_low=_GuiderLow4(),
-                guider_high=_GuiderHigh4(),
-                sigmas=None,
-                latent_low=low_v,
-                latent_high_template=hi_v,
-                noise_seed=29,
-                split_step=1,
-                upscale_method="bilinear",
-            )
-        ref_4 = torch.tensor(curved_vals, dtype=torch.float32, device="cpu")
-        self.assertTrue(torch.equal(obs_4["low"], ref_4[:2]))
-        self.assertTrue(torch.equal(obs_4["high"], ref_4[1:]))
+            with (
+                mock.patch.dict(sys.modules, _make_fake_comfy_modules()),
+                mock.patch.dict(sys.modules, {"qf_h3_flex_scheduler": real_flex}),
+                mock.patch.object(real_flex, "_require_enhance_lib", return_value=guarded_lib),
+                mock.patch.object(sampler_mod, "_require_enhance_lib", return_value=guarded_lib),
+            ):
+                node.sample(
+                    model=model,
+                    guider_low=_GuiderLow4(),
+                    guider_high=_GuiderHigh4(),
+                    sigmas=None,
+                    latent_low=low_v,
+                    latent_high_template=hi_v,
+                    noise_seed=29,
+                    split_step=sp_4,
+                    upscale_method="bilinear",
+                )
+            self.assertTrue(torch.equal(obs_4["low"], ref_4[: sp_4 + 1]))
+            self.assertTrue(torch.equal(obs_4["high"], ref_4[sp_4:]))
+            # Mutation guard: must use standard, NOT simple
+            self.assertFalse(torch.equal(obs_4["high"], ref_4_simple[sp_4:]))
+        self.assertEqual(native_mode0_calls, [])
 
     def test_shared_model_refine_steps_split_matrix_restore_and_isolation(self):
         """Global refine_steps splits cleanly across Stage 1/2 for shared model, restores on error, ignores independent loaders."""

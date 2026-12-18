@@ -667,7 +667,7 @@ class QuantFuncH3ProgressiveSampler:
                         "step": 1,
                         "tooltip": (
                             "Number of Stage 1 passes executed before progressive handoff to Stage 2 "
-                            "(when sigmas is disconnected, <= 2 auto-selects curved_4step and >= 3 selects two_stage_sharp)."
+                            "(when sigmas is disconnected, <= 2 auto-selects 4-step standard and >= 3 selects 6-step standard)."
                         ),
                     },
                 ),
@@ -708,7 +708,7 @@ class QuantFuncH3ProgressiveSampler:
                     {
                         "tooltip": (
                             "Optional strictly decreasing sigma schedule ending at 0.0. "
-                            "Defaults to curved_4step (split_step <= 2) or two_stage_sharp (split_step >= 3) when disconnected."
+                            "Defaults to 4-step standard (split_step <= 2) or 6-step standard (split_step >= 3) when disconnected."
                         ),
                     },
                 ),
@@ -784,7 +784,7 @@ class QuantFuncH3ProgressiveSampler:
                 raise RuntimeError(
                     "QuantFuncH3ProgressiveSampler: default sigma schedule requires qf_h3_flex_scheduler"
                 )
-            default_steps, default_sched = ("4", "curved_4step") if int(split_step) <= 2 else ("6", "two_stage_sharp")
+            default_steps, default_sched = ("4" if int(split_step) <= 2 else "6"), "standard"
             sigmas = torch.tensor(
                 qf_flex.compute_sigmas_list(model, steps=default_steps, schedule=default_sched),
                 dtype=torch.float32,

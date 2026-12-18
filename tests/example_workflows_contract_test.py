@@ -88,11 +88,11 @@ H3_FLEX_SCHEDULER_TYPE = "QuantFuncH3FlexScheduler"
 H3_FLEX_DEFAULT_STEPS = "6"
 H3_PROGRESSIVE_SAMPLER_TYPE = "QuantFuncH3ProgressiveSampler"
 H3_PROGRESSIVE_SAMPLER_TITLE = "QuantFunc MiniMax-H3 Progressive Sampler"
-H3_NEURAL_UPSCALER_FILE = "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors"
+H3_NEURAL_UPSCALER_FILE = "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"
 H3_NEURAL_UPSCALER_DIR = "latent_upscale_models"
 H3_NEURAL_UPSCALER_URL = (
     "https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler/resolve/main/"
-    "minimax_h3_latent_upscaler_2d_conv_v1/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors"
+    "minimax_h3_latent_upscaler_3d_conv_v1/minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"
 )
 H3_NEURAL_UPSCALER_TITLE = "QuantFunc MiniMax-H3 Latent Upscale (Neural Model / Resolution)"
 H3_NEURAL_UPSCALER_MODEL_ENTRY = {
@@ -457,7 +457,7 @@ H3_LIGHTX2V_4STEP_SPECS = {
         "schedule": "standard",
         "stage1_type": "MiniMaxH3ImageToVideo",
         "stage2_type": "QuantFuncH3ImageToVideoStage2",
-        "canvas": (896, 512, 124),
+        "canvas": (672, 384, 124),
         "attention_backend": "int8",
         "sparse_attn": "fast",
         "quality_enhance": True,
@@ -479,8 +479,8 @@ H3_LIGHTX2V_4STEP_SPECS = {
         "double_sampling": False,
         "split_step": None,
         "steps": "4",
-        "sampler": "res_multistep",
-        "schedule": "simple",
+        "sampler": "lcm",
+        "schedule": "standard",
         "stage1_type": "MiniMaxH3ReferenceToVideo",
         "stage2_type": None,
         "canvas": (640, 640, 124),
@@ -505,11 +505,11 @@ H3_LIGHTX2V_4STEP_SPECS = {
         "double_sampling": True,
         "split_step": 2,
         "steps": "4",
-        "sampler": "res_multistep",
+        "sampler": "lcm",
         "schedule": "standard",
         "stage1_type": "MiniMaxH3ReferenceToVideo",
         "stage2_type": "QuantFuncH3ReferenceToVideoStage2",
-        "canvas": (896, 512, 124),
+        "canvas": (672, 384, 124),
         "attention_backend": "int8",
         "sparse_attn": "fast",
         "quality_enhance": True,
@@ -532,6 +532,8 @@ H3_FLEX_6STEP_SPECS = {
         "lora": "flex_fl2av_adapter-qf-bf16.safetensors",
         "double_sampling": False,
         "split_step": None,
+        "sampler": "lcm",
+        "schedule": "standard",
         "attention_backend": "int8",
         "sparse_attn": "fast",
         "quality_enhance": True,
@@ -550,12 +552,14 @@ H3_FLEX_6STEP_SPECS = {
         "lora": "flex_fl2av_adapter-qf-bf16.safetensors",
         "double_sampling": True,
         "split_step": 3,
+        "sampler": "lcm",
+        "schedule": "standard",
         "attention_backend": "int8",
         "sparse_attn": "fast",
         "quality_enhance": True,
         "stage1_type": "MiniMaxH3ImageToVideo",
         "stage2_type": "QuantFuncH3ImageToVideoStage2",
-        "canvas": (896, 512, 124),
+        "canvas": (672, 384, 124),
         "ref_image_size": None,
         "save_prefix": "video/QuantFunc_H3_fl2va_flex_6step_two_stage",
         "expected_note_attn": "attention int8.",
@@ -568,6 +572,8 @@ H3_FLEX_6STEP_SPECS = {
         "lora": "flex_ref2av_adapter-qf-bf16.safetensors",
         "double_sampling": False,
         "split_step": None,
+        "sampler": "lcm",
+        "schedule": "standard",
         "attention_backend": "int8",
         "sparse_attn": "fast",
         "quality_enhance": True,
@@ -586,12 +592,14 @@ H3_FLEX_6STEP_SPECS = {
         "lora": "flex_ref2av_adapter-qf-bf16.safetensors",
         "double_sampling": True,
         "split_step": 3,
+        "sampler": "lcm",
+        "schedule": "standard",
         "attention_backend": "int8",
         "sparse_attn": "fast",
         "quality_enhance": True,
         "stage1_type": "MiniMaxH3ReferenceToVideo",
         "stage2_type": "QuantFuncH3ReferenceToVideoStage2",
-        "canvas": (896, 512, 124),
+        "canvas": (672, 384, 124),
         "ref_image_size": "match",
         "save_prefix": "video/QuantFunc_H3_ref2va_flex_6step_two_stage",
         "expected_note_attn": "attention int8.",
@@ -609,49 +617,49 @@ VIDEO_RESOLUTION_SPECS = {
     },
     "QuantFunc-MiniMaxH3-fl2va-4step.json": {
         "kind": "h3_single",
-        "expected_widgets": ["480p", "1:1 (Square)", 1.5, "nearest-exact"],
+        "expected_widgets": ["480p", "1:1 (Square)", 2.0, "nearest-exact"],
         "stage1_type": "MiniMaxH3ImageToVideo",
         "stage2_type": None,
     },
     "QuantFunc-MiniMaxH3-fl2va-flex-6step.json": {
         "kind": "h3_single",
-        "expected_widgets": ["480p", "1:1 (Square)", 1.5, "nearest-exact"],
+        "expected_widgets": ["480p", "1:1 (Square)", 2.0, "nearest-exact"],
         "stage1_type": "MiniMaxH3ImageToVideo",
         "stage2_type": None,
     },
     "QuantFunc-MiniMaxH3-ref2va-4step.json": {
         "kind": "h3_single",
-        "expected_widgets": ["480p", "1:1 (Square)", 1.5, "nearest-exact"],
+        "expected_widgets": ["480p", "1:1 (Square)", 2.0, "nearest-exact"],
         "stage1_type": "MiniMaxH3ReferenceToVideo",
         "stage2_type": None,
     },
     "QuantFunc-MiniMaxH3-ref2va-flex-6step.json": {
         "kind": "h3_single",
-        "expected_widgets": ["480p", "1:1 (Square)", 1.5, "nearest-exact"],
+        "expected_widgets": ["480p", "1:1 (Square)", 2.0, "nearest-exact"],
         "stage1_type": "MiniMaxH3ReferenceToVideo",
         "stage2_type": None,
     },
     "QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json": {
         "kind": "h3_double",
-        "expected_widgets": ["768p", "16:9 (Widescreen)", 1.5, "nearest-exact"],
+        "expected_widgets": ["768p", "16:9 (Widescreen)", 2.0, "nearest-exact"],
         "stage1_type": "MiniMaxH3ImageToVideo",
         "stage2_type": "QuantFuncH3ImageToVideoStage2",
     },
     "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json": {
         "kind": "h3_double",
-        "expected_widgets": ["768p", "16:9 (Widescreen)", 1.5, "nearest-exact"],
+        "expected_widgets": ["768p", "16:9 (Widescreen)", 2.0, "nearest-exact"],
         "stage1_type": "MiniMaxH3ImageToVideo",
         "stage2_type": "QuantFuncH3ImageToVideoStage2",
     },
     "QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json": {
         "kind": "h3_double",
-        "expected_widgets": ["768p", "16:9 (Widescreen)", 1.5, "nearest-exact"],
+        "expected_widgets": ["768p", "16:9 (Widescreen)", 2.0, "nearest-exact"],
         "stage1_type": "MiniMaxH3ReferenceToVideo",
         "stage2_type": "QuantFuncH3ReferenceToVideoStage2",
     },
     "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json": {
         "kind": "h3_double",
-        "expected_widgets": ["768p", "16:9 (Widescreen)", 1.5, "nearest-exact"],
+        "expected_widgets": ["768p", "16:9 (Widescreen)", 2.0, "nearest-exact"],
         "stage1_type": "MiniMaxH3ReferenceToVideo",
         "stage2_type": "QuantFuncH3ReferenceToVideoStage2",
     },
@@ -660,7 +668,7 @@ VIDEO_RESOLUTION_SPECS = {
 
 def _expected_sampler_name(name):
     if name in H3_FLEX_6STEP_SPECS:
-        return "lcm"
+        return H3_FLEX_6STEP_SPECS[name]["sampler"]
     if name in H3_LIGHTX2V_4STEP_SPECS:
         return H3_LIGHTX2V_4STEP_SPECS[name]["sampler"]
     if name.startswith("QuantFunc-MiniMaxH3-Image-"):
@@ -1482,6 +1490,8 @@ def _validate_video_resolution_wiring(name, doc):
         "704\u00d7704",
         "model_family",
     ]
+    if kind in ("h3_single", "h3_double"):
+        stale_tokens.extend(["2d_conv_v1", "1.5x", "1.5\u00d7"])
     if kind == "h3_double":
         stale_tokens.extend(["640x640", "960x960", "640\u00d7640", "960\u00d7960", FORBIDDEN_CAS_NODE_TYPE])
         stage1_str = f"{exp_s1w}x{exp_s1h}"
@@ -2080,6 +2090,9 @@ def _validate_minimax_h3_lightx2v_4step(name, doc, h3_loaders, note_text):
         raise ValueError(f"{name}: {H3_FLEX_SCHEDULER_TYPE} widgets_values={swv!r} != {expected_swv!r}")
     if not isinstance(swvn, dict) or swvn != expected_swvn:
         raise ValueError(f"{name}: {H3_FLEX_SCHEDULER_TYPE} widgets_values_named={swvn!r} != {expected_swvn!r}")
+    expected_title = f"Flex Steps ({sspec['steps']}-step {sspec['schedule']})"
+    if sig_node.get("title") != expected_title:
+        raise ValueError(f"{name}: {H3_FLEX_SCHEDULER_TYPE} title={sig_node.get('title')!r} != {expected_title!r}")
 
     rr_nodes = [n for n in doc["nodes"] if n.get("type") == REGION_REFINE_NODE_TYPE]
     prog_nodes = [n for n in doc["nodes"] if n.get("type") == H3_PROGRESSIVE_SAMPLER_TYPE]
@@ -2232,6 +2245,11 @@ def _validate_minimax_h3_lightx2v_4step(name, doc, h3_loaders, note_text):
         wrong_4step_sampler,
         "euler",
         "two_stage_sharp",
+        "`simple`",
+        'schedule = "simple"',
+        "2d_conv_v1",
+        "1.5x",
+        "1.5\u00d7",
         "8 total steps",
         "8-step",
         "8 步",
@@ -2368,27 +2386,21 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
 
     swv = sig_node.get("widgets_values")
     swvn = sig_node.get("widgets_values_named")
-    if spec["double_sampling"]:
-        expected_swv = [H3_FLEX_DEFAULT_STEPS, "two_stage_sharp"]
-        expected_swvn = {"steps": H3_FLEX_DEFAULT_STEPS, "schedule": "two_stage_sharp"}
-        if not isinstance(swv, list) or swv != expected_swv:
+    expected_swv = [H3_FLEX_DEFAULT_STEPS, spec["schedule"]]
+    expected_swvn = {"steps": H3_FLEX_DEFAULT_STEPS, "schedule": spec["schedule"]}
+    if not isinstance(swv, list) or swv != expected_swv:
+        raise ValueError(
+            f"{name}: {H3_FLEX_SCHEDULER_TYPE} widgets_values={swv!r} != {expected_swv!r}"
+        )
+    if not isinstance(swvn, dict) or swvn != expected_swvn:
+        raise ValueError(
+            f"{name}: {H3_FLEX_SCHEDULER_TYPE} widgets_values_named={swvn!r} != {expected_swvn!r}"
+        )
+    sig_title = str(sig_node.get("title") or "")
+    for stale_sched in ("simple", "curved_4step", "two_stage_sharp"):
+        if stale_sched in sig_title.lower():
             raise ValueError(
-                f"{name}: {H3_FLEX_SCHEDULER_TYPE} widgets_values={swv!r} != {expected_swv!r}"
-            )
-        if not isinstance(swvn, dict) or swvn != expected_swvn:
-            raise ValueError(
-                f"{name}: {H3_FLEX_SCHEDULER_TYPE} widgets_values_named={swvn!r} != {expected_swvn!r}"
-            )
-    else:
-        expected_swv = [H3_FLEX_DEFAULT_STEPS, "standard"]
-        expected_swvn = {"steps": H3_FLEX_DEFAULT_STEPS, "schedule": "standard"}
-        if not isinstance(swv, list) or swv != expected_swv:
-            raise ValueError(
-                f"{name}: {H3_FLEX_SCHEDULER_TYPE} widgets_values={swv!r} != {expected_swv!r}"
-            )
-        if not isinstance(swvn, dict) or swvn != expected_swvn:
-            raise ValueError(
-                f"{name}: {H3_FLEX_SCHEDULER_TYPE} widgets_values_named={swvn!r} out of sync with {swv!r}"
+                f"{name}: {H3_FLEX_SCHEDULER_TYPE} title={sig_title!r} contains stale schedule {stale_sched!r}"
             )
 
     splits = [n for n in doc["nodes"] if n.get("type") == "SplitSigmas"]
@@ -2563,7 +2575,8 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
         "Bypassed (`mode: 4`",
         "默认 Bypass",
         "6 total steps",
-        "lcm",
+        spec["sampler"],
+        spec["schedule"],
         H3_FLEX_SCHEDULER_TYPE,
         "4 / 6 / 7 / 8 / 9 / 10",
         spec["expected_note_mode"],
@@ -2602,6 +2615,13 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
         "跑 2 步",
         "剩余 4 步",
         "res_multistep",
+        "two_stage_sharp",
+        "curved_4step",
+        "`simple`",
+        'schedule = "simple"',
+        "2d_conv_v1",
+        "1.5x",
+        "1.5\u00d7",
         "BasicScheduler",
         "ManualSigmas",
         "quality_enhance off",
@@ -2687,9 +2707,9 @@ def _validate_all_samplers_res_multistep(name, doc):
                 raise ValueError(
                     f"{name}: {H3_PROGRESSIVE_SAMPLER_TYPE} node {nid} must be active (mode=0, got {node.get('mode')!r})"
                 )
-            if expected_sampler not in ("lcm", "res_multistep"):
+            if expected_sampler != "lcm":
                 raise ValueError(
-                    f"{name}: {H3_PROGRESSIVE_SAMPLER_TYPE} node {nid} expects lcm/res_multistep, got {expected_sampler!r}"
+                    f"{name}: {H3_PROGRESSIVE_SAMPLER_TYPE} node {nid} expects 'lcm', got {expected_sampler!r}"
                 )
         elif ntype == "MarkdownNote" and not (
             name.startswith("QuantFunc-MiniMaxH3-Image-")
@@ -2982,22 +3002,31 @@ def _validate_docs_bilingual_and_guidance(doc_name, text):
                     f"(not stale {wrong_sampler}/euler/curved_4step/{wrong_sched}/BasicScheduler/1+3)"
                 )
             if H3_LIGHTX2V_4STEP_SPECS[h3_wf]["double_sampling"]:
-                exp_s1_str = "896x512"
+                exp_s1_str = "672x384"
                 if "2+2" not in row or f"2 steps at {exp_s1_str}" not in row or "2 steps at 1344x768" not in row:
                     raise ValueError(
                         f"{doc_name}: {h3_wf} row must document 2+2 split with 2 steps at {exp_s1_str} and 2 steps at 1344x768"
                     )
         if h3_wf in H3_FLEX_6STEP_SPECS:
-            if "`lcm`" not in row or "`QuantFuncH3FlexScheduler`" not in row or "ManualSigmas" in row or "`euler`" in row:
+            exp_flex_sched = H3_FLEX_6STEP_SPECS[h3_wf]["schedule"]
+            if (
+                "`lcm`" not in row
+                or "`QuantFuncH3FlexScheduler`" not in row
+                or f"`{exp_flex_sched}`" not in row
+                or any(
+                    bad in row
+                    for bad in ("ManualSigmas", "`euler`", "`res_multistep`", "two_stage_sharp", "curved_4step", "`simple`")
+                )
+            ):
                 raise ValueError(
-                    f"{doc_name}: {h3_wf} row must document `lcm` + `QuantFuncH3FlexScheduler` (not stale ManualSigmas/euler)"
+                    f"{doc_name}: {h3_wf} row must document `lcm` + `QuantFuncH3FlexScheduler` `{exp_flex_sched}` (not stale ManualSigmas/euler/res_multistep/two_stage_sharp/simple)"
                 )
             if "`QuantFuncH3FlexScheduler` 4/6/7/8/9/10 dropdown" not in row:
                 raise ValueError(
                     f"{doc_name}: {h3_wf} row must document `QuantFuncH3FlexScheduler` 4/6/7/8/9/10 dropdown"
                 )
             if H3_FLEX_6STEP_SPECS[h3_wf]["double_sampling"]:
-                exp_s1_str = "896x512"
+                exp_s1_str = "672x384"
                 if "3+3" not in row or "2+4" in row:
                     raise ValueError(f"{doc_name}: {h3_wf} row must document 3+3 split (not stale 2+4)")
                 if (
@@ -3010,8 +3039,8 @@ def _validate_docs_bilingual_and_guidance(doc_name, text):
                         f"{doc_name}: {h3_wf} row must document 3 steps at {exp_s1_str} and 3 steps at 1344x768 (not stale 2/4 steps or 640x640/960x960)"
                     )
         if "double-sampling" in h3_wf:
-            exp_s1_str = "896x512"
-            exp_ratio_tok = "1.5x"
+            exp_s1_str = "672x384"
+            exp_ratio_tok = "2.0x"
             for req_d in (
                 "768p 16:9",
                 exp_s1_str,
@@ -3024,7 +3053,7 @@ def _validate_docs_bilingual_and_guidance(doc_name, text):
             ):
                 if req_d not in row:
                     raise ValueError(f"{doc_name}: {h3_wf} row missing {req_d!r}")
-            for bad_d in ("720p 1:1", "640x640", "960x960", "672x384", FORBIDDEN_CAS_NODE_TYPE):
+            for bad_d in ("720p 1:1", "640x640", "960x960", "896x512", "1.5x", "2d_conv_v1", FORBIDDEN_CAS_NODE_TYPE):
                 if bad_d in row:
                     raise ValueError(f"{doc_name}: {h3_wf} row contains stale {bad_d!r}")
     _validate_doc_upscaler_guidance(doc_name, text)
@@ -4735,7 +4764,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
 
     def test_mutation_all_families_res_multistep_and_sampler_boundaries_rejected(self):
         # (a) KSamplerSelect mutated to wrong sampler on LTX25 ("euler"/"lcm"),
-        #     4-step H3 workflows ("lcm"/"euler"), and Flex 6-step H3 workflows ("res_multistep"/"euler").
+        #     4-step H3 workflows ("res_multistep"/"euler"), and Flex 6-step H3 workflows ("res_multistep"/"euler").
         for wf, bad_sampler in (
             ("QuantFunc-LTX25-t2v.json", "euler"),
             ("QuantFunc-LTX25-t2v.json", "lcm"),
@@ -4743,9 +4772,9 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             ("QuantFunc-MiniMaxH3-fl2va-4step.json", "euler"),
             ("QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json", "res_multistep"),
             ("QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json", "euler"),
-            ("QuantFunc-MiniMaxH3-ref2va-4step.json", "lcm"),
+            ("QuantFunc-MiniMaxH3-ref2va-4step.json", "res_multistep"),
             ("QuantFunc-MiniMaxH3-ref2va-4step.json", "euler"),
-            ("QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json", "lcm"),
+            ("QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json", "res_multistep"),
             ("QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json", "euler"),
             ("QuantFunc-MiniMaxH3-fl2va-flex-6step.json", "res_multistep"),
             ("QuantFunc-MiniMaxH3-fl2va-flex-6step.json", "euler"),
@@ -4780,7 +4809,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         for wf, ntype, drift_val in (
             ("QuantFunc-Krea2-t2i.json", "KSampler", "euler"),
             ("QuantFunc-LTX25-t2v.json", "KSamplerSelect", "euler"),
-            ("QuantFunc-MiniMaxH3-ref2va-4step.json", "KSamplerSelect", "lcm"),
+            ("QuantFunc-MiniMaxH3-ref2va-4step.json", "KSamplerSelect", "res_multistep"),
             ("QuantFunc-MiniMaxH3-fl2va-flex-6step.json", "KSamplerSelect", "euler"),
         ):
             with self.subTest(case="wvn_sampler_drift", wf=wf):
@@ -4822,6 +4851,21 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                         next(x for x in doc["nodes"] if x["type"] == t)["widgets_values"] = []
                     with self.assertRaisesRegex(ValueError, "truncated widgets_values"):
                         validate_workflow(wf, self._mutate_doc(wf, mut_trunc), self.schemas)
+
+        # (f) QuantFuncH3ProgressiveSampler is rejected on any workflow whose expected sampler is not 'lcm'.
+        with self.subTest(case="h3_progressive_sampler_rejected_on_res_multistep_workflow"):
+            def mut_inject_h3_prog(doc):
+                next_id = max((int(n.get("id", 0)) for n in doc["nodes"]), default=0) + 1
+                doc["nodes"].append({
+                    "id": next_id,
+                    "type": H3_PROGRESSIVE_SAMPLER_TYPE,
+                    "mode": 0,
+                })
+            with self.assertRaisesRegex(ValueError, r"expects 'lcm', got 'res_multistep'"):
+                _validate_all_samplers_res_multistep(
+                    "QuantFunc-Krea2-t2i.json",
+                    json.loads(self._mutate_doc("QuantFunc-Krea2-t2i.json", mut_inject_h3_prog)),
+                )
 
     def test_mutation_minimax_h3_sol_vae_and_stale_note_rejected(self):
         h3_wf = "QuantFunc-MiniMaxH3-ref2va-4step.json"
@@ -5237,6 +5281,19 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, H3_FLEX_SCHEDULER_TYPE):
                         validate_workflow(wf, self._mutate_doc(wf, mut_fs_wvn), self.schemas)
 
+            for bad_title in (
+                f"Flex Steps (4-step {wrong_sched})",
+                "Flex Steps (4-step curved_4step)",
+                "Flex Steps (4-step two_stage_sharp)",
+            ):
+                with self.subTest(case="4step_sched_stale_title", wf=wf, bad_title=bad_title):
+                    def mut_fs_title(doc, title=bad_title):
+                        fs = next(n for n in doc["nodes"] if n["type"] == H3_FLEX_SCHEDULER_TYPE)
+                        fs["title"] = title
+
+                    with self.assertRaisesRegex(ValueError, r"title"):
+                        validate_workflow(wf, self._mutate_doc(wf, mut_fs_title), self.schemas)
+
             with self.subTest(case="4step_sched_bypass", wf=wf):
                 def mut_fs_bypass(doc):
                     next(n for n in doc["nodes"] if n["type"] == H3_FLEX_SCHEDULER_TYPE)["mode"] = 4
@@ -5467,6 +5524,9 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 wrong_4s_sampler,
                 "euler",
                 "two_stage_sharp",
+                "`simple`",
+                "2d_conv_v1",
+                "1.5x",
                 "8 total steps",
                 "8-step",
                 "8 步",
@@ -6154,6 +6214,22 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, H3_FLEX_SCHEDULER_TYPE):
                     validate_workflow(wf_sched, self._mutate_doc(wf_sched, mut_fn), self.schemas)
 
+        for wf_title in (
+            "QuantFunc-MiniMaxH3-fl2va-flex-6step.json",
+            "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json",
+        ):
+            for bad_title in (
+                "Flex Steps (6-10 simple)",
+                "Flex Steps (both stages, two_stage_sharp)",
+                "Flex Steps (6-10 curved_4step)",
+            ):
+                with self.subTest(case="flex_sched_stale_title", wf=wf_title, bad_title=bad_title):
+                    def mut_sched_title(doc, title=bad_title):
+                        next(n for n in doc["nodes"] if n["type"] == H3_FLEX_SCHEDULER_TYPE)["title"] = title
+
+                    with self.assertRaisesRegex(ValueError, r"contains stale schedule"):
+                        validate_workflow(wf_title, self._mutate_doc(wf_title, mut_sched_title), self.schemas)
+
         for bad_inp_case, bad_inputs_fn in (
             ("empty_inputs", lambda inp0: []),
             ("extra_input", lambda inp0: [inp0, {"name": "extra", "type": "INT", "link": None}]),
@@ -6556,7 +6632,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             ]
             if not spec["double_sampling"]:
                 stale_replacements.append(("6 total steps", "3+3"))
-                stale_append_tokens = ("3+3", "2+4", "8-step", "8 步", "r64_base", "res_multistep", "BasicScheduler", "ManualSigmas", "quality_enhance off")
+                stale_append_tokens = ("3+3", "2+4", "8-step", "8 步", "r64_base", "res_multistep", "two_stage_sharp", "curved_4step", "`simple`", "2d_conv_v1", "1.5x", "BasicScheduler", "ManualSigmas", "quality_enhance off")
             else:
                 stale_replacements.extend([
                     ("3+3", "3+5"),
@@ -6570,7 +6646,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     ("KSamplerSelect", "REMOVED_KSEL"),
                     ("sharpness = 1", "sharpness = 3"),
                 ])
-                stale_append_tokens = ("2+4", "8-step", "8 步", "r64_base", "Stage 1 runs 2 steps", "remaining 4 steps", "跑 2 步", "剩余 4 步", "res_multistep", "BasicScheduler", "ManualSigmas", "quality_enhance off", "independent Stage 2 RandomNoise")
+                stale_append_tokens = ("2+4", "8-step", "8 步", "r64_base", "Stage 1 runs 2 steps", "remaining 4 steps", "跑 2 步", "剩余 4 步", "res_multistep", "two_stage_sharp", "curved_4step", "`simple`", "2d_conv_v1", "1.5x", "BasicScheduler", "ManualSigmas", "quality_enhance off", "independent Stage 2 RandomNoise")
             for old_s, new_s in stale_replacements:
                 with self.subTest(case="note_parity", wf=wf, old=old_s, new=new_s):
                     def mut_note(doc, o=old_s, n=new_s):
@@ -6861,13 +6937,15 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                             with self.assertRaisesRegex(ValueError, h3_wf):
                                 _validate_docs_bilingual_and_guidance(rel, mut)
                     if H3_LIGHTX2V_4STEP_SPECS[h3_wf]["double_sampling"]:
-                        exp_s1_str = "896x512"
+                        exp_s1_str = "672x384"
                         for old_st, new_st in (
                             ("2+2", "1+3"),
                             ("2+2", "3+5"),
                             (f"2 steps at {exp_s1_str}", f"1 step at {exp_s1_str}"),
                             ("2 steps at 1344x768", "3 steps at 1344x768"),
                             ("sharpness = 1", "sharpness = 3"),
+                            ("2.0x", "1.5x"),
+                            ("672x384", "896x512"),
                         ):
                             with self.subTest(doc=rel, case="4step_double_split", h3_wf=h3_wf, old=old_st, new=new_st):
                                 mut = "\n".join(
@@ -6879,6 +6957,9 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 if h3_wf in H3_FLEX_6STEP_SPECS:
                     for doc_case, old_s, new_s in (
                         ("flex_row_lcm", "`lcm`", "`euler`"),
+                        ("flex_row_res_multistep", "`lcm`", "`res_multistep`"),
+                        ("flex_row_two_stage_sharp", "`standard`", "`two_stage_sharp`"),
+                        ("flex_row_simple", "`standard`", "`simple`"),
                         ("flex_row_range", "4/6/7/8/9/10", "6/8"),
                         ("flex_row_stale_manual", "4/6/7/8/9/10 dropdown", "4/6/7/8/9/10 dropdown (ManualSigmas)"),
                     ):
@@ -6897,7 +6978,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                             )
                             with self.assertRaisesRegex(ValueError, "3\\+3"):
                                 _validate_docs_bilingual_and_guidance(rel, mut)
-                        exp_s1_str = "896x512"
+                        exp_s1_str = "672x384"
                         for old_st, new_st in ((f"3 steps at {exp_s1_str}", f"2 steps at {exp_s1_str}"), ("3 steps at 1344x768", "4 steps at 1344x768")):
                             with self.subTest(doc=rel, flex_row_steps=h3_wf, old=old_st):
                                 mut = "\n".join(
@@ -7320,13 +7401,15 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "CreateVideo\\.images|VAEDecode"):
                     validate_workflow(wf, self._mutate_doc(wf, mut_unwire_vd), self.schemas)
 
-        # (5) Flex double-sampling reverting schedule to standard or dropping schedule
+        # (5) Flex double-sampling reverting schedule away from standard or dropping schedule
         for wf in (
             "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json",
             "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json",
         ):
             for bad_wv, bad_wvn in (
-                (["6", "standard"], {"steps": "6", "schedule": "standard"}),
+                (["6", "two_stage_sharp"], {"steps": "6", "schedule": "two_stage_sharp"}),
+                (["6", "simple"], {"steps": "6", "schedule": "simple"}),
+                (["6", "curved_4step"], {"steps": "6", "schedule": "curved_4step"}),
                 (["6"], {"steps": "6"}),
             ):
                 with self.subTest(case="flex_double_bad_schedule", wf=wf, bad_wv=bad_wv):
