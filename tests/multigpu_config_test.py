@@ -2987,6 +2987,20 @@ def _load_qmg_mutant(replacements: list[tuple[str, str]]):
     return mod
 
 
+def _is_comfy_importable() -> bool:
+    """Return True iff COMFY_ROOT points to an existing dir or `comfy` is discoverable on sys.path."""
+    import importlib.util
+    import os
+
+    comfy_root = os.environ.get("COMFY_ROOT")
+    if comfy_root and os.path.isdir(comfy_root):
+        return True
+    try:
+        return importlib.util.find_spec("comfy") is not None
+    except (ImportError, ValueError):
+        return False
+
+
 def _load_comfy_nodes_module():
     """Import repo root package with real COMFY_ROOT in CPU mode (zero CUDA required)."""
     import importlib
@@ -3545,6 +3559,11 @@ def test_all_17_loaders_expose_gpu_devices_and_pos_validate_inputs():
     pkg_name, mod = _load_comfy_nodes_module()
     try:
         mappings = mod.NODE_CLASS_MAPPINGS
+        if not mappings:
+            if _is_comfy_importable():
+                raise AssertionError("NODE_CLASS_MAPPINGS is empty even though ComfyUI is importable")
+            print("[SKIP] test_all_17_loaders_expose_gpu_devices_and_pos_validate_inputs: comfy not importable here (set COMFY_ROOT)")
+            return
         dit_loaders = (
             "QuantFuncLTXLoader", "QuantFuncKrea2Loader", "QuantFuncQwenImage21Loader",
             "QuantFuncH3Loader", "QuantFuncH3ImageLoader", "QuantFuncMOSSImageLoader",
@@ -3597,6 +3616,11 @@ def test_odd_world_strategy_matrix_h3_dit_vsr_and_corrupt_cfg():
 
     pkg_name, mod = _load_comfy_nodes_module()
     try:
+        if not mod.NODE_CLASS_MAPPINGS:
+            if _is_comfy_importable():
+                raise AssertionError("NODE_CLASS_MAPPINGS is empty even though ComfyUI is importable")
+            print("[SKIP] test_odd_world_strategy_matrix_h3_dit_vsr_and_corrupt_cfg: comfy not importable here (set COMFY_ROOT)")
+            return
         loaders_mod = importlib.import_module(f"{pkg_name}.qf_internal.nodes.loaders")
         pssr_mod = importlib.import_module(f"{pkg_name}.qf_internal.vsr.pssr")
         seedvr2_mod = importlib.import_module(f"{pkg_name}.qf_internal.vsr.seedvr2")
@@ -3760,6 +3784,11 @@ def test_single_nonzero_gpu_dropdown_dit_and_all_4_vsr_loaders():
     # DiT single non-zero GPU through loaders._run_family_load -> lazy_engine.family_build
     pkg_name, mod = _load_comfy_nodes_module()
     try:
+        if not mod.NODE_CLASS_MAPPINGS:
+            if _is_comfy_importable():
+                raise AssertionError("NODE_CLASS_MAPPINGS is empty even though ComfyUI is importable")
+            print("[SKIP] test_single_nonzero_gpu_dropdown_dit_and_all_4_vsr_loaders: comfy not importable here (set COMFY_ROOT)")
+            return
         import torch as _torch
         loaders_mod = importlib.import_module(f"{pkg_name}.qf_internal.nodes.loaders")
         le_mod = importlib.import_module(f"{pkg_name}.qf_internal.model_patchers.lazy_engine")
@@ -4033,40 +4062,45 @@ def test_mutation_gpu_combo_guards():
     m04_mut = loaders_src.replace(m04_anchor, "elif world >= 3 and (world % 2) == 1:", 1)
     pkg_name, _mod = _load_comfy_nodes_module()
     try:
-        import importlib
-        loaders_mod = importlib.import_module(f"{pkg_name}.qf_internal.nodes.loaders")
-        qmg_live = importlib.import_module(f"{pkg_name}.qf_multigpu")
-        mut_ns = dict(loaders_mod.__dict__)
-        exec(compile(m04_mut, str(loaders_path), "exec"), mut_ns)  # noqa: S102
-        # Execute mutant _run_family_load on missing config.json with world=6: MUST fail stage_split assertion!
-        inv_6 = tuple(qmg_live.GpuInfo(i, "RTX 5090", 120, 32 << 30) for i in range(6))
-        captured_m04 = []
-        orig_probe = qmg_live.probe_gpu_inventory
-        orig_load_cfg = loaders_mod._util._load_model_config
-        orig_resolve_xfm = loaders_mod._util._resolve_transformer
-        orig_shipped = loaders_mod._util._shipped_presets
-        orig_builder = loaders_mod._FAMILY_BUILDERS.copy()
-        try:
-            qmg_live.probe_gpu_inventory = lambda **_kw: inv_6
-            loaders_mod._util._resolve_transformer = lambda name: f"/fake/{name}"
-            loaders_mod._util._shipped_presets = lambda _fam: ["stub"]
-            with tempfile.TemporaryDirectory() as td:
-                loaders_mod._util._load_model_config = lambda _mc, d=td: (d, {"family": "minimax-h3", "file_hints": {}})
-                mut_ns["_FAMILY_BUILDERS"]["minimax-h3"] = lambda **_kw: (
-                    captured_m04.append(loaders_mod._util.qfmp.LOADER_PARALLEL_CONFIG.get()) or object()
-                )
-                mut_ns["_run_family_load"](
-                    "minimax-h3", "m.safetensors", "stub", False,
-                    gpu_devices="6x RTX 5090 (0,1,2,3,4,5)", supports_stage_split_odd_world=True,
-                )
-            assert captured_m04[-1]["strategy"] == "auto", f"M04 mutant unexpectedly chose stage_split: {captured_m04}"
-        finally:
-            qmg_live.probe_gpu_inventory = orig_probe
-            loaders_mod._util._load_model_config = orig_load_cfg
-            loaders_mod._util._resolve_transformer = orig_resolve_xfm
-            loaders_mod._util._shipped_presets = orig_shipped
-            loaders_mod._FAMILY_BUILDERS.clear()
-            loaders_mod._FAMILY_BUILDERS.update(orig_builder)
+        if not _mod.NODE_CLASS_MAPPINGS:
+            if _is_comfy_importable():
+                raise AssertionError("NODE_CLASS_MAPPINGS is empty even though ComfyUI is importable")
+            print("[SKIP] test_mutation_gpu_combo_guards (M04 live loaders): comfy not importable here (set COMFY_ROOT)")
+        else:
+            import importlib
+            loaders_mod = importlib.import_module(f"{pkg_name}.qf_internal.nodes.loaders")
+            qmg_live = importlib.import_module(f"{pkg_name}.qf_multigpu")
+            mut_ns = dict(loaders_mod.__dict__)
+            exec(compile(m04_mut, str(loaders_path), "exec"), mut_ns)  # noqa: S102
+            # Execute mutant _run_family_load on missing config.json with world=6: MUST fail stage_split assertion!
+            inv_6 = tuple(qmg_live.GpuInfo(i, "RTX 5090", 120, 32 << 30) for i in range(6))
+            captured_m04 = []
+            orig_probe = qmg_live.probe_gpu_inventory
+            orig_load_cfg = loaders_mod._util._load_model_config
+            orig_resolve_xfm = loaders_mod._util._resolve_transformer
+            orig_shipped = loaders_mod._util._shipped_presets
+            orig_builder = loaders_mod._FAMILY_BUILDERS.copy()
+            try:
+                qmg_live.probe_gpu_inventory = lambda **_kw: inv_6
+                loaders_mod._util._resolve_transformer = lambda name: f"/fake/{name}"
+                loaders_mod._util._shipped_presets = lambda _fam: ["stub"]
+                with tempfile.TemporaryDirectory() as td:
+                    loaders_mod._util._load_model_config = lambda _mc, d=td: (d, {"family": "minimax-h3", "file_hints": {}})
+                    mut_ns["_FAMILY_BUILDERS"]["minimax-h3"] = lambda **_kw: (
+                        captured_m04.append(loaders_mod._util.qfmp.LOADER_PARALLEL_CONFIG.get()) or object()
+                    )
+                    mut_ns["_run_family_load"](
+                        "minimax-h3", "m.safetensors", "stub", False,
+                        gpu_devices="6x RTX 5090 (0,1,2,3,4,5)", supports_stage_split_odd_world=True,
+                    )
+                assert captured_m04[-1]["strategy"] == "auto", f"M04 mutant unexpectedly chose stage_split: {captured_m04}"
+            finally:
+                qmg_live.probe_gpu_inventory = orig_probe
+                loaders_mod._util._load_model_config = orig_load_cfg
+                loaders_mod._util._resolve_transformer = orig_resolve_xfm
+                loaders_mod._util._shipped_presets = orig_shipped
+                loaders_mod._FAMILY_BUILDERS.clear()
+                loaders_mod._FAMILY_BUILDERS.update(orig_builder)
     finally:
         for k in list(sys.modules):
             if k == pkg_name or k.startswith(f"{pkg_name}."):
@@ -4100,6 +4134,25 @@ def test_mutation_gpu_combo_guards():
         ("else (lambda d: inv_sm_map.get(int(d)) if (inv_sm_map.get(int(d)) or 0) > 0 else None)", "else None"),
     ])
     _assert_raises(AssertionError, test_gpu_combo_cross_machine_portability_and_single_probe, mut_probe_sm)
+
+
+def test_comfy_present_empty_mappings_fails_closed():
+    """Verify Comfy-present import failures raise AssertionError instead of silently skipping."""
+    orig_loader = globals()["_load_comfy_nodes_module"]
+    orig_avail = globals()["_is_comfy_importable"]
+    try:
+        globals()["_is_comfy_importable"] = lambda: True
+        globals()["_load_comfy_nodes_module"] = lambda: (
+            "_qf_broken_pkg",
+            types.SimpleNamespace(NODE_CLASS_MAPPINGS={}),
+        )
+        _assert_raises(AssertionError, test_all_17_loaders_expose_gpu_devices_and_pos_validate_inputs)
+        _assert_raises(AssertionError, test_odd_world_strategy_matrix_h3_dit_vsr_and_corrupt_cfg)
+        _assert_raises(AssertionError, test_single_nonzero_gpu_dropdown_dit_and_all_4_vsr_loaders)
+        _assert_raises(AssertionError, test_mutation_gpu_combo_guards)
+    finally:
+        globals()["_load_comfy_nodes_module"] = orig_loader
+        globals()["_is_comfy_importable"] = orig_avail
 
 
 def main() -> int:

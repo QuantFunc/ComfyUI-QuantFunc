@@ -3068,5 +3068,42 @@ def test_sm120_use_nvfp4_guidance_popup_end_to_end(plugin_env: dict[str, Any], t
             assert ws_events == []
 
 
+def test_engine_query_lib_cache_id_gc_aba_bool_and_slotted(plugin_env: dict[str, Any]) -> None:
+    """Verify _lib_cache_id assigns monotonic UIDs immune to GC id() ABA reuse, rejects bool UIDs, and falls back on __slots__."""
+    eq = plugin_env["engine_query"]
+
+    # 1) GC id() ABA reuse: creating/dropping objects in a loop yields strictly distinct monotonic UIDs
+    seen_uids: list[Any] = []
+    for _ in range(16):
+        obj = types.SimpleNamespace()
+        uid = eq._lib_cache_id(obj)
+        assert uid[0] == "uid" and type(uid[1]) is int
+        # Repeated query on the same object is stable
+        assert eq._lib_cache_id(obj) == uid
+        seen_uids.append(uid)
+        del obj
+    assert len(set(seen_uids)) == 16
+
+    # 2) Pre-populated bool _qf_introspection_lib_uid is NOT accepted as an int UID
+    bool_obj = types.SimpleNamespace(_qf_introspection_lib_uid=True)
+    got_bool = eq._lib_cache_id(bool_obj)
+    assert got_bool[0] == "uid" and type(got_bool[1]) is int and got_bool[1] is not True
+
+    # 3) Immutable / __slots__ objects fall back cleanly to ("dso", handle) or ("obj", id)
+    class _SlottedWithHandle:
+        __slots__ = ("_handle",)
+
+        def __init__(self, h: int) -> None:
+            self._handle = h
+
+    class _SlottedNoHandle:
+        __slots__ = ()
+
+    sh = _SlottedWithHandle(0x1234)
+    sn = _SlottedNoHandle()
+    assert eq._lib_cache_id(sh) == ("dso", 0x1234)
+    assert eq._lib_cache_id(sn) == ("obj", id(sn))
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main(["-p", "no:cacheprovider", __file__]))

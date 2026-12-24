@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import ctypes
+import itertools
 import json
 import os
 import threading
@@ -33,6 +34,7 @@ _QF_ERR_INVALID_ARG = 1
 _PROBE_CAP_CACHE: OrderedDict[tuple[Any, ...], tuple[float, dict[str, Any]]] = OrderedDict()
 _POLICY_CACHE: OrderedDict[tuple[Any, ...], tuple[float, dict[str, Any]]] = OrderedDict()
 _INTROSPECTION_CACHE_LOCK = threading.Lock()
+_LIB_UID_COUNTER = itertools.count(1)
 
 
 def clear_introspection_caches(_ctx: Any = None) -> int:
@@ -162,8 +164,21 @@ def _stat4_key(path: str) -> tuple[str, int, int, int, int] | None:
 
 
 def _lib_cache_id(lib: Any) -> Any:
-    handle = getattr(lib, "_handle", None)
-    return ("dso", int(handle)) if handle is not None else ("obj", id(lib))
+    """Return a monotonic per-library-instance cache ID immune to Python GC id() reuse."""
+    uid = getattr(lib, "_qf_introspection_lib_uid", None)
+    if type(uid) is int:
+        return ("uid", uid)
+    with _INTROSPECTION_CACHE_LOCK:
+        uid = getattr(lib, "_qf_introspection_lib_uid", None)
+        if type(uid) is int:
+            return ("uid", uid)
+        new_uid = next(_LIB_UID_COUNTER)
+        try:
+            setattr(lib, "_qf_introspection_lib_uid", new_uid)
+            return ("uid", new_uid)
+        except (AttributeError, TypeError):
+            handle = getattr(lib, "_handle", None)
+            return ("dso", int(handle)) if handle is not None else ("obj", id(lib))
 
 
 def probe_checkpoint_capabilities_json(

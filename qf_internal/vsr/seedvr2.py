@@ -211,7 +211,13 @@ def _load_pos_emb_from_path_bounded(
 
             loaded = st_load_bytes(raw)
         else:
-            loaded = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
+            from .ckpt_convert import load_torch_weights_only_compat  # noqa: PLC0415
+
+            loaded = load_torch_weights_only_compat(
+                io.BytesIO(raw),
+                torch,
+                max_unpacked_bytes=len(raw),
+            )
     except Exception as exc:  # noqa: BLE001
         return _fail(f"QuantFuncSeedVR2Loader: failed to decode pos_emb {path!r}: {exc}")
 
