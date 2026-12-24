@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -423,11 +424,14 @@ class AtexitCleanupTests(unittest.TestCase):
 
     # ── C07 ────────────────────────────────────────────────────────────────────
     def test_c07_del_guards_and_object_new_safety(self):
-        # (a) live uncached handle GC'd while is_finalizing() == False -> destroys native once
+        # (a) live uncached handle GC'd while is_finalizing() == False -> non-blocking enqueue in __del__,
+        #     drained cleanly outside GC (0 sync C++ inside __del__, 1 native destroy after drain)
         lib_a = _RecordingLib()
         h_a = qfe.QFEngineHandle(lib_a, ctypes.c_void_p(0x7001))
         del h_a
         gc.collect()
+        self.assertEqual(len(lib_a.destroy_calls), 0)
+        qfe._drain_deferred_raw_c_destroys()
         self.assertEqual(len(lib_a.destroy_calls), 1)
 
         # (b) is_finalizing() == True or sys is None -> 0 calls
@@ -479,6 +483,9 @@ class AtexitCleanupTests(unittest.TestCase):
                 self.assertEqual(h_e.end_session_if_open(), (False, True))
                 getattr(h_e, method_name)()
                 self.assertIsNone(h_e.xfm)
+                if method_name == "__del__":
+                    self.assertEqual(len(lib_e.destroy_calls), 0)
+                    qfe._drain_deferred_raw_c_destroys()
                 self.assertEqual(len(lib_e.destroy_calls), 1)
 
             # object.__new__ + normal QFEngineHandle with stub lib lacking qf_xfm_destroy / qf_xfm_session_end
@@ -510,6 +517,8 @@ class AtexitCleanupTests(unittest.TestCase):
             h_raise.xfm = ctypes.c_void_p(0x7013)
             h_raise.__del__()
             self.assertIsNone(h_raise.xfm)
+            self.assertEqual(len(lib_raise.destroy_calls), 0)
+            qfe._drain_deferred_raw_c_destroys()
             self.assertEqual(len(lib_raise.destroy_calls), 1)
         self.assertEqual(stderr_buf.getvalue(), "")
 
@@ -535,6 +544,10 @@ class AtexitCleanupTests(unittest.TestCase):
         finally:
             release_ev.set()
             holder.join(timeout=5.0)
+        # Post-release deferred drain retires the previously contended handle (zero leak!)
+        qfe._drain_deferred_raw_c_destroys()
+        self.assertEqual(len(lib_f.destroy_calls), 1)
+        self.assertIsNone(h_f.xfm)
 
         # Same-thread reentrancy during destroy(): RLock + _destroying guard skip recursive destroy/__del__
         reentrant_holder = []
@@ -675,6 +688,10 @@ class AtexitCleanupTests(unittest.TestCase):
             os.makedirs(sub)
             with open(os.path.join(sub, "__init__.py"), "w", encoding="utf-8") as fh:
                 fh.write((_PLUGIN_DIR / "__init__.py").read_text(encoding="utf-8"))
+            shutil.copytree(_PLUGIN_DIR / "qf_internal", os.path.join(sub, "qf_internal"))
+            # Simulate degraded qf_engine by making runtime_policy._engine_facade raise on import
+            with open(os.path.join(sub, "qf_internal", "runtime_policy", "_engine_facade.py"), "w", encoding="utf-8") as fh:
+                fh.write("raise RuntimeError('simulated degraded qf_engine import')\n")
             with open(os.path.join(sub, "qf_engine.py"), "w", encoding="utf-8") as fh:
                 fh.write("raise RuntimeError('simulated degraded qf_engine import')\n")
             spec_deg = importlib.util.spec_from_file_location(
@@ -828,7 +845,10 @@ class AtexitCleanupTests(unittest.TestCase):
                 for _ in range(16):
                     _ = [[i] for i in range(32)]
                 gc.collect()
+                # Zero synchronous C++ destroys inside GC while _PENDING_OWNERS_LOCK is held!
+                self.assertEqual(gc_destroy_calls, [])
 
+            qfe._drain_deferred_raw_c_destroys()
             self.assertEqual(sorted(gc_destroy_calls), [0x1211, 0x1212])
 
             # Nested cyclic GC inside outer destroy() callback: inner handle's discard waits for outer unlock
@@ -875,9 +895,9 @@ class AtexitCleanupTests(unittest.TestCase):
         section = readme.split("## Recent Updates", 1)[1].split("\n## ", 1)[0]
         headings = re.findall(r"^### Engine .+$", section, flags=re.M)
         self.assertLessEqual(len(headings), 3, f"Recent Updates headings={headings}")
-        self.assertTrue(headings and headings[0].startswith("### Engine 0.0.29 · Plugin 0.0.24"), headings)
+        self.assertTrue(headings and headings[0].startswith("### Engine 0.0.30 · Plugin 0.0.25"), headings)
         user_guide = (_PLUGIN_DIR / "docs" / "USER_GUIDE.md").read_text(encoding="utf-8")
-        self.assertIn("(0.0.29, Linux & Windows)", user_guide)
+        self.assertIn("(0.0.30, Linux & Windows)", user_guide)
         forbidden_gpu_pat = re.compile(
             r"\b(?:" + "|".join(p + n for p, n in (("A", "100"), ("H", "100"), ("H", "200"),
                                                    ("B", "100"), ("B", "200"), ("GB", "300"))) + r")\b"

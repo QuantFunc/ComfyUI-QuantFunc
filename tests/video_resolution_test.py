@@ -23,6 +23,10 @@ from unittest import mock
 
 TESTS_DIR = Path(__file__).resolve().parent
 PLUGIN_ROOT = TESTS_DIR.parent
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
+from _source_map import read_logical_source  # noqa: E402
+
 MODULE_PATH = PLUGIN_ROOT / "qf_video_resolution.py"
 JS_PATH = PLUGIN_ROOT / "web" / "quantfunc_resolution_preview.js"
 INIT_PATH = PLUGIN_ROOT / "__init__.py"
@@ -1000,7 +1004,7 @@ class H3LatentUpscaleTargetOverrideTest(unittest.TestCase):
     def test_upscale_override_mutation_caught(self):
         env = _require_comfy(self)
         orig = env["plugin"].QuantFuncH3LatentUpscale.upscale
-        src = INIT_PATH.read_text(encoding="utf-8")
+        src = (PLUGIN_ROOT / "qf_internal" / "nodes" / "utility_nodes.py").read_text(encoding="utf-8")
         needle = "            if target_width is not None:"
         self.assertIn(needle, src)
         # Simulate reverting override branch back to scale_by while keeping type checks
@@ -1010,9 +1014,9 @@ class H3LatentUpscaleTargetOverrideTest(unittest.TestCase):
             1,
         )
         self.assertNotEqual(mutated_src, src)
-        ns = dict(vars(env["plugin"]))
+        ns = dict(getattr(__import__("inspect").unwrap(orig), "__globals__", vars(env["plugin"])))
         start = mutated_src.index("        def upscale(self, samples, scale_by, upscale_method")
-        end = mutated_src.index("\n    from .qf_h3_flex_scheduler", start)
+        end = mutated_src.index("            return (out, out_w, out_h)", start) + len("            return (out, out_w, out_h)")
         fn_src = "\n".join(line[8:] for line in mutated_src[start:end].splitlines())
         exec(compile(fn_src, str(INIT_PATH), "exec"), ns)
         with mock.patch.object(env["plugin"].QuantFuncH3LatentUpscale, "upscale", ns["upscale"]):
@@ -1023,9 +1027,9 @@ class H3LatentUpscaleTargetOverrideTest(unittest.TestCase):
     # M07
     def test_upscale_guard_mutations_caught(self):
         env = _require_comfy(self)
-        src = INIT_PATH.read_text(encoding="utf-8")
+        src = (PLUGIN_ROOT / "qf_internal" / "nodes" / "utility_nodes.py").read_text(encoding="utf-8")
         start = src.index("        def upscale(self, samples, scale_by, upscale_method")
-        end = src.index("\n    from .qf_h3_flex_scheduler", start)
+        end = src.index("            return (out, out_w, out_h)", start) + len("            return (out, out_w, out_h)")
         base_fn = "\n".join(line[8:] for line in src[start:end].splitlines())
 
         mutations = [

@@ -1,4 +1,8 @@
 {
+    "_comment": "QuantFunc network endpoints. Primary endpoint (server_url) routes through Cloudflare global edge. fallback_endpoints is an optional regional relay (pointing to the exact same AWS US server with identical TLS certificate pinning and cryptographic signature verification) used ONLY when Cloudflare is unreachable (e.g., Mainland China / restricted networks). If you do not need regional fallback, set \"fallback_endpoints\": [] in your config.json (or remove the entry here) and the engine will never query or connect to it. | 网络端点说明：主节点 server_url 走 Cloudflare 全球边缘；fallback_endpoints 仅为 Cloudflare 不可达地区（如中国大陆）准备的区域中继，回源至同一 AWS 美国服务器并执行同等 TLS 证书钉扎与加密签名校验。如不需要，将 config.json 中 fallback_endpoints 设为 [] 或删除即可彻底关闭。",
     "server_url": "https://service.quantfunc.com",
+    "fallback_endpoints": [
+        "https://service.quantfunc.cn"
+    ],
     "api_key": ""
 }

@@ -2,6 +2,16 @@
  "family": "qwenimage21",
  "display": "Qwen-Image-2.1 (t2i, INT4)",
  "notes": "Qwen-Image-2.1 single-stream MMDiT (32 blocks, Qwen3-VL-8B last-hidden cond, 64-ch latent, 16x); engine denoise_only skips TE/VAE weights — comfy owns TextEncodeQwenImage21/VAE/sampler; expected file: qwen-image-2.1 QuantFunc int4 export",
+ "dynamic_shift": {
+  "base_shift": 0.69,
+  "base_shift_tol": 0.001,
+  "base_seq_len": 4096,
+  "anchor_low_seq": 256,
+  "anchor_high_seq": 8192,
+  "anchor_low_mu": 0.5,
+  "anchor_high_mu": 0.9,
+  "max_mu": 2.0
+ },
  "file_hints": {
   "transformer1": [
    "*qwen-image-2.1*quantfunc*int4*",

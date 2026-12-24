@@ -20,7 +20,7 @@
       "outputs": [],
       "properties": {},
       "widgets_values": [
-        "## QuantFunc Qwen-Image-2.1 (Text-to-Image / 文生图)\n\n### Usage (English)\n- **QuantFunc Qwen-Image-2.1 Loader** replaces the official `Load Diffusion Model` (UNETLoader): the QuantFunc engine runs the 32-block transformer; `QuantFuncFastCLIP` (type `qwen_image`, automatic fallback for official BF16/FP8) loads the text encoder while `TextEncodeQwenImage21`, sampler and CFG stay stock ComfyUI, while **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`, `models/vae/qwen_image_2.1_vae_bf16.safetensors`) accelerates the RGBA VAE.\n- `transformer`: `qwen_image_21_base_quantfunc_int4_r128.safetensors` under `models/diffusion_models`.\n- Output is **RGBA**: `VAE Decode` + `Save Image` preserve the alpha channel for transparent PNGs.\n- Default settings: 1024x1024, 6 steps, CFG 1, `res_multistep` / `simple` with `QuantFuncNativeLoRA` (`qwen_image_21_lightning_v2_rl_4steps_lora_rank64.safetensors`, strength 1.0). Change the prompt or `Empty Latent Image` size (multiples of 16).\n\n### Best Quality Tips (English)\n- **`attention_backend`**: pre-set to `int8` here for crisp detail and sharp edges; switch to `auto` (`i4xi8`) for extra speed or `fp16` for reference attention (slower, higher VRAM).\n- **`quality_enhance`**: OFF is faster (the subject and scene stay the same, though fine details such as poses, faces or small objects can differ); ON (already enabled by default here) gives the highest quality and cleanest alpha edges (no model reload).\n- **`sparse_attn`**: keep `off` (default) at 1K resolution; if scaling up to 2K/4K, switch `sparse_attn` to `balanced` for speedup (keep `quality` or `off` for best detail).\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n- For base non-distilled detail, you may also bypass the 4-step Lightning LoRA and run 20–25 steps.\n- **Optional Face / Region Post-Processing:** For dedicated face refinement with optional reference identity anchoring and lossless RGBA alpha pass-through, run the standalone `QuantFunc-FaceRefine-Image.json` workflow on the saved image.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc Qwen-Image-2.1 Loader** 替换原生模型加载器，引擎运行 32 层主干；文本编码器使用 `QuantFuncFastCLIP`（类型 `qwen_image`，官方 BF16/FP8 自动透明回退），`TextEncodeQwenImage21` 与采样器保持 ComfyUI 原生节点，RGBA VAE 使用 **QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`，`qwen_image_2.1_vae_bf16.safetensors`）加速。\n- 权重放置：`qwen_image_21_base_quantfunc_int4_r128.safetensors` 放入 `models/diffusion_models`；输出原生支持 **RGBA 透明通道**。\n- 默认配置：1024×1024、6 步、CFG 1、`res_multistep` / `simple`，已挂接 4 步加速 LoRA（`qwen_image_21_lightning_v2_rl_4steps_lora_rank64.safetensors`，强度 1.0）。修改提示词或 `Empty Latent Image`（16 的倍数）即可出图。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：本工作流预置 **`int8`** 以兼顾锐利细节与速度；追求极限速度可切回 `auto`（`i4xi8`），追求无损参考精度可切 **`fp16`**（速度较慢、显存略增）。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以保障最佳画质与透明边缘（关闭可提速，切换不重载模型）。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**；若生成 **2K/4K** 大图可改为 **`balanced`** 加速，追求极致画质保持 **`off`** 或 **`quality`**。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。\n- 如追求无蒸馏基础模型细节，也可 Bypass 4 步 LoRA 并将步数调至 20–25 步。\n- **可选人脸 / 区域精修后处理**：如需对生成图像做独立人脸精修（支持可选参考图身份锚定与 RGBA 透明通道无损保留），请直接使用独立后处理工作流 `QuantFunc-FaceRefine-Image.json`。"
+        "## QuantFunc Qwen-Image-2.1 (Text-to-Image / 文生图)\n\n### Usage (English)\n- **QuantFunc Qwen-Image-2.1 Loader** replaces the official `Load Diffusion Model` (UNETLoader): the QuantFunc engine runs the 32-block transformer; `QuantFuncFastCLIP` (type `qwen_image`, automatic fallback for official BF16/FP8) loads the text encoder while `TextEncodeQwenImage21`, sampler and CFG stay stock ComfyUI, while **QuantFunc Universal Fast VAE** (`QuantFuncFastVAE`, `models/vae/qwen_image_2.1_vae_bf16.safetensors`) accelerates the RGBA VAE.\n- `transformer`: `qwen_image_21_4step_quantfunc_int4.safetensors` (RTX 20/30/40 series, T4/A10/L40S) or `qwen_image_21_4step_quantfunc_nvfp4.safetensors` (RTX 50 series / Blackwell) under `models/diffusion_models` (4-step distillation is already baked in; do NOT stack an extra 4-step LoRA).\n- Output is **RGBA**: `VAE Decode` + `Save Image` preserve the alpha channel for transparent PNGs.\n- Default settings: 1024x1024, 4 steps, CFG 1, `res_multistep` / `simple` (4-step acceleration is built in — do not attach an extra 4-step LoRA). Change the prompt or `Empty Latent Image` size (multiples of 16).\n\n### Best Quality Tips (English)\n- **`attention_backend`**: pre-set to `int8` here for crisp detail and sharp edges; switch to `auto` (`i4xi8`) for extra speed or `fp16` for reference attention (slower, higher VRAM).\n- **`quality_enhance`**: OFF is faster (the subject and scene stay the same, though fine details such as poses, faces or small objects can differ); ON (already enabled by default here) gives the highest quality and cleanest alpha edges (no model reload).\n- **`sparse_attn`**: keep `off` (default) at 1K resolution; if scaling up to 2K/4K, switch `sparse_attn` to `balanced` for speedup (keep `quality` or `off` for best detail).\n- **`block_cache` / `step_cache`**: default `0.0` / `0.0` (off by default for full fidelity; raise gently on demand for extra speed).\n- **Optional Face / Region Post-Processing:** For dedicated face refinement with optional reference identity anchoring and lossless RGBA alpha pass-through, run the standalone `QuantFunc-FaceRefine-Image.json` workflow on the saved image.\n\n---\n\n### 用法说明（中文）\n- **QuantFunc Qwen-Image-2.1 Loader** 替换原生模型加载器，引擎运行 32 层主干；文本编码器使用 `QuantFuncFastCLIP`（类型 `qwen_image`，官方 BF16/FP8 自动透明回退），`TextEncodeQwenImage21` 与采样器保持 ComfyUI 原生节点，RGBA VAE 使用 **QuantFunc Universal Fast VAE**（`QuantFuncFastVAE`，`qwen_image_2.1_vae_bf16.safetensors`）加速。\n- 权重放置：`qwen_image_21_4step_quantfunc_int4.safetensors`（RTX 20/30/40 系列、T4/A10/L40S）或 `qwen_image_21_4step_quantfunc_nvfp4.safetensors`（RTX 50 系列 / Blackwell） 放入 `models/diffusion_models`（已内置 4 步蒸馏加速，切勿额外叠加 4 步 LoRA）；输出原生支持 **RGBA 透明通道**。\n- 默认配置：1024×1024、4 步、CFG 1、`res_multistep` / `simple`（已内置 4 步加速，无需挂接额外 4 步 LoRA）。修改提示词或 `Empty Latent Image`（16 的倍数）即可出图。\n\n### 实现最佳画质建议（中文）\n- **`attention_backend`**：本工作流预置 **`int8`** 以兼顾锐利细节与速度；追求极限速度可切回 `auto`（`i4xi8`），追求无损参考精度可切 **`fp16`**（速度较慢、显存略增）。\n- **`quality_enhance`**：本工作流默认已**开启**（`ON`）以保障最佳画质与透明边缘（关闭可提速，切换不重载模型）。\n- **`sparse_attn`**：1K 分辨率保持默认 **`off`**；若生成 **2K/4K** 大图可改为 **`balanced`** 加速，追求极致画质保持 **`off`** 或 **`quality`**。\n- **`block_cache` / `step_cache`**：默认均为 **`0.0`**（默认关闭以保持完整画质，可按需适度调高提速）。\n- **可选人脸 / 区域精修后处理**：如需对生成图像做独立人脸精修（支持可选参考图身份锚定与 RGBA 透明通道无损保留），请直接使用独立后处理工作流 `QuantFunc-FaceRefine-Image.json`。"
       ]
     },
     {
@@ -43,67 +43,28 @@
           "name": "MODEL",
           "type": "MODEL",
           "links": [
-            9
-          ],
-          "slot_index": 0
-        }
-      ],
-      "properties": {
-        "qf_layout": 10,
-        "qf_sol_version": 3,
-        "Node name for S&R": "QuantFuncQwenImage21Loader"
-      },
-      "widgets_values": [
-        "qwen_image_21_base_quantfunc_int4_r128.safetensors",
-        "qwen-image-2.1-int4",
-        "int8",
-        "off",
-        0.0,
-        0.0,
-        true,
-        false,
-        false,
-        0,
-        "auto"
-      ]
-    },
-    {
-      "id": 10,
-      "type": "QuantFuncNativeLoRA",
-      "pos": [
-        460,
-        -150
-      ],
-      "size": [
-        420,
-        90
-      ],
-      "flags": {},
-      "order": 2,
-      "mode": 0,
-      "inputs": [
-        {
-          "name": "model",
-          "type": "MODEL",
-          "link": 9
-        }
-      ],
-      "outputs": [
-        {
-          "name": "MODEL",
-          "type": "MODEL",
-          "links": [
             2
           ],
           "slot_index": 0
         }
       ],
       "properties": {
-        "Node name for S&R": "QuantFuncNativeLoRA"
+        "qf_layout": 12,
+        "qf_sol_version": 3,
+        "Node name for S&R": "QuantFuncQwenImage21Loader"
       },
       "widgets_values": [
-        "qwen_image_21_lightning_v2_rl_4steps_lora_rank64.safetensors",
-        1.0,
+        "qwen_image_21_4step_quantfunc_int4.safetensors",
+        "qwen-image-2.1-int4",
+        "int8",
+        "off",
+        0.0,
+        0.0,
+        true,
+        true,
+        false,
+        0,
+        "auto",
         "auto"
       ]
     },
@@ -119,7 +80,7 @@
         110
       ],
       "flags": {},
-      "order": 3,
+      "order": 2,
       "mode": 0,
       "inputs": [],
       "outputs": [
@@ -138,14 +99,14 @@
       "widgets_values": [
         "qwen3vl_8b_bf16.safetensors",
         "qwen_image",
-        "auto",
+        "int8",
         "off",
         "default"
       ],
       "widgets_values_named": {
         "clip_name": "qwen3vl_8b_bf16.safetensors",
         "type": "qwen_image",
-        "attention_backend": "auto",
+        "attention_backend": "int8",
         "sparse_attn": "off",
         "device": "default"
       }
@@ -162,7 +123,7 @@
         58
       ],
       "flags": {},
-      "order": 4,
+      "order": 3,
       "mode": 0,
       "inputs": [],
       "outputs": [
@@ -197,7 +158,7 @@
         330
       ],
       "flags": {},
-      "order": 5,
+      "order": 4,
       "mode": 0,
       "inputs": [
         {
@@ -265,7 +226,7 @@
         110
       ],
       "flags": {},
-      "order": 6,
+      "order": 5,
       "mode": 0,
       "inputs": [],
       "outputs": [
@@ -299,7 +260,7 @@
         270
       ],
       "flags": {},
-      "order": 7,
+      "order": 6,
       "mode": 0,
       "inputs": [
         {
@@ -339,7 +300,7 @@
       "widgets_values": [
         0,
         "randomize",
-        6,
+        4,
         1.0,
         "res_multistep",
         "simple",
@@ -358,7 +319,7 @@
         50
       ],
       "flags": {},
-      "order": 8,
+      "order": 7,
       "mode": 0,
       "inputs": [
         {
@@ -401,7 +362,7 @@
         540
       ],
       "flags": {},
-      "order": 9,
+      "order": 8,
       "mode": 0,
       "inputs": [
         {
@@ -430,7 +391,7 @@
     ],
     [
       2,
-      10,
+      2,
       0,
       7,
       0,
@@ -475,14 +436,6 @@
       8,
       1,
       "VAE"
-    ],
-    [
-      9,
-      2,
-      0,
-      10,
-      0,
-      "MODEL"
     ],
     [
       17,

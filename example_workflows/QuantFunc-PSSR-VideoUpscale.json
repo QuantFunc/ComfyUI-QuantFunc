@@ -7,8 +7,14 @@
     {
       "id": 1,
       "type": "MarkdownNote",
-      "pos": [40, 40],
-      "size": [500, 700],
+      "pos": [
+        40,
+        40
+      ],
+      "size": [
+        500,
+        700
+      ],
       "flags": {},
       "order": 0,
       "mode": 0,
@@ -25,8 +31,14 @@
     {
       "id": 2,
       "type": "LoadVideo",
-      "pos": [580, 40],
-      "size": [320, 320],
+      "pos": [
+        580,
+        40
+      ],
+      "size": [
+        320,
+        320
+      ],
       "flags": {},
       "order": 1,
       "mode": 0,
@@ -35,7 +47,9 @@
         {
           "name": "VIDEO",
           "type": "VIDEO",
-          "links": [1],
+          "links": [
+            1
+          ],
           "slot_index": 0
         }
       ],
@@ -52,8 +66,14 @@
     {
       "id": 3,
       "type": "GetVideoComponents",
-      "pos": [580, 400],
-      "size": [280, 120],
+      "pos": [
+        580,
+        400
+      ],
+      "size": [
+        280,
+        120
+      ],
       "flags": {},
       "order": 2,
       "mode": 0,
@@ -68,19 +88,25 @@
         {
           "name": "images",
           "type": "IMAGE",
-          "links": [2],
+          "links": [
+            2
+          ],
           "slot_index": 0
         },
         {
           "name": "audio",
           "type": "AUDIO",
-          "links": [3],
+          "links": [
+            3
+          ],
           "slot_index": 1
         },
         {
           "name": "fps",
           "type": "FLOAT",
-          "links": [4],
+          "links": [
+            4
+          ],
           "slot_index": 2
         }
       ],
@@ -91,8 +117,14 @@
     {
       "id": 4,
       "type": "QuantFuncPSSRLoader",
-      "pos": [580, 560],
-      "size": [420, 290],
+      "pos": [
+        580,
+        560
+      ],
+      "size": [
+        420,
+        290
+      ],
       "flags": {},
       "order": 3,
       "mode": 0,
@@ -108,7 +140,9 @@
         {
           "name": "pssr_pipe",
           "type": "PSSR_PIPELINE",
-          "links": [5],
+          "links": [
+            5
+          ],
           "slot_index": 0
         }
       ],
@@ -123,7 +157,8 @@
         "auto",
         "auto",
         0,
-        false
+        false,
+        "auto"
       ],
       "widgets_values_named": {
         "base_model": "pssr_base_30l_bf16.safetensors",
@@ -133,14 +168,21 @@
         "offload_mode": "auto",
         "attention_backend": "auto",
         "vram_budget_mb": 0,
-        "pinned_memory": false
+        "pinned_memory": false,
+        "gpu_devices": "auto"
       }
     },
     {
       "id": 5,
       "type": "QuantFuncPSSRUpscale",
-      "pos": [1060, 240],
-      "size": [420, 420],
+      "pos": [
+        1060,
+        240
+      ],
+      "size": [
+        420,
+        420
+      ],
       "flags": {},
       "order": 4,
       "mode": 0,
@@ -178,13 +220,17 @@
         {
           "name": "images",
           "type": "IMAGE",
-          "links": [6],
+          "links": [
+            6
+          ],
           "slot_index": 0
         },
         {
           "name": "audio",
           "type": "AUDIO",
-          "links": [7],
+          "links": [
+            7
+          ],
           "slot_index": 1
         }
       ],
@@ -225,8 +271,14 @@
     {
       "id": 6,
       "type": "CreateVideo",
-      "pos": [1540, 240],
-      "size": [280, 140],
+      "pos": [
+        1540,
+        240
+      ],
+      "size": [
+        280,
+        140
+      ],
       "flags": {},
       "order": 5,
       "mode": 0,
@@ -255,7 +307,9 @@
         {
           "name": "VIDEO",
           "type": "VIDEO",
-          "links": [8],
+          "links": [
+            8
+          ],
           "slot_index": 0
         }
       ],
@@ -280,8 +334,14 @@
     {
       "id": 7,
       "type": "SaveVideo",
-      "pos": [1880, 240],
-      "size": [360, 420],
+      "pos": [
+        1880,
+        240
+      ],
+      "size": [
+        360,
+        420
+      ],
       "flags": {},
       "order": 6,
       "mode": 0,
@@ -309,21 +369,80 @@
     }
   ],
   "links": [
-    [1, 2, 0, 3, 0, "VIDEO"],
-    [2, 3, 0, 5, 1, "IMAGE"],
-    [3, 3, 1, 5, 3, "AUDIO"],
-    [4, 3, 2, 6, 1, "FLOAT"],
-    [5, 4, 0, 5, 0, "PSSR_PIPELINE"],
-    [6, 5, 0, 6, 0, "IMAGE"],
-    [7, 5, 1, 6, 2, "AUDIO"],
-    [8, 6, 0, 7, 0, "VIDEO"]
+    [
+      1,
+      2,
+      0,
+      3,
+      0,
+      "VIDEO"
+    ],
+    [
+      2,
+      3,
+      0,
+      5,
+      1,
+      "IMAGE"
+    ],
+    [
+      3,
+      3,
+      1,
+      5,
+      3,
+      "AUDIO"
+    ],
+    [
+      4,
+      3,
+      2,
+      6,
+      1,
+      "FLOAT"
+    ],
+    [
+      5,
+      4,
+      0,
+      5,
+      0,
+      "PSSR_PIPELINE"
+    ],
+    [
+      6,
+      5,
+      0,
+      6,
+      0,
+      "IMAGE"
+    ],
+    [
+      7,
+      5,
+      1,
+      6,
+      2,
+      "AUDIO"
+    ],
+    [
+      8,
+      6,
+      0,
+      7,
+      0,
+      "VIDEO"
+    ]
   ],
   "groups": [],
   "config": {},
   "extra": {
     "ds": {
       "scale": 0.85,
-      "offset": [0, 0]
+      "offset": [
+        0,
+        0
+      ]
     }
   },
   "version": 0.4

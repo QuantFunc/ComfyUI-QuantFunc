@@ -52,7 +52,7 @@
         }
       ],
       "properties": {
-        "qf_layout": 10,
+        "qf_layout": 12,
         "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncWan22Loader"
       },
@@ -66,6 +66,7 @@
         true,
         false,
         0,
+        "auto",
         "auto"
       ],
       "widgets_values_named": {
@@ -78,7 +79,8 @@
         "quality_enhance": true,
         "pinned_memory": false,
         "refine_steps": 0,
-        "refine_step_anchor": "auto"
+        "refine_step_anchor": "auto",
+        "gpu_devices": "auto"
       }
     },
     {
@@ -113,14 +115,14 @@
       "widgets_values": [
         "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
         "wan",
-        "auto",
+        "int8",
         "off",
         "default"
       ],
       "widgets_values_named": {
         "clip_name": "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
         "type": "wan",
-        "attention_backend": "auto",
+        "attention_backend": "int8",
         "sparse_attn": "off",
         "device": "default"
       }

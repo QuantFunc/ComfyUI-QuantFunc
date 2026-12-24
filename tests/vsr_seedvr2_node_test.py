@@ -57,7 +57,14 @@ def test_seedvr2_loader_auth_and_parallel_config() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         dit = os.path.join(tmp, "seedvr2_ema_3b.safetensors")
         vae = os.path.join(tmp, "seedvr2_ema_vae.safetensors")
-        _write_safetensors(dit, {"vid_in.proj.weight": ("F16", [16, 16]), "txt_in.weight": ("F16", [16, 16])})
+        _write_safetensors(
+            dit,
+            {
+                "vid_in.proj.weight": ("F16", [16, 16]),
+                "txt_in.weight": ("F16", [16, 16]),
+                "positive_conditioning": ("F16", [1, 5120]),
+            },
+        )
         _write_safetensors(vae, {"encoder.conv_in.weight": ("F16", [16, 3, 3, 3, 3])})
         fp = _stub_folder_paths(tmp)
 
@@ -1328,14 +1335,14 @@ def test_mutation_session_key_frame_dtype_isolation() -> None:
     assert lib_dt.sess_begin == 2 and lib_dt.sess_end == 2
 
     # 3) Executable Mutation M-PY1: omitting int(t) or int(compute_qf_dtype) from reuse_key causes assert == 2 to FAIL
-    common_path = os.path.join(REPO_ROOT, "qf_vsr_common.py")
+    common_path = os.path.join(REPO_ROOT, "qf_internal", "vsr", "execute_step.py")
     with open(common_path, encoding="utf-8") as fh:
         common_src = fh.read()
 
     for replacements, run_kind in (
         (
             [
-                ('sess_opts = _qfe.validate_session_options({"num_frames": sess_t_lat})', 'sess_opts = _qfe.validate_session_options({})'),
+                ('sess_opts = _qfe.validate_session_options({"num_frames": sess_t_lat}, lib=lib)', 'sess_opts = _qfe.validate_session_options({}, lib=lib)'),
                 ("        int(t),\n        int(compute_qf_dtype),", "        0,\n        int(compute_qf_dtype),"),
             ],
             "frames",
@@ -1351,10 +1358,14 @@ def test_mutation_session_key_frame_dtype_isolation() -> None:
         for old_tok, new_tok in replacements:
             assert old_tok in mut_src, f"Mutation anchor missing in qf_vsr_common.py: {old_tok!r}"
             mut_src = mut_src.replace(old_tok, new_tok, 1)
-        ns: dict[str, Any] = {"__file__": common_path, "__name__": "_mut_qf_vsr_common"}
+        ns: dict[str, Any] = {
+            "__file__": common_path,
+            "__name__": "_mut_qf_vsr_common",
+            "__package__": "qf_internal.vsr",
+        }
         exec(compile(mut_src, common_path, "exec"), ns)  # noqa: S102
         mlib = _KeyIsoLib(arch_code=89)
-        with ns["vsr_session_scope"](max_tile_w=64, max_tile_h=64):
+        with qf_vsr_common.vsr_session_scope(max_tile_w=64, max_tile_h=64):
             if run_kind == "frames":
                 for n_f in (5, 9):
                     ns["execute_native_vsr_step"](
@@ -2265,15 +2276,15 @@ def test_seedvr2_heterog_multigpu_gpu1_24gb_and_budget_clamp_mutation() -> None:
         ) == six_gib
 
         # Arm 3: Executable mutation guards proving unclamped 16 GiB or wrong GPU-0 probing immediately fails
-        common_path = os.path.join(REPO_ROOT, "qf_vsr_common.py")
+        common_path = os.path.join(REPO_ROOT, "qf_internal", "vsr", "execute_step.py")
         with open(common_path, encoding="utf-8") as fh:
             common_src = fh.read()
 
         # Mutation A: reverting eff_budget_bytes -> vram_budget_bytes in plan_vsr_tiles leaks 16 GiB on a 6 GB card
         old_plan_arg = "            vram_budget_bytes=eff_budget_bytes,"
-        assert common_src.count(old_plan_arg) == 2, "Mutation A anchor missing in qf_vsr_common.py"
+        assert common_src.count(old_plan_arg) == 2, "Mutation A anchor missing in execute_step.py"
         mut_a_src = common_src.replace(old_plan_arg, "            vram_budget_bytes=vram_budget_bytes,")
-        ns_a: dict[str, Any] = {"__file__": common_path, "__name__": "_mut_budget_clamp_a"}
+        ns_a: dict[str, Any] = {"__file__": common_path, "__name__": "qf_internal.vsr._mut_budget_clamp_a", "__package__": "qf_internal.vsr"}
         exec(compile(mut_a_src, common_path, "exec"), ns_a)  # noqa: S102
         mlib_a = _HetSeedVRLib({0: six_gib})
         ns_a["run_tiled_upscale"](
@@ -2297,16 +2308,16 @@ def test_seedvr2_heterog_multigpu_gpu1_24gb_and_budget_clamp_mutation() -> None:
 
         # Mutation B: hardcoding device_id=0 inside run_tiled_upscale degrades GPU 1 (24 GiB) using GPU 0 (6 GiB)
         old_probe_blk = (
-            "    phys_total = _probe_total_vram_bytes(\n"
+            "    phys_total = _vabi._probe_total_vram_bytes(\n"
             "        lib=lib,\n"
             "        device_id=device_id,\n"
             "        torch_mod=torch_mod,\n"
             "        input_device=rgb.device,\n"
             "    )"
         )
-        assert old_probe_blk in common_src, "Mutation B anchor missing in qf_vsr_common.py"
+        assert old_probe_blk in common_src, "Mutation B anchor missing in execute_step.py"
         mut_b_src = common_src.replace(old_probe_blk, old_probe_blk.replace("device_id=device_id,", "device_id=0,"), 1)
-        ns_b: dict[str, Any] = {"__file__": common_path, "__name__": "_mut_budget_dev0_b"}
+        ns_b: dict[str, Any] = {"__file__": common_path, "__name__": "_mut_budget_dev0_b", "__package__": "qf_internal.vsr"}
         exec(compile(mut_b_src, common_path, "exec"), ns_b)  # noqa: S102
         mlib_b = _HetSeedVRLib({0: six_gib, 1: big_gib})
         ns_b["run_tiled_upscale"](
@@ -2811,13 +2822,40 @@ def test_seedvr2_native_multigpu_reconcile_entitlement_and_fail_closed() -> None
                 )
                 assert "QuantFuncSeedVR2Loader" in msg_swap_devs
 
+                for bad_strat, exp_code in (
+                    ("stage_split", "PAR_STRAT_UNSUP"),
+                    ("pipeline_split", "PAR_STRAT_UNSUP"),
+                    ("ulysses_sp", "VSR_PAR_ULYSSES_UNSUP"),
+                ):
+                    msg_bad = _assert_raises(
+                        ValueError,
+                        upscaler.upscale,
+                        pipe_2g,
+                        inp,
+                        target_resolution=64,
+                        parallel_config={"devices": [0, 1], "strategy": bad_strat},
+                        _sm_probe=lambda _i: 89,
+                        _device_count_probe=lambda: 2,
+                    )
+                    assert exp_code in msg_bad and "use 'auto'" in msg_bad
+                    _assert_raises(
+                        ValueError,
+                        loader.load,
+                        "seedvr2_ema_3b.safetensors",
+                        "seedvr2_ema_vae.safetensors",
+                        parallel_config={"devices": [0, 1], "strategy": bad_strat},
+                        _folder_paths=fp,
+                        _lib=mg_lib,
+                        _sm_probe=lambda _i: 89,
+                        _device_count_probe=lambda: 2,
+                    )
                 msg_swap_strat = _assert_raises(
                     ValueError,
                     upscaler.upscale,
                     pipe_2g,
                     inp,
                     target_resolution=64,
-                    parallel_config={"devices": [0, 1], "strategy": "stage_split"},
+                    parallel_config={"devices": [0, 1], "strategy": "cfg_parallel"},
                     _sm_probe=lambda _i: 89,
                     _device_count_probe=lambda: 2,
                 )
@@ -2859,6 +2897,265 @@ def test_seedvr2_native_multigpu_reconcile_entitlement_and_fail_closed() -> None
                 p["_xfm_ctx"].xfm = None
 
 
+def test_r161_seedvr2_missing_pos_emb_fail_closed_and_discovery() -> None:
+    """U10 & M9: fail-closed missing positive_conditioning, bounded single-fd/FIFO/symlink discovery, strict env."""
+    with tempfile.TemporaryDirectory() as tmp:
+        dit_dir = os.path.join(tmp, "models")
+        snap_dir = os.path.join(tmp, "hf_snap")
+        outside_dir = os.path.join(tmp, "outside")
+        for d in (dit_dir, snap_dir, outside_dir):
+            os.makedirs(d, exist_ok=True)
+        vae_p = os.path.join(dit_dir, "seedvr2_ema_vae.safetensors")
+        _write_safetensors(vae_p, {})
+        _seedvr2_sig = {
+            "vid_in.proj.weight": ("F16", [16, 16]),
+            "txt_in.weight": ("F16", [16, 16]),
+            "vid_out.proj.weight": ("F16", [16, 16]),
+        }
+        bare_dit = os.path.join(dit_dir, "seedvr2_ema_7b_bare.safetensors")
+        _write_safetensors(bare_dit, {**_seedvr2_sig, "blocks.0.attn.weight": ("F16", [16, 16])})
+        fake_key_dit = os.path.join(dit_dir, "seedvr2_ema_7b_fakekey.safetensors")
+        _write_safetensors(fake_key_dit, {**_seedvr2_sig, "foo_positive_conditioning": ("F16", [1, 5120])})
+        emb_dit = os.path.join(dit_dir, "seedvr2_ema_7b_emb.safetensors")
+        _write_safetensors(emb_dit, {**_seedvr2_sig, "positive_conditioning": ("F16", [4, 5120])})
+        wrap_dit = os.path.join(dit_dir, "seedvr2_ema_7b_wrap.safetensors")
+        _write_safetensors(wrap_dit, {**_seedvr2_sig, "model.diffusion_model.positive_conditioning": ("F16", [4, 5120])})
+        empty_dit = os.path.join(dit_dir, "seedvr2_ema_3b_empty.safetensors")
+        _write_safetensors(empty_dit, {})
+
+        fp = _stub_folder_paths(dit_dir)
+        create_calls: list[int] = []
+        fake_lib = SimpleNamespace(
+            qf_version=lambda: b"0.0.30",
+        )
+
+        # (a) Bare checkpoint + no pos_emb + _runner=None -> ValueError BEFORE create_vsr_pipe_bundle
+        with mock.patch.dict(os.environ, {"QF_SEEDVR2_POS_EMB_PATH": ""}), \
+             mock.patch.object(qf_vsr_common, "create_vsr_pipe_bundle", side_effect=lambda **_kw: create_calls.append(1)):
+            msg = _assert_raises(
+                ValueError,
+                qf_vsr_seedvr2.QuantFuncSeedVR2Loader().load,
+                "seedvr2_ema_7b_bare.safetensors",
+                "seedvr2_ema_vae.safetensors",
+                _folder_paths=fp,
+                _lib=fake_lib,
+            )
+            assert "positive_conditioning" in msg and "pos_emb" in msg
+            assert create_calls == [], f"must fail before create_vsr_pipe_bundle, got {create_calls}"
+
+            # (b) Near-miss key foo_positive_conditioning MUST still fail closed
+            msg_fake = _assert_raises(
+                ValueError,
+                qf_vsr_seedvr2.QuantFuncSeedVR2Loader().load,
+                "seedvr2_ema_7b_fakekey.safetensors",
+                "seedvr2_ema_vae.safetensors",
+                _folder_paths=fp,
+                _lib=fake_lib,
+            )
+            assert "positive_conditioning" in msg_fake
+            assert create_calls == []
+
+        # (c) Embedded positive_conditioning (exact & dot-prefixed) and (h) empty {} / _runner!=None succeed
+        with mock.patch.dict(os.environ, {"QF_SEEDVR2_POS_EMB_PATH": ""}):
+            for fn in ("seedvr2_ema_7b_emb.safetensors", "seedvr2_ema_7b_wrap.safetensors", "seedvr2_ema_3b_empty.safetensors"):
+                (b_ok,) = qf_vsr_seedvr2.QuantFuncSeedVR2Loader().load(
+                    fn, "seedvr2_ema_vae.safetensors", _folder_paths=fp, _runner=lambda **_kw: None,
+                )
+                assert b_ok["context_emb"] is None
+            # Empty {} header passes even when _runner is None (stubbed create_vsr_pipe_bundle)
+            with mock.patch.object(qf_vsr_common, "create_vsr_pipe_bundle", return_value={"family": "seedvr2"}):
+                (b_empty,) = qf_vsr_seedvr2.QuantFuncSeedVR2Loader().load(
+                    "seedvr2_ema_3b_empty.safetensors", "seedvr2_ema_vae.safetensors", _folder_paths=fp, _lib=fake_lib,
+                )
+                assert b_empty["context_emb"] is None
+            # Bare checkpoint with _runner!=None succeeds
+            (b_run,) = qf_vsr_seedvr2.QuantFuncSeedVR2Loader().load(
+                "seedvr2_ema_7b_bare.safetensors", "seedvr2_ema_vae.safetensors", _folder_paths=fp, _runner=lambda **_kw: None,
+            )
+            assert b_run["context_emb"] is None
+
+        # (d) Auto-discovery: dit_dir/text_embeddings, HF snapshot symlink dit_abspath_dir, valid QF_SEEDVR2_POS_EMB_PATH
+        te_dir = os.path.join(dit_dir, "text_embeddings")
+        os.makedirs(te_dir, exist_ok=True)
+        te_pos = os.path.join(te_dir, "pos_emb.pt")
+        torch.save(torch.ones((1, 2, 5120), dtype=torch.float32), te_pos)
+        with mock.patch.dict(os.environ, {"QF_SEEDVR2_POS_EMB_PATH": ""}):
+            got_te = qf_vsr_seedvr2._discover_seedvr2_pos_emb(bare_dit, expected_dim=5120, extra_dirs=[dit_dir])  # noqa: SLF001
+            assert got_te is not None and tuple(got_te.shape) == (1, 2, 5120)
+        os.unlink(te_pos)
+
+        snap_dit_link = os.path.join(snap_dir, "seedvr2_ema_7b_bare.safetensors")
+        os.symlink(bare_dit, snap_dit_link)
+        snap_pos = os.path.join(snap_dir, "pos_emb.pt")
+        torch.save(torch.full((3, 5120), 2.0, dtype=torch.float32), snap_pos)
+        with mock.patch.dict(os.environ, {"QF_SEEDVR2_POS_EMB_PATH": ""}):
+            cands = qf_vsr_seedvr2._candidate_seedvr2_pos_emb_paths(snap_dit_link)  # noqa: SLF001
+            assert isinstance(cands, list) and snap_pos in cands
+            got_snap = qf_vsr_seedvr2._discover_seedvr2_pos_emb(snap_dit_link, expected_dim=5120)  # noqa: SLF001
+            assert got_snap is not None and tuple(got_snap.shape) == (3, 5120)
+        os.unlink(snap_pos)
+
+        # (e) Explicit QF_SEEDVR2_POS_EMB_PATH: valid (incl. symlink!) succeeds; missing/corrupt/NaN/wrong-dim/oversized raise ValueError
+        ext_pos = os.path.join(outside_dir, "explicit_pos.pt")
+        torch.save(torch.ones((1, 4, 5120), dtype=torch.float32), ext_pos)
+        ext_link = os.path.join(outside_dir, "explicit_link.pt")
+        os.symlink(ext_pos, ext_link)
+        with mock.patch.dict(os.environ, {"QF_SEEDVR2_POS_EMB_PATH": ext_link}):
+            got_env = qf_vsr_seedvr2._discover_seedvr2_pos_emb(bare_dit, expected_dim=5120)  # noqa: SLF001
+            assert got_env is not None and tuple(got_env.shape) == (1, 4, 5120)
+
+        bad_corrupt = os.path.join(outside_dir, "corrupt.pt")
+        with open(bad_corrupt, "wb") as f:
+            f.write(b"not-a-valid-pt")
+        bad_nan = os.path.join(outside_dir, "nan.pt")
+        torch.save(torch.full((1, 2, 5120), float("nan")), bad_nan)
+        bad_dim = os.path.join(outside_dir, "bad_dim.pt")
+        torch.save(torch.ones((1, 2, 256)), bad_dim)
+        bad_big = os.path.join(outside_dir, "big.pt")
+        with open(bad_big, "wb") as f:
+            f.write(b"\x00" * 1024)
+        for bad_env in (os.path.join(outside_dir, "missing.pt"), bad_corrupt, bad_nan, bad_dim):
+            with mock.patch.dict(os.environ, {"QF_SEEDVR2_POS_EMB_PATH": bad_env}):
+                _assert_raises(ValueError, qf_vsr_seedvr2._discover_seedvr2_pos_emb, bare_dit, expected_dim=5120)  # noqa: SLF001
+        with mock.patch.dict(os.environ, {"QF_SEEDVR2_POS_EMB_PATH": bad_big}):
+            _assert_raises(
+                ValueError,
+                qf_vsr_seedvr2._load_pos_emb_from_path_bounded,  # noqa: SLF001
+                bad_big, expected_dim=5120, max_bytes=128,
+                follow_symlink=True, allowed_real_roots=None, strict_errors=True,
+            )
+
+        # (f) Auto-discovery symlink outside allowed_real_roots + FIFO safely rejected (never hang!)
+        escape_link = os.path.join(dit_dir, "pos_emb.pt")
+        os.symlink(ext_pos, escape_link)
+        with mock.patch.dict(os.environ, {"QF_SEEDVR2_POS_EMB_PATH": ""}):
+            assert qf_vsr_seedvr2._discover_seedvr2_pos_emb(bare_dit, expected_dim=5120, extra_dirs=[dit_dir]) is None  # noqa: SLF001
+            _assert_raises(
+                ValueError,
+                qf_vsr_seedvr2._load_pos_emb_from_path_bounded,  # noqa: SLF001
+                escape_link, expected_dim=5120, max_bytes=1 << 20,
+                follow_symlink=False, allowed_real_roots=[dit_dir], strict_errors=True,
+            )
+        os.unlink(escape_link)
+
+        # Valid in-root symlink in auto-discovery succeeds cleanly
+        inroot_real = os.path.join(te_dir, "real_inroot.pt")
+        torch.save(torch.ones((1, 5, 5120), dtype=torch.float32), inroot_real)
+        os.symlink(inroot_real, escape_link)
+        with mock.patch.dict(os.environ, {"QF_SEEDVR2_POS_EMB_PATH": ""}):
+            got_in = qf_vsr_seedvr2._discover_seedvr2_pos_emb(bare_dit, expected_dim=5120, extra_dirs=[dit_dir])  # noqa: SLF001
+            assert got_in is not None and tuple(got_in.shape) == (1, 5, 5120)
+        os.unlink(escape_link)
+        os.unlink(inroot_real)
+
+        if hasattr(os, "mkfifo"):
+            fifo_p = os.path.join(dit_dir, "pos_emb.pt")
+            os.mkfifo(fifo_p)
+            try:
+                with mock.patch.dict(os.environ, {"QF_SEEDVR2_POS_EMB_PATH": ""}):
+                    assert qf_vsr_seedvr2._discover_seedvr2_pos_emb(bare_dit, expected_dim=5120, extra_dirs=[dit_dir]) is None  # noqa: SLF001
+                with mock.patch.dict(os.environ, {"QF_SEEDVR2_POS_EMB_PATH": fifo_p}):
+                    _assert_raises(ValueError, qf_vsr_seedvr2._discover_seedvr2_pos_emb, bare_dit, expected_dim=5120)  # noqa: SLF001
+            finally:
+                os.unlink(fifo_p)
+
+        # M9 mutation self-check: widening allowed_real_roots to parent directory falsely admits outside symlink
+        escape_link_m9 = os.path.join(dit_dir, "pos_emb.pt")
+        os.symlink(ext_pos, escape_link_m9)
+        try:
+            wide_got = qf_vsr_seedvr2._load_pos_emb_from_path_bounded(  # noqa: SLF001
+                escape_link_m9, expected_dim=5120, max_bytes=1 << 20,
+                follow_symlink=False, allowed_real_roots=[tmp], strict_errors=False,
+            )
+            assert wide_got is not None, "M9 mutant control: widening root must admit outside symlink"
+            narrow_got = qf_vsr_seedvr2._load_pos_emb_from_path_bounded(  # noqa: SLF001
+                escape_link_m9, expected_dim=5120, max_bytes=1 << 20,
+                follow_symlink=False, allowed_real_roots=[dit_dir], strict_errors=False,
+            )
+            assert narrow_got is None, "narrow allowed_real_roots must block outside symlink"
+        finally:
+            os.unlink(escape_link_m9)
+
+        # (g) Intermediate/parent-directory symlink escape: <dit_dir>/text_embeddings -> outside_dir
+        os.rmdir(te_dir)
+        outside_te_pos = os.path.join(outside_dir, "pos_emb.pt")
+        torch.save(torch.ones((1, 4, 5120), dtype=torch.float32), outside_te_pos)
+        os.symlink(outside_dir, te_dir)
+        try:
+            parent_escape_leaf = os.path.join(te_dir, "pos_emb.pt")
+            assert not os.path.islink(parent_escape_leaf)
+            with mock.patch.dict(os.environ, {"QF_SEEDVR2_POS_EMB_PATH": ""}):
+                assert qf_vsr_seedvr2._discover_seedvr2_pos_emb(bare_dit, expected_dim=5120, extra_dirs=[dit_dir]) is None  # noqa: SLF001
+                _assert_raises(
+                    ValueError,
+                    qf_vsr_seedvr2._load_pos_emb_from_path_bounded,  # noqa: SLF001
+                    parent_escape_leaf, expected_dim=5120, max_bytes=1 << 20,
+                    follow_symlink=False, allowed_real_roots=[dit_dir], strict_errors=True,
+                )
+            # M9b mutation self-check: reverting containment behind leaf-only islink admits parent-dir symlink escape
+            seedvr2_src_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "qf_internal", "vsr", "seedvr2.py")
+            with open(seedvr2_src_path, "r", encoding="utf-8") as sf:
+                seedvr2_src = sf.read()
+            anchor_m9b = "    open_path = path\n    if not follow_symlink:\n"
+            assert anchor_m9b in seedvr2_src, "M9b anchor missing in seedvr2.py"
+            mut_src = seedvr2_src.replace(
+                anchor_m9b,
+                "    open_path = path\n    if not follow_symlink and os.path.islink(path):\n",
+                1,
+            )
+            import qf_internal.vsr.seedvr2 as _real_seedvr2  # noqa: PLC0415
+            mut_ns = dict(_real_seedvr2.__dict__)
+            exec(compile(mut_src, seedvr2_src_path, "exec"), mut_ns)  # noqa: S102
+            mut_got = mut_ns["_load_pos_emb_from_path_bounded"](
+                parent_escape_leaf, expected_dim=5120, max_bytes=1 << 20,
+                follow_symlink=False, allowed_real_roots=[dit_dir], strict_errors=False,
+            )
+            assert mut_got is not None, "M9b mutant control: leaf-only islink must admit parent-dir symlink escape"
+        finally:
+            os.unlink(te_dir)
+            os.unlink(outside_te_pos)
+
+        # (h) HF Hub cache symlink layout: snapshots/rev1/{seedvr2_7b,pos_emb}.safetensors -> ../../blobs/<sha256>
+        from safetensors.torch import save_file as st_save_file  # noqa: PLC0415
+
+        hf_repo = os.path.join(tmp, "models--org--seedvr2")
+        hf_blobs = os.path.join(hf_repo, "blobs")
+        hf_snap = os.path.join(hf_repo, "snapshots", "rev1")
+        os.makedirs(hf_blobs, exist_ok=True)
+        os.makedirs(hf_snap, exist_ok=True)
+        blob_dit = os.path.join(hf_blobs, "a" * 64)
+        blob_pos = os.path.join(hf_blobs, "b" * 64)
+        _write_safetensors(blob_dit, {**_seedvr2_sig, "blocks.0.attn.weight": ("F16", [16, 16])})
+        st_save_file({"pos_emb": torch.full((1, 4, 5120), 3.0, dtype=torch.float32)}, blob_pos)
+        snap_dit_hf = os.path.join(hf_snap, "seedvr2_7b.safetensors")
+        snap_pos_hf = os.path.join(hf_snap, "pos_emb.safetensors")
+        os.symlink(os.path.join("..", "..", "blobs", "a" * 64), snap_dit_hf)
+        os.symlink(os.path.join("..", "..", "blobs", "b" * 64), snap_pos_hf)
+        with mock.patch.dict(os.environ, {"QF_SEEDVR2_POS_EMB_PATH": ""}):
+            got_hf = qf_vsr_seedvr2._discover_seedvr2_pos_emb(snap_dit_hf, expected_dim=5120)  # noqa: SLF001
+            assert got_hf is not None and tuple(got_hf.shape) == (1, 4, 5120), got_hf
+            # Also verify extensionless safetensors blob header sniffing when loaded directly
+            got_blob = qf_vsr_seedvr2._load_pos_emb_from_path_bounded(  # noqa: SLF001
+                blob_pos, expected_dim=5120, max_bytes=1 << 20,
+                follow_symlink=False, allowed_real_roots=[hf_blobs], strict_errors=True,
+            )
+            assert got_blob is not None and tuple(got_blob.shape) == (1, 4, 5120), got_blob
+
+        # Negative: HF Hub snapshot symlink pointing outside allowed_real_roots MUST still be rejected
+        ext_pos_st = os.path.join(outside_dir, "pos_emb.safetensors")
+        st_save_file({"pos_emb": torch.ones((1, 4, 5120), dtype=torch.float32)}, ext_pos_st)
+        os.unlink(snap_pos_hf)
+        os.symlink(ext_pos_st, snap_pos_hf)
+        with mock.patch.dict(os.environ, {"QF_SEEDVR2_POS_EMB_PATH": ""}):
+            assert qf_vsr_seedvr2._discover_seedvr2_pos_emb(snap_dit_hf, expected_dim=5120) is None  # noqa: SLF001
+            _assert_raises(
+                ValueError,
+                qf_vsr_seedvr2._load_pos_emb_from_path_bounded,  # noqa: SLF001
+                snap_pos_hf, expected_dim=5120, max_bytes=1 << 20,
+                follow_symlink=False, allowed_real_roots=[hf_snap, hf_blobs], strict_errors=True,
+            )
+
+
 def run_all() -> None:
     test_seedvr2_loader_auth_and_parallel_config()
     test_seedvr2_upscale_video_rgba_tiling_and_color_fix()
@@ -2873,7 +3170,8 @@ def run_all() -> None:
     test_seedvr2_bicubic_adaptive_tile_and_pos_emb_discovery()
     test_lab_luminance_weight_and_t_lat_session_frames()
     test_seedvr2_native_multigpu_reconcile_entitlement_and_fail_closed()
-    print("OK: vsr_seedvr2_node_test passed (13/13)")
+    test_r161_seedvr2_missing_pos_emb_fail_closed_and_discovery()
+    print("OK: vsr_seedvr2_node_test passed (14/14)")
 
 
 if __name__ == "__main__":

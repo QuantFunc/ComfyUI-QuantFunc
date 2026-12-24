@@ -64,6 +64,9 @@ import tempfile
 import textwrap
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import _source_map as _sm  # noqa: E402
 _ROOT = os.path.abspath(os.environ.get("QF_TEXTIO_TEST_ROOT") or os.path.join(_HERE, ".."))
 _KEY_ENVS = ("QUANTFUNC_API_KEY", "QF_API_KEY")  # _read_auth prefers these: the child must not inherit them
 _LOCALE_ENVS = ("PYTHONUTF8", "PYTHONIOENCODING", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LOCPATH")
@@ -207,8 +210,13 @@ def _non_ascii_code_lines(tree, path):
                 and isinstance(n.body[0], ast.Expr) and isinstance(n.body[0].value, ast.Constant)
                 and isinstance(n.body[0].value.value, str)):
             doc.update(range(n.body[0].lineno, n.body[0].end_lineno + 1))
-    with open(path, encoding="utf-8") as f:
-        src = f.read()
+    base = os.path.basename(path)
+    root_dir = os.path.dirname(os.path.abspath(path))
+    if os.path.isdir(os.path.join(root_dir, "qf_internal")) and base in _sm.LEGACY_TO_SUBMODULES:
+        src = _sm.read_logical_source(root_dir, base)
+    else:
+        with open(path, encoding="utf-8") as f:
+            src = f.read()
     skip = {tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT, tokenize.ENDMARKER}
     code = set()
     for t in tokenize.generate_tokens(io.StringIO(src).readline):
@@ -224,8 +232,11 @@ def _node_entry_points():
     read from the plugin's qf_engine._NODE_ENTRY_POINTS - the list the boundary wraps, whatever tree is scanned - never
     a copy, so an entry point added there is checked here too (plugin CR D-S4). Parsed, not imported: this static arm
     executes no plugin code."""
-    with open(os.path.join(_ROOT, "qf_engine.py"), encoding="utf-8") as f:
-        engine_tree = ast.parse(f.read())
+    if os.path.isdir(os.path.join(_ROOT, "qf_internal")):
+        engine_tree = ast.parse(_sm.read_logical_source(_ROOT, "qf_engine.py"))
+    else:
+        with open(os.path.join(_ROOT, "qf_engine.py"), encoding="utf-8") as f:
+            engine_tree = ast.parse(f.read())
     for n in engine_tree.body:
         if isinstance(n, ast.Assign) and any(getattr(t, "id", None) == "_NODE_ENTRY_POINTS" for t in n.targets):
             return tuple(ast.literal_eval(n.value))
@@ -254,18 +265,24 @@ def _boundary_sites(root):
     with qfe.console_safe_nodes(NODE_CLASS_MAPPINGS) after the last registration, so a new node cannot skip it; and no
     wrapped method is async or a generator (it would raise past the wrapper)."""
     classes, sites, trees, comfy = {}, [], {}, {}
-    for fn in sorted(os.listdir(root)):
-        if fn.endswith(".py"):
-            with open(os.path.join(root, fn), encoding="utf-8") as f:
-                trees[fn] = ast.parse(f.read())
-            comfy[fn] = {"comfy"}   # the names this file binds to a comfy module or to a name imported from one
-            for n in ast.walk(trees[fn]):
-                if isinstance(n, ast.ClassDef):
-                    classes[n.name] = (fn, n, [ast.unparse(b) for b in n.bases])
-                elif isinstance(n, ast.ImportFrom) and not n.level and (n.module or "").split(".")[0] == "comfy":
-                    comfy[fn] |= {a.asname or a.name for a in n.names}
-                elif isinstance(n, ast.Import):
-                    comfy[fn] |= {a.asname for a in n.names if a.asname and a.name.split(".")[0] == "comfy"}
+    py_rels = [fn for fn in sorted(os.listdir(root)) if fn.endswith(".py")]
+    qfi_dir = os.path.join(root, "qf_internal")
+    if os.path.isdir(qfi_dir):
+        for rdir, _dirs, fns in os.walk(qfi_dir):
+            for fn in sorted(fns):
+                if fn.endswith(".py"):
+                    py_rels.append(os.path.relpath(os.path.join(rdir, fn), root).replace(os.sep, "/"))
+    for fn in py_rels:
+        with open(os.path.join(root, fn), encoding="utf-8") as f:
+            trees[fn] = ast.parse(f.read())
+        comfy[fn] = {"comfy"}   # the names this file binds to a comfy module or to a name imported from one
+        for n in ast.walk(trees[fn]):
+            if isinstance(n, ast.ClassDef):
+                classes[n.name] = (fn, n, [ast.unparse(b) for b in n.bases])
+            elif isinstance(n, ast.ImportFrom) and not n.level and (n.module or "").split(".")[0] == "comfy":
+                comfy[fn] |= {a.asname or a.name for a in n.names}
+            elif isinstance(n, ast.Import):
+                comfy[fn] |= {a.asname for a in n.names if a.asname and a.name.split(".")[0] == "comfy"}
     facing = {c for c, (fn, _, bases) in classes.items() if any(b.split(".")[0] in comfy[fn] for b in bases)}
     grown = True
     while grown:   # plugin subclasses of a comfy-facing class, and the mixins combined with one
@@ -289,7 +306,7 @@ def _boundary_sites(root):
             if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and _suspends(m) and (m.name in wrapped or (
                     c in facing and (m.name == "__init__" or not (m.name.startswith("__") and m.name.endswith("__"))))):
                 sites.append(f"{fn}:{m.lineno} {c}.{m.name}: async or a generator, it raises past console_safe_errors")
-    init = trees.get("__init__.py")
+    init = ast.parse(_sm.read_logical_source(root, "__init__.py")) if os.path.isdir(os.path.join(root, "qf_internal")) else trees.get("__init__.py")
     wraps = [n.lineno for n in ast.walk(init) if isinstance(n, ast.Call)
              and ast.unparse(n.func).endswith("console_safe_nodes") and "NODE_CLASS_MAPPINGS" in ast.unparse(n)]
     if not wraps:
@@ -599,11 +616,15 @@ def _broken_engine_copy(root, tmp):
         for fn in os.listdir(root):
             if fn.endswith(".py"):
                 shutil.copy(os.path.join(root, fn), dst)
-        path = os.path.join(dst, "qf_engine.py")
-        with open(path, encoding="utf-8") as f:
-            src = f.read()
-        with open(path, "w", encoding="utf-8") as f:
-            f.write('raise RuntimeError("qf_engine is broken \\u2014 on purpose")\n' + src)
+        if os.path.isdir(os.path.join(root, "qf_internal")):
+            shutil.copytree(os.path.join(root, "qf_internal"), os.path.join(dst, "qf_internal"))
+        for rel_break in ("qf_engine.py", os.path.join("qf_internal", "runtime_policy", "_engine_facade.py")):
+            path = os.path.join(dst, rel_break)
+            if os.path.isfile(path):
+                with open(path, encoding="utf-8") as f:
+                    src = f.read()
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write('raise RuntimeError("qf_engine is broken \\u2014 on purpose")\n' + src)
     return dst
 
 
@@ -781,8 +802,13 @@ def _extract(path, name, ns, consts=()):
     """The function `name` from the REAL source file, defined in `ns` (with the module constants named in `consts`), or
     None when the source lacks it. For code that cannot be imported light: qf_ltx_modelpatcher imports torch + comfy
     and __init__ defines _run_family_load only once comfy imported."""
-    with open(path, encoding="utf-8") as f:
-        src = f.read()
+    base = os.path.basename(path)
+    root_dir = os.path.dirname(os.path.abspath(path))
+    if os.path.isdir(os.path.join(root_dir, "qf_internal")) and base in _sm.LEGACY_TO_SUBMODULES:
+        src = _sm.read_logical_source(root_dir, base)
+    else:
+        with open(path, encoding="utf-8") as f:
+            src = f.read()
     fn = None
     for node in ast.walk(ast.parse(src)):
         if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) in consts:
@@ -823,7 +849,9 @@ def _child(job):
         out[f"malformed-manifest {d}"] = _outcome(lambda n: mod._load_model_config(n)[1]["family"], d)
     out["malformed-family ltx2"] = _outcome(mod._family_preset, "ltx2")
     # a saved workflow naming a preset whose manifest is broken: the same refusal, through the real loader core
-    run_load = _extract(os.path.join(job["root"], "__init__.py"), "_run_family_load", dict(vars(mod)))
+    run_ns = dict(vars(mod))
+    run_ns["_util"] = mod
+    run_load = _extract(os.path.join(job["root"], "__init__.py"), "_run_family_load", run_ns)
     out["malformed-saved-workflow ltx2"] = _outcome(run_load, "ltx2", "x.safetensors", "notutf8")
     for path in job["mal_keyfiles"]:
         os.environ[mod.qfe._ENV_KEYFILE_OVERRIDE] = path

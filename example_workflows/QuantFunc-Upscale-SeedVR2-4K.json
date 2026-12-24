@@ -7,8 +7,14 @@
     {
       "id": 1,
       "type": "MarkdownNote",
-      "pos": [40, 40],
-      "size": [480, 720],
+      "pos": [
+        40,
+        40
+      ],
+      "size": [
+        480,
+        720
+      ],
       "flags": {},
       "order": 0,
       "mode": 0,
@@ -25,8 +31,14 @@
     {
       "id": 2,
       "type": "LoadVideo",
-      "pos": [560, 40],
-      "size": [320, 320],
+      "pos": [
+        560,
+        40
+      ],
+      "size": [
+        320,
+        320
+      ],
       "flags": {},
       "order": 1,
       "mode": 0,
@@ -35,7 +47,9 @@
         {
           "name": "VIDEO",
           "type": "VIDEO",
-          "links": [1],
+          "links": [
+            1
+          ],
           "slot_index": 0
         }
       ],
@@ -52,8 +66,14 @@
     {
       "id": 3,
       "type": "GetVideoComponents",
-      "pos": [560, 400],
-      "size": [280, 120],
+      "pos": [
+        560,
+        400
+      ],
+      "size": [
+        280,
+        120
+      ],
       "flags": {},
       "order": 2,
       "mode": 0,
@@ -68,19 +88,25 @@
         {
           "name": "images",
           "type": "IMAGE",
-          "links": [2],
+          "links": [
+            2
+          ],
           "slot_index": 0
         },
         {
           "name": "audio",
           "type": "AUDIO",
-          "links": [3],
+          "links": [
+            3
+          ],
           "slot_index": 1
         },
         {
           "name": "fps",
           "type": "FLOAT",
-          "links": [4],
+          "links": [
+            4
+          ],
           "slot_index": 2
         }
       ],
@@ -91,8 +117,14 @@
     {
       "id": 4,
       "type": "QuantFuncSeedVR2Loader",
-      "pos": [560, 560],
-      "size": [400, 260],
+      "pos": [
+        560,
+        560
+      ],
+      "size": [
+        400,
+        260
+      ],
       "flags": {},
       "order": 3,
       "mode": 0,
@@ -108,7 +140,9 @@
         {
           "name": "seedvr2_pipe",
           "type": "QF_SEEDVR2_PIPE",
-          "links": [5],
+          "links": [
+            5
+          ],
           "slot_index": 0
         }
       ],
@@ -121,7 +155,8 @@
         "auto",
         "int8",
         "auto",
-        0
+        0,
+        "auto"
       ],
       "widgets_values_named": {
         "dit_name": "seedvr2_ema_3b.safetensors",
@@ -129,14 +164,21 @@
         "variant": "auto",
         "attention_backend": "int8",
         "offload_mode": "auto",
-        "vram_budget_mb": 0
+        "vram_budget_mb": 0,
+        "gpu_devices": "auto"
       }
     },
     {
       "id": 5,
       "type": "QuantFuncSeedVR2Upscale",
-      "pos": [1020, 240],
-      "size": [400, 320],
+      "pos": [
+        1020,
+        240
+      ],
+      "size": [
+        400,
+        320
+      ],
       "flags": {},
       "order": 4,
       "mode": 0,
@@ -168,13 +210,17 @@
         {
           "name": "images",
           "type": "IMAGE",
-          "links": [6],
+          "links": [
+            6
+          ],
           "slot_index": 0
         },
         {
           "name": "audio",
           "type": "AUDIO",
-          "links": [7],
+          "links": [
+            7
+          ],
           "slot_index": 1
         }
       ],
@@ -207,8 +253,14 @@
     {
       "id": 6,
       "type": "CreateVideo",
-      "pos": [1480, 240],
-      "size": [280, 140],
+      "pos": [
+        1480,
+        240
+      ],
+      "size": [
+        280,
+        140
+      ],
       "flags": {},
       "order": 5,
       "mode": 0,
@@ -237,7 +289,9 @@
         {
           "name": "VIDEO",
           "type": "VIDEO",
-          "links": [8],
+          "links": [
+            8
+          ],
           "slot_index": 0
         }
       ],
@@ -262,8 +316,14 @@
     {
       "id": 7,
       "type": "SaveVideo",
-      "pos": [1800, 240],
-      "size": [360, 420],
+      "pos": [
+        1800,
+        240
+      ],
+      "size": [
+        360,
+        420
+      ],
       "flags": {},
       "order": 6,
       "mode": 0,
@@ -291,21 +351,80 @@
     }
   ],
   "links": [
-    [1, 2, 0, 3, 0, "VIDEO"],
-    [2, 3, 0, 5, 1, "IMAGE"],
-    [3, 3, 1, 5, 2, "AUDIO"],
-    [4, 3, 2, 6, 1, "FLOAT"],
-    [5, 4, 0, 5, 0, "QF_SEEDVR2_PIPE"],
-    [6, 5, 0, 6, 0, "IMAGE"],
-    [7, 5, 1, 6, 2, "AUDIO"],
-    [8, 6, 0, 7, 0, "VIDEO"]
+    [
+      1,
+      2,
+      0,
+      3,
+      0,
+      "VIDEO"
+    ],
+    [
+      2,
+      3,
+      0,
+      5,
+      1,
+      "IMAGE"
+    ],
+    [
+      3,
+      3,
+      1,
+      5,
+      2,
+      "AUDIO"
+    ],
+    [
+      4,
+      3,
+      2,
+      6,
+      1,
+      "FLOAT"
+    ],
+    [
+      5,
+      4,
+      0,
+      5,
+      0,
+      "QF_SEEDVR2_PIPE"
+    ],
+    [
+      6,
+      5,
+      0,
+      6,
+      0,
+      "IMAGE"
+    ],
+    [
+      7,
+      5,
+      1,
+      6,
+      2,
+      "AUDIO"
+    ],
+    [
+      8,
+      6,
+      0,
+      7,
+      0,
+      "VIDEO"
+    ]
   ],
   "groups": [],
   "config": {},
   "extra": {
     "ds": {
       "scale": 0.9,
-      "offset": [0, 0]
+      "offset": [
+        0,
+        0
+      ]
     }
   },
   "version": 0.4

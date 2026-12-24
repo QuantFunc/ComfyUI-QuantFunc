@@ -40,6 +40,10 @@ import tempfile
 import types
 
 _PLUGIN = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+from _source_map import read_logical_source  # noqa: E402
 _spec = importlib.util.spec_from_file_location("qf_log_level", os.path.join(_PLUGIN, "qf_log_level.py"))
 qf_log_level = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(qf_log_level)
@@ -91,6 +95,10 @@ def _load_qf_engine():
     spec = importlib.util.spec_from_file_location("qf_engine_under_test", os.path.join(_PLUGIN, "qf_engine.py"))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    mod._LIB = None
+    mod._LIB_PATH = None
+    mod._LOG_LEVEL = None
+    mod._FINGERPRINT_PENDING = None
     return mod
 
 
@@ -145,16 +153,23 @@ def main():
           _SHARED_HIDDEN == {"quality_enhance": ("BOOLEAN", {})} and "log_level" not in _SHARED_HIDDEN)
 
     # L5: the attach must come after every registration (Call NODE_CLASS_MAPPINGS.update / subscript assignment).
-    tree = ast.parse(open(os.path.join(_PLUGIN, "__init__.py"), encoding="utf-8").read())
+    tree = ast.parse(read_logical_source(_PLUGIN, "__init__.py"))
     regs, attach = [], []
+    def _is_ncm(expr):
+        return (isinstance(expr, ast.Name) and expr.id == "NODE_CLASS_MAPPINGS") or (
+            isinstance(expr, ast.Attribute) and expr.attr == "NODE_CLASS_MAPPINGS"
+        )
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "update" \
-                and isinstance(node.func.value, ast.Name) and node.func.value.id == "NODE_CLASS_MAPPINGS":
+                and _is_ncm(node.func.value):
             regs.append(node.lineno)
-        if isinstance(node, ast.Assign) and any(isinstance(tg, ast.Subscript) and isinstance(tg.value, ast.Name)
-                                                and tg.value.id == "NODE_CLASS_MAPPINGS" for tg in node.targets):
+        if isinstance(node, ast.Assign) and any(isinstance(tg, ast.Subscript) and _is_ncm(tg.value)
+                                                for tg in node.targets):
             regs.append(node.lineno)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_qf_add_log_level":
+        if isinstance(node, ast.Call) and (
+            (isinstance(node.func, ast.Name) and node.func.id == "_qf_add_log_level")
+            or (isinstance(node.func, ast.Attribute) and node.func.attr == "_qf_add_log_level")
+        ):
             attach.append(node.lineno)
     check("L5 exactly one attach call site in __init__.py", len(attach) == 1)
     check("L5 attach runs after every node registration", bool(attach) and bool(regs) and min(attach) > max(regs))

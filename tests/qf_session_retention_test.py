@@ -24,6 +24,9 @@ import os
 import sys
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+from _source_map import read_logical_source as _read_logical_source  # noqa: E402
 _SRC = os.environ.get("QF_RETENTION_TEST_SRC") or os.path.join(_HERE, "..", "qf_engine.py")
 
 spec = importlib.util.spec_from_file_location("qfe_under_test", _SRC)
@@ -89,9 +92,8 @@ check("T3b raising end RETAINS the pointer", h.current_session is not None)
 
 # T5: static death-rule for the needs-begin flag (silent session-REUSE hole) across shared bases and all 4 families
 def _parse(rel):
-    p = os.path.join(_HERE, "..", rel)
-    with open(p, encoding="utf-8", errors="replace") as f:
-        return ast.parse(f.read(), filename=p)
+    root = os.path.dirname(_HERE)
+    return ast.parse(_read_logical_source(root, rel), filename=os.path.join(root, rel))
 
 
 def _cls(tree, name):

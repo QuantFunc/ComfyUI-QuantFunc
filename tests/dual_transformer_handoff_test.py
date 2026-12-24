@@ -42,6 +42,10 @@ import torch  # noqa: E402
 sys.argv = _ORIG_ARGV
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
+_TESTS_DIR = Path(__file__).resolve().parent
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+from _source_map import read_logical_source  # noqa: E402
 PKG_NAME = "qf_dual_xfm_handoff_test"
 pkg = types.ModuleType(PKG_NAME)
 pkg.__path__ = [str(PLUGIN_DIR)]
@@ -268,7 +272,7 @@ class DualTransformerHandoffTest(unittest.TestCase):
                 p_old.model._open_native_session("OLD_EXPLICIT", (16, 16, 16), qfe.QF_DTYPE_BF16, 64, 64, bad_opts)
 
     def test_m7_and_m12_real_source_mutation_kills(self):
-        src = (PLUGIN_DIR / "qf_modelpatcher.py").read_text(encoding="utf-8")
+        src = read_logical_source(PLUGIN_DIR, "qf_modelpatcher.py")
 
         def _build_mut_patcher_cls(method_name, old_snip, new_snip):
             tree = ast.parse(src)
@@ -279,7 +283,10 @@ class DualTransformerHandoffTest(unittest.TestCase):
             mutated = seg.replace(old_snip, new_snip, 1).replace("super().", "super(QFModelPatcher, self).")
             wrapped = "class _MutPatcher(QFModelPatcher):\n    " + mutated + "\n"
             local_ns = {}
-            exec(compile(wrapped, f"<mutant:QFModelPatcher.{method_name}>", "exec"), qfm.__dict__, local_ns)
+            target_fn = getattr(qfm.QFModelPatcher, method_name)
+            exec_ns = dict(getattr(__import__("inspect").unwrap(target_fn), "__globals__", qfm.__dict__))
+            exec_ns["QFModelPatcher"] = qfm.QFModelPatcher
+            exec(compile(wrapped, f"<mutant:QFModelPatcher.{method_name}>", "exec"), exec_ns, local_ns)
             return local_ns["_MutPatcher"]
 
         # M7: removing `< 1` sentinel guard breaks extra_memory=0.1 -> native pending stays 0

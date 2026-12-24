@@ -55,10 +55,11 @@ class HostRamRelease(unittest.TestCase):
         plugin._PIPELINE_MODELS.clear()
         plugin._PIPELINE_SIGS.clear()
         vae_mod = plugin._h3_vae_mod()
-        if vae_mod is not None:
-            self.saved_vae = (dict(vae_mod._VAE_CACHE), {k: list(v) for k, v in vae_mod._VAE_CONSUMERS.items()})
-            vae_mod._VAE_CACHE.clear()
-            vae_mod._VAE_CONSUMERS.clear()
+        vae_cache_mod = getattr(vae_mod, "_h3a", vae_mod) if vae_mod is not None else None
+        if vae_cache_mod is not None:
+            self.saved_vae = (dict(vae_cache_mod._VAE_CACHE), {k: list(v) for k, v in vae_cache_mod._VAE_CONSUMERS.items()})
+            vae_cache_mod._VAE_CACHE.clear()
+            vae_cache_mod._VAE_CONSUMERS.clear()
         else:
             self.saved_vae = None
         self.events = []
@@ -71,11 +72,12 @@ class HostRamRelease(unittest.TestCase):
             live.clear()
             live.update(saved)
         vae_mod = plugin._h3_vae_mod()
-        if vae_mod is not None and self.saved_vae is not None:
-            vae_mod._VAE_CACHE.clear()
-            vae_mod._VAE_CACHE.update(self.saved_vae[0])
-            vae_mod._VAE_CONSUMERS.clear()
-            vae_mod._VAE_CONSUMERS.update(self.saved_vae[1])
+        vae_cache_mod = getattr(vae_mod, "_h3a", vae_mod) if vae_mod is not None else None
+        if vae_cache_mod is not None and self.saved_vae is not None:
+            vae_cache_mod._VAE_CACHE.clear()
+            vae_cache_mod._VAE_CACHE.update(self.saved_vae[0])
+            vae_cache_mod._VAE_CONSUMERS.clear()
+            vae_cache_mod._VAE_CONSUMERS.update(self.saved_vae[1])
 
     def cached(self, key, alive, capacity=10 * GiB):
         consumer, handle = Consumer(), Handle(self.events, capacity)
@@ -488,8 +490,9 @@ class HostRamRelease(unittest.TestCase):
                 events.append(tag)
 
         consumer, handle = Consumer(), _VaeHandle()
-        vae_mod._VAE_CACHE[key] = handle
-        vae_mod._VAE_CONSUMERS[key] = [weakref.ref(consumer)]
+        vae_cache = getattr(vae_mod, "_h3a", vae_mod)
+        vae_cache._VAE_CACHE[key] = handle
+        vae_cache._VAE_CONSUMERS[key] = [weakref.ref(consumer)]
         if not alive:
             del consumer
             gc.collect()
@@ -500,6 +503,7 @@ class HostRamRelease(unittest.TestCase):
         """P07+P08: free_memory sweeps orphan DiT+VAE before orig_free_memory under CUDA pressure; respects ample/#748; mutations kill."""
         vae_mod = plugin._h3_vae_mod()
         self.assertIsNotNone(vae_mod)
+        vae_cache = getattr(vae_mod, "_h3a", vae_mod)
         self.assertTrue(getattr(cmodel.free_memory, "_qf_vram_lifecycle_hook", False))
         self.assertTrue(getattr(cmodel.unload_all_models, "_qf_vram_lifecycle_hook", False))
         self.assertTrue(getattr(cmodel.soft_empty_cache, "_qf_vram_lifecycle_hook", False))
@@ -536,7 +540,7 @@ class HostRamRelease(unittest.TestCase):
             self.assertEqual(res, ["orig_ok"])
             self.assertEqual(self.events, ["destroy_dit", "destroy_vae", "orig_free"])
             self.assertEqual(plugin._PIPELINE_CACHE, {})
-            self.assertEqual(vae_mod._VAE_CACHE, {})
+            self.assertEqual(vae_cache._VAE_CACHE, {})
 
             # (2) Negative: ample VRAM -> 0 destroys, both handles retained
             self.events.clear()
@@ -546,7 +550,7 @@ class HostRamRelease(unittest.TestCase):
                 cmodel.free_memory(10 * GiB, cuda0)
             self.assertEqual(self.events, ["orig_free"])
             self.assertIn("ample_dit", plugin._PIPELINE_CACHE)
-            self.assertIn("ample_vae", vae_mod._VAE_CACHE)
+            self.assertIn("ample_vae", vae_cache._VAE_CACHE)
 
             # (3) Negative: CPU device -> 0 destroys
             self.events.clear()
@@ -554,14 +558,14 @@ class HostRamRelease(unittest.TestCase):
                 cmodel.free_memory(10 * GiB, cpu)
             self.assertEqual(self.events, ["orig_free"])
             self.assertIn("ample_dit", plugin._PIPELINE_CACHE)
-            self.assertIn("ample_vae", vae_mod._VAE_CACHE)
+            self.assertIn("ample_vae", vae_cache._VAE_CACHE)
 
             # (4) Negative: #748 pending loader sig -> DiT protected, unprotected VAE still swept
             plugin._PIPELINE_CACHE.clear()
             plugin._PIPELINE_MODELS.clear()
             plugin._PIPELINE_SIGS.clear()
-            vae_mod._VAE_CACHE.clear()
-            vae_mod._VAE_CONSUMERS.clear()
+            vae_cache._VAE_CACHE.clear()
+            vae_cache._VAE_CONSUMERS.clear()
             self.events.clear()
             self.dead_ltx()
             self._cached_vae("orphan_vae_2", alive=False, capacity=2 * GiB)
@@ -569,7 +573,7 @@ class HostRamRelease(unittest.TestCase):
             with mock.patch.object(cmodel, "get_free_memory", return_value=1 * GiB):
                 cmodel.free_memory(10 * GiB, cuda0)
             self.assertIn("ltx", plugin._PIPELINE_CACHE)
-            self.assertNotIn("orphan_vae_2", vae_mod._VAE_CACHE)
+            self.assertNotIn("orphan_vae_2", vae_cache._VAE_CACHE)
             self.assertEqual(self.events, ["destroy_vae", "orig_free"])
 
             # (5) Fault isolation: pipeline sweep failure does not skip VAE sweep or break orig_free_memory
@@ -588,8 +592,8 @@ class HostRamRelease(unittest.TestCase):
                 plugin._PIPELINE_CACHE.clear()
                 plugin._PIPELINE_MODELS.clear()
                 plugin._PIPELINE_SIGS.clear()
-                vae_mod._VAE_CACHE.clear()
-                vae_mod._VAE_CONSUMERS.clear()
+                vae_cache._VAE_CACHE.clear()
+                vae_cache._VAE_CONSUMERS.clear()
                 self.events.clear()
                 dh = Handle(self.events, 6 * GiB)
                 dh.destroy = lambda: self.events.append("destroy_dit")
@@ -602,7 +606,7 @@ class HostRamRelease(unittest.TestCase):
                 with mock.patch.object(cmodel, "get_free_memory", return_value=1 * GiB):
                     cmodel.free_memory(10 * GiB, cuda0)
                 self.assertEqual(self.events, ["destroy_dit", "destroy_vae", "orig_free"])
-                self.assertEqual(vae_mod._VAE_CACHE, {})
+                self.assertEqual(vae_cache._VAE_CACHE, {})
 
             # Mutation P08a: move orig_free_memory BEFORE sweep
             mut_a = inst_src.replace(
@@ -640,28 +644,29 @@ class HostRamRelease(unittest.TestCase):
         """P11: extra_ram_release counts & sweeps dead _VAE_CACHE under RAM pressure, keeps when ample; mutation kills."""
         vae_mod = plugin._h3_vae_mod()
         self.assertIsNotNone(vae_mod)
+        vae_cache = getattr(vae_mod, "_h3a", vae_mod)
 
         # (1) Positive: only _VAE_CACHE holds dead handle (10 GiB); 12 GiB < 3 + 10 -> swept
         self._cached_vae("dead_vae", alive=False, capacity=10 * GiB)
         self.assertEqual(vae_mod._dead_vae_handles_bytes(), (1, 10 * GiB))
         self.stage(12 * GiB)
-        self.assertNotIn("dead_vae", vae_mod._VAE_CACHE)
+        self.assertNotIn("dead_vae", vae_cache._VAE_CACHE)
         self.assertEqual(self.events, [("comfy", 3 * GiB), "destroy_vae"])
 
         # (2) Negative: ample RAM (13 GiB >= 3 + 10 GiB) -> _VAE_CACHE preserved for warm reuse
         self.events.clear()
         self._cached_vae("ample_vae", alive=False, capacity=10 * GiB)
         self.stage(13 * GiB)
-        self.assertIn("ample_vae", vae_mod._VAE_CACHE)
+        self.assertIn("ample_vae", vae_cache._VAE_CACHE)
         self.assertEqual(self.events, [("comfy", 3 * GiB)])
 
         # (3) Negative: live VAE consumer under deep pressure -> untouched, no availability query
-        vae_mod._VAE_CACHE.clear()
-        vae_mod._VAE_CONSUMERS.clear()
+        vae_cache._VAE_CACHE.clear()
+        vae_cache._VAE_CONSUMERS.clear()
         self.events.clear()
         _, keep_vae = self._cached_vae("live_vae", alive=True, capacity=10 * GiB)
         avail = self.stage(1 * GiB)
-        self.assertIn("live_vae", vae_mod._VAE_CACHE)
+        self.assertIn("live_vae", vae_cache._VAE_CACHE)
         self.assertFalse(avail.called)
         del keep_vae
 
@@ -675,13 +680,13 @@ class HostRamRelease(unittest.TestCase):
         try:
             cmm.extra_ram_release = getattr(saved_hr, "_qf_orig", saved_hr)
             ns_hr["_install_host_ram_release"]()
-            vae_mod._VAE_CACHE.clear()
-            vae_mod._VAE_CONSUMERS.clear()
+            vae_cache._VAE_CACHE.clear()
+            vae_cache._VAE_CONSUMERS.clear()
             self.events.clear()
             self._cached_vae("mut_dead_vae", alive=False, capacity=10 * GiB)
             self.stage(12 * GiB)
             with self.assertRaises(AssertionError):
-                self.assertNotIn("mut_dead_vae", vae_mod._VAE_CACHE)
+                self.assertNotIn("mut_dead_vae", vae_cache._VAE_CACHE)
         finally:
             cmm.extra_ram_release = saved_hr
 

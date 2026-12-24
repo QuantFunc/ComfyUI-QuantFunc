@@ -236,9 +236,35 @@ def _wiring_ok():
 
 def _parser_smoke():
     """(C) Real ELF parser + per-SM kernel plugin selection beside a zero-CUDA host .so."""
-    import _ctypes
-    p = getattr(_ctypes, "__file__", "")
-    if not p or not os.path.isfile(p):
+    import importlib
+    import sysconfig
+    p = ""
+    for _mod_name in ("_ctypes", "_ssl", "math", "_sqlite3", "zlib", "_lzma", "_hashlib"):
+        try:
+            _mod = importlib.import_module(_mod_name)
+        except ImportError:
+            continue
+        _cand = getattr(_mod, "__file__", "") or ""
+        if _cand and os.path.isfile(_cand):
+            p = _cand
+            break
+    if not p:
+        # Static/standalone CPython builds (e.g., python-build-standalone on Linux)
+        # link stdlib extensions into sys.executable or ship shared libs under platstdlib.
+        _plat = sysconfig.get_path("platstdlib") or ""
+        _dyn = os.path.join(_plat, "lib-dynload") if _plat else ""
+        if _dyn and os.path.isdir(_dyn):
+            for _fn in sorted(os.listdir(_dyn)):
+                if _fn.endswith(".so"):
+                    _cand = os.path.join(_dyn, _fn)
+                    if os.path.isfile(_cand):
+                        p = _cand
+                        break
+    if not p and sys.executable and os.path.isfile(sys.executable):
+        with open(sys.executable, "rb") as _f:
+            if _f.read(4) == b"\x7fELF" and qfe._elf_needed(sys.executable):
+                p = sys.executable
+    if not p:
         print("  [SKIP] parser smoke: no locatable extension .so")
         return True
     needed = qfe._elf_needed(p)

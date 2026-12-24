@@ -33,6 +33,9 @@ from unittest import mock as _mock
 import torch
 
 TESTS_DIR = Path(__file__).resolve().parent
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
+from _source_map import read_logical_source  # noqa: E402
 PLUGIN_ROOT = TESTS_DIR.parent
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
@@ -303,7 +306,7 @@ def test_openh3_node_reuse_fl2va_guard_roi_reset_and_parallel() -> None:
 
 
 def test_mutation_m10_fl2va_nearest_exact_and_version_gate() -> None:
-    src_path = PLUGIN_ROOT / "qf_openh3_regenerate.py"
+    src_path = PLUGIN_ROOT / "qf_internal" / "vsr" / "openh3_regen.py"
     src = src_path.read_text(encoding="utf-8")
     mutated = src.replace(
         'if upscale_method == "nearest-exact" and is_fl2va:',
@@ -311,7 +314,11 @@ def test_mutation_m10_fl2va_nearest_exact_and_version_gate() -> None:
         1,
     )
     assert mutated != src
-    ns: dict[str, Any] = {"__file__": str(src_path)}
+    ns: dict[str, Any] = {
+        "__file__": str(src_path),
+        "__name__": "_mut_openh3_regen_m10",
+        "__package__": "qf_internal.vsr",
+    }
     exec(compile(mutated, str(src_path), "exec"), ns)  # noqa: S102
     mut_node = ns["QuantFuncOpenH3Regenerate"]()
 
@@ -342,7 +349,7 @@ def test_mutation_m10_fl2va_nearest_exact_and_version_gate() -> None:
 
 
 def test_workflows_markdown_hygiene_and_zero_hardcoded_values() -> None:
-    src = (PLUGIN_ROOT / "qf_openh3_regenerate.py").read_text(encoding="utf-8")
+    src = read_logical_source(PLUGIN_ROOT, "qf_openh3_regenerate.py")
     tree = ast.parse(src)
     bodies = [tree.body] + [c.body for c in ast.walk(tree) if isinstance(c, ast.ClassDef)]
     for body in bodies:
@@ -1579,12 +1586,16 @@ def test_openh3_regen_dial_opts_passthrough_and_tiled_bp_dims() -> None:
         assert "sparse" not in lib.sess_opts[1]
 
         # 3) Mutation arm: removing model.model unwrap drops inner dial_opts() from QFModelPatcher
-        qhr_path = Path(qhr.__file__)
+        qhr_path = PLUGIN_ROOT / "qf_internal" / "vsr" / "openh3_regen.py"
         qhr_src = qhr_path.read_text(encoding="utf-8")
         dial_anchor = '    inner_model = getattr(model, "model", model)\n'
         assert dial_anchor in qhr_src
         mut_src = qhr_src.replace(dial_anchor, "    inner_model = model\n", 1)
-        mut_ns: dict[str, Any] = {"__file__": str(qhr_path), "__name__": "_mut_qhr_dial_unwrap"}
+        mut_ns: dict[str, Any] = {
+            "__file__": str(qhr_path),
+            "__name__": "_mut_qhr_dial_unwrap",
+            "__package__": "qf_internal.vsr",
+        }
         exec(compile(mut_src, str(qhr_path), "exec"), mut_ns)  # noqa: S102
         mut_lib = _DialAuditLib()
         mut_mp = SimpleNamespace(
@@ -1715,49 +1726,51 @@ def test_openh3_regen_6gb_upscaler_budget_unload_and_token_tags() -> None:
             pos_tagged = [[torch.zeros((1, 4, 4096), dtype=torch.float32), {"minimax_token_tags": [1, 0, 0, 1]}]]
             lat_in = {"samples": torch.zeros((1, 24, 2, 16, 16), dtype=torch.float32)}
 
+            gib = 1024 * 1024 * 1024
             prev_env = os.environ.get("QF_VRAM_BUDGET_MB")
             try:
-                # 1) 6 GiB (<= 7 GiB): config_json gets vram_budget_mb=6144, tags mapped, xfm_unload(QF_UINT64_MAX) before vae.decode
-                os.environ["QF_VRAM_BUDGET_MB"] = "6144"
-                qhr.QuantFuncOpenH3Regenerate().regenerate(
-                    mp,
-                    fake_vae,
-                    pos_tagged,
-                    lat_in,
-                    variant="regenerate_2k",
-                    target_resolution="4k",
-                    upscale_model="up_1.safetensors",
-                    refine_steps=1,
-                    tile_mode="tiled",
-                    latent_tile_size=128,
-                    decode_output=True,
-                    _folder_paths=fp,
-                )
-                assert lib.up_cfgs == [{"vram_budget_mb": 6144}]
-                assert lib.sess_opts[0]["text_vision_row_ranges"] == [[1, 2]]
-                assert lib.xfm_unloads == [qf_capi.QF_UINT64_MAX] and lib.xfm_unloads[0] > 0
-                assert "xfm_unload" in lib.events and "vae_decode" in lib.events
-                assert lib.events.index("xfm_unload") < lib.events.index("vae_decode")
+                with _mock.patch.object(torch.cuda, "mem_get_info", return_value=(44 * gib, 48 * gib)):
+                    # 1) 6 GiB (<= 7 GiB): config_json gets vram_budget_mb=6144, tags mapped, xfm_unload(QF_UINT64_MAX) before vae.decode
+                    os.environ["QF_VRAM_BUDGET_MB"] = "6144"
+                    qhr.QuantFuncOpenH3Regenerate().regenerate(
+                        mp,
+                        fake_vae,
+                        pos_tagged,
+                        lat_in,
+                        variant="regenerate_2k",
+                        target_resolution="4k",
+                        upscale_model="up_1.safetensors",
+                        refine_steps=1,
+                        tile_mode="tiled",
+                        latent_tile_size=128,
+                        decode_output=True,
+                        _folder_paths=fp,
+                    )
+                    assert lib.up_cfgs == [{"vram_budget_mb": 6144}]
+                    assert lib.sess_opts[0]["text_vision_row_ranges"] == [[1, 2]]
+                    assert lib.xfm_unloads == [qf_capi.QF_UINT64_MAX] and lib.xfm_unloads[0] > 0
+                    assert "xfm_unload" in lib.events and "vae_decode" in lib.events
+                    assert lib.events.index("xfm_unload") < lib.events.index("vae_decode")
 
-                # 2) 16 GiB (> 7 GiB): distinct cache key creates fresh upscaler with 16384 and skips xfm_unload before decode
-                os.environ["QF_VRAM_BUDGET_MB"] = "16384"
-                qhr.QuantFuncOpenH3Regenerate().regenerate(
-                    mp,
-                    fake_vae,
-                    pos_tagged,
-                    lat_in,
-                    variant="regenerate_2k",
-                    target_resolution="4k",
-                    upscale_model="up_1.safetensors",
-                    refine_steps=1,
-                    tile_mode="tiled",
-                    latent_tile_size=128,
-                    decode_output=True,
-                    _folder_paths=fp,
-                )
-                assert lib.up_cfgs == [{"vram_budget_mb": 6144}, {"vram_budget_mb": 16384}]
-                assert lib.up_handles == 2
-                assert lib.xfm_unloads == [qf_capi.QF_UINT64_MAX]
+                    # 2) 16 GiB (> 7 GiB): distinct cache key creates fresh upscaler with 16384 and skips xfm_unload before decode
+                    os.environ["QF_VRAM_BUDGET_MB"] = "16384"
+                    qhr.QuantFuncOpenH3Regenerate().regenerate(
+                        mp,
+                        fake_vae,
+                        pos_tagged,
+                        lat_in,
+                        variant="regenerate_2k",
+                        target_resolution="4k",
+                        upscale_model="up_1.safetensors",
+                        refine_steps=1,
+                        tile_mode="tiled",
+                        latent_tile_size=128,
+                        decode_output=True,
+                        _folder_paths=fp,
+                    )
+                    assert lib.up_cfgs == [{"vram_budget_mb": 6144}, {"vram_budget_mb": 16384}]
+                    assert lib.up_handles == 2
+                    assert lib.xfm_unloads == [qf_capi.QF_UINT64_MAX]
             finally:
                 if prev_env is None:
                     os.environ.pop("QF_VRAM_BUDGET_MB", None)
@@ -2133,13 +2146,16 @@ def test_openh3_regen_6gb_unload_uint64_max_empty_cache_and_bf16_euler() -> None
             assert lib_vaeu.events[-2:] == ["vae_unload", "empty_cache"]
 
             # 3) Mutation arm: passing 0 to qf_xfm_unload_vram under 5632 MB is caught
-            assert qhr.__file__ is not None
-            qhr_path = Path(qhr.__file__)
+            qhr_path = PLUGIN_ROOT / "qf_internal" / "vsr" / "openh3_regen.py"
             qhr_src = qhr_path.read_text(encoding="utf-8")
-            unload_anchor = "unload_fn(xfm_ptr, ctypes.c_uint64(_qf_capi.QF_UINT64_MAX), ctypes.byref(freed_u64))"
+            unload_anchor = "unload_fn(xfm_ptr, _cabi.c_uint64(_qf_capi.QF_UINT64_MAX), _cabi.byref(freed_u64))"
             assert unload_anchor in qhr_src
-            mut_unload_src = qhr_src.replace(unload_anchor, "unload_fn(xfm_ptr, 0, ctypes.byref(freed_u64))", 1)
-            mut_unload_ns: dict[str, Any] = {"__file__": str(qhr_path), "__name__": "_mut_qhr_unload_zero"}
+            mut_unload_src = qhr_src.replace(unload_anchor, "unload_fn(xfm_ptr, 0, _cabi.byref(freed_u64))", 1)
+            mut_unload_ns: dict[str, Any] = {
+                "__file__": str(qhr_path),
+                "__name__": "_mut_qhr_unload_zero",
+                "__package__": "qf_internal.vsr",
+            }
             exec(compile(mut_unload_src, str(qhr_path), "exec"), mut_unload_ns)  # noqa: S102
             lib_mut_u = _UnloadAndEulerLib()
             mp_mut_u = SimpleNamespace(model=SimpleNamespace(_qf=SimpleNamespace(lib=lib_mut_u, xfm=0xD004, ensure=lambda: None)))
@@ -2218,7 +2234,11 @@ def test_openh3_regen_6gb_unload_uint64_max_empty_cache_and_bf16_euler() -> None
             euler_anchor = "canvas_lat = (canvas_lat.float() - vel_lat.float() * dt).to(dtype=work_lat.dtype).contiguous()"
             assert euler_anchor in qhr_src
             mut_euler_src = qhr_src.replace(euler_anchor, "canvas_lat = (canvas_lat - vel_lat * dt).contiguous()", 1)
-            mut_euler_ns: dict[str, Any] = {"__file__": str(qhr_path), "__name__": "_mut_qhr_euler_bf16"}
+            mut_euler_ns: dict[str, Any] = {
+                "__file__": str(qhr_path),
+                "__name__": "_mut_qhr_euler_bf16",
+                "__package__": "qf_internal.vsr",
+            }
             exec(compile(mut_euler_src, str(qhr_path), "exec"), mut_euler_ns)  # noqa: S102
 
             lib_mut_e = _UnloadAndEulerLib(euler_step_fn=lambda sp: _run_bf16_euler_step(sp, None))
@@ -2586,6 +2606,327 @@ def test_openh3_native_multigpu_reconcile_entitlement_and_fail_closed() -> None:
                 _sm_probe=lambda _i: 89,
                 _device_count_probe=lambda: 2,
             )
+
+
+class _OpenH3AbiV17StubMixin:
+    """Provide minimal ABI v17 Open-H3 symbol stubs (#64..#73) for mock libraries."""
+
+    def qf_default_upscaler_create_params(self) -> qf_capi.QFUpscalerCreateParams:
+        return qf_capi.QFUpscalerCreateParams(struct_size=ctypes.sizeof(qf_capi.QFUpscalerCreateParams))
+
+    def qf_default_upscaler_run_params(self) -> qf_capi.QFUpscalerRunParams:
+        return qf_capi.QFUpscalerRunParams(struct_size=ctypes.sizeof(qf_capi.QFUpscalerRunParams))
+
+    def qf_upscaler_create(self, _p: Any, out_p: Any) -> int:
+        out_p._obj.value = 0xE101
+        return qf_capi.QF_OK
+
+    def qf_upscaler_destroy(self, _u: Any) -> None:
+        return None
+
+    def qf_upscaler_run(self, _u: Any, _p: Any) -> int:
+        return qf_capi.QF_OK
+
+    def qf_upscaler_unload_vram(self, _u: Any, _b: Any, out_f: Any) -> int:
+        if out_f is not None:
+            out_f._obj.value = 0
+        return qf_capi.QF_OK
+
+    def qf_upscaler_resident_vram_bytes(self, _u: Any, out_b: Any) -> int:
+        if out_b is not None:
+            out_b._obj.value = 0
+        return qf_capi.QF_OK
+
+    def qf_xfm_set_sharp_branches(self, _x: Any, _a: Any, _b: Any, _s: Any) -> int:
+        return qf_capi.QF_OK
+
+
+def test_stable_ctx_key_and_nonfinite_vel_guard() -> None:
+    """C12-P/N/M: Stable non-zero cfg_context_key across 3 steps & tiles + non-finite velocity_out RuntimeError + M-C12."""
+    xfm_h = 0xAA01
+    sess_h = 0xBB02
+
+    def _run_native(node_cls: Any, pos_val: float, *, refine_steps: int = 3, target_res: str = "custom",
+                    tile_size: int = 0, poison_val: float | None = None) -> tuple[list[tuple[tuple[int, ...], int]], int]:
+        step_log: list[tuple[tuple[int, ...], int]] = []
+        cur_roi: list[tuple[int, ...]] = [()]
+
+        class _MockLib(_OpenH3AbiV17StubMixin):
+            def qf_version(self) -> bytes:
+                return b"0.0.29"
+
+            def qf_auth_configure(self, _cfg: Any) -> int:
+                return qf_capi.QF_OK
+
+            def qf_last_error(self) -> bytes:
+                return b""
+
+            def qf_xfm_set_step_roi(self, _xfm: Any, ptr: Any) -> int:
+                if ptr is None:
+                    cur_roi[0] = ()
+                else:
+                    r = ptr._obj
+                    cur_roi[0] = (
+                        int(r.target_patch_y0),
+                        int(r.target_patch_x0),
+                        int(r.target_full_ph),
+                        int(r.target_full_pw),
+                    )
+                return qf_capi.QF_OK
+
+            def qf_default_session_begin_params(self) -> qf_capi.QFSessionBeginParams:
+                return qf_capi.QFSessionBeginParams(struct_size=ctypes.sizeof(qf_capi.QFSessionBeginParams))
+
+            def qf_xfm_session_begin(self, _xfm: Any, _bp: Any, out_s: Any) -> int:
+                out_s._obj.value = sess_h
+                return qf_capi.QF_OK
+
+            def qf_xfm_session_end(self, _s: Any) -> int:
+                return qf_capi.QF_OK
+
+            def qf_default_step_params(self) -> qf_capi.QFStepParams:
+                return qf_capi.QFStepParams(struct_size=ctypes.sizeof(qf_capi.QFStepParams))
+
+            def qf_xfm_step(self, _sess: Any, sp_ptr: Any) -> int:
+                sp = sp_ptr._obj
+                step_log.append((cur_roi[0], int(getattr(sp, "cfg_context_key", 0))))
+                if poison_val is not None:
+                    dt_map = {
+                        int(qf_capi.QF_DTYPE_FP32): torch.float32,
+                        int(qf_capi.QF_DTYPE_FP16): torch.float16,
+                        int(qf_capi.QF_DTYPE_BF16): torch.bfloat16,
+                    }
+                    dt = dt_map[int(sp.dtype)]
+                    elem_sz = torch.tensor([], dtype=dt).element_size()
+                    n_elems = max(1, int(sp.velocity_out_capacity) // elem_sz)
+                    bad_bytes = torch.full((n_elems,), poison_val, dtype=dt).contiguous().view(torch.uint8)
+                    ctypes.memmove(int(sp.velocity_out), bad_bytes.numpy().tobytes(), min(int(sp.velocity_out_capacity), n_elems * elem_sz))
+                return qf_capi.QF_OK
+
+        mock_lib = _MockLib()
+        lazy_qf = SimpleNamespace(lib=mock_lib, xfm=xfm_h, ensure=lambda: None)
+        mp_model = SimpleNamespace(model=SimpleNamespace(_qf=lazy_qf))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sil = root / "silence_audio_124f.safetensors"
+            _write_safetensors_raw(
+                sil,
+                {"audio_latent": ("F32", [1, 124, 64], torch.zeros((1, 124, 64), dtype=torch.float32).numpy().tobytes())},
+            )
+            fp = _stub_folder_paths(root)
+            tw, th = (64, 64) if target_res == "custom" else (3840, 2160)
+            tmode = "full" if tile_size == 0 else "tiled"
+            node_cls().regenerate(
+                mp_model,
+                SimpleNamespace(),
+                [[torch.full((1, 8, 4096), pos_val, dtype=torch.float32), {}]],
+                {"samples": torch.zeros((1, 24, 2, 16, 16), dtype=torch.float32)},
+                variant="regenerate_2k",
+                target_resolution=target_res,
+                target_width=tw,
+                target_height=th,
+                upscale_model="none",
+                refine_steps=refine_steps,
+                tile_mode=tmode,
+                latent_tile_size=tile_size if tile_size > 0 else 64,
+                latent_tile_overlap=8,
+                decode_output=False,
+                _folder_paths=fp,
+            )
+        return step_log, len(step_log)
+
+    # C12-P1: 3-step single-tile (max valid steps for regenerate_2k) yields constant non-zero cfg_context_key; distinct context changes key
+    log_a, cnt_a = _run_native(qhr.QuantFuncOpenH3Regenerate, 1.0, refine_steps=3)
+    keys_a = [k for _roi, k in log_a]
+    assert cnt_a == 3 and keys_a[0] != 0 and len(set(keys_a)) == 1
+    log_b, cnt_b = _run_native(qhr.QuantFuncOpenH3Regenerate, 2.5, refine_steps=3)
+    keys_b = [k for _roi, k in log_b]
+    assert cnt_b == 3 and keys_b[0] != 0 and keys_b[0] != keys_a[0]
+
+    # C12-P2: Multi-tile 4K yields distinct keys across tiles, constant across steps per tile
+    log_tiles, _ = _run_native(
+        qhr.QuantFuncOpenH3Regenerate, 1.0, refine_steps=2, target_res="4k", tile_size=64
+    )
+    by_tile: dict[tuple[int, ...], set[int]] = {}
+    for roi, key in log_tiles:
+        assert key != 0
+        by_tile.setdefault(roi, set()).add(key)
+    assert len(by_tile) >= 2
+    assert all(len(ks) == 1 for ks in by_tile.values())
+    assert len({next(iter(ks)) for ks in by_tile.values()}) == len(by_tile)
+
+    # C12-N: NaN and Inf vel_out fail immediately with non-finite RuntimeError
+    for bad in (float("nan"), float("inf")):
+        _assert_raises(
+            RuntimeError,
+            _run_native,
+            qhr.QuantFuncOpenH3Regenerate,
+            1.0,
+            refine_steps=3,
+            poison_val=bad,
+            match="non-finite",
+        )
+
+    # C12-M: Mutations reverting cfg_context_key or isfinite guard fail immediately
+    src_path = PLUGIN_ROOT / "qf_internal" / "vsr" / "openh3_regen.py"
+    src = src_path.read_text(encoding="utf-8")
+    target_key = "        if hasattr(sp, \"cfg_context_key\"):\n            sp.cfg_context_key = _tile_ctx_key(tile_idx)"
+    assert target_key in src
+    ns_nokey: dict[str, Any] = {
+        "__file__": str(src_path),
+        "__name__": "_mut_qhr_nokey",
+        "__package__": "qf_internal.vsr",
+    }
+    exec(compile(src.replace(target_key, "        pass", 1), str(src_path), "exec"), ns_nokey)  # noqa: S102
+    bad_log, _ = _run_native(ns_nokey["QuantFuncOpenH3Regenerate"], 1.0, refine_steps=2)
+    assert all(k == 0 for _r, k in bad_log)
+
+    target_fin = "        if not bool(torch_mod.isfinite(vel_out).all()):"
+    assert target_fin in src
+    ns_nofin: dict[str, Any] = {
+        "__file__": str(src_path),
+        "__name__": "_mut_qhr_nofin",
+        "__package__": "qf_internal.vsr",
+    }
+    exec(compile(src.replace(target_fin, "        if False:", 1), str(src_path), "exec"), ns_nofin)  # noqa: S102
+    # Mutant lets NaN pass without raising RuntimeError
+    _run_native(ns_nofin["QuantFuncOpenH3Regenerate"], 1.0, refine_steps=1, poison_val=float("nan"))
+
+
+def test_openh3_regen_refine_passthrough_and_default() -> None:
+    """UT-A2-12b: OpenH3Regenerate merges _effective_refine_opts (stripping refine_algo), sends native refine_steps on >=0.0.30."""
+    from qf_internal.runtime_policy import refine_wire as _qf_refine_wire  # noqa: PLC0415
+
+    mp_path = PLUGIN_ROOT / "qf_internal" / "model_patchers" / "session_mixin.py"
+    mp_tree = ast.parse(mp_path.read_text(encoding="utf-8"), filename=str(mp_path))
+    mixin_cls = next(n for n in mp_tree.body if isinstance(n, ast.ClassDef) and n.name == "QFSessionModelMixin")
+    eff_fn = next(n for n in mixin_cls.body if isinstance(n, ast.FunctionDef) and n.name == "_effective_refine_opts")
+    eff_ns: dict[str, Any] = {"os": os, "qfe": qf_engine, "_qf_refine_wire": _qf_refine_wire}
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[eff_fn], type_ignores=[])), str(mp_path), "exec"), eff_ns)
+    real_eff_refine = eff_ns["_effective_refine_opts"]
+
+    def _run_with_refine(node_cls: Any, *, version: bytes, steps: int | None, anchor: str | None = None,
+                         custom_opts: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        seen: list[dict[str, Any]] = []
+
+        class _RefLib(_OpenH3AbiV17StubMixin):
+            def qf_version(self) -> bytes:
+                return version
+
+            def qf_last_error(self) -> bytes:
+                return b""
+
+            def qf_xfm_set_step_roi(self, _x: Any, _p: Any) -> int:
+                return qf_capi.QF_OK
+
+            def qf_default_session_begin_params(self) -> qf_capi.QFSessionBeginParams:
+                return qf_capi.QFSessionBeginParams(struct_size=ctypes.sizeof(qf_capi.QFSessionBeginParams))
+
+            def qf_xfm_session_begin(self, _x: Any, bp_ptr: Any, out_s: Any) -> int:
+                raw = bp_ptr._obj.options_json.decode("utf-8") if bp_ptr._obj.options_json else "{}"
+                seen.append(json.loads(raw))
+                out_s._obj.value = 0xC101
+                return qf_capi.QF_OK
+
+            def qf_xfm_session_end(self, _s: Any) -> int:
+                return qf_capi.QF_OK
+
+            def qf_default_step_params(self) -> qf_capi.QFStepParams:
+                return qf_capi.QFStepParams(struct_size=ctypes.sizeof(qf_capi.QFStepParams))
+
+            def qf_xfm_step(self, _s: Any, _sp: Any) -> int:
+                return qf_capi.QF_OK
+
+        lib = _RefLib()
+        inner = SimpleNamespace(
+            _qf=SimpleNamespace(lib=lib, xfm=0xC201, ensure=lambda: None),
+            _ENGINE_HAS_DEFAULT_REFINE=True,
+            _has_engine_default_refine=lambda: True,
+            _qf_refine_steps=steps,
+            _qf_refine_step_pct=None,
+            _qf_refine_step_anchor=anchor,
+        )
+        if custom_opts is not None:
+            inner._effective_refine_opts = lambda total_steps=None: dict(custom_opts)
+        else:
+            inner._effective_refine_opts = lambda total_steps=None: real_eff_refine(inner, total_steps=total_steps)
+        mp = SimpleNamespace(model=inner)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sil = root / "silence_audio_124f.safetensors"
+            _write_safetensors_raw(
+                sil,
+                {"audio_latent": ("F32", [1, 124, 64], torch.zeros((1, 124, 64), dtype=torch.float32).numpy().tobytes())},
+            )
+            node_cls().regenerate(
+                mp,
+                SimpleNamespace(),
+                [[torch.zeros((1, 4, 4096)), {}]],
+                {"samples": torch.zeros((1, 24, 2, 16, 16), dtype=torch.float32)},
+                variant="regenerate_2k",
+                target_resolution="custom",
+                target_width=64,
+                target_height=64,
+                upscale_model="none",
+                refine_steps=3,
+                tile_mode="full",
+                decode_output=False,
+                _folder_paths=_stub_folder_paths(root),
+            )
+        return seen
+
+    # Default H3 Loader (refine_steps=2, anchor='auto') sends single-key native refine_steps on >=0.0.30
+    opts_def = _run_with_refine(qhr.QuantFuncOpenH3Regenerate, version=b"0.0.30", steps=2, anchor="auto")[-1]
+    assert opts_def["refine_steps"] == 2
+    assert "refine_step_pct" not in opts_def
+    assert opts_def["refine_step_anchor"] == "auto"
+    assert "refine_algo" not in opts_def
+    # Explicit refine_steps=0 sends native integer 0 suppression on >=0.0.30
+    opts_zero = _run_with_refine(qhr.QuantFuncOpenH3Regenerate, version=b"0.0.30", steps=0)[-1]
+    assert opts_zero["refine_steps"] == 0
+    assert "refine_step_pct" not in opts_zero
+    assert "refine_algo" not in opts_zero
+    assert "refine_step_anchor" not in opts_zero
+    # Legacy 0.0.29 fallback translates refine_steps to refine_step_pct when anchor is omitted
+    opts_v29 = _run_with_refine(qhr.QuantFuncOpenH3Regenerate, version=b"0.0.29", steps=2, anchor=None)[-1]
+    assert opts_v29["refine_step_pct"] == qf_engine.refine_steps_to_pct(2, 3)
+    assert "refine_steps" not in opts_v29
+    # Unconfigured model omits refine_* keys so Engine 0.0.30 applies model default
+    opts_none = _run_with_refine(qhr.QuantFuncOpenH3Regenerate, version=b"0.0.30", steps=None)[-1]
+    assert not any(k.startswith("refine_") for k in opts_none)
+    # Defensive strip even if a custom _effective_refine_opts returns refine_algo
+    opts_strip = _run_with_refine(
+        qhr.QuantFuncOpenH3Regenerate,
+        version=b"0.0.30",
+        steps=None,
+        custom_opts={"refine_step_pct": 25.0, "refine_algo": "int8convrot", "refine_step_anchor": "ends"},
+    )[-1]
+    assert opts_strip["refine_step_pct"] == 25.0
+    assert opts_strip["refine_step_anchor"] == "ends"
+    assert "refine_algo" not in opts_strip
+    # Old 0.0.29 engine rejects refine_step_anchor='ends'
+    _assert_raises(
+        RuntimeError,
+        _run_with_refine,
+        qhr.QuantFuncOpenH3Regenerate,
+        version=b"0.0.29",
+        steps=2,
+        anchor="ends",
+        match="0.0.30",
+    )
+    # Mutation arm: dropping _effective_refine_opts merge leaves refine_steps missing
+    qhr_path = PLUGIN_ROOT / "qf_internal" / "vsr" / "openh3_regen.py"
+    qhr_src = qhr_path.read_text(encoding="utf-8")
+    anchor = '    eff_ref_fn = getattr(inner_model, "_effective_refine_opts", None)\n'
+    assert anchor in qhr_src
+    mut_ns: dict[str, Any] = {
+        "__file__": str(qhr_path),
+        "__name__": "_mut_qhr_no_refine",
+        "__package__": "qf_internal.vsr",
+    }
+    exec(compile(qhr_src.replace(anchor, "    eff_ref_fn = None\n", 1), str(qhr_path), "exec"), mut_ns)  # noqa: S102
+    mut_opts = _run_with_refine(mut_ns["QuantFuncOpenH3Regenerate"], version=b"0.0.30", steps=2, anchor="auto")[-1]
+    assert "refine_steps" not in mut_opts and "refine_step_pct" not in mut_opts
 
 
 if __name__ == "__main__":

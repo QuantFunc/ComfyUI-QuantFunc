@@ -34,6 +34,9 @@
     "*lora*",
     "*text_encoder*",
     "*clip*",
-    "*upscaler*"
+    "*upscaler*",
+    "*h3_image*",
+    "*h3-image*",
+    "*h3img*"
   ]
 }

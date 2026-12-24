@@ -570,6 +570,32 @@ def format_license_auth_error(detail, *, keyfile_hint="bin/linux/config.json", e
 
     msg = redact_api_keys(detail)
     low = msg.lower()
+    if "K_SM120_USE_NVFP4" in msg:
+        meta = _GUIDANCE_CODE_DEFAULTS["K_SM120_USE_NVFP4"]
+        body = (
+            "Please select the NVFP4 (*_nvfp4.safetensors) checkpoint "
+            "for RTX 50 / Blackwell (SM120) GPUs instead of generic 4-bit weights."
+        )
+        out = (
+            f"[QF_GUIDANCE:K_SM120_USE_NVFP4] {body} "
+            f"(pricing: {meta['upgrade_url']} | account: {meta['account_url']})"
+        )
+        if emit_event:
+            ev = {
+                "error_code": "K_SM120_USE_NVFP4",
+                "known_code": True,
+                "http_status": meta["http_status"],
+                "requires_api_key": meta["requires_api_key"],
+                "action": meta["action"],
+                "message": body,
+                "upgrade_url": meta["upgrade_url"],
+                "account_url": meta["account_url"],
+            }
+            if clean_dev:
+                ev["device_id"] = clean_dev
+            emit_auth_guidance(ev)
+        _log_auth_guidance(out, clean_dev)
+        return out
     if "426" in msg or "UPGRADE_REQUIRED" in msg or "KM_UPGRADE_REQUIRED" in msg:
         out = (
             "QuantFunc plugin/engine upgrade required (HTTP 426 UPGRADE_REQUIRED): "

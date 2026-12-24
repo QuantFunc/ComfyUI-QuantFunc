@@ -22,6 +22,10 @@ import types
 import unittest
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
+_TESTS_DIR = Path(__file__).resolve().parent
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+from _source_map import read_logical_source  # noqa: E402
 PKG_NAME = "qf_native_ps_test"
 
 _COMFY_ROOT = os.environ.get("COMFY_ROOT")
@@ -251,7 +255,7 @@ class ProducerStreamTests(unittest.TestCase):
 
     def test_ast_extracted_methods_without_helper_in_globals_do_not_raise(self):
         """AST-extracted methods must degrade to producer_stream=0 without NameError/AttributeError."""
-        src = (PLUGIN_DIR / "qf_modelpatcher.py").read_text(encoding="utf-8")
+        src = read_logical_source(PLUGIN_DIR, "qf_modelpatcher.py")
         tree = ast.parse(src)
 
         def _extract_method(cls_name, meth_name):
@@ -264,6 +268,18 @@ class ProducerStreamTests(unittest.TestCase):
             "json": json,
             "torch": torch,
             "qfe": qfe,
+            "_cp": types.SimpleNamespace(
+                _qf_dtype=qfm._qf_dtype,
+                _interrupt_poll_end_session_on_raise=lambda _eng: None,
+                _BUSY_BEGIN_RETRY_S=0.0,
+                _log=qfm._log,
+                _QF_SAMPLING_GEOMETRY=qfm._QF_SAMPLING_GEOMETRY,
+                _QF_RUN_ID=qfm._QF_RUN_ID,
+                _CAT_KEEP_DEFAULT=qfm._CAT_KEEP_DEFAULT,
+                _CAT_KEEP_IMAGE=qfm._CAT_KEEP_IMAGE,
+                _STEP_REF_LATENT_NDIM=qfm._STEP_REF_LATENT_NDIM,
+                _has_ample_vram_headroom_to_skip_soft_empty=lambda *_a, **_kw: False,
+            ),
             "_qf_dtype": qfm._qf_dtype,
             "_interrupt_poll_end_session_on_raise": lambda _eng: None,
             "_BUSY_BEGIN_RETRY_S": 0.0,
@@ -298,10 +314,21 @@ class ProducerStreamTests(unittest.TestCase):
 
             _ensure_scratch = qfm.QFSessionModelMixin._ensure_scratch
             _clear_schedule_cache = qfm.QFSessionModelMixin._clear_schedule_cache
+            _clear_pending_cfg_state = qfm.QFSessionModelMixin._clear_pending_cfg_state
+            _recover_after_error = qfm.QFSessionModelMixin._recover_after_error
+            _validate_latent_geometry = qfm.QFImageSessionModel._validate_latent_geometry
             _cached_cpu_schedule = qfm.QFSessionModelMixin._cached_cpu_schedule
             _extract_sigma_values = staticmethod(qfm.QFSessionModelMixin._extract_sigma_values)
             _sigma_step_index = qfm.QFSessionModelMixin._sigma_step_index
             _denoise_group = qfm.QFImageSessionModel._denoise_group
+            _parallel_strategy = qfm.QFSessionModelMixin._parallel_strategy
+            _parallel_devices = qfm.QFSessionModelMixin._parallel_devices
+            _can_cfg_parallel_b2 = qfm.QFSessionModelMixin._can_cfg_parallel_b2
+            _engine_supports_cfg_context_pairs = qfm.QFSessionModelMixin._engine_supports_cfg_context_pairs
+            _dispatch_cfg_parallel_b2 = qfm.QFSessionModelMixin._dispatch_cfg_parallel_b2
+            _resolve_batch_chunk_mapping = staticmethod(qfm.QFSessionModelMixin._resolve_batch_chunk_mapping)
+            _resolve_item_ctx_key = staticmethod(qfm.QFSessionModelMixin._resolve_item_ctx_key)
+            _slice_ctx_row = staticmethod(qfm.QFSessionModelMixin._slice_ctx_row)
 
         _Iso._open_native_session = ns["_open_native_session"]
         _Iso._call_denoise_step = ns["_call_denoise_step"]
@@ -645,6 +672,10 @@ class ProducerStreamTests(unittest.TestCase):
                 return int(self._t.element_size())
 
             def to(self, *a, **kw):
+                dev = kw.get("device")
+                if isinstance(dev, _NS):
+                    kw = dict(kw)
+                    kw.pop("device", None)
                 return self._t.to(*a, **kw)
 
         class _ClipCudaShim:

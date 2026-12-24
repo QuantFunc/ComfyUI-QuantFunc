@@ -25,6 +25,11 @@ if not root or not (Path(root) / "comfy/model_management.py").is_file():
     print("[SKIP] modelpatcher_contract: set COMFY_ROOT to the tested host")
     raise SystemExit(77)
 sys.path.insert(0, root)
+_MP_TESTS_DIR = Path(__file__).resolve().parent
+_MP_PLUGIN_ROOT = _MP_TESTS_DIR.parent
+if str(_MP_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_MP_TESTS_DIR))
+from _source_map import read_logical_source  # noqa: E402
 sys.argv = [sys.argv[0], "--cpu"]
 import comfy.options  # noqa: E402
 comfy.options.enable_args_parsing()
@@ -570,7 +575,7 @@ class ModelPatcherContract(unittest.TestCase):
             def _av_unpack_and_validate(self, x, c_crossattn, transformer_options):
                 return x, x, c_crossattn, types.SimpleNamespace(nested=False)
 
-            def _av_prepare_session(self, x_vid, x_audio, vemb, transformer_options, kwargs, opening):
+            def _av_prepare_session(self, x_vid, x_audio, vemb, transformer_options, kwargs, opening, sig_vals=None):
                 return None
 
             def _av_step_tensors(self, *a, **k):
@@ -986,7 +991,7 @@ class ModelPatcherContract(unittest.TestCase):
             _verify_unregister_oracle(qfe._unregister_host_oom_reclaim_cb, qfe.__dict__)
 
             # 6. U2 mutation arms: (a) skip fn(None, None) drain; (b) clear _HOST_OOM_CB_REF BEFORE fn(None, None)
-            eng_tree = ast.parse((Path(__file__).resolve().parents[1] / "qf_engine.py").read_text(encoding="utf-8"))
+            eng_tree = ast.parse(read_logical_source(_MP_PLUGIN_ROOT, "qf_engine.py"))
             unreg_ast = next(
                 n for n in eng_tree.body
                 if isinstance(n, ast.FunctionDef) and n.name == "_unregister_host_oom_reclaim_cb"
@@ -1163,7 +1168,7 @@ class ModelPatcherContract(unittest.TestCase):
         self.assertGreater(mem_with_conds, min_with_conds)
 
         # (e) U4 mutation arms: (1) strict <= threshold breaks exact 256 MiB boundary; (2) dropping super().extra_conds_shapes loses ref_latents
-        mp_tree = ast.parse((Path(__file__).resolve().parents[1] / "qf_modelpatcher.py").read_text(encoding="utf-8"))
+        mp_tree = ast.parse(read_logical_source(_MP_PLUGIN_ROOT, "qf_modelpatcher.py"))
         soft_ast = next(
             n for n in mp_tree.body
             if isinstance(n, ast.FunctionDef) and n.name == "_maybe_soft_empty_torch_cache"
@@ -1368,7 +1373,7 @@ class ModelPatcherContract(unittest.TestCase):
             self.patcher.load_device = torch.device("cpu")
 
         # 3. Mutation arm: removing finally session close in _sampling_geometry leaks open session on normal exit
-        mp_tree = ast.parse((Path(__file__).resolve().parents[1] / "qf_modelpatcher.py").read_text(encoding="utf-8"))
+        mp_tree = ast.parse(read_logical_source(_MP_PLUGIN_ROOT, "qf_modelpatcher.py"))
         patcher_cls_ast = next(n for n in mp_tree.body if isinstance(n, ast.ClassDef) and n.name == "QFModelPatcher")
         sg_ast = next(n for n in patcher_cls_ast.body if isinstance(n, ast.FunctionDef) and n.name == "_sampling_geometry")
         mut_sg = copy.deepcopy(sg_ast)
@@ -1450,7 +1455,7 @@ class ModelPatcherContract(unittest.TestCase):
         )
 
         # 5. Mutation arm: omit end_session_if_open() in partially_unload -> idle open session triggers QF_ERR_BUSY (freed=0)
-        mp_tree = ast.parse((Path(__file__).resolve().parents[1] / "qf_modelpatcher.py").read_text(encoding="utf-8"))
+        mp_tree = ast.parse(read_logical_source(_MP_PLUGIN_ROOT, "qf_modelpatcher.py"))
         patcher_cls_ast = next(n for n in mp_tree.body if isinstance(n, ast.ClassDef) and n.name == "QFModelPatcher")
         pu_ast = next(n for n in patcher_cls_ast.body if isinstance(n, ast.FunctionDef) and n.name == "partially_unload")
         mut_pu = copy.deepcopy(pu_ast)
@@ -1508,8 +1513,16 @@ class ModelPatcherContract(unittest.TestCase):
         self.assertTrue(p_run1.is_clone(p_run2))
         self.assertTrue(p_run2.is_clone(p_run1))
 
-        # After destroy(): _engine_identity() is idempotently None & is_clone returns False
+        # After raw h_shared.destroy(): _drop_dead_real() unbinds dead _real without poisoning _destroyed,
+        # so recipe-keyed lazy wrapper remains idempotently identifiable & rebuildable; explicit _destroyed -> None
         h_shared.destroy()
+        id_after_1 = p_run1._engine_identity()
+        id_after_2 = p_run1._engine_identity()
+        self.assertEqual(id_after_1, id_after_2)
+        self.assertIsNotNone(id_after_1)
+        self.assertFalse(p_run1.model._qf._destroyed)
+        self.assertTrue(p_run1.is_clone(p_run2))
+        p_run1.model._qf._destroyed = True
         self.assertIsNone(p_run1._engine_identity())
         self.assertIsNone(p_run1._engine_identity())
         self.assertFalse(p_run1.is_clone(p_run2))
@@ -1557,7 +1570,7 @@ class ModelPatcherContract(unittest.TestCase):
             _orig_import_mod = importlib.import_module
 
             def _fake_import_mod(name, pkg=None):
-                mod_name = name.lstrip(".")
+                mod_name = name.rsplit(".", 1)[-1]
                 real_mod = _orig_import_mod(f"{plugin.__name__}.{mod_name}")
                 return types.SimpleNamespace(
                     FAMILY=real_mod.FAMILY,
@@ -1676,7 +1689,7 @@ class ModelPatcherContract(unittest.TestCase):
                 self.assertIsNone(ns["_CANCEL_CB_FN"])
 
             _verify_cancel_drain(qfe._unregister_cancel_cb, qfe.__dict__)
-            eng_tree = ast.parse((Path(__file__).resolve().parents[1] / "qf_engine.py").read_text(encoding="utf-8"))
+            eng_tree = ast.parse(read_logical_source(_MP_PLUGIN_ROOT, "qf_engine.py"))
             unreg_ast = next(
                 n for n in eng_tree.body if isinstance(n, ast.FunctionDef) and n.name == "_unregister_cancel_cb"
             )
@@ -1748,11 +1761,17 @@ class ModelPatcherContract(unittest.TestCase):
                 mut_load = copy.deepcopy(load_ast)
                 mut_load.body = [
                     s for s in mut_load.body
-                    if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Call)
-                            and isinstance(s.value.func, ast.Name) and s.value.func.id == "_sync_host_reserved_vram_env")
+                    if not (
+                        isinstance(s, ast.Expr)
+                        and isinstance(s.value, ast.Call)
+                        and (
+                            (isinstance(s.value.func, ast.Name) and s.value.func.id == "_sync_host_reserved_vram_env")
+                            or (isinstance(s.value.func, ast.Attribute) and s.value.func.attr == "_sync_host_reserved_vram_env")
+                        )
+                    )
                 ]
-                ns_load = dict(qfe.__dict__)
-                ns_load["_LIB"] = object()
+                ns_load = dict(qfe.load_lib.__globals__)
+                ns_load["_rs"] = types.SimpleNamespace(_LIB=object(), _LIB_LOCK=qfe._rs._LIB_LOCK, _ENGINE_DEVICE=None)
                 ast.fix_missing_locations(mut_load)
                 exec(compile(ast.Module(body=[mut_load], type_ignores=[]), "mut_load", "exec"), ns_load)
                 os.environ.pop(qfe._ENV_HOST_RESERVED_VRAM_MB, None)
@@ -1781,8 +1800,14 @@ class ModelPatcherContract(unittest.TestCase):
                 mut_ct = copy.deepcopy(ct_ast)
                 mut_ct.body = [
                     s for s in mut_ct.body
-                    if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Call)
-                            and isinstance(s.value.func, ast.Name) and s.value.func.id == "_sync_host_reserved_vram_env")
+                    if not (
+                        isinstance(s, ast.Expr)
+                        and isinstance(s.value, ast.Call)
+                        and (
+                            (isinstance(s.value.func, ast.Name) and s.value.func.id == "_sync_host_reserved_vram_env")
+                            or (isinstance(s.value.func, ast.Attribute) and s.value.func.attr == "_sync_host_reserved_vram_env")
+                        )
+                    )
                 ]
                 ns_ct = dict(qfe.__dict__)
                 ast.fix_missing_locations(mut_ct)
@@ -1815,7 +1840,7 @@ class ModelPatcherContract(unittest.TestCase):
                 self.assertEqual(seen_env_begin, ["512"])
 
                 # Mutation site 3: drop _sync_host_reserved_vram_env in _open_native_session
-                mp_tree_sync = ast.parse((Path(__file__).resolve().parents[1] / "qf_modelpatcher.py").read_text(encoding="utf-8"))
+                mp_tree_sync = ast.parse(read_logical_source(_MP_PLUGIN_ROOT, "qf_modelpatcher.py"))
                 mixin_sync = next(n for n in mp_tree_sync.body if isinstance(n, ast.ClassDef) and n.name == "QFSessionModelMixin")
                 ons_ast = next(n for n in mixin_sync.body if isinstance(n, ast.FunctionDef) and n.name == "_open_native_session")
                 mut_ons = copy.deepcopy(ons_ast)
@@ -1869,7 +1894,7 @@ class ModelPatcherContract(unittest.TestCase):
                     self.assertFalse(mm.processing_interrupted())
 
             # Mutation arms: strip QF_ERR_CANCELLED branch in BOTH _call_denoise_step & _call_denoise_step_av -> RuntimeError
-            mp_tree = ast.parse((Path(__file__).resolve().parents[1] / "qf_modelpatcher.py").read_text(encoding="utf-8"))
+            mp_tree = ast.parse(read_logical_source(_MP_PLUGIN_ROOT, "qf_modelpatcher.py"))
             mixin_ast = next(n for n in mp_tree.body if isinstance(n, ast.ClassDef) and n.name == "QFSessionModelMixin")
             for step_meth, struct_arg in (
                 ("_call_denoise_step", qfe.QFStepParams()),
@@ -1965,7 +1990,7 @@ class ModelPatcherContract(unittest.TestCase):
             def _av_unpack_and_validate(self, x, c_crossattn, _to):
                 return x, x, c_crossattn, types.SimpleNamespace(nested=False, orig_x=x)
 
-            def _av_prepare_session(self, x_vid, _x_aud, vemb, to, _kw, opening):
+            def _av_prepare_session(self, x_vid, _x_aud, vemb, to, _kw, opening, sig_vals=None):
                 if opening:
                     self._stage_schedule(to, self._TAG)
                     self._open_native_session(
@@ -2192,7 +2217,7 @@ class ModelPatcherContract(unittest.TestCase):
                 self.assertIsNone(wr(), f"{clear_action} leaked reference to sample_sigmas tensor")
 
         # 3. M17 Mutation arm (U38): drop _version from _cached_cpu_schedule cache key -> in-place tensor edit reads stale schedule -> RED
-        mp_tree = ast.parse((Path(__file__).resolve().parents[1] / "qf_modelpatcher.py").read_text(encoding="utf-8"))
+        mp_tree = ast.parse(read_logical_source(_MP_PLUGIN_ROOT, "qf_modelpatcher.py"))
         mixin_ast = next(n for n in mp_tree.body if isinstance(n, ast.ClassDef) and n.name == "QFSessionModelMixin")
         ccs_ast = next(n for n in mixin_ast.body if isinstance(n, ast.FunctionDef) and n.name == "_cached_cpu_schedule")
         mut_ccs = copy.deepcopy(ccs_ast)
@@ -2299,7 +2324,7 @@ class ModelPatcherContract(unittest.TestCase):
             def _av_unpack_and_validate(self, x, c_crossattn, _to):
                 return x, x, c_crossattn, types.SimpleNamespace(nested=False, orig_x=x)
 
-            def _av_prepare_session(self, x_vid, _x_aud, vemb, to, _kw, opening):
+            def _av_prepare_session(self, x_vid, _x_aud, vemb, to, _kw, opening, sig_vals=None):
                 if opening:
                     self._stage_schedule(to, self._TAG)
                     self._open_native_session(
@@ -2728,7 +2753,7 @@ class ModelPatcherContract(unittest.TestCase):
                 self.assertAlmostEqual(lib_bc.steps[1][1], 0.65, places=5)
 
         # 5. M17b AST Mutation arm: disable is_inference() guard in _cached_cpu_schedule -> inference_mode fails RED
-        mp_tree = ast.parse((Path(__file__).resolve().parents[1] / "qf_modelpatcher.py").read_text(encoding="utf-8"))
+        mp_tree = ast.parse(read_logical_source(_MP_PLUGIN_ROOT, "qf_modelpatcher.py"))
         mixin_ast = next(n for n in mp_tree.body if isinstance(n, ast.ClassDef) and n.name == "QFSessionModelMixin")
         ccs_ast = next(n for n in mixin_ast.body if isinstance(n, ast.FunctionDef) and n.name == "_cached_cpu_schedule")
         mut_m17b = copy.deepcopy(ccs_ast)
@@ -2840,7 +2865,12 @@ class ModelPatcherContract(unittest.TestCase):
         # Mutation P06: remove _maybe_soft_empty_torch_cache(device_to) -> cold order assertion MUST fail RED
         pl_src = textwrap.dedent(inspect.getsource(qfm.QFModelPatcher.partially_load))
         self.assertIn("_maybe_soft_empty_torch_cache(device_to)", pl_src)
-        mut_pl = pl_src.replace("_maybe_soft_empty_torch_cache(device_to)", "pass", 1).replace(
+        target_call = (
+            "_cp._maybe_soft_empty_torch_cache(device_to)"
+            if "_cp._maybe_soft_empty_torch_cache(device_to)" in pl_src
+            else "_maybe_soft_empty_torch_cache(device_to)"
+        )
+        mut_pl = pl_src.replace(target_call, "pass", 1).replace(
             "super().partially_load(", "super(_OrigMP, self).partially_load(", 1
         )
         g_pl = dict(qfm.__dict__, _OrigMP=qfm.QFModelPatcher)
@@ -2865,6 +2895,7 @@ class ModelPatcherContract(unittest.TestCase):
         p_qfe = plugin.qfe
         p_qfmp = plugin.qfmp
         p_vae = plugin._h3_vae_mod()
+        p_vae_cache = getattr(p_vae, "_h3a", p_vae)
         p_up = getattr(plugin, "qfh3up", None)
         self.assertIsNotNone(p_vae)
         self.assertIsNotNone(p_up)
@@ -2875,8 +2906,8 @@ class ModelPatcherContract(unittest.TestCase):
         saved_cache = dict(plugin._PIPELINE_CACHE)
         saved_models = {k: list(v) for k, v in plugin._PIPELINE_MODELS.items()}
         saved_sigs = {k: set(v) for k, v in plugin._PIPELINE_SIGS.items()}
-        saved_vae_cache = dict(p_vae._VAE_CACHE)
-        saved_vae_cons = {k: list(v) for k, v in p_vae._VAE_CONSUMERS.items()}
+        saved_vae_cache = dict(p_vae_cache._VAE_CACHE)
+        saved_vae_cons = {k: list(v) for k, v in p_vae_cache._VAE_CONSUMERS.items()}
         saved_free = mm.free_memory
         saved_unload_all = mm.unload_all_models
         saved_soft_empty = mm.soft_empty_cache
@@ -2887,8 +2918,8 @@ class ModelPatcherContract(unittest.TestCase):
             plugin._PIPELINE_CACHE.clear()
             plugin._PIPELINE_MODELS.clear()
             plugin._PIPELINE_SIGS.clear()
-            p_vae._VAE_CACHE.clear()
-            p_vae._VAE_CONSUMERS.clear()
+            p_vae_cache._VAE_CACHE.clear()
+            p_vae_cache._VAE_CONSUMERS.clear()
             plugin._UNLOAD_ALL_TLS.post_unload_all_sweep_pending = False
 
         def _make_dit_lib():
@@ -2988,11 +3019,11 @@ class ModelPatcherContract(unittest.TestCase):
                         self.vae = None
                         vae_events.append("vae_destroy")
 
-            with p_vae._VAE_CACHE_LOCK:
-                real = p_vae._VAE_CACHE.get(ckey)
+            with p_vae_cache._VAE_CACHE_LOCK:
+                real = p_vae_cache._VAE_CACHE.get(ckey)
                 if real is None or real.vae is None:
                     real = _FakeVaeReal()
-                    p_vae._VAE_CACHE[ckey] = real
+                    p_vae_cache._VAE_CACHE[ckey] = real
             lz = p_vae.QFLazyVaeEngine(
                 lib=real.lib, weights_path="/w4_vae.safetensors", device_id=0,
                 create_cfg={}, recipe_key=("vae_w4", ckey),
@@ -3000,7 +3031,7 @@ class ModelPatcherContract(unittest.TestCase):
             lz._real = real
             lz._ckey = ckey
             lz.capacity_bytes = real.capacity_bytes
-            with p_vae._VAE_CACHE_LOCK:
+            with p_vae_cache._VAE_CACHE_LOCK:
                 p_vae._register_vae_consumer_locked(ckey, lz)
             return lz, real
 
@@ -3116,7 +3147,7 @@ class ModelPatcherContract(unittest.TestCase):
             self.assertFalse(vae_b._destroyed)
             self.assertIsNotNone(vae_real.vae)
             # Both A and B still in _VAE_CONSUMERS (keep_requester_if_foreign preserved A!)
-            live_vae_cons = [r() for r in p_vae._VAE_CONSUMERS.get(vae_ckey, ()) if r() is not None]
+            live_vae_cons = [r() for r in p_vae_cache._VAE_CONSUMERS.get(vae_ckey, ()) if r() is not None]
             self.assertIn(vae_a, live_vae_cons)
             self.assertIn(vae_b, live_vae_cons)
             del live_vae_cons
@@ -3130,7 +3161,7 @@ class ModelPatcherContract(unittest.TestCase):
             self.assertEqual(dit_mc.destroys, [0x5001])
             self.assertEqual(plugin._PIPELINE_CACHE, {})
             self.assertEqual(vae_events.count("vae_destroy"), 1)
-            self.assertEqual(p_vae._VAE_CACHE, {})
+            self.assertEqual(p_vae_cache._VAE_CACHE, {})
             self.assertEqual(len(upscaler_clears), 1)  # Hook C NEVER re-clears upscaler!
 
             # ── Arm 3b: Real _peek_engine + ensure_if_cached() MUST bind p2 into _PIPELINE_MODELS[ckey] ──
@@ -3320,6 +3351,7 @@ class ModelPatcherContract(unittest.TestCase):
                     p_g.model._qf.ensure()
                     if guard_kind == "ref_audio_pending":
                         p_g.model._qf._real._reference_audio_pending = True
+                        p_g.model._qf._real.unload_sync = lambda: (_ for _ in ()).throw(RuntimeError("sync busy"))
                     else:
                         dit_g.fail_session_end = True
                         p_g.model._qf._real.current_session = ctypes.c_void_p(0xBEEF)
@@ -3334,6 +3366,21 @@ class ModelPatcherContract(unittest.TestCase):
                     self.assertEqual(len(plugin._PIPELINE_CACHE), 1)
                     if guard_kind == "ref_audio_pending":
                         p_g.model._qf._real._reference_audio_pending = False
+
+            # Positive: ref_audio_pending cleared by successful unload_sync() allows safe full-unload retire
+            _reset_caches()
+            dit_sync = _make_dit_lib()
+            p_sync = _make_real_family_patcher(dit_sync, weights_path="/guard_ref_audio_sync_ok.safetensors")
+            p_sync.model._qf.ensure()
+            p_sync.model._qf._real._reference_audio_pending = True
+            tok_sync = p_qfe._enter_unload_all_models()
+            try:
+                p_sync.detach(unpatch_all=True)
+            finally:
+                p_qfe._exit_unload_all_models(tok_sync)
+            self.assertEqual(len(dit_sync.destroys), 1)
+            self.assertIsNone(p_sync.model._qf._real)
+            self.assertEqual(plugin._PIPELINE_CACHE, {})
 
             # ── P10: All 5 live mutation arms MUST fail RED ──
             hooks_src = textwrap.dedent(inspect.getsource(plugin._install_vram_lifecycle_hooks))
@@ -3445,6 +3492,7 @@ class ModelPatcherContract(unittest.TestCase):
             p_m5.model._qf.ensure()
             real_m5 = p_m5.model._qf._real
             real_m5._reference_audio_pending = True
+            real_m5.unload_sync = lambda: (_ for _ in ()).throw(RuntimeError("sync busy"))
             tok5 = p_qfe._enter_unload_all_models()
             try:
                 ns_m5["detach"](p_m5, unpatch_all=True)
@@ -3470,10 +3518,10 @@ class ModelPatcherContract(unittest.TestCase):
             plugin._PIPELINE_MODELS.update(saved_models)
             plugin._PIPELINE_SIGS.clear()
             plugin._PIPELINE_SIGS.update(saved_sigs)
-            p_vae._VAE_CACHE.clear()
-            p_vae._VAE_CACHE.update(saved_vae_cache)
-            p_vae._VAE_CONSUMERS.clear()
-            p_vae._VAE_CONSUMERS.update(saved_vae_cons)
+            p_vae_cache._VAE_CACHE.clear()
+            p_vae_cache._VAE_CACHE.update(saved_vae_cache)
+            p_vae_cache._VAE_CONSUMERS.clear()
+            p_vae_cache._VAE_CONSUMERS.update(saved_vae_cons)
 
     def test_c01_all_10_image_patchers_emit_step_and_block_cache_thresh_and_m9a(self):
         import importlib
@@ -3622,7 +3670,10 @@ class ModelPatcherContract(unittest.TestCase):
                 "_qf_refine_step_pct": None,
                 "_qf_refine_step_anchor": None,
                 "set_refine_options": qfm.QFSessionModelMixin.set_refine_options,
+                "_has_engine_default_refine": qfm.QFSessionModelMixin._has_engine_default_refine,
                 "_effective_refine_opts": qfm.QFSessionModelMixin._effective_refine_opts,
+                "_clear_pending_cfg_state": qfm.QFSessionModelMixin._clear_pending_cfg_state,
+                "_recover_after_error": qfm.QFSessionModelMixin._recover_after_error,
                 "_open_native_session": qfm.QFSessionModelMixin._open_native_session,
             },
         )
@@ -3638,18 +3689,86 @@ class ModelPatcherContract(unittest.TestCase):
         self.assertEqual(seen_opts[-1]["refine_step_pct"], 25.0)
         self.assertEqual(seen_opts[-1]["refine_algo"], "int8convrot")
         self.assertEqual(seen_opts[-1]["refine_step_anchor"], "first")
-        # Raw refine_steps is rejected by C++ SESSION_OPTIONS_ALLOWLIST (must always be converted to refine_step_pct)
-        with self.assertRaises(ValueError):
+        # Engine >=0.0.30 accepts native integer refine_steps (0..64) and rejects co-emitting refine_steps + refine_step_pct
+        with mock.patch.object(lib, "qf_version", return_value=b"0.0.30", create=True):
             m._open_native_session("TEST", (1, 8, 16), qfe.QF_BF16, 64, 64, {"refine_steps": 1})
-        # Configured _qf_refine_steps auto-converts via _num_steps during _open_native_session
-        m._num_steps = 6
-        m.set_refine_options(refine_steps=2, refine_step_anchor="last")
-        m._open_native_session("TEST", (1, 8, 16), qfe.QF_BF16, 64, 64, {})
-        self.assertNotIn("refine_steps", seen_opts[-1])
-        self.assertAlmostEqual(seen_opts[-1]["refine_step_pct"], qfe.refine_steps_to_pct(2, 6), places=12)
-        self.assertEqual(qfe.compute_refine_step_count(seen_opts[-1]["refine_step_pct"], 6), 2)
-        self.assertEqual(seen_opts[-1]["refine_algo"], "int8convrot")
-        self.assertEqual(seen_opts[-1]["refine_step_anchor"], "last")
+            self.assertEqual(seen_opts[-1]["refine_steps"], 1)
+            self.assertNotIn("refine_step_pct", seen_opts[-1])
+            with self.assertRaises(ValueError):
+                m._open_native_session("TEST", (1, 8, 16), qfe.QF_BF16, 64, 64, {"refine_steps": 1, "refine_step_pct": 25.0})
+            # Configured _qf_refine_steps emits single-key native refine_steps on >=0.0.30
+            m._num_steps = 6
+            m.set_refine_options(refine_steps=2, refine_step_anchor="last")
+            m._open_native_session("TEST", (1, 8, 16), qfe.QF_BF16, 64, 64, {})
+            self.assertEqual(seen_opts[-1]["refine_steps"], 2)
+            self.assertNotIn("refine_step_pct", seen_opts[-1])
+            self.assertNotIn("refine_algo", seen_opts[-1])
+            self.assertEqual(seen_opts[-1]["refine_step_anchor"], "last")
+        # Legacy 0.0.29 fallback translates _qf_refine_steps to refine_step_pct
+        with mock.patch.object(lib, "qf_version", return_value=b"0.0.29", create=True):
+            m._num_steps = 6
+            m.set_refine_options(refine_steps=2, refine_step_anchor="last")
+            m._open_native_session("TEST", (1, 8, 16), qfe.QF_BF16, 64, 64, {})
+            self.assertNotIn("refine_steps", seen_opts[-1])
+            self.assertAlmostEqual(seen_opts[-1]["refine_step_pct"], qfe.refine_steps_to_pct(2, 6), places=12)
+            self.assertEqual(qfe.compute_refine_step_count(seen_opts[-1]["refine_step_pct"], 6), 2)
+            self.assertNotIn("refine_algo", seen_opts[-1])
+            self.assertEqual(seen_opts[-1]["refine_step_anchor"], "last")
+        # 'ends' anchor passes through on >=0.0.30 without injecting refine_algo and fails closed on 0.0.29
+        with mock.patch.object(lib, "qf_version", return_value=b"0.0.30", create=True):
+            m.set_refine_options(refine_steps=2, refine_step_anchor="ends")
+            m._open_native_session("TEST", (1, 8, 16), qfe.QF_BF16, 64, 64, {})
+        self.assertNotIn("refine_algo", seen_opts[-1])
+        self.assertEqual(seen_opts[-1]["refine_step_anchor"], "ends")
+        m._qf = qfe.QFEngineHandle(
+            types.SimpleNamespace(qf_version=lambda: b"0.0.29"), ctypes.c_void_p(XFM_PTR)
+        )
+        with self.assertRaisesRegex(RuntimeError, r"0\.0\.30"):
+            m._effective_refine_opts(total_steps=6)
+        # Engine 0.0.27 with explicit 'ends' also fails closed citing >= 0.0.30 (highest version gate first)
+        m._qf = qfe.QFEngineHandle(
+            types.SimpleNamespace(qf_version=lambda: b"0.0.27"), ctypes.c_void_p(XFM_PTR)
+        )
+        with self.assertRaisesRegex(RuntimeError, r"0\.0\.30"):
+            m._effective_refine_opts(total_steps=6)
+        # Safe suppression: eff_steps == 0 + anchor='ends' on 0.0.29 does NOT trip v030 gate
+        m._qf = qfe.QFEngineHandle(
+            types.SimpleNamespace(qf_version=lambda: b"0.0.29"), ctypes.c_void_p(XFM_PTR)
+        )
+        m.set_refine_options(refine_steps=0, refine_step_anchor="ends")
+        self.assertEqual(m._effective_refine_opts(total_steps=6), {})
+        with mock.patch.object(type(m), "_ENGINE_HAS_DEFAULT_REFINE", True, create=True):
+            self.assertEqual(m._effective_refine_opts(total_steps=6), {"refine_step_pct": 0.0})
+        # explicit_steps is None path (pct+ends and anchor-only ends): positive 0.0.30, negative 0.0.29/0.0.27, safe pct=0.0, and mutation
+        for pct_case in (25.0, None):
+            m.set_refine_options(refine_steps=None, refine_step_pct=pct_case, refine_step_anchor="ends")
+            m._qf = qfe.QFEngineHandle(
+                types.SimpleNamespace(qf_version=lambda: b"0.0.30"), ctypes.c_void_p(XFM_PTR)
+            )
+            eff_none = m._effective_refine_opts(total_steps=6)
+            self.assertEqual(eff_none.get("refine_step_anchor"), "ends")
+            self.assertNotIn("refine_algo", eff_none)
+            if pct_case is not None:
+                self.assertEqual(eff_none.get("refine_step_pct"), pct_case)
+            for old_ver in (b"0.0.29", b"0.0.27"):
+                m._qf = qfe.QFEngineHandle(
+                    types.SimpleNamespace(qf_version=lambda v=old_ver: v), ctypes.c_void_p(XFM_PTR)
+                )
+                with self.assertRaisesRegex(RuntimeError, r"0\.0\.30"):
+                    m._effective_refine_opts(total_steps=6)
+        # pct=0.0 + anchor='ends' on 0.0.29 safely suppresses without tripping v030 gate
+        m.set_refine_options(refine_steps=None, refine_step_pct=0.0, refine_step_anchor="ends")
+        m._qf = qfe.QFEngineHandle(
+            types.SimpleNamespace(qf_version=lambda: b"0.0.29"), ctypes.c_void_p(XFM_PTR)
+        )
+        self.assertEqual(m._effective_refine_opts(total_steps=6), {})
+        # Mutation: disabling assert_engine_supports_v030 on explicit_steps=None path breaks 0.0.29 fail-closed assertion
+        m.set_refine_options(refine_steps=None, refine_step_pct=25.0, refine_step_anchor="ends")
+        with mock.patch.object(qfe, "assert_engine_supports_v030", lambda *_a, **_kw: None):
+            with self.assertRaises(AssertionError):
+                with self.assertRaisesRegex(RuntimeError, r"0\.0\.30"):
+                    m._effective_refine_opts(total_steps=6)
+        m._qf = qfe.QFEngineHandle(lib, ctypes.c_void_p(XFM_PTR))
         m.set_refine_options(refine_steps=None, refine_step_pct=None, refine_step_anchor=None)
         with self.assertRaises(ValueError):
             m._open_native_session("TEST", (1, 8, 16), qfe.QF_BF16, 64, 64, {"refine_algo": "2XQ4"})

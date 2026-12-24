@@ -14,14 +14,26 @@ import tempfile
 import threading
 import unittest
 import weakref
+import sys
 from pathlib import Path
 from types import SimpleNamespace as NS
 
 Q = Path(__file__).resolve().parents[1]
+_TESTS_DIR = Path(__file__).resolve().parent
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+from _source_map import read_logical_source as _read_logical_source  # noqa: E402
+
+
+def _read_src(path):
+    p = Path(path)
+    if p.parent == Q:
+        return _read_logical_source(Q, p.name)
+    return p.read_text(encoding="utf-8")
 
 
 def function(path, name):
-    return next(n for n in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+    return next(n for n in ast.walk(ast.parse(_read_src(path)))
                 if isinstance(n, ast.FunctionDef) and n.name == name)
 
 
@@ -109,12 +121,16 @@ def make_actual_fixture(testcase):
     class ActualLazy:
         pass
 
-    cls_node = next(n for n in ast.walk(ast.parse((Q / "qf_modelpatcher.py").read_text(encoding="utf-8")))
+    cls_node = next(n for n in ast.walk(ast.parse(_read_src(Q / "qf_modelpatcher.py")))
                     if isinstance(n, ast.ClassDef) and n.name == "QFLazyEngine")
     for name in ("__init__", "_adopt_real", "_drop_dead_real", "ensure", "_apply_runtime_lora", "lora_set", "_lora_sig"):
         method = next(c for c in cls_node.body if isinstance(c, ast.FunctionDef) and c.name == name)
         env = dict(qfe=qfe, _engine_cache_acquisition=acquiring, json=json,
-                   _LORA_DRAIN_RETRY_S=0.0, warn_lora_not_loaded=lambda: None)
+                   _LIVE_LAZY_ENGINES=weakref.WeakSet(),
+                   _LIVE_LAZY_ENGINES_LOCK=threading.RLock(),
+                   _LORA_DRAIN_RETRY_S=0.0, warn_lora_not_loaded=lambda: None,
+                   _cp=NS(_LORA_DRAIN_RETRY_S=0.0, _QF_ENGINE_CACHE_ACQUISITION=acquiring,
+                          _engine_cache_acquisition=acquiring, qfe=qfe))
         install([method], env)
         setattr(ActualLazy, name, env[name])
     ActualLazy._apply_runtime_api_key = lambda self: False
@@ -128,15 +144,29 @@ class UnifiedLoRATests(unittest.TestCase):
         self.path.write_bytes(b"original lora bytes")
         self.captured = []
         self.env = dict(
-            weakref=weakref, QFLazyEngine=Lazy, QFModelPatcher=Patcher,
+            os=os, weakref=weakref, QFLazyEngine=Lazy, QFModelPatcher=Patcher,
             QF_LORA_STACK_ATTR="_stack", QF_LORA_REBUILD_ATTR="_rebuild",
             LOADER_SIG=NS(get=lambda: "sig"), LOADER_API_KEY=NS(get=lambda: None),
             current_torch_device=lambda: ("cpu", 0), ensure_model_config_attrs=lambda m: None,
             comfy=NS(model_management=NS(unet_offload_device=lambda: "cpu")),
-            qfe=NS(info=lambda *a, **k: None),
+            qfe=NS(info=lambda *a, **k: None, normalize_weight_bit_mode=lambda v=None: "auto"),
+        )
+        self.env["_cp"] = NS(
+            QF_LORA_STACK_ATTR="_stack",
+            QF_LORA_REBUILD_ATTR="_rebuild",
+            LOADER_SIG=self.env["LOADER_SIG"],
+            LOADER_API_KEY=self.env["LOADER_API_KEY"],
+            LOADER_PARALLEL_CONFIG=NS(get=lambda: None),
+            current_torch_device=self.env["current_torch_device"],
+            ensure_model_config_attrs=self.env["ensure_model_config_attrs"],
+            _resolve_parallel_for_build=lambda p, c: (None, c),
+            comfy=self.env["comfy"],
+            qfe=self.env["qfe"],
         )
         install([function(Q / "qf_modelpatcher.py", n) for n in ("make_engine_factory", "tag_lora_rebuild", "family_build")],
                 self.env)
+        self.env["_cp"].make_engine_factory = self.env["make_engine_factory"]
+        self.env["_cp"].tag_lora_rebuild = self.env["tag_lora_rebuild"]
         self.deps = {
             "get_engine": lambda *a, **k: self.captured.append((a, k)) or (NS(), "key"),
             "bind_pipeline_model": lambda *a: None,
@@ -153,13 +183,18 @@ class UnifiedLoRATests(unittest.TestCase):
             lambda c: NS(), {}, lambda c, e, d: Model(e), "label")
 
     def test_no_load_time_widget_and_unified_in_place_apply(self):
-        src = ast.parse((Q / "__init__.py").read_text(encoding="utf-8"))
+        src = ast.parse(_read_src(Q / "__init__.py"))
         cls = next(n for n in ast.walk(src) if isinstance(n, ast.ClassDef) and n.name == "QuantFuncNativeLoRA")
         env = {
             "qfmp": NS(rebuild_of=lambda p: p.model._rebuild, lora_stack_of=lambda p: list(p.model._stack)),
             "_resolve_lora": lambda n: str(self.path),
             "_lora_choices": lambda: ["adapter"],
         }
+        env["_util"] = NS(
+            qfmp=env["qfmp"],
+            _resolve_lora=env["_resolve_lora"],
+            _lora_choices=env["_lora_choices"],
+        )
         install([cls], env)
         Node = env["QuantFuncNativeLoRA"]
         spec = Node.INPUT_TYPES()
@@ -214,7 +249,7 @@ class UnifiedLoRATests(unittest.TestCase):
     def test_trunk_mismatch_and_malformed_header_guard(self):
         import struct
 
-        init_src = (Q / "__init__.py").read_text(encoding="utf-8")
+        init_src = _read_src(Q / "__init__.py")
         tree = ast.parse(init_src)
         max_assign = next(
             n for n in tree.body
@@ -243,6 +278,14 @@ class UnifiedLoRATests(unittest.TestCase):
             "_resolve_lora": lambda n: str(self.path),
             "_lora_choices": lambda: ["adapter"],
         }
+        env["_util"] = NS(
+            _log=env["_log"],
+            qfmp=env["qfmp"],
+            _resolve_lora=env["_resolve_lora"],
+            _lora_choices=env["_lora_choices"],
+        )
+        env["_lp"] = NS(_MAX_LORA_HEADER_BYTES=const_env["_MAX_LORA_HEADER_BYTES"])
+        env["_qf_fac_n"] = NS(PLUGIN_ROOT=str(Q), root_package=lambda _p: "")
         install([cls], env)
         Node = env["QuantFuncNativeLoRA"]
 
@@ -473,6 +516,7 @@ class UnifiedLoRATests(unittest.TestCase):
             )
 
         env["_resolve_lora"] = lambda _n: str(p_ref)
+        env["_util"]._resolve_lora = env["_resolve_lora"]
         _run_apply_oracle(Node)
 
         # Mutation F4c: drop self._preflight_lora_compatibility(path, model) from apply() -> oracle MUST fail!

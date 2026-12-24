@@ -93,6 +93,10 @@ import os
 from pathlib import Path
 import shutil
 import struct
+try:
+    import torch as _preload_torch  # noqa: F401  # keep C extension pinned across mock.patch.dict(sys.modules)
+except ImportError:
+    pass
 import subprocess
 import sys
 import tempfile
@@ -101,6 +105,13 @@ import unittest
 from unittest import mock
 
 PLUGIN = Path(__file__).resolve().parents[1]
+_TESTS_DIR = Path(__file__).resolve().parent
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+if str(PLUGIN) not in sys.path:
+    sys.path.insert(0, str(PLUGIN))
+from _source_map import LEGACY_TO_SUBMODULES, read_logical_source  # noqa: E402
+
 _spec = importlib.util.spec_from_file_location("qf_api_key_under_test", PLUGIN / "qf_api_key.py")
 ak = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ak)
@@ -212,6 +223,10 @@ def _load_plugin_mod(mod_name, rel_path):
     p = str(PLUGIN)
     if p not in sys.path:
         sys.path.insert(0, p)
+    if mod_name in sys.modules:
+        return sys.modules[mod_name]
+    if rel_path == f"{mod_name}.py":
+        return __import__(mod_name)
     spec = importlib.util.spec_from_file_location(mod_name, PLUGIN / rel_path)
     mod = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = mod
@@ -252,26 +267,42 @@ def _load_modelpatcher_mod(mod_name, qfe_mod, *, mutator=None):
         comfy_pkg.__path__ = []
         comfy_mp = types.ModuleType("comfy.model_patcher")
         comfy_mp.ModelPatcher = type("ModelPatcher", (), {})
+        comfy_conds = types.ModuleType("comfy.conds")
+        comfy_mb = types.ModuleType("comfy.model_base")
+        comfy_mm = types.ModuleType("comfy.model_management")
+        comfy_nt = types.ModuleType("comfy.nested_tensor")
+        comfy_pe = types.ModuleType("comfy.patcher_extension")
+        comfy_pkg.conds = comfy_conds
+        comfy_pkg.model_base = comfy_mb
+        comfy_pkg.model_management = comfy_mm
+        comfy_pkg.model_patcher = comfy_mp
+        comfy_pkg.nested_tensor = comfy_nt
+        comfy_pkg.patcher_extension = comfy_pe
         stub_mods.update({
             "comfy": comfy_pkg,
-            "comfy.conds": types.ModuleType("comfy.conds"),
-            "comfy.model_base": types.ModuleType("comfy.model_base"),
-            "comfy.model_management": types.ModuleType("comfy.model_management"),
+            "comfy.conds": comfy_conds,
+            "comfy.model_base": comfy_mb,
+            "comfy.model_management": comfy_mm,
             "comfy.model_patcher": comfy_mp,
-            "comfy.nested_tensor": types.ModuleType("comfy.nested_tensor"),
-            "comfy.patcher_extension": types.ModuleType("comfy.patcher_extension"),
+            "comfy.nested_tensor": comfy_nt,
+            "comfy.patcher_extension": comfy_pe,
         })
 
-    src = (PLUGIN / "qf_modelpatcher.py").read_text(encoding="utf-8")
+    sm_path = PLUGIN / "qf_internal" / "model_patchers" / "session_mixin.py"
+    src = sm_path.read_text(encoding="utf-8")
     if mutator is not None:
         src = mutator(src)
-    full_name = f"{pkg_name}.{mod_name}"
+    full_name = f"qf_internal.model_patchers.{mod_name}"
     mod = types.ModuleType(full_name)
-    mod.__file__ = str(PLUGIN / "qf_modelpatcher.py")
-    mod.__package__ = pkg_name
+    mod.__file__ = str(sm_path)
+    mod.__package__ = "qf_internal.model_patchers"
     with mock.patch.dict(sys.modules, stub_mods):
         sys.modules[full_name] = mod
-        exec(compile(src, str(PLUGIN / "qf_modelpatcher.py"), "exec"), mod.__dict__)
+        try:
+            exec(compile(src, str(sm_path), "exec"), mod.__dict__)
+        finally:
+            sys.modules.pop(full_name, None)
+    mod._CtxKeyAssigner = mod._cp._CtxKeyAssigner
     return mod
 
 
@@ -1429,7 +1460,14 @@ class AuthGuidancePython(unittest.TestCase):
                         self.assertNotIn(KEY, emitted[0][1]["message"])
                         self.assertEqual(mp_lib_log, [mp_op, "last_error"], mp_op)
                         if mp_op != "begin":
-                            self.assertEqual(mp_sess_events, ["end", "clr"], mp_op)
+                            # _recover_after_error() closes the session first, then calls both
+                            # _release_scratch_buffers() and _reset_run_cond_state(), each invoking
+                            # the idempotent _clear_schedule_cache().
+                            self.assertEqual(mp_sess_events[:2], ["end", "clr"], (mp_op, mp_sess_events))
+                            self.assertTrue(
+                                all(ev == "clr" for ev in mp_sess_events[1:]),
+                                (mp_op, mp_sess_events),
+                            )
 
                     # Negative: non-auth C-API failures keep plain RuntimeError without emitting auth_guidance
                     for mp_op, mp_fn in (
@@ -1853,7 +1891,7 @@ if _COMFY and (Path(_COMFY) / "comfy/model_management.py").is_file():
     def clean_env(**values):
         """os.environ without the plugin's auth variables, plus `values`."""
         env = {k: v for k, v in os.environ.items()
-               if k not in ("QUANTFUNC_API_KEY", "QF_API_KEY", "QF_SERVER_URL", qfe._ENV_KEYFILE_OVERRIDE)}
+               if k not in ("QUANTFUNC_API_KEY", "QF_API_KEY", "QF_SERVER_URL", qfe._ENV_CONFIG_PATH, qfe._ENV_KEYFILE_OVERRIDE)}
         env.update(values)
         return mock.patch.dict(os.environ, env, clear=True)
 
@@ -2008,7 +2046,11 @@ if _COMFY and (Path(_COMFY) / "comfy/model_management.py").is_file():
                 raise _StopLoad()
 
             if name == "QuantFuncPSSRLoader":
-                pssr_mod = sys.modules[plugin.__name__ + ".qf_pssr"]
+                pssr_mod = (
+                    sys.modules.get(plugin.__name__ + ".qf_internal.vsr.pssr")
+                    or sys.modules.get("qf_internal.vsr.pssr")
+                    or sys.modules[plugin.__name__ + ".qf_pssr"]
+                )
                 with mock.patch.object(pssr_mod, "_resolve_model_file", side_effect=_capture_pssr):
                     try:
                         cls().load("base.safetensors", "none", "vae.safetensors", api_key=api_key)
@@ -2016,7 +2058,11 @@ if _COMFY and (Path(_COMFY) / "comfy/model_management.py").is_file():
                         return seen, None
                     except RuntimeError as exc:
                         return seen, exc
-            vsr_common = sys.modules[plugin.__name__ + ".qf_vsr_common"]
+            vsr_common = (
+                sys.modules.get(plugin.__name__ + ".qf_internal.vsr.ckpt_convert")
+                or sys.modules.get("qf_internal.vsr.ckpt_convert")
+                or sys.modules[plugin.__name__ + ".qf_vsr_common"]
+            )
             kwargs_by_loader = {
                 "QuantFuncSeedVR2Loader": {"dit_name": "seedvr2_ema_3b.safetensors", "vae_name": "vae.safetensors"},
                 "QuantFuncRelayVSRLoader": {"dit_name": "relayvsr_x4.safetensors", "vae_name": "vae.safetensors"},
@@ -2281,9 +2327,13 @@ if _COMFY and (Path(_COMFY) / "comfy/model_management.py").is_file():
                 self.assertEqual(json.loads(resp.text).get("device_id"), g1_uuid)
 
         def test_startup_init_wires_announce_device_id(self):
-            init_src = (PLUGIN / "__init__.py").read_text(encoding="utf-8")
+            init_src = read_logical_source(PLUGIN, "__init__.py")
             self.assertIn("qfe.announce_device_id()", init_src)
-            self.assertIn('device_id_getter=getattr(qfe, "probe_machine_gpu_uuid", None)', init_src)
+            self.assertTrue(
+                'device_id_getter=getattr(qfe, "probe_machine_gpu_uuid", None)' in init_src
+                or 'device_id_getter=getattr(_util.qfe, "probe_machine_gpu_uuid", None)' in init_src,
+                "Expected startup init to wire device_id_getter=getattr([_util.]qfe, 'probe_machine_gpu_uuid', None)",
+            )
 else:
     print("[SKIP] api_key_test part B (plugin wiring): set COMFY_ROOT to a ComfyUI checkout")
 
@@ -3487,10 +3537,11 @@ class AuthGuidanceJs(unittest.TestCase):
         self.assertEqual(self.out["zhTitles"]["TRIAL_EXPIRED_SUBSCRIBE_REQUIRED"], "QuantFunc 7 \u5929\u514d\u8d39\u8bd5\u7528\u5df2\u7ed3\u675f")
 
     def test_c06_server_console_warning_is_emitted_and_redacted(self):
+        ak_mod = globals().get("pak", ak)
         records = []
         handler = logging.Handler(logging.WARNING)
         handler.emit = lambda rec: records.append(rec.getMessage())
-        logger = pak._get_logger()
+        logger = ak_mod._get_logger()
         self.assertTrue(
             any(type(f).__name__ == "_ConsoleSafe" for f in logger.filters),
             "qf_api_key logger must carry _ConsoleSafe filter",
@@ -3502,7 +3553,7 @@ class AuthGuidanceJs(unittest.TestCase):
         logger.propagate = False
         try:
             dev_id = "3a0e1295-7e34-5cb3-b44a-2f1e391e5be1"
-            msg = pak.format_license_auth_error(
+            msg = ak_mod.format_license_auth_error(
                 f"[QF_GUIDANCE:TRIAL_EXPIRED_SUBSCRIBE_REQUIRED] trial ended for {KEY} "
                 "(pricing: https://www.quantfunc.com/#pricing | account: https://www.quantfunc.com/account)",
                 emit_event=False,
@@ -3588,17 +3639,39 @@ class ClientAuthMutations(unittest.TestCase):
 
     @staticmethod
     def _exec_mutated(rel_path, mutator, mod_name):
-        src = (PLUGIN / rel_path).read_text(encoding="utf-8")
-        mut_src = mutator(src)
+        candidates = [rel_path] + list(LEGACY_TO_SUBMODULES.get(rel_path, ()))
+        chosen_rel = None
+        mut_src = None
+        last_exc = None
+        for cand in candidates:
+            p = PLUGIN / cand
+            if not p.is_file():
+                continue
+            src = p.read_text(encoding="utf-8")
+            try:
+                out = mutator(src)
+            except AssertionError as exc:
+                last_exc = exc
+                continue
+            if out != src:
+                chosen_rel = cand
+                mut_src = out
+                break
+        if chosen_rel is None or mut_src is None:
+            if last_exc is not None:
+                raise last_exc
+            raise AssertionError(f"mutator made no change across {candidates}")
+        parts = Path(chosen_rel).with_suffix("").parts
+        pkg_name = ".".join(parts[:-1]) if len(parts) > 1 else ""
         mod = types.ModuleType(mod_name)
-        mod.__file__ = str(PLUGIN / rel_path)
-        mod.__package__ = ""
+        mod.__file__ = str(PLUGIN / chosen_rel)
+        mod.__package__ = pkg_name
         if str(PLUGIN) not in sys.path:
             sys.path.insert(0, str(PLUGIN))
         sys.modules[mod_name] = mod
         try:
             with mock.patch("atexit.register", lambda *_a, **_kw: None):
-                exec(compile(mut_src, str(PLUGIN / rel_path), "exec"), mod.__dict__)
+                exec(compile(mut_src, str(PLUGIN / chosen_rel), "exec"), mod.__dict__)
             return mod
         except BaseException:
             sys.modules.pop(mod_name, None)
@@ -3644,9 +3717,14 @@ class ClientAuthMutations(unittest.TestCase):
                     get_full_path_or_raise=lambda _f, _n: st_path,
                     get_folder_paths=lambda _f: [tmp],
                 )
+                emitted_mc1 = []
+                fake_ps_mc1 = types.SimpleNamespace(
+                    instance=types.SimpleNamespace(send_sync=lambda ev, data: emitted_mc1.append((ev, data)))
+                )
                 with (
+                    mock.patch.dict(sys.modules, {"server": types.SimpleNamespace(PromptServer=fake_ps_mc1)}),
                     mock.patch.object(
-                        mut_fc_mod,
+                        mut_fc_mod._pc,
                         "inspect_clip_checkpoint",
                         return_value={
                             "real_path": st_path,
@@ -3658,15 +3736,16 @@ class ClientAuthMutations(unittest.TestCase):
                     ),
                     mock.patch.object(mut_fc_mod._qfe, "has_native_clip_api", return_value=True),
                     mock.patch.object(
-                        mut_fc_mod,
+                        mut_fc_mod._ca,
                         "_fallback_stock_clip",
                         side_effect=AssertionError("M-C1 caught: fallback stock CLIP reached"),
                     ),
                 ):
-                    with self.assertRaisesRegex(AssertionError, "M-C1 caught"):
+                    with self.assertRaisesRegex(RuntimeError, r"qf_clip_probe rejected checkpoint \(status=7\)"):
                         mut_fc_mod.QuantFuncFastCLIP().load_clip(
                             "clip.safetensors", type="sd3", _folder_paths=fp_clip, _lib=_ClipAuthLib()
                         )
+                self.assertEqual(emitted_mc1, [])
             finally:
                 sys.modules.pop("qf_fast_clip_mut_mc1", None)
 
@@ -3724,12 +3803,12 @@ class ClientAuthMutations(unittest.TestCase):
         def mut_eng_vae_sync(src):
             anchor = "    @classmethod\n    def create(\n"
             self.assertIn(anchor, src)
-            target = "        _sync_native_auth_config(lib, api_key_override=api_key_override, cache_dir=ov_cache, device_id=max(0, int(device_id)))"
+            target = "        _au._sync_native_auth_config(lib, api_key_override=api_key_override, cache_dir=ov_cache, device_id=max(0, int(device_id)))"
             self.assertIn(target, src)
             return src.replace(target, "        pass", 1)
 
         def mut_vsr_plan_drop_key(src):
-            target = "        _qfe._sync_native_auth_config(lib, api_key_override=_resolve_explicit_api_key(api_key_override))  # noqa: SLF001"
+            target = "        _qfe._sync_native_auth_config(lib, api_key_override=_vabi._resolve_explicit_api_key(api_key_override))  # noqa: SLF001"
             self.assertIn(target, src)
             return src.replace(target, "        _qfe._sync_native_auth_config(lib)  # noqa: SLF001", 1)
 
@@ -3901,6 +3980,8 @@ class ClientAuthMutations(unittest.TestCase):
                 # 2. plan_vsr_tiles dropping api_key_override drops SecretTokenHolder(KEY) under S2 empty config.json
                 mut_vsr = self._exec_mutated("qf_vsr_common.py", mut_vsr_plan_drop_key, "qf_vsr_common_mut_mc2")
                 try:
+                    import qf_internal.vsr.execute_step as _vsr_exec_step  # noqa: PLC0415
+
                     class _StubRgb2:
                         shape = (1, 64, 64, 3)
                         device = types.SimpleNamespace(type="cpu", index=None)
@@ -3912,21 +3993,22 @@ class ClientAuthMutations(unittest.TestCase):
                             return self
 
                     lb2 = _RecLib()
-                    mut_vsr.run_tiled_upscale(
-                        _StubRgb2(),
-                        128,
-                        128,
-                        scale_factor=2,
-                        align_multiple=16,
-                        tile_size=0,
-                        tile_overlap=0,
-                        vram_budget_bytes=0,
-                        bytes_per_out_px=12,
-                        tile_fn=lambda tile_in, _oh, _ow, _r: tile_in,
-                        lib=lb2,
-                        torch_mod=types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=lambda: False)),
-                        pipe_bundle={"_api_key_holder": mut_vsr.SecretTokenHolder(KEY)},
-                    )
+                    with mock.patch.object(_vsr_exec_step._vtp, "plan_vsr_tiles", mut_vsr.plan_vsr_tiles):
+                        qf_vsr.run_tiled_upscale(
+                            _StubRgb2(),
+                            128,
+                            128,
+                            scale_factor=2,
+                            align_multiple=16,
+                            tile_size=0,
+                            tile_overlap=0,
+                            vram_budget_bytes=0,
+                            bytes_per_out_px=12,
+                            tile_fn=lambda tile_in, _oh, _ow, _r: tile_in,
+                            lib=lb2,
+                            torch_mod=types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=lambda: False)),
+                            pipe_bundle={"_api_key_holder": qf_vsr.SecretTokenHolder(KEY)},
+                        )
                     self.assertEqual(lb2.calls[0], ("auth", ""), "M-C2 caught: explicit pipe key dropped")
                 finally:
                     sys.modules.pop("qf_vsr_common_mut_mc2", None)
@@ -3934,9 +4016,14 @@ class ClientAuthMutations(unittest.TestCase):
                 # 3. Mutated VAE_CREATE_CONFIG_ALLOWLIST breaks 17-key freeze invariant & allows cache_dir
                 mut_allow = self._exec_mutated("qf_vsr_common.py", mut_vsr_allowlist, "qf_vsr_common_mut_allow")
                 try:
+                    import qf_internal.vsr.execute_step as _vsr_exec_step3  # noqa: PLC0415
+
                     self.assertNotEqual(len(mut_allow.VAE_CREATE_CONFIG_ALLOWLIST), 17)
                     self.assertIn("cache_dir", mut_allow.VAE_CREATE_CONFIG_ALLOWLIST)
-                    allowed_bad = mut_allow.validate_vae_create_config({"cache_dir": "/tmp/x", "offload_mode": "auto"})
+                    with mock.patch.object(
+                        _vsr_exec_step3._vabi, "VAE_CREATE_CONFIG_ALLOWLIST", mut_allow.VAE_CREATE_CONFIG_ALLOWLIST
+                    ):
+                        allowed_bad = qf_vsr.validate_vae_create_config({"cache_dir": "/tmp/x", "offload_mode": "auto"})
                     self.assertEqual(allowed_bad["cache_dir"], "/tmp/x")
                 finally:
                     sys.modules.pop("qf_vsr_common_mut_allow", None)
@@ -4109,7 +4196,7 @@ class ClientAuthMutations(unittest.TestCase):
                     (PLUGIN / "web" / "quantfunc_api_key.js").read_text(encoding="utf-8"),
                     encoding="utf-8",
                 )
-                eng_src = (PLUGIN / "qf_engine.py").read_text(encoding="utf-8")
+                eng_src = (PLUGIN / "qf_internal" / "runtime_policy" / "auth_ui.py").read_text(encoding="utf-8")
                 eng_anchor = 'f"https://www.quantfunc.com/account ({detail})."'
                 self.assertIn(eng_anchor, eng_src)
                 (root / "qf_engine.py").write_text(
@@ -4211,12 +4298,12 @@ class ClientAuthMutations(unittest.TestCase):
         # 1. Dropping QF_ERR_AUTH branch in qf_engine._raise_vae_error prevents _AuthRuntimeError
         vae_auth_anchor = (
             'def _raise_vae_error(lib, fn_name, st, *, oom_prefix="QuantFunc native VAE", oom_include_fn=False):\n'
-            "    detail = last_err(lib)\n"
-            "    if st == QF_ERR_AUTH:"
+            "    detail = _cb.last_err(lib)\n"
+            "    if st == _cs.QF_ERR_AUTH:"
         )
         vae_auth_mut = (
             'def _raise_vae_error(lib, fn_name, st, *, oom_prefix="QuantFunc native VAE", oom_include_fn=False):\n'
-            "    detail = last_err(lib)\n"
+            "    detail = _cb.last_err(lib)\n"
             "    if False:"
         )
         mut_vae_mod = self._exec_mutated(
@@ -4239,7 +4326,7 @@ class ClientAuthMutations(unittest.TestCase):
             try:
                 try:
                     vh.decode(qfc.QFVaeDecodeParams())
-                except mut_vae_mod._AuthRuntimeError:
+                except mut_vae_mod._au._AuthRuntimeError:
                     self.fail("M-C4 escaped: mutated _raise_vae_error still raised _AuthRuntimeError")
                 except RuntimeError:
                     pass
@@ -4249,16 +4336,18 @@ class ClientAuthMutations(unittest.TestCase):
             sys.modules.pop("qf_engine_mut_mc4", None)
 
         # 2. Dropping QF_ERR_AUTH or redact_api_keys in qf_fast_clip.encode / _format_diag leaks secret or misses guidance
+        mut_fc_diag_mod = self._exec_mutated(
+            "qf_internal/clip/probe_config.py",
+            lambda s: s.replace("if callable(redact_fn) and detail:", "if False:", 1),
+            "qf_fast_clip_diag_mut_mc4",
+        )
         mut_fc_mod = self._exec_mutated(
-            "qf_fast_clip.py",
-            lambda s: (
-                s.replace("                if st == _qf_capi.QF_ERR_AUTH:", "                if False:", 1)
-                .replace("if callable(redact_fn) and detail:", "if False:", 1)
-            ),
+            "qf_internal/clip/holder.py",
+            lambda s: s.replace("                if st == _qf_capi.QF_ERR_AUTH:", "                if False:", 1),
             "qf_fast_clip_mut_mc4",
         )
         try:
-            diag = mut_fc_mod._format_diag(
+            diag = mut_fc_diag_mod._format_diag(
                 types.SimpleNamespace(qf_last_error=lambda: guidance_msg),
                 "QuantFuncFastCLIP: op",
                 qfc.QF_ERR_INTERNAL,
@@ -4311,6 +4400,7 @@ class ClientAuthMutations(unittest.TestCase):
                 mut_holder.close()
         finally:
             sys.modules.pop("qf_fast_clip_mut_mc4", None)
+            sys.modules.pop("qf_fast_clip_diag_mut_mc4", None)
 
         # 3. Dropping st_run == _qfc.QF_ERR_AUTH in qf_h3_latent_upscaler degrades error to generic RuntimeError
         mut_h3_mod = self._exec_mutated(

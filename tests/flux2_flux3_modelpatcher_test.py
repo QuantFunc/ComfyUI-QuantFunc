@@ -46,6 +46,9 @@ def _ensure_comfy_on_path():
 
 _COMFY_ROOT = _ensure_comfy_on_path()
 if _COMFY_ROOT is None:
+    if __name__ == "__main__":
+        print("[SKIP] COMFY_ROOT not available; set COMFY_ROOT to run ComfyUI unit tests")
+        sys.exit(77)
     pytest.skip("COMFY_ROOT not available; set COMFY_ROOT to run ComfyUI unit tests", allow_module_level=True)
 
 _saved_argv = list(sys.argv)
@@ -775,23 +778,25 @@ def test_ignored_cond_keys_and_rope_opts(monkeypatch):
 
 
 def test_multi_refs_10_and_refs_speedup_provenance(monkeypatch):
-    # FLUX.2: 3 refs + custom_mask condition selection via provenance
+    # FLUX.2: 3 refs above small-ref exemption (256x256 / 64 tokens) + condition selection via provenance
     f2, eng2 = _make_flux2_model(monkeypatch)
     assert f2._SUPPORTS_COND_SELECT is True
-    refs3 = [torch.randn(1, 128, 4, 4, dtype=torch.bfloat16) for _ in range(3)]
+    g = torch.Generator().manual_seed(23)
+    refs3 = [torch.randn(1, 128, 32, 32, dtype=torch.bfloat16) for _ in range(3)]
     for idx, r in enumerate(refs3):
-        px = torch.rand(1, 64, 64, 3, dtype=torch.float32)
+        px = torch.full((1, 512, 512, 3), 0.2, dtype=torch.float32)
+        px[:, :128, :128, :] = torch.rand((1, 128, 128, 3), generator=g, dtype=torch.float32)
         qf_cs.register_latent_provenance(r, px)
     conds2 = f2.extra_conds(
         cross_attn=torch.randn(1, 32, 16, dtype=torch.bfloat16),
         reference_latents=refs3,
-        noise=torch.zeros(1, 128, 4, 4, dtype=torch.bfloat16),
+        noise=torch.zeros(1, 128, 32, 32, dtype=torch.bfloat16),
     )
     assert hasattr(conds2["ref_latents"], "cond")
     f2.set_refs_speedup(True)
     sigmas = torch.tensor([1.0, 0.75, 0.5, 0.25, 0.0], dtype=torch.float32)
     f2._apply_model(
-        torch.randn(1, 128, 4, 4, dtype=torch.bfloat16),
+        torch.randn(1, 128, 32, 32, dtype=torch.bfloat16),
         torch.tensor([1.0]),
         c_crossattn=conds2["c_crossattn"].cond,
         ref_latents=conds2["ref_latents"].cond,
@@ -800,7 +805,7 @@ def test_multi_refs_10_and_refs_speedup_provenance(monkeypatch):
     )
     opts2 = eng2.lib.begin_calls[-1]["opts"]
     assert "step_ref_keep_masks" in opts2 and len(opts2["step_ref_keep_masks"]) == 3
-    assert all(isinstance(m, dict) and m["orig_tokens"] == 16 for m in opts2["step_ref_keep_masks"])
+    assert all(isinstance(m, dict) and m["orig_tokens"] == 1024 for m in opts2["step_ref_keep_masks"])
     assert eng2.lib.step_refs_calls[-1]["num_refs"] == 3
     assert eng2.lib.step_refs_calls[-1]["image_slots"] == [0, 0, 0]
 
@@ -832,20 +837,23 @@ def test_multi_refs_10_and_refs_speedup_provenance(monkeypatch):
         "dense_tail_steps": 2,
     }
 
-    # FLUX.3: 10 reference latents + refs_speedup provenance
+    # FLUX.3: 10 reference latents above small-ref exemption (256x256 / 64 tokens) + refs_speedup provenance
     f3, eng3 = _make_flux3_model(monkeypatch)
     assert f3._SUPPORTS_COND_SELECT is True
-    refs10 = [torch.randn(1, 128, 4, 4, dtype=torch.bfloat16) for _ in range(10)]
+    g3 = torch.Generator().manual_seed(31)
+    refs10 = [torch.randn(1, 128, 32, 32, dtype=torch.bfloat16) for _ in range(10)]
     for r in refs10:
-        qf_cs.register_latent_provenance(r, torch.rand(1, 64, 64, 3, dtype=torch.float32))
+        px3 = torch.full((1, 512, 512, 3), 0.2, dtype=torch.float32)
+        px3[:, :128, :128, :] = torch.rand((1, 128, 128, 3), generator=g3, dtype=torch.float32)
+        qf_cs.register_latent_provenance(r, px3)
     conds3 = f3.extra_conds(
         cross_attn=torch.randn(1, 80, 16, dtype=torch.bfloat16),
         reference_latents=refs10,
-        noise=torch.zeros(1, 128, 4, 4, dtype=torch.bfloat16),
+        noise=torch.zeros(1, 128, 32, 32, dtype=torch.bfloat16),
     )
     f3.set_refs_speedup(True)
     f3._apply_model(
-        torch.randn(1, 128, 4, 4, dtype=torch.bfloat16),
+        torch.randn(1, 128, 32, 32, dtype=torch.bfloat16),
         torch.tensor([1.0]),
         c_crossattn=conds3["c_crossattn"].cond,
         ref_latents=conds3["ref_latents"].cond,
@@ -853,7 +861,7 @@ def test_multi_refs_10_and_refs_speedup_provenance(monkeypatch):
     )
     opts3 = eng3.lib.begin_calls[-1]["opts"]
     assert "step_ref_keep_masks" in opts3 and len(opts3["step_ref_keep_masks"]) == 10
-    assert all(isinstance(m, dict) and m["orig_tokens"] == 16 for m in opts3["step_ref_keep_masks"])
+    assert all(isinstance(m, dict) and m["orig_tokens"] == 1024 for m in opts3["step_ref_keep_masks"])
     assert eng3.lib.step_refs_calls[-1]["num_refs"] == 10
     assert eng3.lib.step_refs_calls[-1]["image_slots"] == [0] * 10
 
@@ -875,7 +883,10 @@ def test_multi_refs_10_and_refs_speedup_provenance(monkeypatch):
 def test_register_builders_probe_checkpoint_and_wire_supported_models(tmp_path, monkeypatch):
     captured = []
 
-    def _fake_family_build(deps, path, create_cfg, supported_cls, unet_cfg, model_cls, log_line, pinned_memory=False):
+    def _fake_family_build(
+        deps, path, create_cfg, supported_cls, unet_cfg, model_cls, log_line,
+        pinned_memory=False, weight_bit_mode="auto",
+    ):
         supported = supported_cls(unet_cfg)
         captured.append((create_cfg, supported, unet_cfg, model_cls))
         return lambda loras: ("built", loras)

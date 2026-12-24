@@ -21,6 +21,10 @@ import unittest
 from unittest import mock
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
+_TESTS_DIR = Path(__file__).resolve().parent
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+from _source_map import read_logical_source  # noqa: E402
 PKG_NAME = "qf_native_cache_pf_test"
 
 _COMFY_ROOT = os.environ.get("COMFY_ROOT")
@@ -338,7 +342,7 @@ class EstimateCacheTests(unittest.TestCase):
 
     def test_ast_extracted_get_engine_works_with_only_11_keys(self):
         """Regression guard for load_time_lora_test / public_chain_cache_test isolated 11-key engine_env."""
-        src = (PLUGIN_DIR / "__init__.py").read_text(encoding="utf-8")
+        src = read_logical_source(PLUGIN_DIR, "__init__.py")
         tree = ast.parse(src)
 
         def _fn(name):
@@ -1506,7 +1510,7 @@ class OsPageCachePrefetchTests(unittest.TestCase):
             # 3. U11 Mutation checks on _get_engine AST:
             # (a) moving cancel back to finally: violates pre-create cancellation order;
             # (b) unconditional second cancel in finally: breaks cancel_log[-1] == (path, True).
-            src = (PLUGIN_DIR / "__init__.py").read_text(encoding="utf-8")
+            src = read_logical_source(PLUGIN_DIR, "__init__.py")
             tree = ast.parse(src)
             ge_ast = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_get_engine")
 

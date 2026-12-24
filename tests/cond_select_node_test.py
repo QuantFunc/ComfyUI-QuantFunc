@@ -25,8 +25,12 @@ import pytest
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
+_TESTS_DIR = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+from _source_map import LEGACY_TO_SUBMODULES, read_logical_source  # noqa: E402
 
 import qf_cond_select as qfcs  # noqa: E402
 import qf_engine as qfe  # noqa: E402
@@ -43,8 +47,16 @@ def _find_comfy_root() -> Path | None:
 
 
 def _find_sdk_root() -> Path | None:
-    cand = ROOT.parent / "qf-python-sdk-t16-codecopsd"
-    return cand if (cand / "quantfunc" / "core" / "cond_select.py").is_file() else None
+    env = os.environ.get("QF_SDK_ROOT")
+    if env:
+        p = Path(env)
+        if (p / "quantfunc" / "core" / "cond_select.py").is_file():
+            return p
+    for name in ("qf-python-sdk-v030", "Quantfunc-Python-SDK", "qf-python-sdk-t16-codecopsd"):
+        cand = ROOT.parent / name
+        if (cand / "quantfunc" / "core" / "cond_select.py").is_file():
+            return cand
+    return None
 
 
 def _load_plugin_pkg(alias: str = "qfn_t16_test_pkg"):
@@ -195,7 +207,7 @@ def _read_safetensors_meta_and_keys(path: Path) -> tuple[dict[str, str], dict]:
 
 
 def test_cleanroom_ast_and_lazy_imports():
-    src = (ROOT / "qf_cond_select.py").read_text(encoding="utf-8")
+    src = read_logical_source(ROOT, "qf_cond_select.py")
     low = src.lower()
     assert "subprocess" not in low
     assert "externalprocess" not in low
@@ -416,7 +428,9 @@ def test_native_macroblock_image_solid_textured_and_rgba():
     cfg_thr = qfcs.ConditionSelectConfig(enabled=True, mode="threshold")
     keep_solid, _ = prov.compute_keep_mask(solid, (1, 12, 12), cfg_thr, temporal_grid=qfcs.IMAGE_TEMPORAL_GRID)
     assert tuple(keep_solid.shape) == (1, 12, 12)
-    assert int(keep_solid.sum()) == 1
+    # Origin-aligned 0::4 spatial anchor grid on 12x12 keeps 3x3 = 9 anchors on flat inputs.
+    assert int(keep_solid.sum()) == 9
+    assert bool(keep_solid[0, 0::4, 0::4].all().item()) is True
 
     img = torch.full((1, 384, 384, 3), 0.1, dtype=torch.float32)
     yy = torch.arange(384).view(1, 384, 1, 1)
@@ -427,7 +441,8 @@ def test_native_macroblock_image_solid_textured_and_rgba():
     keep_img, _ = prov.compute_keep_mask(img, (1, 12, 12), cfg_thr, temporal_grid=qfcs.IMAGE_TEMPORAL_GRID)
     assert 1 <= int(keep_img.sum()) < 144
     assert bool(keep_img[0, 5, 5].item()) is True
-    assert bool(keep_img[0, 0, 0].item()) is False
+    assert bool(keep_img[0, 0, 0].item()) is True  # origin-aligned 0::4 spatial anchor
+    assert bool(keep_img[0, 0, 1].item()) is False  # non-anchor flat background dropped
 
     rgba = torch.cat([img, torch.ones((1, 384, 384, 1), dtype=torch.float32)], dim=-1)
     keep_rgba, _ = prov.compute_keep_mask(rgba, (1, 12, 12), cfg_thr, temporal_grid=qfcs.IMAGE_TEMPORAL_GRID)
@@ -652,7 +667,7 @@ def test_node_schema_clone_rebuild_lora_chain_and_unsupported_refusal(monkeypatc
         assert chained_p.model._cond_select_options is att
         assert chained_p.model_options["transformer_options"]["qf_cond_select"] is att
 
-    # Unsupported architectures (LTX-2.5, LTXAV, Krea-2, Wan 2.2) fail closed immediately and list all 10 supported families
+    # Supported architectures include LTX-2.5 (11 families total); Krea-2 & Wan 2.2 fail closed immediately.
     supported_names = (
         "MiniMax-H3",
         "MiniMax-H3-Image",
@@ -664,15 +679,33 @@ def test_node_schema_clone_rebuild_lora_chain_and_unsupported_refusal(monkeypatc
         "Ideogram 4.6 dev",
         "Z-Image",
         "FIBO 2.0",
+        "LTX-2.5",
     )
     for fam_name in supported_names:
         assert fam_name in node_cls.DESCRIPTION
     ltx_cls = pkg.qf_ltx_modelpatcher.QFLTXModel
     ltxav_cls = pkg.qf_ltx_modelpatcher.QFLTXAVModel
+    assert ltx_cls._SUPPORTS_COND_SELECT is True
+    assert ltx_cls._SUPPORTS_AUDIO_COND_SELECT is False
+    assert ltxav_cls._SUPPORTS_COND_SELECT is True
+    assert ltxav_cls._SUPPORTS_AUDIO_COND_SELECT is True
+    # QFLTXModel accepts visual cond_select but rejects reference_audio slots; QFLTXAVModel accepts both
+    ltx_inner = ltx_cls.__new__(ltx_cls)
+    (ltx_ok_p,) = node.apply(_DummyPatcher(ltx_inner), enabled=True, reference_pixels=px)
+    ltx_att = ltx_ok_p.model_options["transformer_options"]["qf_cond_select"]
+    assert ltx_att is not None and ltx_att.config.enabled is True and ltx_att.config.audio is None
+    fake_aud = {"waveform": torch.randn((1, 2, 16000)), "sample_rate": 16000}
+    with pytest.raises(RuntimeError, match="does not support audio"):
+        node.apply(_DummyPatcher(ltx_inner), enabled=True, reference_audio=fake_aud)
+    ltxav_inner = ltxav_cls.__new__(ltxav_cls)
+    (ltxav_ok_p,) = node.apply(_DummyPatcher(ltxav_inner), enabled=True, reference_pixels=px, reference_audio=fake_aud)
+    ltxav_att = ltxav_ok_p.model_options["transformer_options"]["qf_cond_select"]
+    assert ltxav_att is not None and ltxav_att.config.enabled is True and ltxav_att.config.audio is not None
+
     krea_cls = pkg.qf_krea2_modelpatcher.QFKrea2Model
     wan_a14b_cls = pkg.qf_wan_modelpatcher.QFWan22A14BModel
     wan_ti2v_cls = pkg.qf_wan_modelpatcher.QFWan22TI2VModel
-    for bad_cls in (ltx_cls, ltxav_cls, krea_cls, wan_a14b_cls, wan_ti2v_cls):
+    for bad_cls in (krea_cls, wan_a14b_cls, wan_ti2v_cls):
         assert bad_cls._SUPPORTS_COND_SELECT is False
         bad_inner = bad_cls.__new__(bad_cls)
         with pytest.raises(RuntimeError, match="does not support") as exc_info:
@@ -980,21 +1013,36 @@ def test_mutation_multi_slot_and_empty_native_guards_killed():
     m1 = torch.ones((1, 32, 48), dtype=torch.float32)
     m2 = torch.ones((1, 48, 32), dtype=torch.float32)
 
-    orig_src = (ROOT / "qf_cond_select.py").read_text(encoding="utf-8")
-
     def _exec_mutated(label: str, old: str, new: str):
-        assert old in orig_src, f"mutation {label}: anchor not found in qf_cond_select.py"
+        candidates = [ROOT / sub for sub in LEGACY_TO_SUBMODULES.get("qf_cond_select.py", ())]
+        chosen = None
+        orig_src = ""
+        for cand in candidates:
+            if not cand.is_file():
+                continue
+            txt = cand.read_text(encoding="utf-8")
+            if old in txt:
+                chosen = cand
+                orig_src = txt
+                break
+        assert chosen is not None, f"mutation {label}: anchor not found in qf_cond_select.py submodules"
         mut_src = orig_src.replace(old, new, 1)
         assert mut_src != orig_src, f"mutation {label}: source unchanged"
-        mod_name = f"{pkg.__name__}._qf_cond_select_mut_{label}"
+        rel_parts = chosen.relative_to(ROOT).with_suffix("").parts
+        eff_pkg = ".".join(rel_parts[:-1])
+        mod_name = f"{eff_pkg}._qf_cond_select_mut_{label}"
         mod = types.ModuleType(mod_name)
-        mod.__file__ = str(ROOT / "qf_cond_select.py")
-        mod.__package__ = pkg.__name__
+        mod.__file__ = str(chosen)
+        mod.__package__ = eff_pkg
         sys.modules[mod_name] = mod
         try:
             exec(compile(mut_src, mod.__file__, "exec"), mod.__dict__)
         finally:
             sys.modules.pop(mod_name, None)
+        if not hasattr(mod, "CondSelectAttachment"):
+            mod.CondSelectAttachment = pkg.qf_cond_select.CondSelectAttachment
+        if not hasattr(mod, "ConditionSelectConfig"):
+            mod.ConditionSelectConfig = pkg.qf_cond_select.ConditionSelectConfig
         return mod
 
     def _oracle_apply_custom_mask_guard(mod):
@@ -1081,11 +1129,11 @@ def test_mutation_multi_slot_and_empty_native_guards_killed():
         (
             "drop_multi_slot_merge",
             "        px_list = [\n"
-            "            p for p in (reference_pixels, *(kwargs.get(name) for name in _REF_PIXEL_SLOT_NAMES[1:]))\n"
+            "            p for p in (reference_pixels, *(kwargs.get(name) for name in _cfg._REF_PIXEL_SLOT_NAMES[1:]))\n"
             "            if p is not None\n"
             "        ]\n"
             "        msk_list = [\n"
-            "            m for m in (custom_keep_mask, *(kwargs.get(name) for name in _CUSTOM_MASK_SLOT_NAMES[1:]))\n"
+            "            m for m in (custom_keep_mask, *(kwargs.get(name) for name in _cfg._CUSTOM_MASK_SLOT_NAMES[1:]))\n"
             "            if m is not None\n"
             "        ]",
             "        px_list = [p for p in (reference_pixels,) if p is not None]\n"
@@ -1095,12 +1143,12 @@ def test_mutation_multi_slot_and_empty_native_guards_killed():
         ),
         (
             "drop_unknown_slot_guard",
-            "        unknown_kwargs = sorted(k for k in kwargs if k not in _ALLOWED_EXTRA_SLOT_KWARGS)\n"
+            "        unknown_kwargs = sorted(k for k in kwargs if k not in _cfg._ALLOWED_EXTRA_SLOT_KWARGS)\n"
             "        if unknown_kwargs:\n"
             "            raise ValueError(\n"
             "                f\"QuantFuncConditionSelect: unexpected input slot(s) {unknown_kwargs!r} \"\n"
-            "                f\"(allowed extra slots: reference_pixels_2..{MAX_REF_SLOTS}, custom_keep_mask_2..{MAX_REF_SLOTS}, \"\n"
-            "                f\"reference_audio_2..{MAX_REF_SLOTS}, custom_audio_keep_mask_2..{MAX_REF_SLOTS}).\"\n"
+            "                f\"(allowed extra slots: reference_pixels_2..{_cfg.MAX_REF_SLOTS}, custom_keep_mask_2..{_cfg.MAX_REF_SLOTS}, \"\n"
+            "                f\"reference_audio_2..{_cfg.MAX_REF_SLOTS}, custom_audio_keep_mask_2..{_cfg.MAX_REF_SLOTS}).\"\n"
             "            )",
             "        pass",
             _oracle_unknown_slot_guard,
@@ -1850,7 +1898,11 @@ def test_patcher_qi21_moss_reopen_0op_and_unsupported_session_guards():
         m._prepare_begin_context(torch.zeros((1, 16, 12, 16)), torch.zeros((1, 8, 64)), {"qf_cond_select": att}, {"ref_latents": [ref_lat]})
         m._begin(torch.zeros((1, 16, 12, 16)), torch.zeros((1, 8, 64)))
         opts = lib.begin_opts[-1]
-        assert opts["cond_select_schedule"] == {"mode": "prefix_sparse_tail_full", "dense_tail_steps": 4}
+        if getattr(m, "_HAS_EXACT_PREFIX_CACHE", False):
+            # Sacrosanct Invariant S-1: Qwen-Image-2.1 clamps explicit schedule -> ('static', 0) (omitted on wire).
+            assert "cond_select_schedule" not in opts
+        else:
+            assert opts["cond_select_schedule"] == {"mode": "prefix_sparse_tail_full", "dense_tail_steps": 4}
         srefs = opts["step_ref_keep_masks"]
         assert len(srefs) == 1 and srefs[0]["orig_tokens"] == 192
         assert sum(qfcs.decode_keep_mask_b64(srefs[0]["keep_mask_b64"], 192, max_tokens=qfcs.MAX_STEP_REF_MASK_TOKENS)) == 96
@@ -1906,15 +1958,27 @@ def test_patcher_qi21_moss_reopen_0op_and_unsupported_session_guards():
     assert "step_ref_keep_masks" in lib.begin_opts[-1]
     assert lib.begin_opts[-1]["cond_select_schedule"] == {"mode": "prefix_sparse_tail_full", "dense_tail_steps": 2}
 
-    # Unsupported _SUPPORTS_COND_SELECT=False models (LTX, LTXAV, Krea2) refuse cond-select opts in _open_native_session
+    # Unsupported _SUPPORTS_COND_SELECT=False models (Krea2, Wan2.2) refuse cond-select opts in _open_native_session
     for unsup_cls, tag in (
-        (pkg.qf_ltx_modelpatcher.QFLTXModel, "ltx2"),
-        (pkg.qf_ltx_modelpatcher.QFLTXAVModel, "ltx2"),
         (pkg.qf_krea2_modelpatcher.QFKrea2Model, "krea2"),
+        (pkg.qf_wan_modelpatcher.QFWan22A14BModel, "wan"),
+        (pkg.qf_wan_modelpatcher.QFWan22TI2VModel, "wan"),
     ):
         unsup = _make_stub_model(unsup_cls, lib)
         with pytest.raises(RuntimeError, match="not supported"):
             unsup._open_native_session(tag, (1, 8, 64), 0, 512, 512, {"cond_select_schedule": {"mode": "static", "dense_tail_steps": 0}})
+
+    # LTX / LTX-AV accept cond-select opts on engine >= 0.0.30 and fail closed on engine < 0.0.30
+    old_lib = _RecordingLib(version="0.0.29")
+    for ltx_cls, tag in (
+        (pkg.qf_ltx_modelpatcher.QFLTXModel, "LTX"),
+        (pkg.qf_ltx_modelpatcher.QFLTXAVModel, "LTX-AV"),
+    ):
+        m_ok = _make_stub_model(ltx_cls, _RecordingLib(version="0.0.30"))
+        m_ok._open_native_session(tag, (1, 8, 64), 0, 512, 512, {"cond_select_schedule": {"mode": "static", "dense_tail_steps": 0}})
+        m_old = _make_stub_model(ltx_cls, old_lib)
+        with pytest.raises(RuntimeError, match="0.0.30"):
+            m_old._open_native_session(tag, (1, 8, 64), 0, 512, 512, {"cond_select_schedule": {"mode": "static", "dense_tail_steps": 0}})
 
 
 def test_native_lora_scope_node_and_engine_version_gate(monkeypatch):
@@ -2069,7 +2133,8 @@ def test_mutation_banned_term_and_unlisted_constant_detected():
         )
         assert any("UI:qf_cond_select.py" in e for e in t2_errs)
 
-    mutated_src = (ROOT / "qf_cond_select.py").read_text(encoding="utf-8") + "\n_M_U1_UNREGISTERED = 42\n"
+    import _source_map as _sm  # noqa: PLC0415
+    mutated_src = _sm.read_logical_source(ROOT, "qf_cond_select.py") + "\n_M_U1_UNREGISTERED = 42\n"
     tree = ast.parse(mutated_src)
     found_names = set()
     for node in tree.body:
@@ -2183,6 +2248,179 @@ def test_engine_version_strict_legacy_pc_and_marker_gate(monkeypatch):
         finally:
             qfe._LIB = None
             qfe._LIB_PATH = None
+
+
+def test_ltxav_prepare_session_clears_stale_cond_select():
+    """C4: QFLTXAVModel._av_prepare_session(opening=True) unconditionally refreshes cond-select capture."""
+    pkg = _load_plugin_pkg()
+    ltxav_cls = pkg.qf_ltx_modelpatcher.QFLTXAVModel
+    m = _make_stub_model(ltxav_cls, _RecordingLib(version="0.0.30"))
+    m.latent_format = types.SimpleNamespace(temporal_downscale_ratio=8, spacial_downscale_ratio=32)
+    m._stage_schedule = lambda *_a, **_k: None
+    m._prepare_audio_reference = lambda *_a, **_k: False
+    m._begin = lambda *_a, **_k: None
+    m._slice_ctx_row = lambda v, i, _kw: v[i:i + 1]
+    m._prepare_step0_b2_cfg_pair = lambda *_a, **_k: (None, False)
+
+    att = qfcs.CondSelectAttachment(
+        config=qfcs.ConditionSelectConfig(enabled=True, mode="threshold"),
+        reference_pixels=torch.rand((1, 64, 64, 3)),
+    )
+    xin = torch.ones((1, 128, 3, 4, 4), dtype=torch.bfloat16)
+    x_audio = torch.ones((1, 8, 12, 16), dtype=torch.float32)
+    vemb = torch.ones((1, 8, 64), dtype=torch.bfloat16)
+
+    # First run with attachment captures it
+    m._av_prepare_session(xin, x_audio, vemb, {"qf_cond_select": att}, {"frame_rate": 24.0}, opening=True)
+    assert m._active_cond_select_options is att
+    assert m._has_active_cond_select is True
+    assert m._effective_cond_select_options() is att
+
+    # Second run without QuantFuncConditionSelect (clean clone where _cond_select_options is None) clears stale options
+    m._cond_select_options = None
+    m._loader_refs_speedup = False
+    m._av_prepare_session(xin, x_audio, vemb, {}, {"frame_rate": 24.0}, opening=True)
+    assert m._active_cond_select_options is None
+    assert m._has_active_cond_select is True
+    assert m._effective_cond_select_options() is None
+
+
+def test_step_ref_patchers_reset_and_moss_reopen_parity():
+    """C12 + C13 (M-C4): all 6 step-ref patchers clear stale _begin_ref_latents on new T2I runs while moss/qwen_image preserve on in-session reopen."""
+    pkg = _load_plugin_pkg()
+    lib = _RecordingLib(version="0.0.30")
+    att = qfcs.CondSelectAttachment(
+        config=qfcs.ConditionSelectConfig(enabled=True, mode="threshold"),
+        reference_pixels=torch.rand((1, 64, 64, 3)),
+    )
+    ref_lat = torch.randn((1, 16, 8, 8))
+    xin = torch.zeros((1, 16, 8, 8))
+    ctx = torch.zeros((1, 8, 64))
+
+    # 1) All 4 direct-reset patchers clear _begin_ref_latents when incoming_refs is None
+    for mod_name, cls_name, extra_attrs in (
+        ("qf_qwenimage21_modelpatcher", "QFQwenImage21Model", {}),
+        (
+            "qf_flux2_modelpatcher",
+            "QFFlux2Model",
+            {
+                "_rope_scale_min": 0.0,
+                "_rope_scale_max": 10.0,
+                "_guidance_embed": False,
+                "_default_guidance": 1.0,
+                "_run_guidance": None,
+                "_run_ref_latents_method": None,
+                "_run_rope_options": None,
+            },
+        ),
+        ("qf_flux3_modelpatcher", "QFFlux3Model", {"_min_sigmas_len": 2, "_max_sigmas_len": 1024}),
+        ("qf_ideogram46_modelpatcher", "QFIdeogram46Model", {}),
+    ):
+        cls = getattr(getattr(pkg, mod_name), cls_name)
+        m = _make_stub_model(cls, lib)
+        for ak, av in extra_attrs.items():
+            setattr(m, ak, av)
+        m._begin_ref_latents = [ref_lat]
+        m._prepare_begin_context(
+            xin, ctx, {"qf_cond_select": att, "sample_sigmas": [1.0, 0.5, 0.0]}, {}
+        )
+        assert m._begin_ref_latents is None, f"{cls_name} leaked stale _begin_ref_latents"
+
+    # 2) MOSS & Qwen-Image clear on new run (preserve_cached_refs=False or _qf_needs_begin=True),
+    #    and preserve on in-session split-CFG reopen (preserve_cached_refs=True or stub current_session open)
+    for mod_name, cls_name, extra_attrs in (
+        (
+            "qf_moss_modelpatcher",
+            "QFMossImageModel",
+            {"_run_ref_latents_method": None, "_run_rope_options": None, "_ctx_biases_by_key": {}},
+        ),
+        (
+            "qf_qwen_image_modelpatcher",
+            "QFQwenImageModel",
+            {
+                "_latent_channels": 16,
+                "_use_additional_t_cond": False,
+                "_run_ref_latents_method": None,
+                "_run_additional_t_cond": None,
+            },
+        ),
+    ):
+        cls = getattr(getattr(pkg, mod_name), cls_name)
+        m = _make_stub_model(cls, lib)
+        for ak, av in extra_attrs.items():
+            setattr(m, ak, av)
+        m._begin_ref_latents = [ref_lat]
+        # New T2I run (explicit preserve_cached_refs=False): MUST clear!
+        m._prepare_begin_context(xin, ctx, {"qf_cond_select": att}, {}, preserve_cached_refs=False)
+        assert m._begin_ref_latents is None, f"{cls_name} leaked _begin_ref_latents on new T2I run"
+        # New T2I run via default fallback (_qf_needs_begin=True): MUST clear!
+        m._begin_ref_latents = [ref_lat]
+        m._qf_needs_begin = True
+        m._prepare_begin_context(xin, ctx, {"qf_cond_select": att}, {})
+        assert m._begin_ref_latents is None, f"{cls_name} leaked _begin_ref_latents when _qf_needs_begin=True"
+        # In-session reopen (preserve_cached_refs=True): MUST preserve!
+        m._begin_ref_latents = [ref_lat]
+        m._prepare_begin_context(xin, ctx, {"qf_cond_select": att}, {}, preserve_cached_refs=True)
+        assert m._begin_ref_latents == [ref_lat], f"{cls_name} dropped _begin_ref_latents on in-session reopen"
+        # In-session reopen via default fallback (current_session open, _qf_needs_begin=False): MUST preserve!
+        m._qf.current_session = object()
+        m._qf_needs_begin = False
+        m._prepare_begin_context(xin, ctx, {"qf_cond_select": att}, {})
+        assert m._begin_ref_latents == [ref_lat], f"{cls_name} dropped _begin_ref_latents on open-session default reopen"
+
+    # 3) M-C4 executable compiled-mutant check: removing either reset guard MUST leak stale _begin_ref_latents
+    def _compile_mutant(mod_name: str, target: str, replacement: str):
+        candidates = [ROOT / f"{mod_name}.py"] + [ROOT / sub for sub in LEGACY_TO_SUBMODULES.get(f"{mod_name}.py", ())]
+        chosen = None
+        src = ""
+        for cand in candidates:
+            if not cand.is_file():
+                continue
+            txt = cand.read_text(encoding="utf-8")
+            if target in txt:
+                chosen = cand
+                src = txt
+                break
+        assert chosen is not None, f"expected unique M-C4 target in {mod_name}.py: {target!r}"
+        assert src.count(target) == 1, f"expected unique M-C4 target in {chosen.name}: {target!r}"
+        mut_src = src.replace(target, replacement, 1)
+        rel_parts = chosen.relative_to(ROOT).with_suffix("").parts
+        eff_pkg = ".".join(rel_parts[:-1]) if len(rel_parts) > 1 else pkg.__name__
+        full_name = f"{eff_pkg}._mut_{mod_name}"
+        mut_mod = types.ModuleType(full_name)
+        mut_mod.__package__ = eff_pkg
+        mut_mod.__file__ = str(chosen)
+        sys.modules[full_name] = mut_mod
+        try:
+            exec(compile(mut_src, str(chosen), "exec"), mut_mod.__dict__)  # noqa: S102
+        finally:
+            sys.modules.pop(full_name, None)
+        return mut_mod
+
+    mut_moss = _compile_mutant(
+        "qf_moss_modelpatcher",
+        "        elif not eff_preserve:\n            self._begin_ref_latents = None",
+        "        elif False:\n            self._begin_ref_latents = None",
+    )
+    m_mut_moss = _make_stub_model(mut_moss.QFMossImageModel, lib)
+    m_mut_moss._run_ref_latents_method = None
+    m_mut_moss._run_rope_options = None
+    m_mut_moss._ctx_biases_by_key = {}
+    m_mut_moss._begin_ref_latents = [ref_lat]
+    m_mut_moss._prepare_begin_context(xin, ctx, {"qf_cond_select": att}, {}, preserve_cached_refs=False)
+    assert m_mut_moss._begin_ref_latents == [ref_lat], "M-C4 mutant failed to leak stale _begin_ref_latents in MOSS"
+
+    mut_qi21 = _compile_mutant(
+        "qf_qwenimage21_modelpatcher",
+        "        else:\n            self._begin_ref_latents = None",
+        "        else:\n            pass",
+    )
+    m_mut_qi21 = _make_stub_model(mut_qi21.QFQwenImage21Model, lib)
+    m_mut_qi21._begin_ref_latents = [ref_lat]
+    m_mut_qi21._prepare_begin_context(
+        xin, ctx, {"qf_cond_select": att, "sample_sigmas": [1.0, 0.5, 0.0]}, {}
+    )
+    assert m_mut_qi21._begin_ref_latents == [ref_lat], "M-C4 mutant failed to leak stale _begin_ref_latents in QwenImage21"
 
 
 if __name__ == "__main__":

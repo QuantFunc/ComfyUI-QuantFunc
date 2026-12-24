@@ -128,6 +128,71 @@ def _import_flex_scheduler():
     return None
 
 
+def _import_sampler_policy():
+    last_exc = None
+    if __package__:
+        try:
+            from .qf_internal.runtime_policy import sampler_policy as sp  # noqa: PLC0415
+
+            return sp
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+    try:
+        from pathlib import Path  # noqa: PLC0415
+        import sys  # noqa: PLC0415
+
+        sp_path = Path(__file__).resolve().parent / "qf_internal" / "runtime_policy" / "sampler_policy.py"
+        sp_resolved = sp_path.resolve() if sp_path.is_file() else None
+        for mod_key, mod_obj in list(sys.modules.items()):
+            if mod_obj is None:
+                continue
+            if mod_key in ("qf_internal.runtime_policy.sampler_policy", "qf_sampler_policy_standalone"):
+                return mod_obj
+            if mod_key.endswith(".qf_internal.runtime_policy.sampler_policy"):
+                mod_file = getattr(mod_obj, "__file__", None)
+                if sp_resolved is not None and mod_file:
+                    try:
+                        if Path(mod_file).resolve() == sp_resolved:
+                            return mod_obj
+                    except Exception:  # noqa: BLE001
+                        continue
+    except Exception as exc:  # noqa: BLE001
+        last_exc = exc
+    try:
+        from qf_internal.runtime_policy import sampler_policy as sp  # noqa: PLC0415
+
+        return sp
+    except Exception as exc:  # noqa: BLE001
+        last_exc = exc
+    try:
+        import importlib.util  # noqa: PLC0415
+        from pathlib import Path  # noqa: PLC0415
+        import sys  # noqa: PLC0415
+
+        sp_path = Path(__file__).resolve().parent / "qf_internal" / "runtime_policy" / "sampler_policy.py"
+        if sp_path.is_file():
+            mod_name = "qf_sampler_policy_standalone"
+            spec = importlib.util.spec_from_file_location(mod_name, sp_path)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                # Register before exec_module so Python 3.12 dataclasses + postponed annotations resolve module globals.
+                sys.modules[mod_name] = mod
+                try:
+                    spec.loader.exec_module(mod)
+                except Exception:
+                    sys.modules.pop(mod_name, None)
+                    raise
+                return mod
+    except Exception as exc:  # noqa: BLE001
+        last_exc = exc
+    _log.warning(
+        "[qf_native] QuantFuncH3ProgressiveSampler: sampler_policy unavailable (%r); "
+        "active sampler context not bound.",
+        last_exc,
+    )
+    return None
+
+
 def _get_progressive_params_cls():
     qfc, qfe, _ = _import_qf_modules()
     return (
@@ -328,6 +393,12 @@ def _plan_shared_model_refine_split(mm_low, mm_high, total_steps, split_step, *,
     count_fn = getattr(qfe, "compute_refine_step_count", None)
     if not callable(count_fn):
         count_fn = _compute_refine_step_count_fallback
+    mm_qf = getattr(mm_low, "_qf", None)
+    lib = getattr(mm_qf, "lib", None) if mm_qf is not None else None
+    is_real_or_ver_fn = getattr(qfe, "is_real_or_versioned_engine_lib", None)
+    is_real_or_ver = bool(lib is not None and callable(is_real_or_ver_fn) and is_real_or_ver_fn(lib))
+    supports_v030_fn = getattr(qfe, "engine_supports_v030", None)
+    supports_v030 = bool(lib is not None and callable(supports_v030_fn) and supports_v030_fn(lib))
 
     total = int(total_steps)
     s1_total = int(split_step)
@@ -347,16 +418,54 @@ def _plan_shared_model_refine_split(mm_low, mm_high, total_steps, split_step, *,
                 f"CA_OPT_RPCT: invalid QF_REFINE_STEP_PCT={raw_env_pct!r}; expected finite number in [0, 100]"
             ) from exc
         global_r = int(count_fn(env_pct, total))
+    elif getattr(mm_low, "_ENGINE_HAS_DEFAULT_REFINE", False) and supports_v030:
+        global_r = min(total, max(2, int(count_fn(20.0, total))))
     else:
         return None
 
     cand_anc = raw_anc if raw_anc is not None else (raw_env_anc or None)
-    norm_anc = cand_anc.strip().lower() if isinstance(cand_anc, str) else ""
-    if norm_anc in ("first", "last"):
+    valid_ancs = getattr(qfe, "VALID_REFINE_STEP_ANCHORS", ("auto", "first", "last", "ends"))
+    if cand_anc is not None:
+        if not isinstance(cand_anc, str) or cand_anc.strip().lower() not in valid_ancs:
+            raise ValueError(
+                f"CA_OPT_RANC: invalid refine_step_anchor {cand_anc!r}; expected one of {sorted(valid_ancs)}"
+            )
+        norm_anc = cand_anc.strip().lower()
+    else:
+        norm_anc = ""
+    if norm_anc == "ends" and global_r > 0 and is_real_or_ver and not supports_v030:
+        assert_v030_fn = getattr(qfe, "assert_engine_supports_v030", None)
+        if callable(assert_v030_fn):
+            assert_v030_fn(lib, "refine_step_anchor='ends'")
+        else:
+            raise RuntimeError("refine_step_anchor='ends' requires QuantFunc native engine >= 0.0.30")
+    if norm_anc in ("first", "last", "ends"):
         eff_anc = norm_anc
+    elif supports_v030:
+        eff_anc = "ends"
     else:
         # Align with native H3 default: AV resolves "auto" to "last"; video-only resolves to "first".
         eff_anc = "last" if low_nested else "first"
+
+    if eff_anc == "ends":
+        r = min(max(global_r, 0), total)
+        if r == 0:
+            return ((0, "first"), (0, "last"))
+        if r >= total:
+            return ((s1_total, "first"), (s2_total, "last"))
+        first_cnt = r // 2
+        last_cnt = r - first_cnt
+        if first_cnt <= s1_total and last_cnt <= s2_total:
+            return ((first_cnt, "first"), (last_cnt, "last"))
+        if first_cnt > s1_total:
+            overflow_a = first_cnt - s1_total
+            if (last_cnt - overflow_a) in (0, 1):
+                return ((s1_total, "first"), (r - s1_total, "ends"))
+            return ((s1_total, "first"), (r - s1_total, "last"))
+        overflow_b = last_cnt - s2_total
+        if (overflow_b - first_cnt) in (0, 1):
+            return ((r - s2_total, "ends"), (s2_total, "last"))
+        return ((r - s2_total, "first"), (s2_total, "last"))
 
     if eff_anc == "first":
         s1_steps = min(global_r, s1_total)
@@ -489,6 +598,7 @@ def _upscale_video_x0(
     upscale_model,
     sharpness,
     parallel_config=None,
+    keep_patchers=None,
 ):
     """Upscale 5D [B, C, T, H, W] video latent via neural FP32 3D/2D upscaler or classic interpolation."""
     _, _, qfh3up = _import_qf_modules()
@@ -508,18 +618,12 @@ def _upscale_video_x0(
         model_path = qfh3up.resolve_latent_upscale_model_path(upscale_model, fp)
 
     if model_path is not None:
+        up_kw = {"sharpness": int(sharpness)}
         if parallel_config is not None:
-            return qfh3up.upscale_video_latent(
-                video_storage,
-                int(target_h),
-                int(target_w),
-                model_path,
-                sharpness=int(sharpness),
-                parallel_config=parallel_config,
-            )
-        return qfh3up.upscale_video_latent(
-            video_storage, int(target_h), int(target_w), model_path, sharpness=int(sharpness)
-        )
+            up_kw["parallel_config"] = parallel_config
+        if keep_patchers is not None:
+            up_kw["keep_patchers"] = keep_patchers
+        return qfh3up.upscale_video_latent(video_storage, int(target_h), int(target_w), model_path, **up_kw)
 
     try:
         import comfy.utils as cutils  # noqa: PLC0415
@@ -827,6 +931,12 @@ class QuantFuncH3ProgressiveSampler:
         sigmas_stage1 = sigmas[: split_step + 1]
         sigmas_stage2 = sigmas[split_step:]
         active_sampler = csamplers.ksampler("lcm") if sampler is None else sampler
+        active_sampler_name = "lcm" if sampler is None else None
+        sp_mod = _import_sampler_policy()
+        sampler_ctx = (
+            sp_mod.ActiveSamplerContext(active_sampler, sampler_name=active_sampler_name)
+            if sp_mod is not None else contextlib.nullcontext()
+        )
         disable_pbar = not bool(getattr(cutils, "PROGRESS_BAR_ENABLED", True))
 
         mm_low = getattr(getattr(guider_low, "model_patcher", None), "model", None)
@@ -845,98 +955,120 @@ class QuantFuncH3ProgressiveSampler:
                 captured["x0_km1"] = _clone_detached_cpu_f32(x0)
 
         noise_low = csample.prepare_noise(samples_low, int(noise_seed))
-        with _scoped_stage_refine(mm_low, s1_refine):
-            guider_low.sample(
-                noise_low,
-                samples_low,
-                active_sampler,
-                sigmas_stage1,
-                denoise_mask=None,
-                callback=_stage1_cb,
-                disable_pbar=disable_pbar,
-                seed=int(noise_seed),
-            )
+        try:
+            with sampler_ctx:
+                with _scoped_stage_refine(mm_low, s1_refine):
+                    guider_low.sample(
+                        noise_low,
+                        samples_low,
+                        active_sampler,
+                        sigmas_stage1,
+                        denoise_mask=None,
+                        callback=_stage1_cb,
+                        disable_pbar=disable_pbar,
+                        seed=int(noise_seed),
+                    )
 
-        if "x_km1" not in captured or "x0_km1" not in captured:
-            raise RuntimeError(
-                f"QuantFuncH3ProgressiveSampler: Stage 1 callback did not capture step {split_step - 1} state"
-            )
+                if "x_km1" not in captured or "x0_km1" not in captured:
+                    raise RuntimeError(
+                        f"QuantFuncH3ProgressiveSampler: Stage 1 callback did not capture step {split_step - 1} state"
+                    )
 
-        x_km1 = captured["x_km1"]
-        x0_km1 = captured["x0_km1"]
-        if low_nested:
-            _vid_x_km1, aud_x_km1 = x_km1.unbind()
-            vid_x0_km1, aud_x0_km1 = x0_km1.unbind()
-        else:
-            vid_x0_km1 = x0_km1
-            aud_x_km1 = None
-            aud_x0_km1 = None
+                x_km1 = captured["x_km1"]
+                x0_km1 = captured["x0_km1"]
+                if low_nested:
+                    _vid_x_km1, aud_x_km1 = x_km1.unbind()
+                    vid_x0_km1, aud_x0_km1 = x0_km1.unbind()
+                else:
+                    vid_x0_km1 = x0_km1
+                    aud_x_km1 = None
+                    aud_x0_km1 = None
 
-        # Video coordinate round-trip around upscaler: model-input -> storage -> upscale -> model-input.
-        if latent_format is not None and callable(getattr(latent_format, "process_out", None)):
-            vid_x0_storage = latent_format.process_out(vid_x0_km1)
-        else:
-            vid_x0_storage = vid_x0_km1
-        vid_x0_high_storage = _upscale_video_x0(
-            vid_x0_storage,
-            target_h,
-            target_w,
-            upscale_method=upscale_method,
-            upscale_model=upscale_model,
-            sharpness=sharp,
-            parallel_config=parallel_config,
-        )
-        if latent_format is not None and callable(getattr(latent_format, "process_in", None)):
-            vid_x0_high = latent_format.process_in(vid_x0_high_storage)
-        else:
-            vid_x0_high = vid_x0_high_storage
+                # Video coordinate round-trip around upscaler: model-input -> storage -> upscale -> model-input.
+                if latent_format is not None and callable(getattr(latent_format, "process_out", None)):
+                    vid_x0_storage = latent_format.process_out(vid_x0_km1)
+                else:
+                    vid_x0_storage = vid_x0_km1
+                vid_x0_high_storage = _upscale_video_x0(
+                    vid_x0_storage,
+                    target_h,
+                    target_w,
+                    upscale_method=upscale_method,
+                    upscale_model=upscale_model,
+                    sharpness=sharp,
+                    parallel_config=parallel_config,
+                    keep_patchers=(model,),
+                )
+                if latent_format is not None and callable(getattr(latent_format, "process_in", None)):
+                    vid_x0_high = latent_format.process_in(vid_x0_high_storage)
+                else:
+                    vid_x0_high = vid_x0_high_storage
 
-        high_seed = (int(noise_seed) + 1) & 0xFFFFFFFFFFFFFFFF
-        vid_noise_high = csample.prepare_noise(vid_hi_tpl.to(dtype=torch.float32), high_seed)
+                high_seed = (int(noise_seed) + 1) & 0xFFFFFFFFFFFFFFFF
+                vid_noise_high = csample.prepare_noise(vid_hi_tpl.to(dtype=torch.float32), high_seed)
 
-        vid_resume_model_in, aud_resume_storage = compute_progressive_handoff_native(
-            video_x0_high=vid_x0_high,
-            video_noise_high=vid_noise_high,
-            sigma_km1=sigma_km1,
-            sigma_k=sigma_k,
-            noise_scale=noise_scale,
-            audio_scale=audio_scale,
-            audio_x_km1=aud_x_km1,
-            audio_x0_km1=aud_x0_km1,
-            lib=native,
-        )
+                vid_resume_model_in, aud_resume_storage = compute_progressive_handoff_native(
+                    video_x0_high=vid_x0_high,
+                    video_noise_high=vid_noise_high,
+                    sigma_km1=sigma_km1,
+                    sigma_k=sigma_k,
+                    noise_scale=noise_scale,
+                    audio_scale=audio_scale,
+                    audio_x_km1=aud_x_km1,
+                    audio_x0_km1=aud_x0_km1,
+                    lib=native,
+                )
 
-        # Video resume converts back to storage space so Stage 2 process_latent_in cancels cleanly.
-        # Audio resume is ALREADY in storage space (divided by audio_scale natively) -- never re-divide!
-        if latent_format is not None and callable(getattr(latent_format, "process_out", None)):
-            vid_resume_storage = latent_format.process_out(vid_resume_model_in)
-        else:
-            vid_resume_storage = vid_resume_model_in
+                # Video resume converts back to storage space so Stage 2 process_latent_in cancels cleanly.
+                # Audio resume is ALREADY in storage space (divided by audio_scale natively) -- never re-divide!
+                if latent_format is not None and callable(getattr(latent_format, "process_out", None)):
+                    vid_resume_storage = latent_format.process_out(vid_resume_model_in)
+                else:
+                    vid_resume_storage = vid_resume_model_in
 
-        vid_resume_storage = vid_resume_storage.to(dtype=vid_hi_tpl.dtype)
-        if low_nested and aud_resume_storage is not None:
-            aud_resume_storage = aud_resume_storage.to(dtype=aud_hi_tpl.dtype)
-            stage2_latent = _make_nested((vid_resume_storage, aud_resume_storage))
-        else:
-            stage2_latent = vid_resume_storage
+                vid_resume_storage = vid_resume_storage.to(dtype=vid_hi_tpl.dtype)
+                if low_nested and aud_resume_storage is not None:
+                    aud_resume_storage = aud_resume_storage.to(dtype=aud_hi_tpl.dtype)
+                    stage2_latent = _make_nested((vid_resume_storage, aud_resume_storage))
+                else:
+                    stage2_latent = vid_resume_storage
 
-        zero_noise = csample.prepare_empty_noise(stage2_latent)
-        stage2_x0 = {}
+                zero_noise = csample.prepare_empty_noise(stage2_latent)
+                stage2_x0 = {}
 
-        def _stage2_cb(step, x0, _x, _total):
-            stage2_x0["x0"] = _clone_detached_cpu_f32(x0)
+                def _stage2_cb(step, x0, _x, _total):
+                    stage2_x0["x0"] = _clone_detached_cpu_f32(x0)
 
-        with _scoped_stage_refine(mm_high, s2_refine):
-            samples_out = guider_high.sample(
-                zero_noise,
-                stage2_latent,
-                active_sampler,
-                sigmas_stage2,
-                denoise_mask=None,
-                callback=_stage2_cb,
-                disable_pbar=disable_pbar,
-                seed=int(noise_seed),
-            )
+                with _scoped_stage_refine(mm_high, s2_refine):
+                    samples_out = guider_high.sample(
+                        zero_noise,
+                        stage2_latent,
+                        active_sampler,
+                        sigmas_stage2,
+                        denoise_mask=None,
+                        callback=_stage2_cb,
+                        disable_pbar=disable_pbar,
+                        seed=int(noise_seed),
+                    )
+        except BaseException as exc:
+            for mm_obj in (mm_low, mm_high):
+                if mm_obj is None:
+                    continue
+                rec_fn = getattr(mm_obj, "_recover_after_error", None)
+                if callable(rec_fn):
+                    try:
+                        rec_fn(exc)
+                    except Exception:  # noqa: BLE001
+                        pass
+                else:
+                    eng_obj = getattr(mm_obj, "_qf", None)
+                    end_fn = getattr(eng_obj, "end_session_if_open", None) if eng_obj is not None else None
+                    if callable(end_fn):
+                        try:
+                            end_fn()
+                        except Exception:  # noqa: BLE001
+                            pass
+            raise
         inter_dev = mm.intermediate_device() if callable(getattr(mm, "intermediate_device", None)) else "cpu"
         samples_out = samples_out.to(inter_dev)
 

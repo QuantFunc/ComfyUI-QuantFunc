@@ -32,6 +32,9 @@ import uuid as _uuidmod
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _PLUGIN = os.path.dirname(_HERE)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+from _source_map import read_logical_source  # noqa: E402
 # One module per model family: _CtxKeyAssigner is SHARED substrate (qf_modelpatcher.py) while
 # the call site that uses it lives in each family module; the Krea-2 module's _apply_model carries the
 # cuid/ctx_key derivation this test extracts (the Wan module that used to host it left the release) — pin both.
@@ -42,8 +45,7 @@ _CALLSITE_SRC_PATH = os.path.join(_PLUGIN, "qf_modelpatcher.py")
 
 
 def _read_src():
-    with open(_SRC_PATH, encoding="utf-8") as fh:
-        return fh.read()
+    return read_logical_source(_PLUGIN, "qf_modelpatcher.py")
 
 
 def _load_assigner(src):
@@ -336,7 +338,7 @@ def main():
     # The CALL SITE is the shared image seam's step loop (qf_modelpatcher.py), which the Krea-2 and Qwen-Image-2.1
     # families run; the assigner class it uses is shared substrate too. Read that module for this arm.
     callsite = _extract_callsite_key_derivation(
-        open(_CALLSITE_SRC_PATH, encoding='utf-8').read())   # loud-fails if the derivation vanished
+        _read_src())   # loud-fails if the derivation vanished
     try:
         import torch
     except ImportError:
@@ -359,14 +361,21 @@ def main():
         # reachable in this seam identified so far; a genuinely new one must be added here (provision + arm).
         shared_ci = torch.randn(1, 77, 4096)                     # IDENTICAL content fed to every group
 
+        if _PLUGIN not in sys.path:
+            sys.path.insert(0, _PLUGIN)
+        from qf_internal.model_patchers.batch_algebra import resolve_item_ctx_key as _resolve_item_ctx_key
+
         def _run_callsite(stub, cuuids, cou, idx, step=0, _src=None):
             ns = {"self": stub, "cuuids": cuuids, "cou": cou, "ci": shared_ci, "i": idx, "step_index": step,
+                  "b_lat": 1, "chunks": len(cou) if cou else 1,
                   "os": os, "torch": torch, "hashlib": _hashlib}
             exec(_src if _src is not None else callsite, ns)   # noqa: S102 — the REAL on-disk derivation (or, for
             return ns["ctx_key"]                               #   the F2 negative controls, a _mutate_callsite of it)
 
         class _CallSiteStub:
             def __init__(self): self._ctx_key_assigner = Assigner()
+
+        _CallSiteStub._resolve_item_ctx_key = staticmethod(_resolve_item_ctx_key)
 
         # A) SAME-ROLE COLLAPSE: two distinct conds in ONE role bucket (cou=[0,0]), identical content -> distinct
         #    keys. A content-, role-index- (cou[i]), or identity-derived key collides them; only the uuid doesn't.
@@ -562,7 +571,7 @@ def main():
     # (`src`), while the CALL SITE that reads uuids / keys / resets lives in the shared image seam's step loop.
     # Each half is checked against the file that actually owns it — checking the wiring against the
     # shared file would silently pass on an EMPTY match once the seam moved out of it.
-    callsite_src = open(_CALLSITE_SRC_PATH, encoding="utf-8").read()
+    callsite_src = _read_src()
     wired = ('transformer_options.get("uuids")' in callsite_src and "self._ctx_key_assigner.key(" in callsite_src)
     # "no content hash" means no hash feeds a CTX KEY — a hash used for anything else (e.g. the
     # staging helper derives a TEMP-DIR name with hashlib.sha1, wholly unrelated to conditioning

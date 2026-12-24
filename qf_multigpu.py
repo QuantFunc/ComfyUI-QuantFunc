@@ -8,10 +8,39 @@ payload construction across ComfyUI model loaders and VAEs.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, NamedTuple
+
+GPU_DEVICES_AUTO = "auto"
+
+GPU_DEVICES_DIT_TOOLTIP = (
+    "Select a GPU or homogeneous multi-GPU combination detected on this machine. "
+    "Leave on auto for standard single-GPU execution, pick a single GPU to target "
+    "a specific card, or pick a multi-GPU combination (such as 3x or 2x) to run "
+    "parallel inference automatically. Ignored when parallel_config is connected."
+)
+
+GPU_DEVICES_VSR_TOOLTIP = (
+    "Select a GPU or homogeneous multi-GPU combination detected on this machine. "
+    "Leave on auto for standard single-GPU execution, pick a single GPU to target "
+    "a specific card, or pick a multi-GPU combination to run parallel upscaling "
+    "automatically. Ignored when parallel_config is connected."
+)
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]", re.ASCII)
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_NON_PRINTABLE_ASCII_RE = re.compile(r"[^\x20-\x7e]+")
+_WHITESPACE_RE = re.compile(r"\s+", re.ASCII)
+_LEADING_VENDOR_RE = re.compile(r"^(?:nvidia(?:\s+|$))?(?:geforce(?:\s+|$))?", re.IGNORECASE | re.ASCII)
+_GPU_COMBO_RE = re.compile(
+    r"([1-9][0-9]{0,2})x "
+    r"([\x21-\x27\x2a-\x7e](?:[\x20-\x27\x2a-\x7e]{0,124}[\x21-\x27\x2a-\x7e])?) "
+    r"\(((?:0|[1-9][0-9]{0,9})(?:,(?:0|[1-9][0-9]{0,9}))*)\)",
+    re.ASCII,
+)
 
 DIT_STRATEGIES: tuple[str, ...] = (
     "auto",
@@ -69,6 +98,25 @@ _PARALLEL_CONFIG_KEYS: frozenset[str] = frozenset(
 _INT_TOKEN_RE = re.compile(r"[+-]?\d+")
 
 
+class GpuInfo(NamedTuple):
+    """Normalized physical GPU descriptor returned by zero-context probing."""
+
+    index: int
+    name: str
+    sm: int
+    total_vram_bytes: int
+
+
+class GpuCombo(NamedTuple):
+    """Canonical homogeneous GPU dropdown entry."""
+
+    label: str
+    devices: tuple[int, ...]
+    sm: int
+    display_name: str
+    ref_vram_bytes: int
+
+
 class _ParallelLimits(NamedTuple):
     max_devices: int
     int32_max: int
@@ -76,6 +124,19 @@ class _ParallelLimits(NamedTuple):
     max_timeout_ms: int
     default_timeout_ms: int
     min_engine_version: tuple[int, int, int]
+    cu_attr_cc_major: int
+    cu_attr_cc_minor: int
+    cu_err_no_device: int
+    cu_name_buf_bytes: int
+    vram_cluster_rel_tol_pct: int
+    bytes_per_gib: int
+    bytes_per_mib: int
+    win_load_system32: int
+    max_combo_len: int
+    max_name_len: int
+    percent_scale: int
+    sm_major_scale: int
+    error_preview_len: int
 
 
 def _parallel_limits() -> _ParallelLimits:
@@ -86,26 +147,659 @@ def _parallel_limits() -> _ParallelLimits:
         max_timeout_ms=86_400_000,
         default_timeout_ms=120_000,
         min_engine_version=(0, 0, 28),
+        cu_attr_cc_major=75,
+        cu_attr_cc_minor=76,
+        cu_err_no_device=100,
+        cu_name_buf_bytes=256,
+        vram_cluster_rel_tol_pct=10,
+        bytes_per_gib=1 << 30,
+        bytes_per_mib=1 << 20,
+        win_load_system32=0x00000800,
+        max_combo_len=256,
+        max_name_len=126,
+        percent_scale=100,
+        sm_major_scale=10,
+        error_preview_len=80,
+    )
+
+
+def _sanitize_untrusted(raw: Any) -> str:
+    limit = _parallel_limits().error_preview_len
+    if isinstance(raw, str):
+        return ascii(raw[:limit])
+    return ascii(repr(raw)[:limit])
+
+
+def _emit_warning(msg: str, log_fn: Callable[[str], None] | None) -> None:
+    if log_fn is not None:
+        log_fn(msg)
+    else:
+        logging.getLogger("quantfunc.multigpu").warning("%s", msg)
+
+
+def normalize_gpu_display_name(raw_name: str, *, sm: int = 0) -> str:
+    """Normalize a GPU name into a safe printable ASCII label matching engine normalization."""
+    limits = _parallel_limits()
+    if isinstance(raw_name, (bytes, bytearray)):
+        text = bytes(raw_name).decode("utf-8", errors="replace")
+    elif isinstance(raw_name, str):
+        text = raw_name
+    else:
+        text = ""
+    text = _ANSI_ESCAPE_RE.sub(" ", text)
+    text = _CTRL_CHARS_RE.sub(" ", text)
+    text = _NON_PRINTABLE_ASCII_RE.sub(" ", text)
+    text = text.replace("(", " ").replace(")", " ")
+    text = _WHITESPACE_RE.sub(" ", text).strip()
+    text = _LEADING_VENDOR_RE.sub("", text).strip()
+    if len(text) > limits.max_name_len:
+        text = text[: limits.max_name_len].rstrip()
+    if not text:
+        sm_val = int(sm) if isinstance(sm, int) and not isinstance(sm, bool) else 0
+        return f"GPU SM{sm_val // 10}.{sm_val % 10}" if sm_val > 0 else "GPU"
+    return text
+
+
+def _probe_via_torch(cuda: Any) -> tuple[GpuInfo, ...]:
+    try:
+        count = int(cuda.device_count())
+    except Exception:  # noqa: BLE001
+        return ()
+    if count <= 0:
+        return ()
+    items: list[GpuInfo] = []
+    for idx in range(count):
+        raw_name = ""
+        sm = 0
+        vram = 0
+        try:
+            props = cuda.get_device_properties(idx)
+            raw_name = str(getattr(props, "name", "") or "")
+            major = getattr(props, "major", None)
+            minor = getattr(props, "minor", None)
+            if major is not None and minor is not None:
+                sm = int(major) * 10 + int(minor)
+            vram = int(getattr(props, "total_memory", 0) or 0)
+        except Exception:  # noqa: BLE001
+            try:
+                major, minor = cuda.get_device_capability(idx)
+                sm = int(major) * 10 + int(minor)
+            except Exception:  # noqa: BLE001
+                sm = 0
+        items.append(
+            GpuInfo(
+                index=int(idx),
+                name=raw_name,
+                sm=max(0, int(sm)),
+                total_vram_bytes=max(0, int(vram)),
+            )
+        )
+    return tuple(items)
+
+
+def _probe_via_cuda_driver() -> tuple[GpuInfo, ...] | None:
+    """Query visible GPUs via ctypes CUDA Driver API without creating any CUDA context."""
+    import ctypes
+    import os
+
+    limits = _parallel_limits()
+    lib = None
+    if os.name == "nt":
+        try:
+            lib = ctypes.WinDLL("nvcuda.dll", winmode=limits.win_load_system32)
+        except OSError:
+            return None
+    else:
+        for soname in ("libcuda.so.1", "libcuda.so"):
+            try:
+                lib = ctypes.CDLL(soname)
+                break
+            except OSError:
+                continue
+        if lib is None:
+            return None
+
+    try:
+        cu_init = lib.cuInit
+        cu_init.argtypes = [ctypes.c_uint]
+        cu_init.restype = ctypes.c_int
+
+        cu_get_count = lib.cuDeviceGetCount
+        cu_get_count.argtypes = [ctypes.POINTER(ctypes.c_int)]
+        cu_get_count.restype = ctypes.c_int
+
+        cu_dev_get = lib.cuDeviceGet
+        cu_dev_get.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+        cu_dev_get.restype = ctypes.c_int
+
+        cu_dev_name = lib.cuDeviceGetName
+        cu_dev_name.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+        cu_dev_name.restype = ctypes.c_int
+
+        cu_dev_attr = lib.cuDeviceGetAttribute
+        cu_dev_attr.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
+        cu_dev_attr.restype = ctypes.c_int
+
+        cu_total_mem = getattr(lib, "cuDeviceTotalMem_v2", None)
+        if cu_total_mem is None:
+            cu_total_mem = getattr(lib, "cuDeviceTotalMem", None)
+        if cu_total_mem is None:
+            return None
+        cu_total_mem.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.c_int]
+        cu_total_mem.restype = ctypes.c_int
+    except AttributeError:
+        return None
+
+    init_rc = int(cu_init(0))
+    if init_rc == limits.cu_err_no_device:
+        return ()
+    if init_rc != 0:
+        return None
+
+    count = ctypes.c_int(0)
+    if int(cu_get_count(ctypes.byref(count))) != 0:
+        return None
+    if count.value <= 0:
+        return ()
+
+    items: list[GpuInfo] = []
+    for idx in range(int(count.value)):
+        dev = ctypes.c_int(0)
+        if int(cu_dev_get(ctypes.byref(dev), idx)) != 0:
+            continue
+        name_buf = ctypes.create_string_buffer(limits.cu_name_buf_bytes)
+        raw_name = ""
+        if int(cu_dev_name(name_buf, limits.cu_name_buf_bytes, dev.value)) == 0:
+            raw_name = name_buf.value.decode("utf-8", errors="replace")
+        major = ctypes.c_int(0)
+        minor = ctypes.c_int(0)
+        sm = 0
+        if (
+            int(cu_dev_attr(ctypes.byref(major), limits.cu_attr_cc_major, dev.value)) == 0
+            and int(cu_dev_attr(ctypes.byref(minor), limits.cu_attr_cc_minor, dev.value)) == 0
+        ):
+            sm = max(0, int(major.value) * 10 + int(minor.value))
+        total_mem = ctypes.c_size_t(0)
+        vram = 0
+        if int(cu_total_mem(ctypes.byref(total_mem), dev.value)) == 0:
+            vram = max(0, int(total_mem.value))
+        items.append(GpuInfo(index=int(idx), name=raw_name, sm=sm, total_vram_bytes=vram))
+    return tuple(items)
+
+
+def _coerce_gpu_inventory(raw_items: Sequence[GpuInfo]) -> tuple[GpuInfo, ...]:
+    limits = _parallel_limits()
+    out: list[GpuInfo] = []
+    seen: set[int] = set()
+    for item in raw_items:
+        idx = item.index
+        if isinstance(idx, bool) or not isinstance(idx, int) or not (0 <= idx <= limits.int32_max):
+            raise ValueError(
+                f"qf_multigpu: GPU index must be an int in [0, {limits.int32_max}], got {_sanitize_untrusted(idx)}"
+            )
+        if idx in seen:
+            raise ValueError(f"qf_multigpu: duplicate GPU index {idx} in inventory")
+        seen.add(idx)
+        name = (
+            str(item.name)
+            if not isinstance(item.name, (bytes, bytearray))
+            else bytes(item.name).decode("utf-8", errors="replace")
+        )
+        sm = max(0, int(item.sm))
+        vram = max(0, int(item.total_vram_bytes))
+        out.append(GpuInfo(index=idx, name=name, sm=sm, total_vram_bytes=vram))
+    out.sort(key=lambda g: g.index)
+    return tuple(out)
+
+
+def probe_gpu_inventory(
+    *,
+    gpu_probe: Callable[[], Sequence[GpuInfo]] | None = None,
+) -> tuple[GpuInfo, ...]:
+    """Probe visible GPUs via 4-tier fallback without initializing a CUDA context."""
+    import os
+    import sys
+
+    if gpu_probe is not None:
+        return _coerce_gpu_inventory(gpu_probe())
+
+    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if cvd is not None and cvd.strip() == "":
+        return ()
+
+    torch_mod = sys.modules.get("torch")
+    cuda = getattr(torch_mod, "cuda", None) if torch_mod is not None else None
+    if cuda is not None:
+        try:
+            is_init_fn = getattr(cuda, "is_initialized", None)
+            if callable(is_init_fn) and is_init_fn() is True:
+                return _probe_via_torch(cuda)
+        except Exception:  # noqa: BLE001
+            pass
+
+    drv = _probe_via_cuda_driver()
+    if drv is not None:
+        return drv
+
+    if cuda is not None:
+        try:
+            is_avail_fn = getattr(cuda, "is_available", None)
+            if callable(is_avail_fn) and is_avail_fn() is True:
+                return _probe_via_torch(cuda)
+        except Exception:  # noqa: BLE001
+            pass
+    return ()
+
+
+def _vram_range_compatible(min_vram: int, max_vram: int, cand_vram: int, tol_pct: int) -> bool:
+    limits = _parallel_limits()
+    if cand_vram == 0 or min_vram == 0 or max_vram == 0:
+        return cand_vram == 0 and min_vram == 0 and max_vram == 0
+    new_min = min(min_vram, cand_vram)
+    new_max = max(max_vram, cand_vram)
+    return (new_max - new_min) <= (new_max * tol_pct // limits.percent_scale)
+
+
+def _label_with_suffix(base: str, suffix: str, max_len: int) -> str:
+    keep = max(0, max_len - len(suffix))
+    trimmed = base[:keep].strip()
+    if trimmed:
+        return f"{trimmed}{suffix}"
+    return suffix.strip()[:max_len]
+
+
+def _collision_groups(labels: list[str]) -> list[list[int]]:
+    buckets: dict[str, list[int]] = {}
+    for i, lbl in enumerate(labels):
+        buckets.setdefault(lbl.casefold(), []).append(i)
+    return [idxs for idxs in buckets.values() if len(idxs) > 1]
+
+
+def _build_gpu_combinations(inventory: Sequence[GpuInfo]) -> tuple[GpuCombo, ...]:
+    limits = _parallel_limits()
+    if not inventory:
+        return ()
+
+    coerced = _coerce_gpu_inventory(inventory)
+    ordered = sorted(coerced, key=lambda g: (-g.total_vram_bytes, g.index))
+    groups: list[dict[str, Any]] = []
+    for gpu in ordered:
+        disp = normalize_gpu_display_name(gpu.name, sm=gpu.sm)
+        matched = None
+        for grp in groups:
+            if (
+                gpu.sm == grp["sm"]
+                and disp.casefold() == grp["base_name"].casefold()
+                and _vram_range_compatible(
+                    grp["min_vram"],
+                    grp["max_vram"],
+                    gpu.total_vram_bytes,
+                    limits.vram_cluster_rel_tol_pct,
+                )
+            ):
+                matched = grp
+                break
+        if matched is None:
+            groups.append(
+                {
+                    "devices": [gpu.index],
+                    "sm": gpu.sm,
+                    "base_name": disp,
+                    "min_vram": gpu.total_vram_bytes,
+                    "max_vram": gpu.total_vram_bytes,
+                    "ref_vram_bytes": gpu.total_vram_bytes,
+                }
+            )
+        else:
+            matched["devices"].append(gpu.index)
+            matched["min_vram"] = min(matched["min_vram"], gpu.total_vram_bytes)
+            matched["max_vram"] = max(matched["max_vram"], gpu.total_vram_bytes)
+            matched["ref_vram_bytes"] = matched["max_vram"]
+
+    for grp in groups:
+        grp["devices"].sort()
+    groups.sort(key=lambda g: (-int(g["sm"]), -int(g["ref_vram_bytes"]), int(g["devices"][0])))
+
+    labels = [str(grp["base_name"]) for grp in groups]
+
+    # Pass 1: disambiguate distinct SM architectures sharing a display name.
+    for idxs in _collision_groups(labels):
+        if len({groups[i]["sm"] for i in idxs}) > 1:
+            for i in idxs:
+                sm_val = int(groups[i]["sm"])
+                suffix = f" SM{sm_val // limits.sm_major_scale}.{sm_val % limits.sm_major_scale}"
+                labels[i] = _label_with_suffix(labels[i], suffix, limits.max_name_len)
+
+    # Pass 2: append rounded GB when colliding groups differ in VRAM.
+    pass2_bases: dict[int, str] = {}
+    for idxs in _collision_groups(labels):
+        if len({groups[i]["ref_vram_bytes"] for i in idxs}) > 1:
+            for i in idxs:
+                pass2_bases[i] = labels[i]
+                gb = round(groups[i]["ref_vram_bytes"] / limits.bytes_per_gib)
+                labels[i] = _label_with_suffix(labels[i], f" {gb}GB", limits.max_name_len)
+
+    # Pass 3a/3b: selectively refine ONLY remaining colliding groups (1-decimal GB, then MiB).
+    for idxs in _collision_groups(labels):
+        if len({groups[i]["ref_vram_bytes"] for i in idxs}) > 1:
+            for i in idxs:
+                base = pass2_bases.get(i, labels[i])
+                gb_f = groups[i]["ref_vram_bytes"] / limits.bytes_per_gib
+                labels[i] = _label_with_suffix(base, f" {gb_f:.1f}GB", limits.max_name_len)
+    for idxs in _collision_groups(labels):
+        if len({groups[i]["ref_vram_bytes"] for i in idxs}) > 1:
+            for i in idxs:
+                base = pass2_bases.get(i, labels[i])
+                mib = groups[i]["ref_vram_bytes"] // limits.bytes_per_mib
+                labels[i] = _label_with_suffix(base, f" {mib}MiB", limits.max_name_len)
+
+    # Pass 4: deterministic unique anchor fallback.
+    for idxs in _collision_groups(labels):
+        for i in idxs:
+            labels[i] = _label_with_suffix(
+                labels[i],
+                f" #{groups[i]['devices'][0]}",
+                limits.max_name_len,
+            )
+
+    for grp, label_name in zip(groups, labels):
+        grp["label_name"] = label_name
+
+    combos: list[GpuCombo] = []
+    # Multi-GPU prefix combinations first, descending by world size per homogeneous group.
+    for grp in groups:
+        devs: list[int] = grp["devices"]
+        max_n = min(len(devs), limits.max_devices)
+        for n in range(max_n, 1, -1):
+            sub = tuple(devs[:n])
+            idx_csv = ",".join(str(d) for d in sub)
+            combos.append(
+                GpuCombo(
+                    label=f"{n}x {grp['label_name']} ({idx_csv})",
+                    devices=sub,
+                    sm=int(grp["sm"]),
+                    display_name=str(grp["label_name"]),
+                    ref_vram_bytes=int(grp["ref_vram_bytes"]),
+                )
+            )
+    # Single-GPU targets after all multi-GPU options.
+    for grp in groups:
+        for dev in grp["devices"]:
+            combos.append(
+                GpuCombo(
+                    label=f"1x {grp['label_name']} ({dev})",
+                    devices=(int(dev),),
+                    sm=int(grp["sm"]),
+                    display_name=str(grp["label_name"]),
+                    ref_vram_bytes=int(grp["ref_vram_bytes"]),
+                )
+            )
+    return tuple(combos)
+
+
+def list_gpu_combinations(
+    *,
+    gpu_probe: Callable[[], Sequence[GpuInfo]] | None = None,
+) -> tuple[GpuCombo, ...]:
+    """Return ordered homogeneous multi-GPU and single-GPU combinations detected on this host."""
+    return _build_gpu_combinations(probe_gpu_inventory(gpu_probe=gpu_probe))
+
+
+def gpu_devices_choices(
+    *,
+    gpu_probe: Callable[[], Sequence[GpuInfo]] | None = None,
+) -> list[str]:
+    """Return ComfyUI COMBO options starting with 'auto'."""
+    return [GPU_DEVICES_AUTO, *(c.label for c in list_gpu_combinations(gpu_probe=gpu_probe))]
+
+
+def gpu_devices_input(
+    *,
+    tooltip: str | None = None,
+    gpu_probe: Callable[[], Sequence[GpuInfo]] | None = None,
+) -> tuple[list[str], dict[str, Any]]:
+    """Build a ComfyUI optional COMBO input specification for ``gpu_devices``."""
+    return (
+        gpu_devices_choices(gpu_probe=gpu_probe),
+        {
+            "default": GPU_DEVICES_AUTO,
+            "tooltip": GPU_DEVICES_DIT_TOOLTIP if tooltip is None else tooltip,
+        },
+    )
+
+
+def parse_gpu_combo_syntax(raw: Any) -> tuple[int, ...]:
+    """Strictly validate canonical ``'<N>x <name> (<i,j,...>)'`` syntax in linear time."""
+    limits = _parallel_limits()
+    if not isinstance(raw, str):
+        raise ValueError(
+            f"qf_multigpu: gpu_devices must be a string, got {type(raw).__name__}"
+        )
+    if len(raw) > limits.max_combo_len:
+        raise ValueError(
+            f"qf_multigpu: gpu_devices exceeds max length {limits.max_combo_len}: {_sanitize_untrusted(raw)}"
+        )
+    match = _GPU_COMBO_RE.fullmatch(raw)
+    if match is None:
+        raise ValueError(f"qf_multigpu: invalid gpu_devices value {_sanitize_untrusted(raw)}")
+    count = int(match.group(1))
+    if count > limits.max_devices:
+        raise ValueError(
+            f"qf_multigpu: gpu_devices supports at most {limits.max_devices} GPUs, got {count}"
+        )
+    idx_parts = match.group(3).split(",")
+    if len(idx_parts) != count:
+        raise ValueError(
+            f"qf_multigpu: gpu_devices count ({count}) does not match index list length ({len(idx_parts)})"
+        )
+    indices: list[int] = []
+    seen: set[int] = set()
+    for part in idx_parts:
+        idx = int(part)
+        if idx < 0 or idx > limits.int32_max:
+            raise ValueError(
+                f"qf_multigpu: gpu_devices index out of int32 range [0, {limits.int32_max}]: {idx}"
+            )
+        if idx in seen:
+            raise ValueError(f"qf_multigpu: duplicate device index {idx} in gpu_devices")
+        seen.add(idx)
+        indices.append(idx)
+    return tuple(indices)
+
+
+def validate_gpu_devices_input(raw: Any) -> str:
+    """Validate a loader ``gpu_devices`` dropdown value (accepts 'auto' or valid combo syntax)."""
+    if raw == GPU_DEVICES_AUTO:
+        return GPU_DEVICES_AUTO
+    parse_gpu_combo_syntax(raw)
+    return raw
+
+
+def _lookup_validated_gpu_combo(
+    raw: str,
+    live_inv: tuple[GpuInfo, ...],
+    *,
+    allow_foreign_fallback: bool = True,
+    log_fn: Callable[[str], None] | None = None,
+) -> GpuCombo | None:
+    combos = _build_gpu_combinations(live_inv)
+    by_label = {c.label: c for c in combos}
+    if raw in by_label:
+        return by_label[raw]
+    if allow_foreign_fallback:
+        avail = ", ".join(c.label for c in combos) or "none"
+        _emit_warning(
+            f"[QuantFunc] gpu_devices={_sanitize_untrusted(raw)} is not available on this host "
+            f"(available: {avail}); falling back to auto (single GPU).",
+            log_fn,
+        )
+        return None
+    raise ValueError(
+        f"qf_multigpu: gpu_devices={_sanitize_untrusted(raw)} is not available on this host"
+    )
+
+
+def resolve_gpu_combo(
+    raw: Any,
+    *,
+    gpu_probe: Callable[[], Sequence[GpuInfo]] | None = None,
+    inventory: Sequence[GpuInfo] | None = None,
+    allow_foreign_fallback: bool = True,
+    log_fn: Callable[[str], None] | None = None,
+) -> GpuCombo | None:
+    """Resolve a canonical ``gpu_devices`` selection against live host GPU inventory."""
+    if raw is None or raw == GPU_DEVICES_AUTO:
+        return None
+    validate_gpu_devices_input(raw)
+    live_inv = _coerce_gpu_inventory(inventory) if inventory is not None else probe_gpu_inventory(gpu_probe=gpu_probe)
+    return _lookup_validated_gpu_combo(
+        raw,
+        live_inv,
+        allow_foreign_fallback=allow_foreign_fallback,
+        log_fn=log_fn,
+    )
+
+
+def _resolve_combo_to_parallel_config(
+    gpu_devices: str,
+    inventory: tuple[GpuInfo, ...],
+    *,
+    sm_probe: Callable[[int], int | None] | None = None,
+    device_count_probe: Callable[[], int | None] | None = None,
+    allow_foreign_fallback: bool = True,
+    log_fn: Callable[[str], None] | None = None,
+) -> tuple[
+    dict[str, Any] | None,
+    Callable[[int], int | None] | None,
+    Callable[[], int | None] | None,
+]:
+    inv_sm_map = {int(g.index): int(g.sm) for g in inventory}
+    eff_count_probe = (
+        device_count_probe
+        if device_count_probe is not None
+        else (lambda: (max(g.index for g in inventory) + 1) if inventory else 0)
+    )
+    eff_sm_probe = (
+        sm_probe
+        if sm_probe is not None
+        else (lambda d: inv_sm_map.get(int(d)) if (inv_sm_map.get(int(d)) or 0) > 0 else None)
+    )
+    combo = _lookup_validated_gpu_combo(
+        gpu_devices,
+        inventory,
+        allow_foreign_fallback=allow_foreign_fallback,
+        log_fn=log_fn,
+    )
+    if combo is None:
+        return None, eff_sm_probe, eff_count_probe
+    eff_par = normalize_parallel_config(
+        {"devices": list(combo.devices), "primary_device": int(combo.devices[0])},
+        sm_probe=eff_sm_probe,
+        device_count_probe=eff_count_probe,
+    )
+    return eff_par, eff_sm_probe, eff_count_probe
+
+
+def resolve_loader_parallel_config(
+    parallel_config: Mapping[str, Any] | None,
+    gpu_devices: Any = GPU_DEVICES_AUTO,
+    *,
+    gpu_probe: Callable[[], Sequence[GpuInfo]] | None = None,
+    sm_probe: Callable[[int], int | None] | None = None,
+    device_count_probe: Callable[[], int | None] | None = None,
+    allow_foreign_fallback: bool = True,
+    log_fn: Callable[[str], None] | None = None,
+) -> dict[str, Any] | None:
+    """Resolve effective loader parallel configuration with single-probe consistency.
+
+    Precedence: wired ``parallel_config`` > non-'auto' ``gpu_devices`` > 'auto' (returns ``None``).
+    """
+    if parallel_config is not None:
+        if not isinstance(parallel_config, Mapping):
+            raise ValueError(
+                f"qf_multigpu: parallel_config must be a mapping or None, got {type(parallel_config).__name__}"
+            )
+        if gpu_devices is not None and gpu_devices != GPU_DEVICES_AUTO:
+            _emit_warning(
+                f"[QuantFunc] Both parallel_config wire and gpu_devices={_sanitize_untrusted(gpu_devices)} "
+                "are set; using explicit parallel_config.",
+                log_fn,
+            )
+        return normalize_parallel_config(
+            parallel_config,
+            sm_probe=sm_probe,
+            device_count_probe=device_count_probe,
+        )
+
+    if gpu_devices is None or gpu_devices == GPU_DEVICES_AUTO:
+        return None
+
+    validate_gpu_devices_input(gpu_devices)
+    inventory = probe_gpu_inventory(gpu_probe=gpu_probe)
+    eff_par, _eff_sm, _eff_cnt = _resolve_combo_to_parallel_config(
+        gpu_devices,
+        inventory,
+        sm_probe=sm_probe,
+        device_count_probe=device_count_probe,
+        allow_foreign_fallback=allow_foreign_fallback,
+        log_fn=log_fn,
+    )
+    return eff_par
+
+
+def resolve_vsr_loader_parallel_config(
+    parallel_config: Mapping[str, Any] | None,
+    gpu_devices: Any = GPU_DEVICES_AUTO,
+    *,
+    gpu_probe: Callable[[], Sequence[GpuInfo]] | None = None,
+    sm_probe: Callable[[int], int | None] | None = None,
+    device_count_probe: Callable[[], int | None] | None = None,
+    allow_foreign_fallback: bool = True,
+    log_fn: Callable[[str], None] | None = None,
+) -> tuple[
+    dict[str, Any] | None,
+    Callable[[int], int | None] | None,
+    Callable[[], int | None] | None,
+]:
+    """Single-probe helper shared by all VSR loaders returning ``(eff_par, eff_sm_probe, eff_count_probe)``."""
+    if parallel_config is not None or gpu_devices is None or gpu_devices == GPU_DEVICES_AUTO:
+        eff_par = resolve_loader_parallel_config(
+            parallel_config,
+            gpu_devices,
+            gpu_probe=gpu_probe,
+            sm_probe=sm_probe,
+            device_count_probe=device_count_probe,
+            allow_foreign_fallback=allow_foreign_fallback,
+            log_fn=log_fn,
+        )
+        return eff_par, sm_probe, device_count_probe
+
+    validate_gpu_devices_input(gpu_devices)
+    inventory = probe_gpu_inventory(gpu_probe=gpu_probe)
+    return _resolve_combo_to_parallel_config(
+        gpu_devices,
+        inventory,
+        sm_probe=sm_probe,
+        device_count_probe=device_count_probe,
+        allow_foreign_fallback=allow_foreign_fallback,
+        log_fn=log_fn,
     )
 
 
 def _default_device_count() -> int | None:
     try:
-        import torch
-
-        if not torch.cuda.is_available():
-            return 0
-        return int(torch.cuda.device_count())
+        return len(probe_gpu_inventory())
     except Exception:  # noqa: BLE001
         return None
 
 
 def _default_device_sm(device_idx: int) -> int | None:
     try:
-        import torch
-
-        major, minor = torch.cuda.get_device_capability(int(device_idx))
-        return int(major) * 10 + int(minor)
+        target = int(device_idx)
+        for gpu in probe_gpu_inventory():
+            if gpu.index == target and gpu.sm > 0:
+                return int(gpu.sm)
+        return None
     except Exception:  # noqa: BLE001
         return None
 

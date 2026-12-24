@@ -4,9 +4,11 @@ Pure stdlib (ctypes + typing) with zero side effects at import time.
 Structs and function signatures mirror include/qf_capi.h verbatim.
 """
 import ctypes
+import json
 import os
 import re
 from typing import NamedTuple, Optional
+from urllib.parse import urlsplit
 
 # qf_status_t (include/qf_capi.h)
 QF_OK = 0
@@ -48,6 +50,7 @@ class QFAuthConfig(ctypes.Structure):
         ("cache_dir", ctypes.c_char_p),
         ("device_id", ctypes.c_int32),
         ("plugin_promo_code", ctypes.c_char_p),
+        ("fallback_endpoints", ctypes.c_char_p),
     ]
 
 
@@ -935,6 +938,11 @@ QF_CLIP_FMT_UNKNOWN = 0
 QF_CLIP_FMT_NVFP4 = 1
 QF_CLIP_FMT_INT8_CONVROT = 2
 QF_CLIP_FMT_A8W4 = 3
+QF_CLIP_FMT_MIXED = 4
+QF_CLIP_FMT_CONVROT_W4A8 = 5
+QF_CLIP_FMT_SYM_INT4 = 6
+QF_CLIP_FMT_FP8 = 7
+QF_CLIP_FMT_DENSE = 8
 
 QF_CLIP_ARCH_UNKNOWN = 0
 QF_CLIP_ARCH_QWEN3 = 1
@@ -946,7 +954,9 @@ QF_CLIP_ARCH_UMT5 = 6
 QF_CLIP_ARCH_GEMMA3 = 7
 
 QF_CLIP_CFG_FLAG_RESPECT_FULL_PREC_MM = 1 << 0
-QF_CLIP_CFG_FLAG_KNOWN_MASK = 0x1
+QF_CLIP_CFG_FLAG_NVFP4_W4A16_EXEC = 1 << 1
+QF_CLIP_CFG_FLAG_NVFP4_MXFP8_EXEC = 1 << 2
+QF_CLIP_CFG_FLAG_KNOWN_MASK = 0x7
 
 QF_CLIP_FLAG_FINAL_NORM_TAPS = 1 << 0
 QF_CLIP_FLAG_OUTPUT_FP32 = 1 << 1
@@ -1072,15 +1082,105 @@ def bind_optional_signatures(lib, signatures, *, cache_attr=None):
     return True
 
 
-# -- Private v0.0.29 auth-config & plugin promo code helpers ------------------
+# -- Private v0.0.29/v0.0.30 auth-config, promo code & fallback helpers -------
 # Kept outside frozen 35-symbol __all__ and free of module-level numeric constants.
 
 _PLUGIN_PROMO_CODE_RE = re.compile(r"^[A-HJ-NP-Z2-9]{8}$", re.ASCII)
 _ENV_PLUGIN_CODE_VARS = ("QUANTFUNC_PLUGIN_CODE", "QF_PLUGIN_CODE")
+_ENV_FALLBACK_ENDPOINTS = "QF_FALLBACK_ENDPOINTS"
 _CDLL_RUNTIME_VERSION_RE = re.compile(
     r"^(?:quantfunc\s+)?v?(\d+)\.(\d+)\.(\d+)(?:\+[A-Za-z0-9._-]+)?$"
 )
 _CDLL_SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
+
+
+def _normalize_fallback_endpoints(raw) -> list[str]:
+    """Normalize fallback_endpoints to validated, deduplicated HTTPS origin-only URLs."""
+    max_entries = 8
+    max_url_len = 512
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = bytes(raw).decode("utf-8")
+        except UnicodeDecodeError:
+            return []
+    items = None
+    if isinstance(raw, (list, tuple)):
+        items = raw
+    elif isinstance(raw, str):
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+            return []
+        trimmed = raw.strip()
+        if not trimmed or trimmed.lower() == "none" or trimmed == "[]":
+            return []
+        if trimmed.startswith("["):
+            try:
+                parsed_json = json.loads(trimmed)
+            except ValueError:
+                return []
+            if not isinstance(parsed_json, list):
+                return []
+            items = parsed_json
+        else:
+            items = trimmed.split(",")
+    else:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in item):
+            continue
+        cleaned = item.strip().rstrip("/")
+        if not cleaned or len(cleaned) > max_url_len:
+            continue
+        if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in cleaned):
+            continue
+        if any(ch in cleaned for ch in ("\\", "?", "#", "@")):
+            continue
+        try:
+            parsed = urlsplit(cleaned)
+            port = parsed.port
+            host = parsed.hostname
+        except ValueError:
+            continue
+        if parsed.scheme.lower() != "https":
+            continue
+        if parsed.username is not None or parsed.password is not None:
+            continue
+        if parsed.path or parsed.query or parsed.fragment:
+            continue
+        if parsed.netloc.endswith(":"):
+            continue
+        if port is not None and (port < 1 or port > 65535):
+            continue
+        if not host or host.startswith(".") or host.endswith(".") or ".." in host:
+            continue
+        key = cleaned.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(cleaned)
+        if len(out) >= max_entries:
+            break
+    return out
+
+
+def _resolve_fallback_endpoints(user_doc=None, default_doc=None, *, env=None) -> list[str]:
+    """Resolve fallback_endpoints: QF_FALLBACK_ENDPOINTS > user config key > default config key > []."""
+    eff_env = os.environ if env is None else env
+    if _ENV_FALLBACK_ENDPOINTS in eff_env:
+        return _normalize_fallback_endpoints(eff_env.get(_ENV_FALLBACK_ENDPOINTS))
+    if isinstance(user_doc, dict) and "fallback_endpoints" in user_doc:
+        return _normalize_fallback_endpoints(user_doc["fallback_endpoints"])
+    if isinstance(default_doc, dict) and "fallback_endpoints" in default_doc:
+        return _normalize_fallback_endpoints(default_doc["fallback_endpoints"])
+    return []
+
+
+def _serialize_fallback_endpoints(raw) -> str:
+    """Serialize normalized fallback_endpoints as a compact JSON array string (empty -> '[]')."""
+    return json.dumps(_normalize_fallback_endpoints(raw), ensure_ascii=False, separators=(",", ":"))
 
 
 def _normalize_plugin_promo_code(raw) -> str:
@@ -1168,9 +1268,10 @@ def _bind_and_build_auth_config(
     cache_dir=None,
     device_id=0,
     plugin_promo_code=None,
+    fallback_endpoints=None,
     engine_version_fn=None,
 ):
-    """Lazily bind qf_auth_configure on real CDLLs and build a 40B/48B-safe QFAuthConfig."""
+    """Lazily bind qf_auth_configure on real CDLLs and build a 40B/48B/56B-safe QFAuthConfig."""
     is_real_cdll = isinstance(lib, ctypes.CDLL)
     fn = getattr(lib, "qf_auth_configure", None)
     auth_cls = QFAuthConfig
@@ -1195,17 +1296,37 @@ def _bind_and_build_auth_config(
         else:
             eff_ver = _probe_cdll_engine_version_tuple(lib)
     has_promo_field = hasattr(auth_cls, "plugin_promo_code")
-    use_v1_size = (not has_promo_field) or (is_real_cdll and (eff_ver is None or eff_ver < (0, 0, 29)))
+    has_fallback_field = hasattr(auth_cls, "fallback_endpoints")
+    if is_real_cdll:
+        if eff_ver is None or eff_ver < (0, 0, 29):
+            abi_ver = 1
+        elif eff_ver < (0, 0, 30):
+            abi_ver = 2
+        else:
+            abi_ver = 3
+    else:
+        abi_ver = 3
+    if not has_promo_field:
+        abi_ver = 1
+    elif not has_fallback_field and abi_ver > 2:
+        abi_ver = 2
 
     b_url = server_url.encode("utf-8") if isinstance(server_url, str) else server_url
     b_key = api_key.encode("utf-8") if isinstance(api_key, str) else api_key
     b_cache = cache_dir.encode("utf-8") if isinstance(cache_dir, str) else cache_dir
-    if use_v1_size:
+    if abi_ver == 1:
         b_promo = None
+        b_fallback = None
         struct_size = auth_cls.plugin_promo_code.offset if has_promo_field else ctypes.sizeof(auth_cls)
+    elif abi_ver == 2:
+        norm_promo = _normalize_plugin_promo_code(plugin_promo_code)
+        b_promo = norm_promo.encode("utf-8") if norm_promo else None
+        b_fallback = None
+        struct_size = auth_cls.fallback_endpoints.offset if has_fallback_field else ctypes.sizeof(auth_cls)
     else:
         norm_promo = _normalize_plugin_promo_code(plugin_promo_code)
         b_promo = norm_promo.encode("utf-8") if norm_promo else None
+        b_fallback = _serialize_fallback_endpoints(fallback_endpoints).encode("utf-8")
         struct_size = ctypes.sizeof(auth_cls)
 
     cfg_kwargs = {
@@ -1217,6 +1338,8 @@ def _bind_and_build_auth_config(
     }
     if has_promo_field:
         cfg_kwargs["plugin_promo_code"] = b_promo
+    if has_fallback_field:
+        cfg_kwargs["fallback_endpoints"] = b_fallback
     cfg = auth_cls(**cfg_kwargs)
-    cfg._keep = [b_url, b_key, b_cache, b_promo]
+    cfg._keep = [b_url, b_key, b_cache, b_promo, b_fallback]
     return cfg, fn

@@ -221,6 +221,22 @@ def _effective_body(src, cls, meth):
     return ""
 
 
+def _read_plugin_source(path):
+    """Read logical source for decomposed root facades in the real plugin dir; read raw for temp-dir probes."""
+    ap = os.path.abspath(path)
+    base = os.path.basename(ap)
+    tests_dir = os.path.dirname(os.path.abspath(__file__))
+    real_plugin = os.path.dirname(tests_dir)
+    if os.path.dirname(ap) == real_plugin:
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        import _source_map as _sm  # noqa: PLC0415
+        if base in _sm.LEGACY_TO_SUBMODULES:
+            return _sm.read_logical_source(real_plugin, base)
+    with open(ap, encoding="utf-8", errors="replace") as fh:
+        return fh.read()
+
+
 def _compute(comfy_root, model):
     """Pure scan for ONE model. Returns (consumed, guarded, covered_present, uncovered) as sorted lists, or
     None on a parse miss (comfy layout changed / plugin reject-list not found). No printing — the callers
@@ -242,7 +258,7 @@ def _compute(comfy_root, model):
     plugin_path = _resolve_plugin_path(model)
     if not os.path.isfile(plugin_path):
         return None  # plugin file not found — parse miss, not a false PASS
-    pm = open(plugin_path, encoding="utf-8", errors="replace").read()
+    pm = _read_plugin_source(plugin_path)
     m = re.search(r"_ENGINE_IGNORED_COND_KEYS\s*=\s*\(([^)]*)\)", pm, re.S)
     guarded = set(re.findall(r'["\']([a-z_]+)["\']', m.group(1))) if m else set()
     uncovered = consumed - guarded - model.covered_elsewhere
@@ -256,7 +272,7 @@ def _row_defect(model):
     pp = _resolve_plugin_path(model)
     if not os.path.isfile(pp):
         return f"{model.comfy_class}: plugin file not found: {pp}"
-    if "_ENGINE_IGNORED_COND_KEYS" not in open(pp, encoding="utf-8", errors="replace").read():
+    if "_ENGINE_IGNORED_COND_KEYS" not in _read_plugin_source(pp):
         return f"{model.comfy_class}: plugin {model.plugin} has no _ENGINE_IGNORED_COND_KEYS"
     return None
 
@@ -280,7 +296,7 @@ def _derived_roster_defects():
         if not fn.endswith(".py"):
             continue
         try:
-            src = open(os.path.join(_PLUGIN_DIR, fn), encoding="utf-8", errors="replace").read()
+            src = _read_plugin_source(os.path.join(_PLUGIN_DIR, fn))
         except OSError:
             continue
         # `class QF<Name>Model(comfy.model_base.<Base>):` — the native-seam pattern. <Base> (WAN21/LTXV/…) is

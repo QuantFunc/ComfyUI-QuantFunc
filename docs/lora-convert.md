@@ -32,7 +32,7 @@ python3 qf_lora_convert.py \
 python3 qf_lora_convert.py \
     --in  my_kohya_lora.safetensors \
     --out my_kohya_lora-diff.safetensors \
-    --model /path/to/ComfyUI/models/diffusion_models/krea2-turbo-quantfunc-int4-r32.safetensors
+    --model /path/to/ComfyUI/models/diffusion_models/krea2_turbo_quantfunc_int4.safetensors
 
 # 自检:对任意 diffusers 形 LoRA 做「合成 kohya 孪生 → 转回」的 round-trip,
 # 断言模块集合与张量字节完全一致

@@ -27,12 +27,24 @@ import weakref
 import torch  # available on this box (torchvision/torchaudio are ABI-broken, but torch itself imports)
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
+_PLUGIN_ROOT = os.path.dirname(_HERE)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import _source_map as _sm  # noqa: E402
 _SRC = os.environ.get("QF_LTXSAFETY_TEST_SRC") or os.path.join(_HERE, "..", "qf_ltx_modelpatcher.py")
 
 
+def _read_plugin_or_raw(path):
+    ap = os.path.abspath(path)
+    base = os.path.basename(ap)
+    if os.path.dirname(ap) == os.path.abspath(_PLUGIN_ROOT) and base in _sm.LEGACY_TO_SUBMODULES:
+        return _sm.read_logical_source(_PLUGIN_ROOT, base)
+    with open(ap, encoding="utf-8", errors="replace") as fh:
+        return fh.read()
+
 
 def _src_text():
-    return open(_SRC, encoding="utf-8", errors="replace").read()
+    return _read_plugin_or_raw(_SRC)
 
 
 def _extract_method(src_text, cls, meth):
@@ -62,7 +74,7 @@ def _extract_module_fn(src_text, name):
 
 
 def _shared_src_text():
-    return open(_SHARED_SRC, encoding="utf-8", errors="replace").read()
+    return _read_plugin_or_raw(_SHARED_SRC)
 
 
 def _bind_shared_helper(comfy):
@@ -175,11 +187,13 @@ _QFE_STUB = types.SimpleNamespace(info=lambda *a, **k: None)
 def _ltx_mock_factory(src, comfy):
     """A mock-`self` maker for extra_conds: binds real QFSessionModelMixin guards and QFLTXModel hooks."""
     shared_src = _shared_src_text()
+    _run_id_cv = ContextVar("quantfunc_run_id", default=None)
     mixin_ns = {
         "ContextVar": ContextVar,
         "weakref": weakref,
         "qfe": _QFE_STUB,
-        "_QF_RUN_ID": ContextVar("quantfunc_run_id", default=None),
+        "_QF_RUN_ID": _run_id_cv,
+        "_cp": types.SimpleNamespace(_QF_RUN_ID=_run_id_cv),
     }
     for mname in ("_reset_run_cond_state", "_begin_extra_conds_guard", "_reject_ignored_conds"):
         exec(_extract_method(shared_src, "QFSessionModelMixin", mname), mixin_ns)  # noqa: S102
@@ -418,7 +432,7 @@ def _t_shared_interrupt_helper(src):
     a BaseException-derived interrupt (an `except Exception` rewrite MISSES it → end_calls==0 → FAIL), and
     is a no-op without an interrupt."""
     fam_srcs = {"qf_ltx_modelpatcher.py": src}
-    fam_srcs.update({f: open(p, encoding="utf-8", errors="replace").read() for f, p in _OTHER_FAMILY_SRCS.items()})
+    fam_srcs.update({f: _read_plugin_or_raw(p) for f, p in _OTHER_FAMILY_SRCS.items()})
     bad = 0
     def _code_lines(text):
         return [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
@@ -505,7 +519,7 @@ def _t_scale_latent_inpaint(src):
         if overrides(src, cls):
             print(f"  [FAIL] {cls} overrides scale_latent_inpaint (must be inherited)")
             return 1
-    if not overrides(open(_OTHER_FAMILY_SRCS["qf_h3_modelpatcher.py"], encoding="utf-8", errors="replace").read(), "QFH3Model"):
+    if not overrides(_read_plugin_or_raw(_OTHER_FAMILY_SRCS["qf_h3_modelpatcher.py"]), "QFH3Model"):
         print("  [FAIL] positive control: QFH3Model no longer overrides scale_latent_inpaint")
         return 1
     print("  scale_latent_inpaint: OK (inherited by LTX/LTXAV, overridden by H3)")
@@ -625,9 +639,25 @@ def _t_begin_audio_receipt(src):
 
     qfe = types.SimpleNamespace(QFSessionBeginParams=_Bpx, QF_OK=0, QF_ERR_BUSY=6,
                                 options_use_cond_select=lambda _o: False,
+                                make_status_runtime_error=lambda msg, st: RuntimeError(msg),
+                                is_oom_exception=lambda _e: False,
                                 last_err=lambda lib: "begin refused (test)", info=_info)
-    ons_ns = {"ctypes": _ct, "json": _json, "time": _time, "qfe": qfe, "_BUSY_BEGIN_RETRY_S": 2.0}
+    ons_ns = {
+        "ctypes": _ct,
+        "json": _json,
+        "time": _time,
+        "qfe": qfe,
+        "_BUSY_BEGIN_RETRY_S": 2.0,
+        "_cp": types.SimpleNamespace(
+            _BUSY_BEGIN_RETRY_S=2.0,
+            _has_ample_vram_headroom_to_skip_soft_empty=lambda *_a, **_kw: False,
+        ),
+    }
     exec(_extract_method(_shared_src_text(), "QFSessionModelMixin", "_open_native_session"), ons_ns)  # noqa: S102
+    exec(_extract_method(_shared_src_text(), "QFSessionModelMixin", "_clear_pending_cfg_state"), ons_ns)  # noqa: S102
+    exec(_extract_method(_shared_src_text(), "QFSessionModelMixin", "_recover_after_error"), ons_ns)  # noqa: S102
+    exec(_extract_method(_shared_src_text(), "QFSessionModelMixin", "_resolve_cond_select_options"), ons_ns)  # noqa: S102
+    exec(_extract_method(_shared_src_text(), "QFSessionModelMixin", "_effective_cond_select_options"), ons_ns)  # noqa: S102
     fn, _ = _bind(src, "_begin", {"ctypes": _ct, "json": _json, "time": _time, "qfe": qfe,
                                   "_qf_dtype": lambda dt: 0})
 
@@ -648,6 +678,10 @@ def _t_begin_audio_receipt(src):
                                    _pending_frame_t_scale=video, _pending_audio_frame_t_scale=audio,
                                    residency_opts=lambda: {}, _begin_extra_opts=lambda: {})
         me._open_native_session = types.MethodType(ons_ns["_open_native_session"], me)
+        me._clear_pending_cfg_state = types.MethodType(ons_ns["_clear_pending_cfg_state"], me)
+        me._recover_after_error = types.MethodType(ons_ns["_recover_after_error"], me)
+        me._resolve_cond_select_options = types.MethodType(ons_ns["_resolve_cond_select_options"], me)
+        me._effective_cond_select_options = types.MethodType(ons_ns["_effective_cond_select_options"], me)
         return me, sent
 
     def _receipts():

@@ -346,7 +346,7 @@ def main():
         sys.exit("--comfy is required (or --dry-run)")
     out = os.path.abspath(a.out or tempfile.mkdtemp(prefix="qf-e2e-"))
     stage, tls = os.path.join(out, "stage"), tempfile.mkdtemp(prefix="qf-e2e-tls-")
-    env = {k: v for k, v in os.environ.items() if k not in ("QF_NATIVE_SO_PATH", "QF_NATIVE_KEYFILE", "SSL_CERT_FILE")}
+    env = {k: v for k, v in os.environ.items() if k not in ("QF_NATIVE_SO_PATH", "QF_CONFIG_PATH", "QF_NATIVE_KEYFILE", "SSL_CERT_FILE")}
     for k in ("NO_PROXY", "no_proxy"):     # the local stage and ComfyUI are loopback: never through a box proxy
         env[k] = ",".join(x for x in (env.get(k, ""), "127.0.0.1,localhost") if x)
     print(f"plugin {PLUGIN} | out {out} | bin\\windows holds {sorted(os.listdir(os.path.join(PLUGIN, 'bin', 'windows')))}")

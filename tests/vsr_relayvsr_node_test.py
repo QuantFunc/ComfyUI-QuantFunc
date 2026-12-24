@@ -97,7 +97,7 @@ def test_relayvsr_scale_validation_and_header_crosscheck() -> None:
                 "relayvsr_x4.safetensors",
                 "relayvsr_flash_vae.safetensors",
                 upscale_factor="4",
-                parallel_config={"devices": [0, 1], "strategy": "stage_split"},
+                parallel_config={"devices": [0, 1], "strategy": "auto"},
                 _folder_paths=fp,
                 _runner=lambda **_kw: None,
                 _sm_probe=lambda _idx: 89,
@@ -1671,13 +1671,13 @@ def test_relayvsr_p0_speedup_and_pinned_host_output() -> None:
     assert "exceeds half" in msg_bad_ov
 
     # Mutation: removing tile_h == 0 clamp causes budget-shrunk plan_vsr_tiles to raise ValueError
-    common_path = os.path.join(REPO_ROOT, "qf_vsr_common.py")
+    common_path = os.path.join(REPO_ROOT, "qf_internal", "vsr", "tile_stream_planner.py")
     with open(common_path, encoding="utf-8") as cfh:
         common_src = cfh.read()
     clamp_anchor = "    eff_ov_h = min(overlap_h, eff_th // 2) if tile_h == 0 else overlap_h\n"
     assert clamp_anchor in common_src
     mut_src = common_src.replace(clamp_anchor, "    eff_ov_h = overlap_h\n", 1)
-    mut_ns: dict[str, Any] = {"__file__": common_path, "__name__": "_mut_vsr_ov_clamp"}
+    mut_ns: dict[str, Any] = {"__file__": common_path, "__name__": "qf_internal.vsr._mut_vsr_ov_clamp", "__package__": "qf_internal.vsr"}
     exec(compile(mut_src, common_path, "exec"), mut_ns)  # noqa: S102
     _assert_raises(
         ValueError,
@@ -1965,7 +1965,7 @@ def test_relayvsr_native_multigpu_reconcile_entitlement_and_fail_closed() -> Non
             "relayvsr_x4.safetensors",
             "relayvsr_flash_vae.safetensors",
             upscale_factor="4",
-            parallel_config={"devices": [0, 1], "strategy": "stage_split"},
+            parallel_config={"devices": [0, 1], "strategy": "auto"},
             _folder_paths=fp,
             _lib=mg_lib,
             _sm_probe=lambda _i: 89,
@@ -1998,7 +1998,7 @@ def test_relayvsr_native_multigpu_reconcile_entitlement_and_fail_closed() -> Non
                     upscaler.upscale,
                     pipe_1g,
                     inp,
-                    parallel_config={"devices": [0, 1], "strategy": "stage_split"},
+                    parallel_config={"devices": [0, 1], "strategy": "auto"},
                     _sm_probe=lambda _i: 89,
                     _device_count_probe=lambda: 2,
                 )
@@ -2021,7 +2021,7 @@ def test_relayvsr_native_multigpu_reconcile_entitlement_and_fail_closed() -> Non
                     color_correction="none",
                     tile_size=64,
                     tile_overlap=16,
-                    parallel_config={"devices": [0, 1], "strategy": "stage_split"},
+                    parallel_config={"devices": [0, 1], "strategy": "auto"},
                     _sm_probe=lambda _i: 89,
                     _device_count_probe=lambda: 2,
                 )
@@ -2034,17 +2034,44 @@ def test_relayvsr_native_multigpu_reconcile_entitlement_and_fail_closed() -> Non
                     upscaler.upscale,
                     pipe_2g,
                     inp,
-                    parallel_config={"devices": [1, 0], "strategy": "stage_split"},
+                    parallel_config={"devices": [1, 0], "strategy": "auto"},
                     _sm_probe=lambda _i: 89,
                     _device_count_probe=lambda: 2,
                 )
                 assert "QuantFuncRelayVSRLoader" in msg_swap_devs
+                for bad_strat, exp_code in (
+                    ("stage_split", "PAR_STRAT_UNSUP"),
+                    ("pipeline_split", "PAR_STRAT_UNSUP"),
+                    ("ulysses_sp", "VSR_PAR_ULYSSES_UNSUP"),
+                ):
+                    msg_bad = _assert_raises(
+                        ValueError,
+                        upscaler.upscale,
+                        pipe_2g,
+                        inp,
+                        parallel_config={"devices": [0, 1], "strategy": bad_strat},
+                        _sm_probe=lambda _i: 89,
+                        _device_count_probe=lambda: 2,
+                    )
+                    assert exp_code in msg_bad and "use 'auto'" in msg_bad
+                    _assert_raises(
+                        ValueError,
+                        loader.load,
+                        "relayvsr_x4.safetensors",
+                        "relayvsr_flash_vae.safetensors",
+                        upscale_factor="4",
+                        parallel_config={"devices": [0, 1], "strategy": bad_strat},
+                        _folder_paths=fp,
+                        _lib=mg_lib,
+                        _sm_probe=lambda _i: 89,
+                        _device_count_probe=lambda: 2,
+                    )
                 msg_swap_strat = _assert_raises(
                     ValueError,
                     upscaler.upscale,
                     pipe_2g,
                     inp,
-                    parallel_config={"devices": [0, 1], "strategy": "auto"},
+                    parallel_config={"devices": [0, 1], "strategy": "cfg_parallel"},
                     _sm_probe=lambda _i: 89,
                     _device_count_probe=lambda: 2,
                 )
@@ -2059,7 +2086,7 @@ def test_relayvsr_native_multigpu_reconcile_entitlement_and_fail_closed() -> Non
                     color_correction="none",
                     tile_size=64,
                     tile_overlap=16,
-                    parallel_config={"devices": [0, 1], "strategy": "stage_split"},
+                    parallel_config={"devices": [0, 1], "strategy": "auto"},
                     _sm_probe=lambda _i: 89,
                     _device_count_probe=lambda: 2,
                 )
@@ -2071,7 +2098,7 @@ def test_relayvsr_native_multigpu_reconcile_entitlement_and_fail_closed() -> Non
                     color_correction="none",
                     tile_size=64,
                     tile_overlap=16,
-                    parallel_config={"devices": [0, 1], "strategy": "stage_split"},
+                    parallel_config={"devices": [0, 1], "strategy": "auto"},
                     _runner=lambda **_kw: torch.zeros((2, 64, 64, 3)),
                     _sm_probe=lambda _i: 89,
                     _device_count_probe=lambda: 2,

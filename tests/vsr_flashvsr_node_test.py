@@ -2087,7 +2087,7 @@ def test_flashvsr_native_multigpu_reconcile_entitlement_and_fail_closed() -> Non
             "flashvsr_tcdecoder.safetensors",
             "embedded",
             mode="tiny_long",
-            parallel_config={"devices": [0, 1], "strategy": "stage_split"},
+            parallel_config={"devices": [0, 1], "strategy": "auto"},
             _folder_paths=fp,
             _lib=mg_lib,
             _sm_probe=lambda _i: 89,
@@ -2147,7 +2147,7 @@ def test_flashvsr_native_multigpu_reconcile_entitlement_and_fail_closed() -> Non
                     color_correction="none",
                     tile_size=128,
                     tile_overlap=0,
-                    parallel_config={"devices": [0, 1], "strategy": "stage_split"},
+                    parallel_config={"devices": [0, 1], "strategy": "auto"},
                     _sm_probe=lambda _i: 89,
                     _device_count_probe=lambda: 2,
                 )
@@ -2161,17 +2161,46 @@ def test_flashvsr_native_multigpu_reconcile_entitlement_and_fail_closed() -> Non
                     upscaler.upscale,
                     pipe_2g,
                     inp,
-                    parallel_config={"devices": [1, 0], "strategy": "stage_split"},
+                    parallel_config={"devices": [1, 0], "strategy": "auto"},
                     _sm_probe=lambda _i: 89,
                     _device_count_probe=lambda: 2,
                 )
                 assert "QuantFuncFlashVSRLoader" in msg_swap_devs
+                for bad_strat, exp_code in (
+                    ("stage_split", "PAR_STRAT_UNSUP"),
+                    ("pipeline_split", "PAR_STRAT_UNSUP"),
+                    ("ulysses_sp", "VSR_PAR_ULYSSES_UNSUP"),
+                ):
+                    msg_bad = _assert_raises(
+                        ValueError,
+                        upscaler.upscale,
+                        pipe_2g,
+                        inp,
+                        parallel_config={"devices": [0, 1], "strategy": bad_strat},
+                        _sm_probe=lambda _i: 89,
+                        _device_count_probe=lambda: 2,
+                    )
+                    assert exp_code in msg_bad and "use 'auto'" in msg_bad
+                    _assert_raises(
+                        ValueError,
+                        loader.load,
+                        "flashvsr_1_3b.safetensors",
+                        "embedded",
+                        "flashvsr_tcdecoder.safetensors",
+                        "embedded",
+                        mode="tiny_long",
+                        parallel_config={"devices": [0, 1], "strategy": bad_strat},
+                        _folder_paths=fp,
+                        _lib=mg_lib,
+                        _sm_probe=lambda _i: 89,
+                        _device_count_probe=lambda: 2,
+                    )
                 msg_swap_strat = _assert_raises(
                     ValueError,
                     upscaler.upscale,
                     pipe_2g,
                     inp,
-                    parallel_config={"devices": [0, 1], "strategy": "auto"},
+                    parallel_config={"devices": [0, 1], "strategy": "cfg_parallel"},
                     _sm_probe=lambda _i: 89,
                     _device_count_probe=lambda: 2,
                 )
@@ -2187,7 +2216,7 @@ def test_flashvsr_native_multigpu_reconcile_entitlement_and_fail_closed() -> Non
                     color_correction="none",
                     tile_size=128,
                     tile_overlap=0,
-                    parallel_config={"devices": [0, 1], "strategy": "stage_split"},
+                    parallel_config={"devices": [0, 1], "strategy": "auto"},
                     _sm_probe=lambda _i: 89,
                     _device_count_probe=lambda: 2,
                 )
@@ -2199,7 +2228,7 @@ def test_flashvsr_native_multigpu_reconcile_entitlement_and_fail_closed() -> Non
                     color_correction="none",
                     tile_size=128,
                     tile_overlap=0,
-                    parallel_config={"devices": [0, 1], "strategy": "stage_split"},
+                    parallel_config={"devices": [0, 1], "strategy": "auto"},
                     _runner=lambda **_kw: torch.zeros((2, 64, 64, 3)),
                     _sm_probe=lambda _i: 89,
                     _device_count_probe=lambda: 2,

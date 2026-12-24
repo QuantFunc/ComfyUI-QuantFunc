@@ -3,15 +3,15 @@
 
 Covers:
   - C01: qf_engine.set_plugin_code / get_plugin_code positive/negative/CRLF/non-string/8-thread
-         concurrency, frozen 35-symbol qf_capi.__all__, 40B/48B QFAuthConfig layout, and zero
+         concurrency, frozen 35-symbol qf_capi.__all__, 40B/48B/56B QFAuthConfig layout, and zero
          __init__.py pollution.
   - C02: qf_engine._sync_native_auth_config 4-level precedence, real unbound ctypes._CFuncPtr
          lazy binding (qf_version & qf_auth_configure), _DummyCDLL(ctypes.CDLL) bound-method
-         safety, and 4-quadrant 40B/48B fail-safe downgrade (<0.0.29 / *-pc / None / >=0.0.29).
+         safety, and 40B/48B/56B fail-safe downgrade (<0.0.29 / 0.0.29 / *-pc / None / >=0.0.30).
   - C03: qf_region_refine._enforce_multigpu_entitlement_direct standalone path with both
-         qfe_mod is None (pure-ctypes fallback) and qfe_mod loaded, 0.0.28 / *-pc / None / 0.0.29,
+         qfe_mod is None (pure-ctypes fallback) and qfe_mod loaded, 0.0.28 / *-pc / None / 0.0.29 / 0.0.30,
          _UnboundCFuncPtr, and _DummyCDLL(ctypes.CDLL) bound-method safety.
-  - C05 (M6): Mutation arms catching hardcoded 48B struct_size, removed ctypes._CFuncPtr guard,
+  - C05 (M6): Mutation arms catching skipped V1 downgrade, removed ctypes._CFuncPtr guard,
          reversed QUANTFUNC_PLUGIN_CODE > QF_PLUGIN_CODE precedence, removed CRLF guard, and
          removed qf_version restype lazy binding.
 """
@@ -37,6 +37,10 @@ from unittest import mock
 _PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
+_TESTS_DIR = Path(__file__).resolve().parent
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+from _source_map import read_logical_source  # noqa: E402
 
 import qf_capi as qfc  # noqa: E402
 import qf_engine as qfe  # noqa: E402
@@ -77,6 +81,7 @@ def _make_unbound_cdll(
             "cache_dir": cfg.cache_dir,
             "device_id": int(cfg.device_id),
             "plugin_promo_code": cfg.plugin_promo_code,
+            "fallback_endpoints": getattr(cfg, "fallback_endpoints", None),
         })
         return qfc.QF_OK
 
@@ -144,6 +149,7 @@ def _make_dummy_bound_method_cdll(
                 "cache_dir": cfg.cache_dir,
                 "device_id": int(cfg.device_id),
                 "plugin_promo_code": cfg.plugin_promo_code,
+                "fallback_endpoints": getattr(cfg, "fallback_endpoints", None),
             })
             return qfc.QF_OK
 
@@ -178,6 +184,7 @@ def _make_mock_lib():
             "cache_dir": cfg.cache_dir,
             "device_id": int(cfg.device_id),
             "plugin_promo_code": cfg.plugin_promo_code,
+            "fallback_endpoints": getattr(cfg, "fallback_endpoints", None),
         })
         return qfc.QF_OK
 
@@ -235,28 +242,35 @@ class PluginPromoCodeTests(unittest.TestCase):
         for priv in (
             "_normalize_plugin_promo_code",
             "_resolve_env_plugin_promo_code",
+            "_normalize_fallback_endpoints",
+            "_resolve_fallback_endpoints",
+            "_serialize_fallback_endpoints",
             "_probe_cdll_engine_version_tuple",
             "_bind_and_build_auth_config",
         ):
             self.assertNotIn(priv, qfc.__all__)
             self.assertTrue(callable(getattr(qfc, priv)))
 
-        # 40B -> 48B layout on 64-bit; offsetof strictly precedes sizeof on all platforms
+        # 40B -> 48B -> 56B layout on 64-bit; offsetof strictly precedes sizeof on all platforms
         v1_offset = qfc.QFAuthConfig.plugin_promo_code.offset
-        v2_size = ctypes.sizeof(qfc.QFAuthConfig)
+        v2_size = qfc.QFAuthConfig.fallback_endpoints.offset
+        v3_size = ctypes.sizeof(qfc.QFAuthConfig)
         self.assertLess(v1_offset, v2_size)
+        self.assertLess(v2_size, v3_size)
         if ctypes.sizeof(ctypes.c_void_p) == 8:
             self.assertEqual(v1_offset, 40)
             self.assertEqual(v2_size, 48)
+            self.assertEqual(v3_size, 56)
             self.assertEqual(qfe.QFAuthConfig.plugin_promo_code.offset, 40)
-            self.assertEqual(ctypes.sizeof(qfe.QFAuthConfig), 48)
+            self.assertEqual(qfe.QFAuthConfig.fallback_endpoints.offset, 48)
+            self.assertEqual(ctypes.sizeof(qfe.QFAuthConfig), 56)
 
         # Target engine version & UA sync
-        self.assertEqual(qfe._TARGET_ENGINE_VERSION, "0.0.29")
-        self.assertEqual(qfe._ENGINE_HTTP_USER_AGENT, "QuantFunc-ComfyUI/0.0.29")
+        self.assertEqual(qfe._TARGET_ENGINE_VERSION, "0.0.30")
+        self.assertEqual(qfe._ENGINE_HTTP_USER_AGENT, "QuantFunc-ComfyUI/0.0.30")
 
         # __init__.py must remain untouched (no set_plugin_code / get_plugin_code exports)
-        init_tree = ast.parse((_PLUGIN_ROOT / "__init__.py").read_text(encoding="utf-8"))
+        init_tree = ast.parse(read_logical_source(_PLUGIN_ROOT, "__init__.py"))
         top_defs = {
             n.name for n in init_tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
         }
@@ -371,7 +385,8 @@ class PluginPromoCodeTests(unittest.TestCase):
     # ── C02 ────────────────────────────────────────────────────────────────────
     def test_c02_sync_native_auth_precedence_and_four_quadrant_cdll_compat(self) -> None:
         v1_size = qfe.QFAuthConfig.plugin_promo_code.offset
-        v2_size = ctypes.sizeof(qfe.QFAuthConfig)
+        v2_size = qfe.QFAuthConfig.fallback_endpoints.offset
+        v3_size = ctypes.sizeof(qfe.QFAuthConfig)
 
         # 1) 4-level precedence on non-CDLL mock: explicit arg > set_plugin_code > QUANTFUNC_PLUGIN_CODE > QF_PLUGIN_CODE
         mock_lib = _make_mock_lib()
@@ -382,8 +397,9 @@ class PluginPromoCodeTests(unittest.TestCase):
         ):
             qfe.set_plugin_code("jklm2345")
             self.assertTrue(qfe._sync_native_auth_config(mock_lib, plugin_promo_code=" abcd2345 "))
-            self.assertEqual(mock_lib.captured[-1]["struct_size"], v2_size)
+            self.assertEqual(mock_lib.captured[-1]["struct_size"], v3_size)
             self.assertEqual(mock_lib.captured[-1]["plugin_promo_code"], b"ABCD2345")
+            self.assertEqual(mock_lib.captured[-1]["fallback_endpoints"], b"[]")
 
             # Invalid explicit arg falls back to set_plugin_code()
             self.assertTrue(qfe._sync_native_auth_config(mock_lib, plugin_promo_code="BAD!\r\n"))
@@ -410,18 +426,19 @@ class PluginPromoCodeTests(unittest.TestCase):
             clear=False,
         ):
             self.assertTrue(qfe._sync_native_auth_config(mock_lib, plugin_promo_code="O1I0BAD!"))
-            self.assertEqual(mock_lib.captured[-1]["struct_size"], v2_size)
+            self.assertEqual(mock_lib.captured[-1]["struct_size"], v3_size)
             self.assertIsNone(mock_lib.captured[-1]["plugin_promo_code"])
+            self.assertEqual(mock_lib.captured[-1]["fallback_endpoints"], b"[]")
 
-        # 2) Real unbound ctypes._CFuncPtr lazy binding & 4-quadrant CDLL 40B/48B fail-safe
+        # 2) Real unbound ctypes._CFuncPtr lazy binding & 40B/48B/56B CDLL fail-safe
         qfe.set_plugin_code("ABCD2345")
-        for ver_bytes, want_size, want_promo in (
-            (b"0.0.28", v1_size, None),
-            (b"quantfunc 0.0.25-pc", v1_size, None),
-            (None, v1_size, None),
-            (b"not-a-version", v1_size, None),
-            (b"0.0.29", v2_size, b"ABCD2345"),
-            (b"quantfunc 0.0.30+g1234", v2_size, b"ABCD2345"),
+        for ver_bytes, want_size, want_promo, want_fb in (
+            (b"0.0.28", v1_size, None, None),
+            (b"quantfunc 0.0.25-pc", v1_size, None, None),
+            (None, v1_size, None, None),
+            (b"not-a-version", v1_size, None, None),
+            (b"0.0.29", v2_size, b"ABCD2345", None),
+            (b"quantfunc 0.0.30+g1234", v3_size, b"ABCD2345", b"[]"),
         ):
             cdll_lib = _make_unbound_cdll(qfe.QFAuthConfig, version_bytes=ver_bytes)
             self.assertIsInstance(cdll_lib, ctypes.CDLL)
@@ -439,6 +456,7 @@ class PluginPromoCodeTests(unittest.TestCase):
                 self.assertEqual(cdll_lib.qf_version.argtypes, [])
             self.assertEqual(cdll_lib.captured[-1]["struct_size"], want_size, ver_bytes)
             self.assertEqual(cdll_lib.captured[-1]["plugin_promo_code"], want_promo, ver_bytes)
+            self.assertEqual(cdll_lib.captured[-1]["fallback_endpoints"], want_fb, ver_bytes)
 
         # Marker-version clamping (runtime 0.0.29 clamped by marker 0.0.28 -> fail-safe 40B)
         clamped_cdll = _make_unbound_cdll(
@@ -448,11 +466,12 @@ class PluginPromoCodeTests(unittest.TestCase):
         self.assertEqual(clamped_cdll.captured[-1]["struct_size"], v1_size)
         self.assertIsNone(clamped_cdll.captured[-1]["plugin_promo_code"])
 
-        # 3) _DummyCDLL(ctypes.CDLL) with Python bound methods -> zero AttributeError & 40B/48B safe
+        # 3) _DummyCDLL(ctypes.CDLL) with Python bound methods -> zero AttributeError & 40B/48B/56B safe
         for ver_bytes, want_size, want_promo in (
             (None, v1_size, None),
             (b"0.0.28", v1_size, None),
             (b"0.0.29", v2_size, b"ABCD2345"),
+            (b"0.0.30", v3_size, b"ABCD2345"),
         ):
             dummy = _make_dummy_bound_method_cdll(version_bytes=ver_bytes)
             self.assertIsInstance(dummy, ctypes.CDLL)
@@ -464,9 +483,10 @@ class PluginPromoCodeTests(unittest.TestCase):
     # ── C03 ────────────────────────────────────────────────────────────────────
     def test_c03_region_refine_direct_entitlement_with_and_without_qfe_mod(self) -> None:
         v1_size = qfc.QFAuthConfig.plugin_promo_code.offset
-        v2_size = ctypes.sizeof(qfc.QFAuthConfig)
+        v2_size = qfc.QFAuthConfig.fallback_endpoints.offset
+        v3_size = ctypes.sizeof(qfc.QFAuthConfig)
 
-        # (a) qfe_mod is None: pure-ctypes fallback resolves env promo code & 40B/48B fail-safe
+        # (a) qfe_mod is None: pure-ctypes fallback resolves env promo code & 40B/48B/56B fail-safe
         orig_sibling_import = qfr._sibling_import
 
         def _no_qfe_sibling(name):
@@ -487,6 +507,7 @@ class PluginPromoCodeTests(unittest.TestCase):
                 (b"quantfunc 0.0.25-pc", v1_size, None),
                 (None, v1_size, None),
                 (b"0.0.29", v2_size, b"ABCD2345"),
+                (b"0.0.30", v3_size, b"ABCD2345"),
             ):
                 cdll_lib = _make_unbound_cdll(
                     qfc.QFAuthConfig, version_bytes=ver_bytes, with_upscale_plan=True
@@ -522,11 +543,12 @@ class PluginPromoCodeTests(unittest.TestCase):
             self.assertEqual(clamped.captured[-1]["struct_size"], v1_size)
             self.assertIsNone(clamped.captured[-1]["plugin_promo_code"])
 
-            # Non-CDLL mock receives 48B + promo code
+            # Non-CDLL mock receives 56B + promo code + b"[]"
             mock_lib = _make_mock_lib()
             qfr._enforce_multigpu_entitlement_direct(mock_lib, 2, device_id=0)
-            self.assertEqual(mock_lib.captured[-1]["struct_size"], v2_size)
+            self.assertEqual(mock_lib.captured[-1]["struct_size"], v3_size)
             self.assertEqual(mock_lib.captured[-1]["plugin_promo_code"], b"ABCD2345")
+            self.assertEqual(mock_lib.captured[-1]["fallback_endpoints"], b"[]")
 
         # (b) qfe_mod present: picks up qfe.set_plugin_code() over env
         qfe.set_plugin_code("hjkL2345")
@@ -550,10 +572,12 @@ class PluginPromoCodeTests(unittest.TestCase):
         # 1) Standalone canonicalization: qf_engine and qf_capi share the exact same QFAuthConfig class
         self.assertIs(qfe.QFAuthConfig, qfc.QFAuthConfig)
         v1_size = qfc.QFAuthConfig.plugin_promo_code.offset
-        v2_size = ctypes.sizeof(qfc.QFAuthConfig)
+        v2_size = qfc.QFAuthConfig.fallback_endpoints.offset
+        v3_size = ctypes.sizeof(qfc.QFAuthConfig)
 
         qfe.set_plugin_code("ABCD2345")
         for ver_bytes, want_size, want_promo in (
+            (b"0.0.30", v3_size, b"ABCD2345"),
             (b"0.0.29", v2_size, b"ABCD2345"),
             (b"0.0.28", v1_size, None),
         ):
@@ -592,10 +616,12 @@ class PluginPromoCodeTests(unittest.TestCase):
             pkg_qfr = importlib.import_module(f"{pkg_name}.qf_region_refine")
             self.assertIs(pkg_qfe.QFAuthConfig, pkg_qfc.QFAuthConfig)
             pkg_v1 = pkg_qfc.QFAuthConfig.plugin_promo_code.offset
-            pkg_v2 = ctypes.sizeof(pkg_qfc.QFAuthConfig)
+            pkg_v2 = pkg_qfc.QFAuthConfig.fallback_endpoints.offset
+            pkg_v3 = ctypes.sizeof(pkg_qfc.QFAuthConfig)
             pkg_qfe.set_plugin_code("EFGH6789")
 
             for ver_bytes, want_size, want_promo in (
+                (b"0.0.30", pkg_v3, b"EFGH6789"),
                 (b"0.0.29", pkg_v2, b"EFGH6789"),
                 (b"0.0.28", pkg_v1, None),
             ):
@@ -645,7 +671,7 @@ class PluginPromoCodeTests(unittest.TestCase):
         )
         self.assertIsInstance(cfg, dup_capi.QFAuthConfig)
         self.assertEqual(int(fn(ctypes.byref(cfg))), qfc.QF_OK)
-        self.assertEqual(dup_cdll.captured[-1]["struct_size"], ctypes.sizeof(dup_capi.QFAuthConfig))
+        self.assertEqual(dup_cdll.captured[-1]["struct_size"], dup_capi.QFAuthConfig.fallback_endpoints.offset)
         self.assertEqual(dup_cdll.captured[-1]["plugin_promo_code"], b"ABCD2345")
 
         # Pre-bound legacy 40B QFAuthConfig (no plugin_promo_code field) must not raise ArgumentError
@@ -728,14 +754,14 @@ class PluginPromoCodeTests(unittest.TestCase):
     # ── C05 (M6 Mutations) ─────────────────────────────────────────────────────
     def test_c05_m6_mutations_fail_controls(self) -> None:
         v1_size = qfc.QFAuthConfig.plugin_promo_code.offset
-        v2_size = ctypes.sizeof(qfc.QFAuthConfig)
+        v2_size = qfc.QFAuthConfig.fallback_endpoints.offset
 
-        # M6a: Hardcoding 48B (disabling use_v1_size) breaks 0.0.28 / unknown CDLL 40B contract on qf_region_refine
+        # M6a: Skipping V1 downgrade (sending V2 48B to 0.0.28) breaks 40B contract on qf_region_refine
         mut_no_v1 = _compile_mutated_func(
             qfc._bind_and_build_auth_config,
             lambda s: s.replace(
-                "use_v1_size = (not has_promo_field) or (is_real_cdll and (eff_ver is None or eff_ver < (0, 0, 29)))",
-                "use_v1_size = False",
+                "if eff_ver is None or eff_ver < (0, 0, 29):\n            abi_ver = 1",
+                "if False:\n            abi_ver = 1",
                 1,
             ),
         )

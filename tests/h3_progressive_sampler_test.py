@@ -1038,6 +1038,191 @@ class TestProgressiveSampler(unittest.TestCase):
         self.assertEqual(inner_ind_low._qf_refine_steps, 2)
         self.assertEqual(inner_ind_high._qf_refine_steps, 1)
 
+    def test_progressive_sampler_passes_keep_patchers(self):
+        """C08-P: sample() passes keep_patchers=(model,) through upscale_video_latent to reclaim_comfy_vram_for_stage."""
+        qfc = _load_module("qf_capi_c08_test", PLUGIN_ROOT / "qf_capi.py")
+        qfe = _load_module("qf_engine_c08_test", PLUGIN_ROOT / "qf_engine.py")
+        up_mod = _load_module("qf_h3_latent_upscaler_c08_test", PLUGIN_ROOT / "qf_h3_latent_upscaler.py")
+        up_mod.clear_native_upscaler_cache()
+
+        fake_lib = _make_fake_57_handoff_lib()
+        reclaim_calls = []
+
+        class _UpscalerLib:
+            def qf_version(self):
+                return b"0.0.29"
+
+            def qf_auth_configure(self, _c):
+                return qfc.QF_OK
+
+            def qf_last_error(self):
+                return b""
+
+            def qf_default_upscaler_create_params(self):
+                return qfc.QFUpscalerCreateParams(struct_size=ctypes.sizeof(qfc.QFUpscalerCreateParams))
+
+            def qf_default_upscaler_run_params(self):
+                return qfc.QFUpscalerRunParams(struct_size=ctypes.sizeof(qfc.QFUpscalerRunParams))
+
+            def qf_upscaler_estimate_vram(self, _p, est_ptr):
+                est = ctypes.cast(est_ptr, ctypes.POINTER(qfc.QFVramEstimate)).contents
+                est.resident_weight_bytes = 64 * 1024 * 1024
+                est.working_set_floor_bytes = 32 * 1024 * 1024
+                return qfc.QF_OK
+
+            def qf_upscaler_create(self, _p, out_h):
+                out_h._obj.value = 0x9101
+                return qfc.QF_OK
+
+            def qf_upscaler_run(self, _h, r_ptr):
+                rp = ctypes.cast(r_ptr, ctypes.POINTER(qfc.QFUpscalerRunParams)).contents
+                b, c, t, _ih, _iw = (int(rp.in_dims[i]) for i in range(5))
+                shape = (b, c, t, int(rp.target_latent_h), int(rp.target_latent_w))
+                buf = torch.zeros(shape, dtype=torch.float32).contiguous()
+                ctypes.memmove(int(rp.latent_out), int(buf.data_ptr()), min(int(rp.latent_out_capacity), int(buf.numel()) * 4))
+                return qfc.QF_OK
+
+            def qf_upscaler_destroy(self, _h):
+                return
+
+        up_lib = _UpscalerLib()
+        inner = _H3ModelWithAudioScale(shift=12.0, audio_shift=3.0, noise_scale=1.0)
+        model = _H3Patcher(inner)
+        sigmas = torch.linspace(1.0, 0.0, 4, dtype=torch.float32)
+        low_v = {"samples": torch.zeros(1, 24, 2, 8, 8, dtype=torch.float32)}
+        hi_v = {"samples": torch.zeros(1, 24, 2, 16, 16, dtype=torch.float32)}
+
+        class _GLow:
+            model_patcher = model
+
+            def sample(self, noise, latent_image, sampler, sigs, denoise_mask=None, callback=None, disable_pbar=False, seed=None):
+                callback(0, latent_image, latent_image, len(sigs) - 1)
+                return latent_image
+
+        class _GHigh:
+            model_patcher = model
+
+            def sample(self, noise, latent_image, sampler, sigs, denoise_mask=None, callback=None, disable_pbar=False, seed=None):
+                callback(len(sigs) - 2, latent_image, latent_image, len(sigs) - 1)
+                return latent_image
+
+        fake_dev = SimpleNamespace(type="cuda", index=0)
+        fake_comfy = _make_fake_comfy_modules()
+        fake_comfy["comfy.model_management"].get_torch_device = lambda: fake_dev
+        fake_comfy["comfy.model_management"].soft_empty_cache = lambda: None
+        orig_tensor_to = torch.Tensor.to
+        orig_empty = torch.empty
+
+        def _patched_to(self_t, *args, **kwargs):
+            if args and getattr(args[0], "type", None) == "cuda":
+                args = ("cpu",) + args[1:]
+            if getattr(kwargs.get("device"), "type", None) == "cuda":
+                kwargs = dict(kwargs, device="cpu")
+            return orig_tensor_to(self_t, *args, **kwargs)
+
+        def _patched_empty(*args, **kwargs):
+            dev_kw = kwargs.get("device")
+            if getattr(dev_kw, "type", None) == "cuda" or (isinstance(dev_kw, str) and dev_kw.startswith("cuda")):
+                kwargs = dict(kwargs, device="cpu")
+            return orig_empty(*args, **kwargs)
+
+        try:
+            with (
+                mock.patch.dict(os.environ, {"QF_UPSCALER_BACKEND": "auto", "QF_UPSCALER_DTYPE": "fp32"}),
+                mock.patch.dict(sys.modules, fake_comfy),
+                mock.patch.object(torch.Tensor, "to", _patched_to),
+                mock.patch.object(torch, "empty", _patched_empty),
+                mock.patch.object(sampler_mod, "_require_enhance_lib", return_value=fake_lib),
+                mock.patch.object(sampler_mod, "_import_qf_modules", return_value=(qfe, None, up_mod)),
+                mock.patch.object(up_mod, "resolve_latent_upscale_model_path", return_value="/tmp/h3_upscaler_test.safetensors"),
+                mock.patch.object(up_mod, "_get_minimax_norm_stats", return_value=(torch.zeros(1, 24, 1, 1, 1), torch.ones(1, 24, 1, 1, 1))),
+                mock.patch.object(up_mod, "_qfe", qfe),
+                mock.patch.object(up_mod, "_qfc", qfc),
+                mock.patch.object(qfe, "has_ready_so", return_value=True),
+                mock.patch.object(qfe, "load_lib", return_value=up_lib),
+                mock.patch.object(qfe, "has_native_upscaler_api", return_value=True),
+                mock.patch.object(
+                    qfe,
+                    "reclaim_comfy_vram_for_stage",
+                    side_effect=lambda need, dev, keep_patchers=None: reclaim_calls.append((need, dev, keep_patchers)),
+                ),
+            ):
+                sampler_mod.QuantFuncH3ProgressiveSampler().sample(
+                    model=model,
+                    guider_low=_GLow(),
+                    guider_high=_GHigh(),
+                    sigmas=sigmas,
+                    latent_low=low_v,
+                    latent_high_template=hi_v,
+                    noise_seed=11,
+                    split_step=1,
+                    upscale_method="bilinear",
+                    upscale_model="minimax_h3_upscaler.safetensors",
+                    sharpness=1,
+                )
+        finally:
+            up_mod.clear_native_upscaler_cache()
+
+        self.assertTrue(reclaim_calls, "reclaim_comfy_vram_for_stage must be called during upscaler reclaim")
+        self.assertTrue(
+            any(kp is not None and model in kp for _need, _dev, kp in reclaim_calls),
+            f"expected model in keep_patchers, got {reclaim_calls!r}",
+        )
+
+    def test_ends_anchor_exact_and_overflow_split(self):
+        """UT-A2-12: Exact global Ends split (Cases 1-4), Case 5 overflow fallback, and v0.0.30 default split."""
+        qfe_mod = _load_module("qf_engine_ends_split_test", PLUGIN_ROOT / "qf_engine.py")
+
+        def _split(s1, s2, r=None, anc="ends", *, eng_ver=None, has_default=False):
+            m = _H3ModelWithAudioScale(shift=12.0, audio_shift=3.0)
+            m._qf_refine_steps = r
+            m._qf_refine_step_pct = None
+            m._qf_refine_step_anchor = anc
+            m._ENGINE_HAS_DEFAULT_REFINE = has_default
+            if eng_ver is not None:
+                m._qf = SimpleNamespace(lib=SimpleNamespace(qf_version=lambda: eng_ver))
+            with mock.patch.object(sampler_mod, "_import_qf_modules", return_value=(None, qfe_mod, None)):
+                return sampler_mod._plan_shared_model_refine_split(
+                    m, m, s1 + s2, s1, low_nested=True
+                )
+
+        # Case 1 (exact non-overflow)
+        self.assertEqual(_split(3, 3, 2, "ends"), ((1, "first"), (1, "last")))
+        self.assertEqual(_split(3, 3, 1, "ends"), ((0, "first"), (1, "last")))
+        self.assertEqual(_split(2, 4, 4, "ends"), ((2, "first"), (2, "last")))
+        self.assertEqual(_split(4, 2, 4, "ends"), ((2, "first"), (2, "last")))
+        self.assertEqual(_split(3, 3, 0, "ends"), ((0, "first"), (0, "last")))
+        # Case 2 (full refine)
+        self.assertEqual(_split(3, 3, 6, "ends"), ((3, "first"), (3, "last")))
+        # Case 3 (exact left overflow) & Case 4 (exact right overflow)
+        self.assertEqual(_split(1, 5, 4, "ends"), ((1, "first"), (3, "ends")))
+        self.assertEqual(_split(5, 1, 5, "ends"), ((4, "ends"), (1, "last")))
+        # Case 5 (inexpressible overflow endpoint-preserving fallback)
+        self.assertEqual(_split(1, 5, 5, "ends"), ((1, "first"), (4, "last")))
+        self.assertEqual(_split(5, 1, 4, "ends"), ((3, "first"), (1, "last")))
+        # Engine 0.0.30 default split (no explicit refine attrs) vs 0.0.29 returning None
+        self.assertEqual(_split(3, 3, None, "auto", eng_ver=b"0.0.30", has_default=True), ((1, "first"), (1, "last")))
+        self.assertEqual(_split(2, 2, None, "auto", eng_ver=b"0.0.30", has_default=True), ((1, "first"), (1, "last")))
+        self.assertIsNone(_split(3, 3, None, "auto", eng_ver=b"0.0.29", has_default=True))
+        # Explicit steps with auto anchor follow engine version
+        self.assertEqual(_split(3, 3, 2, "auto", eng_ver=b"0.0.30"), ((1, "first"), (1, "last")))
+        self.assertEqual(_split(3, 3, 2, "auto", eng_ver=b"0.0.29"), ((0, "last"), (2, "last")))
+        # Explicit 'ends' fails closed upfront on real/versioned Engine < 0.0.30 when global_r > 0
+        for s1_bad, s2_bad, r_bad in ((3, 3, 2), (1, 5, 4)):
+            with self.assertRaisesRegex(RuntimeError, r"0\.0\.30"):
+                _split(s1_bad, s2_bad, r_bad, "ends", eng_ver=b"0.0.29")
+        # Safe suppression: explicit r=0 with 'ends' on 0.0.29 does not raise
+        self.assertEqual(_split(3, 3, 0, "ends", eng_ver=b"0.0.29"), ((0, "first"), (0, "last")))
+        # Global qfe._LIB isolation: engine-less stub model must NOT inherit global _LIB=0.0.30
+        with mock.patch.object(qfe_mod, "_LIB", SimpleNamespace(qf_version=lambda: b"0.0.30")):
+            self.assertEqual(_split(3, 3, 2, "auto", eng_ver=None), ((0, "last"), (2, "last")))
+            self.assertIsNone(_split(3, 3, None, "auto", eng_ver=None, has_default=True))
+        # Invalid anchor fails closed with CA_OPT_RANC instead of silent fallback overwrite
+        with self.assertRaisesRegex(ValueError, "CA_OPT_RANC"):
+            _split(3, 3, 2, "bogus", eng_ver=b"0.0.30")
+        with self.assertRaisesRegex(ValueError, "CA_OPT_RANC"):
+            _split(3, 3, 2, "", eng_ver=b"0.0.30")
+
 
 class TestMutations(unittest.TestCase):
     # M-C6
@@ -1082,6 +1267,42 @@ class TestMutations(unittest.TestCase):
         with mock.patch.object(sys.modules[__name__], "sampler_mod", mut_mod):
             with self.assertRaises(AssertionError):
                 TestProgressiveSampler("test_shared_model_refine_steps_split_matrix_restore_and_isolation").debug()
+
+    # M-C08
+    def test_mutation_dropping_keep_patchers_caught(self):
+        orig = SAMPLER_PATH.read_text(encoding="utf-8")
+        target = "keep_patchers=(model,),"
+        self.assertIn(target, orig)
+        mutated = orig.replace(target, "keep_patchers=None,", 1)
+        self.assertNotEqual(mutated, orig)
+
+        mut_mod = types.ModuleType("qf_h3_progressive_sampler_mutated_keep_patchers")
+        mut_mod.__file__ = str(SAMPLER_PATH)
+        exec(compile(mutated, str(SAMPLER_PATH), "exec"), mut_mod.__dict__)
+        with mock.patch.object(sys.modules[__name__], "sampler_mod", mut_mod):
+            with self.assertRaises(AssertionError):
+                TestProgressiveSampler("test_progressive_sampler_passes_keep_patchers").debug()
+
+    # UT-A2-M5
+    def test_mutation_ends_split_and_overflow_fallback_caught(self):
+        orig = SAMPLER_PATH.read_text(encoding="utf-8")
+        for label, old, new in (
+            ("drop_ends_choice", 'if norm_anc in ("first", "last", "ends"):', 'if norm_anc in ("first", "last"):'),
+            ("break_case3_left_overflow", '            return ((s1_total, "first"), (r - s1_total, "ends"))', '            return ((s1_total, "first"), (r - s1_total, "last"))'),
+            ("break_case5_right_overflow", '        return ((r - s2_total, "first"), (s2_total, "last"))', '        return ((r - s2_total, "ends"), (s2_total, "last"))'),
+            ("break_auto_to_ends", "    elif supports_v030:", "    elif False:"),
+            ("drop_v030_ends_gate", 'if norm_anc == "ends" and global_r > 0 and is_real_or_ver and not supports_v030:', "if False:"),
+            ("leak_global_lib", "supports_v030 = bool(lib is not None and callable(supports_v030_fn) and supports_v030_fn(lib))", "supports_v030 = bool(callable(supports_v030_fn) and supports_v030_fn(lib))"),
+            ("swallow_invalid_anchor", "        if not isinstance(cand_anc, str) or cand_anc.strip().lower() not in valid_ancs:", "        if False:"),
+        ):
+            with self.subTest(mutant=label):
+                self.assertIn(old, orig)
+                mut_mod = types.ModuleType(f"qf_h3_prog_mut_{label}")
+                mut_mod.__file__ = str(SAMPLER_PATH)
+                exec(compile(orig.replace(old, new, 1), str(SAMPLER_PATH), "exec"), mut_mod.__dict__)
+                with mock.patch.object(sys.modules[__name__], "sampler_mod", mut_mod):
+                    with self.assertRaises((AssertionError, RuntimeError, ValueError)):
+                        TestProgressiveSampler("test_ends_anchor_exact_and_overflow_split").debug()
 
 
 if __name__ == "__main__":

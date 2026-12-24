@@ -44,6 +44,7 @@ collides with a positionally-passed value.
 TRADEOFF (accepted): the VIDEO becomes deterministic (loses ancestral stochasticity) - the price for
 clean audio + full generality + safety (decoupling the lanes is unsafe due to video-audio coupling).
 """
+import functools
 import inspect
 import logging
 
@@ -109,6 +110,7 @@ def _wrap(orig, name, sig, params, guard=None):
     has_ns = "noise_sampler" in params
     has_churn = "s_churn" in params
 
+    @functools.wraps(orig)
     def wrapped(model, x, sigmas, *args, **kwargs):
         m = _resolve_qf_av(model)
         if m is None:
@@ -148,6 +150,7 @@ def _wrap(orig, name, sig, params, guard=None):
         # outside the try: a sampler-internal error propagates, through the plugin's boundary (install's guard)
         return (guard(target) if guard else target)(*call_args, **call_kwargs)
 
+    wrapped._qf_orig_sampler_name = name
     return wrapped
 
 

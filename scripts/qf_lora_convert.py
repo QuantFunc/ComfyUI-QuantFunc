@@ -202,6 +202,7 @@ _KREA2_TAIL = {
     "attn.gate": "attn.to_gate", "mlp.gate": "ff.gate", "mlp.up": "ff.up", "mlp.down": "ff.down",
 }
 _KREA2_MARK = ("txtfusion.", "tmlp.", "txtmlp.", "tproj.")
+_KREA2_ATTN_BLOCK_RE = re.compile(r"^blocks\.\d+\.attn\.w[qkvo]$")
 _KREA2_BLOCK = re.compile(r"(blocks|txtfusion\.(?:layerwise|refiner)_blocks)\.(\d+)\.(.+)$")
 
 
@@ -350,7 +351,13 @@ def convert_keys(keys, fmt, model_inv=None):
     """[(orig, canonical key or None to DROP)] for a whole file, and whether the Krea-2 rename applied: convert_key
     per key, then — for a file that carries a Krea-2-only name — the Krea-2 BFL -> engine rename of every module."""
     conv = [(k, convert_key(k, fmt, model_inv)) for k in keys]
-    if not any(nk and strip_root(_split_role(nk)[0]).startswith(_KREA2_MARK) for _, nk in conv):
+    if not any(
+        nk and (
+            strip_root(_split_role(nk)[0]).startswith(_KREA2_MARK)
+            or bool(_KREA2_ATTN_BLOCK_RE.match(strip_root(_split_role(nk)[0])))
+        )
+        for _, nk in conv
+    ):
         return conv, False
     out = []
     for k, nk in conv:

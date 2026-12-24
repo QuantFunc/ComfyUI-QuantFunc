@@ -30,6 +30,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _PLUGIN = os.path.dirname(_HERE)
 sys.path.insert(0, _HERE)
 import _banned_terms as bt  # noqa: E402
+from _source_map import read_logical_source  # noqa: E402
 
 fails = 0
 
@@ -65,7 +66,7 @@ for root, _dirs, files in os.walk(_PLUGIN):
                 hits.append(f"{path}:{node.lineno}: retired attribute .{node.attr}")
 check(not hits, "arm1: no retired option key or helper reachable from the plugin path (%s)" % (hits or "clean"))
 
-_init_tree = trees["__init__.py"]
+_init_tree = ast.parse(read_logical_source(_PLUGIN, "__init__.py"))
 _loader_names = (
     "QuantFuncLTXLoader", "QuantFuncKrea2Loader", "QuantFuncQwenImage21Loader",
     "QuantFuncH3Loader", "QuantFuncH3ImageLoader", "QuantFuncMOSSImageLoader",
@@ -217,6 +218,7 @@ try:
     qfk2 = __import__(f"{_pkg}.qf_krea2_modelpatcher", fromlist=["QFKrea2Model"])
     qfq = __import__(f"{_pkg}.qf_qwenimage21_modelpatcher", fromlist=["QFQwenImage21Model"])
     qfh3 = __import__(f"{_pkg}.qf_h3_modelpatcher", fromlist=["QFH3Model"])
+    qfltx = __import__(f"{_pkg}.qf_ltx_modelpatcher", fromlist=["QFLTXModel", "QFLTXAVModel"])
     qfh3i = __import__(f"{_pkg}.qf_h3_image_modelpatcher", fromlist=["QFH3ImageModel"])
     qfmoss = __import__(f"{_pkg}.qf_moss_modelpatcher", fromlist=["QFMossImageModel"])
     qfqimg = __import__(f"{_pkg}.qf_qwen_image_modelpatcher", fromlist=["QFQwenImageModel"])
@@ -373,6 +375,20 @@ h.set_audio_enhance("yes")
 h_opts = h.dial_opts()
 check(h._audio_enhance is True and "audio_enhance" not in h_opts,
       f"arm3: set_audio_enhance stores bool and never sends audio_enhance to engine (opts={h_opts})")
+
+# ---- arm 3b: LTX-2.5 always returns 1.0 regardless of quality_enhance ----
+_ltx_bad = []
+for _ltx_cls in (qfltx.QFLTXModel, qfltx.QFLTXAVModel):
+    for _qe in (False, True):
+        _lm = _ltx_cls.__new__(_ltx_cls)
+        _lm._qf = SimpleNamespace(current_session=None)
+        _lm.set_video_enhance(_qe)
+        _er = _lm._effective_cat_ratio(_qe)
+        _do = _lm.dial_opts().get("cat_keep_ratio")
+        if _er != 1.0 or _do != 1.0:
+            _ltx_bad.append((_ltx_cls.__name__, _qe, _er, _do))
+check(not _ltx_bad,
+      f"arm3b: QFLTXModel/QFLTXAVModel always emit 1.0 ({_ltx_bad or 'all 4 pass'})")
 
 print("ENHANCE_SWITCH: %s (%d failing checks)" % ("PASS" if fails == 0 else "FAIL", fails))
 sys.exit(0 if fails == 0 else 1)

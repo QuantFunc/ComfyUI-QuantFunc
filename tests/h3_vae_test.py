@@ -37,6 +37,7 @@ INIT_PATH = PLUGIN_ROOT / "__init__.py"
 
 sys.path.insert(0, str(PLUGIN_ROOT))
 sys.path.insert(0, str(TESTS_DIR))
+from _source_map import LEGACY_TO_SUBMODULES, read_logical_source  # noqa: E402
 import _banned_terms as bt  # noqa: E402
 import no_hardcoded_values_test as nhv_test  # noqa: E402
 import qf_h3_vae as hv  # noqa: E402
@@ -718,7 +719,10 @@ class TestTrustBoundary(unittest.TestCase):
             dir_in_root.mkdir()
 
             fake_fp = _FakeFolderPaths([vae_root])
-            with mock.patch.object(hv, "_folder_paths", fake_fp):
+            with (
+                mock.patch.object(hv, "_folder_paths", fake_fp),
+                mock.patch("qf_internal.vae.nodes._folder_paths", fake_fp),
+            ):
                 self.assertIs(hv.QuantFuncH3VAE.VALIDATE_INPUTS("ok.safetensors"), True)
                 self.assertIs(hv.QuantFuncH3VAE.VALIDATE_INPUTS("ok.safetensors", "auto", "auto"), True)
                 bad_names = (
@@ -1467,13 +1471,250 @@ class TestEncode(unittest.TestCase):
                         and bool(torch.isfinite(z_bf5).all())
                         and bool(torch.isfinite(z_bft).all())
                     )
-                    # Encoder parameter dtypes are losslessly restored to bfloat16 after encode!
+                    # Encoder parameter and floating buffer dtypes are losslessly restored to bfloat16 after encode!
                     self.assertTrue(all(param.dtype == torch.bfloat16 for param in m_bf.encoder.parameters()))
+                    self.assertTrue(
+                        all(buf.dtype == torch.bfloat16 for buf in m_bf.encoder.buffers() if buf.is_floating_point())
+                    )
                     dec_bf1 = m_bf.decode(z_bf1.to(torch.bfloat16))
                     dec_bf2 = m_bf.decode(z_bf5.to(torch.bfloat16))
                     self.assertEqual(tuple(dec_bf1.shape), (1, 3, 1, 32, 32))
                     self.assertEqual(tuple(dec_bf2.shape), (1, 3, 5, 32, 32))
                     self.assertTrue(bool(torch.isfinite(dec_bf1).all()) and bool(torch.isfinite(dec_bf2).all()))
+
+    def test_cuda_lacks_native_bf16_matrix(self):
+        """R5: _cuda_lacks_native_bf16 covers SM75/SM80+/index=None->current_device()/CPU/unavailable/exceptions."""
+        self.assertFalse(hv._cuda_lacks_native_bf16(None))
+        self.assertFalse(hv._cuda_lacks_native_bf16(torch.device("cpu")))
+        self.assertFalse(hv._cuda_lacks_native_bf16(types.SimpleNamespace(type="mps", index=0)))
+
+        with mock.patch.object(torch.cuda, "is_available", return_value=False):
+            self.assertFalse(hv._cuda_lacks_native_bf16(torch.device("cuda", 0)))
+
+        cap_map = {
+            0: (7, 5),
+            1: (8, 0),
+            2: (8, 6),
+            3: (8, 9),
+            4: (12, 0),
+        }
+        seen_indices = []
+
+        def _fake_cap(idx):
+            seen_indices.append(idx)
+            return cap_map[idx]
+
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "get_device_capability", side_effect=_fake_cap),
+            mock.patch.object(torch.cuda, "current_device", return_value=3),
+        ):
+            self.assertTrue(hv._cuda_lacks_native_bf16(torch.device("cuda", 0)))
+            self.assertFalse(hv._cuda_lacks_native_bf16(torch.device("cuda", 1)))
+            self.assertFalse(hv._cuda_lacks_native_bf16(torch.device("cuda", 2)))
+            self.assertFalse(hv._cuda_lacks_native_bf16(torch.device("cuda", 3)))
+            self.assertFalse(hv._cuda_lacks_native_bf16(torch.device("cuda", 4)))
+            # index=None must query torch.cuda.current_device() (3 -> SM89), never hardcode 0 (SM75)
+            seen_indices.clear()
+            self.assertFalse(hv._cuda_lacks_native_bf16(torch.device("cuda")))
+            self.assertEqual(seen_indices, [3])
+
+        seen_cur = []
+
+        def _fake_cap_cur(idx):
+            seen_cur.append(idx)
+            return (7, 5)
+
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "get_device_capability", side_effect=_fake_cap_cur),
+            mock.patch.object(torch.cuda, "current_device", return_value=2),
+        ):
+            self.assertTrue(hv._cuda_lacks_native_bf16(torch.device("cuda")))
+            self.assertEqual(seen_cur, [2])
+
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "get_device_capability", side_effect=RuntimeError("cap boom")),
+        ):
+            self.assertFalse(hv._cuda_lacks_native_bf16(torch.device("cuda", 0)))
+
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "current_device", side_effect=RuntimeError("cur boom")),
+        ):
+            self.assertFalse(hv._cuda_lacks_native_bf16(torch.device("cuda")))
+
+    def test_encode_moments_safe_sm75_bf16_restore_autocast_and_lock(self):
+        """R5: SM75 CUDA BF16 path upcasts under disabled autocast, holds per-encoder lock, and restores buffers on ok & exception."""
+        test_case = self
+
+        class _EncWithBuffers(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.ones((2, 2, 1, 1, 1), dtype=torch.bfloat16))
+                self.register_buffer("scale_buf", torch.full((1,), 2.0, dtype=torch.bfloat16))
+                self.register_buffer("step_cnt", torch.tensor([7], dtype=torch.int64))
+                self.sub = torch.nn.Module()
+                self.sub.weight = torch.nn.Parameter(torch.ones((1,), dtype=torch.bfloat16))
+                self.sub.register_buffer("sub_scale", torch.full((1,), 1.0, dtype=torch.bfloat16))
+                self.should_fail = False
+                self.saw_fp32 = False
+                self.saw_lock_held = False
+                self.saw_autocast_off = False
+
+            def forward(self, inp):
+                if isinstance(inp, torch.Tensor):
+                    test_case.assertEqual(inp.dtype, torch.float32)
+                    test_case.assertEqual(self.weight.dtype, torch.float32)
+                    test_case.assertEqual(self.scale_buf.dtype, torch.float32)
+                    test_case.assertEqual(self.sub.weight.dtype, torch.float32)
+                    test_case.assertEqual(self.sub.sub_scale.dtype, torch.float32)
+                    test_case.assertEqual(self.step_cnt.dtype, torch.int64)
+                    self.saw_fp32 = True
+                    enc_lock = getattr(self, "_qf_fp32_cast_lock", None)
+                    test_case.assertIsNotNone(enc_lock)
+                    acquired = enc_lock.acquire(blocking=False)
+                    if acquired:
+                        enc_lock.release()
+                    self.saw_lock_held = not acquired
+                    self.saw_autocast_off = bool(ac_active[0])
+                    if self.should_fail:
+                        raise RuntimeError("injected encode failure")
+                    return F.conv3d(inp, self.weight) * self.scale_buf.view(1, 1, 1, 1, 1) + self.sub.sub_scale.view(1, 1, 1, 1, 1)
+                return inp._data.to(dtype=self.weight.dtype)
+
+        class _FakeCudaInput:
+            def __init__(self, data, device_index=1, forbid_float=False):
+                self._data = data
+                self.device = torch.device("cuda", device_index)
+                self.dtype = data.dtype
+                self._forbid_float = forbid_float
+
+            def float(self):
+                if self._forbid_float:
+                    raise AssertionError("must not upcast input on SM80+ CUDA")
+                return self._data.float()
+
+        ac_events = []
+        ac_active = [False]
+
+        class _FakeAutocast:
+            def __init__(self, device_type, enabled=True):
+                self.device_type = device_type
+                self.enabled = enabled
+
+            def __enter__(self):
+                ac_events.append(("enter", self.device_type, self.enabled))
+                if self.enabled is False:
+                    ac_active[0] = True
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                ac_active[0] = False
+                ac_events.append(("exit", self.device_type, self.enabled))
+                return False
+
+        enc = _EncWithBuffers()
+        qc = types.SimpleNamespace(
+            weight=torch.ones((2, 2, 1, 1, 1), dtype=torch.bfloat16),
+            bias=torch.zeros((2,), dtype=torch.bfloat16),
+        )
+        fake_x_bf16 = _FakeCudaInput(torch.ones((1, 2, 1, 2, 2), dtype=torch.bfloat16), device_index=1)
+        cap_seen = []
+
+        def _cap_sm75(idx):
+            cap_seen.append(idx)
+            return (7, 5)
+
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "get_device_capability", side_effect=_cap_sm75),
+            mock.patch.object(hv.torch, "amp", types.SimpleNamespace(autocast=_FakeAutocast), create=True),
+        ):
+            out = hv._encode_moments_safe(enc, qc, fake_x_bf16)
+            self.assertEqual(cap_seen, [1])
+            self.assertEqual(out.dtype, torch.float32)
+            self.assertTrue(bool(torch.isfinite(out).all()))
+            self.assertTrue(enc.saw_fp32)
+            self.assertTrue(enc.saw_lock_held)
+            self.assertTrue(enc.saw_autocast_off)
+            self.assertEqual(ac_events, [("enter", "cuda", False), ("exit", "cuda", False)])
+            self.assertTrue(all(p.dtype == torch.bfloat16 for p in enc.parameters()))
+            self.assertEqual(enc.scale_buf.dtype, torch.bfloat16)
+            self.assertEqual(enc.sub.sub_scale.dtype, torch.bfloat16)
+            self.assertEqual(enc.step_cnt.dtype, torch.int64)
+            lock_obj = getattr(enc, "_qf_fp32_cast_lock", None)
+            self.assertIsNotNone(lock_obj)
+            self.assertIs(type(lock_obj), type(threading.Lock()))
+            self.assertTrue(lock_obj.acquire(blocking=False))
+            lock_obj.release()
+
+            # quant_conv-only BF16 on SM75 also triggers safe FP32 path and restores buffers
+            fake_x_f32 = _FakeCudaInput(torch.ones((1, 2, 1, 2, 2), dtype=torch.float32), device_index=1)
+            ac_events.clear()
+            out_qc = hv._encode_moments_safe(enc, qc, fake_x_f32)
+            self.assertEqual(out_qc.dtype, torch.float32)
+            self.assertEqual(enc.scale_buf.dtype, torch.bfloat16)
+            self.assertEqual(enc.sub.sub_scale.dtype, torch.bfloat16)
+            self.assertIs(getattr(enc, "_qf_fp32_cast_lock", None), lock_obj)
+            self.assertEqual(ac_events, [("enter", "cuda", False), ("exit", "cuda", False)])
+
+            # input-only BF16 (x=bf16, quant_conv=fp32) under ComfyUI's torch.inference_mode()
+            # kills left-disjunct deletion (x.dtype == bfloat16) and verifies non-inference restore
+            qc_f32 = types.SimpleNamespace(
+                weight=torch.ones((2, 2, 1, 1, 1), dtype=torch.float32),
+                bias=torch.zeros((2,), dtype=torch.float32),
+            )
+            enc.saw_fp32 = False
+            enc.saw_lock_held = False
+            enc.saw_autocast_off = False
+            ac_events.clear()
+            with torch.inference_mode():
+                out_x_only = hv._encode_moments_safe(enc, qc_f32, fake_x_bf16)
+            self.assertEqual(out_x_only.dtype, torch.float32)
+            self.assertTrue(enc.saw_fp32)
+            self.assertTrue(enc.saw_lock_held)
+            self.assertTrue(enc.saw_autocast_off)
+            self.assertEqual(ac_events, [("enter", "cuda", False), ("exit", "cuda", False)])
+            self.assertTrue(all(p.dtype == torch.bfloat16 and not p.is_inference() for p in enc.parameters()))
+            self.assertEqual(enc.scale_buf.dtype, torch.bfloat16)
+            self.assertFalse(enc.scale_buf.is_inference())
+            self.assertEqual(enc.sub.sub_scale.dtype, torch.bfloat16)
+            self.assertFalse(enc.sub.sub_scale.is_inference())
+
+            # Exception path still restores parameters & buffers and releases the lock
+            enc.should_fail = True
+            ac_events.clear()
+            with self.assertRaisesRegex(RuntimeError, "injected encode failure"):
+                hv._encode_moments_safe(enc, qc, fake_x_bf16)
+            self.assertEqual(ac_events, [("enter", "cuda", False), ("exit", "cuda", False)])
+            self.assertTrue(all(p.dtype == torch.bfloat16 for p in enc.parameters()))
+            self.assertEqual(enc.scale_buf.dtype, torch.bfloat16)
+            self.assertEqual(enc.sub.sub_scale.dtype, torch.bfloat16)
+            self.assertEqual(enc.step_cnt.dtype, torch.int64)
+            self.assertTrue(lock_obj.acquire(blocking=False))
+            lock_obj.release()
+
+        # Negative control: SM89 CUDA stays on native BF16 path without upcast or autocast override
+        enc.should_fail = False
+        ac_events.clear()
+        fake_x_sm89 = _FakeCudaInput(
+            torch.ones((1, 2, 1, 2, 2), dtype=torch.bfloat16),
+            device_index=0,
+            forbid_float=True,
+        )
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "get_device_capability", return_value=(8, 9)),
+            mock.patch.object(hv.torch, "amp", types.SimpleNamespace(autocast=_FakeAutocast), create=True),
+            mock.patch.object(hv.F, "conv3d", side_effect=lambda h, qw, qb: h) as mock_conv,
+        ):
+            out_sm89 = hv._encode_moments_safe(enc, qc, fake_x_sm89)
+        self.assertEqual(out_sm89.dtype, torch.bfloat16)
+        self.assertEqual(mock_conv.call_args.args[1].dtype, torch.bfloat16)
+        self.assertEqual(ac_events, [])
+        self.assertEqual(enc.scale_buf.dtype, torch.bfloat16)
 
 
 # -- U09: Lightweight monotonic OOM state machine, except-outside cleanup, FFN chunk --
@@ -1956,21 +2197,38 @@ class TestComfyCompliance(unittest.TestCase):
 # -- Mutation arms M1-M3, M5-M7 -----------------------------------------------
 
 class TestMutations(unittest.TestCase):
-    def _exec_mutated(self, old, new):
-        orig_src = MODULE_PATH.read_text(encoding="utf-8")
-        self.assertIn(old, orig_src, f"mutation anchor missing: {old!r}")
+    def _assert_mutation_red(self, old, new, target_cls, target_method, expected_exc=(AssertionError,)):
+        import importlib  # noqa: PLC0415
+
+        candidates = list(LEGACY_TO_SUBMODULES.get("qf_h3_vae.py", ()))
+        chosen_rel = None
+        orig_src = ""
+        for cand in candidates:
+            p = PLUGIN_ROOT / cand
+            if p.is_file():
+                txt = p.read_text(encoding="utf-8")
+                if old in txt:
+                    chosen_rel = cand
+                    orig_src = txt
+                    break
+        self.assertIsNotNone(chosen_rel, f"mutation anchor missing across {candidates}: {old!r}")
         mut_src = orig_src.replace(old, new, 1)
         self.assertNotEqual(mut_src, orig_src)
-        mod = types.ModuleType("qf_h3_vae_mutated")
-        mod.__file__ = str(MODULE_PATH)
-        exec(compile(mut_src, str(MODULE_PATH), "exec"), mod.__dict__)
-        return mod
-
-    def _assert_mutation_red(self, old, new, target_cls, target_method, expected_exc=(AssertionError,)):
-        mut_mod = self._exec_mutated(old, new)
-        with mock.patch.object(sys.modules[__name__], "hv", mut_mod):
+        dotted = ".".join(Path(chosen_rel).with_suffix("").parts)
+        real_owner = importlib.import_module(dotted)
+        _h3a = importlib.import_module("qf_internal.vae.h3_audio_vae")
+        saved = dict(real_owner.__dict__)
+        saved_comfy_cache = _h3a._COMFY_CLASSES_CACHE
+        try:
+            _h3a._COMFY_CLASSES_CACHE = None
+            with mock.patch("atexit.register", lambda *_a, **_kw: None):
+                exec(compile(mut_src, str(PLUGIN_ROOT / chosen_rel), "exec"), real_owner.__dict__)
             with self.assertRaises(expected_exc):
                 target_cls(target_method).debug()
+        finally:
+            real_owner.__dict__.clear()
+            real_owner.__dict__.update(saved)
+            _h3a._COMFY_CLASSES_CACHE = saved_comfy_cache
 
     def test_m1_metadata_trap(self):
         """M1: Reading num_layers from metadata instead of actual tensor keys turns U01 RED."""
@@ -2029,8 +2287,8 @@ class TestMutations(unittest.TestCase):
     def test_m5_convrot_and_dtype_lock_mutations(self):
         """M5: Skipping ConvRot, dropping FP32 weight_scale lock, or passing out_dtype=None turns U04 RED."""
         self._assert_mutation_red(
-            "    if convrot:\n        x_act = rotate_activation(x_act, convrot_groupsize)",
-            "    if False:\n        x_act = rotate_activation(x_act, convrot_groupsize)",
+            "    if convrot:\n        x_act = _h3a.rotate_activation(x_act, convrot_groupsize)",
+            "    if False:\n        x_act = _h3a.rotate_activation(x_act, convrot_groupsize)",
             TestQuantOps,
             "test_int8_linear_dtype_lock_and_fallbacks",
         )
@@ -2061,8 +2319,8 @@ class TestMutations(unittest.TestCase):
             "test_sol_monotonic_backoff_and_except_release",
         )
         self._assert_mutation_red(
-            "                oom_hit = True\n                oom_cls = type(exc)\n                oom_msg = str(exc)\n\n            # Exited except block: traceback frame references are now released before cleanup.\n            if oom_hit:\n                gc.collect()\n                _empty_device_cache(z_denorm.device)",
-            "                gc.collect()\n                _empty_device_cache(z_denorm.device)\n                oom_hit = True\n                oom_cls = type(exc)\n                oom_msg = str(exc)\n\n            if oom_hit:",
+            "                oom_hit = True\n                oom_cls = type(exc)\n                oom_msg = str(exc)\n\n            # Exited except block: traceback frame references are now released before cleanup.\n            if oom_hit:\n                gc.collect()\n                _h3a._empty_device_cache(z_denorm.device)",
+            "                gc.collect()\n                _h3a._empty_device_cache(z_denorm.device)\n                oom_hit = True\n                oom_cls = type(exc)\n                oom_msg = str(exc)\n\n            if oom_hit:",
             TestOOMStateMachine,
             "test_sol_monotonic_backoff_and_except_release",
         )
@@ -2115,7 +2373,7 @@ class TestMutations(unittest.TestCase):
         self.assertTrue(found, "shipped_terms_test.scan failed to catch planted banned-term canary")
 
         # 3. Unlisted module-level numeric constant trips no_hardcoded_values_test R1
-        mut_src = MODULE_PATH.read_text(encoding="utf-8") + "\n_UNLISTED_MAGIC_SCALE = 16\n"
+        mut_src = read_logical_source(PLUGIN_ROOT, "qf_h3_vae.py") + "\n_UNLISTED_MAGIC_SCALE = 16\n"
         tree = ast.parse(mut_src)
         unlisted = [
             n.targets[0].id
@@ -2249,6 +2507,7 @@ class TestImageVAEVariants(unittest.TestCase):
             )
             with (
                 mock.patch.object(hv, "_folder_paths", fake_fp),
+                mock.patch("qf_internal.vae.nodes._folder_paths", fake_fp),
                 mock.patch.object(env["mm"], "vae_device", return_value=torch.device("cpu")),
                 mock.patch.dict(os.environ, {"QF_VAE_BACKEND": "python"}),
             ):
@@ -2635,7 +2894,6 @@ class TestImageVAEVariants(unittest.TestCase):
 class TestImageVAEMutations(unittest.TestCase):
     """M20: Whole-module source mutations killing every image VAE invariant."""
 
-    _exec_mutated = TestMutations._exec_mutated
     _assert_mutation_red = TestMutations._assert_mutation_red
 
     def test_m20_conv3d_4d_unsqueeze_and_detect_rank_parity(self):
@@ -2733,8 +2991,8 @@ class TestImageVAEMutations(unittest.TestCase):
             "test_vit2d_and_ph3_rope_and_proj_out_fp32_parity",
         )
         self._assert_mutation_red(
-            "                out = self.process_output(out)\n                return out.movedim(1, -1)",
-            "                self.process_output(out)\n                return out.movedim(1, -1)",
+            "                            return out\n                return self.process_output(out)",
+            "                            return out\n                self.process_output(out)\n                return out",
             TestH3VAEInferenceModeAndProcessOutput,
             "test_decode_rank_local_returns_process_output_result",
         )
@@ -2746,10 +3004,10 @@ class TestImageVAEMutations(unittest.TestCase):
         )
         self._assert_mutation_red(
             "                            with torch.inference_mode(False), torch.no_grad():\n"
-            "                                _ensure_non_inference_module(fb)\n"
+            "                                _h3v._ensure_non_inference_module(fb)\n"
             "                                fb.to(offload_dev)",
             "                            if True:\n"
-            "                                _ensure_non_inference_module(fb)\n"
+            "                                _h3v._ensure_non_inference_module(fb)\n"
             "                                fb.to(offload_dev)",
             TestH3VAEInferenceModeAndProcessOutput,
             "test_ensure_h3_encoder_and_patcher_unload_inside_inference_mode",
@@ -2862,6 +3120,7 @@ class TestH3VAEInferenceModeAndProcessOutput(unittest.TestCase):
         vae.throw_exception_if_invalid = lambda: None
         vae.vae_output_dtype = lambda: torch.float32
         vae.process_output = lambda t: t * 2.0 + 1.0
+        vae.memory_used_decode = lambda *_a, **_kw: 0
 
         class _FakeNativeFsm:
             _qf_is_native_vae = True
@@ -2879,11 +3138,539 @@ class TestH3VAEInferenceModeAndProcessOutput(unittest.TestCase):
             def decode(self, z_in, parallel_rank_pin=0):
                 return torch.full((1, 3, 2, 4, 4), 0.25, dtype=torch.float32)
 
+            def decode_bthwc(self, z_in, **_kw):
+                return torch.full((1, 2, 4, 4, 3), 0.25, dtype=torch.float32)
+
         vae.first_stage_model = _FakeNativeFsm()
         out = vae.decode_rank_local(torch.zeros((1, 24, 1, 2, 2), dtype=torch.float32), parallel_rank_pin=0)
         self.assertEqual(tuple(out.shape), (1, 2, 4, 4, 3))
         # Expected value is 0.25 * 2.0 + 1.0 = 1.5 (if process_output return value were discarded, would be 0.25!)
         self.assertLess(float((out - 1.5).abs().max().item()), 1e-6)
+
+
+class TestFp8H3VaeDetectionAndParity(unittest.TestCase):
+    """T24 & T25: 8-bit FP8 (F8_E4M3) 1:1 detection parity, fail-closed checks, copy hygiene, and O1-M1 mutation."""
+
+    @staticmethod
+    def _build_raw_st(path, raw_entries, metadata=None):
+        """Write raw safetensors with explicit dtype strings (supports F8_E4M3/F8_E5M2/F64/F32/F16/BF16/I8/U8)."""
+        header = {}
+        if metadata is not None:
+            header["__metadata__"] = dict(metadata)
+        blob = bytearray()
+        for key, (dt, shape, payload) in raw_entries.items():
+            lo = len(blob)
+            blob.extend(payload)
+            header[key] = {"dtype": dt, "shape": list(shape), "data_offsets": [lo, len(blob)]}
+        hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+        with open(path, "wb") as fh:
+            fh.write(struct.pack("<Q", len(hdr_bytes)))
+            fh.write(hdr_bytes)
+            fh.write(blob)
+        return path
+
+    @staticmethod
+    def _base_fp8_entries(
+        *,
+        arch="sol",
+        dim=64,
+        ffn_dim=64,
+        w_dtype="F8_E4M3",
+        scale_suffix=".weight_scale",
+        scale_dtype="F32",
+        scale_shape=None,
+        scale_val=1.0,
+        add_input_scale=False,
+        comfy_quant_obj=None,
+        mixed_layer_mode=None,
+    ):
+        dec_prefix = "decoder."
+        block_prefix = "decoder.blocks." if arch == "sol" else "decoder.transformer_blocks."
+        latent_ch = 24
+        out_proj_dim = 3 * 4 * 16 * 16
+
+        def _f32(shape, val=0.05):
+            t = torch.full(shape, float(val), dtype=torch.float32)
+            return ("F32", list(shape), bytes(t.numpy().tobytes()))
+
+        def _scale_bytes(dt, shape, val):
+            n = 1
+            for d in shape:
+                n *= d
+            if dt == "F32":
+                t = torch.full((n,), float(val), dtype=torch.float32)
+                return bytes(t.numpy().tobytes())
+            if dt == "F16":
+                t = torch.full((n,), float(val), dtype=torch.float16)
+                return bytes(t.numpy().tobytes())
+            if dt == "BF16":
+                t = torch.full((n,), float(val), dtype=torch.bfloat16).view(torch.uint16)
+                return bytes(t.numpy().tobytes())
+            if dt == "F64":
+                t = torch.full((n,), float(val), dtype=torch.float64)
+                return bytes(t.numpy().tobytes())
+            raise ValueError(dt)
+
+        entries = {
+            f"{dec_prefix}x_embedder.weight": _f32((dim, latent_ch)),
+            f"{dec_prefix}norm_out.weight": _f32((dim,), 1.0),
+            f"{dec_prefix}proj_out.weight": _f32((out_proj_dim, dim)),
+            "latents_mean": _f32((latent_ch,), 0.0),
+            "latents_std": _f32((latent_ch,), 1.0),
+        }
+        if arch != "sol":
+            entries[f"{dec_prefix}post_quant_conv.weight"] = _f32((latent_ch, latent_ch, 1, 1, 1))
+        bp = f"{block_prefix}0."
+        for vn in ("norm1.weight", "norm2.weight", "scale1", "scale2"):
+            entries[bp + vn] = _f32((dim,), 1.0)
+        for proj_rel, exp_out, exp_in in (
+            ("attn.to_qkv", 3 * dim, dim),
+            ("attn.to_out", dim, dim),
+            ("ff.w1", 2 * ffn_dim, dim),
+            ("ff.w2", dim, ffn_dim),
+        ):
+            base = bp + proj_rel
+            if mixed_layer_mode == "i8" and proj_rel == "attn.to_out":
+                entries[f"{base}.weight"] = ("I8", [exp_out, exp_in], b"\x01" * (exp_out * exp_in))
+                entries[f"{base}.weight_scale"] = ("F32", [exp_out], _scale_bytes("F32", (exp_out,), 1.0))
+                continue
+            if mixed_layer_mode == "4bit" and proj_rel == "attn.to_out":
+                entries[f"{base}.qw_i4_packed"] = ("U8", [exp_out, exp_in // 2], b"\x11" * (exp_out * (exp_in // 2)))
+                entries[f"{base}.weight_scale"] = ("F32", [exp_out], _scale_bytes("F32", (exp_out,), 1.0))
+                continue
+            entries[f"{base}.weight"] = (w_dtype, [exp_out, exp_in], b"\x38" * (exp_out * exp_in))
+            if scale_suffix is not None:
+                if callable(scale_shape):
+                    sh = scale_shape(exp_out, exp_in)
+                elif scale_shape is not None:
+                    sh = scale_shape
+                else:
+                    sh = (exp_out, 1)
+                entries[f"{base}{scale_suffix}"] = (scale_dtype, list(sh), _scale_bytes(scale_dtype, sh, scale_val))
+            if add_input_scale:
+                # Deliberately invalid F64 .input_scale MUST NOT be probed as a weight scale!
+                entries[f"{base}.input_scale"] = ("F64", [1], _scale_bytes("F64", (1,), -5.0))
+            if comfy_quant_obj is not None:
+                raw_cq = json.dumps(comfy_quant_obj).encode("utf-8")
+                entries[f"{base}.comfy_quant"] = ("U8", [len(raw_cq)], raw_cq)
+        return entries
+
+    def test_fp8_h3_vae_detection_and_fail_closed(self):
+        """T24: lightweight/standard FP8 detection (6 suffixes + .weight.<suf>, 5 shapes, global quant_config, mixed)."""
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            # 1) Bare lightweight and standard F8_E4M3 with .input_scale ignored
+            for arch in ("sol", "vit3d"):
+                p_bare = self._build_raw_st(
+                    td_p / f"bare_{arch}.safetensors",
+                    self._base_fp8_entries(arch=arch, scale_suffix=None, add_input_scale=True),
+                )
+                spec = hv.detect_h3_vae_checkpoint(p_bare, validate_scales=True)
+                self.assertEqual(spec.arch, arch)
+                self.assertEqual(spec.quant, "fp8")
+                self.assertTrue(spec.is_fp8)
+                self.assertFalse(spec.is_4bit)
+                self.assertFalse(spec.is_sealed)
+                self.assertTrue(spec.requires_native)
+
+            # 2) All 12 literal FP8 scale suffixes (6 base + 6 .weight.<suf>) across F16/BF16/F32
+            # Hardcoded literals (NEVER read production hv._H3_FP8_SCALE_SUFFIXES) so typos/drops kill test.
+            all_sufs = (
+                ".weight_scale",
+                ".scale_weight",
+                ".weight_scales",
+                ".scales",
+                ".weight_scale_inv",
+                ".scale_inv",
+                ".weight.weight_scale",
+                ".weight.scale_weight",
+                ".weight.weight_scales",
+                ".weight.scales",
+                ".weight.weight_scale_inv",
+                ".weight.scale_inv",
+            )
+            for idx, suf in enumerate(all_sufs):
+                dt = ("F16", "BF16", "F32")[idx % 3]
+                p_s = self._build_raw_st(
+                    td_p / f"suf_{idx}.safetensors",
+                    self._base_fp8_entries(scale_suffix=suf, scale_dtype=dt),
+                )
+                spec = hv.detect_h3_vae_checkpoint(p_s, validate_scales=True)
+                self.assertTrue(spec.is_fp8)
+                self.assertTrue(spec.requires_native)
+
+            # 3) All 5 implicit shapes: Scalar, PerRow, PerCol, PerKGroup, Block2D + explicit per-layer weight_block_size
+            for idx, (sh_fn, cq_obj) in enumerate((
+                (lambda n, k: (), None),
+                (lambda n, k: (1,), None),
+                (lambda n, k: (n,), None),
+                (lambda n, k: (n, 1), None),
+                (lambda n, k: (1, k), None),
+                (lambda n, k: (n, 2), None),
+                (lambda n, k: (2, 2), None),
+                (lambda n, k: ((n + 31) // 32, (k + 31) // 32), {"format": "float8_e4m3fn_blockwise", "weight_block_size": [32, 32]}),
+            )):
+                p_sh = self._build_raw_st(
+                    td_p / f"shape_{idx}.safetensors",
+                    self._base_fp8_entries(scale_shape=sh_fn, comfy_quant_obj=cq_obj),
+                )
+                spec = hv.detect_h3_vae_checkpoint(p_sh, validate_scales=True)
+                self.assertTrue(spec.is_fp8)
+
+            # 4) File-level __metadata__["quantization_config"] weight_block_size (incl. non-divisible ceiling block)
+            #    AND global weight_block_size override priority over per-layer group_size (1:1 with engine loader)
+            p_global = self._build_raw_st(
+                td_p / "global_qc.safetensors",
+                self._base_fp8_entries(scale_shape=lambda n, k: ((n + 47) // 48, (k + 47) // 48)),
+                metadata={"quantization_config": json.dumps({"quant_method": "fp8", "weight_block_size": [48, 48]})},
+            )
+            spec_g = hv.detect_h3_vae_checkpoint(p_global, validate_scales=True)
+            self.assertTrue(spec_g.is_fp8)
+
+            p_global_overrides_gs = self._build_raw_st(
+                td_p / "global_overrides_gs.safetensors",
+                self._base_fp8_entries(
+                    scale_shape=lambda n, k: ((n + 47) // 48, (k + 47) // 48),
+                    comfy_quant_obj={"format": "float8_e4m3fn", "group_size": 16},
+                ),
+                metadata={"quantization_config": json.dumps({"quant_method": "fp8", "weight_block_size": [48, 48]})},
+            )
+            self.assertTrue(hv.detect_h3_vae_checkpoint(p_global_overrides_gs, validate_scales=True).is_fp8)
+            p_global_overrides_gs_bad = self._build_raw_st(
+                td_p / "global_overrides_gs_bad.safetensors",
+                self._base_fp8_entries(
+                    scale_shape=lambda n, k: (n, k // 16),
+                    comfy_quant_obj={"format": "float8_e4m3fn", "group_size": 16},
+                ),
+                metadata={"quantization_config": json.dumps({"quant_method": "fp8", "weight_block_size": [48, 48]})},
+            )
+            with self.assertRaises(ValueError):
+                hv.detect_h3_vae_checkpoint(p_global_overrides_gs_bad, validate_scales=True)
+
+            # 5) _quantization_metadata v2 FP8 descriptor
+            p_v2 = self._build_raw_st(
+                td_p / "v2_fp8.safetensors",
+                self._base_fp8_entries(scale_shape=lambda n, k: (n, 1)),
+                metadata={
+                    "_quantization_metadata": json.dumps({
+                        "layers": {"decoder.blocks.0.attn.to_qkv": {"format": "float8_e4m3fn_scaled"}}
+                    })
+                },
+            )
+            self.assertTrue(hv.detect_h3_vae_checkpoint(p_v2, validate_scales=True).is_fp8)
+
+            # 6) Mixed I8+F8_E4M3 and 4bit+F8_E4M3 still require native
+            p_mix_i8 = self._build_raw_st(
+                td_p / "mix_i8.safetensors",
+                self._base_fp8_entries(mixed_layer_mode="i8"),
+            )
+            spec_mi8 = hv.detect_h3_vae_checkpoint(p_mix_i8, validate_scales=True)
+            self.assertTrue(spec_mi8.is_fp8 and spec_mi8.requires_native)
+            self.assertEqual(spec_mi8.quant, "int8_tensorwise")
+
+            p_mix_4b = self._build_raw_st(
+                td_p / "mix_4b.safetensors",
+                self._base_fp8_entries(mixed_layer_mode="4bit"),
+            )
+            spec_m4b = hv.detect_h3_vae_checkpoint(p_mix_4b, validate_scales=True)
+            self.assertTrue(spec_m4b.is_fp8 and spec_m4b.is_4bit and spec_m4b.requires_native)
+            self.assertEqual(spec_m4b.quant, "quantfunc_4bit")
+
+            # 7) Fail-closed negatives: dtype, scale value/shape, metadata bidirectional mismatch,
+            #    bool/OOB group_size & weight_block_size, NUL byte, missing scale with block/group size, JSON depth > 16
+            fmt_4b = bytes.fromhex("773461345f6e766670345f68323536").decode("ascii")
+            packed_4b_with_fp8_meta = self._base_fp8_entries(mixed_layer_mode="4bit")
+            raw_fp8_cq = json.dumps({"format": "float8_e4m3fn"}).encode("utf-8")
+            packed_4b_with_fp8_meta["decoder.blocks.0.attn.to_out.comfy_quant"] = ("U8", [len(raw_fp8_cq)], raw_fp8_cq)
+
+            deep_obj = {"leaf": 1}
+            for _ in range(18):
+                deep_obj = {"n": deep_obj}
+            deep_cq_entries = self._base_fp8_entries()
+            raw_deep_cq = json.dumps({"format": "float8_e4m3fn", "extra": deep_obj}).encode("utf-8")
+            deep_cq_entries["decoder.blocks.0.attn.to_qkv.comfy_quant"] = ("U8", [len(raw_deep_cq)], raw_deep_cq)
+
+            neg_cases = [
+                ("e5m2", self._base_fp8_entries(w_dtype="F8_E5M2"), None),
+                ("f64_scale", self._base_fp8_entries(scale_dtype="F64"), None),
+                ("nan_scale", self._base_fp8_entries(scale_val=float("nan")), None),
+                ("inf_scale", self._base_fp8_entries(scale_val=float("inf")), None),
+                ("zero_scale", self._base_fp8_entries(scale_val=0.0), None),
+                ("neg_scale", self._base_fp8_entries(scale_val=-1.0), None),
+                ("rank3_scale", self._base_fp8_entries(scale_shape=lambda n, k: (1, n, 1)), None),
+                ("nondiv_block2d", self._base_fp8_entries(scale_shape=lambda n, k: (3, 3)), None),
+                ("qc_bool", self._base_fp8_entries(), {"quantization_config": json.dumps({"quant_method": "fp8", "weight_block_size": [True, 32]})}),
+                ("qc_zero", self._base_fp8_entries(), {"quantization_config": json.dumps({"quant_method": "fp8", "weight_block_size": [0, 32]})}),
+                ("qc_neg", self._base_fp8_entries(), {"quantization_config": json.dumps({"quant_method": "fp8", "weight_block_size": [-1, 32]})}),
+                ("qc_oob_hi", self._base_fp8_entries(), {"quantization_config": json.dumps({"quant_method": "fp8", "weight_block_size": [4097, 32]})}),
+                ("qc_len1", self._base_fp8_entries(), {"quantization_config": json.dumps({"quant_method": "fp8", "weight_block_size": [32]})}),
+                ("qc_nul", self._base_fp8_entries(), {"quantization_config": '{"quant_method":"fp8"\x00}'}),
+                ("qc_depth", self._base_fp8_entries(), {"quantization_config": json.dumps({"quant_method": "fp8", "extra": deep_obj})}),
+                ("v2_depth", self._base_fp8_entries(), {"_quantization_metadata": json.dumps({"layers": {}, "extra": deep_obj})}),
+                ("cq_depth", deep_cq_entries, None),
+                ("gs_bool", self._base_fp8_entries(comfy_quant_obj={"format": "float8_e4m3fn", "group_size": True}), None),
+                ("gs_oob", self._base_fp8_entries(comfy_quant_obj={"format": "float8_e4m3fn", "group_size": 4097}), None),
+                ("global_wbs_no_scale", self._base_fp8_entries(scale_suffix=None), {"quantization_config": json.dumps({"quant_method": "fp8", "weight_block_size": [48, 48]})}),
+                ("layer_wbs_no_scale", self._base_fp8_entries(scale_suffix=None, comfy_quant_obj={"format": "float8_e4m3fn_blockwise", "weight_block_size": [32, 32]}), None),
+                ("layer_gs_no_scale", self._base_fp8_entries(scale_suffix=None, comfy_quant_obj={"format": "float8_e4m3fn", "group_size": 32}), None),
+                ("fp8_convrot", self._base_fp8_entries(comfy_quant_obj={"format": "float8_e4m3fn", "convrot": True}), None),
+                ("fp8_with_i8_meta", self._base_fp8_entries(comfy_quant_obj={"format": "int8_tensorwise"}), None),
+                ("fp8_with_4bit_meta", self._base_fp8_entries(comfy_quant_obj={"format": fmt_4b, "convrot": False}), None),
+                ("packed_4bit_with_fp8_meta", packed_4b_with_fp8_meta, None),
+                ("i8_with_fp8_meta", self._base_fp8_entries(w_dtype="I8", comfy_quant_obj={"format": "float8_e4m3fn"}), None),
+                ("dense_with_fp8_meta", self._base_fp8_entries(w_dtype="F16", comfy_quant_obj={"format": "float8_e4m3fn"}), None),
+            ]
+            for label, entries_bad, meta_bad in neg_cases:
+                p_bad = self._build_raw_st(td_p / f"bad_{label}.safetensors", entries_bad, metadata=meta_bad)
+                with self.assertRaises(ValueError, msg=f"expected ValueError for {label}"):
+                    hv.detect_h3_vae_checkpoint(p_bad, validate_scales=True)
+
+            # 7b) Pre-encode oversize guard on _parse_global_fp8_quant_config (O(1) reject before UTF-8 allocation)
+            class _NoEncodeStr(str):
+                def encode(self, *args, **kwargs):
+                    raise AssertionError("oversize quantization_config must be rejected before .encode()")
+
+            big_qc = _NoEncodeStr("a" * (hv._MAX_QUANT_CONFIG_BYTES + 1))
+            with self.assertRaisesRegex(ValueError, "exceeds"):
+                hv._parse_global_fp8_quant_config({"quantization_config": big_qc})
+
+            # 7c) Overlapping data_offsets rejected in _parse_safetensors_header_from_fh; adjacent accepted
+            for label, hdr_dict, payload_len, expect_ok in (
+                (
+                    "dup_overlap",
+                    {
+                        "a.weight": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]},
+                        "b.weight": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]},
+                    },
+                    8,
+                    False,
+                ),
+                (
+                    "partial_overlap",
+                    {
+                        "a.weight": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]},
+                        "b.weight": {"dtype": "F32", "shape": [2], "data_offsets": [4, 12]},
+                    },
+                    12,
+                    False,
+                ),
+                (
+                    "adjacent_ok",
+                    {
+                        "a.weight": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]},
+                        "b.weight": {"dtype": "F32", "shape": [2], "data_offsets": [8, 16]},
+                    },
+                    16,
+                    True,
+                ),
+            ):
+                p_ov = td_p / f"offsets_{label}.safetensors"
+                hb = json.dumps(hdr_dict, separators=(",", ":")).encode("utf-8")
+                p_ov.write_bytes(struct.pack("<Q", len(hb)) + hb + (b"\x00" * payload_len))
+                if expect_ok:
+                    ts, _md, _ds, _fs = hv.read_safetensors_header(p_ov)
+                    self.assertEqual(set(ts.keys()), {"a.weight", "b.weight"})
+                else:
+                    with self.assertRaisesRegex(ValueError, "overlapping data_offsets", msg=label):
+                        hv.read_safetensors_header(p_ov)
+
+            # 8) Python/CPU/fp32/sdpa fail-closed on FP8 checkpoint AND runtime encode fallback refusal paths
+            p_fp8 = self._build_raw_st(td_p / "fp8_gate.safetensors", self._base_fp8_entries())
+            for kw in (
+                {"device": "cpu", "dtype": "fp32", "backend": "python"},
+                {"device": "cpu", "dtype": "fp32", "backend": "auto"},
+                {"device": "cuda:0", "dtype": "fp32", "backend": "native"},
+                {"device": "cuda:0", "dtype": "fp16", "attention_mode": "sdpa", "backend": "native"},
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    hv.load_h3_vae_model(p_fp8, **kw)
+                low = str(ctx.exception).lower()
+                self.assertNotIn("4-bit/sealed", low)
+                self.assertNotIn("4-bit and sealed", low)
+                self.assertNotIn("sealed or 4-bit", low)
+
+            # Runtime encode fallback refusal paths on native-only (FP8) _QuantFuncNativeVaeModel
+            enc_model = hv._QuantFuncNativeVaeModel.__new__(hv._QuantFuncNativeVaeModel)
+            torch.nn.Module.__init__(enc_model)
+            enc_model.spec = hv.detect_h3_vae_checkpoint(p_fp8, validate_scales=True)
+            enc_model.has_encoder = True
+            enc_model._require_native = True
+            enc_model._qf_is_native_vae = True
+            enc_model.vae_ratio = 16
+            enc_model.vae_ratio_t = 4
+            enc_model._qf = types.SimpleNamespace(lib=types.SimpleNamespace(), has_encoder=lambda: False)
+            enc_model._resolve_encode_target = lambda x, device=None: (torch.device("cuda", 0), torch.float16)
+            enc_model._reclaim_vram_for_op = lambda *a, **k: None
+            x_pix = torch.zeros((1, 3, 5, 16, 16), dtype=torch.float32)
+
+            def _assert_clean_rt_err(fn, label):
+                with self.assertRaises(RuntimeError, msg=label) as ectx:
+                    fn()
+                low_e = str(ectx.exception).lower()
+                self.assertNotIn("4-bit/sealed", low_e, label)
+                self.assertNotIn("4-bit and sealed", low_e, label)
+                self.assertNotIn("sealed or 4-bit", low_e, label)
+
+            _assert_clean_rt_err(lambda: enc_model._ensure_encoder(), "ensure_encoder")
+            with mock.patch.object(hv, "_require_5d_encoder_weights", return_value=None):
+                _assert_clean_rt_err(lambda: enc_model._try_native_encode(x_pix, device="cpu"), "encode_cpu")
+                enc_model._qf = None
+                _assert_clean_rt_err(lambda: enc_model._try_native_encode(x_pix), "encode_no_handle")
+                enc_model._qf = types.SimpleNamespace(lib=types.SimpleNamespace(), has_encoder=lambda: False)
+                with mock.patch.object(hv.qfe, "has_native_vae_encode_api", return_value=False):
+                    _assert_clean_rt_err(lambda: enc_model._try_native_encode(x_pix), "encode_no_capi")
+                with mock.patch.object(hv.qfe, "has_native_vae_encode_api", return_value=True):
+                    enc_model._ensure_native_handle_or_fallback = lambda _d: False
+                    _assert_clean_rt_err(lambda: enc_model._try_native_encode(x_pix), "encode_init_fail")
+                    enc_model._ensure_native_handle_or_fallback = lambda _d: True
+                    _assert_clean_rt_err(lambda: enc_model._try_native_encode(x_pix), "encode_handle_no_enc")
+                    enc_model._qf = types.SimpleNamespace(lib=types.SimpleNamespace(), has_encoder=lambda: True)
+                    enc_model._encode_native = lambda *a, **k: (_ for _ in ()).throw(
+                        hv.qfe.QFVaeUnsupportedError("fp8 encode unsupported")
+                    )
+                    _assert_clean_rt_err(lambda: enc_model._try_native_encode(x_pix), "encode_unsupported")
+
+            src_h3 = read_logical_source(PLUGIN_ROOT, "qf_h3_vae.py")
+            self.assertNotIn("4-bit/sealed", src_h3)
+            self.assertNotIn("4-bit and sealed", src_h3)
+            self.assertNotIn("sealed or 4-bit", src_h3)
+
+            # Verify FP8 does NOT trigger commercial auth injection in _try_load_native_vae_model
+            qfe_mod = hv.qfe
+            spec_fp8 = hv.detect_h3_vae_checkpoint(p_fp8, validate_scales=True)
+            auth_reads = [0]
+            fake_lib = types.SimpleNamespace(qf_version=lambda: b"0.0.28")
+            with (
+                mock.patch.object(qfe_mod, "has_ready_so", return_value=True),
+                mock.patch.object(qfe_mod, "load_lib", return_value=fake_lib),
+                mock.patch.object(qfe_mod, "has_native_vae_api", return_value=True),
+                mock.patch.object(qfe_mod, "is_real_or_versioned_engine_lib", return_value=False),
+                mock.patch.object(qfe_mod, "_read_auth_config_defaults", side_effect=lambda: (auth_reads.__setitem__(0, auth_reads[0] + 1) or ("k", "u", "c"))),
+            ):
+                m_fp8 = hv._try_load_native_vae_model(
+                    spec_fp8, torch.device("cuda", 0), torch.float16, dtype="fp16", attention_mode="auto", lazy=True,
+                )
+            self.assertIsNotNone(m_fp8)
+            self.assertEqual(auth_reads[0], 0, "FP8 H3 VAE must NOT require auth")
+
+    def test_mutation_o1_m1_requires_native_fp8_caught(self):
+        """T25 (O1-M1): removing self.is_fp8 from H3VAECheckpointSpec.requires_native breaks backend='python' gate end-to-end."""
+        import importlib  # noqa: PLC0415
+
+        target = "return bool(self.is_sealed or self.is_4bit or self.is_fp8)"
+        chosen_rel = next(
+            (c for c in LEGACY_TO_SUBMODULES["qf_h3_vae.py"] if target in (PLUGIN_ROOT / c).read_text(encoding="utf-8")),
+            None,
+        )
+        self.assertIsNotNone(chosen_rel, f"mutation target missing: {target!r}")
+        owner_path = PLUGIN_ROOT / chosen_rel
+        orig_src = owner_path.read_text(encoding="utf-8")
+        self.assertEqual(orig_src.count(target), 1)
+        mut_src = orig_src.replace(target, "return bool(self.is_sealed or self.is_4bit)", 1)
+        dotted = ".".join(Path(chosen_rel).with_suffix("").parts)
+        real_owner = importlib.import_module(dotted)
+        with tempfile.TemporaryDirectory() as td:
+            p_fp8 = self._build_raw_st(Path(td) / "fp8_mut.safetensors", self._base_fp8_entries())
+            # Unmutated production gate strictly refuses backend='python'
+            spec_orig = hv.detect_h3_vae_checkpoint(p_fp8, validate_scales=True)
+            self.assertTrue(spec_orig.requires_native)
+            with self.assertRaises(RuntimeError):
+                hv._try_load_native_vae_model(
+                    spec_orig, torch.device("cpu"), torch.float32, dtype="fp32", attention_mode="auto", backend="python",
+                )
+            with self.assertRaises(RuntimeError):
+                hv.load_h3_vae_model(p_fp8, device="cpu", dtype="fp32", backend="python")
+
+            # Mutated production module lets FP8 slip past BOTH _try_load_native_vae_model AND load_h3_vae_model!
+            saved = dict(real_owner.__dict__)
+            try:
+                with mock.patch("atexit.register", lambda *_a, **_kw: None):
+                    exec(compile(mut_src, str(owner_path), "exec"), real_owner.__dict__)  # noqa: S102
+                spec_mut = hv.detect_h3_vae_checkpoint(p_fp8, validate_scales=True)
+                self.assertFalse(spec_mut.requires_native)
+                self.assertIsNone(
+                    hv._try_load_native_vae_model(
+                        spec_mut, torch.device("cpu"), torch.float32, dtype="fp32", attention_mode="auto", backend="python",
+                    )
+                )
+                with mock.patch.object(hv, "_build_python_vae_model", return_value="PYTHON_FALLBACK_BREACHED"):
+                    breached_model, _, _, _ = hv.load_h3_vae_model(
+                        p_fp8, device="cpu", dtype="fp32", backend="python",
+                    )
+                self.assertEqual(breached_model, "PYTHON_FALLBACK_BREACHED")
+            finally:
+                real_owner.__dict__.clear()
+                real_owner.__dict__.update(saved)
+
+    def test_encode_rank_local_registers_vae_provenance(self):
+        """C14: _QuantFuncH3ComfyVAE.encode_rank_local registers VAE provenance on native path and does not double-record on non-native."""
+        import qf_cond_select as qfcs_mod  # noqa: PLC0415
+
+        env = _get_comfy_env()
+        csd = env["csd"]
+        qfcs_mod._clear_latent_provenance()
+
+        super_encode_calls = []
+
+        def _init_stub_vae(vae_obj):
+            vae_obj.device = torch.device("cpu")
+            vae_obj.vae_dtype = torch.float32
+            vae_obj.output_device = torch.device("cpu")
+            vae_obj.latent_dim = 3
+            vae_obj.not_video = True
+            vae_obj.format_encoded = None
+            vae_obj.first_stage_model = None
+            vae_obj.throw_exception_if_invalid = lambda: None
+            vae_obj.vae_encode_crop_pixels = lambda px: px
+            vae_obj.process_input = lambda px: px * 2.0 - 1.0
+            vae_obj.vae_output_dtype = lambda: torch.float32
+
+        def _fake_super_encode(vae_self, pixel_samples):
+            super_encode_calls.append(tuple(pixel_samples.shape))
+            out = torch.randn((1, 24, 1, 2, 2), dtype=torch.float32)
+            qfcs_mod._record_vae_encode_provenance(vae_self, pixel_samples, out, tiled=False)
+            return out
+
+        _, h3_vae_cls = hv._get_comfy_vae_classes()
+        pixels = torch.rand((1, 32, 32, 3), dtype=torch.float32)
+
+        # 1) Native encode_rank_local: encodes natively and registers provenance once
+        vae_nat = h3_vae_cls.__new__(h3_vae_cls)
+        _init_stub_vae(vae_nat)
+        enc_out = torch.randn((1, 24, 1, 2, 2), dtype=torch.float32)
+        vae_nat.first_stage_model = types.SimpleNamespace(
+            _qf_is_native_vae=True,
+            _pin_device_id=lambda pin: int(pin),
+            encode=lambda px, device=None, parallel_rank_pin=None: enc_out,
+        )
+        orig_rec = qfcs_mod._record_vae_encode_provenance
+        rec_calls = [0]
+
+        def _spy_rec(*a, **kw):
+            rec_calls[0] += 1
+            return orig_rec(*a, **kw)
+
+        with mock.patch.dict(sys.modules, {"qf_cond_select": qfcs_mod}):
+            with mock.patch.object(csd.VAE, "encode", _fake_super_encode):
+                with mock.patch.object(qfcs_mod, "_record_vae_encode_provenance", side_effect=_spy_rec):
+                    out_nat = vae_nat.encode_rank_local(pixels, parallel_rank_pin=0)
+        self.assertEqual(rec_calls[0], 1)
+        self.assertIsNotNone(qfcs_mod.lookup_latent_provenance(out_nat))
+        self.assertEqual(super_encode_calls, [])
+
+        # 2) Non-native encode_rank_local: delegates to super().encode() and does NOT double-write provenance
+        rec_calls[0] = 0
+        vae_py = h3_vae_cls.__new__(h3_vae_cls)
+        _init_stub_vae(vae_py)
+        vae_py.first_stage_model = types.SimpleNamespace(_qf_is_native_vae=False, _backend_lock=None)
+        with mock.patch.dict(sys.modules, {"qf_cond_select": qfcs_mod}):
+            with mock.patch.object(csd.VAE, "encode", _fake_super_encode):
+                with mock.patch.object(qfcs_mod, "_record_vae_encode_provenance", side_effect=_spy_rec):
+                    out_py = vae_py.encode_rank_local(pixels, parallel_rank_pin=0)
+        self.assertEqual(len(super_encode_calls), 1)
+        self.assertEqual(rec_calls[0], 1)
+        self.assertIsNotNone(qfcs_mod.lookup_latent_provenance(out_py))
+        qfcs_mod._clear_latent_provenance()
 
 
 def tearDownModule():

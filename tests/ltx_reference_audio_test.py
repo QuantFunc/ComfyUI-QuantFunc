@@ -9,6 +9,7 @@ import math
 import operator
 import os
 from pathlib import Path
+import sys
 import types
 import unittest
 import weakref
@@ -17,6 +18,10 @@ from typing import NamedTuple
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
+_TESTS_DIR = Path(__file__).resolve().parent
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+from _source_map import read_logical_source  # noqa: E402
 
 
 def production_namespace(source=None, engine_source=None, shared_source=None, capi_source=None):
@@ -32,12 +37,35 @@ def production_namespace(source=None, engine_source=None, shared_source=None, ca
             "QF_OK", "QF_ERR_BUSY", "QF_DTYPE_FP32", "QF_DTYPE_FP16", "QF_DTYPE_BF16", "QF_UINT64_MAX",
         } for t in n.targets)]
     exec(compile(ast.Module(body=capi_assigns + capi_body, type_ignores=[]), "qf_capi.py", "exec"), ns)
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from qf_internal.model_patchers import batch_algebra as _qf_batch_alg  # noqa: PLC0415
+    from qf_internal.runtime_policy import refine_wire as _qf_refine_wire  # noqa: PLC0415
+    from qf_internal.capi import structs as _real_cs  # noqa: PLC0415
+
+    ns["_qf_batch_alg"] = _qf_batch_alg
+    ns["_qf_refine_wire"] = _qf_refine_wire
+    _cs_dict = {k: getattr(_real_cs, k) for k in dir(_real_cs) if not k.startswith("__")}
+    _cs_dict.update({"QF_OK": ns["QF_OK"], "QF_ERR_BUSY": ns["QF_ERR_BUSY"], "QF_UINT64_MAX": ns["QF_UINT64_MAX"]})
+    ns["_cs"] = types.SimpleNamespace(**_cs_dict)
+    ns["_au"] = types.SimpleNamespace(
+        _AuthRuntimeError=RuntimeError,
+        _format_license_auth_error=lambda d, *_a, **_k: d,
+        _sync_native_auth_config=lambda *_a, **_k: None,
+    )
+    ns["_cb"] = types.SimpleNamespace(last_err=lambda lib: lib.error)
+    ns["_vp"] = types.SimpleNamespace(
+        engine_version_tuple=lambda _lib: (0, 0, 30),
+        assert_engine_supports_cond_select=lambda *_a, **_k: None,
+        assert_engine_supports_audio_cond_select=lambda *_a, **_k: None,
+    )
+    ns["_rs"] = types.SimpleNamespace(say=lambda *a, **k: None)
 
     for filename, names in [("qf_engine.py", {"QFEngineHandle"}),
                             ("qf_modelpatcher.py", {"_CtxKeyAssigner", "_qf_dtype", "_AVPackedMeta",
                                                     "refuse_all_zero_initial_latent"})]:
         override = engine_source if filename == "qf_engine.py" else shared_source
-        text = override if override is not None else (ROOT / filename).read_text(encoding="utf-8")
+        text = override if override is not None else read_logical_source(ROOT, filename)
         tree = ast.parse(text)
         body = [n for n in tree.body if getattr(n, "name", None) in names]
         if filename == "qf_engine.py":
@@ -67,10 +95,14 @@ def production_namespace(source=None, engine_source=None, shared_source=None, ca
             mixin.bases = [ast.Name(id="_MockBaseModel", ctx=ast.Load())]
             mixin.body = [n for n in mixin.body if (
                 getattr(n, "name", None) in {
-                    "_clear_schedule_cache", "_cached_cpu_schedule", "_extract_sigma_values",
+                    "_clear_schedule_cache", "_clear_pending_cfg_state", "_recover_after_error",
+                    "_resolve_stage_cuda_device", "_cached_cpu_schedule", "_extract_sigma_values",
                     "_reset_run_cond_state", "_begin_extra_conds_guard", "_reject_ignored_conds",
                     "_ensure_scratch", "_release_scratch_buffers", "_open_native_session",
                     "_close_session_on_latent_out", "_sigma_step_index", "_call_denoise_step_av",
+                    "_slice_ctx_row", "_resolve_batch_chunk_mapping", "_resolve_item_ctx_key",
+                    "_has_ref_only_lora", "_resolve_cond_select_options", "_capture_cond_select_options",
+                    "_effective_cond_select_options",
                 } or (isinstance(n, ast.Assign) and any(
                     getattr(t, "id", None) in {"_SCRATCH_ATTRS", "_ENGINE_IGNORED_COND_KEYS", "_TAG", "_REFUSED_HINT"}
                     for t in n.targets)))]
@@ -93,8 +125,12 @@ def production_namespace(source=None, engine_source=None, shared_source=None, ca
                 QF_DTYPE_BF16=ns["QF_DTYPE_BF16"],
                 QF_OK=ns["QF_OK"], QF_ERR_BUSY=ns["QF_ERR_BUSY"], QF_UINT64_MAX=ns["QF_UINT64_MAX"],
                 options_use_cond_select=lambda _o: False,
+                engine_supports_v030=lambda _lib: True,
+                make_status_runtime_error=lambda msg, st: RuntimeError(msg),
+                is_oom_exception=lambda _e: False,
                 last_err=lambda lib: lib.error, info=lambda *a, **k: None)
     ns["_KNO_CTX_KEY"] = 0
+    ns["_log"] = types.SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None)
     ns["last_err"] = lambda lib: lib.error
     ns["say"] = lambda *a, **k: None
 
@@ -109,7 +145,25 @@ def production_namespace(source=None, engine_source=None, shared_source=None, ca
         QFAVSessionModel=ns["QFAVSessionModel"],
     )
     ns["_interrupt_poll_end_session_on_raise"] = lambda _: None
-    ltx_text = source if source is not None else (ROOT / "qf_ltx_modelpatcher.py").read_text(encoding="utf-8")
+    ns["_cp"] = types.SimpleNamespace(
+        _QF_RUN_ID=ns["_QF_RUN_ID"],
+        _QF_SAMPLING_GEOMETRY=ns["_QF_SAMPLING_GEOMETRY"],
+        _OUTER_SAMPLE_LATENT_SHAPES_ARG=ns["_OUTER_SAMPLE_LATENT_SHAPES_ARG"],
+        _QF_RUN_COUNTER=ns["_QF_RUN_COUNTER"],
+        _BUSY_BEGIN_RETRY_S=ns["_BUSY_BEGIN_RETRY_S"],
+        _qf_dtype=ns["_qf_dtype"],
+        _CtxKeyAssigner=ns["_CtxKeyAssigner"],
+        _AVPackedMeta=ns["_AVPackedMeta"],
+        _log=ns["_log"],
+        _interrupt_poll_end_session_on_raise=ns["_interrupt_poll_end_session_on_raise"],
+        _has_ample_vram_headroom_to_skip_soft_empty=lambda *_a, **_k: False,
+        _qf_sampler_policy=types.SimpleNamespace(
+            enter_active_sampler=lambda *_a, **_k: None,
+            reset_active_sampler=lambda *_a, **_k: None,
+        ),
+    )
+    ns["_le"] = types.SimpleNamespace(QFLazyEngine=ns["QFLazyEngine"])
+    ltx_text = source if source is not None else read_logical_source(ROOT, "qf_ltx_modelpatcher.py")
     tree = ast.parse(ltx_text)
     consts = [n for n in tree.body if isinstance(n, ast.Assign) and any(
         isinstance(t, ast.Name) and t.id in {
@@ -497,7 +551,8 @@ class ReferenceAudioTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             m._begin(torch.ones(1, 128, 13, 9, 16), torch.ones(1, 3, 6144, dtype=torch.bfloat16))
         self.assertTrue(hasattr(owner, "unload_sync"))
-        self.assertEqual(owner.lib.qf_xfm_unload_vram.calls, 0, "failed begin must not auto-sync")
+        self.assertEqual(owner.lib.qf_xfm_unload_vram.calls, 1, "failed begin must attempt unload_sync once")
+        self.assertTrue(owner.reference_audio_pending(), "failed unload_sync (status=8) must stay fail-closed")
         wu = weakref.ref(m._audio_reference[-1])
 
         class SyncCall:
@@ -1055,6 +1110,8 @@ class FrozenAudioTests(unittest.TestCase):
 
     def test_no_mask_state_retained_between_calls(self):
         f = self.fixture()
+        # Normalize initialized run-cond attributes so strict vars(model) equality catches any leaked mask state
+        f[1]._reset_run_cond_state()
         keys = set(vars(f[1]))
         self.invoke(f)
         self.assertEqual(set(vars(f[1])), keys)

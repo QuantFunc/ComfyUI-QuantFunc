@@ -101,6 +101,7 @@ def main():
 
     sys.path.insert(0, _HERE)
     import _banned_terms as _bt
+    from _source_map import read_logical_source
 
     bad = 0
 
@@ -368,9 +369,10 @@ def main():
     _sparse_common = ["model_config", "attention_backend", "sparse_attn"]
     _cache_parallel = ["step_cache", "block_cache", "parallel_config"]
     _refine_tail = ["refine_steps", "refine_step_anchor"]
-    check("LTX, Krea2 & Wan22 node surfaces match Layout 10 spec (caches + parallel_config, no refs_speedup, 2-widget integer refine tail)",
+    _gpu_tail = ["gpu_devices"]
+    check("Krea2 & Wan22 node surfaces match Layout 12 spec (caches + parallel_config, no refs_speedup, 2-widget integer refine tail + gpu_devices)",
           all(list(cls.INPUT_TYPES()["required"]) == ["transformer"]
-              and list(cls.INPUT_TYPES()["optional"]) == _sparse_common + _cache_parallel + ["quality_enhance", "pinned_memory"] + _refine_tail
+              and list(cls.INPUT_TYPES()["optional"]) == _sparse_common + _cache_parallel + ["quality_enhance", "pinned_memory"] + _refine_tail + _gpu_tail
               and "refs_speedup" not in cls.INPUT_TYPES()["optional"]
               and "refine_algo" not in cls.INPUT_TYPES()["optional"]
               and "refine_algo" not in cls.INPUT_TYPES().get("hidden", {})
@@ -379,21 +381,27 @@ def main():
               and cls.INPUT_TYPES()["optional"]["refine_steps"][1]["default"] == 0
               and cls.INPUT_TYPES()["optional"]["refine_steps"][1]["max"] == 64
               and cls.INPUT_TYPES()["optional"]["refine_step_anchor"][1]["default"] == "auto"
-              for cls in (LtxL, KreaL, Wan22L)))
-    check("H3 node surface matches Layout 10 spec (parallel_config + refs_speedup before pinned_memory + 2-widget integer refine tail)",
+              and cls.INPUT_TYPES()["optional"]["gpu_devices"][1]["default"] == "auto"
+              for cls in (KreaL, Wan22L)))
+    check("H3 node surface matches Layout 12 spec (parallel_config + refs_speedup before pinned_memory + 2-widget integer refine tail + gpu_devices)",
           list(H3L.INPUT_TYPES()["required"]) == ["transformer"]
-          and list(H3L.INPUT_TYPES()["optional"]) == _sparse_common + _cache_parallel + ["quality_enhance", "audio_enhance", "refs_speedup", "pinned_memory"] + _refine_tail
+          and list(H3L.INPUT_TYPES()["optional"]) == _sparse_common + _cache_parallel + ["quality_enhance", "audio_enhance", "refs_speedup", "pinned_memory"] + _refine_tail + _gpu_tail
           and "refine_algo" not in H3L.INPUT_TYPES()["optional"]
           and "refine_algo" not in H3L.INPUT_TYPES().get("hidden", {})
           and "refine_step_pct" not in H3L.INPUT_TYPES()["optional"]
           and H3L.INPUT_TYPES()["optional"]["refs_speedup"][0] == "BOOLEAN"
           and H3L.INPUT_TYPES()["optional"]["refs_speedup"][1]["default"] is False
           and H3L.INPUT_TYPES()["optional"]["refine_steps"][0] == "INT"
-          and H3L.INPUT_TYPES()["optional"]["refine_steps"][1]["default"] == 0
-          and H3L.INPUT_TYPES()["optional"]["refine_step_anchor"][1]["default"] == "auto")
-    check("All 9 image ref-capable loaders match Layout 10 spec (caches + parallel_config + refs_speedup + 2-widget integer refine tail; MOSS defaults 1/first)",
+          and H3L.INPUT_TYPES()["optional"]["refine_steps"][1]["default"] == 2
+          and H3L.INPUT_TYPES()["optional"]["refine_step_anchor"][1]["default"] == "auto"
+          and H3L.INPUT_TYPES()["optional"]["gpu_devices"][1]["default"] == "auto")
+    check("LTX + 9 image ref-capable loaders match Layout 12 spec (caches + parallel_config + refs_speedup + 2-widget integer refine tail + gpu_devices; MOSS defaults 1/first, H3-Image defaults 0/auto)",
           all(list(cls.INPUT_TYPES()["required"]) == ["transformer"]
-              and list(cls.INPUT_TYPES()["optional"]) == _sparse_common + _cache_parallel + ["quality_enhance", "refs_speedup", "pinned_memory"] + _refine_tail
+              and (
+                  list(cls.INPUT_TYPES()["optional"]) == _sparse_common + _cache_parallel + ["quality_enhance", "pinned_memory"] + _refine_tail + ["refs_speedup"] + _gpu_tail
+                  if cls is LtxL
+                  else list(cls.INPUT_TYPES()["optional"]) == _sparse_common + _cache_parallel + ["quality_enhance", "refs_speedup", "pinned_memory"] + _refine_tail + _gpu_tail
+              )
               and "refine_algo" not in cls.INPUT_TYPES()["optional"]
               and "refine_algo" not in cls.INPUT_TYPES().get("hidden", {})
               and "refine_step_pct" not in cls.INPUT_TYPES()["optional"]
@@ -403,8 +411,10 @@ def main():
               and cls.INPUT_TYPES()["optional"]["refs_speedup"][1]["default"] is False
               and cls.INPUT_TYPES()["optional"]["refine_steps"][0] == "INT"
               and cls.INPUT_TYPES()["optional"]["refine_steps"][1]["default"] == (1 if cls is MossL else 0)
+              and cls.INPUT_TYPES()["optional"]["refine_steps"][1]["max"] == 64
               and cls.INPUT_TYPES()["optional"]["refine_step_anchor"][1]["default"] == ("first" if cls is MossL else "auto")
-              for cls in (QiL, H3ImgL, MossL, Flux2L, Flux3L, QwenImgL, Ideo46L, ZImgL, Fibo2L)))
+              and cls.INPUT_TYPES()["optional"]["gpu_devices"][1]["default"] == "auto"
+              for cls in (LtxL, QiL, H3ImgL, MossL, Flux2L, Flux3L, QwenImgL, Ideo46L, ZImgL, Fibo2L)))
     _legacy_hidden_keys = {
         "quality", "sol_tau", "sol_version", "sol_enabled", "sol_window_enabled",
         "sol_start_percent", "sol_end_percent", "sol_min_tokens", "sol_sink_conditioning",
@@ -425,11 +435,16 @@ def main():
     _sw = {n: qfn.NODE_CLASS_MAPPINGS[n].INPUT_TYPES() for n in _SIX}
     _order = {n: [(k, v[0]) for k, v in list(it["required"].items()) + list(it.get("optional", {}).items())]
               for n, it in _sw.items()}
-    _tail_bad = {n: [k for k, _ in o[-2:]] for n, o in _order.items() if [k for k, _ in o[-2:]] != _refine_tail}
-    _main_order = {n: o[:-2] for n, o in _order.items()}
+    _tail_bad = {
+        n: [k for k, _ in (o[-4:] if n == "QuantFuncLTXLoader" else o[-3:])]
+        for n, o in _order.items()
+        if [k for k, _ in (o[-4:] if n == "QuantFuncLTXLoader" else o[-3:])]
+        != (_refine_tail + ["refs_speedup"] + _gpu_tail if n == "QuantFuncLTXLoader" else _refine_tail + _gpu_tail)
+    }
+    _main_order = {n: (o[:-4] if n == "QuantFuncLTXLoader" else o[:-3]) for n, o in _order.items()}
     _late = {n: o for n, o in _main_order.items()
              if any(t != "BOOLEAN" for _, t in o[next((i for i, (_, t) in enumerate(o) if t == "BOOLEAN"), len(o)):])}
-    check("every loader: main widget zone places all BOOLEAN switches after value inputs, followed by 2 refine tail inputs",
+    check("every loader: main widget zone places all BOOLEAN switches after value inputs, followed by refine + gpu_devices tail inputs",
           not _late and not _tail_bad, f"-> late={_late} tail={_tail_bad}")
 
     # attention_backend: ["auto", "int8", "i4xi8", "int4", "fp16"], default "auto", aliases mapped, VALIDATE_INPUTS works
@@ -453,7 +468,12 @@ def main():
           and qfn._attn_backend_to_engine(None) == "i4xi8"
           and qfn._attn_backend_to_engine("") == "i4xi8"
           and qfn._attn_backend_to_engine("int4") == "int4")
-    check("VALIDATE_INPUTS accepts i4xi8/int4_pv8 (cased/padded) + legacy aliases + sparse_attn/legacy sol_* and refuses invalid values",
+    class _FakeStr:
+        def __str__(self):
+            return "auto"
+
+    _general_loaders = tuple(n for n in _SIX if n != "QuantFuncIdeogram46Loader")
+    check("VALIDATE_INPUTS accepts i4xi8/int4_pv8 (cased/padded) + legacy aliases + sparse_attn/legacy sol_* on 12 general loaders and refuses invalid values",
           all(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("i4xi8") is True
               and qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("int4_pv8") is True
               and qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("I4XI8") is True
@@ -469,6 +489,7 @@ def main():
               and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("   "), str)
               and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS(123), str)
               and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS(False), str)
+              and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS(_FakeStr()), str)
               and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sparse_attn="turbo"), str)
               and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sparse_attn=True), str)
               and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sol_enabled=True), str)
@@ -478,7 +499,24 @@ def main():
               and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sparse_attn="balanced", sol_start_percent=0.8, sol_end_percent=0.2), str)
               and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sol_start_percent=0.8, sol_end_percent=0.2), str)
               and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sol_start_percent=1.5), str)
-              and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sol_end_percent=float("nan")), str) for n in _SIX))
+              and isinstance(qfn.NODE_CLASS_MAPPINGS[n].VALIDATE_INPUTS("auto", sol_end_percent=float("nan")), str) for n in _general_loaders))
+    _ideo_cls = qfn.NODE_CLASS_MAPPINGS["QuantFuncIdeogram46Loader"]
+    check("QuantFuncIdeogram46Loader.VALIDATE_INPUTS accepts auto/fp16/aliases, preserves base checks, and rejects quantized/invalid/FakeStr",
+          all(_ideo_cls.VALIDATE_INPUTS(v) is True for v in (
+              "auto", None, "", "  AUTO  ", "fp16", "FP16", "fp16_native", "native", "flash"
+          ))
+          and _ideo_cls.VALIDATE_INPUTS("auto", sparse_attn="balanced") is True
+          and _ideo_cls.VALIDATE_INPUTS("auto", sol_version=2, sol_enabled=True, sol_start_percent=0.2, sol_end_percent=0.9) is True
+          and _ideo_cls.VALIDATE_INPUTS("auto", sol_tau=0.25) is True
+          and isinstance(_ideo_cls.VALIDATE_INPUTS("auto", step_cache=2.5), str)
+          and isinstance(_ideo_cls.VALIDATE_INPUTS("auto", block_cache=2.5), str)
+          and isinstance(_ideo_cls.VALIDATE_INPUTS("auto", sparse_attn="turbo"), str)
+          and isinstance(_ideo_cls.VALIDATE_INPUTS("auto", sol_enabled=True), str)
+          and isinstance(_ideo_cls.VALIDATE_INPUTS("auto", refine_steps=-1), str)
+          and all(isinstance(_ideo_cls.VALIDATE_INPUTS(bad), str) and "256-dim heads" in _ideo_cls.VALIDATE_INPUTS(bad)
+                  for bad in ("int8", "i4xi8", "int4", "int4_pv8", "qfa", "sage"))
+          and all(isinstance(_ideo_cls.VALIDATE_INPUTS(bad), str)
+                  for bad in ("bogus", "   ", 123, False, _FakeStr())))
 
     # User-visible text check (no banned terms in DESCRIPTION or tooltips)
     _texts = []
@@ -603,9 +641,14 @@ def main():
             check(f"zero-latent guard fires for {_tag}", f"qf_native {_tag}:" in str(e) and "ALL ZEROS" in str(e))
         qfmp.refuse_all_zero_initial_latent(torch.randn(1, 16, 3, 8, 8), _tag)
     for _mod in ("qf_ltx_modelpatcher.py", "qf_h3_modelpatcher.py"):
-        _src = open(os.path.join(_PLUGIN, _mod), encoding="utf-8").read()
-        _ok = _src.count("refuse_all_zero_initial_latent(") == 1 and all(
-            "self._begin(" in _src[m.end():m.end() + 400] for m in re.finditer("refuse_all_zero_initial_latent", _src))
+        _src = read_logical_source(_PLUGIN, _mod)
+        _matches = list(re.finditer(r"refuse_all_zero_initial_latent\(", _src))
+        _ok = len(_matches) == 1 and all(
+            (lambda seg: 0 < seg.find("self._begin(") < 1200 and "def " not in seg[:seg.find("self._begin(")])(
+                _src[m.end():m.end() + 1200]
+            )
+            for m in _matches
+        )
         check(f"{_mod}: zero-latent guard precedes self._begin", _ok)
 
     # ── 5) memory_required D3/D4 + cold floor (#716) + path containment ──
@@ -631,7 +674,7 @@ def main():
             check(f"containment refuses {evil!r}", True)
 
     # ── 6) Unified in-place LoRA (qf_xfm_set_loras), dial carry, LoRA hints, and drain retry ──
-    _LORA_URL = "https://www.quantfunc.com/docs/lora"
+    _LORA_URL = "https://www.quantfunc.com/docs/lora-convert"
 
     class _LoraHint(logging.Handler):
         def __enter__(self):
@@ -648,10 +691,17 @@ def main():
 
     _fake_lora = {"diffusion_model.blocks.0.attn.to_q.lora_A.weight": torch.zeros(4, 8),
                   "diffusion_model.blocks.0.attn.to_q.lora_B.weight": torch.zeros(8, 4)}
+    _stock_err = ""
     with _LoraHint() as _stock_got:
-        _csd.load_lora_for_models(_hot, None, dict(_fake_lora), 1.0, 0.0)
-    check("stock ComfyUI LoRA loader prints one warning pointing to QuantFunc Native LoRA docs",
-          len(_stock_got) == 1 and qfn.NODE_DISPLAY_NAME_MAPPINGS["QuantFuncNativeLoRA"] in _stock_got[0])
+        try:
+            _csd.load_lora_for_models(_hot, None, dict(_fake_lora), 1.0, 0.0)
+        except RuntimeError as _exc:
+            _stock_err = str(_exc)
+    check("stock ComfyUI LoRA loader fails closed with RuntimeError + warning pointing to QuantFunc Native LoRA docs",
+          len(_stock_got) == 1
+          and qfn.NODE_DISPLAY_NAME_MAPPINGS["QuantFuncNativeLoRA"] in _stock_got[0]
+          and qfn.NODE_DISPLAY_NAME_MAPPINGS["QuantFuncNativeLoRA"] in _stock_err
+          and "https://www.quantfunc.com/docs/lora-convert" in _stock_err)
 
     check("no qf_xfm_set_loras sent before any LoRA swap", _lora_log == [], f"-> {_lora_log}")
     lora_dir = os.path.join(tmp, "loras")
@@ -867,23 +917,43 @@ def main():
             if (_pe.model.dial_opts().get("attention_backend") != _explicit
                     or _pe.model.residency_opts().get("attention_backend") != _explicit):
                 _all_i4xi8_ok = False
-    # Ideogram 4.6 dev (D=256): auto -> fp16, explicit int8/fp16/i4xi8 pass through (so Engine CA_OPT_AB_D256 catches explicit i4xi8)
-    _ideo_auto = Ideo46L.load("fx-ideogram-4.6-convrot.safetensors", "ideogram-4.6-dev", attention_backend="auto")[0]
-    _ideo_fp16 = Ideo46L.load("fx-ideogram-4.6-convrot.safetensors", "ideogram-4.6-dev", attention_backend="fp16")[0]
-    _ideo_int8 = Ideo46L.load("fx-ideogram-4.6-convrot.safetensors", "ideogram-4.6-dev", attention_backend="int8")[0]
-    _ideo_i4 = Ideo46L.load("fx-ideogram-4.6-convrot.safetensors", "ideogram-4.6-dev", attention_backend="i4xi8")[0]
-    check("Ideogram 4.6 dev (D=256): auto->fp16, explicit int8/fp16/i4xi8 passed through cleanly",
-          _ideo_auto.model.dial_opts().get("attention_backend") == "fp16"
-          and _ideo_fp16.model.dial_opts().get("attention_backend") == "fp16"
-          and _ideo_int8.model.dial_opts().get("attention_backend") == "int8"
-          and _ideo_i4.model.dial_opts().get("attention_backend") == "i4xi8")
+    # Ideogram 4.6 dev (D=256): auto/fp16/aliases -> fp16; quantized/invalid/FakeStr refused BEFORE _run_family_load
+    _ideo_ok = True
+    for _raw in ("auto", "  AUTO  ", None, "", "fp16", "FP16", "fp16_native", "native", "flash"):
+        _p_ideo = Ideo46L.load("fx-ideogram-4.6-convrot.safetensors", "ideogram-4.6-dev", attention_backend=_raw)[0]
+        if _p_ideo.model.dial_opts().get("attention_backend") != "fp16":
+            _ideo_ok = False
+    _orig_run_family_load = qfn._run_family_load
+    _run_family_calls = []
+
+    def _spy_run_family_load(*args, **kwargs):
+        _run_family_calls.append((args, kwargs))
+        return _orig_run_family_load(*args, **kwargs)
+
+    qfn._run_family_load = _spy_run_family_load
+    _ideo_bad_refused = []
+    try:
+        for _bad in ("int8", "i4xi8", "int4", "int4_pv8", "qfa", "sage", "bogus", "   ", 123, False, _FakeStr()):
+            try:
+                Ideo46L.load("fx-ideogram-4.6-convrot.safetensors", "ideogram-4.6-dev", attention_backend=_bad)
+                _ideo_bad_refused.append(False)
+            except ValueError:
+                _ideo_bad_refused.append(True)
+    finally:
+        qfn._run_family_load = _orig_run_family_load
+    check("Ideogram 4.6 dev (D=256): auto/fp16/aliases -> fp16, quantized/invalid/FakeStr refused before _run_family_load",
+          _ideo_ok
+          and qid46.QFIdeogram46Model._PRESERVE_RAW_AUTO_ATTN_BACKEND is True
+          and all(_ideo_bad_refused)
+          and len(_run_family_calls) == 0,
+          f"ok={_ideo_ok} bad={_ideo_bad_refused} calls={len(_run_family_calls)}")
     _h3_i4xi8 = H3L.load("fx-minimax-h3-quantfunc-int4.safetensors", "minimax-h3-fl2va",
                          attention_backend="i4xi8")[0]
     _h3_i4xi8_lora = LoraNode.apply(_h3_i4xi8, "a.safetensors", 0.5)[0]
     _h3_auto = H3L.load("fx-minimax-h3-quantfunc-int4.safetensors", "minimax-h3-fl2va",
                         attention_backend="auto")[0]
     _h3_auto_lora = LoraNode.apply(_h3_auto, "a.safetensors", 0.5)[0]
-    check("all 13 loaders (12 i4xi8-default + Ideogram 4.6 fp16-default) resolve default/auto/None/''/i4xi8/int4_pv8 and pass int8/int4/fp16 through, preserved across LoRA",
+    check("all 13 loaders (12 i4xi8-default + Ideogram 4.6 auto/fp16-only) resolve expected defaults and preserve across LoRA",
           _all_i4xi8_ok
           and _h3_i4xi8_lora.model.dial_opts().get("attention_backend") == "i4xi8"
           and _h3_i4xi8_lora.model.residency_opts().get("attention_backend") == "i4xi8"
@@ -891,13 +961,13 @@ def main():
           and _h3_auto_lora.model.residency_opts().get("attention_backend") == "i4xi8"
           and _qi_sage.model.dial_opts().get("attention_backend") == "int8")
     _bad_load_refused = []
-    for _bad in ("bogus", "   ", 123, False):
+    for _bad in ("bogus", "   ", 123, False, _FakeStr()):
         try:
             QiL.load("fx-qwen-image-2.1-quantfunc-int4.safetensors", "qwen-image-2.1-int4", attention_backend=_bad)
             _bad_load_refused.append(False)
         except ValueError:
             _bad_load_refused.append(True)
-    check("load() refuses bogus/whitespace/non-string attention_backend with ValueError",
+    check("load() refuses bogus/whitespace/non-string/FakeStr attention_backend with ValueError",
           all(_bad_load_refused), f"-> {_bad_load_refused}")
     _raw_mx = qfmp.QFSessionModelMixin()
     _raw_mx.set_video_enhance(True)
@@ -925,7 +995,7 @@ def main():
     _dmods = {"qf_modelpatcher": qfmp, **{m: sys.modules[f"qfn_test_pkg.{m}"] for m in qfn._FAMILY_MODULES}}
     _dviol, _dseen = [], 0
     for _mn, _mod in _dmods.items():
-        for _cn in ast.parse(open(_mod.__file__, encoding="utf-8").read()).body:
+        for _cn in ast.parse(read_logical_source(_PLUGIN, f"{_mn}.py")).body:
             if not isinstance(_cn, ast.ClassDef):
                 continue
             _cls = getattr(_mod, _cn.name, None)
@@ -1052,13 +1122,14 @@ def main():
     _refs_load_sigs_ok = (
         all(inspect.signature(qfn.NODE_CLASS_MAPPINGS[n].load).parameters["refs_speedup"].default is False
             for n in (
-                "QuantFuncH3Loader", "QuantFuncH3ImageLoader", "QuantFuncQwenImage21Loader",
-                "QuantFuncMOSSImageLoader", "QuantFuncFlux2Loader", "QuantFuncFlux3Loader",
-                "QuantFuncQwenImageLoader", "QuantFuncIdeogram46Loader", "QuantFuncZImageLoader",
-                "QuantFuncFibo2Loader",
+                "QuantFuncLTXLoader", "QuantFuncH3Loader", "QuantFuncH3ImageLoader",
+                "QuantFuncQwenImage21Loader", "QuantFuncMOSSImageLoader",
+                "QuantFuncFlux2Loader", "QuantFuncFlux3Loader",
+                "QuantFuncQwenImageLoader", "QuantFuncIdeogram46Loader",
+                "QuantFuncZImageLoader", "QuantFuncFibo2Loader",
             ))
         and all("refs_speedup" not in inspect.signature(qfn.NODE_CLASS_MAPPINGS[n].load).parameters
-                for n in ("QuantFuncLTXLoader", "QuantFuncKrea2Loader", "QuantFuncWan22Loader"))
+                for n in ("QuantFuncKrea2Loader", "QuantFuncWan22Loader"))
     )
     check("T13/T19 polymorphism MRO, loader base inheritance & fresh QFLTXModel _pending_frame_t_scale is None",
           issubclass(qh3.QFH3Model, qfmp.QFAVSessionModel)
@@ -1241,25 +1312,79 @@ def main():
             os.environ.pop("QF_REFINE_ALGO", None)
         else:
             os.environ["QF_REFINE_ALGO"] = _saved_ralgo
-    check("C04 non-MOSS refine options: default 0 omits keys, env suppression sends 0.0 on >=0.0.28 and omits on <0.0.28, explicit refine_steps=2/last at N=8 computes exact 18.75% + int8convrot (ignoring QF_REFINE_ALGO=2xq4) and survives adopt_session_dials_from, and legacy refine_step_pct=25.0 stays compatible",
-          "refine_step_pct" not in _krea_def_ro
-          and "refine_steps" not in _krea_def_ro
+    check("C04 non-MOSS refine options: default 0 emits single-key refine_steps=0 on unversioned/v0.0.30, env suppression sends 0.0 on 0.0.28 and omits on 0.0.27, explicit refine_steps=2/last emits native refine_steps without refine_algo and survives adopt_session_dials_from, and legacy refine_step_pct=25.0 stays compatible",
+          _krea_def_ro.get("refine_steps") == 0
+          and "refine_step_pct" not in _krea_def_ro
           and "refine_algo" not in _krea_def_ro
           and "refine_step_anchor" not in _krea_def_ro
-          and _krea_exp_ro.get("refine_step_pct") == 18.75
-          and "refine_steps" not in _krea_exp_ro
-          and _krea_exp_ro.get("refine_algo") == "int8convrot"
+          and _krea_exp_ro.get("refine_steps") == 2
+          and "refine_step_pct" not in _krea_exp_ro
+          and "refine_algo" not in _krea_exp_ro
           and _krea_exp_ro.get("refine_step_anchor") == "last"
-          and _krea_clone_ro.get("refine_step_pct") == 18.75
-          and _krea_clone_ro.get("refine_algo") == "int8convrot"
+          and _krea_clone_ro.get("refine_steps") == 2
+          and "refine_step_pct" not in _krea_clone_ro
+          and "refine_algo" not in _krea_clone_ro
           and _krea_clone_ro.get("refine_step_anchor") == "last"
           and _krea_legacy_ro.get("refine_step_pct") == 25.0
-          and _krea_legacy_ro.get("refine_algo") == "int8convrot"
+          and "refine_algo" not in _krea_legacy_ro
           and _krea_legacy_ro.get("refine_step_anchor") == "first"
           and _krea_env0_ro28.get("refine_step_pct") == 0.0
           and "refine_algo" not in _krea_env0_ro28
           and "refine_step_pct" not in _krea_env0_ro27,
           f"def={_krea_def_ro} exp={_krea_exp_ro} clone={_krea_clone_ro} legacy={_krea_legacy_ro} ro28={_krea_env0_ro28} ro27={_krea_env0_ro27}")
+
+    # ── 13) UT-A2-10 / UT-A2-M4: test_h3_default_refine_and_zero_suppress ──
+    _h3_def = H3L.load("fx-minimax-h3-quantfunc-int4.safetensors", "minimax-h3-fl2va")[0].model
+    _h3_def._num_steps = 6
+    _h3_def_ro = _h3_def.residency_opts()
+    _h3_zero = H3L.load("fx-minimax-h3-quantfunc-int4.safetensors", "minimax-h3-fl2va", refine_steps=0)[0].model
+    _h3_zero_lib = _h3_zero._qf.lib
+    _h3_zero_lib.qf_version = lambda: b"0.0.30"
+    _h3_zero_ro = _h3_zero.residency_opts()
+    _h3_img_def = H3ImgL.load("fx-minimax-h3-image-convrot.safetensors", "minimax-h3-image")[0].model
+    _h3_img_def._num_steps = 6
+    _h3_img_def._qf.lib.qf_version = lambda: b"0.0.30"
+    _h3_img_def_ro = _h3_img_def.residency_opts()
+    _h3_img_exp = H3ImgL.load("fx-minimax-h3-image-convrot.safetensors", "minimax-h3-image", refine_steps=2)[0].model
+    _h3_img_exp._num_steps = 6
+    _h3_img_exp_ro = _h3_img_exp.residency_opts()
+    _h3_img_zero = H3ImgL.load("fx-minimax-h3-image-convrot.safetensors", "minimax-h3-image", refine_steps=0)[0].model
+    _h3_img_zero._qf.lib.qf_version = lambda: b"0.0.30"
+    _h3_img_zero_ro = _h3_img_zero.residency_opts()
+    # On legacy 0.0.29, _ENGINE_HAS_DEFAULT_REFINE=True emits 0.0 and M4 mutation drops it.
+    _h3_zero_lib.qf_version = lambda: b"0.0.29"
+    _h3_img_zero._qf.lib.qf_version = lambda: b"0.0.29"
+    _h3_zero_29_ro = _h3_zero.residency_opts()
+    _h3_img_zero_29_ro = _h3_img_zero.residency_opts()
+    with mock.patch.object(type(_h3_zero), "_ENGINE_HAS_DEFAULT_REFINE", False):
+        _h3_mut_zero_ro = _h3_zero.residency_opts()
+    with mock.patch.object(type(_h3_img_zero), "_ENGINE_HAS_DEFAULT_REFINE", False):
+        _h3_img_mut_zero_ro = _h3_img_zero.residency_opts()
+    delattr(_h3_zero_lib, "qf_version")
+    delattr(_h3_img_def._qf.lib, "qf_version")
+    check("test_h3_default_refine_and_zero_suppress: H3 default 2 steps (legacy 0.0.29 emits 0.0 and M4 drops it), H3-Image default 0 steps (_ENGINE_HAS_DEFAULT_REFINE=False matches engine registry), native single-key on >=0.0.30 with no refine_algo",
+          getattr(_h3_def, "_ENGINE_HAS_DEFAULT_REFINE", False) is True
+          and getattr(_h3_img_def, "_ENGINE_HAS_DEFAULT_REFINE", False) is False
+          and _h3_def_ro.get("refine_steps") == 2
+          and "refine_step_pct" not in _h3_def_ro
+          and "refine_algo" not in _h3_def_ro
+          and _h3_def_ro.get("refine_step_anchor") == "auto"
+          and _h3_zero_ro.get("refine_steps") == 0
+          and "refine_step_pct" not in _h3_zero_ro
+          and "refine_algo" not in _h3_zero_ro
+          and _h3_img_def_ro.get("refine_steps") == 0
+          and "refine_step_pct" not in _h3_img_def_ro
+          and "refine_algo" not in _h3_img_def_ro
+          and _h3_img_exp_ro.get("refine_steps") == 2
+          and "refine_step_pct" not in _h3_img_exp_ro
+          and _h3_img_exp_ro.get("refine_step_anchor") == "auto"
+          and "refine_algo" not in _h3_img_exp_ro
+          and _h3_img_zero_ro.get("refine_steps") == 0
+          and _h3_zero_29_ro.get("refine_step_pct") == 0.0
+          and "refine_step_pct" not in _h3_img_zero_29_ro
+          and "refine_step_pct" not in _h3_mut_zero_ro
+          and "refine_step_pct" not in _h3_img_mut_zero_ro,
+          f"h3_def={_h3_def_ro} h3_zero={_h3_zero_ro} img_def={_h3_img_def_ro} img_exp={_h3_img_exp_ro} img_zero={_h3_img_zero_ro} h3_29={_h3_zero_29_ro} img_29={_h3_img_zero_29_ro} mut={_h3_mut_zero_ro}")
 
     shutil.rmtree(tmp, ignore_errors=True)
     print("LOADER_DISPATCH:", "PASS" if bad == 0 else f"FAIL ({bad} wrong)")

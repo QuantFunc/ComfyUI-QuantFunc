@@ -26,6 +26,10 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+_TESTS_DIR = Path(__file__).resolve().parent
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+from _source_map import read_logical_source  # noqa: E402
 
 import qf_cond_select as qfcs  # noqa: E402
 
@@ -58,27 +62,9 @@ def _run_torch_vector_scores(
 ):
     """Execute the exact PyTorch vectorized GPU algorithm on CPU tensors (no local GPU)."""
     t_tok, h_tok, w_tok = orig_grid
-    is_video = t_tok > 1
-    frames, orig_h, orig_w = qfcs._normalize_torch_pixel_layout(pixels, is_video=is_video)
-    scale_mode = qfcs._prescan_torch_scale_mode(frames)
-    motion_sq, res_sum, skip = qfcs._compute_signals_on_torch_device(
-        frames,
-        scale_mode,
-        h_tok=h_tok,
-        w_tok=w_tok,
-        is_video=is_video,
-        device=torch.device("cpu"),
-        chunk_size=chunk_size,
-    )
-    groups = qfcs._build_frame_groups(int(frames.shape[0]), t_tok, temporal_grid)
-    tok_m, tok_r = qfcs._aggregate_macroblocks_to_tokens(
-        motion_sq,
-        res_sum,
-        skip,
-        orig_grid=orig_grid,
-        groups=groups,
-    )
-    return torch.from_numpy(tok_m), torch.from_numpy(tok_r), (orig_h, orig_w)
+    prov = qfcs.NativeMacroblockProvider()
+    with mock.patch.object(qfcs, "_select_mb_gpu_plan", return_value=(torch.device("cpu"), chunk_size)):
+        return prov.compute_token_scores(pixels, orig_grid, temporal_grid=temporal_grid)
 
 
 def _scores_to_keep_mask(
@@ -134,7 +120,7 @@ class CondSelectGpuCacheTests(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_u19_gpu_cpu_parity_zero_copy_and_edges(self) -> None:
-        src = (ROOT / "qf_cond_select.py").read_text(encoding="utf-8")
+        src = read_logical_source(ROOT, "qf_cond_select.py")
         tree = ast.parse(src)
         top_imports = set()
         for node in tree.body:
@@ -144,7 +130,7 @@ class CondSelectGpuCacheTests(unittest.TestCase):
                 top_imports.add(node.module.split(".")[0])
         self.assertNotIn("torch", top_imports)
         self.assertNotIn("numpy", top_imports)
-        self.assertEqual(qfcs.LOCAL_NATIVE_MB_ALGO_VERSION, 1)
+        self.assertEqual(qfcs.LOCAL_NATIVE_MB_ALGO_VERSION, 2)
 
         prov = qfcs.NativeMacroblockProvider()
 
@@ -325,14 +311,16 @@ class CondSelectGpuCacheTests(unittest.TestCase):
         self.assertEqual(float(m_clean[0, 1, 1]), float(m_cpu_tie[1, 1]))
 
         # Mutate production source: break strict '<' to '<=' in coarse search
-        src_orig = (ROOT / "qf_cond_select.py").read_text(encoding="utf-8")
+        mb_path = ROOT / "qf_internal" / "cond_select" / "motion_mb.py"
+        src_orig = mb_path.read_text(encoding="utf-8")
         anchor = "        row_min_cost, row_min_idx = row_costs.min(dim=0)\n        del row_costs\n        better = row_min_cost < best_cost"
         self.assertIn(anchor, src_orig)
         src_mut = src_orig.replace(anchor, anchor.replace("row_min_cost < best_cost", "row_min_cost <= best_cost"), 1)
         mut_mod = types.ModuleType("_qf_mut_tiebreak")
+        mut_mod.__package__ = "qf_internal.cond_select"
         sys.modules[mut_mod.__name__] = mut_mod
         try:
-            exec(compile(src_mut, str(ROOT / "qf_cond_select.py"), "exec"), mut_mod.__dict__)
+            exec(compile(src_mut, str(mb_path), "exec"), mut_mod.__dict__)
         finally:
             sys.modules.pop(mut_mod.__name__, None)
         _, r_mut, _ = mut_mod._compute_inter_macroblock_signals_batch_torch(
@@ -680,11 +668,19 @@ class CondSelectGpuCacheTests(unittest.TestCase):
         stub_mp = types.ModuleType(f"{pkg_name}.qf_modelpatcher")
         stub_mp.rebuild_of = lambda _m: None
         stub_mp.lora_stack_of = lambda _m: []
+        stub_mp_pkg = types.ModuleType(f"{pkg_name}.qf_internal.model_patchers")
+        stub_mp_pkg.__path__ = []
         spec = importlib.util.spec_from_file_location(f"{pkg_name}.qf_cond_select", str(ROOT / "qf_cond_select.py"))
         pkg_qfcs = importlib.util.module_from_spec(spec)
         with mock.patch.dict(
             sys.modules,
-            {pkg_name: stub_pkg, f"{pkg_name}.qf_modelpatcher": stub_mp, f"{pkg_name}.qf_cond_select": pkg_qfcs},
+            {
+                pkg_name: stub_pkg,
+                f"{pkg_name}.qf_modelpatcher": stub_mp,
+                f"{pkg_name}.qf_internal.model_patchers": stub_mp_pkg,
+                f"{pkg_name}.qf_internal.model_patchers._facade_ns": stub_mp,
+                f"{pkg_name}.qf_cond_select": pkg_qfcs,
+            },
         ):
             spec.loader.exec_module(pkg_qfcs)
             node = pkg_qfcs.QuantFuncConditionSelect()

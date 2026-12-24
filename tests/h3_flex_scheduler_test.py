@@ -237,8 +237,14 @@ def _assert_init_registration_order(init_src):
         if isinstance(node, ast.ImportFrom) and node.module == "qf_h3_flex_scheduler":
             if any(a.name == "QuantFuncH3FlexScheduler" for a in node.names):
                 has_import = True
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "import_root_module":
+            if node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == "qf_h3_flex_scheduler":
+                has_import = True
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "update":
-            if isinstance(node.func.value, ast.Name) and node.func.value.id == "NODE_CLASS_MAPPINGS":
+            _tgt_id = node.func.value.id if isinstance(node.func.value, ast.Name) else (
+                node.func.value.attr if isinstance(node.func.value, ast.Attribute) else None
+            )
+            if _tgt_id == "NODE_CLASS_MAPPINGS":
                 reg_class_lines.append(node.lineno)
                 for arg in node.args:
                     if isinstance(arg, ast.Dict):
@@ -246,7 +252,7 @@ def _assert_init_registration_order(init_src):
                             if isinstance(k, ast.Constant) and k.value == "QuantFuncH3FlexScheduler":
                                 if isinstance(v, ast.Name) and v.id == "QuantFuncH3FlexScheduler":
                                     registered_class_entry = True
-            elif isinstance(node.func.value, ast.Name) and node.func.value.id == "NODE_DISPLAY_NAME_MAPPINGS":
+            elif _tgt_id == "NODE_DISPLAY_NAME_MAPPINGS":
                 reg_display_lines.append(node.lineno)
                 for arg in node.args:
                     if isinstance(arg, ast.Dict):
@@ -256,15 +262,21 @@ def _assert_init_registration_order(init_src):
                                     registered_display_entry = True
         if isinstance(node, ast.Assign):
             for tg in node.targets:
-                if isinstance(tg, ast.Subscript) and isinstance(tg.value, ast.Name):
+                if isinstance(tg, ast.Subscript):
+                    _sub_id = tg.value.id if isinstance(tg.value, ast.Name) else (
+                        tg.value.attr if isinstance(tg.value, ast.Attribute) else None
+                    )
                     key = tg.slice.value if isinstance(tg.slice, ast.Constant) else None
-                    if tg.value.id == "NODE_CLASS_MAPPINGS" and key == "QuantFuncH3FlexScheduler":
+                    if _sub_id == "NODE_CLASS_MAPPINGS" and key == "QuantFuncH3FlexScheduler":
                         reg_class_lines.append(node.lineno)
                         registered_class_entry = True
-                    elif tg.value.id == "NODE_DISPLAY_NAME_MAPPINGS" and key == "QuantFuncH3FlexScheduler":
+                    elif _sub_id == "NODE_DISPLAY_NAME_MAPPINGS" and key == "QuantFuncH3FlexScheduler":
                         reg_display_lines.append(node.lineno)
                         registered_display_entry = True
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_qf_add_log_level":
+        if isinstance(node, ast.Call) and (
+            (isinstance(node.func, ast.Name) and node.func.id == "_qf_add_log_level")
+            or (isinstance(node.func, ast.Attribute) and node.func.attr == "_qf_add_log_level")
+        ):
             attach_lines.append(node.lineno)
         if isinstance(node, ast.Call) and ast.unparse(node.func).endswith("console_safe_nodes"):
             if "NODE_CLASS_MAPPINGS" in ast.unparse(node):
@@ -677,7 +689,8 @@ class TestNodeContract(unittest.TestCase):
         self.assertIsInstance(cls.DESCRIPTION, str)
         self.assertTrue(cls.DESCRIPTION)
 
-        init_src = INIT_PATH.read_text(encoding="utf-8")
+        from _source_map import read_logical_source as _rls
+        init_src = _rls(PLUGIN_ROOT, "__init__.py")
         _assert_init_registration_order(init_src)
 
         qfe_spec = importlib.util.spec_from_file_location("qf_engine_for_sched_test", PLUGIN_ROOT / "qf_engine.py")
@@ -1046,7 +1059,8 @@ class TestMutations(unittest.TestCase):
 
     # M06
     def test_mutation_registration_after_wrappers_fails(self):
-        init_src = INIT_PATH.read_text(encoding="utf-8")
+        from _source_map import read_logical_source as _rls
+        init_src = _rls(PLUGIN_ROOT, "__init__.py")
         mutated = init_src.replace('        "QuantFuncH3FlexScheduler": QuantFuncH3FlexScheduler,\n', "", 1)
         mutated = mutated.replace(
             '        "QuantFuncH3FlexScheduler": "QuantFunc MiniMax-H3 Flex Scheduler",\n', "", 1

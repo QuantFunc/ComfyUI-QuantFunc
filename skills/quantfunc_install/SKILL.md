@@ -109,7 +109,7 @@ Because Linux binaries resolve sibling shared objects via `$ORIGIN` and Windows 
 
 1. **Branch A — Target Python HAS matching PyTorch CUDA (`torch.version.cuda` starts with `13.` for `cu13` or `12.` for `cu12`) AND PyTorch's CUDA runtime + cuBLAS libraries are intact:**
    - **DO NOT** copy or extract any CUDA `.so` or `.dll` files into `<ENGINE_DIR>`. PyTorch's CUDA runtime and cuBLAS are already loaded into the process.
-   - **Stale sidecar cleanup (strict whitelist, managed `<ENGINE_DIR>` ONLY):** If a prior manual installation placed leftover CUDA libraries inside `<ENGINE_DIR>`, remove **only regular, non-symlink files inside `<ENGINE_DIR>`** matching this exact basename whitelist:
+   - **Stale auxiliary CUDA runtime file cleanup (strict whitelist, managed `<ENGINE_DIR>` ONLY):** If a prior manual installation placed leftover CUDA libraries inside `<ENGINE_DIR>`, remove **only regular, non-symlink files inside `<ENGINE_DIR>`** matching this exact basename whitelist:
      - Linux: `libcudart.so.*`, `libcublas.so.*`, `libcublasLt.so.*`
      - Windows: `cudart64_*.dll`, `cublas64_*.dll`, `cublasLt64_*.dll`
    - **NEVER** modify or delete files inside `torch/lib`, Python `site-packages`, or system library directories.

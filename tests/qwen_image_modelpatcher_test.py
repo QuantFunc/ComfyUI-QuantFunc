@@ -41,6 +41,9 @@ def _ensure_comfy_on_path():
 
 _COMFY_ROOT = _ensure_comfy_on_path()
 if _COMFY_ROOT is None:
+    if __name__ == "__main__":
+        print("[SKIP] COMFY_ROOT not available; set COMFY_ROOT to run ComfyUI unit tests")
+        sys.exit(77)
     pytest.skip("COMFY_ROOT not available; set COMFY_ROOT to run ComfyUI unit tests", allow_module_level=True)
 
 _saved_argv = list(sys.argv)

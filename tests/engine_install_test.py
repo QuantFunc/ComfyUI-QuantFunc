@@ -27,6 +27,10 @@ import types
 import urllib.error
 
 _PLUGIN = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+from _source_map import read_logical_source as _read_logical_source  # noqa: E402
 _spec = importlib.util.spec_from_file_location("qfe_install_test", os.path.join(_PLUGIN, "qf_engine.py"))
 qfe = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(qfe)
@@ -218,8 +222,27 @@ def mk_elf(sections):
     return bytes(head) + body + shdrs
 
 
+_ORIG_PE_PAIR_ID = qfe.pe_pair_id
+
+
+def fake_win_pair_id(path):
+    real_pid = _ORIG_PE_PAIR_ID(path)
+    if real_pid is not None:
+        return real_pid
+    try:
+        raw = open(path, "rb").read().decode()
+    except (OSError, UnicodeDecodeError):
+        return None
+    parts = raw.split("-")
+    if parts[0] in ("WINHOST", "WINKERNEL") and len(parts) > 2:
+        return sha(f"{parts[1]}-{parts[-1]}".encode())[:64]
+    if len(parts) >= 3 and parts[0] == "MZ" and parts[1] in ("HOST", "KERN"):
+        return sha(f"MZ-{'-'.join(parts[2:])}".encode())[:64]
+    return None
+
+
 _STUBBED = ("_engine_http_open", "_torch_cuda_major", "_driver_cuda_major", "_gpu_sm", "_engine_bin_dir",
-            "_elf_needed", "_elf_pair_id", "install_engine", "_ENGINE_DEVICE", "_MANIFEST_VERIFY_PUBKEYS",
+            "_elf_needed", "_elf_pair_id", "pe_pair_id", "install_engine", "_ENGINE_DEVICE", "_MANIFEST_VERIFY_PUBKEYS",
             "_load_bundled_manifest_info")
 
 
@@ -248,6 +271,7 @@ class Env:
         qfe._engine_bin_dir = lambda: self.dir
         qfe._elf_needed = fake_needed
         qfe._elf_pair_id = fake_pair_id
+        qfe.pe_pair_id = fake_win_pair_id
         qfe.platform.machine = lambda: machine
         qfe._ENGINE_DEVICE = 0
         qfe._MANIFEST_VERIFY_PUBKEYS = {}
@@ -839,7 +863,7 @@ def _test_r2_state1_state2_and_bypasses():
     real_doc, real_fin, real_ver = saved_bundled()
     real_bundled_ok = (
         real_fin is True
-        and real_ver == "0.0.29"
+        and real_ver == "0.0.30"
         and isinstance(real_doc, dict)
         and real_doc.get("status") == "RELEASED"
         and (real_doc.get("windows_authenticode") or {}).get("required") is False
@@ -1077,8 +1101,8 @@ def _test_r2_state4_security_strict_downgrade_and_compat():
         )
     check(
         "R2-#15b Patched 0.0.29 bundled floor rejects 0.0.28 downgrade (--force NOT exempt) & upgrades cleanly to 0.0.30",
-        qfe._TARGET_ENGINE_VERSION == "0.0.29"
-        and qfe._ENGINE_HTTP_USER_AGENT == "QuantFunc-ComfyUI/0.0.29"
+        qfe._TARGET_ENGINE_VERSION == "0.0.30"
+        and qfe._ENGINE_HTTP_USER_AGENT == "QuantFunc-ComfyUI/0.0.30"
         and floor29_chk_refused
         and floor29_inst_refused
         and floor29_upgrade30_ok,
@@ -1310,7 +1334,7 @@ def _test_r2_mutations_all_8_guards(compile_mutant):
     bad_sig_raw = json.dumps(bad_sig_obj).encode("utf-8")
     mut_a = compile_mutant(
         "verify_signed_manifest_envelope",
-        lambda s: s.replace("if not _ed25519_verify(pubkey_bytes, _MANIFEST_SIGNING_DOMAIN + raw_manifest_bytes, sig_bytes):", "if False:"),
+        lambda s: s.replace("if not _qf_pe_verify._ed25519_verify(pubkey_bytes, _qf_pe_verify._MANIFEST_SIGNING_DOMAIN + raw_manifest_bytes, sig_bytes):", "if False:"),
     )
     m_a_ok = mut_a(bad_sig_raw, pubkeys={"qf-manifest-ed25519-2026-v1": pub_hex})["engine_version"] == "0.0.28"
 
@@ -1336,7 +1360,7 @@ def _test_r2_mutations_all_8_guards(compile_mutant):
     # (e) Drop installed_ver downgrade floor in _resolve_effective_manifest -> downgrade 0.0.29 -> 0.0.28 slips through
     mut_e = compile_mutant(
         "_resolve_effective_manifest",
-        lambda s: s.replace("if installed_ver is not None and _version_key(remote_ver) < _version_key(installed_ver):", "if False:"),
+        lambda s: s.replace("if installed_ver is not None and _cs._version_key(remote_ver) < _cs._version_key(installed_ver):", "if False:"),
     )
     with Env(Release("0.0.28"), sm=89, plugin_version="0.0.22"):
         qfe._MANIFEST_VERIFY_PUBKEYS = {"qf-manifest-ed25519-2026-v1": pub_hex}
@@ -1348,7 +1372,7 @@ def _test_r2_mutations_all_8_guards(compile_mutant):
     mf_incompat, urls_incompat, _ = _build_static_manifest("0.0.35", min_comfy="0.0.99")
     mut_f = compile_mutant(
         "_install_pair_from_manifest",
-        lambda s: s.replace("if _ENGINE_VERSION_RE.fullmatch(min_comfy) and _version_key(plugin_version) < _version_key(min_comfy):", "if False:"),
+        lambda s: s.replace("if _cs._ENGINE_VERSION_RE.fullmatch(min_comfy) and _cs._version_key(plugin_version) < _cs._version_key(min_comfy):", "if False:"),
     )
     with Env(Release("0.0.28"), sm=89, plugin_version="0.0.22") as env:
         qfe._engine_http_open = lambda u: _Resp(urls_incompat[u], u)
@@ -1399,8 +1423,8 @@ def _test_r2_mutations_all_8_guards(compile_mutant):
         real_rejects_r2dev = True
     mut_h = compile_mutant(
         "validate_engine_manifest",
-        lambda s: s.replace("if _FORBIDDEN_R2_DEV_SUFFIX in raw_lower:", "if False:").replace(
-            "_assert_not_r2_dev_or_gh_api(", "# _assert_not_r2_dev_or_gh_api("
+        lambda s: s.replace("if _qf_pe_verify._FORBIDDEN_R2_DEV_SUFFIX in raw_lower:", "if False:").replace(
+            "_qf_pe_verify._assert_not_r2_dev_or_gh_api(", "# _qf_pe_verify._assert_not_r2_dev_or_gh_api("
         ),
     )
     m_h_ok = real_rejects_r2dev and mut_h(mf_r2dev, require_hashes=True)["engine_version"] == "0.0.28"
@@ -3397,14 +3421,14 @@ def main():
                   win_rename_ok and skip_cleaned_ok and update_cleaned_ok and rb1_ok and rb2_ok and rb3_ok and rb4_ok,
                   (win_rename_ok, skip_cleaned_ok, update_cleaned_ok, rb1_ok, rb2_ok, rb3_ok, rb4_ok))
 
-    # 24) C09: Plugin 0.0.24 version.json & Engine 0.0.28/0.0.29 release matrix (0.0.08..0.0.24 pick 0.0.28; 0.0.07 rejects)
+    # 24) C09: Plugin 0.0.25 version.json & Engine 0.0.28/0.0.29 release matrix (0.0.08..0.0.25 pick 0.0.28; 0.0.07 rejects)
     shipped_ver = {}
     for plat_dir in ("linux", "windows"):
         vpath = os.path.join(_PLUGIN, "bin", plat_dir, "version.json")
         with open(vpath, encoding="utf-8") as vf:
             shipped_ver[plat_dir] = json.load(vf)
-    check("C09 shipped bin/{linux,windows}/version.json equal {'comfy': '0.0.24'}",
-          shipped_ver == {"linux": {"comfy": "0.0.24"}, "windows": {"comfy": "0.0.24"}}, shipped_ver)
+    check("C09 shipped bin/{linux,windows}/version.json equal {'comfy': '0.0.25'}",
+          shipped_ver == {"linux": {"comfy": "0.0.25"}, "windows": {"comfy": "0.0.25"}}, shipped_ver)
 
     stanza17 = {"comfy": "0.0.07", "comfy-12": "0.0.07", "sdk": "0.0.07", "sdk-12": "0.0.07",
                 "lib": "0.0.17", "lib-12": "0.0.17", "kernel_so": True}
@@ -3436,7 +3460,8 @@ def main():
                    "0.0.28": stanza28}
     pick_ok = True
     pick_details = {}
-    for pver, want_with_17, want_no_17 in (("0.0.24", "0.0.28", "0.0.28"),
+    for pver, want_with_17, want_no_17 in (("0.0.25", "0.0.28", "0.0.28"),
+                                           ("0.0.24", "0.0.28", "0.0.28"),
                                            ("0.0.23", "0.0.28", "0.0.28"),
                                            ("0.0.22", "0.0.28", "0.0.28"),
                                            ("0.0.21", "0.0.28", "0.0.28"),
@@ -3460,10 +3485,10 @@ def main():
             pick_details[(pver, major)] = (got17, got_no17)
             if got17 != want_with_17 or got_no17 != want_no_17:
                 pick_ok = False
-    check("C09 _engine_pick_version matrix: 0.0.08..0.0.24 pick 0.0.28, 0.0.07 rejects 0.0.28..0.0.18 (cu12/cu13)",
+    check("C09 _engine_pick_version matrix: 0.0.08..0.0.25 pick 0.0.28, 0.0.07 rejects 0.0.28..0.0.18 (cu12/cu13)",
           pick_ok, pick_details)
 
-    # Linux & Windows end-to-end 0.0.28 (and legacy 0.0.19) install/upgrade/refusal across 0.0.24 / 0.0.23 / 0.0.22 / 0.0.21 / 0.0.20 / 0.0.09 / 0.0.08 / 0.0.07
+    # Linux & Windows end-to-end 0.0.28 (and legacy 0.0.19) install/upgrade/refusal across 0.0.25 / 0.0.24 / 0.0.23 / 0.0.22 / 0.0.21 / 0.0.20 / 0.0.09 / 0.0.08 / 0.0.07
     rel26_27 = Release("0.0.27", plugin_req="0.0.08")
     rel27 = Release("0.0.28", plugin_req="0.0.08")
     rel26_27.files.update({k: v for k, v in rel27.files.items() if k != "version.json"})
@@ -3471,7 +3496,7 @@ def main():
     rel26_27.files["version.json"] = json.dumps({"linux": rel26_27.entries}).encode()
     e2e_lin27 = {}
     for major in (13, 12):
-        for pver in ("0.0.24", "0.0.23", "0.0.22", "0.0.21", "0.0.20", "0.0.09", "0.0.08"):
+        for pver in ("0.0.25", "0.0.24", "0.0.23", "0.0.22", "0.0.21", "0.0.20", "0.0.09", "0.0.08"):
             with Env(rel26_27, torch_major=major, driver_major=major, sm=89, plugin_version=pver) as env:
                 qfe.install_engine()
                 e2e_lin27[(pver, major)] = env.marker("sm89", major)["version"]
@@ -3481,8 +3506,8 @@ def main():
                 e2e_lin27[("0.0.07", major)] = "installed!"
             except RuntimeError as exc:
                 e2e_lin27[("0.0.07", major)] = type(exc).__name__
-    check("C09 Linux install_engine: 0.0.24, 0.0.23, 0.0.22, 0.0.21, 0.0.20, 0.0.09 & 0.0.08 install 0.0.28, 0.0.07 refuses (cu12/cu13)",
-          all(e2e_lin27[(p, m)] == "0.0.28" for p in ("0.0.24", "0.0.23", "0.0.22", "0.0.21", "0.0.20", "0.0.09", "0.0.08") for m in (13, 12))
+    check("C09 Linux install_engine: 0.0.25, 0.0.24, 0.0.23, 0.0.22, 0.0.21, 0.0.20, 0.0.09 & 0.0.08 install 0.0.28, 0.0.07 refuses (cu12/cu13)",
+          all(e2e_lin27[(p, m)] == "0.0.28" for p in ("0.0.25", "0.0.24", "0.0.23", "0.0.22", "0.0.21", "0.0.20", "0.0.09", "0.0.08") for m in (13, 12))
           and all(e2e_lin27[("0.0.07", m)] == "EngineNotInstallable" for m in (13, 12)), e2e_lin27)
 
     with windows():
@@ -3492,7 +3517,7 @@ def main():
         wr26_27.files["version.json"] = json.dumps({"linux": {}, "win32": wr26_27.entries}).encode()
         e2e_win27 = {}
         for major in (13, 12):
-            for pver in ("0.0.24", "0.0.23", "0.0.22", "0.0.21", "0.0.20", "0.0.09", "0.0.08"):
+            for pver in ("0.0.25", "0.0.24", "0.0.23", "0.0.22", "0.0.21", "0.0.20", "0.0.09", "0.0.08"):
                 with Env(wr26_27, torch_major=major, driver_major=major, sm=120,
                          plugin_version=pver, machine="AMD64") as env:
                     qfe.install_engine()
@@ -3504,8 +3529,8 @@ def main():
                     e2e_win27[("0.0.07", major)] = "installed!"
                 except RuntimeError as exc:
                     e2e_win27[("0.0.07", major)] = type(exc).__name__
-        check("C09 Windows install_engine: 0.0.24, 0.0.23, 0.0.22, 0.0.21, 0.0.20, 0.0.09 & 0.0.08 install 0.0.28, 0.0.07 refuses (cu12/cu13)",
-              all(e2e_win27[(p, m)] == "0.0.28" for p in ("0.0.24", "0.0.23", "0.0.22", "0.0.21", "0.0.20", "0.0.09", "0.0.08") for m in (13, 12))
+        check("C09 Windows install_engine: 0.0.25, 0.0.24, 0.0.23, 0.0.22, 0.0.21, 0.0.20, 0.0.09 & 0.0.08 install 0.0.28, 0.0.07 refuses (cu12/cu13)",
+              all(e2e_win27[(p, m)] == "0.0.28" for p in ("0.0.25", "0.0.24", "0.0.23", "0.0.22", "0.0.21", "0.0.20", "0.0.09", "0.0.08") for m in (13, 12))
               and all(e2e_win27[("0.0.07", m)] == "EngineNotInstallable" for m in (13, 12)), e2e_win27)
 
     rel18_19 = Release("0.0.18", plugin_req="0.0.08")
@@ -4140,8 +4165,7 @@ def main():
                   w13_msg)
 
     # Real-source mutation kills: M-C2, M-C5, M-C6
-    with open(os.path.join(_PLUGIN, "qf_engine.py"), encoding="utf-8") as _sf:
-        _qfe_src = _sf.read()
+    _qfe_src = _read_logical_source(_PLUGIN, "qf_engine.py")
 
     def _compile_qfe_func_mutant(func_name, transform):
         tree = _ast.parse(_qfe_src)
@@ -4149,7 +4173,10 @@ def main():
         seg = _ast.get_source_segment(_qfe_src, fn_node)
         mut_seg = transform(seg)
         assert mut_seg != seg, f"mutant transform did not modify {func_name}"
-        ns = qfe.__dict__
+        real_fn = getattr(qfe, func_name, None)
+        ns = getattr(real_fn, "__globals__", None)
+        if not isinstance(ns, dict):
+            ns = qfe.__dict__
         local_ns = {}
         exec(compile(mut_seg, f"<mutant:{func_name}>", "exec"), ns, local_ns)
         return local_ns[func_name]
@@ -4326,7 +4353,7 @@ def main():
           and missing_trust_refused,
           (hw_info, lic_info))
 
-    allowlist_counts = (len(qfe.CREATE_CONFIG_ALLOWLIST) == 22 and len(qfe.SESSION_OPTIONS_ALLOWLIST) == 43)
+    allowlist_counts = (len(qfe.CREATE_CONFIG_ALLOWLIST) == 23 and len(qfe.SESSION_OPTIONS_ALLOWLIST) == 48)
     bad_create_refused = False
     try:
         qfe.make_create_params(weights_path="/tmp/w.safetensors", config_json={"family": "bad_key"})
@@ -4354,18 +4381,21 @@ def main():
     except ValueError:
         bad_algo_refused = True
     norm_sess = qfe.validate_session_options({"refine_step_pct": 25.0, "refine_algo": "INT8CONVROT", "refine_step_anchor": "LAST"})
-    check("T9d CREATE_CONFIG_ALLOWLIST (22) & SESSION_OPTIONS_ALLOWLIST (43) fail-closed guards (2xq4 rejected)",
+    norm_ends = qfe.validate_session_options({"refine_step_pct": 25.0, "refine_step_anchor": "ENDS"})
+    check("T9d CREATE_CONFIG_ALLOWLIST (22) & SESSION_OPTIONS_ALLOWLIST (44) fail-closed guards (2xq4 rejected, ends accepted)",
           allowlist_counts and bad_create_refused and bad_xfm_create_refused and bad_sess_refused and bad_algo_refused
           and qfe.VALID_REFINE_ALGOS == frozenset({"int8convrot"})
+          and qfe.VALID_REFINE_STEP_ANCHORS == frozenset({"auto", "first", "last", "ends"})
           and qfe.DEFAULT_REFINE_ALGO == "int8convrot"
-          and norm_sess["refine_algo"] == "int8convrot" and norm_sess["refine_step_anchor"] == "last",
-          (len(qfe.CREATE_CONFIG_ALLOWLIST), len(qfe.SESSION_OPTIONS_ALLOWLIST), norm_sess))
+          and norm_sess["refine_algo"] == "int8convrot" and norm_sess["refine_step_anchor"] == "last"
+          and norm_ends["refine_step_anchor"] == "ends" and "refine_algo" not in norm_ends,
+          (len(qfe.CREATE_CONFIG_ALLOWLIST), len(qfe.SESSION_OPTIONS_ALLOWLIST), norm_sess, norm_ends))
 
     disk_mf = qfe._active_static_manifest(None)
     disk_mf_ok = (
         isinstance(disk_mf, dict)
         and disk_mf.get("status") == "RELEASED"
-        and disk_mf.get("engine_version") == "0.0.29"
+        and disk_mf.get("engine_version") == "0.0.30"
         and (disk_mf.get("windows_authenticode") or {}).get("required") is False
     )
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".json", delete=False) as pend_tmp:
@@ -4701,9 +4731,44 @@ def main():
     _test_r2_hardening_and_coverage_gaps()
     _test_r2_windows_authenticode_policy()
     _test_device_id_probe_and_announce(_compile_qfe_func_mutant)
+    test_engine_supports_v030_and_ends_anchor_gate()
 
     print("ENGINE_INSTALL:", "PASS" if bad == 0 else f"FAIL ({bad} wrong)")
     return 1 if bad else 0
+
+
+def test_engine_supports_v030_and_ends_anchor_gate():
+    """UT-A2-09: engine_supports_v030 and assert_engine_supports_v030 gate 'ends' on >= (0, 0, 30)."""
+    lib_30 = types.SimpleNamespace(qf_version=lambda: b"0.0.30")
+    lib_31 = types.SimpleNamespace(qf_version=lambda: b"0.0.31")
+    lib_29 = types.SimpleNamespace(qf_version=lambda: b"0.0.29")
+    lib_legacy = types.SimpleNamespace(qf_version=lambda: b"0.0.0-pc")
+    lib_bad = types.SimpleNamespace(qf_version=lambda: b"garbage")
+    raised_29 = raised_leg = raised_bad = False
+    try:
+        qfe.assert_engine_supports_v030(lib_29, "refine_step_anchor='ends'")
+    except RuntimeError as exc:
+        raised_29 = "0.0.30" in str(exc) and "python update.py --engine-only" in str(exc)
+    try:
+        qfe.assert_engine_supports_v030(lib_legacy, "refine_step_anchor='ends'")
+    except RuntimeError as exc:
+        raised_leg = "0.0.30" in str(exc)
+    try:
+        qfe.assert_engine_supports_v030(lib_bad, "refine_step_anchor='ends'")
+    except RuntimeError as exc:
+        raised_bad = "0.0.30" in str(exc)
+    qfe.assert_engine_supports_v030(lib_30, "refine_step_anchor='ends'")
+    qfe.assert_engine_supports_v030(lib_31, "refine_step_anchor='ends'")
+    check(
+        "UT-A2-09 engine_supports_v030 and assert_engine_supports_v030 gate >=0.0.30 and fail closed on 0.0.29/legacy/unparseable",
+        qfe.engine_supports_v030(lib_30)
+        and qfe.engine_supports_v030(lib_31)
+        and not qfe.engine_supports_v030(lib_29)
+        and not qfe.engine_supports_v030(lib_legacy)
+        and not qfe.engine_supports_v030(lib_bad)
+        and raised_29 and raised_leg and raised_bad,
+        (raised_29, raised_leg, raised_bad),
+    )
 
 
 def _test_device_id_probe_and_announce(compile_mutant):

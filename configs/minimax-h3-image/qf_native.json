@@ -1,9 +1,10 @@
 {
   "family": "minimax-h3-image",
   "display": "MiniMax-H3-Image (Single-Stream DiT)",
-  "notes": "MiniMax-H3-Image 50-layer single-stream DiT (hidden=5376, heads=56, head_dim=128, 24-ch 16x latent, PDD head bank); engine skips TE/VAE weights - ComfyUI owns MiniMaxH3ImageConditioning and decode.",
+  "notes": "MiniMax-H3-Image 50-layer single-stream DiT (hidden=5376, heads=56, head_dim=128, 24-ch 16x latent, PDD head bank); DiT loader skips TE/VAE weights - pair with QuantFuncFastCLIP and QuantFuncFastVAE (native fast image decode and encode) alongside MiniMaxH3ImageConditioning.",
   "file_hints": {
     "transformer1": [
+      "*minimax*h3*image*quantfunc*",
       "*minimax*h3*image*convrot*",
       "*minimax*h3*image*w4a8*",
       "*minimax*h3*image*a8w4*",

@@ -14,6 +14,10 @@ if not root or not (Path(root) / "comfy/model_management.py").is_file():
     print("[SKIP] host_loader_contract: set COMFY_ROOT to the tested host")
     raise SystemExit(77)
 sys.path.insert(0, root)
+_tests_dir = str(Path(__file__).resolve().parent)
+if _tests_dir not in sys.path:
+    sys.path.insert(0, _tests_dir)
+from _source_map import read_logical_source  # noqa: E402
 sys.argv = [sys.argv[0], "--cpu"]
 import comfy.options  # noqa: E402
 comfy.options.enable_args_parsing()
@@ -49,7 +53,7 @@ class HostLoaderContract(unittest.TestCase):
     def test_every_family_has_exited_legacy_estimator_and_staging_paths(self):
         self.assertNotIn("estimate_footprint", plugin._register_families.__code__.co_consts)
         for name in plugin._FAMILY_MODULES:
-            source = (plugin_root / f"{name}.py").read_text(encoding="utf-8")
+            source = read_logical_source(plugin_root, f"{name}.py")
             self.assertNotIn('deps["estimate_footprint"]', source, name)
             self.assertNotIn("estimate_footprint(model_dir)", source, name)
             self.assertNotIn("footprint~", source, name)

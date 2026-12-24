@@ -7,21 +7,31 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _source_map import read_logical_source  # noqa: E402
 import qf_sol  # noqa: E402
 
 
 def mixin():
-    tree = ast.parse((ROOT / "qf_modelpatcher.py").read_text(encoding="utf-8"))
+    tree = ast.parse(read_logical_source(ROOT, "qf_modelpatcher.py"))
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "QFSessionModelMixin")
     cls.decorator_list = []
     wanted = {"set_sol_tau", "set_sol_options", "residency_opts", "dial_opts",
               "adopt_session_dials_from", "_effective_cat_ratio"}
     cls.body = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in wanted or
                 isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "_SESSION_DIALS" for t in n.targets)]
-    ns = {"qf_sol": qf_sol, "_CAT_KEEP_DEFAULT": 0.80}
+    import types as _types
+    from qf_internal.runtime_policy import sampler_policy as _qf_sampler_policy
+    ns = {
+        "qf_sol": qf_sol,
+        "_CAT_KEEP_DEFAULT": 0.80,
+        "_qf_sampler_policy": _qf_sampler_policy,
+        "_cp": _types.SimpleNamespace(_CAT_KEEP_DEFAULT=0.80, qf_sol=qf_sol),
+    }
     exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), "mixin", "exec"), ns)
     model = ns["QFSessionModelMixin"]()
     model._video_enhance = False
+    model._has_ref_only_lora = lambda: False
     return model
 
 

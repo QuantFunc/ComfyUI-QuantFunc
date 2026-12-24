@@ -27,6 +27,7 @@ if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
+from _source_map import read_logical_source  # noqa: E402
 
 import h3_vae_native_routing_test as nrt  # noqa: E402
 import h3_vae_test  # noqa: E402
@@ -1243,6 +1244,7 @@ class TestComfyHotCache(_AgileBaseTestCase):
                     t1.start()
                     self.assertTrue(destroy_entered.wait(timeout=5.0))
                     # real1.vae is now None inside destroy() before t1 reacquires lz._lock
+                    toctou_attached = lz._real is real1
                     t2_exc = None
                     real2 = None
                     try:
@@ -1252,6 +1254,8 @@ class TestComfyHotCache(_AgileBaseTestCase):
                     finally:
                         destroy_release.set()
                         t1.join(timeout=5.0)
+                    if toctou_attached:
+                        raise AssertionError("TOCTOU: retire left dying real1 attached during destroy()")
                     if t2_exc is not None:
                         raise t2_exc
                     if lz._destroyed:
@@ -1286,7 +1290,7 @@ class TestComfyHotCache(_AgileBaseTestCase):
                     self_lz._destroyed = False
             return True
 
-        with self.assertRaisesRegex(RuntimeError, "native VAE handle has been destroyed"):
+        with self.assertRaisesRegex(AssertionError, "TOCTOU: retire left dying real1 attached"):
             _run_race(_buggy_retire)
 
 
@@ -1294,14 +1298,14 @@ class TestComfyAtexitOrder(_AgileBaseTestCase):
     def test_single_atexit_lifo_order_isolation_and_epoch(self):
         """C15: Single qf_engine atexit, LIFO exit order in subprocess, error isolation, epoch race abort."""
         # 1. qf_h3_vae.py has ZERO atexit.register calls
-        tree_h3 = ast.parse((PLUGIN_ROOT / "qf_h3_vae.py").read_text(encoding="utf-8"))
+        tree_h3 = ast.parse(read_logical_source(PLUGIN_ROOT, "qf_h3_vae.py"))
         for node in ast.walk(tree_h3):
             if isinstance(node, ast.Attribute) and node.attr == "register":
                 if isinstance(node.value, ast.Name) and node.value.id == "atexit":
                     self.fail("qf_h3_vae.py must have ZERO atexit.register calls")
 
         # 2. qf_engine.py has ONLY one VAE atexit.register(_shutdown_all_vae_handles)
-        tree_eng = ast.parse((PLUGIN_ROOT / "qf_engine.py").read_text(encoding="utf-8"))
+        tree_eng = ast.parse(read_logical_source(PLUGIN_ROOT, "qf_engine.py"))
         vae_atexit_fns = []
         for node in ast.walk(tree_eng):
             if (
@@ -1517,7 +1521,7 @@ class TestComfyConfigValidation(_AgileBaseTestCase):
 class TestComfySelectiveSafeOpen(_AgileBaseTestCase):
     def test_selective_safe_open_cuda_encode_and_cloned_patcher_size(self):
         """C17: Zero load_file, exact decoder/encoder safe_open allowlists, CoreModelPatcher clones, CUDA encode."""
-        tree_h3 = ast.parse((PLUGIN_ROOT / "qf_h3_vae.py").read_text(encoding="utf-8"))
+        tree_h3 = ast.parse(read_logical_source(PLUGIN_ROOT, "qf_h3_vae.py"))
         for node in ast.walk(tree_h3):
             if isinstance(node, ast.Name):
                 self.assertNotEqual(node.id, "load_file", msg="qf_h3_vae.py must not reference load_file")
@@ -1740,7 +1744,7 @@ class TestComfyAgileMutations(_AgileBaseTestCase):
         mut_src = mutator(src)
         self.assertNotEqual(mut_src, src, msg=f"Mutator did not change {name}")
         ns = {}
-        exec(compile(mut_src, f"<mut_{name}>", "exec"), self.qfh3.__dict__, ns)
+        exec(compile(mut_src, f"<mut_{name}>", "exec"), getattr(fn, "__globals__", self.qfh3.__dict__), ns)
         return mock.patch.object(self.qfh3, name, ns[name])
 
     def _patch_method(self, cls, name, mutator, *, extra_globals=None):
@@ -1748,7 +1752,7 @@ class TestComfyAgileMutations(_AgileBaseTestCase):
         src = textwrap.dedent(inspect.getsource(fn))
         mut_src = mutator(src)
         self.assertNotEqual(mut_src, src, msg=f"Mutator did not change {cls.__name__}.{name}")
-        g = dict(self.qfh3.__dict__)
+        g = dict(getattr(fn, "__globals__", self.qfh3.__dict__))
         if extra_globals:
             g.update(extra_globals)
         ns = {}
@@ -1814,15 +1818,23 @@ class TestComfyAgileMutations(_AgileBaseTestCase):
         # CM5: QFVaeEngineHandle.unload_vram checking self.vae is None BEFORE _validate_uint64_bytes kills C08
         cls_h = self.qfe.QFVaeEngineHandle
         h_src = textwrap.dedent(inspect.getsource(cls_h.unload_vram))
-        target_h = "    req = _validate_uint64_bytes(bytes_requested)\n    if self.vae is None:\n        return 0"
+        target_h = (
+            "    req = _validate_uint64_bytes(bytes_requested)\n"
+            "    vae = self._begin_native_call(allow_none=True)\n"
+            "    if vae is None:\n"
+            "        return 0"
+        )
         self.assertIn(target_h, h_src)
         mut_h = h_src.replace(
             target_h,
-            "    if self.vae is None:\n        return 0\n    req = _validate_uint64_bytes(bytes_requested)",
+            "    vae = self._begin_native_call(allow_none=True)\n"
+            "    if vae is None:\n"
+            "        return 0\n"
+            "    req = _validate_uint64_bytes(bytes_requested)",
             1,
         )
         ns_h = {}
-        exec(compile(mut_h, "<mut_cm5>", "exec"), self.qfe.__dict__, ns_h)
+        exec(compile(mut_h, "<mut_cm5>", "exec"), getattr(cls_h.unload_vram, "__globals__", self.qfe.__dict__), ns_h)
         with mock.patch.object(cls_h, "unload_vram", ns_h["unload_vram"]):
             self._assert_test_fails(TestComfyColdNoOp, "test_cold_and_destroyed_unload_validation_and_device_mismatch")
 
@@ -1865,7 +1877,7 @@ class TestComfyAgileMutations(_AgileBaseTestCase):
         with self._patch_qfh3_fn(
             "_retire_vae_handle",
             lambda s: s.replace(
-                "            if refs:\n                _VAE_CONSUMERS[ckey] = refs\n                return False",
+                "            if refs:\n                _h3a._VAE_CONSUMERS[ckey] = refs\n                return False",
                 "            if False:\n                pass",
                 1,
             ),

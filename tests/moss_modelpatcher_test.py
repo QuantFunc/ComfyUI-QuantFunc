@@ -395,17 +395,24 @@ class MossModelPatcherTest(unittest.TestCase):
         self.assertNotIn("context_attention_biases", begins0[2]["options"])
         self.assertTrue(all(st["ctx_key"] == 0 for st in steps0))
 
-        # Same-batch ctx_key bias conflicts fail-closed (cuuids=None AND duplicate uuid with distinct biases)
+        # Same-batch ctx_key bias conflicts fail-closed (explicit uuids=[None, None] AND duplicate uuid)
         m_conf, _ = self._build_model()
         x2 = torch.randn((2, 128, 16, 16), dtype=torch.float32)
         ctx2 = torch.randn((2, 4, 4096), dtype=torch.bfloat16)
         b_diff = torch.tensor([[0.1, 0.2, 0.3, 0.4], [0.5, 0.6, 0.7, 0.8]])
         with self.assertRaises(RuntimeError):
             m_conf._apply_model(x2, torch.tensor([1.0, 1.0]), c_crossattn=ctx2, context_attention_bias=b_diff,
-                                transformer_options={"sample_sigmas": [1.0, 0.0]})
+                                transformer_options={"sample_sigmas": [1.0, 0.0], "uuids": [None, None]})
         with self.assertRaises(RuntimeError):
             m_conf._apply_model(x2, torch.tensor([1.0, 1.0]), c_crossattn=ctx2, context_attention_bias=b_diff,
                                 transformer_options={"sample_sigmas": [1.0, 0.0], "uuids": ["dup", "dup"]})
+        # Omitted uuids on batch=2 assigns pairwise-disjoint anon chunk keys (no conflict)
+        m_anon, e_anon = self._build_model()
+        out_anon = m_anon._apply_model(x2, torch.tensor([1.0, 1.0]), c_crossattn=ctx2, context_attention_bias=b_diff,
+                                       transformer_options={"sample_sigmas": [1.0, 0.0]})
+        self.assertEqual(tuple(out_anon.shape), (2, 128, 16, 16))
+        anon_steps = [d["ctx_key"] for k, d in e_anon.lib.events if k == "step"]
+        self.assertEqual(len(set(anon_steps)), 2)
         # Same uuid with identical bias rows succeeds and loops batch=2 cleanly
         m_dup_ok, e_dup_ok = self._build_model()
         b_same = torch.tensor([[0.1, 0.2, 0.3, 0.4], [0.1, 0.2, 0.3, 0.4]])
@@ -734,7 +741,7 @@ class TestMossRefineOptions(unittest.TestCase):
         self.assertNotIn("refine_steps", opts)
         self.assertEqual(opts["refine_step_pct"], qfe.refine_steps_to_pct(1, 4))
         self.assertEqual(qfe.compute_refine_step_count(opts["refine_step_pct"], 4), 1)
-        self.assertEqual(opts["refine_algo"], "int8convrot")
+        self.assertNotIn("refine_algo", opts)
         self.assertEqual(opts["refine_step_anchor"], "first")
 
     def test_c03_explicit_zero_overrides_engine_default(self):
@@ -790,22 +797,25 @@ class TestMossRefineOptions(unittest.TestCase):
             self.assertNotIn("refine_step_pct", ro27)
             self.assertNotIn("refine_algo", ro27)
 
-        # 3) minimal non-CDLL stub without qf_version stays compatible (both refine_steps with _num_steps and legacy pct)
+        # 3) minimal non-CDLL stub without qf_version uses native v0.0.30 integer refine_steps (even without _num_steps)
         p_stub, _ = self._build_patcher(no_version=True)
         p_stub.model._num_steps = 4
         p_stub.model.set_refine_options(refine_steps=1, refine_step_anchor="first")
         ro_stub = p_stub.model.residency_opts()
-        self.assertEqual(ro_stub["refine_step_pct"], 12.5)
-        self.assertEqual(ro_stub["refine_algo"], "int8convrot")
+        self.assertEqual(ro_stub["refine_steps"], 1)
+        self.assertNotIn("refine_step_pct", ro_stub)
+        self.assertNotIn("refine_algo", ro_stub)
         self.assertEqual(ro_stub["refine_step_anchor"], "first")
-        # Without _num_steps staged yet, residency_opts() stays safe (no fake pct guess)
+        # Without _num_steps staged yet, native integer refine_steps still emits cleanly (no fake pct guess)
         p_stub.model._num_steps = 0
-        self.assertNotIn("refine_step_pct", p_stub.model.residency_opts())
+        ro_stub_0 = p_stub.model.residency_opts()
+        self.assertEqual(ro_stub_0["refine_steps"], 1)
+        self.assertNotIn("refine_step_pct", ro_stub_0)
         # Legacy explicit refine_step_pct still works without _num_steps
         p_stub.model.set_refine_options(refine_step_pct=5.0, refine_step_anchor="first")
         ro_stub_pct = p_stub.model.residency_opts()
         self.assertEqual(ro_stub_pct["refine_step_pct"], 5.0)
-        self.assertEqual(ro_stub_pct["refine_algo"], "int8convrot")
+        self.assertNotIn("refine_algo", ro_stub_pct)
         self.assertEqual(ro_stub_pct["refine_step_anchor"], "first")
 
     def test_c06_validate_inputs_and_bad_env_code(self):
@@ -813,6 +823,7 @@ class TestMossRefineOptions(unittest.TestCase):
         self.assertIs(cls.VALIDATE_INPUTS("auto", refine_steps=1, refine_step_anchor="first"), True)
         self.assertIs(cls.VALIDATE_INPUTS("auto", refine_steps=0, refine_step_anchor="last"), True)
         self.assertIs(cls.VALIDATE_INPUTS("auto", refine_steps=64, refine_step_anchor="auto"), True)
+        self.assertIs(cls.VALIDATE_INPUTS("auto", refine_steps=1, refine_step_anchor="ends"), True)
         for bad_steps in (True, False, -1, 65, 1.5, float("nan"), "1"):
             res = cls.VALIDATE_INPUTS("auto", refine_steps=bad_steps)
             self.assertIsInstance(res, str, f"expected str error for refine_steps={bad_steps!r}")
@@ -853,6 +864,35 @@ class TestMossRefineOptions(unittest.TestCase):
             p2.model.residency_opts()
         with mock.patch.object(qfe, "_MIN_ENGINE_VERSION_V028", (0, 0, 27)):
             self.assertEqual(p2.model.residency_opts().get("refine_step_pct"), 12.5)
+
+        # M-RA1 (UT-A2-M3): restoring automatic refine_algo injection into build_effective_refine_wire_opts must fail assertion
+        rw_path = Path(__file__).resolve().parents[1] / "qf_internal" / "runtime_policy" / "refine_wire.py"
+        rw_src = rw_path.read_text(encoding="utf-8")
+        inject_anchor = (
+            '            out: dict[str, Any] = {"refine_steps": eff_steps}\n'
+            '            if "refine_step_anchor" in norm:'
+        )
+        self.assertIn(inject_anchor, rw_src)
+        mut_src = rw_src.replace(
+            inject_anchor,
+            '            out: dict[str, Any] = {"refine_steps": eff_steps, "refine_algo": "int8convrot"}\n'
+            '            if "refine_step_anchor" in norm:',
+            1,
+        )
+        _rw = sys.modules[f"{_PKG_NAME}.qf_internal.runtime_policy.refine_wire"]
+
+        mut_ns = dict(_rw.__dict__)
+        exec(compile(mut_src, str(rw_path), "exec"), mut_ns)
+        p_mut, _ = self._build_patcher(version_bytes=b"0.0.30")
+        p_mut.model._num_steps = 4
+        p_mut.model.set_refine_options(refine_steps=1, refine_step_anchor="first")
+        with mock.patch.object(
+            _rw, "build_effective_refine_wire_opts", mut_ns["build_effective_refine_wire_opts"]
+        ):
+            mut_out = p_mut.model._effective_refine_opts()
+        self.assertIn("refine_algo", mut_out)
+        with self.assertRaises(AssertionError):
+            self.assertNotIn("refine_algo", mut_out)
 
 
 if __name__ == "__main__":

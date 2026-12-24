@@ -43,6 +43,9 @@ def _ensure_comfy_on_path():
 
 _COMFY_ROOT = _ensure_comfy_on_path()
 if _COMFY_ROOT is None:
+    if __name__ == "__main__":
+        print("[SKIP] COMFY_ROOT not available; set COMFY_ROOT to run ComfyUI unit tests")
+        sys.exit(77)
     pytest.skip("COMFY_ROOT not available; set COMFY_ROOT to run ComfyUI unit tests", allow_module_level=True)
 
 _saved_argv = list(sys.argv)
@@ -607,19 +610,19 @@ def test_refs_speedup_auto_bind_selects_only_refs(monkeypatch):
     monkeypatch.setattr(qfe, "load_lib", lambda device_id=None: lib)
     model.set_refs_speedup(True)
 
-    # Create two heterogeneous reference latents with smooth + textured RGB pixel provenance.
-    raw_ref1 = torch.randn(1, 128, 4, 4, dtype=torch.float32)
-    raw_ref2 = torch.randn(1, 128, 6, 4, dtype=torch.float32)
+    # Create two heterogeneous reference latents above the small-ref exemption (256x256 / 64 tokens).
+    raw_ref1 = torch.randn(1, 128, 32, 32, dtype=torch.float32)
+    raw_ref2 = torch.randn(1, 128, 48, 32, dtype=torch.float32)
     g = torch.Generator().manual_seed(17)
-    pix1 = torch.full((1, 64, 64, 3), 0.2, dtype=torch.float32)
-    pix1[:, :32, :32, :] = torch.rand((1, 32, 32, 3), generator=g, dtype=torch.float32)
-    pix2 = torch.full((1, 96, 64, 3), 0.2, dtype=torch.float32)
-    pix2[:, :32, :32, :] = torch.rand((1, 32, 32, 3), generator=g, dtype=torch.float32)
+    pix1 = torch.full((1, 512, 512, 3), 0.2, dtype=torch.float32)
+    pix1[:, :128, :128, :] = torch.rand((1, 128, 128, 3), generator=g, dtype=torch.float32)
+    pix2 = torch.full((1, 768, 512, 3), 0.2, dtype=torch.float32)
+    pix2[:, :128, :128, :] = torch.rand((1, 128, 128, 3), generator=g, dtype=torch.float32)
     assert qf_cs.register_latent_provenance(raw_ref1, pix1)
     assert qf_cs.register_latent_provenance(raw_ref2, pix2)
 
     ctx = torch.randn(1, 32, 46080, dtype=torch.bfloat16)
-    noise = torch.randn(1, 128, 4, 4, dtype=torch.bfloat16)
+    noise = torch.randn(1, 128, 32, 32, dtype=torch.bfloat16)
     conds = model.extra_conds(cross_attn=ctx, reference_latents=[raw_ref1, raw_ref2], noise=noise)
     sigmas = torch.tensor([1.0, 0.75, 0.5, 0.25, 0.0], dtype=torch.float32)
 
@@ -633,12 +636,12 @@ def test_refs_speedup_auto_bind_selects_only_refs(monkeypatch):
     opts = lib.sessions[-1]["options"]
     assert "step_ref_keep_masks" in opts
     assert len(opts["step_ref_keep_masks"]) == 2
-    assert opts["step_ref_keep_masks"][0]["orig_tokens"] == 16
-    assert opts["step_ref_keep_masks"][1]["orig_tokens"] == 24
+    assert opts["step_ref_keep_masks"][0]["orig_tokens"] == 1024
+    assert opts["step_ref_keep_masks"][1]["orig_tokens"] == 1536
     # Must never emit text_keep_plan; selection applies only to reference latents.
     assert "text_keep_plan" not in opts
     assert lib.step_refs[-1]["num_refs"] == 2
-    assert lib.step_refs[-1]["ref_dims"] == [[1, 128, 4, 4], [1, 128, 6, 4]]
+    assert lib.step_refs[-1]["ref_dims"] == [[1, 128, 32, 32], [1, 128, 48, 32]]
     assert lib.step_refs[-1]["image_slots"] == [0, 0]
 
 
@@ -647,7 +650,7 @@ def test_refs_speedup_auto_bind_selects_only_refs(monkeypatch):
 
 def test_fibo2_example_workflows_contract():
     wf_specs = {
-        "QuantFunc-Fibo2-t2i.json": (50, 5.0, False),
+        "QuantFunc-Fibo2-t2i.json": (50, 5.0, True),
         "QuantFunc-Fibo2-edit-turbo.json": (4, 1.0, True),
         "QuantFunc-Fibo2-edit-multi-reference.json": (50, 5.0, True),
     }
@@ -667,10 +670,10 @@ def test_fibo2_example_workflows_contract():
         loaders = [n for n in nodes if n["type"] == "QuantFuncFibo2Loader"]
         assert len(loaders) == 1
         loader = loaders[0]
-        assert loader["properties"]["qf_layout"] == 10
+        assert loader["properties"]["qf_layout"] == 12
         assert loader["properties"]["qf_sol_version"] == 3
         wv = loader["widgets_values"]
-        assert len(wv) == 11
+        assert len(wv) == 12
         assert wv[1] == "fibo2"
         assert wv[2] == "int8"
         assert wv[3] == "off"
@@ -681,6 +684,7 @@ def test_fibo2_example_workflows_contract():
         assert wv[8] is False
         assert wv[9] == 0.0
         assert wv[10] == "auto"
+        assert wv[11] == "auto"
 
         samplers = [n for n in nodes if n["type"] == "KSampler"]
         assert len(samplers) == 1

@@ -23,6 +23,9 @@ import torch
 
 _TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 _PLUGIN_DIR = os.path.dirname(_TESTS_DIR)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+from _source_map import read_logical_source  # noqa: E402
 
 
 def _ensure_comfy_on_path():
@@ -46,6 +49,9 @@ def _ensure_comfy_on_path():
 
 _COMFY_ROOT = _ensure_comfy_on_path()
 if _COMFY_ROOT is None:
+    if __name__ == "__main__":
+        print("[SKIP] COMFY_ROOT not available; set COMFY_ROOT to run ComfyUI unit tests")
+        sys.exit(77)
     pytest.skip("COMFY_ROOT not available; set COMFY_ROOT to run ComfyUI unit tests", allow_module_level=True)
 
 _saved_argv = list(sys.argv)
@@ -738,7 +744,7 @@ def test_loader_lifecycle_node_contract_and_m15(tmp_path):
             assert forbidden_key not in bucket_map
 
     # Verify @qfe.console_safe_methods decorates all ComfyUI-facing classes
-    src = Path(_PLUGIN_DIR, "qf_fast_vae.py").read_text(encoding="utf-8")
+    src = read_logical_source(_PLUGIN_DIR, "qf_fast_vae.py")
     tree = ast.parse(src)
     cls_decs = {
         n.name: [ast.unparse(d) for d in n.decorator_list]
@@ -829,11 +835,11 @@ def test_native_decode_encode_rgba_and_m18_no_double_scale(tmp_path):
         assert vae.pad_channel_value == 1.0
         assert vae.truncates_unaligned_video_frames is False
 
-        # Decode triggers OOM once, then retries with tile >= 32
+        # Decode triggers OOM once, then retries with 256px-equivalent emergency tile (256 // 16 == 16)
         img = vae.decode(torch.zeros((1, 64, 2, 2), dtype=torch.float32))
         assert tuple(img.shape) == (1, 32, 32, 4)
         assert len(lib.decode_records) == 2
-        assert lib.decode_records[1]["tile_h"] >= 32
+        assert lib.decode_records[1]["tile_h"] == max(8, 256 // vae.spacial_compression_decode()) == 16
         for rec in lib.decode_records:
             assert rec["out_layout"] == qfe._QF_VAE_LAYOUT_BTHWC
             assert rec["color_space"] == qfe._QF_VAE_COLOR_RGB_01
@@ -851,7 +857,8 @@ def test_native_decode_encode_rgba_and_m18_no_double_scale(tmp_path):
             assert (rec["flags"] & qfv._capi_spec().enc_flag_apply_norm) == 0
 
     # M18 mutation check: forcing APPLY_LATENT_DENORM unconditionally on decode MUST fail the zero-double-scale check
-    src = Path(_PLUGIN_DIR, "qf_fast_vae.py").read_text(encoding="utf-8")
+    core_path = Path(_PLUGIN_DIR) / "qf_internal" / "vae" / "fast_vae_core.py"
+    src = core_path.read_text(encoding="utf-8")
     target_line = (
         '        flags = spec_c.dec_flag_apply_denorm if self.family in ("ltx25_video_na", "ltx25_video_conv") else 0\n'
         '        if z_in.device.type == "cpu":'
@@ -862,16 +869,22 @@ def test_native_decode_encode_rgba_and_m18_no_double_scale(tmp_path):
         '        flags = spec_c.dec_flag_apply_denorm\n        if z_in.device.type == "cpu":',
         1,
     )
-    mut_mod = types.ModuleType(f"{_PKG.__name__}.qf_fast_vae_m18")
-    mut_mod.__package__ = _PKG.__name__
-    exec(compile(mut_src, "qf_fast_vae_m18.py", "exec"), mut_mod.__dict__)
+    mut_core = types.ModuleType(f"{_PKG.__name__}.qf_internal.vae._qf_fast_vae_core_m18")
+    mut_core.__package__ = f"{_PKG.__name__}.qf_internal.vae"
+    sys.modules[mut_core.__name__] = mut_core
+    try:
+        exec(compile(mut_src, "qf_fast_vae_core_m18.py", "exec"), mut_core.__dict__)
+    finally:
+        sys.modules.pop(mut_core.__name__, None)
+    fvcm_mod = sys.modules[f"{_PKG.__name__}.qf_internal.vae.fast_vae_comfy"]
     lib_m18 = _FakeV027VaeLib(version=b"0.0.27", arch_code=89)
     with (
+        mock.patch.object(fvcm_mod, "_fvc", mut_core),
         mock.patch.object(qfe, "has_ready_so", return_value=True),
         mock.patch.object(qfe, "load_lib", return_value=lib_m18),
         mock.patch.object(cmm, "load_models_gpu", lambda *a, **k: None),
     ):
-        vae_m18 = mut_mod.load_fast_comfy_vae(p_q21, device=torch.device("cuda:0"), backend="native")
+        vae_m18 = qfv.load_fast_comfy_vae(p_q21, device=torch.device("cuda:0"), backend="native")
         vae_m18.decode(torch.zeros((1, 64, 2, 2), dtype=torch.float32))
         assert (lib_m18.decode_records[-1]["flags"] & qfe._QF_VAE_FLAG_APPLY_LATENT_DENORM) != 0
 
@@ -895,17 +908,17 @@ def test_refs_speedup_provenance_4k1_and_mutations(tmp_path):
         px_rgb = torch.rand((1, 64, 64, 3), dtype=torch.float32)
         lat_f2 = vae_f2.encode(px_rgb)
         luma_f2 = qfcs.lookup_latent_provenance(lat_f2)
-        assert luma_f2 is not None and tuple(luma_f2.shape) == (1, 64, 64, 1)
+        assert luma_f2 is not None and luma_f2.dtype == torch.uint8 and tuple(luma_f2.shape) == (1, 64, 64, 3)
 
         lat_f2_t = vae_f2.encode_tiled(px_rgb, tile_x=32, tile_y=32, overlap=16)
         luma_f2_t = qfcs.lookup_latent_provenance(lat_f2_t)
-        assert luma_f2_t is not None and tuple(luma_f2_t.shape) == (1, 64, 64, 1)
+        assert luma_f2_t is not None and luma_f2_t.dtype == torch.uint8 and tuple(luma_f2_t.shape) == (1, 64, 64, 3)
 
         vae_q21 = qfv.load_fast_comfy_vae(p_q21, device=torch.device("cuda:0"), backend="native")
         px_rgba = torch.rand((1, 64, 64, 4), dtype=torch.float32)
         lat_q21 = vae_q21.encode(px_rgba)
         luma_q21 = qfcs.lookup_latent_provenance(lat_q21)
-        assert luma_q21 is not None and tuple(luma_q21.shape) == (1, 64, 64, 1)
+        assert luma_q21 is not None and luma_q21.dtype == torch.uint8 and tuple(luma_q21.shape) == (1, 64, 64, 4)
 
         # 2. Wan 3D Fast VAE: handles_tiling=True AND truncates_unaligned_video_frames=True
         vae_w21 = qfv.load_fast_comfy_vae(p_w21, device=torch.device("cuda:0"), backend="native")
@@ -920,7 +933,7 @@ def test_refs_speedup_provenance_4k1_and_mutations(tmp_path):
         assert lib.encode_records[-1]["dims"][1] == 5
 
         # Simulate Phase 2B qf_cond_select.py:2859 elif contract (or run live if already wired)
-        cs_src = Path(_PLUGIN_DIR, "qf_cond_select.py").read_text(encoding="utf-8")
+        cs_src = read_logical_source(_PLUGIN_DIR, "qf_cond_select.py")
         anchor = '        if tiled and is_video_vae and not bool(getattr(vae, "handles_tiling", False)):'
         assert anchor in cs_src
         if "truncates_unaligned_video_frames" in cs_src:
@@ -945,11 +958,13 @@ def test_refs_speedup_provenance_4k1_and_mutations(tmp_path):
         # Wan 3D (handles_tiling=True, truncates_unaligned_video_frames=True): F=7 -> provenance T=5
         lat_probe_wan = torch.zeros((1, 16, 2, 4, 4), dtype=torch.float32)
         cs_phase2._record_vae_encode_provenance(vae_w21, px7, lat_probe_wan, tiled=False)
-        assert int(cs_phase2.lookup_latent_provenance(lat_probe_wan).shape[0]) == 5
+        prov_wan = cs_phase2.lookup_latent_provenance(lat_probe_wan)
+        assert int((prov_wan[1] if isinstance(prov_wan, tuple) else prov_wan).shape[0]) == 5
 
         lat_probe_wan_t = torch.zeros((1, 16, 2, 4, 4), dtype=torch.float32)
         cs_phase2._record_vae_encode_provenance(vae_w21, px7, lat_probe_wan_t, tiled=True)
-        assert int(cs_phase2.lookup_latent_provenance(lat_probe_wan_t).shape[0]) == 5
+        prov_wan_t = cs_phase2.lookup_latent_provenance(lat_probe_wan_t)
+        assert int((prov_wan_t[1] if isinstance(prov_wan_t, tuple) else prov_wan_t).shape[0]) == 5
 
         # H3 VAE semantics (handles_tiling=True, truncates_unaligned_video_frames=False): F=11 preserved!
         class _FakeH3VAE:
@@ -965,27 +980,32 @@ def test_refs_speedup_provenance_4k1_and_mutations(tmp_path):
         px11 = torch.rand((11, 32, 32, 3), dtype=torch.float32)
         lat_h3 = torch.zeros((1, 24, 3, 2, 2), dtype=torch.float32)
         cs_phase2._record_vae_encode_provenance(h3_dummy, px11, lat_h3, tiled=True)
-        assert int(cs_phase2.lookup_latent_provenance(lat_h3).shape[0]) == 11
+        prov_h3 = cs_phase2.lookup_latent_provenance(lat_h3)
+        assert int((prov_h3[1] if isinstance(prov_h3, tuple) else prov_h3).shape[0]) == 11
 
         # M17 mutation kill: clearing truncates_unaligned_video_frames breaks F=7 -> 5 truncation
         vae_w21.truncates_unaligned_video_frames = False
         lat_m17 = torch.zeros((1, 16, 2, 4, 4), dtype=torch.float32)
         cs_phase2._record_vae_encode_provenance(vae_w21, px7, lat_m17, tiled=True)
-        assert int(cs_phase2.lookup_latent_provenance(lat_m17).shape[0]) == 7  # mutant misses truncation
+        prov_m17 = cs_phase2.lookup_latent_provenance(lat_m17)
+        assert int((prov_m17[1] if isinstance(prov_m17, tuple) else prov_m17).shape[0]) == 7  # mutant misses truncation
 
     # M16 mutation kill: commenting out install_vae_provenance_hook loses provenance on Fast VAE
-    fv_src = Path(_PLUGIN_DIR, "qf_fast_vae.py").read_text(encoding="utf-8")
+    fvcm_path = Path(_PLUGIN_DIR) / "qf_internal" / "vae" / "fast_vae_comfy.py"
+    fv_src = fvcm_path.read_text(encoding="utf-8")
     hook_stmt = "qfcs.install_vae_provenance_hook(_QuantFuncFastComfyVAE)"
     assert hook_stmt in fv_src
     mut_fv_src = fv_src.replace(hook_stmt, "pass", 1)
-    mut_fv = types.ModuleType(f"{_PKG.__name__}.qf_fast_vae_m16")
-    mut_fv.__package__ = _PKG.__name__
+    mut_fv = types.ModuleType(f"{_PKG.__name__}.qf_internal.vae._qf_fast_vae_m16")
+    mut_fv.__package__ = f"{_PKG.__name__}.qf_internal.vae"
     sys.modules[mut_fv.__name__] = mut_fv
     try:
         exec(compile(mut_fv_src, "qf_fast_vae_m16.py", "exec"), mut_fv.__dict__)
     finally:
         sys.modules.pop(mut_fv.__name__, None)
+    fvc_mod = sys.modules[f"{_PKG.__name__}.qf_internal.vae.fast_vae_core"]
     with (
+        mock.patch.object(fvc_mod, "_FAST_COMFY_CLASSES_CACHE", None),
         mock.patch.object(qfe, "has_ready_so", return_value=True),
         mock.patch.object(qfe, "load_lib", return_value=lib),
         mock.patch.object(cmm, "load_models_gpu", lambda *a, **k: None),
@@ -1106,25 +1126,28 @@ def test_attention_mode_passthrough_validation_and_workflow_compat(tmp_path):
         assert lib.decode_records[-1]["options_json"] == {"attention_mode": "fp16"}
 
     # 5. Mutation kill: dropping options_json passthrough on decode breaks attention_mode propagation
-    fv_src = Path(_PLUGIN_DIR, "qf_fast_vae.py").read_text(encoding="utf-8")
+    core_path = Path(_PLUGIN_DIR) / "qf_internal" / "vae" / "fast_vae_core.py"
+    fv_src = core_path.read_text(encoding="utf-8")
     opts_stmt = "options_json=opts_bytes,"
     assert opts_stmt in fv_src
     mut_src = fv_src.replace(opts_stmt, "options_json=None,", 1)
-    mut_mod = types.ModuleType(f"{_PKG.__name__}.qf_fast_vae_attn_mut")
-    mut_mod.__package__ = _PKG.__name__
-    sys.modules[mut_mod.__name__] = mut_mod
+    mut_core = types.ModuleType(f"{_PKG.__name__}.qf_internal.vae._qf_fast_vae_attn_mut")
+    mut_core.__package__ = f"{_PKG.__name__}.qf_internal.vae"
+    sys.modules[mut_core.__name__] = mut_core
     try:
-        exec(compile(mut_src, "qf_fast_vae_attn_mut.py", "exec"), mut_mod.__dict__)
+        exec(compile(mut_src, "qf_fast_vae_attn_mut.py", "exec"), mut_core.__dict__)
     finally:
-        sys.modules.pop(mut_mod.__name__, None)
+        sys.modules.pop(mut_core.__name__, None)
 
+    fvcm_mod = sys.modules[f"{_PKG.__name__}.qf_internal.vae.fast_vae_comfy"]
     lib_mut = _FakeV027VaeLib(version=b"0.0.27", arch_code=89)
     with (
+        mock.patch.object(fvcm_mod, "_fvc", mut_core),
         mock.patch.object(qfe, "has_ready_so", return_value=True),
         mock.patch.object(qfe, "load_lib", return_value=lib_mut),
         mock.patch.object(cmm, "load_models_gpu", lambda *a, **k: None),
     ):
-        vae_mut = mut_mod.load_fast_comfy_vae(
+        vae_mut = qfv.load_fast_comfy_vae(
             p_f2,
             device=torch.device("cuda:0"),
             backend="native",
@@ -1276,7 +1299,11 @@ def test_new_files_opsec_and_hygiene_clean():
     import public_opsec_ip_hygiene_test as opsec  # noqa: PLC0415
 
     for rel in ("qf_fast_vae.py", "tests/fast_vae_test.py"):
-        text = Path(_PLUGIN_DIR, rel).read_text(encoding="utf-8")
+        text = (
+            read_logical_source(_PLUGIN_DIR, rel)
+            if rel == "qf_fast_vae.py"
+            else Path(_PLUGIN_DIR, rel).read_text(encoding="utf-8")
+        )
         assert bt.term_hits(text) == [], f"banned terms in {rel}"
         assert bt.mode_id_hits(text) == [], f"banned mode_ids in {rel}"
         assert opsec.PERSONAL_PATH_RE.search(text) is None, f"personal path in {rel}"
@@ -1566,7 +1593,7 @@ def test_fast_vae_stock_fallback_preserves_safetensors_symlink_for_extensionless
             get_full_path=lambda _cat, rel: str(vae_root / rel),
         )
         seen_paths.clear()
-        with mock.patch.object(qfv, "_folder_paths", fake_fp):
+        with mock.patch.object(sys.modules[qfv.QuantFuncFastVAE.__module__], "_folder_paths", fake_fp):
             (res_node,) = qfv.QuantFuncFastVAE().load_vae("flux2_hub.safetensors", backend="python")
         assert res_node.tag == "stock"
         assert seen_paths == [os.path.abspath(str(in_bf16_sym))]
@@ -1616,6 +1643,181 @@ def test_ltx25_audio_encode_resampled_len_matches_cpp_gcd_fp32_ceil():
         exp_t_lat = max(1, (((n_target // 160) + 1) + 4 - 1) // 4)
         assert tuple(out.shape) == (1, 8, exp_t_lat, 16)
         assert len(recorded) == 1 and recorded[0].input_sample_rate == sr_in
+
+
+def test_fast_vae_orthogonal_sparse_and_workflow_invariance(tmp_path):
+    """T27, T28 (O4-M3), T46 (FastVAE), T48 (O4-M6): orthogonal sparse_attention, LTX-2.5 reject, copy & mutations."""
+    qfh3._drain_vae_cache_for_shutdown()
+    # 1) INPUT_TYPES unchanged
+    it = qfv.QuantFuncFastVAE.INPUT_TYPES()
+    assert list(it["required"].keys()) == ["vae_name"]
+    assert list(it["optional"].keys()) == ["parallel_config"]
+
+    # 2) Non-LTX 2D checkpoint: passthrough, "auto" omitted, cache isolation, conflict/invalid rejection
+    t_f2, r_f2 = _flux2_diffusers_tensors()
+    p_f2 = _write_safetensors(tmp_path / "flux2_ortho.safetensors", t_f2, raw_payloads=r_f2)
+    for bad_am, bad_sp in (("sparse", "off"), ("sparse", False), ("auto", 1), ("auto", "maybe")):
+        res = qfv.QuantFuncFastVAE.VALIDATE_INPUTS(vae_name=p_f2.name, attention_mode=bad_am, sparse_attention=bad_sp)
+        assert isinstance(res, str)
+        with pytest.raises(ValueError):
+            qfv.load_fast_comfy_vae(p_f2, attention_mode=bad_am, sparse_attention=bad_sp)
+
+    lib = _FakeV027VaeLib(version=b"0.0.28", arch_code=89)
+    z = torch.zeros((1, 128, 2, 2), dtype=torch.float32)
+    with (
+        mock.patch.object(qfv._folder_paths, "get_folder_paths", return_value=[str(tmp_path)]),
+        mock.patch.object(qfe, "has_ready_so", return_value=True),
+        mock.patch.object(qfe, "load_lib", return_value=lib),
+        mock.patch.object(cmm, "vae_device", lambda: torch.device("cuda:0")),
+        mock.patch.object(cmm, "load_models_gpu", lambda *a, **k: None),
+        mock.patch.object(qfv, "resolve_fast_vae_dtype", return_value=torch.float16),
+    ):
+        vaes = []
+        for sp_in, exp_sp in (("auto", None), (True, "on"), ("off", "off")):
+            (v,) = qfv.QuantFuncFastVAE().load_vae(
+                p_f2.name, backend="native", precision="auto", attention_mode="fp16", sparse_attention=sp_in,
+            )
+            vaes.append(v)
+            v.decode(z)
+            cfg = lib.created_configs[-1]["cfg"]
+            opts = lib.decode_records[-1]["options_json"]
+            assert cfg["attention_mode"] == "fp16"
+            if exp_sp is None:
+                assert "sparse_attention" not in cfg
+                assert opts == {"attention_mode": "fp16"}
+            else:
+                assert cfg["sparse_attention"] == exp_sp
+                assert opts == {"attention_mode": "fp16", "sparse_attention": exp_sp}
+        assert len(lib.created_configs) == 3
+        # Re-loading ("fp16", "on") reuses cached handle
+        (v_re,) = qfv.QuantFuncFastVAE().load_vae(
+            p_f2.name, backend="native", precision="auto", attention_mode="fp16", sparse_attention="on",
+        )
+        v_re.decode(z)
+        assert len(lib.created_configs) == 3
+
+    # 3) T46 (FastVAE): native-only attention_mode / sparse_attention="on" fail closed on stock fallback;
+    #    bf16/off succeed and legacy ("sparse", "auto") warns on stock fallback
+    for am, sp in (("int8", "auto"), ("i4xi8", "auto"), ("int4_pv8", "auto"), ("int4", "auto"), ("fp16", "on")):
+        with pytest.raises(RuntimeError):
+            qfv.load_fast_comfy_vae(p_f2, device=torch.device("cpu"), backend="python", attention_mode=am, sparse_attention=sp)
+    with mock.patch.object(qfv, "_load_stock_comfy_vae", return_value=types.SimpleNamespace(patcher=types.SimpleNamespace())):
+        v_bf16_off = qfv.load_fast_comfy_vae(
+            p_f2, device=torch.device("cpu"), backend="python", attention_mode="bf16", sparse_attention="off",
+        )
+        assert v_bf16_off is not None
+        fv_warns = []
+        with mock.patch.object(
+            qfv._log, "warning", side_effect=lambda fmt, *a: fv_warns.append(fmt % a if a else fmt)
+        ):
+            v_sp_auto = qfv.load_fast_comfy_vae(
+                p_f2, device=torch.device("cpu"), backend="python", attention_mode="sparse", sparse_attention="auto",
+            )
+        assert v_sp_auto is not None
+        assert any("exact attention" in w for w in fv_warns), fv_warns
+
+    # 4) LTX-2.5 video_na, video_conv, audio reject non-"auto" sparse_attention & omit on "auto"
+    p_ltx_na = _write_safetensors(
+        tmp_path / "ltx_na_sp.safetensors",
+        {
+            "decoder.conv_in_x_t.weight": ("BF16", [8, 128, 3, 3]),
+            "decoder.conv_in.weight": ("BF16", [128, 128, 3, 3]),
+        },
+    )
+    p_ltx_conv = _write_safetensors(
+        tmp_path / "ltx_conv_sp.safetensors",
+        {
+            "decoder.up_blocks.0.res_blocks.0.conv1.conv.weight": ("BF16", [8, 8, 3, 3, 3]),
+            "decoder.conv_in.conv.weight": ("BF16", [128, 128, 3, 3, 3]),
+        },
+    )
+    p_ltx_aud = _write_safetensors(
+        tmp_path / "ltx_aud_sp.safetensors",
+        {
+            "audio_vae.decoder.conv_in.conv.weight": ("BF16", [64, 8, 3, 3]),
+            "vocoder.resblocks.0.convs1.0.weight": ("BF16", [16, 16, 3]),
+        },
+    )
+    for lp in (p_ltx_na, p_ltx_conv, p_ltx_aud):
+        for bad_sp in ("on", "off", True, False):
+            with pytest.raises(ValueError, match="LTX-2.5"):
+                qfv.load_fast_comfy_vae(lp, device=torch.device("cuda:0"), backend="native", sparse_attention=bad_sp)
+    lib_ltx = _FakeV027VaeLib(version=b"0.0.28", arch_code=89)
+    with (
+        mock.patch.object(qfe, "has_ready_so", return_value=True),
+        mock.patch.object(qfe, "load_lib", return_value=lib_ltx),
+        mock.patch.object(cmm, "load_models_gpu", lambda *a, **k: None),
+    ):
+        v_ltx = qfv.load_fast_comfy_vae(p_ltx_na, device=torch.device("cuda:0"), backend="native", sparse_attention="auto")
+        v_ltx.decode(torch.zeros((1, 128, 1, 2, 2), dtype=torch.float32))
+        assert "sparse_attention" not in lib_ltx.created_configs[-1]["cfg"]
+        assert lib_ltx.decode_records[-1]["options_json"] is None
+
+    # 5) Stale "4-bit and sealed" copy replaced at _load_stock_comfy_vae
+    fake_fp8_spec = types.SimpleNamespace(
+        quant="fp8",
+        h3_spec=types.SimpleNamespace(requires_native=True, is_fp8=True),
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        qfv._load_stock_comfy_vae(p_f2, spec=fake_fp8_spec)
+    assert "4-bit and sealed" not in str(exc_info.value).lower()
+    assert "4-bit and sealed" not in read_logical_source(_PLUGIN_DIR, "qf_fast_vae.py")
+
+    # 6) H3 delegation forwards sparse_attention + T28 (O4-M3) mutation check
+    p_h3 = _write_safetensors(
+        tmp_path / "h3_deleg.safetensors",
+        {"decoder.blocks.0.attn.to_qkv.weight": ("F16", [192, 64])},
+    )
+    seen_h3 = []
+    fake_h3_spec = types.SimpleNamespace(family="h3")
+    with (
+        mock.patch.object(qfv, "detect_fast_vae_checkpoint", return_value=fake_h3_spec),
+        mock.patch.object(qfh3, "load_h3_comfy_vae", side_effect=lambda *a, **kw: seen_h3.append(kw) or "h3_vae"),
+    ):
+        out_h3 = qfv.load_fast_comfy_vae(p_h3, attention_mode="fp16", sparse_attention=True)
+    assert out_h3 == "h3_vae" and seen_h3[-1]["sparse_attention"] == "on"
+
+    # T28 (O4-M3) mutation: dropping sparse_attention=norm_sparse in H3 delegation fails assertion
+    fv_src = (Path(_PLUGIN_DIR) / "qf_internal" / "vae" / "fast_vae_comfy.py").read_text(encoding="utf-8")
+    deleg_target = "            sparse_attention=norm_sparse,\n            backend=backend_mode,"
+    assert fv_src.count(deleg_target) == 1
+    mut_fv = types.ModuleType(f"{_PKG.__name__}.qf_internal.vae._qf_fast_vae_mut_o4_m3")
+    mut_fv.__package__ = f"{_PKG.__name__}.qf_internal.vae"
+    sys.modules[mut_fv.__name__] = mut_fv
+    try:
+        exec(compile(fv_src.replace(deleg_target, "            backend=backend_mode,", 1), "qf_fast_vae_mut_o4_m3.py", "exec"), mut_fv.__dict__)
+    finally:
+        sys.modules.pop(mut_fv.__name__, None)
+    seen_mut = []
+    with (
+        mock.patch.object(mut_fv._fvc, "detect_fast_vae_checkpoint", return_value=fake_h3_spec),
+        mock.patch.object(qfh3, "load_h3_comfy_vae", side_effect=lambda *a, **kw: seen_mut.append(kw) or "h3_vae"),
+    ):
+        mut_fv.load_fast_comfy_vae(p_h3, attention_mode="fp16", sparse_attention=True)
+    assert "sparse_attention" not in seen_mut[-1]
+
+    # T48 (O4-M6) mutation: removing LTX-2.5 sparse_attention guard lets non-"auto" slip past ValueError
+    ltx_guard = 'if spec.family in ("ltx25_video_na", "ltx25_video_conv", "ltx25_audio") and norm_sparse != "auto":'
+    ltx_guard2 = 'if is_ltx and norm_sparse != "auto":'
+    assert fv_src.count(ltx_guard) == 1 and fv_src.count(ltx_guard2) == 1
+    mut_ltx_src = fv_src.replace(ltx_guard, "if False:", 1).replace(ltx_guard2, "if False:", 1)
+    mut_ltx = types.ModuleType(f"{_PKG.__name__}.qf_internal.vae._qf_fast_vae_mut_o4_m6")
+    mut_ltx.__package__ = f"{_PKG.__name__}.qf_internal.vae"
+    sys.modules[mut_ltx.__name__] = mut_ltx
+    try:
+        exec(compile(mut_ltx_src, "qf_fast_vae_mut_o4_m6.py", "exec"), mut_ltx.__dict__)
+    finally:
+        sys.modules.pop(mut_ltx.__name__, None)
+    lib_mut_ltx = _FakeV027VaeLib(version=b"0.0.28", arch_code=89)
+    with (
+        mock.patch.object(qfe, "has_ready_so", return_value=True),
+        mock.patch.object(qfe, "load_lib", return_value=lib_mut_ltx),
+        mock.patch.object(cmm, "load_models_gpu", lambda *a, **k: None),
+    ):
+        # With both guards mutated off, ValueError is NOT raised
+        v_mut_ltx = mut_ltx.load_fast_comfy_vae(p_ltx_na, device=torch.device("cuda:0"), backend="native", sparse_attention="on")
+        assert v_mut_ltx is not None
+    qfh3._drain_vae_cache_for_shutdown()
 
 
 if __name__ == "__main__":

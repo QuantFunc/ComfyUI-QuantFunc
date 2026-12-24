@@ -26,8 +26,12 @@ import weakref
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
+_TESTS_DIR = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+from _source_map import LEGACY_TO_SUBMODULES, read_logical_source  # noqa: E402
 
 import qf_cond_select as qfcs  # noqa: E402
 import qf_cond_select_audio as qfcsa  # noqa: E402
@@ -79,17 +83,30 @@ def _load_plugin_pkg(alias: str = "qfn_audio_cs_test_pkg"):
 
 
 def _exec_mutated_module(src_path: Path, old: str, new: str, *, pkg_name: str, mod_name: str):
-    src = src_path.read_text(encoding="utf-8")
-    if old not in src:
-        raise AssertionError(f"Mutation anchor not found in {src_path.name}: {old!r}")
+    rel_name = src_path.name
+    candidates = [src_path] + [ROOT / sub for sub in LEGACY_TO_SUBMODULES.get(rel_name, ())]
+    chosen = None
+    src = ""
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        txt = cand.read_text(encoding="utf-8")
+        if old in txt:
+            chosen = cand
+            src = txt
+            break
+    if chosen is None:
+        raise AssertionError(f"Mutation anchor not found in {rel_name}: {old!r}")
     mutated = src.replace(old, new, 1)
     assert mutated != src
+    rel_parts = chosen.relative_to(ROOT).with_suffix("").parts
+    eff_pkg = ".".join(rel_parts[:-1]) if len(rel_parts) > 1 else pkg_name
     mod = types.ModuleType(mod_name)
-    mod.__file__ = str(src_path)
-    mod.__package__ = pkg_name
+    mod.__file__ = str(chosen)
+    mod.__package__ = eff_pkg
     sys.modules[mod_name] = mod
     try:
-        exec(compile(mutated, str(src_path), "exec"), mod.__dict__)
+        exec(compile(mutated, str(chosen), "exec"), mod.__dict__)
     finally:
         sys.modules.pop(mod_name, None)
     return mod
@@ -183,6 +200,15 @@ class _FakeLazyEngine:
         was = self.current_session is not None
         self.current_session = None
         return (was, True)
+
+    def retain_reference_audio(self, ref):
+        self._retained_ref_audio = ref
+
+    def reference_audio_pending(self):
+        return False
+
+    def reference_audio_copy_completed(self):
+        return None
 
 
 class _DummyPatcher:
@@ -305,7 +331,7 @@ class CondSelectAudioTests(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_cleanroom_audio_module_ast_and_zero_external_deps(self):
-        src = (ROOT / "qf_cond_select_audio.py").read_text(encoding="utf-8")
+        src = read_logical_source(ROOT, "qf_cond_select_audio.py")
         low = src.lower()
         for banned in ("subprocess", "ffmpeg", "torchaudio", "librosa", "latent_fallback"):
             self.assertNotIn(banned, low, f"forbidden token {banned!r} in qf_cond_select_audio.py")
@@ -721,17 +747,16 @@ class CondSelectAudioTests(unittest.TestCase):
                 )
 
         # End-to-end QFH3Model._begin on 0.0.27 (dual visual+audio video_audio) and 0.0.26 (auto_bind skip vs explicit fail-closed)
-        x_v = torch.zeros((1, 24, 2, 4, 4), dtype=torch.bfloat16)
+        x_v = torch.zeros((1, 24, 2, 16, 16), dtype=torch.bfloat16)
         x_a = torch.zeros((1, 32, 2, 64), dtype=torch.bfloat16)
         vemb = torch.zeros((1, 8, 16), dtype=torch.bfloat16)
-        ref_v = torch.randn((1, 24, 2, 4, 4))
+        ref_v = torch.randn((1, 24, 2, 16, 16))
         ref_a = torch.randn((1, 32, 2, 64))
         # Non-contiguous audio latent to verify audio_orig_latents captured BEFORE .contiguous()
         ref_a_nc = ref_a.permute(0, 1, 3, 2).contiguous().permute(0, 1, 3, 2)
         self.assertFalse(ref_a_nc.is_contiguous())
-        # Use a low-salience static visual clip (not pure white noise) so visual selection genuinely drops tokens
-        # even when audio selection is skipped on engine < 0.0.27.
-        self.qfcs.register_latent_provenance(ref_v, torch.full((5, 64, 64, 3), 0.5, dtype=torch.float32))
+        # Use a low-salience static visual clip above small-ref exemption (128 tokens > 64)
+        self.qfcs.register_latent_provenance(ref_v, torch.full((5, 256, 256, 3), 0.5, dtype=torch.float32))
         self.qfcsa.register_audio_latent_provenance(ref_a_nc, wf, 32000)
 
         # 0.0.27 auto_bind=True populates BOTH keep_mask_b64 AND audio_keep_mask_b64 on video_audio
@@ -961,11 +986,11 @@ class CondSelectAudioTests(unittest.TestCase):
 
         mut_m6b = _exec_mutated_module(
             ROOT / "qf_engine.py",
-            '                if scope == "ref_audio_only":\n'
-            '                    assert_engine_supports_audio_cond_select(self.lib, f"LoRA scope={scope!r}")\n'
-            '                    item["scope"] = scope\n'
-            '                elif eng_ver is None or eng_ver < _MIN_ENGINE_VERSION_COND_SELECT:',
-            "                if eng_ver is None or eng_ver < _MIN_ENGINE_VERSION_COND_SELECT:",
+            '                    if scope == "ref_audio_only":\n'
+            '                        _vp.assert_engine_supports_audio_cond_select(self.lib, f"LoRA scope={scope!r}")\n'
+            '                        item["scope"] = scope\n'
+            '                    elif eng_ver is None or eng_ver < _cs._MIN_ENGINE_VERSION_COND_SELECT:',
+            "                    if eng_ver is None or eng_ver < _cs._MIN_ENGINE_VERSION_COND_SELECT:",
             pkg_name=self.pkg.__name__,
             mod_name=f"{self.pkg.__name__}._mut_qfe_m6b",
         )
@@ -977,7 +1002,7 @@ class CondSelectAudioTests(unittest.TestCase):
         # M7: audio 3D encode mistakenly writing into visual _PROVENANCE_REGISTRY pollutes visual provenance
         mut_m7 = _exec_mutated_module(
             ROOT / "qf_cond_select.py",
-            "                    _audio_mod().register_audio_latent_provenance(out, waveform_cl, audio_sr)",
+            "                    _cfg._audio_mod().register_audio_latent_provenance(out, waveform_cl, audio_sr)",
             "                    _PROVENANCE_REGISTRY.bind_payload(out, _ProvenancePayload(torch.zeros((1, 1, 1, 1), dtype=torch.uint8), 1))",
             pkg_name=self.pkg.__name__,
             mod_name=f"{self.pkg.__name__}._mut_qfcs_m7",
@@ -994,7 +1019,8 @@ class CondSelectAudioTests(unittest.TestCase):
 
         # M10: setting R_a[0] = +inf and multiplying by (~silent).float() triggers 0.0 * inf = NaN on silent frame 0
         wf_lead_sil = _make_speech_like_stereo(sample_rate=32000, duration_sec=2.0, channels=2, leading_silence_frac=0.3)
-        src_m10 = (ROOT / "qf_cond_select_audio.py").read_text(encoding="utf-8")
+        audio_owner = ROOT / "qf_internal" / "cond_select" / "audio.py"
+        src_m10 = audio_owner.read_text(encoding="utf-8")
         old_m10_a = "            r_a = torch.zeros((ta,), dtype=torch.float32)"
         old_m10_b = "score = torch.where(~silent, raw_score, zero_f)"
         self.assertIn(old_m10_a, src_m10)
@@ -1010,8 +1036,8 @@ class CondSelectAudioTests(unittest.TestCase):
         )
         m10_name = "_mut_audio_m10"
         m10_mod = types.ModuleType(m10_name)
-        m10_mod.__file__ = str(ROOT / "qf_cond_select_audio.py")
-        m10_mod.__package__ = ""
+        m10_mod.__file__ = str(audio_owner)
+        m10_mod.__package__ = "qf_internal.cond_select"
         sys.modules[m10_name] = m10_mod
         try:
             exec(compile(src_m10, m10_mod.__file__, "exec"), m10_mod.__dict__)
@@ -1080,7 +1106,7 @@ class CondSelectAudioTests(unittest.TestCase):
         self.assertGreaterEqual(int(m_192k.sum().item()), 49)
 
         # 5) Pure stdlib top-level import invariant preserved in qf_cond_select_audio.py
-        tree = ast.parse((ROOT / "qf_cond_select_audio.py").read_text(encoding="utf-8"))
+        tree = ast.parse(read_logical_source(ROOT, "qf_cond_select_audio.py"))
         top_imports = set()
         for node in tree.body:
             if isinstance(node, ast.Import):
@@ -1130,6 +1156,412 @@ class CondSelectAudioTests(unittest.TestCase):
         self.assertIn("audio_keep_mask_b64", av_conds_exp[0])
         self.assertIsNotNone(sched_exp)
         self.assertTrue(qfe.options_use_audio_cond_select({"av_conds": av_conds_exp}))
+
+    def _compile_mutated(self, path: Path, target: str, replacement: str, mod_name: str):
+        import types as _types  # noqa: PLC0415
+
+        rel_name = path.name
+        candidates = [path] + [ROOT / sub for sub in LEGACY_TO_SUBMODULES.get(rel_name, ())]
+        chosen = None
+        src = ""
+        for cand in candidates:
+            if not cand.is_file():
+                continue
+            txt = cand.read_text(encoding="utf-8")
+            if target in txt:
+                chosen = cand
+                src = txt
+                break
+        self.assertIsNotNone(chosen, f"expected unique target in {rel_name}: {target!r}")
+        self.assertEqual(src.count(target), 1, f"expected unique target in {chosen.name}: {target!r}")
+        mut_src = src.replace(target, replacement, 1)
+        rel_parts = chosen.relative_to(ROOT).with_suffix("").parts
+        eff_pkg = ".".join(rel_parts[:-1]) if len(rel_parts) > 1 else self.pkg.__name__
+        full_name = f"{eff_pkg}.{mod_name}" if eff_pkg else mod_name
+        mut_mod = _types.ModuleType(full_name)
+        mut_mod.__package__ = eff_pkg
+        mut_mod.__file__ = str(chosen)
+        sys.modules[full_name] = mut_mod
+        try:
+            exec(compile(mut_src, str(chosen), "exec"), mut_mod.__dict__)  # noqa: S102
+        finally:
+            sys.modules.pop(full_name, None)
+        return mut_mod
+
+    def test_ltx25_extra_1d_channel_16_gate_and_sr_fallback(self):
+        """C5 + M-C2(a): extra_1d_channel==16 + (1,8,R,16) (R=25 & R=2) + 16000 Hz fallback vs extra_1d_channel==8 skip."""
+        wf = _make_speech_like_stereo(sample_rate=16000, duration_sec=2.0)
+        wf_3d = wf.t().unsqueeze(0)
+
+        class _FakeLtxAudioVAE:
+            latent_dim = 2
+            extra_1d_channel = 16
+            audio_sample_rate = 16000
+
+        class _FakeLtxAudioVAENoSR:
+            latent_dim = 2
+            extra_1d_channel = 16
+
+        class _FakeLtxAudioVAEFirstStageSR:
+            latent_dim = 2
+            extra_1d_channel = 16
+            first_stage_model = types.SimpleNamespace(sample_rate=24000)
+
+        for r_frames in (25, 2):
+            for vae_cls, exp_sr in (
+                (_FakeLtxAudioVAE, 16000),
+                (_FakeLtxAudioVAEFirstStageSR, 24000),
+                (_FakeLtxAudioVAENoSR, 16000),
+            ):
+                with self.subTest(R=r_frames, vae=vae_cls.__name__):
+                    self.qfcsa._clear_audio_latent_provenance()
+                    lat = torch.randn((1, 8, r_frames, 16), dtype=torch.float32)
+                    self.qfcs._record_vae_encode_provenance(vae_cls(), wf_3d, lat, tiled=False)
+                    fp = self.qfcsa.compute_ltx_audio_fingerprint(lat)
+                    self.assertIsNotNone(fp)
+                    got = self.qfcsa.lookup_audio_latent_provenance(lat, content_fp=fp)
+                    self.assertIsNotNone(got)
+                    self.assertEqual(got[1], exp_sr)
+                    self.assertEqual(self.qfcsa._audio_provenance_registry_stats()["fp_entries"], 1)
+
+        # Negative: extra_1d_channel==8 OR extra_1d_channel==16 with wrong shape strictly skipped
+        for bad_vae, bad_shape in (
+            (_FakeExtra1DAudioVAE(), (1, 8, 25, 16)),
+            (_FakeLtxAudioVAE(), (1, 8, 25, 8)),
+            (_FakeLtxAudioVAE(), (1, 4, 25, 16)),
+            (_FakeLtxAudioVAE(), (1, 25, 128)),
+        ):
+            with self.subTest(bad_shape=bad_shape, extra_ch=bad_vae.extra_1d_channel):
+                self.qfcsa._clear_audio_latent_provenance()
+                lat_bad = torch.randn(bad_shape, dtype=torch.float32)
+                self.qfcs._record_vae_encode_provenance(bad_vae, wf_3d, lat_bad, tiled=False)
+                self.assertIsNone(self.qfcsa.lookup_audio_latent_provenance(lat_bad))
+                self.assertEqual(self.qfcsa._audio_provenance_registry_stats()["fp_entries"], 0)
+
+        # M-C2(a) mutation: reverting extra_1d_channel guard back to unconditional skip breaks LTX provenance
+        m_c2a = self._compile_mutated(
+            ROOT / "qf_cond_select.py",
+            '        extra_1d = getattr(vae, "extra_1d_channel", None)\n'
+            '        is_ltx25_audio_out = (\n'
+            '            extra_1d == _cfg._LTX25_AUDIO_EXTRA_1D_CH\n'
+            '            and int(pixel_samples.ndim) == 3\n'
+            '            and int(pixel_samples.shape[0]) == 1\n'
+            '            and int(out.ndim) == 4\n'
+            '            and int(out.shape[0]) == 1\n'
+            '            and int(out.shape[1]) == _cfg._LTX25_AUDIO_LATENT_CH\n'
+            '            and int(out.shape[2]) >= 1\n'
+            '            and int(out.shape[3]) == _cfg._LTX25_AUDIO_LATENT_MEL\n'
+            '        )\n'
+            '        if extra_1d is not None and not is_ltx25_audio_out:\n'
+            '            return',
+            '        if getattr(vae, "extra_1d_channel", None) is not None:\n            return',
+            "qf_cond_select_mut_mc2a",
+        )
+        self.qfcsa._clear_audio_latent_provenance()
+        lat_m = torch.randn((1, 8, 25, 16), dtype=torch.float32)
+        m_c2a._record_vae_encode_provenance(_FakeLtxAudioVAE(), wf_3d, lat_m, tiled=False)
+        self.assertIsNone(self.qfcsa.lookup_audio_latent_provenance(lat_m, content_fp=self.qfcsa.compute_ltx_audio_fingerprint(lat_m)))
+
+    def test_ltx25_ref_audio_provenance_survives_reshape_and_gc(self):
+        """C6: [1,8,25,16] provenance survives permute/reshape([1,25,128])+BF16+GC and wires through QFLTXAVModel._begin."""
+        import gc  # noqa: PLC0415
+        import json  # noqa: PLC0415
+        import comfy.supported_models  # noqa: PLC0415
+
+        self.assertIn("fp_keys", self.qfcsa._AudioProvenancePayload.__slots__)
+        wf = _make_speech_like_stereo(sample_rate=16000, duration_sec=4.0, leading_silence_frac=0.35, trailing_silence_frac=0.35)
+        lat_4d = torch.randn((1, 8, 50, 16), dtype=torch.float32)
+        fp_4d = self.qfcsa.compute_ltx_audio_fingerprint(lat_4d)
+        self.assertIsNotNone(fp_4d)
+        self.assertTrue(self.qfcsa.register_audio_latent_provenance(lat_4d, wf, 16000, content_fp=fp_4d))
+
+        # Mirror LTXVReferenceAudio: permute(0,2,1,3).reshape(1,R,128) + BF16 + GC original 4D tensor
+        ref_tokens = lat_4d.permute(0, 2, 1, 3).reshape(1, 50, 128).to(torch.bfloat16).contiguous()
+        del lat_4d
+        gc.collect()
+        fp_3d = self.qfcsa.compute_ltx_audio_fingerprint(ref_tokens)
+        self.assertEqual(fp_3d, fp_4d)
+        hit = self.qfcsa.lookup_audio_latent_provenance(ref_tokens, content_fp=fp_3d)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit[1], 16000)
+
+        # End-to-end QFLTXAVModel._begin with refs_speedup=True emits av_conds[0]["audio_keep_mask_b64"] + schedule
+        lib = _RecordingLib(version=b"0.0.30")
+        eng = _FakeLazyEngine(lib)
+        cfg = self.qfmp.ensure_model_config_attrs(
+            comfy.supported_models.LTXV({"image_model": "ltxv", "disable_unet_model_creation": True})
+        )
+        m = self.pkg.qf_ltx_modelpatcher.QFLTXAVModel(cfg, eng, device=torch.device("cpu"))
+        m.set_attn_backend("fp16")
+        m.set_video_enhance(False)
+        m.set_refs_speedup(True)
+        m._num_steps = 8
+        m._stage_last_sigma = 0.0
+        m._num_frames = 17
+        m._fps = 24.0
+        m._ctx_unprocessed = True
+        m._audio_rows = 40
+        m._audio_pack = 128
+        m._audio_reference = (ref_tokens, tuple(ref_tokens.shape), ref_tokens.dtype, ref_tokens.clone(), ref_tokens.clone())
+        m._begin(torch.randn((1, 128, 3, 4, 4), dtype=torch.bfloat16), torch.randn((1, 8, 64), dtype=torch.bfloat16))
+        self.assertGreaterEqual(len(lib.begin_opts), 1)
+        opts = lib.begin_opts[-1]
+        self.assertIn("av_conds", opts)
+        self.assertIn("audio_keep_mask_b64", opts["av_conds"][0])
+        self.assertEqual(opts.get("cond_select_schedule"), {"mode": "prefix_sparse_tail_full", "dense_tail_steps": 2})
+
+    def test_ltx25_hardened_fingerprint_and_registry_accounting(self):
+        """C8 + M-C2(b): hardened BF16 fingerprint, LRU cap 16, zero double-count, clear(), video content_fp, mutations."""
+        import gc  # noqa: PLC0415
+
+        self.assertIn("fp_keys", self.qfcs._ProvenancePayload.__slots__)
+        self.assertIn("fp_keys", self.qfcsa._AudioProvenancePayload.__slots__)
+
+        # (a) Reject all-zero, NaN, Inf, int32([0,1]), bool, complex, zero-variance constant, meta, sparse, >cap
+        bad_aud = [
+            torch.zeros((1, 8, 4, 16), dtype=torch.float32),
+            torch.full((1, 8, 4, 16), float("nan"), dtype=torch.float32),
+            torch.full((1, 8, 4, 16), float("inf"), dtype=torch.float32),
+            torch.tensor([[[[0, 1] * 8] * 4] * 8], dtype=torch.int32),
+            torch.ones((1, 8, 4, 16), dtype=torch.bool),
+            torch.randn((1, 8, 4, 16), dtype=torch.complex64),
+            torch.full((1, 8, 4, 16), 0.5, dtype=torch.float32),
+            torch.empty((1, 8, 4, 16), dtype=torch.float32, device="meta"),
+            torch.zeros((1, 8, 4, 16), dtype=torch.float32).to_sparse(),
+        ]
+        for idx, t in enumerate(bad_aud):
+            with self.subTest(bad_aud_idx=idx, dtype=str(t.dtype)):
+                self.assertIsNone(self.qfcsa.compute_ltx_audio_fingerprint(t))
+
+        bad_vid = [
+            torch.zeros((1, 128, 1, 2, 2), dtype=torch.float32),
+            torch.full((1, 128, 1, 2, 2), float("nan"), dtype=torch.float32),
+            torch.full((1, 128, 1, 2, 2), float("-inf"), dtype=torch.float32),
+            torch.tensor([[[[[0, 1], [1, 0]]]] * 128], dtype=torch.int32),
+            torch.ones((1, 128, 1, 2, 2), dtype=torch.bool),
+            torch.randn((1, 128, 1, 2, 2), dtype=torch.complex64),
+            torch.full((1, 128, 1, 2, 2), 0.25, dtype=torch.float32),
+            torch.empty((1, 128, 1, 2, 2), dtype=torch.float32, device="meta"),
+            torch.zeros((1, 128, 1, 2, 2), dtype=torch.float32).to_sparse(),
+        ]
+        for idx, t in enumerate(bad_vid):
+            with self.subTest(bad_vid_idx=idx, dtype=str(t.dtype)):
+                self.assertIsNone(self.qfcs.compute_video_prefix_fingerprint(t))
+
+        # Exceeding numel cap returns None
+        with mock.patch.object(self.qfcsa, "_FP_MAX_NUMEL", 64):
+            self.assertIsNone(self.qfcsa.compute_ltx_audio_fingerprint(torch.randn((1, 8, 1, 16))))
+        with mock.patch.object(self.qfcs, "_FP_MAX_NUMEL", 64):
+            self.assertIsNone(self.qfcs.compute_video_prefix_fingerprint(torch.randn((1, 128, 1, 1, 2))))
+
+        # (b) numel < 256 supported
+        small_aud = torch.randn((1, 8, 1, 16), dtype=torch.float32)  # 128 elems
+        self.assertIsNotNone(self.qfcsa.compute_ltx_audio_fingerprint(small_aud))
+        small_vid = torch.randn((1, 128, 1, 1, 1), dtype=torch.float32)  # 128 elems
+        self.assertIsNotNone(self.qfcs.compute_video_prefix_fingerprint(small_vid))
+
+        # (c) Difference at an arbitrary interior non-sampled index produces different digests
+        a1 = torch.randn((1, 8, 10, 16), dtype=torch.float32)
+        a2 = a1.clone()
+        a2[0, 3, 7, 11] += 1.0
+        self.assertNotEqual(
+            self.qfcsa.compute_ltx_audio_fingerprint(a1),
+            self.qfcsa.compute_ltx_audio_fingerprint(a2),
+        )
+        v1 = torch.randn((1, 128, 2, 4, 4), dtype=torch.float32)
+        v2 = v1.clone()
+        v2[0, 5, 1, 2, 3] += 1.0
+        self.assertNotEqual(
+            self.qfcs.compute_video_prefix_fingerprint(v1),
+            self.qfcs.compute_video_prefix_fingerprint(v2),
+        )
+
+        # (d) -0.0 and +0.0 produce identical digests
+        z_pos = torch.randn((1, 8, 4, 16), dtype=torch.float32)
+        z_pos[0, 0, 0, 0] = 0.0
+        z_neg = z_pos.clone()
+        z_neg[0, 0, 0, 0] = -0.0
+        self.assertEqual(
+            self.qfcsa.compute_ltx_audio_fingerprint(z_pos),
+            self.qfcsa.compute_ltx_audio_fingerprint(z_neg),
+        )
+        vz_pos = torch.randn((1, 128, 1, 4, 4), dtype=torch.float32)
+        vz_pos[0, 0, 0, 0, 0] = 0.0
+        vz_neg = vz_pos.clone()
+        vz_neg[0, 0, 0, 0, 0] = -0.0
+        self.assertEqual(
+            self.qfcs.compute_video_prefix_fingerprint(vz_pos),
+            self.qfcs.compute_video_prefix_fingerprint(vz_neg),
+        )
+
+        # (e)(f)(g) LRU cap 16, zero double-count, clear() empties _fp_entries & payload.fp_keys, independent video content_fp
+        self.qfcs._clear_latent_provenance()
+        px = torch.rand((1, 32, 32, 3), dtype=torch.float32)
+        v_lat = torch.randn((1, 128, 2, 4, 4), dtype=torch.float32)
+        v_fp = self.qfcs.compute_video_prefix_fingerprint(v_lat)
+        self.assertTrue(self.qfcs.register_latent_provenance(v_lat, px, content_fp=v_fp))
+        st_both = self.qfcs._provenance_registry_stats()
+        payload_ref = self.qfcs._PROVENANCE_REGISTRY._entries[id(v_lat)].payload
+        self.assertEqual(st_both["entries"], 1)
+        self.assertEqual(st_both["fp_entries"], 1)
+        self.assertEqual(st_both["total_bytes"], payload_ref.nbytes)
+        self.assertIn(v_fp, payload_ref.fp_keys)
+
+        # Surviving GC via content_fp
+        v_copy = v_lat.clone()
+        del v_lat
+        gc.collect()
+        self.assertIsNotNone(self.qfcs.lookup_latent_provenance(v_copy, content_fp=v_fp))
+
+        # clear() empties both _fp_entries and payload.fp_keys
+        self.qfcs._PROVENANCE_REGISTRY.clear()
+        self.assertEqual(self.qfcs._provenance_registry_stats()["fp_entries"], 0)
+        self.assertEqual(self.qfcs._provenance_registry_stats()["total_bytes"], 0)
+        self.assertEqual(len(payload_ref.fp_keys), 0)
+
+        # LRU cap 16 on _fp_entries
+        wf_small = _make_speech_like_stereo(sample_rate=16000, duration_sec=0.25)
+        keep_refs = []
+        for i in range(20):
+            t = torch.randn((1, 8, 2, 16), dtype=torch.float32) + float(i) * 0.1
+            fp = self.qfcsa.compute_ltx_audio_fingerprint(t)
+            self.assertTrue(self.qfcsa.register_audio_latent_provenance(t, wf_small, 16000, content_fp=fp))
+            keep_refs.append(t)
+        self.assertLessEqual(self.qfcsa._audio_provenance_registry_stats()["fp_entries"], 16)
+        keep_refs.clear()
+        self.qfcsa._clear_audio_latent_provenance()
+
+        # (h) Non-LTX (content_fp=None) GC leaves entries==0, total_bytes==0
+        self.qfcs._clear_latent_provenance()
+        tmp_t = torch.randn((1, 24, 1, 4, 4), dtype=torch.float32)
+        self.assertTrue(self.qfcs.register_latent_provenance(tmp_t, px))
+        del tmp_t
+        gc.collect()
+        self.assertEqual(self.qfcs._provenance_registry_stats()["entries"], 0)
+        self.assertEqual(self.qfcs._provenance_registry_stats()["total_bytes"], 0)
+
+        # M-C2(b) mutations: dropping constant check or -0.0 zeroing breaks assertions
+        m_const = self._compile_mutated(
+            ROOT / "qf_cond_select_audio.py",
+            "        if bool((flat.min() == flat.max()).item()):\n            return None",
+            "        if False:\n            return None",
+            "qf_cond_select_audio_mut_const",
+        )
+        self.assertIsNotNone(m_const.compute_ltx_audio_fingerprint(torch.full((1, 8, 4, 16), 0.5)))
+
+        m_neg0 = self._compile_mutated(
+            ROOT / "qf_cond_select_audio.py",
+            "        norm = torch.where(flat == 0, torch.zeros_like(flat), flat).contiguous()",
+            "        norm = flat.contiguous()",
+            "qf_cond_select_audio_mut_neg0",
+        )
+        self.assertNotEqual(
+            m_neg0.compute_ltx_audio_fingerprint(z_pos),
+            m_neg0.compute_ltx_audio_fingerprint(z_neg),
+        )
+
+    def test_ltx25_v030_engine_version_gate(self):
+        """C9 + M-C3: Engine 0.0.29/0.0.28/unparseable auto_bind 0-op vs explicit & _open_native_session RuntimeError('0.0.30')."""
+        att_auto = self.qfcs.build_loader_default_attachment(is_video_model=True, num_steps=8, last_sigma=0.0)
+        wf = _make_speech_like_stereo(sample_rate=16000, duration_sec=2.0)
+        att_exp = self.qfcs.CondSelectAttachment(
+            config=att_auto.config,
+            reference_audio={"waveform": wf.unsqueeze(0), "sample_rate": 16000},
+            auto_bind=False,
+        )
+
+        # 1) apply_ltx25_cond_select with engine_supports_v030=False
+        opts_auto = {"av_conds": [{"kind": "audio", "audio_latent_dims": [1, 40, 128]}]}
+        self.qfcs.apply_ltx25_cond_select(opts_auto, attachment=att_auto, engine_supports_v030=False)
+        self.assertNotIn("audio_keep_mask_b64", opts_auto["av_conds"][0])
+        self.assertNotIn("cond_select_schedule", opts_auto)
+
+        opts_exp = {"av_conds": [{"kind": "audio", "audio_latent_dims": [1, 40, 128]}]}
+        with self.assertRaisesRegex(RuntimeError, "0.0.30"):
+            self.qfcs.apply_ltx25_cond_select(opts_exp, attachment=att_exp, engine_supports_v030=False)
+
+        # 2) _open_native_session("LTX"|"LTX-AV", ...) refuses Engine 0.0.29 / 0.0.28 / bad version
+        for bad_ver in (b"0.0.29", b"0.0.28", b"bad"):
+            for arch_name in ("LTX", "LTX-AV"):
+                for payload in (
+                    {"step_ref_keep_masks": [{"orig_tokens": 4, "keep_mask_b64": "AQ=="}]},
+                    {"av_conds": [{"kind": "audio", "audio_keep_mask_b64": "AQ=="}]},
+                    {"cond_select_schedule": {"mode": "prefix_sparse_tail_full", "dense_tail_steps": 1}},
+                ):
+                    with self.subTest(ver=bad_ver, arch=arch_name, keys=tuple(payload.keys())):
+                        lib_old = _RecordingLib(version=bad_ver)
+                        mm = self.qfmp.QFSessionModelMixin()
+                        mm._SUPPORTS_COND_SELECT = True
+                        mm._init_session_state(_FakeLazyEngine(lib_old))
+                        mm._num_steps = 4
+                        with self.assertRaisesRegex(RuntimeError, "0.0.30"):
+                            mm._open_native_session(arch_name, (1, 128, 3, 4, 4), 1, 64, 64, dict(payload))
+
+        # 3) M-C3 mutation: dropping LTX v0.0.30 assertion in qf_modelpatcher.py lets 0.0.29 slip through
+        m_mp = self._compile_mutated(
+            ROOT / "qf_modelpatcher.py",
+            '        if tag in ("LTX", "LTX-AV") and (has_audio_cs or has_cond_cs):\n'
+            '            assert_v030 = getattr(qfe, "assert_engine_supports_v030", None)\n'
+            '            if callable(assert_v030):\n'
+            '                assert_v030(lib, "LTX-2.5 condition selection")',
+            '        if False and tag in ("LTX", "LTX-AV") and (has_audio_cs or has_cond_cs):\n'
+            '            assert_v030 = getattr(qfe, "assert_engine_supports_v030", None)\n'
+            '            if callable(assert_v030):\n'
+            '                assert_v030(lib, "LTX-2.5 condition selection")',
+            "qf_modelpatcher_mut_mc3",
+        )
+        lib_29 = _RecordingLib(version=b"0.0.29")
+        mm_mut = m_mp.QFSessionModelMixin()
+        mm_mut._SUPPORTS_COND_SELECT = True
+        mm_mut._SUPPORTS_AUDIO_COND_SELECT = True
+        mm_mut._init_session_state(_FakeLazyEngine(lib_29))
+        mm_mut._num_steps = 4
+        mm_mut._open_native_session(
+            "LTX-AV", (1, 128, 3, 4, 4), 1, 64, 64,
+            {"av_conds": [{"kind": "audio", "audio_keep_mask_b64": "AQ=="}]},
+        )
+        self.assertEqual(len(lib_29.begin_opts), 1)
+
+    def test_shared_audio_helper_h3_and_ltx25_parity(self):
+        """C11: shared _apply_audio_cond_select_entries handles H3 4D adims[3] & LTX 3D/4D and rolls back low-ROI drop."""
+        wf = _make_speech_like_stereo(sample_rate=16000, duration_sec=3.0, leading_silence_frac=0.35, trailing_silence_frac=0.35)
+        att_auto = self.qfcs.build_loader_default_attachment(is_video_model=True, num_steps=8, last_sigma=0.0)
+
+        # Positive parity: H3 [1,32,2,40] vs LTX [1,40,128] & [1,8,40,16] all produce identical frame-count keep masks
+        lat_h3 = torch.randn((1, 32, 2, 40), dtype=torch.float32)
+        self.qfcsa.register_audio_latent_provenance(lat_h3, wf, 16000)
+        conds_h3 = [{"kind": "audio", "audio_latent_dims": [1, 32, 2, 40]}]
+        _, sched_h3 = self.qfcs.build_av_cond_select_plan(
+            att_auto, conds_h3, patch_hw=(2, 2), audio_orig_latents=[lat_h3], engine_supports_audio=True
+        )
+        self.assertIn("audio_keep_mask_b64", conds_h3[0])
+        self.assertIsNotNone(sched_h3)
+
+        for ltx_shape, ltx_dims in (((1, 8, 40, 16), [1, 40, 128]), ((1, 8, 40, 16), [1, 8, 40, 16])):
+            lat_ltx = torch.randn(ltx_shape, dtype=torch.float32)
+            fp = self.qfcsa.compute_ltx_audio_fingerprint(lat_ltx)
+            self.qfcsa.register_audio_latent_provenance(lat_ltx, wf, 16000, content_fp=fp)
+            opts_ltx = {"av_conds": [{"kind": "audio", "audio_latent_dims": ltx_dims}]}
+            self.qfcs.apply_ltx25_cond_select(
+                opts_ltx, attachment=att_auto, ref_audio_tokens=lat_ltx, engine_supports_v030=True
+            )
+            self.assertEqual(opts_ltx["av_conds"][0]["audio_keep_mask_b64"], conds_h3[0]["audio_keep_mask_b64"])
+            self.assertEqual(opts_ltx.get("cond_select_schedule"), sched_h3)
+
+        # Low-ROI rollback (< _AUTO_BIND_MIN_DROP_FRAC): rolls back both audio_keep_mask_b64 and cond_select_schedule
+        low_mask = torch.ones((40,), dtype=torch.bool)
+        low_mask[0] = False  # 1/40 = 2.5% < 10%
+        lat_low = torch.randn((1, 8, 40, 16), dtype=torch.float32)
+        self.qfcsa.register_audio_latent_provenance(
+            lat_low, wf, 16000, content_fp=self.qfcsa.compute_ltx_audio_fingerprint(lat_low)
+        )
+        opts_low = {"av_conds": [{"kind": "audio", "audio_latent_dims": [1, 40, 128]}]}
+        with mock.patch.object(self.qfcsa, "compute_audio_entry_mask", return_value=low_mask):
+            self.qfcs.apply_ltx25_cond_select(
+                opts_low, attachment=att_auto, ref_audio_tokens=lat_low, engine_supports_v030=True
+            )
+        self.assertNotIn("audio_keep_mask_b64", opts_low["av_conds"][0])
+        self.assertNotIn("cond_select_schedule", opts_low)
 
 
 if __name__ == "__main__":

@@ -32,9 +32,15 @@ from pathlib import Path
 import re
 import struct
 import subprocess
+import sys
 import tempfile
 import tokenize
 import unittest
+
+_TESTS_DIR = Path(__file__).resolve().parent
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+from _source_map import LEGACY_TO_SUBMODULES, read_logical_source  # noqa: E402
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 _SELF_REL = "tests/public_opsec_ip_hygiene_test.py"
@@ -554,6 +560,7 @@ UI_SOURCE_FILES = (
     "qf_video_resolution.py",
     "qf_h3_conditioning.py",
     "qf_ideogram46_modelpatcher.py",
+    "qf_unload.py",
 )
 DEFAULT_RAISE_EXC_NAMES = frozenset({
     "ValueError",
@@ -972,15 +979,25 @@ def check_tier2(
 def check_auth_opsec(root: Path) -> list[str]:
     """Verify user-visible Python auth texts, docstrings, web JS, public docs, and region refine omit banned internals."""
     errs: list[str] = []
+    has_internal = (root / "qf_internal").is_dir()
     for rel in (*AUTH_WEB_JS_FILES, "qf_api_key.py", "qf_region_refine.py", *_pub_doc_paths(root)):
         p = root / rel
         if not p.is_file():
             continue
-        txt = p.read_text(encoding="utf-8")
+        txt = (
+            read_logical_source(root, rel)
+            if has_internal and rel in LEGACY_TO_SUBMODULES
+            else p.read_text(encoding="utf-8")
+        )
         if AUTH_OPSEC_RE.search(txt):
             errs.append(f"AuthOpSec:{rel}")
-    eng_p = root / "qf_engine.py"
-    if eng_p.is_file():
+    eng_paths = [root / "qf_engine.py"]
+    if has_internal:
+        eng_paths.extend(root / sub for sub in LEGACY_TO_SUBMODULES.get("qf_engine.py", ()))
+    seen_eng_errs: set[str] = set()
+    for eng_p in eng_paths:
+        if not eng_p.is_file():
+            continue
         eng_tree = ast.parse(eng_p.read_text(encoding="utf-8"))
         for node in eng_tree.body:
             if isinstance(node, ast.FunctionDef) and node.name in (
@@ -991,12 +1008,13 @@ def check_auth_opsec(root: Path) -> list[str]:
             ):
                 doc = ast.get_docstring(node) or ""
                 if AUTH_OPSEC_RE.search(doc):
-                    errs.append(f"AuthOpSec:qf_engine.py:{node.name}.__doc__")
+                    seen_eng_errs.add(f"AuthOpSec:qf_engine.py:{node.name}.__doc__")
                 if node.name == "_format_license_auth_error":
                     for s_expr in _extract_string_exprs(node):
                         if AUTH_OPSEC_RE.search(s_expr):
-                            errs.append("AuthOpSec:qf_engine.py:_format_license_auth_error")
+                            seen_eng_errs.add("AuthOpSec:qf_engine.py:_format_license_auth_error")
                             break
+    errs.extend(sorted(seen_eng_errs))
     return errs
 
 

@@ -150,6 +150,8 @@ def main():
         ("krea2-turbo-int4", "*krea_2*a8w4*", "krea_2_turbo_a8w4.safetensors"),
         ("krea2-turbo-int4", "*krea_2*nvfp4*", "krea_2_turbo_nvfp4.safetensors"),
         # ltx2-2.5-22b (10)
+        ("ltx2-2.5-22b", "*ltx*2.5*quantfunc*nvfp4*",
+         "ltx-2.5-22b-distilled-quantfunc-nvfp4.safetensors"),
         ("ltx2-2.5-22b", "*ltx*2.5*distilled*transformer*convrot*",
          "ltx-2.5-22b-distilled-transformer-int8-convrot.safetensors"),
         ("ltx2-2.5-22b", "*ltx*2.5*distilled*transformer*mixed*",
@@ -213,6 +215,7 @@ def main():
         ("qwen-image-2.1-int4", "*qwen-image-21*mixed*", "qwen-image-21-mixed.safetensors"),
         ("qwen-image-2.1-int4", "*qwen-image-21*nvfp4*", "qwen-image-21-nvfp4.safetensors"),
         # minimax-h3-image (12)
+        ("minimax-h3-image", "*minimax*h3*image*quantfunc*", "minimax_h3_image_6step_quantfunc_int4.safetensors"),
         ("minimax-h3-image", "*minimax*h3*image*convrot*", "minimax_h3_image_pruned_int8_convrot.safetensors"),
         ("minimax-h3-image", "*minimax*h3*image*w4a8*", "minimax_h3_image_pruned_w4a8.safetensors"),
         ("minimax-h3-image", "*minimax*h3*image*a8w4*", "minimax_h3_image_pruned_a8w4.safetensors"),
@@ -517,6 +520,21 @@ def main():
           and all(not name_matches_hints(v, _h3_pats, exclude=_h3_excl) for v in _h3_4bit_vaes))
     check("M-C5 mutation self-check: removing *vae* wrongly admits all 4-bit H3 Video VAEs",
           all(name_matches_hints(v, _h3_pats, exclude=_h3_excl_no_vae) for v in _h3_4bit_vaes))
+
+    # Exclusion + mutation self-checks for *h3-image* and *h3img* against minimax-h3-fl2va
+    for _excl_pat, _witness in (
+        ("*h3-image*", "minimax-h3-image-6step-quantfunc-int4.safetensors"),
+        ("*h3img*", "mmh3img_quantfunc_int4.safetensors"),
+    ):
+        _excl_without = [x for x in _h3_excl if x != _excl_pat]
+        check(
+            f"minimax-h3-fl2va exclude_file_hints carries {_excl_pat} and blocks {_witness}",
+            _excl_pat in _h3_excl and not name_matches_hints(_witness, _h3_pats, exclude=_h3_excl),
+        )
+        check(
+            f"mutation self-check: removing {_excl_pat} wrongly admits {_witness} into minimax-h3-fl2va",
+            name_matches_hints(_witness, _h3_pats, exclude=_excl_without),
+        )
 
     print("PUBLISHED_NAMES:", "PASS" if bad == 0 else f"FAIL ({bad} wrong)")
     return 0 if bad == 0 else 1

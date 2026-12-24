@@ -35,6 +35,9 @@ if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
+from _source_map import read_logical_source  # noqa: E402
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
 
 import _banned_terms as bt  # noqa: E402
 import qf_capi  # noqa: E402
@@ -148,7 +151,7 @@ def test_pssr_loader_surface_api_key_and_wan21_rejection() -> None:
                 attention_backend="int8",
                 vram_budget_mb=4096,
                 pinned_memory=False,
-                parallel_config={"devices": [0, 1], "strategy": "stage_split"},
+                parallel_config={"devices": [0, 1], "strategy": "auto"},
                 _folder_paths=fp,
                 _runner=lambda **_kw: None,
                 _sm_probe=lambda _idx: 89,
@@ -337,7 +340,7 @@ def test_pssr_upscale_dual_mode_alpha_audio_and_fail_closed() -> None:
 
 def test_mutation_m5_fast_detail_guard() -> None:
     """Mutation M5: temporarily disable detail_restore>0 check on fast mode -> test MUST go RED."""
-    src_path = PLUGIN_ROOT / "qf_pssr.py"
+    src_path = PLUGIN_ROOT / "qf_internal" / "vsr" / "pssr.py"
     src = src_path.read_text(encoding="utf-8")
     mutated = src.replace(
         'if resolved_mode == "fast" and d_restore > 0.0:',
@@ -345,7 +348,7 @@ def test_mutation_m5_fast_detail_guard() -> None:
         1,
     )
     assert mutated != src, "Mutation anchor missing in qf_pssr.py"
-    ns: dict[str, Any] = {"__file__": str(src_path)}
+    ns: dict[str, Any] = {"__file__": str(src_path), "__package__": "qf_internal.vsr"}
     exec(compile(mutated, str(src_path), "exec"), ns)  # noqa: S102
     mut_upscaler = ns["QuantFuncPSSRUpscale"]()
     fake_pipe = {
@@ -402,7 +405,7 @@ def test_temporal_windows_short_videos_and_engine_version_gate() -> None:
 
 def test_workflow_graph_markdown_parity_and_static_hygiene() -> None:
     # Check AST zero module/class-level numeric constants (R1)
-    src = (PLUGIN_ROOT / "qf_pssr.py").read_text(encoding="utf-8")
+    src = read_logical_source(PLUGIN_ROOT, "qf_pssr.py")
     tree = ast.parse(src)
     for node in tree.body:
         if isinstance(node, ast.Assign):
@@ -1442,7 +1445,7 @@ def test_pssr_temporal_affine_tail_continuity_and_producer_stream() -> None:
 
 def test_temporal_color_affine_no_fp64() -> None:
     """T14: qf_pssr.py eliminates float64, releases encode temps early, and matches FP64 reference <= 1e-5 at 1e3 offset."""
-    src = (PLUGIN_ROOT / "qf_pssr.py").read_text(encoding="utf-8")
+    src = read_logical_source(PLUGIN_ROOT, "qf_pssr.py")
     tree = ast.parse(src)
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and node.attr in ("float64", "double"):
@@ -1520,7 +1523,7 @@ def test_temporal_color_affine_no_fp64() -> None:
     rg_bf, rb_bf = _ref_affine_f64(pa_bf, pb_bf, skip_leading=2)
     assert float((g_bf.double() - rg_bf).abs().max().item()) <= 1e-5
     assert float((b_bf.double() - rb_bf).abs().max().item()) <= 1e-5
-    pssr_src = Path(qf_pssr.__file__).read_text(encoding="utf-8")
+    pssr_src = read_logical_source(PLUGIN_ROOT, "qf_pssr.py")
     idx_del = pssr_src.find("del blended_ov_bcthw")
     idx_solve = pssr_src.find("gain, bias = _solve_temporal_color_affine(")
     assert 0 < idx_del < idx_solve, "blended_ov_bcthw must be deleted before _solve_temporal_color_affine"
@@ -2543,7 +2546,7 @@ def test_pssr_native_multigpu_reconcile_entitlement_and_fail_closed() -> None:
             base_model="pssr_base_30l_bf16.safetensors",
             draft_model="pssr_draft_10l_bf16.safetensors",
             vae_name="Wan2.1_VAE.safetensors",
-            parallel_config={"devices": [0, 1], "strategy": "ulysses_sp"},
+            parallel_config={"devices": [0, 1], "strategy": "auto"},
             _folder_paths=fp,
             _lib=mg_lib,
             _sm_probe=lambda _i: 89,
@@ -2591,7 +2594,7 @@ def test_pssr_native_multigpu_reconcile_entitlement_and_fail_closed() -> None:
                     mode="fast (base_only)",
                     scale=2.0,
                     static_stabilize=0.0,
-                    parallel_config={"devices": [0, 1], "strategy": "ulysses_sp"},
+                    parallel_config={"devices": [0, 1], "strategy": "auto"},
                     _sm_probe=lambda _i: 89,
                     _device_count_probe=lambda: 2,
                     match="QuantFuncPSSRLoader",
@@ -2634,7 +2637,7 @@ def test_pssr_native_multigpu_reconcile_entitlement_and_fail_closed() -> None:
                     color_match="none",
                     tile_size=128,
                     tile_overlap=0,
-                    parallel_config={"devices": [0, 1], "strategy": "ulysses_sp"},
+                    parallel_config={"devices": [0, 1], "strategy": "auto"},
                     _sm_probe=lambda _i: 89,
                     _device_count_probe=lambda: 2,
                 )
@@ -2642,7 +2645,7 @@ def test_pssr_native_multigpu_reconcile_entitlement_and_fail_closed() -> None:
                 assert spy_ent.call_count == 1
                 assert mg_lib.entitlement_checks == [(2, 0)]
 
-                # 5) Conflict: mismatched devices or strategy against loaded 2-GPU pipe -> ValueError
+                # 5) Conflict: mismatched devices against loaded 2-GPU pipe & forbidden strategies -> ValueError
                 _assert_raises(
                     ValueError,
                     upscaler.upscale,
@@ -2651,24 +2654,26 @@ def test_pssr_native_multigpu_reconcile_entitlement_and_fail_closed() -> None:
                     mode="fast (base_only)",
                     scale=2.0,
                     static_stabilize=0.0,
-                    parallel_config={"devices": [1, 0], "strategy": "ulysses_sp"},
+                    parallel_config={"devices": [1, 0], "strategy": "auto"},
                     _sm_probe=lambda _i: 89,
                     _device_count_probe=lambda: 2,
                     match="QuantFuncPSSRLoader",
                 )
-                _assert_raises(
-                    ValueError,
-                    upscaler.upscale,
-                    pipe_2g,
-                    inp,
-                    mode="fast (base_only)",
-                    scale=2.0,
-                    static_stabilize=0.0,
-                    parallel_config={"devices": [0, 1], "strategy": "stage_split"},
-                    _sm_probe=lambda _i: 89,
-                    _device_count_probe=lambda: 2,
-                    match="QuantFuncPSSRLoader",
-                )
+                for bad_strat in ("stage_split", "ulysses_sp", "pipeline_split"):
+                    msg_bad = _assert_raises(
+                        ValueError,
+                        upscaler.upscale,
+                        pipe_2g,
+                        inp,
+                        mode="fast (base_only)",
+                        scale=2.0,
+                        static_stabilize=0.0,
+                        parallel_config={"devices": [0, 1], "strategy": bad_strat},
+                        _sm_probe=lambda _i: 89,
+                        _device_count_probe=lambda: 2,
+                        match="use 'auto'",
+                    )
+                    assert "'stage_split'" not in msg_bad and "'ulysses_sp'" not in msg_bad
 
                 # 6) Unauthorized entitlement fails closed on native and _runner paths
                 mg_lib.authorized = False
@@ -2683,7 +2688,7 @@ def test_pssr_native_multigpu_reconcile_entitlement_and_fail_closed() -> None:
                     color_match="none",
                     tile_size=128,
                     tile_overlap=0,
-                    parallel_config={"devices": [0, 1], "strategy": "ulysses_sp"},
+                    parallel_config={"devices": [0, 1], "strategy": "auto"},
                     _sm_probe=lambda _i: 89,
                     _device_count_probe=lambda: 2,
                 )
@@ -2698,7 +2703,7 @@ def test_pssr_native_multigpu_reconcile_entitlement_and_fail_closed() -> None:
                     color_match="none",
                     tile_size=128,
                     tile_overlap=0,
-                    parallel_config={"devices": [0, 1], "strategy": "ulysses_sp"},
+                    parallel_config={"devices": [0, 1], "strategy": "auto"},
                     _runner=lambda **_kw: torch.zeros((1, 128, 128, 3)),
                     _sm_probe=lambda _i: 89,
                     _device_count_probe=lambda: 2,
@@ -2707,6 +2712,121 @@ def test_pssr_native_multigpu_reconcile_entitlement_and_fail_closed() -> None:
             for p in (pipe_1g, pipe_2g):
                 p["_vae_ctx"].vae = None
                 p["_xfm_ctx"].xfm = None
+
+
+def test_pssr_parallel_strategy_allowlist() -> None:
+    """C13-P/N/M: PSSR accepts 'auto' (incl. 1-GPU (0, None)) and rejects forbidden strategies & pipeline_split."""
+    loader = qf_pssr.QuantFuncPSSRLoader()
+    upscaler = qf_pssr.QuantFuncPSSRUpscale()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        _make_valid_pssr_dir(root)
+        fp = _stub_folder_paths(root)
+        prim_1g, pay_1g = qf_pssr._validate_pssr_parallel_config(  # noqa: SLF001
+            {"devices": [0], "strategy": "auto"},
+            sm_probe=lambda _i: 89,
+            device_count_probe=lambda: 2,
+        )
+        assert prim_1g == 0 and pay_1g is None
+        prim_2g, pay_2g = qf_pssr._validate_pssr_parallel_config(  # noqa: SLF001
+            {"devices": [0, 1], "strategy": "auto"},
+            sm_probe=lambda _i: 89,
+            device_count_probe=lambda: 2,
+        )
+        assert prim_2g == 0 and isinstance(pay_2g, dict) and pay_2g["devices"] == [0, 1]
+
+        for strat in ("cfg_parallel", "hybrid_cfg_sp", "ulysses_sp", "stage_split", "pipeline_split"):
+            msg_2g = _assert_raises(
+                ValueError,
+                qf_pssr._validate_pssr_parallel_config,  # noqa: SLF001
+                {"devices": [0, 1], "strategy": strat},
+                role="transformer",
+                sm_probe=lambda _i: 89,
+                device_count_probe=lambda: 2,
+            )
+            assert "use 'auto'" in msg_2g
+            assert "'stage_split'" not in msg_2g and "'ulysses_sp'" not in msg_2g
+            _assert_raises(
+                ValueError,
+                loader.load,
+                base_model="pssr_base_30l_bf16.safetensors",
+                draft_model="pssr_draft_10l_bf16.safetensors",
+                vae_name="Wan2.1_VAE.safetensors",
+                parallel_config={"devices": [0, 1], "strategy": strat},
+                _folder_paths=fp,
+                _runner=lambda **_kw: None,
+                _sm_probe=lambda _i: 89,
+                _device_count_probe=lambda: 2,
+            )
+
+        for single_role in ("transformer", "vae"):
+            msg_1g_ps = _assert_raises(
+                ValueError,
+                qf_pssr._validate_pssr_parallel_config,  # noqa: SLF001
+                {"devices": [0], "strategy": "pipeline_split"},
+                role=single_role,
+                sm_probe=lambda _i: 89,
+                device_count_probe=lambda: 2,
+            )
+            assert "use 'auto'" in msg_1g_ps
+            msg_2g_vae = _assert_raises(
+                ValueError,
+                qf_pssr._validate_pssr_parallel_config,  # noqa: SLF001
+                {"devices": [0, 1], "strategy": "pipeline_split"},
+                role=single_role,
+                sm_probe=lambda _i: 89,
+                device_count_probe=lambda: 2,
+            )
+            assert "use 'auto'" in msg_2g_vae
+
+        (pipe_2g,) = loader.load(
+            base_model="pssr_base_30l_bf16.safetensors",
+            draft_model="pssr_draft_10l_bf16.safetensors",
+            vae_name="Wan2.1_VAE.safetensors",
+            parallel_config={"devices": [0, 1], "strategy": "auto"},
+            _folder_paths=fp,
+            _runner=lambda **_kw: None,
+            _sm_probe=lambda _i: 89,
+            _device_count_probe=lambda: 2,
+        )
+        inp = torch.zeros((1, 64, 64, 3), dtype=torch.float32)
+        for strat in ("cfg_parallel", "hybrid_cfg_sp", "ulysses_sp", "stage_split", "pipeline_split"):
+            msg_up = _assert_raises(
+                ValueError,
+                upscaler.upscale,
+                pipe_2g,
+                inp,
+                parallel_config={"devices": [0, 1], "strategy": strat},
+                _runner=lambda **_kw: torch.zeros((1, 128, 128, 3)),
+                _sm_probe=lambda _i: 89,
+                _device_count_probe=lambda: 2,
+            )
+            assert "use 'auto'" in msg_up
+            assert "'stage_split'" not in msg_up and "'ulysses_sp'" not in msg_up
+
+
+def test_mutation_m_c13_pipeline_split_and_forbidden_guard() -> None:
+    """M-C13: disabling forbidden strategy guards in qf_pssr.py lets 'pipeline_split' slip past validation."""
+    src_path = PLUGIN_ROOT / "qf_internal" / "vsr" / "pssr.py"
+    src = src_path.read_text(encoding="utf-8")
+    t1 = "if raw_strat in _PSSR_FORBIDDEN_PARALLEL_STRATEGIES:"
+    t2 = "if norm_strat in _PSSR_FORBIDDEN_PARALLEL_STRATEGIES:"
+    assert src.count(t1) == 1 and src.count(t2) == 1
+    mutated = src.replace(t1, "if False:", 1).replace(t2, "if False:", 1)
+    ns: dict[str, Any] = {"__file__": str(src_path), "__package__": "qf_internal.vsr"}
+    exec(compile(mutated, str(src_path), "exec"), ns)  # noqa: S102
+    mut_fn = ns["_validate_pssr_parallel_config"]
+    _assert_raises(
+        AssertionError,
+        lambda: _assert_raises(
+            ValueError,
+            mut_fn,
+            {"devices": [0, 1], "strategy": "pipeline_split"},
+            role="transformer",
+            sm_probe=lambda _i: 89,
+            device_count_probe=lambda: 2,
+        ),
+    )
 
 
 if __name__ == "__main__":

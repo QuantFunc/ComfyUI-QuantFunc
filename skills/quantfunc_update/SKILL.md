@@ -81,9 +81,9 @@ Route strictly on `payload["engine"]["status"]` (and display `payload["engine"].
 
 ## Step 3: Verify `cu12` / `cu13` Runtime Dependency Consistency
 
-After updating, verify that runtime dependencies match the updated engine pair (`cu12` vs `cu13`) and that no stale duplicate cuBLAS sidecars exist:
+After updating, verify that runtime dependencies match the updated engine pair (`cu12` vs `cu13`) and that no stale duplicate cuBLAS auxiliary CUDA runtime files exist:
 - Check `<python> update.py --check --json` to confirm `status == "up_to_date"` and note `cuda_major` (`12` or `13`).
-- Confirm PyTorch's CUDA major matches `cuda_major` (Branch A: zero duplicate `libcudart.so.*`/`libcublas.so.*`/`libcublasLt.so.*` or `cudart64_*.dll`/`cublas64_*.dll`/`cublasLt64_*.dll` inside `<ENGINE_DIR>`; only remove stale regular non-symlink sidecars inside `<ENGINE_DIR>` matching that exact whitelist).
+- Confirm PyTorch's CUDA major matches `cuda_major` (Branch A: zero duplicate `libcudart.so.*`/`libcublas.so.*`/`libcublasLt.so.*` or `cudart64_*.dll`/`cublas64_*.dll`/`cublasLt64_*.dll` inside `<ENGINE_DIR>`; only remove stale regular non-symlink auxiliary CUDA runtime files inside `<ENGINE_DIR>` matching that exact whitelist).
 - If running without matching PyTorch CUDA (Branch B) or if CUDA libraries are missing/mismatched after an upgrade (e.g., switching `cu12` <-> `cu13`), chain into **`skills/quantfunc_install/SKILL.md` Step 4** to pull and SHA-256-verify the exact official NVIDIA wheels (never legacy dependency bundles, never `cuDNN 9.x`, never `-cu13`-suffixed PyPI placeholder names, and keep CUDA 12 `nvidia-cublas-cu12` pinned at `12.8.4.1`). For standalone C-API probing without PyTorch CUDA, set **both** `QF_NATIVE_ALLOW_UNVERIFIED_TOOLCHAIN=1` **and** `QF_NATIVE_SO_PATH=<ENGINE_DIR>/<libquantfunc.so|quantfunc.dll>` (or `libquantfunc-12.so` / `quantfunc-12.dll` for `cu12`), otherwise `qf_engine.resolve_so_path()` reports no engine installed without `torch` auto-detection.
 
 ---

@@ -52,7 +52,7 @@
         }
       ],
       "properties": {
-        "qf_layout": 10,
+        "qf_layout": 12,
         "qf_sol_version": 3,
         "Node name for S&R": "QuantFuncFibo2Loader",
         "models": [
@@ -74,6 +74,7 @@
         true,
         false,
         0,
+        "auto",
         "auto"
       ]
     },
@@ -115,14 +116,14 @@
       "widgets_values": [
         "qwen_3_vl_4b_fp8_scaled.safetensors",
         "fibo2",
-        "auto",
+        "int8",
         "off",
         "default"
       ],
       "widgets_values_named": {
         "clip_name": "qwen_3_vl_4b_fp8_scaled.safetensors",
         "type": "fibo2",
-        "attention_backend": "auto",
+        "attention_backend": "int8",
         "sparse_attn": "off",
         "device": "default"
       }

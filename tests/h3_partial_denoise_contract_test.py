@@ -39,9 +39,14 @@ if _COMFY_ROOT and (Path(_COMFY_ROOT) / "comfy/cli_args.py").is_file():
         sys.argv = _argv
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
-H3_SOURCE = (PLUGIN_ROOT / "qf_h3_modelpatcher.py").read_text(encoding="utf-8")
-MIXIN_SOURCE = (PLUGIN_ROOT / "qf_modelpatcher.py").read_text(encoding="utf-8")
-LOADER_SOURCE = (PLUGIN_ROOT / "__init__.py").read_text(encoding="utf-8")
+_TESTS_DIR = Path(__file__).resolve().parent
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+from _source_map import read_logical_source  # noqa: E402
+
+H3_SOURCE = read_logical_source(PLUGIN_ROOT, "qf_h3_modelpatcher.py")
+MIXIN_SOURCE = read_logical_source(PLUGIN_ROOT, "qf_modelpatcher.py")
+LOADER_SOURCE = read_logical_source(PLUGIN_ROOT, "__init__.py")
 
 
 def _class_node(source, name):
@@ -190,33 +195,73 @@ _comfy_stub = SimpleNamespace(
     conds=SimpleNamespace(CONDRegular=_CondStub, CONDConstant=_CondStub),
     nested_tensor=SimpleNamespace(NestedTensor=_NestedStub),
 )
+from qf_internal.model_patchers import batch_algebra as _qf_batch_alg  # noqa: E402
+from qf_internal.runtime_policy import refine_wire as _qf_refine_wire  # noqa: E402
+from qf_internal.runtime_policy import sampler_policy as _qf_sampler_policy  # noqa: E402
+
 _mixin_namespace = {
     "ctypes": ctypes, "json": json, "math": math, "os": os, "torch": torch, "weakref": weakref,
     "ContextVar": ContextVar, "NamedTuple": __import__("typing").NamedTuple,
     "time": SimpleNamespace(sleep=lambda _seconds: None, monotonic=lambda: 0.0),
     "comfy": _comfy_stub, "qfe": qfe, "qf_sol": qf_sol,
+    "_qf_batch_alg": _qf_batch_alg,
+    "_qf_refine_wire": _qf_refine_wire,
+    "_qf_sampler_policy": _qf_sampler_policy,
     "_CAT_KEEP_DEFAULT": 0.80,
     "_QF_RUN_ID": ContextVar("quantfunc_run_id", default=None),
     "_QF_SAMPLING_GEOMETRY": ContextVar("quantfunc_sampling_geometry", default=None),
     "_interrupt_poll_end_session_on_raise": lambda _engine: None,
+    "_log": SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None),
+    "QFLazyEngine": type("_NoLazyEngine", (), {}),
+    "_CFG_CROSSATTN_COND_CACHE": {},
+    "_CFG_CTX_LENS_COND_CACHE": {},
 }
 _module_assign(MIXIN_SOURCE, "_BUSY_BEGIN_RETRY_S", _mixin_namespace)
 _module_function(MIXIN_SOURCE, "_qf_dtype", _mixin_namespace)
 _module_class(MIXIN_SOURCE, "_AVPackedMeta", _mixin_namespace)
+_module_class(MIXIN_SOURCE, "_StubCondBase", _mixin_namespace)
+_module_function(MIXIN_SOURCE, "_get_cond_regular_base", _mixin_namespace)
+_module_function(MIXIN_SOURCE, "_get_cond_constant_base", _mixin_namespace)
+_module_function(MIXIN_SOURCE, "_validate_ctx_len", _mixin_namespace)
+_module_class(MIXIN_SOURCE, "_QFCfgCrossAttnCondMixin", _mixin_namespace)
+_module_class(MIXIN_SOURCE, "_QFCfgCtxLensCondMixin", _mixin_namespace)
+_module_function(MIXIN_SOURCE, "_get_cfg_crossattn_cond_cls", _mixin_namespace)
+_module_function(MIXIN_SOURCE, "_get_cfg_ctx_lens_cond_cls", _mixin_namespace)
+_mixin_namespace["_cp"] = SimpleNamespace(
+    _CAT_KEEP_DEFAULT=_mixin_namespace["_CAT_KEEP_DEFAULT"],
+    _QF_RUN_ID=_mixin_namespace["_QF_RUN_ID"],
+    _QF_SAMPLING_GEOMETRY=_mixin_namespace["_QF_SAMPLING_GEOMETRY"],
+    _BUSY_BEGIN_RETRY_S=_mixin_namespace["_BUSY_BEGIN_RETRY_S"],
+    _interrupt_poll_end_session_on_raise=_mixin_namespace["_interrupt_poll_end_session_on_raise"],
+    _log=_mixin_namespace["_log"],
+    _qf_dtype=_mixin_namespace["_qf_dtype"],
+    _get_cond_regular_base=_mixin_namespace["_get_cond_regular_base"],
+    _get_cfg_crossattn_cond_cls=_mixin_namespace["_get_cfg_crossattn_cond_cls"],
+    _get_cfg_ctx_lens_cond_cls=_mixin_namespace["_get_cfg_ctx_lens_cond_cls"],
+    _has_ample_vram_headroom_to_skip_soft_empty=lambda *_a, **_kw: False,
+)
 for _cattr in ("_SCRATCH_ATTRS", "_ENGINE_IGNORED_COND_KEYS", "_TAG", "_REFUSED_HINT"):
     setattr(_HarnessBase, _cattr, ast.literal_eval(
         next(n.value for n in _class_node(MIXIN_SOURCE, "QFSessionModelMixin").body
              if isinstance(n, ast.Assign) and any(getattr(t, "id", None) == _cattr for t in n.targets))))
-for _mname in ("set_attn_backend", "set_video_enhance", "_effective_cat_ratio", "dial_opts", "residency_opts",
-               "_clear_schedule_cache", "_cached_cpu_schedule", "_extract_sigma_values",
+for _mname in ("set_attn_backend", "set_video_enhance", "_effective_cat_ratio", "_has_ref_only_lora",
+               "dial_opts", "residency_opts",
+               "_clear_schedule_cache", "_clear_pending_cfg_state", "_recover_after_error",
+               "_resolve_stage_cuda_device", "_cached_cpu_schedule", "_extract_sigma_values",
                "_sigma_step_index", "_call_denoise_step_av", "_stage_schedule",
                "_reset_run_cond_state", "_resolve_cond_select_options",
                "_capture_cond_select_options", "_effective_cond_select_options",
                "_begin_extra_conds_guard", "_reject_ignored_conds",
                "_ensure_scratch", "_release_scratch_buffers", "_open_native_session",
-               "_close_session_on_latent_out"):
+               "_close_session_on_latent_out",
+               "_parallel_devices", "_parallel_strategy",
+               "_engine_supports_cfg_context_pairs", "_cfg_pairs_supported_without_materialize",
+               "_make_cfg_crossattn_cond", "_slice_ctx_row",
+               "_resolve_batch_chunk_mapping", "_resolve_item_ctx_key"):
     _fn = _standalone_method(MIXIN_SOURCE, "QFSessionModelMixin", _mname, _mixin_namespace)
-    setattr(_HarnessBase, _mname, staticmethod(_fn) if _mname == "_extract_sigma_values" else _fn)
+    setattr(_HarnessBase, _mname, staticmethod(_fn) if _mname in (
+        "_extract_sigma_values", "_slice_ctx_row", "_resolve_batch_chunk_mapping", "_resolve_item_ctx_key"
+    ) else _fn)
 
 _mixin_namespace["_HarnessBase"] = _HarnessBase
 _HarnessAVBase = _subset_class(

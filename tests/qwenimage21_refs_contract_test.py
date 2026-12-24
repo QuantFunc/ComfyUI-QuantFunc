@@ -483,5 +483,270 @@ class QwenImage21RefsContract(unittest.TestCase):
         ll_cpu.assert_called_once_with(device_id=None)
 
 
+class TestQwenImage21DynamicShift(unittest.TestCase):
+    """Dynamic resolution shift OUTER_SAMPLE wrapper for Qwen-Image-2.1."""
+
+    def _make_ms(self, shift=0.69):
+        import comfy.model_sampling as cms  # noqa: PLC0415
+
+        ms = cms.ModelSamplingFlux()
+        ms.set_parameters(shift=shift)
+        return ms
+
+    def _make_executor(self, ms):
+        recorded = []
+
+        class _Exec:
+            def __init__(self):
+                self.class_obj = types.SimpleNamespace(
+                    model_patcher=types.SimpleNamespace(
+                        get_model_object=lambda name: ms if name == "model_sampling" else None
+                    )
+                )
+
+            def __call__(self, noise, latent_image, sampler, sigmas, *args, **kwargs):
+                recorded.append((noise, latent_image, sampler, sigmas, args, kwargs))
+                return sigmas
+
+        return _Exec(), recorded
+
+    def test_closed_form_identity_and_official_resolutions(self):
+        import comfy.model_sampling as cms  # noqa: PLC0415
+
+        ds_cfg = qi21._load_dynamic_shift_cfg(None)  # noqa: SLF001
+        ms = self._make_ms(0.69)
+        t_grid = torch.tensor([1.0, 0.75, 0.5, 0.25], dtype=torch.float64)
+        base_sigmas = torch.cat([cms.flux_time_shift(0.69, 1.0, t_grid), torch.zeros(1, dtype=torch.float64)])
+        slope = (0.90 - 0.50) / (8192.0 - 256.0)
+        for (h_lat, w_lat), exp_mu in (
+            ((64, 96), 0.69 + slope * (6144 - 4096)),
+            ((64, 128), 0.69 + slope * (8192 - 4096)),
+            ((96, 96), 0.69 + slope * (9216 - 4096)),
+            ((128, 128), 0.69 + slope * (16384 - 4096)),
+            ((512, 512), 2.0),  # clamped at max_mu=2.0
+        ):
+            lat = torch.zeros((1, 64, h_lat, w_lat), dtype=torch.bfloat16)
+            out_f64 = qi21._compute_dynamic_shift_sigmas(base_sigmas, lat, ms, ds_cfg)  # noqa: SLF001
+            expected = torch.cat([cms.flux_time_shift(exp_mu, 1.0, t_grid), torch.zeros(1, dtype=torch.float64)])
+            self.assertLess((out_f64 - expected).abs().max().item(), 1e-6, (h_lat, w_lat, exp_mu))
+            self.assertEqual(out_f64.dtype, torch.float64)
+            # float32 dtype preservation + exact endpoints
+            sig_f32 = base_sigmas.to(torch.float32)
+            out_f32 = qi21._compute_dynamic_shift_sigmas(sig_f32, lat, ms, ds_cfg)  # noqa: SLF001
+            self.assertEqual(out_f32.dtype, torch.float32)
+            self.assertEqual(out_f32.device, sig_f32.device)
+            self.assertEqual(out_f32[0].item(), 1.0)
+            self.assertEqual(out_f32[-1].item(), 0.0)
+            # 5D latent tensor supported via shape[-2:]
+            lat5 = torch.zeros((1, 64, 1, h_lat, w_lat), dtype=torch.bfloat16)
+            out5 = qi21._compute_dynamic_shift_sigmas(sig_f32, lat5, ms, ds_cfg)  # noqa: SLF001
+            self.assertTrue(torch.equal(out5, out_f32))
+        # Spot-check rounded mu values match reference curve
+        self.assertAlmostEqual(0.69 + slope * (8192 - 4096), 0.8964516, places=5)
+        self.assertAlmostEqual(0.69 + slope * (9216 - 4096), 0.9480645, places=5)
+        self.assertAlmostEqual(0.69 + slope * (16384 - 4096), 1.3093548, places=5)
+
+    def test_low_res_passthrough_denoise_lt_1_and_stateless_switching(self):
+        ds_cfg = qi21._load_dynamic_shift_cfg(None)  # noqa: SLF001
+        ms = self._make_ms(0.69)
+        wrapper = qi21._make_dynamic_shift_wrapper(ds_cfg)  # noqa: SLF001
+        ex, rec = self._make_executor(ms)
+        sig_orig = torch.tensor([1.0, 0.82, 0.59, 0.31, 0.0], dtype=torch.float32)
+        sig_clone = sig_orig.clone()
+
+        # <= 1024x1024 (seq_len <= 4096): exact same object (0-diff)
+        for h_lat, w_lat in ((64, 64), (48, 64), (32, 32)):
+            lat = torch.zeros((1, 64, h_lat, w_lat))
+            out = wrapper(ex, "n", lat, "s", sig_orig, "dm", seed=7, latent_shapes=[lat.shape])
+            self.assertIs(out, sig_orig)
+            self.assertEqual(rec[-1][4], ("dm",))
+            self.assertEqual(rec[-1][5], {"seed": 7, "latent_shapes": [lat.shape]})
+
+        # Cross-resolution stateless switching: 1024 -> 2048 -> 1024
+        lat_1024 = torch.zeros((1, 64, 64, 64))
+        lat_2048 = torch.zeros((1, 64, 128, 128))
+        out_a = wrapper(ex, "n", lat_1024, "s", sig_orig)
+        out_b = wrapper(ex, "n", lat_2048, "s", sig_orig)
+        out_c = wrapper(ex, "n", lat_1024, "s", sig_orig)
+        self.assertIs(out_a, sig_orig)
+        self.assertIsNot(out_b, sig_orig)
+        self.assertGreater(out_b[1].item(), sig_orig[1].item())
+        self.assertIs(out_c, sig_orig)
+        self.assertTrue(torch.equal(sig_orig, sig_clone))
+        self.assertAlmostEqual(float(ms.shift), 0.69, places=7)
+
+        # denoise < 1.0: monotone decreasing, endpoint 0.0 preserved
+        sig_part = torch.tensor([0.72, 0.50, 0.25, 0.0], dtype=torch.float32)
+        out_part = wrapper(ex, "n", lat_2048, "s", sig_part)
+        self.assertTrue(bool((out_part[:-1] > out_part[1:]).all().item()))
+        self.assertEqual(out_part[-1].item(), 0.0)
+        self.assertGreater(out_part[0].item(), sig_part[0].item())
+
+    def test_user_override_and_malformed_inputs_skipped(self):
+        import comfy.model_sampling as cms  # noqa: PLC0415
+
+        ds_cfg = qi21._load_dynamic_shift_cfg(None)  # noqa: SLF001
+        wrapper = qi21._make_dynamic_shift_wrapper(ds_cfg)  # noqa: SLF001
+        lat_2048 = torch.zeros((1, 64, 128, 128))
+        sig_ok = torch.tensor([1.0, 0.5, 0.0], dtype=torch.float32)
+
+        # User overridden shift != 0.69, non-finite/bool shift, and non-ModelSamplingFlux (e.g. SD3/AuraFlow discrete flow / EDM)
+        ms_custom = self._make_ms(1.5)
+        ms_nan = self._make_ms(0.69)
+        ms_nan.shift = float("nan")
+        ms_pinf = self._make_ms(0.69)
+        ms_pinf.shift = float("inf")
+        ms_ninf = self._make_ms(0.69)
+        ms_ninf.shift = float("-inf")
+        ms_bool = self._make_ms(0.69)
+        ms_bool.shift = True
+        ms_str = self._make_ms(0.69)
+        ms_str.shift = "invalid"
+        ms_disc = cms.ModelSamplingDiscreteFlow()
+        ms_edm = cms.ModelSamplingContinuousEDM()
+        for bad_ms in (ms_custom, ms_nan, ms_pinf, ms_ninf, ms_bool, ms_str, ms_disc, ms_edm, None):
+            ex, _rec = self._make_executor(bad_ms)
+            self.assertIs(wrapper(ex, "n", lat_2048, "s", sig_ok), sig_ok)
+
+        # Partial / corrupt / overflowing dynamic_shift configs skip safely (no exception, no NaN)
+        bad_cfgs = [
+            None,
+            {},
+            {"base_shift": 0.69},
+            {**ds_cfg, "anchor_high_seq": ds_cfg["anchor_low_seq"]},
+            {**ds_cfg, "base_shift": "abc"},
+            {**ds_cfg, "max_mu": float("nan")},
+            {**ds_cfg, "max_mu": 1000.0, "anchor_high_mu": 1000.0},
+            {**ds_cfg, "base_shift_tol": 0.0},
+            {**ds_cfg, "base_seq_len": 0.0},
+            {**ds_cfg, "base_seq_len": True},
+            {**ds_cfg, "anchor_high_mu": 0.4, "anchor_low_mu": 0.9},
+            {**ds_cfg, "max_mu": 0.5},
+        ]
+        ms_ok = self._make_ms(0.69)
+        for bad_cfg in bad_cfgs:
+            out_bad = qi21._compute_dynamic_shift_sigmas(sig_ok, lat_2048, ms_ok, bad_cfg)  # noqa: SLF001
+            self.assertIs(out_bad, sig_ok, bad_cfg)
+            self.assertTrue(bool(torch.isfinite(out_bad).all().item()))
+
+        # Non-4D/5D latent & malformed sigmas
+        ex_ok, _rec = self._make_executor(ms_ok)
+        for bad_lat in (None, "bad", torch.zeros((1, 64, 128))):
+            self.assertIs(wrapper(ex_ok, "n", bad_lat, "s", sig_ok), sig_ok)
+        for bad_sig in (
+            None,
+            [1.0, 0.0],
+            torch.tensor([], dtype=torch.float32),
+            torch.tensor([[1.0, 0.0]], dtype=torch.float32),
+            torch.tensor([1.2, 0.5, 0.0], dtype=torch.float32),
+            torch.tensor([1.0, -0.1, 0.0], dtype=torch.float32),
+            torch.tensor([1.0, float("nan"), 0.0], dtype=torch.float32),
+            torch.tensor([1.0, float("inf"), 0.0], dtype=torch.float32),
+            torch.tensor([1, 0], dtype=torch.int64),
+        ):
+            self.assertIs(wrapper(ex_ok, "n", lat_2048, "s", bad_sig), bad_sig)
+
+    def test_register_mounts_outer_sample_wrapper_and_bundle_fallback(self):
+        import tempfile  # noqa: PLC0415
+        import comfy.patcher_extension as cpe  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory() as td:
+            tr_dir = Path(td) / "transformer"
+            tr_dir.mkdir(parents=True)
+            (tr_dir / "config.json").write_text("{}", encoding="utf-8")
+            # Bundle qf_native.json WITHOUT dynamic_shift and with PARTIAL dynamic_shift must fall back cleanly
+            for manifest_text in (
+                '{"family": "qwenimage21"}',
+                '{"family": "qwenimage21", "dynamic_shift": {"base_shift": 0.69}}',
+            ):
+                (Path(td) / "qf_native.json").write_text(manifest_text, encoding="utf-8")
+                fake_patcher = types.SimpleNamespace(wrappers={})
+
+                def _add_wrapper(wtype, key, fn):
+                    fake_patcher.wrappers[(wtype, key)] = fn
+
+                fake_patcher.add_wrapper_with_key = _add_wrapper
+                deps = {"get_engine": lambda *_a, **_k: (object(), "ck"), "bind_pipeline_model": lambda *_a: None, "read_auth": lambda: None}
+                with mock.patch.object(qi21.qfmp, "family_build", return_value=lambda _loras: fake_patcher):
+                    built = qi21.register(deps)("model.safetensors", bundle_dir=td)
+                self.assertIs(built, fake_patcher)
+                key = (cpe.WrappersMP.OUTER_SAMPLE, qi21._DYNAMIC_SHIFT_WRAPPER_KEY)  # noqa: SLF001
+                self.assertIn(key, fake_patcher.wrappers)
+                ex, _rec = self._make_executor(self._make_ms(0.69))
+                sig = torch.tensor([1.0, 0.5, 0.0], dtype=torch.float32)
+                out = fake_patcher.wrappers[key](ex, "n", torch.zeros((1, 64, 128, 128)), "s", sig)
+                self.assertGreater(out[1].item(), sig[1].item())
+
+            # Real QFModelPatcher.clone() / adopt_comfy_state_from() retention + idempotent add_wrapper_with_key
+            cfg = comfy.supported_models.QwenImage21({"image_model": "qwen_image21", "disable_unet_model_creation": True})
+            qfm.ensure_model_config_attrs(cfg)
+            m1 = qi21.QFQwenImage21Model(cfg, _FakeEngine(_FakeLib()), device=torch.device("cpu"))
+            m2 = qi21.QFQwenImage21Model(cfg, _FakeEngine(_FakeLib()), device=torch.device("cpu"))
+            m1._qf.resident_vram_bytes = lambda: 0
+            m2._qf.resident_vram_bytes = lambda: 0
+            m1.set_video_enhance(True)
+            m2.set_video_enhance(False)
+            p1 = qfm.QFModelPatcher(m1, load_device=torch.device("cpu"), offload_device=torch.device("cpu"))
+            p2 = qfm.QFModelPatcher(m2, load_device=torch.device("cpu"), offload_device=torch.device("cpu"))
+            ds_cfg = qi21._load_dynamic_shift_cfg(None)  # noqa: SLF001
+            qi21._attach_dynamic_shift_wrapper(p1, ds_cfg)  # noqa: SLF001
+            qi21._attach_dynamic_shift_wrapper(p1, ds_cfg)  # noqa: SLF001
+            p1_ws = list(p1.get_wrappers(cpe.WrappersMP.OUTER_SAMPLE, qi21._DYNAMIC_SHIFT_WRAPPER_KEY))  # noqa: SLF001
+            self.assertEqual(len(p1_ws), 1, "_attach_dynamic_shift_wrapper must stay idempotent (no duplicate nesting)")
+            wfn = p1_ws[0]
+            ex_idem, _rec = self._make_executor(self._make_ms(0.69))
+            sig_idem = torch.tensor([1.0, 0.5, 0.0], dtype=torch.float32)
+            lat_idem = torch.zeros((1, 64, 128, 128))
+            once_out = qi21._compute_dynamic_shift_sigmas(sig_idem, lat_idem, self._make_ms(0.69), ds_cfg)  # noqa: SLF001
+            cur_out = sig_idem
+            for fn in p1_ws:
+                cur_out = fn(ex_idem, "n", lat_idem, "s", cur_out)
+            self.assertTrue(torch.equal(cur_out, once_out), "duplicate attach must remap sigmas exactly once")
+            p_clone = p1.clone()
+            clone_ws = list(p_clone.get_wrappers(cpe.WrappersMP.OUTER_SAMPLE, qi21._DYNAMIC_SHIFT_WRAPPER_KEY))  # noqa: SLF001
+            self.assertEqual(len(clone_ws), 1)
+            self.assertIs(clone_ws[0], wfn)
+            p_adopted = p2.adopt_comfy_state_from(p1)
+            adopt_ws = list(p_adopted.get_wrappers(cpe.WrappersMP.OUTER_SAMPLE, qi21._DYNAMIC_SHIFT_WRAPPER_KEY))  # noqa: SLF001
+            self.assertEqual(len(adopt_ws), 1)
+            self.assertIs(adopt_ws[0], wfn)
+
+        # Mutation self-checks: seq_len guard, shift override guard, and max_mu clamp
+        src_path = Path(__file__).resolve().parents[1] / "qf_internal" / "model_patchers" / "families" / "qwenimage21.py"
+        src = src_path.read_text(encoding="utf-8")
+        real_qi21 = importlib.import_module("qf_qi21_contract.qf_internal.model_patchers.families.qwenimage21")
+        for anchor, replacement, label in (
+            ("if seq_len <= base_seq:", "if seq_len < 0:", "seq_len_guard"),
+            (
+                'if (not math.isfinite(base_shift)\n            or abs(base_shift - cfg["base_shift"]) >= cfg["base_shift_tol"]):',
+                "if False:",
+                "shift_override_guard",
+            ),
+            ('mu = min(cfg["max_mu"], base_shift + slope * (seq_len - base_seq))', 'mu = base_shift + slope * (seq_len - base_seq)', "max_mu_clamp"),
+        ):
+            self.assertIn(anchor, src, label)
+            mut_ns = dict(real_qi21.__dict__)
+            exec(compile(src.replace(anchor, replacement, 1), str(src_path), "exec"), mut_ns)  # noqa: S102
+            ds_cfg = qi21._load_dynamic_shift_cfg(None)  # noqa: SLF001
+            sig = torch.tensor([1.0, 0.5, 0.0], dtype=torch.float32)
+            if label == "seq_len_guard":
+                mut_src2 = src.replace(anchor, replacement, 1).replace(
+                    "if not math.isfinite(delta) or delta <= 0.0:",
+                    "if not math.isfinite(delta):",
+                    1,
+                )
+                exec(compile(mut_src2, str(src_path), "exec"), mut_ns)  # noqa: S102
+                out_mut = mut_ns["_compute_dynamic_shift_sigmas"](sig, torch.zeros((1, 64, 32, 64)), self._make_ms(0.69), ds_cfg)
+                self.assertLess(out_mut[1].item(), sig[1].item(), "mutant check: removing seq_len<=4096 and delta<=0 guards shifts 512x1024 down")
+            elif label == "shift_override_guard":
+                out_mut = mut_ns["_compute_dynamic_shift_sigmas"](sig, torch.zeros((1, 64, 128, 128)), self._make_ms(1.5), ds_cfg)
+                self.assertIsNot(out_mut, sig, "mutant check: shift=1.5 override bypassed when guard removed")
+            else:
+                huge_lat = torch.zeros((1, 64, 512, 512))
+                real_out = qi21._compute_dynamic_shift_sigmas(sig.to(torch.float64), huge_lat, self._make_ms(0.69), ds_cfg)  # noqa: SLF001
+                mut_out = mut_ns["_compute_dynamic_shift_sigmas"](sig.to(torch.float64), huge_lat, self._make_ms(0.69), ds_cfg)
+                self.assertGreater(mut_out[1].item(), real_out[1].item(), "mutant check: dropping max_mu clamp must overshoot 512x512")
+
+
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0]])

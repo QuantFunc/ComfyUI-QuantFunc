@@ -14,6 +14,10 @@ from unittest import mock
 _PLUGIN_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _PLUGIN_DIR not in sys.path:
     sys.path.insert(0, _PLUGIN_DIR)
+_TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+from _source_map import read_logical_source  # noqa: E402
 
 _ENGINE_PATH = os.path.join(_PLUGIN_DIR, "qf_engine.py")
 _SPEC = importlib.util.spec_from_file_location("qfe_cache_bundle_sync_test", _ENGINE_PATH)
@@ -32,8 +36,7 @@ def _fake_symlink_stat(mtime):
 
 
 def _extract_refresh_fn_source():
-    with open(_ENGINE_PATH, encoding="utf-8") as fh:
-        src = fh.read()
+    src = read_logical_source(_PLUGIN_DIR, "qf_engine.py")
     tree = ast.parse(src)
     for node in tree.body:
         if isinstance(node, ast.FunctionDef) and node.name == "_refresh_stale_cached_bundles":
@@ -52,6 +55,8 @@ def _compile_mutated_refresh(old_snippet, new_snippet):
         "os": os,
         "stat": stat,
         "secrets": qfe.secrets,
+        "_cs": qfe,
+        "_mu": qfe,
         "_ENV_OFFLINE_MANIFEST": qfe._ENV_OFFLINE_MANIFEST,
         "_TRUTHY_ENV": qfe._TRUTHY_ENV,
         "_BUNDLE_SYNC_MARKER": qfe._BUNDLE_SYNC_MARKER,
@@ -385,6 +390,7 @@ class CacheBundleSyncTests(unittest.TestCase):
             self.assertTrue(observed["marker_exists_during_configure"])
 
             # Failure inside refresh helper must never break auth configuration.
+            qfe.clear_bundle_sync_cache()
             with mock.patch.object(
                 qfe, "_refresh_stale_cached_bundles", side_effect=RuntimeError("boom")
             ):
@@ -503,7 +509,7 @@ class TestMutations(unittest.TestCase):
 
     def test_mutation_3_dropping_offline_guard_caught(self):
         mut_fn = _compile_mutated_refresh(
-            'os.environ.get(_ENV_OFFLINE_MANIFEST, "").strip().lower() in _TRUTHY_ENV',
+            'os.environ.get(_cs._ENV_OFFLINE_MANIFEST, "").strip().lower() in _mu._TRUTHY_ENV',
             "False",
         )
         stale_ts = qfe._BUNDLE_SYNC_CUTOFF_TS - 3600.0

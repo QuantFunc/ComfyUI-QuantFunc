@@ -6,6 +6,7 @@
     "transformer1": [
       "*ltx*2.5*quantfunc*4bit*",
       "*ltx*2.5*quantfunc*int4*",
+      "*ltx*2.5*quantfunc*nvfp4*",
       "*ltx25*quantfunc*",
       "ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
       "ltx-2.5-22b-distilled-transformer-bf16.safetensors",

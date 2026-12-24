@@ -5,6 +5,24 @@ All notable changes to `ComfyUI-QuantFunc` are documented in this file.
 
 ---
 
+## [0.0.25] - 2026-12-24 (Engine 0.0.30)
+
+### English
+- **MiniMax-H3-Image Native FastVAE (Encode + Decode):** Enabled full native CUDA VAE encoding and decoding for MiniMax-H3-Image checkpoints across `SM75` / `SM86` / `SM89` / `SM120`, with automatic sealed checkpoint detection, progressive low-VRAM OOM tile retry, and full parity against stock ComfyUI VAE.
+- **Reference-Input Acceleration (`refs_speedup`) Across All Edit-Capable Models:** Added `refs_speedup` support to `QuantFuncLTXLoader` (with automatic `qf_layout: 10` historical workflow migration and full video + reference-audio provenance tracking across `LTXVImgToVideoInplace` and `LTXVReferenceAudio`) and unified cross-run reference state reset across all edit-capable loaders (`MiniMax-H3`, `MiniMax-H3-Image`, `LTX-2.5`, `Qwen-Image-2.1`, `Qwen-Image`, `MOSS-Image`, `FLUX.2`, `FLUX.3`, `Ideogram 4.6`, `Z-Image`, `FIBO 2.0`).
+- **4-SM Performance Upgrades & `QuantFuncFastVAE` Orthogonal Python-API Controls:** Upgraded 4-bit inference speed and fine-detail clarity across `Krea-2-Turbo`, `Qwen-Image-2.1`, `LTX-2.5 22B`, and `MiniMax-H3-Image` (updating `QuantFuncH3Loader` default `refine_steps` from `0` to `2` and adding the `ends` `refine_step_anchor` option, while setting all 44 shipped example workflows uniformly to loader `refine_steps = 0` for maximum out-of-the-box speed, keeping the bare `QuantFuncH3ImageLoader` node default at `0` and `quality_enhance` workflow presets intact); added orthogonal Python-API `attention_mode` (`auto` / `fp16` / `bf16` / `int8` / `i4xi8` / `int4_pv8` / `int4` / `sparse`, default `"auto"`) and `sparse_attention` (`auto` / `on` / `off` / `true` / `false`, default `"auto"`, unsupported on LTX-2.5 VAEs) controls while keeping the ComfyUI `QuantFuncFastVAE` node UI streamlined (`vae_name` + `parallel_config`).
+- **Multi-GPU Parallelism, `QuantFuncFastCLIP` 4-SM Acceleration, VRAM Hooks & `LTXVReferenceAudio` Fix:** Completed full Transformer + VAE multi-GPU parallel support, 4-SM `QuantFuncFastCLIP` acceleration, ComfyUI VRAM unload integration (`QuantFuncUnloadVRAM`) with improved T4 / low-VRAM multi-model stability and LoRA conversion diagnostics, and fixed `LTXVReferenceAudio` spoken voice fidelity in LTX-2.5.
+- **Engine Compatibility:** Targets Engine `0.0.30` (ABI v17 across `SM75` / `SM86` / `SM89` / `SM120`, Linux & Windows, CUDA 12/13; `configs/engine_manifest.json` synced with the signed Engine `0.0.30` release).
+
+### 简体中文
+- **MiniMax-H3-Image 原生 FastVAE 全链路加速（编码 + 解码）：** 在 `SM75` / `SM86` / `SM89` / `SM120` 上打通 MiniMax-H3-Image 原生 CUDA VAE 编解码加速，支持封装权重自动识别、低显存 OOM 渐进分块重试，并与 ComfyUI 原生 VAE 保持画质一致。
+- **全量编辑模型统一支持参考输入加速（`refs_speedup`）：** 为 `QuantFuncLTXLoader` 新增 `refs_speedup` 控件（附 `qf_layout: 10` 历史工作流无损迁移，并完整打通 `LTXVImgToVideoInplace` 视频与 `LTXVReferenceAudio` 参考音频溯源），同时统一全量支持编辑的加载器（`MiniMax-H3`、`MiniMax-H3-Image`、`LTX-2.5`、`Qwen-Image-2.1`、`Qwen-Image`、`MOSS-Image`、`FLUX.2`、`FLUX.3`、`Ideogram 4.6`、`Z-Image`、`FIBO 2.0`）跨次运行参考态清理与自动绑定。
+- **全 4-SM 性能升级与 `QuantFuncFastVAE` 正交 Python API 选项：** 全面提升 `Krea-2-Turbo`、`Qwen-Image-2.1`、`LTX-2.5 22B` 与 `MiniMax-H3-Image` 在全四代 GPU 上的 4-bit 端到端速度与细节清晰度（`QuantFuncH3Loader` 默认 `refine_steps` 由 `0` 升至 `2`、新增 `ends` 锚点，同时全部 44 份开箱示例工作流统一将加载器 `refine_steps` 设为 `0` 以获得默认最快速度；`QuantFuncH3ImageLoader` 裸节点默认维持 `0`，并保留显式 `quality_enhance` 工作流预置）；在 Python API 侧新增正交的 `attention_mode`（`auto` / `fp16` / `bf16` / `int8` / `i4xi8` / `int4_pv8` / `int4` / `sparse`，默认 `"auto"`）与 `sparse_attention`（`auto` / `on` / `off` / `true` / `false`，默认 `"auto"`，LTX-2.5 VAE 不支持稀疏注意力）选项，同时保持 ComfyUI `QuantFuncFastVAE` 节点 UI 简洁（仅 `vae_name` + `parallel_config`）。
+- **多卡并行、`QuantFuncFastCLIP` 全 4-SM 加速、显存卸载集成与 `LTXVReferenceAudio` 修复：** 补齐 Transformer + VAE 全栈多卡并行、全 4-SM `QuantFuncFastCLIP` 加速、ComfyUI 显存卸载节点 `QuantFuncUnloadVRAM` 与低显存多模型切换稳定性改进、LoRA 转换引导提示，以及 LTX-2.5 参考音频人声静音修复。
+- **引擎兼容性：** 对应 Engine `0.0.30`（ABI v17，覆盖 `SM75` / `SM86` / `SM89` / `SM120`，Linux & Windows，CUDA 12/13；`configs/engine_manifest.json` 已随 Engine `0.0.30` 终版签名发布同步更新）。
+
+---
+
 ## [0.0.24] - 2026-12-18 (Engine 0.0.29)
 
 ### English

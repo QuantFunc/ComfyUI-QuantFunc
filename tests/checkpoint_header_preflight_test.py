@@ -27,6 +27,10 @@ from unittest import mock
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
+_TESTS_DIR = Path(__file__).resolve().parent
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+from _source_map import read_logical_source  # noqa: E402
 
 import qf_file_hints  # noqa: E402
 
@@ -596,7 +600,7 @@ class CheckpointHeaderPreflightTests(unittest.TestCase):
 
     def test_mutations_audio_guard_format_check_and_run_family_load_wiring(self):
         # Mutation 1: Dropping H3 audio check admits H3-Image on minimax-h3 loader -> RED
-        src = (PLUGIN_ROOT / "qf_file_hints.py").read_text(encoding="utf-8")
+        src = read_logical_source(PLUGIN_ROOT, "qf_file_hints.py")
         tree = ast.parse(src)
         fn_ast = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "detect_family_from_keys")
         mut_audio = copy.deepcopy(fn_ast)
@@ -629,7 +633,7 @@ class CheckpointHeaderPreflightTests(unittest.TestCase):
                     qf_file_hints.verify_checkpoint_header_for_family(p_bf16, "minimax-h3")
 
         # Integration & Mutation 3 (unconditional, never skipped): Real _run_family_load admits Cobijada & b25-49-int8
-        init_tree = ast.parse((PLUGIN_ROOT / "__init__.py").read_text(encoding="utf-8"))
+        init_tree = ast.parse(read_logical_source(PLUGIN_ROOT, "__init__.py"))
         rfl_ast = next(n for n in ast.walk(init_tree) if isinstance(n, ast.FunctionDef) and n.name == "_run_family_load")
         p_cob = _make_canonical_ckpt(
             self.tmp / "Cobijada_H3_Hybrid_Uncensored_pruned_hybrid_int8_convrot_pruned.safetensors",
@@ -644,21 +648,41 @@ class CheckpointHeaderPreflightTests(unittest.TestCase):
         )
         built = []
         fake_loader_sig = types.SimpleNamespace(set=lambda v: "tok", reset=lambda t: None)
+        import logging as _logging
+        import qf_multigpu as _qmg_mod
+        util_stub = types.SimpleNamespace(
+            _loader_sig=lambda *a: a,
+            _family_preset=lambda fam: "minimax-h3-fl2va",
+            _shipped_presets=lambda fam: ["minimax-h3-fl2va"],
+            _load_model_config=lambda cfg: ("/bundle", h3_manifest),
+            _resolve_transformer=lambda name: name,
+            _log=_logging.getLogger("qf_preflight_test"),
+            qfmp=types.SimpleNamespace(LOADER_SIG=fake_loader_sig),
+        )
         env_rfl = {
-            "_loader_sig": lambda *a: a,
-            "_family_preset": lambda fam: "minimax-h3-fl2va",
-            "_shipped_presets": lambda fam: ["minimax-h3-fl2va"],
-            "_load_model_config": lambda cfg: ("/bundle", h3_manifest),
+            "_util": util_stub,
+            "_qmg": _qmg_mod,
+            "_loader_sig": util_stub._loader_sig,
+            "_family_preset": util_stub._family_preset,
+            "_shipped_presets": util_stub._shipped_presets,
+            "_load_model_config": util_stub._load_model_config,
             "_FAMILY_BUILDERS": {"minimax-h3": lambda **kw: (built.append(kw), "ok-patcher")[1]},
-            "_resolve_transformer": lambda name: name,
-            "qfmp": types.SimpleNamespace(LOADER_SIG=fake_loader_sig),
+            "_resolve_transformer": util_stub._resolve_transformer,
+            "qfmp": util_stub.qfmp,
         }
         pkg_stub = types.ModuleType("_qf_preflight_pkg")
         pkg_stub.__path__ = [str(PLUGIN_ROOT)]
+        nodes_stub = types.ModuleType("_qf_preflight_pkg.nodes")
+        nodes_stub.__path__ = []
+        intro_stub = types.ModuleType("_qf_preflight_pkg.introspection")
+        intro_stub.__path__ = []
         sys.modules["_qf_preflight_pkg"] = pkg_stub
+        sys.modules["_qf_preflight_pkg.nodes"] = nodes_stub
+        sys.modules["_qf_preflight_pkg.introspection"] = intro_stub
+        sys.modules["_qf_preflight_pkg.introspection.safetensors_header"] = qf_file_hints
         sys.modules["_qf_preflight_pkg.qf_file_hints"] = qf_file_hints
-        env_rfl["__package__"] = "_qf_preflight_pkg"
-        env_rfl["__name__"] = "_qf_preflight_pkg.__init__"
+        env_rfl["__package__"] = "_qf_preflight_pkg.nodes"
+        env_rfl["__name__"] = "_qf_preflight_pkg.nodes.loaders"
         try:
             exec(compile(ast.Module(body=[copy.deepcopy(rfl_ast)], type_ignores=[]), "rfl_prod", "exec"), env_rfl)
             self.assertEqual(env_rfl["_run_family_load"]("minimax-h3", p_cob, None, True), "ok-patcher")
@@ -675,8 +699,14 @@ class CheckpointHeaderPreflightTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 env_mut["_run_family_load"]("minimax-h3", p_cob, None, True)
         finally:
-            sys.modules.pop("_qf_preflight_pkg.qf_file_hints", None)
-            sys.modules.pop("_qf_preflight_pkg", None)
+            for k in (
+                "_qf_preflight_pkg.introspection.safetensors_header",
+                "_qf_preflight_pkg.introspection",
+                "_qf_preflight_pkg.nodes",
+                "_qf_preflight_pkg.qf_file_hints",
+                "_qf_preflight_pkg",
+            ):
+                sys.modules.pop(k, None)
 
     def test_v027_new_family_discriminators_and_convrot_groupsize_rules(self):
         # 1) Diffusers FLUX.2 carrying .to_add_out. MUST still detect as flux2 (not hijacked by qwen-image)

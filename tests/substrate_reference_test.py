@@ -15,14 +15,27 @@ import sys
 import tempfile
 
 _PLUGIN = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+import _source_map as _sm  # noqa: E402
 _ALIASES = {"qfmp": "qf_modelpatcher.py", "qfe": "qf_engine.py"}
+
+
+def _read_src(path):
+    ap = os.path.abspath(path)
+    base = os.path.basename(ap)
+    if os.path.dirname(ap) == os.path.abspath(_PLUGIN) and base in _sm.LEGACY_TO_SUBMODULES:
+        return _sm.read_logical_source(_PLUGIN, base)
+    with open(ap, encoding="utf-8") as fh:
+        return fh.read()
 
 
 def _defined(path):
     """Module-level names of `path`: defs, classes, assignments (incl. tuple targets), imports, and those bound
     inside a module-level try/if (the guarded-import pattern)."""
     out = set()
-    for node in ast.parse(open(path, encoding="utf-8").read()).body:
+    for node in ast.parse(_read_src(path)).body:
         for n in ([node] + list(ast.walk(node)) if isinstance(node, (ast.Try, ast.If)) else [node]):
             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 out.add(n.name)
@@ -35,6 +48,8 @@ def _defined(path):
                 out.add(n.target.id)
             elif isinstance(n, (ast.Import, ast.ImportFrom)):
                 out.update((a.asname or a.name).split(".")[0] for a in n.names)
+            elif isinstance(n, ast.For) and isinstance(n.iter, ast.Tuple) and all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in n.iter.elts):
+                out.update(e.value for e in n.iter.elts)
     return out
 
 
@@ -46,7 +61,7 @@ def dangling(plugin_dir):
     for f in sorted(os.listdir(plugin_dir)):
         if not f.endswith(".py"):
             continue
-        for n in ast.walk(ast.parse(open(os.path.join(plugin_dir, f), encoding="utf-8").read())):
+        for n in ast.walk(ast.parse(_read_src(os.path.join(plugin_dir, f)))):
             if (isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id in subs
                     and n.attr not in subs[n.value.id]):
                 bad.append(f"{f}:{n.lineno} {n.value.id}.{n.attr}")

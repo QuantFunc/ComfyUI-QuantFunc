@@ -13,6 +13,10 @@ import unittest
 from unittest import mock
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
+_TESTS_DIR = Path(__file__).resolve().parent
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+from _source_map import read_logical_source  # noqa: E402
 PKG_NAME = "qf_native_load_progress_test_pkg"
 
 
@@ -479,7 +483,7 @@ class LoadProgressCbTests(unittest.TestCase):
         self.assertEqual(_json.loads(lines[-1]), [["cb", True, False], ["none", True, False]])
 
         # 4. AST mutations verify monotonicity/dedup, TLS finally pop, and drain order guards
-        eng_tree = ast.parse((PLUGIN_DIR / "qf_engine.py").read_text(encoding="utf-8"))
+        eng_tree = ast.parse(read_logical_source(PLUGIN_DIR, "qf_engine.py"))
 
         # Mutation (a): drop pct <= self._last_pct guard in _LoadProgressSink.update
         sink_ast = next(n for n in eng_tree.body if isinstance(n, ast.ClassDef) and n.name == "_LoadProgressSink")

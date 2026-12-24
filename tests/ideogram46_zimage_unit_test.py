@@ -42,6 +42,9 @@ def _ensure_comfy_on_path():
 
 _COMFY_ROOT = _ensure_comfy_on_path()
 if _COMFY_ROOT is None:
+    if __name__ == "__main__":
+        print("[SKIP] COMFY_ROOT not available; set COMFY_ROOT to run ComfyUI unit tests")
+        sys.exit(77)
     pytest.skip("COMFY_ROOT not available; set COMFY_ROOT to run ComfyUI unit tests", allow_module_level=True)
 
 _saved_argv = list(sys.argv)
@@ -559,6 +562,44 @@ def test_compat047_attention_mask_trim_all_zero_hole_and_edit_guard(monkeypatch)
 
 
 # ── P03: attention_backend forwarding, M10 R1/R2 mutation, OpSec/banned terms ─
+
+
+def test_ideogram46_example_workflows_use_auto_attn_backend():
+    import json
+    from pathlib import Path
+
+    sys.path.insert(0, _TESTS_DIR)
+    bt = importlib.import_module("_banned_terms")
+
+    for wf_name in ("QuantFunc-Ideogram46-t2i.json", "QuantFunc-Ideogram46-edit.json"):
+        wf_path = Path(_PLUGIN_DIR) / "example_workflows" / wf_name
+        data = json.loads(wf_path.read_text(encoding="utf-8"))
+        by_id = {n["id"]: n for n in data["nodes"]}
+
+        loader_node = by_id[2]
+        assert loader_node["type"] == "QuantFuncIdeogram46Loader"
+        assert loader_node["widgets_values"][2] == "auto", wf_name
+        assert loader_node["widgets_values_named"]["attention_backend"] == "auto", wf_name
+
+        clip_node = by_id[3]
+        assert clip_node["type"] == "QuantFuncFastCLIP"
+        assert clip_node["widgets_values"][2] == "int8", wf_name
+        assert clip_node["widgets_values_named"]["attention_backend"] == "int8", wf_name
+
+        note_node = by_id[1]
+        assert note_node["type"] == "MarkdownNote"
+        note_text = note_node["widgets_values"][0]
+        assert note_node["widgets_values_named"]["text"] == note_text, wf_name
+        assert bt.term_hits(note_text) == [], f"term_hits in {wf_name}: {bt.term_hits(note_text)}"
+        assert bt.mode_id_hits(note_text) == [], f"mode_id_hits in {wf_name}: {bt.mode_id_hits(note_text)}"
+        assert "pre-set to `auto`" in note_text, wf_name
+        assert "预置 **`auto`**" in note_text, wf_name
+        for stale in ("pre-set to int8", "pre-set to `int8`", "预置 int8", "预置 **`int8`**"):
+            assert stale not in note_text, f"stale wording {stale!r} in {wf_name}"
+        attn_lines = [line for line in note_text.splitlines() if "`attention_backend`" in line]
+        assert len(attn_lines) == 2, f"expected EN+ZH attention_backend lines in {wf_name}, got {attn_lines}"
+        for line in attn_lines:
+            assert bt.desc_hits(line) == [], f"desc_hits in {wf_name} line {line!r}: {bt.desc_hits(line)}"
 
 
 def test_ideogram46_attention_backend_auto_fp16_and_explicit_passthrough(monkeypatch):

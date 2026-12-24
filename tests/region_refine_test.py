@@ -36,6 +36,13 @@ import numpy as np
 import torch
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
+_TESTS_DIR = Path(__file__).resolve().parent
+if str(PLUGIN_ROOT) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT))
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+from _source_map import LEGACY_TO_SUBMODULES  # noqa: E402
+
 DETECT_PATH = PLUGIN_ROOT / "qf_face_detect.py"
 REFINE_PATH = PLUGIN_ROOT / "qf_region_refine.py"
 SOL_PATH = PLUGIN_ROOT / "qf_sol.py"
@@ -3847,39 +3854,65 @@ class TestFourPillarsConsistency(unittest.TestCase):
         )
 
 
+def _run_mutated_legacy_impl(tc, legacy_filename, mutator, test_cls, method_name, *, expected_exc=AssertionError):
+    import importlib  # noqa: PLC0415
+
+    candidates = list(LEGACY_TO_SUBMODULES.get(legacy_filename, ())) + [legacy_filename]
+    chosen_rel = None
+    mutated = None
+    last_exc = None
+    for cand in candidates:
+        p = PLUGIN_ROOT / cand
+        if not p.is_file():
+            continue
+        orig = p.read_text(encoding="utf-8")
+        try:
+            out = mutator(orig)
+        except AssertionError as exc:
+            last_exc = exc
+            continue
+        if out != orig:
+            chosen_rel = cand
+            mutated = out
+            break
+    if chosen_rel is None or mutated is None:
+        if last_exc is not None:
+            raise last_exc
+        tc.fail(f"mutation did not alter {legacy_filename} (checked {candidates})")
+
+    parts = Path(chosen_rel).with_suffix("").parts
+    dotted = ".".join(parts)
+    real_owner = importlib.import_module(dotted)
+    saved = dict(real_owner.__dict__)
+    crp_mod = None
+    saved_adapters = None
+    try:
+        with mock.patch("atexit.register", lambda *_a, **_kw: None):
+            exec(compile(mutated, str(PLUGIN_ROOT / chosen_rel), "exec"), real_owner.__dict__)
+        if dotted == "qf_internal.enhance.vlm_conditioning":
+            crp_mod = importlib.import_module("qf_internal.enhance.crop_stitch")
+            saved_adapters = crp_mod.MODEL_REFINE_ADAPTERS
+            crp_mod.MODEL_REFINE_ADAPTERS = tuple(
+                real_owner.__dict__.get(cls.__name__, cls) for cls in saved_adapters
+            )
+        with tc.assertRaises(expected_exc):
+            test_cls(method_name).debug()
+    finally:
+        if crp_mod is not None and saved_adapters is not None:
+            crp_mod.MODEL_REFINE_ADAPTERS = saved_adapters
+        real_owner.__dict__.clear()
+        real_owner.__dict__.update(saved)
+
+
 class TestMutations(unittest.TestCase):
     def _run_mutated_refine(self, mutator, test_cls, method_name, *, expected_exc=AssertionError):
-        orig = REFINE_PATH.read_text(encoding="utf-8")
-        mutated = mutator(orig)
-        self.assertNotEqual(mutated, orig, "mutation did not alter qf_region_refine.py")
-        mut_mod = types.ModuleType("qf_region_refine_mutated")
-        exec(compile(mutated, str(REFINE_PATH), "exec"), mut_mod.__dict__)
-        with mock.patch.object(sys.modules[__name__], "refine_mod", mut_mod):
-            with self.assertRaises(expected_exc):
-                test_cls(method_name).debug()
+        _run_mutated_legacy_impl(self, "qf_region_refine.py", mutator, test_cls, method_name, expected_exc=expected_exc)
 
     def _run_mutated_detect(self, mutator, test_cls, method_name, *, expected_exc=AssertionError):
-        orig = DETECT_PATH.read_text(encoding="utf-8")
-        mutated = mutator(orig)
-        self.assertNotEqual(mutated, orig, "mutation did not alter qf_face_detect.py")
-        mut_mod = types.ModuleType("qf_face_detect_mutated")
-        exec(compile(mutated, str(DETECT_PATH), "exec"), mut_mod.__dict__)
-        with mock.patch.object(sys.modules[__name__], "detect_mod", mut_mod):
-            with self.assertRaises(expected_exc):
-                test_cls(method_name).debug()
+        _run_mutated_legacy_impl(self, "qf_face_detect.py", mutator, test_cls, method_name, expected_exc=expected_exc)
 
     def _run_mutated_face_id(self, mutator, test_cls, method_name, *, expected_exc=AssertionError):
-        orig = FACE_ID_PATH.read_text(encoding="utf-8")
-        mutated = mutator(orig)
-        self.assertNotEqual(mutated, orig, "mutation did not alter qf_face_id.py")
-        mut_mod = types.ModuleType("qf_face_id")
-        exec(compile(mutated, str(FACE_ID_PATH), "exec"), mut_mod.__dict__)
-        with (
-            mock.patch.object(sys.modules[__name__], "face_id_mod", mut_mod),
-            mock.patch.dict(sys.modules, {"qf_face_id": mut_mod}),
-        ):
-            with self.assertRaises(expected_exc):
-                test_cls(method_name).debug()
+        _run_mutated_legacy_impl(self, "qf_face_id.py", mutator, test_cls, method_name, expected_exc=expected_exc)
 
     # M-C1
     def test_mutation_adapters_caught(self):
@@ -3951,9 +3984,9 @@ class TestMutations(unittest.TestCase):
     # M-U1
     def test_mutation_shot_cut_isolation_caught(self):
         def mut_disable_shot_cuts(src):
-            target = "if shot_cut_b and n_frames >= 2 * SHOT_CUT_MIN_FRAMES:\n            shot_segments = _detect_shot_cuts(rgb)"
+            target = "if shot_cut_b and n_frames >= 2 * _det.SHOT_CUT_MIN_FRAMES:\n            shot_segments = _det._detect_shot_cuts(rgb)"
             self.assertIn(target, src)
-            return src.replace(target, "if False:\n            shot_segments = _detect_shot_cuts(rgb)", 1)
+            return src.replace(target, "if False:\n            shot_segments = _det._detect_shot_cuts(rgb)", 1)
 
         self._run_mutated_detect(mut_disable_shot_cuts, TestFourPillarsConsistency, "test_per_shot_v1_v2_mixed_empty_segment_and_bad_v3")
 
@@ -4337,11 +4370,11 @@ class TestMutations(unittest.TestCase):
         )
 
         def mut_uncouple_alpha_sharp_from_scale(src):
-            target = "alpha_sharp = 1.0 - 0.70 * (1.0 - alpha_scale) * _smoothstep(sharpness, ADAPTIVE_SHARP_BLUR, ADAPTIVE_SHARP_CRISP)"
+            target = "alpha_sharp = 1.0 - 0.70 * (1.0 - alpha_scale) * _smoothstep(sharpness, _vlm.ADAPTIVE_SHARP_BLUR, _vlm.ADAPTIVE_SHARP_CRISP)"
             self.assertIn(target, src)
             return src.replace(
                 target,
-                "alpha_sharp = 1.0 - 0.70 * _smoothstep(sharpness, ADAPTIVE_SHARP_BLUR, ADAPTIVE_SHARP_CRISP)",
+                "alpha_sharp = 1.0 - 0.70 * _smoothstep(sharpness, _vlm.ADAPTIVE_SHARP_BLUR, _vlm.ADAPTIVE_SHARP_CRISP)",
                 1,
             )
 
@@ -4943,7 +4976,20 @@ class TestTrack5V2(unittest.TestCase):
                 negative=neg_multi, ref_images=torch.from_numpy(ref_ab), clip=vlm_clip, cfg=2.5,
                 steps=2, denoise=0.30, refine_mode="refine",
             )
-            self.assertEqual(len(tok_prompts), 0, "refine auto must not wake 32B VLM on 16GB/default env")
+            # v0.0.25 UT-5.5: VLM <Picture 1> runs in BOTH refine & redraw under auto while preserving prompt.
+            self.assertEqual(len(tok_prompts), 2, "refine auto must encode VLM <Picture 1> pos+neg pair")
+        tok_prompts.clear()
+        with (
+            mock.patch.object(refine_mod, "_require_enhance_lib", return_value=fake_lib),
+            mock.patch.object(refine_mod, "_run_euler_low_denoise", side_effect=lambda wm, lat, pc, nc, **kw: lat),
+            mock.patch.dict(os.environ, {"QF_ENHANCE_REF_VLM_ENCODE": "off"}),
+        ):
+            node.refine(
+                torch.from_numpy(vid_vlm), trk_64, h3_vid_mp, h3_vae_full, pos_multi,
+                negative=neg_multi, ref_images=torch.from_numpy(ref_ab), clip=vlm_clip, cfg=2.5,
+                steps=2, denoise=0.30, refine_mode="refine",
+            )
+            self.assertEqual(len(tok_prompts), 0, "QF_ENHANCE_REF_VLM_ENCODE=off must skip VLM encode")
 
         # Empty-string refusal on custom clip gracefully strips minimax_token_tags from both branches
         class _FailEmptyClip(_FakeH3VLMClip):
@@ -5463,10 +5509,14 @@ class TestTrack5V2(unittest.TestCase):
         })())
 
         # (a) Heterogeneous SM refusal even when parallel_config=None (model metadata path!)
+        hetero_inv = (
+            multigpu_mod.GpuInfo(index=0, name="RTX 4090", sm=89, total_vram_bytes=24 << 30),
+            multigpu_mod.GpuInfo(index=1, name="RTX 3090", sm=86, total_vram_bytes=24 << 30),
+        )
         with (
             mock.patch.object(refine_mod, "_require_enhance_lib", return_value=fake_lib),
             mock.patch.object(refine_mod, "_run_euler_low_denoise", side_effect=lambda wm, lat, pc, nc, **kw: lat),
-            mock.patch.object(torch.cuda, "get_device_capability", side_effect=lambda d: (8, 9) if int(d) == 0 else (8, 6)),
+            mock.patch.object(multigpu_mod, "probe_gpu_inventory", return_value=hetero_inv),
         ):
             with self.assertRaisesRegex(RuntimeError, "heterogeneous"):
                 node.refine(vid, trk2, mp_2gpu, wan_vae, pos, identity_anchor=False)
@@ -6503,6 +6553,192 @@ class TestTrack5V2(unittest.TestCase):
                     node.refine(vid, trk2, mp_keyed, wan_vae, pos, steps=2, denoise=0.35, identity_anchor=False, adaptive_denoise=False)
                 self.assertEqual(lib_k._state["auth_configure_calls"][-1]["api_key"], explicit_key)
 
+    def test_rank_local_vae_proxy_multigpu_and_singlegpu_lock(self):
+        """C11-P/N/M (TB-1): Real ComfyVAE wrappers enforce native+world>1; _QfVae preserves duck-type; single/fallback VAEs serialize on _vae_lock."""
+        import threading  # noqa: PLC0415
+        import time  # noqa: PLC0415
+
+        saved_mods = {
+            name: sys.modules.get(name)
+            for name in (
+                "comfy",
+                "comfy.model_management",
+                "comfy.model_patcher",
+                "comfy.sd",
+                "comfy.ldm",
+                "comfy.ldm.minimax",
+                "comfy.ldm.minimax.vae",
+            )
+        }
+        sys_path_added = str(PLUGIN_ROOT) not in sys.path
+        if sys_path_added:
+            sys.path.insert(0, str(PLUGIN_ROOT))
+        h3_vae_mod = None
+        fast_vae_mod = None
+        try:
+            comfy_pkg = types.ModuleType("comfy")
+            comfy_mm = types.ModuleType("comfy.model_management")
+            comfy_mm.intermediate_device = lambda: torch.device("cpu")
+            comfy_mm.vae_offload_device = lambda: torch.device("cpu")
+            comfy_mm.archive_model_dtypes = lambda *_a, **_kw: None
+            comfy_mm.dtype_size = lambda _dt: 2
+            comfy_mm.get_torch_device = lambda: torch.device("cpu")
+            comfy_mm.get_free_memory = lambda *_a, **_kw: 8 * 1024**3
+            comfy_mp = types.ModuleType("comfy.model_patcher")
+            comfy_mp.ModelPatcher = type("ModelPatcher", (), {})
+            comfy_mp.CoreModelPatcher = type("CoreModelPatcher", (), {})
+            comfy_sd = types.ModuleType("comfy.sd")
+            comfy_sd.VAE = type("VAE", (), {})
+            comfy_ldm = types.ModuleType("comfy.ldm")
+            comfy_mmx = types.ModuleType("comfy.ldm.minimax")
+            comfy_mmx_vae = types.ModuleType("comfy.ldm.minimax.vae")
+            comfy_mmx_vae.MiniMaxH3VideoVAE = type("MiniMaxH3VideoVAE", (), {})
+            sys.modules["comfy"] = comfy_pkg
+            sys.modules["comfy.model_management"] = comfy_mm
+            sys.modules["comfy.model_patcher"] = comfy_mp
+            sys.modules["comfy.sd"] = comfy_sd
+            sys.modules["comfy.ldm"] = comfy_ldm
+            sys.modules["comfy.ldm.minimax"] = comfy_mmx
+            sys.modules["comfy.ldm.minimax.vae"] = comfy_mmx_vae
+
+            if "qf_engine" not in sys.modules:
+                _load_module("qf_engine", ENGINE_PATH)
+            h3_vae_mod = _load_module("qf_h3_vae_c11_test", PLUGIN_ROOT / "qf_h3_vae.py")
+            fast_vae_mod = _load_module("qf_fast_vae_c11_test", PLUGIN_ROOT / "qf_fast_vae.py")
+            h3_vae_mod._COMFY_CLASSES_CACHE = None
+            fast_vae_mod._FAST_COMFY_CLASSES_CACHE = None
+            _, H3ComfyVaeCls = h3_vae_mod._get_comfy_vae_classes()
+            _, FastComfyVaeCls = fast_vae_mod._get_fast_comfy_vae_classes()
+
+            # 1) TB-1 Positive: Real _QuantFuncH3ComfyVAE & _QuantFuncFastComfyVAE with 2 GPUs & native handle
+            for cls in (H3ComfyVaeCls, FastComfyVaeCls):
+                v_2g = object.__new__(cls)
+                v_2g.first_stage_model = SimpleNamespace(
+                    _qf_is_native_vae=True, _qf=object(), _parallel_devices=(0, 1)
+                )
+                self.assertEqual(v_2g._qf_parallel_world_size, 2)
+                self.assertIs(v_2g._qf_supports_rank_local, True)
+
+                seen = []
+                v_2g.encode_rank_local = lambda x, *, parallel_rank_pin=0, device_id=None, _s=seen: (_s.append(("enc", parallel_rank_pin, device_id)) or x)
+                v_2g.decode_rank_local = lambda z, *, parallel_rank_pin=0, device_id=None, _s=seen: (_s.append(("dec", parallel_rank_pin, device_id)) or z)
+                p0 = refine_mod._RankLocalVAEProxy(v_2g, rank=0, device_id=0, vae_lock=threading.Lock(), required_world=2)
+                p1 = refine_mod._RankLocalVAEProxy(v_2g, rank=1, device_id=1, vae_lock=threading.Lock(), required_world=2)
+                self.assertTrue(p0._supports_rank_local)
+                self.assertTrue(p1._supports_rank_local)
+                p0.encode(torch.zeros((1, 8, 8, 3)))
+                p1.decode(torch.zeros((1, 16, 1, 1, 1)))
+                self.assertEqual(seen, [("enc", 0, 0), ("dec", 1, 1)])
+
+                # 2) C11-N: 1-GPU (devices=None), Python fallback (_qf_is_native_vae=False or _qf=None), and 4-DiT vs 2-VAE
+                v_1g = object.__new__(cls)
+                v_1g.first_stage_model = SimpleNamespace(_qf_is_native_vae=True, _qf=object(), _parallel_devices=None)
+                self.assertEqual(v_1g._qf_parallel_world_size, 1)
+                self.assertIs(v_1g._qf_supports_rank_local, False)
+
+                v_fb_flag = object.__new__(cls)
+                v_fb_flag.first_stage_model = SimpleNamespace(_qf_is_native_vae=False, _qf=object(), _parallel_devices=(0, 1))
+                self.assertEqual(v_fb_flag._qf_parallel_world_size, 1)
+                self.assertIs(v_fb_flag._qf_supports_rank_local, False)
+
+                v_fb_none = object.__new__(cls)
+                v_fb_none.first_stage_model = SimpleNamespace(_qf_is_native_vae=True, _qf=None, _parallel_devices=(0, 1))
+                self.assertEqual(v_fb_none._qf_parallel_world_size, 1)
+                self.assertIs(v_fb_none._qf_supports_rank_local, False)
+
+                self.assertIs(refine_mod._RankLocalVAEProxy._probe_rank_local(v_2g, rank=0, required_world=4), False)
+                self.assertIs(refine_mod._RankLocalVAEProxy._probe_rank_local(v_2g, rank=2, required_world=2), False)
+        finally:
+            if h3_vae_mod is not None:
+                h3_vae_mod._COMFY_CLASSES_CACHE = None
+            if fast_vae_mod is not None:
+                fast_vae_mod._FAST_COMFY_CLASSES_CACHE = None
+            for name, orig in saved_mods.items():
+                if orig is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = orig
+            if sys_path_added and str(PLUGIN_ROOT) in sys.path:
+                sys.path.remove(str(PLUGIN_ROOT))
+
+        # 3) TB-1 Positive: Third-party / test stub lacking both attributes keeps duck-type fallback
+        stub_pins = []
+
+        class _QfVaeDuckStub:
+            def encode(self, x, parallel_rank_pin=None):
+                stub_pins.append(("enc", parallel_rank_pin))
+                return x
+
+            def decode(self, z, parallel_rank_pin=None):
+                stub_pins.append(("dec", parallel_rank_pin))
+                return z
+
+        duck_proxy = refine_mod._RankLocalVAEProxy(_QfVaeDuckStub(), rank=1, device_id=1, required_world=2)
+        self.assertTrue(duck_proxy._supports_rank_local)
+        duck_proxy.encode(torch.zeros((1, 8, 8, 3)))
+        duck_proxy.decode(torch.zeros((1, 16, 1, 1, 1)))
+        self.assertEqual(stub_pins, [("enc", 1), ("dec", 1)])
+
+        # 3b) Explicit _qf_supports_rank_local=False MUST override duck-typed parallel_rank_pin when world attr is absent (kills M28)
+        class _QfVaeOptOutStub(_QfVaeDuckStub):
+            _qf_supports_rank_local = False
+
+        optout_proxy = refine_mod._RankLocalVAEProxy(_QfVaeOptOutStub(), rank=1, device_id=1, required_world=2)
+        self.assertIs(optout_proxy._supports_rank_local, False)
+
+        # 4) C11-N: Concurrent Rank 0 + Rank 1 serialization on non-rank-local VAE prevents CA_VD_BUSY
+        state_busy = {"in_flight": 0, "busy_hits": 0, "pins": []}
+        st_lock = threading.Lock()
+        shared_vae_lock = threading.Lock()
+
+        class _SingleGpuNonReentrantVae:
+            _qf_parallel_world_size = 1
+            _qf_supports_rank_local = False
+
+            def _guarded(self, tag, tensor, parallel_rank_pin=None):
+                state_busy["pins"].append((tag, parallel_rank_pin))
+                with st_lock:
+                    if state_busy["in_flight"] > 0:
+                        state_busy["busy_hits"] += 1
+                        raise RuntimeError("CA_VD_BUSY")
+                    state_busy["in_flight"] += 1
+                try:
+                    time.sleep(0.03)
+                    return tensor
+                finally:
+                    with st_lock:
+                        state_busy["in_flight"] -= 1
+
+            def encode(self, x, parallel_rank_pin=None):
+                return self._guarded("enc", x, parallel_rank_pin)
+
+            def decode(self, z, parallel_rank_pin=None):
+                return self._guarded("dec", z, parallel_rank_pin)
+
+        sv = _SingleGpuNonReentrantVae()
+        pr0 = refine_mod._RankLocalVAEProxy(sv, rank=0, device_id=0, vae_lock=shared_vae_lock, required_world=2)
+        pr1 = refine_mod._RankLocalVAEProxy(sv, rank=1, device_id=1, vae_lock=shared_vae_lock, required_world=2)
+        self.assertIs(pr0._supports_rank_local, False)
+        self.assertIs(pr1._supports_rank_local, False)
+        worker_errs = []
+
+        def _call_proxy(pr):
+            try:
+                pr.encode(torch.zeros((1, 8, 8, 3)))
+                pr.decode(torch.zeros((1, 16, 1, 1, 1)))
+            except BaseException as exc:  # noqa: BLE001
+                worker_errs.append(exc)
+
+        th0 = threading.Thread(target=_call_proxy, args=(pr0,))
+        th1 = threading.Thread(target=_call_proxy, args=(pr1,))
+        th0.start()
+        th1.start()
+        th0.join(timeout=3.0)
+        th1.join(timeout=3.0)
+        self.assertEqual(worker_errs, [])
+        self.assertEqual(state_busy["busy_hits"], 0)
+        self.assertTrue(all(pin is None for _t, pin in state_busy["pins"]))
+
 
 class TestTrack5Mutations(unittest.TestCase):
     """Independent mutation arms M4..M7, M9..M13 catching v0.0.28 regressions."""
@@ -6548,7 +6784,7 @@ class TestTrack5Mutations(unittest.TestCase):
             return src.replace(target, 'meta["minimax_refs"] = list(meta.get("minimax_refs") or []) + [dict(ref_one)]', 1)
 
         def mut_neg_tags(src):
-            target = '            vlm_neg = _encode_one("")'
+            target = "            vlm_neg = _encode_one(eff_neg_text)"
             self.assertIn(target, src)
             return src.replace(target, '            vlm_neg = [[torch.ones((1, 1, 8), dtype=torch.float32), {"minimax_token_tags": torch.ones((1, 8), dtype=torch.int64)}]]', 1)
 
@@ -6588,7 +6824,7 @@ class TestTrack5Mutations(unittest.TestCase):
     # M10
     def test_m10_missing_stream_sync_before_free_caught(self):
         def mut_sync(src):
-            target = "_drain_rank_streams(eff_devices, native, torch_mod=torch)"
+            target = "_vlm._drain_rank_streams(eff_devices, native, torch_mod=torch)"
             self.assertIn(target, src)
             return src.replace(target, "pass")
 
@@ -6752,7 +6988,7 @@ class TestTrack5Mutations(unittest.TestCase):
     # M14
     def test_m14_sahi_frame_filter_caught(self):
         def mut_skip_frame_filter(src):
-            target = "sahi_indices = _filter_sahi_sample_indices(dets, sample_indices, min_px_i, sahi_mode)"
+            target = "sahi_indices = _det._filter_sahi_sample_indices(dets, sample_indices, min_px_i, sahi_mode)"
             self.assertIn(target, src)
             return src.replace(target, "sahi_indices = list(sample_indices)", 1)
 
@@ -6830,6 +7066,29 @@ class TestTrack5Mutations(unittest.TestCase):
             mut_skip_gate,
             TestTrack5V2,
             "test_multigpu_entitlement_gate_and_qfe_missing_fail_closed",
+        )
+
+    # M-C11
+    def test_m28_rank_local_vae_proxy_world_and_shortcircuit_caught(self):
+        def mut_skip_explicit_false(src):
+            target = (
+                "        explicit = getattr(vae, \"_qf_supports_rank_local\", None)\n"
+                "        if explicit is False:\n"
+                "            return False"
+            )
+            self.assertIn(target, src)
+            return src.replace(
+                target,
+                "        explicit = getattr(vae, \"_qf_supports_rank_local\", None)\n"
+                "        if False:\n"
+                "            return False",
+                1,
+            )
+
+        self._run_mutated_refine(
+            mut_skip_explicit_false,
+            TestTrack5V2,
+            "test_rank_local_vae_proxy_multigpu_and_singlegpu_lock",
         )
 
 

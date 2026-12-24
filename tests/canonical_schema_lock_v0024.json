@@ -1,0 +1,4235 @@
+{
+  "commit_sha": "0eaac2d",
+  "git_ref": "0eaac2d",
+  "node_count": 37,
+  "nodes": {
+    "QuantFuncConditionSelect": {
+      "class_name": "QuantFuncConditionSelect",
+      "function": "apply",
+      "function_params": {
+        "has_kwarg": true,
+        "has_vararg": false,
+        "kwonly": [],
+        "positional": [
+          "model",
+          "enabled",
+          "mode",
+          "target_drop_ratio",
+          "residual_threshold",
+          "motion_threshold",
+          "schedule",
+          "dense_tail_steps",
+          "select_vlm_vision",
+          "provider",
+          "reference_pixels",
+          "custom_keep_mask",
+          "reference_audio",
+          "custom_audio_keep_mask",
+          "audio_mode",
+          "audio_residual_threshold",
+          "audio_max_drop_ratio"
+        ]
+      },
+      "input_specs": {
+        "audio_max_drop_ratio": {
+          "default": 0.35,
+          "type": "FLOAT"
+        },
+        "audio_mode": {
+          "choices": [
+            "threshold",
+            "priority",
+            "hybrid"
+          ],
+          "default": "threshold",
+          "type": "COMBO"
+        },
+        "audio_residual_threshold": {
+          "default": 0.65,
+          "type": "FLOAT"
+        },
+        "custom_audio_keep_mask": {
+          "type": "MASK"
+        },
+        "custom_audio_keep_mask_10": {
+          "type": "MASK"
+        },
+        "custom_audio_keep_mask_11": {
+          "type": "MASK"
+        },
+        "custom_audio_keep_mask_12": {
+          "type": "MASK"
+        },
+        "custom_audio_keep_mask_13": {
+          "type": "MASK"
+        },
+        "custom_audio_keep_mask_14": {
+          "type": "MASK"
+        },
+        "custom_audio_keep_mask_15": {
+          "type": "MASK"
+        },
+        "custom_audio_keep_mask_16": {
+          "type": "MASK"
+        },
+        "custom_audio_keep_mask_2": {
+          "type": "MASK"
+        },
+        "custom_audio_keep_mask_3": {
+          "type": "MASK"
+        },
+        "custom_audio_keep_mask_4": {
+          "type": "MASK"
+        },
+        "custom_audio_keep_mask_5": {
+          "type": "MASK"
+        },
+        "custom_audio_keep_mask_6": {
+          "type": "MASK"
+        },
+        "custom_audio_keep_mask_7": {
+          "type": "MASK"
+        },
+        "custom_audio_keep_mask_8": {
+          "type": "MASK"
+        },
+        "custom_audio_keep_mask_9": {
+          "type": "MASK"
+        },
+        "custom_keep_mask": {
+          "type": "MASK"
+        },
+        "custom_keep_mask_10": {
+          "type": "MASK"
+        },
+        "custom_keep_mask_11": {
+          "type": "MASK"
+        },
+        "custom_keep_mask_12": {
+          "type": "MASK"
+        },
+        "custom_keep_mask_13": {
+          "type": "MASK"
+        },
+        "custom_keep_mask_14": {
+          "type": "MASK"
+        },
+        "custom_keep_mask_15": {
+          "type": "MASK"
+        },
+        "custom_keep_mask_16": {
+          "type": "MASK"
+        },
+        "custom_keep_mask_2": {
+          "type": "MASK"
+        },
+        "custom_keep_mask_3": {
+          "type": "MASK"
+        },
+        "custom_keep_mask_4": {
+          "type": "MASK"
+        },
+        "custom_keep_mask_5": {
+          "type": "MASK"
+        },
+        "custom_keep_mask_6": {
+          "type": "MASK"
+        },
+        "custom_keep_mask_7": {
+          "type": "MASK"
+        },
+        "custom_keep_mask_8": {
+          "type": "MASK"
+        },
+        "custom_keep_mask_9": {
+          "type": "MASK"
+        },
+        "dense_tail_steps": {
+          "default": 0,
+          "type": "INT"
+        },
+        "enabled": {
+          "default": true,
+          "type": "BOOLEAN"
+        },
+        "mode": {
+          "choices": [
+            "threshold",
+            "priority",
+            "hybrid"
+          ],
+          "default": "threshold",
+          "type": "COMBO"
+        },
+        "model": {
+          "type": "MODEL"
+        },
+        "motion_threshold": {
+          "default": 5.0,
+          "type": "FLOAT"
+        },
+        "provider": {
+          "choices": [
+            "native_mb",
+            "custom_mask"
+          ],
+          "default": "native_mb",
+          "type": "COMBO"
+        },
+        "reference_audio": {
+          "type": "AUDIO"
+        },
+        "reference_audio_10": {
+          "type": "AUDIO"
+        },
+        "reference_audio_11": {
+          "type": "AUDIO"
+        },
+        "reference_audio_12": {
+          "type": "AUDIO"
+        },
+        "reference_audio_13": {
+          "type": "AUDIO"
+        },
+        "reference_audio_14": {
+          "type": "AUDIO"
+        },
+        "reference_audio_15": {
+          "type": "AUDIO"
+        },
+        "reference_audio_16": {
+          "type": "AUDIO"
+        },
+        "reference_audio_2": {
+          "type": "AUDIO"
+        },
+        "reference_audio_3": {
+          "type": "AUDIO"
+        },
+        "reference_audio_4": {
+          "type": "AUDIO"
+        },
+        "reference_audio_5": {
+          "type": "AUDIO"
+        },
+        "reference_audio_6": {
+          "type": "AUDIO"
+        },
+        "reference_audio_7": {
+          "type": "AUDIO"
+        },
+        "reference_audio_8": {
+          "type": "AUDIO"
+        },
+        "reference_audio_9": {
+          "type": "AUDIO"
+        },
+        "reference_pixels": {
+          "type": "IMAGE"
+        },
+        "reference_pixels_10": {
+          "type": "IMAGE"
+        },
+        "reference_pixels_11": {
+          "type": "IMAGE"
+        },
+        "reference_pixels_12": {
+          "type": "IMAGE"
+        },
+        "reference_pixels_13": {
+          "type": "IMAGE"
+        },
+        "reference_pixels_14": {
+          "type": "IMAGE"
+        },
+        "reference_pixels_15": {
+          "type": "IMAGE"
+        },
+        "reference_pixels_16": {
+          "type": "IMAGE"
+        },
+        "reference_pixels_2": {
+          "type": "IMAGE"
+        },
+        "reference_pixels_3": {
+          "type": "IMAGE"
+        },
+        "reference_pixels_4": {
+          "type": "IMAGE"
+        },
+        "reference_pixels_5": {
+          "type": "IMAGE"
+        },
+        "reference_pixels_6": {
+          "type": "IMAGE"
+        },
+        "reference_pixels_7": {
+          "type": "IMAGE"
+        },
+        "reference_pixels_8": {
+          "type": "IMAGE"
+        },
+        "reference_pixels_9": {
+          "type": "IMAGE"
+        },
+        "residual_threshold": {
+          "default": 1.5,
+          "type": "FLOAT"
+        },
+        "schedule": {
+          "choices": [
+            "static",
+            "prefix_sparse_tail_full"
+          ],
+          "default": "static",
+          "type": "COMBO"
+        },
+        "select_vlm_vision": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "target_drop_ratio": {
+          "default": 0.7,
+          "type": "FLOAT"
+        }
+      },
+      "optional_inputs": [
+        "provider",
+        "reference_pixels",
+        "custom_keep_mask",
+        "reference_audio",
+        "custom_audio_keep_mask",
+        "reference_pixels_2",
+        "reference_pixels_3",
+        "reference_pixels_4",
+        "reference_pixels_5",
+        "reference_pixels_6",
+        "reference_pixels_7",
+        "reference_pixels_8",
+        "reference_pixels_9",
+        "reference_pixels_10",
+        "reference_pixels_11",
+        "reference_pixels_12",
+        "reference_pixels_13",
+        "reference_pixels_14",
+        "reference_pixels_15",
+        "reference_pixels_16",
+        "custom_keep_mask_2",
+        "custom_keep_mask_3",
+        "custom_keep_mask_4",
+        "custom_keep_mask_5",
+        "custom_keep_mask_6",
+        "custom_keep_mask_7",
+        "custom_keep_mask_8",
+        "custom_keep_mask_9",
+        "custom_keep_mask_10",
+        "custom_keep_mask_11",
+        "custom_keep_mask_12",
+        "custom_keep_mask_13",
+        "custom_keep_mask_14",
+        "custom_keep_mask_15",
+        "custom_keep_mask_16",
+        "reference_audio_2",
+        "reference_audio_3",
+        "reference_audio_4",
+        "reference_audio_5",
+        "reference_audio_6",
+        "reference_audio_7",
+        "reference_audio_8",
+        "reference_audio_9",
+        "reference_audio_10",
+        "reference_audio_11",
+        "reference_audio_12",
+        "reference_audio_13",
+        "reference_audio_14",
+        "reference_audio_15",
+        "reference_audio_16",
+        "custom_audio_keep_mask_2",
+        "custom_audio_keep_mask_3",
+        "custom_audio_keep_mask_4",
+        "custom_audio_keep_mask_5",
+        "custom_audio_keep_mask_6",
+        "custom_audio_keep_mask_7",
+        "custom_audio_keep_mask_8",
+        "custom_audio_keep_mask_9",
+        "custom_audio_keep_mask_10",
+        "custom_audio_keep_mask_11",
+        "custom_audio_keep_mask_12",
+        "custom_audio_keep_mask_13",
+        "custom_audio_keep_mask_14",
+        "custom_audio_keep_mask_15",
+        "custom_audio_keep_mask_16",
+        "audio_mode",
+        "audio_residual_threshold",
+        "audio_max_drop_ratio"
+      ],
+      "required_inputs": [
+        "model",
+        "enabled",
+        "mode",
+        "target_drop_ratio",
+        "residual_threshold",
+        "motion_threshold",
+        "schedule",
+        "dense_tail_steps",
+        "select_vlm_vision"
+      ],
+      "validate_inputs_params": null
+    },
+    "QuantFuncFaceDetect": {
+      "class_name": "QuantFuncFaceDetect",
+      "function": "detect",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [],
+        "positional": [
+          "images",
+          "detector",
+          "max_faces",
+          "detect_stride",
+          "confidence",
+          "crop_factor",
+          "align_face",
+          "min_face_px",
+          "max_face_ratio",
+          "shot_cut_detect",
+          "parallel_config"
+        ]
+      },
+      "input_specs": {
+        "align_face": {
+          "default": true,
+          "type": "BOOLEAN"
+        },
+        "confidence": {
+          "default": 0.35,
+          "type": "FLOAT"
+        },
+        "crop_factor": {
+          "default": 2.0,
+          "type": "FLOAT"
+        },
+        "detect_stride": {
+          "default": 4,
+          "type": "INT"
+        },
+        "detector": {
+          "choices": [
+            "2.5g_bnkps.onnx"
+          ],
+          "default": "2.5g_bnkps.onnx",
+          "type": "COMBO"
+        },
+        "images": {
+          "type": "IMAGE"
+        },
+        "max_face_ratio": {
+          "default": 1.0,
+          "type": "FLOAT"
+        },
+        "max_faces": {
+          "default": 4,
+          "type": "INT"
+        },
+        "min_face_px": {
+          "default": 24,
+          "type": "INT"
+        },
+        "parallel_config": {
+          "type": "QF_PARALLEL_CONFIG"
+        },
+        "shot_cut_detect": {
+          "default": true,
+          "type": "BOOLEAN"
+        }
+      },
+      "optional_inputs": [
+        "max_faces",
+        "detect_stride",
+        "confidence",
+        "crop_factor",
+        "align_face",
+        "min_face_px",
+        "max_face_ratio",
+        "shot_cut_detect",
+        "parallel_config"
+      ],
+      "required_inputs": [
+        "images",
+        "detector"
+      ],
+      "validate_inputs_params": null
+    },
+    "QuantFuncFastCLIP": {
+      "class_name": "QuantFuncFastCLIP",
+      "function": "load_clip",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [
+          "_folder_paths",
+          "_lib",
+          "_comfy_load_clip",
+          "_native_builder"
+        ],
+        "positional": [
+          "clip_name",
+          "type",
+          "attention_backend",
+          "sparse_attn",
+          "device",
+          "vram_budget_mb",
+          "enable_cuda_graph",
+          "unload_after_encode"
+        ]
+      },
+      "input_specs": {
+        "attention_backend": {
+          "choices": [
+            "auto",
+            "int8",
+            "fp16",
+            "int4"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "clip_name": {
+          "type": "COMBO"
+        },
+        "device": {
+          "choices": [
+            "default",
+            "cpu"
+          ],
+          "default": "default",
+          "type": "COMBO"
+        },
+        "sparse_attn": {
+          "choices": [
+            "off",
+            "balanced",
+            "fast"
+          ],
+          "default": "off",
+          "type": "COMBO"
+        },
+        "type": {
+          "choices": [
+            "auto",
+            "stable_diffusion",
+            "stable_cascade",
+            "sd3",
+            "stable_audio",
+            "mochi",
+            "ltxv",
+            "pixart",
+            "cosmos",
+            "lumina2",
+            "wan",
+            "hidream",
+            "chroma",
+            "ace",
+            "omnigen2",
+            "qwen_image",
+            "hunyuan_image",
+            "flux2",
+            "ovis",
+            "longcat_image",
+            "cogvideox",
+            "lens",
+            "pixeldit",
+            "ideogram4",
+            "boogu",
+            "krea2",
+            "joyimage",
+            "mage",
+            "minimax",
+            "yue2",
+            "flux3",
+            "moss_image",
+            "fibo2",
+            "pan2"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        }
+      },
+      "optional_inputs": [
+        "device"
+      ],
+      "required_inputs": [
+        "clip_name",
+        "type",
+        "attention_backend",
+        "sparse_attn"
+      ],
+      "validate_inputs_params": {
+        "has_kwarg": true,
+        "has_vararg": false,
+        "kwonly": [],
+        "positional": [
+          "clip_name",
+          "type",
+          "attention_backend",
+          "sparse_attn",
+          "device"
+        ]
+      }
+    },
+    "QuantFuncFastVAE": {
+      "class_name": "QuantFuncFastVAE",
+      "function": "load_vae",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [],
+        "positional": [
+          "vae_name",
+          "backend",
+          "precision",
+          "attention_mode",
+          "parallel_config"
+        ]
+      },
+      "input_specs": {
+        "parallel_config": {
+          "type": "QF_PARALLEL_CONFIG"
+        },
+        "vae_name": {
+          "type": "COMBO"
+        }
+      },
+      "optional_inputs": [
+        "parallel_config"
+      ],
+      "required_inputs": [
+        "vae_name"
+      ],
+      "validate_inputs_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [],
+        "positional": [
+          "vae_name",
+          "backend",
+          "precision",
+          "attention_mode",
+          "parallel_config"
+        ]
+      }
+    },
+    "QuantFuncFibo2Loader": {
+      "class_name": "QuantFuncFibo2Loader",
+      "function": "load",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [
+          "api_key",
+          "log_level"
+        ],
+        "positional": [
+          "transformer",
+          "model_config",
+          "attention_backend",
+          "sparse_attn",
+          "sol_start_percent",
+          "sol_end_percent",
+          "step_cache",
+          "block_cache",
+          "quality_enhance",
+          "refs_speedup",
+          "pinned_memory",
+          "quality",
+          "sol_tau",
+          "sol_version",
+          "sol_enabled",
+          "sol_window_enabled",
+          "sol_min_tokens",
+          "sol_sink_conditioning",
+          "parallel_config",
+          "refine_steps",
+          "refine_step_anchor",
+          "refine_step_pct"
+        ]
+      },
+      "input_specs": {
+        "attention_backend": {
+          "choices": [
+            "auto",
+            "int8",
+            "i4xi8",
+            "int4",
+            "fp16"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "block_cache": {
+          "default": 0.0,
+          "type": "FLOAT"
+        },
+        "model_config": {
+          "choices": [
+            "fibo2"
+          ],
+          "default": "fibo2",
+          "type": "COMBO"
+        },
+        "parallel_config": {
+          "type": "QF_PARALLEL_CONFIG"
+        },
+        "pinned_memory": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "quality_enhance": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "refine_step_anchor": {
+          "choices": [
+            "auto",
+            "first",
+            "last"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "refine_steps": {
+          "default": 0,
+          "type": "INT"
+        },
+        "refs_speedup": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "sparse_attn": {
+          "choices": [
+            "off",
+            "balanced",
+            "quality",
+            "fast"
+          ],
+          "default": "off",
+          "type": "COMBO"
+        },
+        "step_cache": {
+          "default": 0.0,
+          "type": "FLOAT"
+        },
+        "transformer": {
+          "type": "COMBO"
+        }
+      },
+      "optional_inputs": [
+        "model_config",
+        "attention_backend",
+        "sparse_attn",
+        "step_cache",
+        "block_cache",
+        "parallel_config",
+        "quality_enhance",
+        "refs_speedup",
+        "pinned_memory",
+        "refine_steps",
+        "refine_step_anchor"
+      ],
+      "required_inputs": [
+        "transformer"
+      ],
+      "validate_inputs_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [],
+        "positional": [
+          "attention_backend",
+          "sparse_attn",
+          "step_cache",
+          "block_cache",
+          "sol_start_percent",
+          "sol_end_percent",
+          "sol_tau",
+          "sol_version",
+          "sol_enabled",
+          "sol_window_enabled",
+          "sol_min_tokens",
+          "sol_sink_conditioning",
+          "refine_steps",
+          "refine_step_pct",
+          "refine_step_anchor"
+        ]
+      }
+    },
+    "QuantFuncFlashVSRLoader": {
+      "class_name": "QuantFuncFlashVSRLoader",
+      "function": "load",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [
+          "_folder_paths",
+          "_lib",
+          "_runner",
+          "_sm_probe",
+          "_device_count_probe",
+          "_cache_dir",
+          "api_key",
+          "log_level"
+        ],
+        "positional": [
+          "dit_name",
+          "lq_proj_name",
+          "vae_or_tcdecoder_name",
+          "prompt_emb_name",
+          "lq_proj_mode",
+          "mode",
+          "upscale_factor",
+          "attention_backend",
+          "offload_mode",
+          "vram_budget_mb",
+          "parallel_config"
+        ]
+      },
+      "input_specs": {
+        "attention_backend": {
+          "choices": [
+            "auto",
+            "int8",
+            "i4xi8",
+            "int4",
+            "fp16"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "dit_name": {
+          "type": "COMBO"
+        },
+        "lq_proj_mode": {
+          "choices": [
+            "causal",
+            "buffer"
+          ],
+          "default": "causal",
+          "type": "COMBO"
+        },
+        "lq_proj_name": {
+          "choices": [
+            "embedded"
+          ],
+          "default": "embedded",
+          "type": "COMBO"
+        },
+        "mode": {
+          "choices": [
+            "tiny_long",
+            "tiny",
+            "full"
+          ],
+          "default": "tiny_long",
+          "type": "COMBO"
+        },
+        "offload_mode": {
+          "choices": [
+            "auto",
+            "resident",
+            "block_offload"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "parallel_config": {
+          "type": "QF_PARALLEL_CONFIG"
+        },
+        "prompt_emb_name": {
+          "choices": [
+            "embedded"
+          ],
+          "default": "embedded",
+          "type": "COMBO"
+        },
+        "upscale_factor": {
+          "choices": [
+            "2",
+            "4"
+          ],
+          "default": "4",
+          "type": "COMBO"
+        },
+        "vae_or_tcdecoder_name": {
+          "type": "COMBO"
+        },
+        "vram_budget_mb": {
+          "default": 0,
+          "type": "INT"
+        }
+      },
+      "optional_inputs": [
+        "parallel_config"
+      ],
+      "required_inputs": [
+        "dit_name",
+        "lq_proj_name",
+        "vae_or_tcdecoder_name",
+        "prompt_emb_name",
+        "lq_proj_mode",
+        "mode",
+        "upscale_factor",
+        "attention_backend",
+        "offload_mode",
+        "vram_budget_mb"
+      ],
+      "validate_inputs_params": null
+    },
+    "QuantFuncFlashVSRUpscale": {
+      "class_name": "QuantFuncFlashVSRUpscale",
+      "function": "upscale",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [
+          "_lib",
+          "_runner",
+          "_sm_probe",
+          "_device_count_probe"
+        ],
+        "positional": [
+          "flashvsr_pipe",
+          "images",
+          "topk_ratio",
+          "kv_ratio",
+          "local_range",
+          "seed",
+          "noise_scale",
+          "color_correction",
+          "fidelity_blend",
+          "tile_size",
+          "tile_overlap",
+          "audio",
+          "parallel_config"
+        ]
+      },
+      "input_specs": {
+        "audio": {
+          "type": "AUDIO"
+        },
+        "color_correction": {
+          "choices": [
+            "wavelet",
+            "lab",
+            "oklab",
+            "adain",
+            "none"
+          ],
+          "default": "wavelet",
+          "type": "COMBO"
+        },
+        "fidelity_blend": {
+          "default": 1.0,
+          "type": "FLOAT"
+        },
+        "flashvsr_pipe": {
+          "type": "QF_FLASHVSR_PIPE"
+        },
+        "images": {
+          "type": "IMAGE"
+        },
+        "kv_ratio": {
+          "default": 3.0,
+          "type": "FLOAT"
+        },
+        "local_range": {
+          "default": 9,
+          "type": "INT"
+        },
+        "noise_scale": {
+          "default": 1.0,
+          "type": "FLOAT"
+        },
+        "parallel_config": {
+          "type": "QF_PARALLEL_CONFIG"
+        },
+        "seed": {
+          "default": 42,
+          "type": "INT"
+        },
+        "tile_overlap": {
+          "default": 128,
+          "type": "INT"
+        },
+        "tile_size": {
+          "default": 768,
+          "type": "INT"
+        },
+        "topk_ratio": {
+          "default": 2.0,
+          "type": "FLOAT"
+        }
+      },
+      "optional_inputs": [
+        "audio",
+        "parallel_config"
+      ],
+      "required_inputs": [
+        "flashvsr_pipe",
+        "images",
+        "topk_ratio",
+        "kv_ratio",
+        "local_range",
+        "seed",
+        "noise_scale",
+        "color_correction",
+        "fidelity_blend",
+        "tile_size",
+        "tile_overlap"
+      ],
+      "validate_inputs_params": null
+    },
+    "QuantFuncFlux2Loader": {
+      "class_name": "QuantFuncFlux2Loader",
+      "function": "load",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [
+          "api_key",
+          "log_level"
+        ],
+        "positional": [
+          "transformer",
+          "model_config",
+          "attention_backend",
+          "sparse_attn",
+          "sol_start_percent",
+          "sol_end_percent",
+          "step_cache",
+          "block_cache",
+          "quality_enhance",
+          "refs_speedup",
+          "pinned_memory",
+          "quality",
+          "sol_tau",
+          "sol_version",
+          "sol_enabled",
+          "sol_window_enabled",
+          "sol_min_tokens",
+          "sol_sink_conditioning",
+          "parallel_config",
+          "refine_steps",
+          "refine_step_anchor",
+          "refine_step_pct"
+        ]
+      },
+      "input_specs": {
+        "attention_backend": {
+          "choices": [
+            "auto",
+            "int8",
+            "i4xi8",
+            "int4",
+            "fp16"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "block_cache": {
+          "default": 0.0,
+          "type": "FLOAT"
+        },
+        "model_config": {
+          "choices": [
+            "flux2"
+          ],
+          "default": "flux2",
+          "type": "COMBO"
+        },
+        "parallel_config": {
+          "type": "QF_PARALLEL_CONFIG"
+        },
+        "pinned_memory": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "quality_enhance": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "refine_step_anchor": {
+          "choices": [
+            "auto",
+            "first",
+            "last"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "refine_steps": {
+          "default": 0,
+          "type": "INT"
+        },
+        "refs_speedup": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "sparse_attn": {
+          "choices": [
+            "off",
+            "balanced",
+            "quality",
+            "fast"
+          ],
+          "default": "off",
+          "type": "COMBO"
+        },
+        "step_cache": {
+          "default": 0.0,
+          "type": "FLOAT"
+        },
+        "transformer": {
+          "type": "COMBO"
+        }
+      },
+      "optional_inputs": [
+        "model_config",
+        "attention_backend",
+        "sparse_attn",
+        "step_cache",
+        "block_cache",
+        "parallel_config",
+        "quality_enhance",
+        "refs_speedup",
+        "pinned_memory",
+        "refine_steps",
+        "refine_step_anchor"
+      ],
+      "required_inputs": [
+        "transformer"
+      ],
+      "validate_inputs_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [],
+        "positional": [
+          "attention_backend",
+          "sparse_attn",
+          "step_cache",
+          "block_cache",
+          "sol_start_percent",
+          "sol_end_percent",
+          "sol_tau",
+          "sol_version",
+          "sol_enabled",
+          "sol_window_enabled",
+          "sol_min_tokens",
+          "sol_sink_conditioning",
+          "refine_steps",
+          "refine_step_pct",
+          "refine_step_anchor"
+        ]
+      }
+    },
+    "QuantFuncFlux3Loader": {
+      "class_name": "QuantFuncFlux3Loader",
+      "function": "load",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [
+          "api_key",
+          "log_level"
+        ],
+        "positional": [
+          "transformer",
+          "model_config",
+          "attention_backend",
+          "sparse_attn",
+          "sol_start_percent",
+          "sol_end_percent",
+          "step_cache",
+          "block_cache",
+          "quality_enhance",
+          "refs_speedup",
+          "pinned_memory",
+          "quality",
+          "sol_tau",
+          "sol_version",
+          "sol_enabled",
+          "sol_window_enabled",
+          "sol_min_tokens",
+          "sol_sink_conditioning",
+          "parallel_config",
+          "refine_steps",
+          "refine_step_anchor",
+          "refine_step_pct"
+        ]
+      },
+      "input_specs": {
+        "attention_backend": {
+          "choices": [
+            "auto",
+            "int8",
+            "i4xi8",
+            "int4",
+            "fp16"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "block_cache": {
+          "default": 0.0,
+          "type": "FLOAT"
+        },
+        "model_config": {
+          "choices": [
+            "flux3"
+          ],
+          "default": "flux3",
+          "type": "COMBO"
+        },
+        "parallel_config": {
+          "type": "QF_PARALLEL_CONFIG"
+        },
+        "pinned_memory": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "quality_enhance": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "refine_step_anchor": {
+          "choices": [
+            "auto",
+            "first",
+            "last"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "refine_steps": {
+          "default": 0,
+          "type": "INT"
+        },
+        "refs_speedup": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "sparse_attn": {
+          "choices": [
+            "off",
+            "balanced",
+            "quality",
+            "fast"
+          ],
+          "default": "off",
+          "type": "COMBO"
+        },
+        "step_cache": {
+          "default": 0.0,
+          "type": "FLOAT"
+        },
+        "transformer": {
+          "type": "COMBO"
+        }
+      },
+      "optional_inputs": [
+        "model_config",
+        "attention_backend",
+        "sparse_attn",
+        "step_cache",
+        "block_cache",
+        "parallel_config",
+        "quality_enhance",
+        "refs_speedup",
+        "pinned_memory",
+        "refine_steps",
+        "refine_step_anchor"
+      ],
+      "required_inputs": [
+        "transformer"
+      ],
+      "validate_inputs_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [],
+        "positional": [
+          "attention_backend",
+          "sparse_attn",
+          "step_cache",
+          "block_cache",
+          "sol_start_percent",
+          "sol_end_percent",
+          "sol_tau",
+          "sol_version",
+          "sol_enabled",
+          "sol_window_enabled",
+          "sol_min_tokens",
+          "sol_sink_conditioning",
+          "refine_steps",
+          "refine_step_pct",
+          "refine_step_anchor"
+        ]
+      }
+    },
+    "QuantFuncH3FlexScheduler": {
+      "class_name": "QuantFuncH3FlexScheduler",
+      "function": "get_sigmas",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [],
+        "positional": [
+          "model",
+          "steps",
+          "schedule"
+        ]
+      },
+      "input_specs": {
+        "model": {
+          "type": "MODEL"
+        },
+        "schedule": {
+          "choices": [
+            "standard",
+            "two_stage_sharp",
+            "curved_4step",
+            "simple"
+          ],
+          "default": "standard",
+          "type": "COMBO"
+        },
+        "steps": {
+          "choices": [
+            "4",
+            "6",
+            "7",
+            "8",
+            "9",
+            "10"
+          ],
+          "default": "6",
+          "type": "COMBO"
+        }
+      },
+      "optional_inputs": [
+        "schedule"
+      ],
+      "required_inputs": [
+        "model",
+        "steps"
+      ],
+      "validate_inputs_params": null
+    },
+    "QuantFuncH3ImageLoader": {
+      "class_name": "QuantFuncH3ImageLoader",
+      "function": "load",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [
+          "api_key",
+          "log_level"
+        ],
+        "positional": [
+          "transformer",
+          "model_config",
+          "attention_backend",
+          "sparse_attn",
+          "sol_start_percent",
+          "sol_end_percent",
+          "step_cache",
+          "block_cache",
+          "quality_enhance",
+          "refs_speedup",
+          "pinned_memory",
+          "quality",
+          "sol_tau",
+          "sol_version",
+          "sol_enabled",
+          "sol_window_enabled",
+          "sol_min_tokens",
+          "sol_sink_conditioning",
+          "parallel_config",
+          "refine_steps",
+          "refine_step_anchor",
+          "refine_step_pct"
+        ]
+      },
+      "input_specs": {
+        "attention_backend": {
+          "choices": [
+            "auto",
+            "int8",
+            "i4xi8",
+            "int4",
+            "fp16"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "block_cache": {
+          "default": 0.0,
+          "type": "FLOAT"
+        },
+        "model_config": {
+          "choices": [
+            "minimax-h3-image"
+          ],
+          "default": "minimax-h3-image",
+          "type": "COMBO"
+        },
+        "parallel_config": {
+          "type": "QF_PARALLEL_CONFIG"
+        },
+        "pinned_memory": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "quality_enhance": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "refine_step_anchor": {
+          "choices": [
+            "auto",
+            "first",
+            "last"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "refine_steps": {
+          "default": 0,
+          "type": "INT"
+        },
+        "refs_speedup": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "sparse_attn": {
+          "choices": [
+            "off",
+            "balanced",
+            "quality",
+            "fast"
+          ],
+          "default": "off",
+          "type": "COMBO"
+        },
+        "step_cache": {
+          "default": 0.0,
+          "type": "FLOAT"
+        },
+        "transformer": {
+          "type": "COMBO"
+        }
+      },
+      "optional_inputs": [
+        "model_config",
+        "attention_backend",
+        "sparse_attn",
+        "step_cache",
+        "block_cache",
+        "parallel_config",
+        "quality_enhance",
+        "refs_speedup",
+        "pinned_memory",
+        "refine_steps",
+        "refine_step_anchor"
+      ],
+      "required_inputs": [
+        "transformer"
+      ],
+      "validate_inputs_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [],
+        "positional": [
+          "attention_backend",
+          "sparse_attn",
+          "step_cache",
+          "block_cache",
+          "sol_start_percent",
+          "sol_end_percent",
+          "sol_tau",
+          "sol_version",
+          "sol_enabled",
+          "sol_window_enabled",
+          "sol_min_tokens",
+          "sol_sink_conditioning",
+          "refine_steps",
+          "refine_step_pct",
+          "refine_step_anchor"
+        ]
+      }
+    },
+    "QuantFuncH3ImageToVideoStage2": {
+      "class_name": "QuantFuncH3ImageToVideoStage2",
+      "function": null,
+      "function_params": null,
+      "input_specs": {},
+      "optional_inputs": [],
+      "required_inputs": [
+        "positive"
+      ],
+      "validate_inputs_params": null
+    },
+    "QuantFuncH3LatentUpscale": {
+      "class_name": "QuantFuncH3LatentUpscale",
+      "function": "upscale",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [],
+        "positional": [
+          "samples",
+          "scale_by",
+          "upscale_method",
+          "target_width",
+          "target_height",
+          "upscale_model",
+          "sharpness",
+          "parallel_config"
+        ]
+      },
+      "input_specs": {
+        "parallel_config": {
+          "type": "QF_PARALLEL_CONFIG"
+        },
+        "samples": {
+          "type": "LATENT"
+        },
+        "scale_by": {
+          "default": 2.0,
+          "type": "FLOAT"
+        },
+        "sharpness": {
+          "default": 1,
+          "type": "INT"
+        },
+        "target_height": {
+          "type": "INT"
+        },
+        "target_width": {
+          "type": "INT"
+        },
+        "upscale_method": {
+          "choices": [
+            "nearest-exact",
+            "bilinear",
+            "area",
+            "bicubic",
+            "bislerp"
+          ],
+          "default": "bilinear",
+          "type": "COMBO"
+        },
+        "upscale_model": {
+          "choices": [
+            "none"
+          ],
+          "default": "none",
+          "type": "COMBO"
+        }
+      },
+      "optional_inputs": [
+        "target_width",
+        "target_height",
+        "upscale_model",
+        "sharpness",
+        "parallel_config"
+      ],
+      "required_inputs": [
+        "samples",
+        "scale_by",
+        "upscale_method"
+      ],
+      "validate_inputs_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [],
+        "positional": [
+          "upscale_model"
+        ]
+      }
+    },
+    "QuantFuncH3Loader": {
+      "class_name": "QuantFuncH3Loader",
+      "function": "load",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [
+          "api_key",
+          "log_level"
+        ],
+        "positional": [
+          "transformer",
+          "model_config",
+          "attention_backend",
+          "sparse_attn",
+          "sol_start_percent",
+          "sol_end_percent",
+          "step_cache",
+          "block_cache",
+          "quality_enhance",
+          "audio_enhance",
+          "refs_speedup",
+          "pinned_memory",
+          "quality",
+          "sol_tau",
+          "sol_version",
+          "sol_enabled",
+          "sol_window_enabled",
+          "sol_min_tokens",
+          "sol_sink_conditioning",
+          "parallel_config",
+          "refine_steps",
+          "refine_step_anchor",
+          "refine_step_pct"
+        ]
+      },
+      "input_specs": {
+        "attention_backend": {
+          "choices": [
+            "auto",
+            "int8",
+            "i4xi8",
+            "int4",
+            "fp16"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "audio_enhance": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "block_cache": {
+          "default": 0.0,
+          "type": "FLOAT"
+        },
+        "model_config": {
+          "choices": [
+            "minimax-h3-fl2va"
+          ],
+          "default": "minimax-h3-fl2va",
+          "type": "COMBO"
+        },
+        "parallel_config": {
+          "type": "QF_PARALLEL_CONFIG"
+        },
+        "pinned_memory": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "quality_enhance": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "refine_step_anchor": {
+          "choices": [
+            "auto",
+            "first",
+            "last"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "refine_steps": {
+          "default": 0,
+          "type": "INT"
+        },
+        "refs_speedup": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "sparse_attn": {
+          "choices": [
+            "off",
+            "balanced",
+            "quality",
+            "fast"
+          ],
+          "default": "balanced",
+          "type": "COMBO"
+        },
+        "step_cache": {
+          "default": 0.0,
+          "type": "FLOAT"
+        },
+        "transformer": {
+          "type": "COMBO"
+        }
+      },
+      "optional_inputs": [
+        "model_config",
+        "attention_backend",
+        "sparse_attn",
+        "step_cache",
+        "block_cache",
+        "parallel_config",
+        "quality_enhance",
+        "audio_enhance",
+        "refs_speedup",
+        "pinned_memory",
+        "refine_steps",
+        "refine_step_anchor"
+      ],
+      "required_inputs": [
+        "transformer"
+      ],
+      "validate_inputs_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [],
+        "positional": [
+          "attention_backend",
+          "sparse_attn",
+          "step_cache",
+          "block_cache",
+          "sol_start_percent",
+          "sol_end_percent",
+          "sol_tau",
+          "sol_version",
+          "sol_enabled",
+          "sol_window_enabled",
+          "sol_min_tokens",
+          "sol_sink_conditioning",
+          "refine_steps",
+          "refine_step_pct",
+          "refine_step_anchor"
+        ]
+      }
+    },
+    "QuantFuncH3ProgressiveSampler": {
+      "class_name": "QuantFuncH3ProgressiveSampler",
+      "function": "sample",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [],
+        "positional": [
+          "model",
+          "guider_low",
+          "guider_high",
+          "sigmas",
+          "latent_low",
+          "latent_high_template",
+          "noise_seed",
+          "split_step",
+          "upscale_method",
+          "upscale_model",
+          "sharpness",
+          "parallel_config",
+          "sampler"
+        ]
+      },
+      "input_specs": {
+        "guider_high": {
+          "type": "GUIDER"
+        },
+        "guider_low": {
+          "type": "GUIDER"
+        },
+        "latent_high_template": {
+          "type": "LATENT"
+        },
+        "latent_low": {
+          "type": "LATENT"
+        },
+        "model": {
+          "type": "MODEL"
+        },
+        "noise_seed": {
+          "default": 0,
+          "type": "INT"
+        },
+        "parallel_config": {
+          "type": "QF_PARALLEL_CONFIG"
+        },
+        "sampler": {
+          "type": "SAMPLER"
+        },
+        "sharpness": {
+          "default": 1,
+          "type": "INT"
+        },
+        "sigmas": {
+          "type": "SIGMAS"
+        },
+        "split_step": {
+          "default": 1,
+          "type": "INT"
+        },
+        "upscale_method": {
+          "choices": [
+            "nearest-exact",
+            "bilinear",
+            "area",
+            "bicubic",
+            "bislerp"
+          ],
+          "default": "nearest-exact",
+          "type": "COMBO"
+        },
+        "upscale_model": {
+          "choices": [
+            "none"
+          ],
+          "default": "none",
+          "type": "COMBO"
+        }
+      },
+      "optional_inputs": [
+        "upscale_model",
+        "sharpness",
+        "parallel_config",
+        "sigmas",
+        "sampler"
+      ],
+      "required_inputs": [
+        "model",
+        "guider_low",
+        "guider_high",
+        "latent_low",
+        "latent_high_template",
+        "noise_seed",
+        "split_step",
+        "upscale_method"
+      ],
+      "validate_inputs_params": null
+    },
+    "QuantFuncH3ReferenceToVideoStage2": {
+      "class_name": "QuantFuncH3ReferenceToVideoStage2",
+      "function": null,
+      "function_params": null,
+      "input_specs": {},
+      "optional_inputs": [],
+      "required_inputs": [
+        "positive"
+      ],
+      "validate_inputs_params": null
+    },
+    "QuantFuncH3VAE": {
+      "class_name": "QuantFuncH3VAE",
+      "function": "load_vae",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [],
+        "positional": [
+          "vae_name",
+          "dtype",
+          "attention_mode",
+          "parallel_config"
+        ]
+      },
+      "input_specs": {
+        "parallel_config": {
+          "type": "QF_PARALLEL_CONFIG"
+        },
+        "vae_name": {
+          "type": "COMBO"
+        }
+      },
+      "optional_inputs": [
+        "parallel_config"
+      ],
+      "required_inputs": [
+        "vae_name"
+      ],
+      "validate_inputs_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [],
+        "positional": [
+          "vae_name",
+          "dtype",
+          "attention_mode",
+          "parallel_config"
+        ]
+      }
+    },
+    "QuantFuncIdeogram46Loader": {
+      "class_name": "QuantFuncIdeogram46Loader",
+      "function": "load",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [
+          "api_key",
+          "log_level"
+        ],
+        "positional": [
+          "transformer",
+          "model_config",
+          "attention_backend",
+          "sparse_attn",
+          "sol_start_percent",
+          "sol_end_percent",
+          "step_cache",
+          "block_cache",
+          "quality_enhance",
+          "refs_speedup",
+          "pinned_memory",
+          "quality",
+          "sol_tau",
+          "sol_version",
+          "sol_enabled",
+          "sol_window_enabled",
+          "sol_min_tokens",
+          "sol_sink_conditioning",
+          "parallel_config",
+          "refine_steps",
+          "refine_step_anchor",
+          "refine_step_pct"
+        ]
+      },
+      "input_specs": {
+        "attention_backend": {
+          "choices": [
+            "auto",
+            "int8",
+            "i4xi8",
+            "int4",
+            "fp16"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "block_cache": {
+          "default": 0.0,
+          "type": "FLOAT"
+        },
+        "model_config": {
+          "choices": [
+            "ideogram-4.6-dev"
+          ],
+          "default": "ideogram-4.6-dev",
+          "type": "COMBO"
+        },
+        "parallel_config": {
+          "type": "QF_PARALLEL_CONFIG"
+        },
+        "pinned_memory": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "quality_enhance": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "refine_step_anchor": {
+          "choices": [
+            "auto",
+            "first",
+            "last"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "refine_steps": {
+          "default": 0,
+          "type": "INT"
+        },
+        "refs_speedup": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "sparse_attn": {
+          "choices": [
+            "off",
+            "balanced",
+            "quality",
+            "fast"
+          ],
+          "default": "off",
+          "type": "COMBO"
+        },
+        "step_cache": {
+          "default": 0.0,
+          "type": "FLOAT"
+        },
+        "transformer": {
+          "type": "COMBO"
+        }
+      },
+      "optional_inputs": [
+        "model_config",
+        "attention_backend",
+        "sparse_attn",
+        "step_cache",
+        "block_cache",
+        "parallel_config",
+        "quality_enhance",
+        "refs_speedup",
+        "pinned_memory",
+        "refine_steps",
+        "refine_step_anchor"
+      ],
+      "required_inputs": [
+        "transformer"
+      ],
+      "validate_inputs_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [],
+        "positional": [
+          "attention_backend",
+          "sparse_attn",
+          "step_cache",
+          "block_cache",
+          "sol_start_percent",
+          "sol_end_percent",
+          "sol_tau",
+          "sol_version",
+          "sol_enabled",
+          "sol_window_enabled",
+          "sol_min_tokens",
+          "sol_sink_conditioning",
+          "refine_steps",
+          "refine_step_pct",
+          "refine_step_anchor"
+        ]
+      }
+    },
+    "QuantFuncIdeogram46Scheduler": {
+      "class_name": "QuantFuncIdeogram46Scheduler",
+      "function": "get_sigmas",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [],
+        "positional": [
+          "steps",
+          "width",
+          "height",
+          "mu",
+          "std",
+          "alpha"
+        ]
+      },
+      "input_specs": {
+        "alpha": {
+          "default": 0.25,
+          "type": "FLOAT"
+        },
+        "height": {
+          "default": 1024,
+          "type": "INT"
+        },
+        "mu": {
+          "default": 1.25,
+          "type": "FLOAT"
+        },
+        "std": {
+          "default": 2.25,
+          "type": "FLOAT"
+        },
+        "steps": {
+          "default": 12,
+          "type": "INT"
+        },
+        "width": {
+          "default": 1024,
+          "type": "INT"
+        }
+      },
+      "optional_inputs": [
+        "alpha"
+      ],
+      "required_inputs": [
+        "steps",
+        "width",
+        "height",
+        "mu",
+        "std"
+      ],
+      "validate_inputs_params": null
+    },
+    "QuantFuncKrea2Loader": {
+      "class_name": "QuantFuncKrea2Loader",
+      "function": "load",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [
+          "api_key",
+          "log_level"
+        ],
+        "positional": [
+          "transformer",
+          "model_config",
+          "attention_backend",
+          "sparse_attn",
+          "sol_start_percent",
+          "sol_end_percent",
+          "step_cache",
+          "block_cache",
+          "quality_enhance",
+          "pinned_memory",
+          "quality",
+          "sol_tau",
+          "sol_version",
+          "sol_enabled",
+          "sol_window_enabled",
+          "sol_min_tokens",
+          "sol_sink_conditioning",
+          "parallel_config",
+          "refine_steps",
+          "refine_step_anchor",
+          "refine_step_pct"
+        ]
+      },
+      "input_specs": {
+        "attention_backend": {
+          "choices": [
+            "auto",
+            "int8",
+            "i4xi8",
+            "int4",
+            "fp16"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "block_cache": {
+          "default": 0.0,
+          "type": "FLOAT"
+        },
+        "model_config": {
+          "choices": [
+            "krea2-turbo-int4"
+          ],
+          "default": "krea2-turbo-int4",
+          "type": "COMBO"
+        },
+        "parallel_config": {
+          "type": "QF_PARALLEL_CONFIG"
+        },
+        "pinned_memory": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "quality_enhance": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "refine_step_anchor": {
+          "choices": [
+            "auto",
+            "first",
+            "last"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "refine_steps": {
+          "default": 0,
+          "type": "INT"
+        },
+        "sparse_attn": {
+          "choices": [
+            "off",
+            "balanced",
+            "quality",
+            "fast"
+          ],
+          "default": "off",
+          "type": "COMBO"
+        },
+        "step_cache": {
+          "default": 0.0,
+          "type": "FLOAT"
+        },
+        "transformer": {
+          "type": "COMBO"
+        }
+      },
+      "optional_inputs": [
+        "model_config",
+        "attention_backend",
+        "sparse_attn",
+        "step_cache",
+        "block_cache",
+        "parallel_config",
+        "quality_enhance",
+        "pinned_memory",
+        "refine_steps",
+        "refine_step_anchor"
+      ],
+      "required_inputs": [
+        "transformer"
+      ],
+      "validate_inputs_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [],
+        "positional": [
+          "attention_backend",
+          "sparse_attn",
+          "step_cache",
+          "block_cache",
+          "sol_start_percent",
+          "sol_end_percent",
+          "sol_tau",
+          "sol_version",
+          "sol_enabled",
+          "sol_window_enabled",
+          "sol_min_tokens",
+          "sol_sink_conditioning",
+          "refine_steps",
+          "refine_step_pct",
+          "refine_step_anchor"
+        ]
+      }
+    },
+    "QuantFuncLTXLoader": {
+      "class_name": "QuantFuncLTXLoader",
+      "function": "load",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [
+          "api_key",
+          "log_level"
+        ],
+        "positional": [
+          "transformer",
+          "model_config",
+          "attention_backend",
+          "sparse_attn",
+          "sol_start_percent",
+          "sol_end_percent",
+          "step_cache",
+          "block_cache",
+          "quality_enhance",
+          "pinned_memory",
+          "quality",
+          "sol_tau",
+          "sol_version",
+          "sol_enabled",
+          "sol_window_enabled",
+          "sol_min_tokens",
+          "sol_sink_conditioning",
+          "parallel_config",
+          "refine_steps",
+          "refine_step_anchor",
+          "refine_step_pct"
+        ]
+      },
+      "input_specs": {
+        "attention_backend": {
+          "choices": [
+            "auto",
+            "int8",
+            "i4xi8",
+            "int4",
+            "fp16"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "block_cache": {
+          "default": 0.0,
+          "type": "FLOAT"
+        },
+        "model_config": {
+          "choices": [
+            "ltx2-2.5-22b"
+          ],
+          "default": "ltx2-2.5-22b",
+          "type": "COMBO"
+        },
+        "parallel_config": {
+          "type": "QF_PARALLEL_CONFIG"
+        },
+        "pinned_memory": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "quality_enhance": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "refine_step_anchor": {
+          "choices": [
+            "auto",
+            "first",
+            "last"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "refine_steps": {
+          "default": 0,
+          "type": "INT"
+        },
+        "sparse_attn": {
+          "choices": [
+            "off",
+            "balanced",
+            "quality",
+            "fast"
+          ],
+          "default": "balanced",
+          "type": "COMBO"
+        },
+        "step_cache": {
+          "default": 0.0,
+          "type": "FLOAT"
+        },
+        "transformer": {
+          "type": "COMBO"
+        }
+      },
+      "optional_inputs": [
+        "model_config",
+        "attention_backend",
+        "sparse_attn",
+        "step_cache",
+        "block_cache",
+        "parallel_config",
+        "quality_enhance",
+        "pinned_memory",
+        "refine_steps",
+        "refine_step_anchor"
+      ],
+      "required_inputs": [
+        "transformer"
+      ],
+      "validate_inputs_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [],
+        "positional": [
+          "attention_backend",
+          "sparse_attn",
+          "step_cache",
+          "block_cache",
+          "sol_start_percent",
+          "sol_end_percent",
+          "sol_tau",
+          "sol_version",
+          "sol_enabled",
+          "sol_window_enabled",
+          "sol_min_tokens",
+          "sol_sink_conditioning",
+          "refine_steps",
+          "refine_step_pct",
+          "refine_step_anchor"
+        ]
+      }
+    },
+    "QuantFuncMOSSImageLoader": {
+      "class_name": "QuantFuncMOSSImageLoader",
+      "function": "load",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [
+          "api_key",
+          "log_level"
+        ],
+        "positional": [
+          "transformer",
+          "model_config",
+          "attention_backend",
+          "sparse_attn",
+          "sol_start_percent",
+          "sol_end_percent",
+          "step_cache",
+          "block_cache",
+          "quality_enhance",
+          "refs_speedup",
+          "pinned_memory",
+          "quality",
+          "sol_tau",
+          "sol_version",
+          "sol_enabled",
+          "sol_window_enabled",
+          "sol_min_tokens",
+          "sol_sink_conditioning",
+          "parallel_config",
+          "refine_steps",
+          "refine_step_anchor",
+          "refine_step_pct"
+        ]
+      },
+      "input_specs": {
+        "attention_backend": {
+          "choices": [
+            "auto",
+            "int8",
+            "i4xi8",
+            "int4",
+            "fp16"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "block_cache": {
+          "default": 0.0,
+          "type": "FLOAT"
+        },
+        "model_config": {
+          "choices": [
+            "moss-image"
+          ],
+          "default": "moss-image",
+          "type": "COMBO"
+        },
+        "parallel_config": {
+          "type": "QF_PARALLEL_CONFIG"
+        },
+        "pinned_memory": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "quality_enhance": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "refine_step_anchor": {
+          "choices": [
+            "auto",
+            "first",
+            "last"
+          ],
+          "default": "first",
+          "type": "COMBO"
+        },
+        "refine_steps": {
+          "default": 1,
+          "type": "INT"
+        },
+        "refs_speedup": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "sparse_attn": {
+          "choices": [
+            "off",
+            "balanced",
+            "quality",
+            "fast"
+          ],
+          "default": "off",
+          "type": "COMBO"
+        },
+        "step_cache": {
+          "default": 0.0,
+          "type": "FLOAT"
+        },
+        "transformer": {
+          "type": "COMBO"
+        }
+      },
+      "optional_inputs": [
+        "model_config",
+        "attention_backend",
+        "sparse_attn",
+        "step_cache",
+        "block_cache",
+        "parallel_config",
+        "quality_enhance",
+        "refs_speedup",
+        "pinned_memory",
+        "refine_steps",
+        "refine_step_anchor"
+      ],
+      "required_inputs": [
+        "transformer"
+      ],
+      "validate_inputs_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [],
+        "positional": [
+          "attention_backend",
+          "sparse_attn",
+          "step_cache",
+          "block_cache",
+          "sol_start_percent",
+          "sol_end_percent",
+          "sol_tau",
+          "sol_version",
+          "sol_enabled",
+          "sol_window_enabled",
+          "sol_min_tokens",
+          "sol_sink_conditioning",
+          "refine_steps",
+          "refine_step_pct",
+          "refine_step_anchor"
+        ]
+      }
+    },
+    "QuantFuncMultiGPUConfig": {
+      "class_name": "QuantFuncMultiGPUConfig",
+      "function": "build_config",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [],
+        "positional": [
+          "devices",
+          "strategy",
+          "vae_strategy",
+          "transport",
+          "wire_dtype",
+          "balance_mode",
+          "timeout_ms",
+          "vram_weights",
+          "prefix_guard"
+        ]
+      },
+      "input_specs": {
+        "balance_mode": {
+          "choices": [
+            "auto",
+            "static",
+            "dynamic_ema"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "devices": {
+          "default": "auto",
+          "type": "STRING"
+        },
+        "prefix_guard": {
+          "default": true,
+          "type": "BOOLEAN"
+        },
+        "strategy": {
+          "choices": [
+            "auto",
+            "ulysses_sp",
+            "stage_split",
+            "cfg_parallel",
+            "hybrid_cfg_sp"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "timeout_ms": {
+          "default": 120000,
+          "type": "INT"
+        },
+        "transport": {
+          "choices": [
+            "auto",
+            "p2p",
+            "host_staging",
+            "nccl"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "vae_strategy": {
+          "choices": [
+            "auto",
+            "vae_spatial_tile",
+            "vae_temporal",
+            "vae_batch",
+            "single"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "vram_weights": {
+          "default": "",
+          "type": "STRING"
+        },
+        "wire_dtype": {
+          "choices": [
+            "auto",
+            "native",
+            "int8_g64"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        }
+      },
+      "optional_inputs": [
+        "transport",
+        "wire_dtype",
+        "balance_mode",
+        "timeout_ms",
+        "vram_weights",
+        "prefix_guard"
+      ],
+      "required_inputs": [
+        "devices",
+        "strategy",
+        "vae_strategy"
+      ],
+      "validate_inputs_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [],
+        "positional": [
+          "devices",
+          "strategy",
+          "vae_strategy",
+          "transport",
+          "wire_dtype",
+          "balance_mode",
+          "timeout_ms",
+          "vram_weights",
+          "prefix_guard"
+        ]
+      }
+    },
+    "QuantFuncNativeLoRA": {
+      "class_name": "QuantFuncNativeLoRA",
+      "function": "apply",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [],
+        "positional": [
+          "model",
+          "lora_name",
+          "strength",
+          "scope"
+        ]
+      },
+      "input_specs": {
+        "lora_name": {
+          "type": "COMBO"
+        },
+        "model": {
+          "type": "MODEL"
+        },
+        "scope": {
+          "choices": [
+            "auto",
+            "all",
+            "ref_visual_only",
+            "ref_audio_only"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "strength": {
+          "default": 1.0,
+          "type": "FLOAT"
+        }
+      },
+      "optional_inputs": [
+        "scope"
+      ],
+      "required_inputs": [
+        "model",
+        "lora_name",
+        "strength"
+      ],
+      "validate_inputs_params": null
+    },
+    "QuantFuncOpenH3Regenerate": {
+      "class_name": "QuantFuncOpenH3Regenerate",
+      "function": "regenerate",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [
+          "_folder_paths",
+          "_lib",
+          "_runner",
+          "_sm_probe",
+          "_device_count_probe"
+        ],
+        "positional": [
+          "model",
+          "vae",
+          "positive",
+          "samples",
+          "variant",
+          "target_resolution",
+          "upscale_model",
+          "refine_steps",
+          "seed",
+          "sharp_model",
+          "sharp_strength",
+          "sharp_curve_file",
+          "silence_audio_file",
+          "target_width",
+          "target_height",
+          "upscale_method",
+          "sharpness",
+          "tile_mode",
+          "latent_tile_size",
+          "latent_tile_overlap",
+          "video_cond_noise_aug",
+          "hyperflow_endpoint_mode",
+          "freeze_clean_audio",
+          "decode_output",
+          "parallel_config"
+        ]
+      },
+      "input_specs": {
+        "decode_output": {
+          "default": true,
+          "type": "BOOLEAN"
+        },
+        "freeze_clean_audio": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "hyperflow_endpoint_mode": {
+          "choices": [
+            "auto",
+            "on",
+            "off"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "latent_tile_overlap": {
+          "default": 8,
+          "type": "INT"
+        },
+        "latent_tile_size": {
+          "default": 64,
+          "type": "INT"
+        },
+        "model": {
+          "type": "MODEL"
+        },
+        "parallel_config": {
+          "type": "QF_PARALLEL_CONFIG"
+        },
+        "positive": {
+          "type": "CONDITIONING"
+        },
+        "refine_steps": {
+          "default": 3,
+          "type": "INT"
+        },
+        "samples": {
+          "type": "LATENT"
+        },
+        "seed": {
+          "default": 42,
+          "type": "INT"
+        },
+        "sharp_curve_file": {
+          "choices": [
+            "none"
+          ],
+          "default": "none",
+          "type": "COMBO"
+        },
+        "sharp_model": {
+          "choices": [
+            "none"
+          ],
+          "default": "none",
+          "type": "COMBO"
+        },
+        "sharp_strength": {
+          "default": 1.0,
+          "type": "FLOAT"
+        },
+        "sharpness": {
+          "default": 1,
+          "type": "INT"
+        },
+        "silence_audio_file": {
+          "choices": [
+            "auto"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "target_height": {
+          "default": 0,
+          "type": "INT"
+        },
+        "target_resolution": {
+          "choices": [
+            "1080p",
+            "2k",
+            "4k",
+            "4k_dci",
+            "custom"
+          ],
+          "default": "2k",
+          "type": "COMBO"
+        },
+        "target_width": {
+          "default": 0,
+          "type": "INT"
+        },
+        "tile_mode": {
+          "choices": [
+            "auto",
+            "tiled",
+            "full"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "upscale_method": {
+          "choices": [
+            "bilinear",
+            "bicubic",
+            "area",
+            "bislerp",
+            "nearest-exact"
+          ],
+          "default": "bilinear",
+          "type": "COMBO"
+        },
+        "upscale_model": {
+          "choices": [
+            "none"
+          ],
+          "default": "none",
+          "type": "COMBO"
+        },
+        "vae": {
+          "type": "VAE"
+        },
+        "variant": {
+          "choices": [
+            "regenerate_2k",
+            "regenerate_2k_ic"
+          ],
+          "default": "regenerate_2k",
+          "type": "COMBO"
+        },
+        "video_cond_noise_aug": {
+          "default": 0.999,
+          "type": "FLOAT"
+        }
+      },
+      "optional_inputs": [
+        "sharp_model",
+        "sharp_strength",
+        "sharp_curve_file",
+        "silence_audio_file",
+        "target_width",
+        "target_height",
+        "upscale_method",
+        "sharpness",
+        "tile_mode",
+        "latent_tile_size",
+        "latent_tile_overlap",
+        "video_cond_noise_aug",
+        "hyperflow_endpoint_mode",
+        "freeze_clean_audio",
+        "decode_output",
+        "parallel_config"
+      ],
+      "required_inputs": [
+        "model",
+        "vae",
+        "positive",
+        "samples",
+        "variant",
+        "target_resolution",
+        "upscale_model",
+        "refine_steps",
+        "seed"
+      ],
+      "validate_inputs_params": null
+    },
+    "QuantFuncPSSRLoader": {
+      "class_name": "QuantFuncPSSRLoader",
+      "function": "load",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [
+          "_folder_paths",
+          "_lib",
+          "_runner",
+          "_sm_probe",
+          "_device_count_probe",
+          "api_key",
+          "log_level"
+        ],
+        "positional": [
+          "base_model",
+          "draft_model",
+          "vae_name",
+          "empty_context_file",
+          "offload_mode",
+          "attention_backend",
+          "vram_budget_mb",
+          "pinned_memory",
+          "parallel_config"
+        ]
+      },
+      "input_specs": {
+        "attention_backend": {
+          "choices": [
+            "auto",
+            "int8",
+            "i4xi8",
+            "int4",
+            "fp16"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "base_model": {
+          "type": "COMBO"
+        },
+        "draft_model": {
+          "choices": [
+            "none"
+          ],
+          "default": "none",
+          "type": "COMBO"
+        },
+        "empty_context_file": {
+          "choices": [
+            "auto"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "offload_mode": {
+          "choices": [
+            "auto",
+            "resident",
+            "block_offload"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "parallel_config": {
+          "type": "QF_PARALLEL_CONFIG"
+        },
+        "pinned_memory": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "vae_name": {
+          "type": "COMBO"
+        },
+        "vram_budget_mb": {
+          "default": 0,
+          "type": "INT"
+        }
+      },
+      "optional_inputs": [
+        "parallel_config"
+      ],
+      "required_inputs": [
+        "base_model",
+        "draft_model",
+        "vae_name",
+        "empty_context_file",
+        "offload_mode",
+        "attention_backend",
+        "vram_budget_mb",
+        "pinned_memory"
+      ],
+      "validate_inputs_params": null
+    },
+    "QuantFuncPSSRUpscale": {
+      "class_name": "QuantFuncPSSRUpscale",
+      "function": "upscale",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [
+          "_lib",
+          "_runner",
+          "_sm_probe",
+          "_device_count_probe"
+        ],
+        "positional": [
+          "pssr_pipe",
+          "images",
+          "mode",
+          "scale",
+          "target_preset",
+          "target_width",
+          "target_height",
+          "tile_size",
+          "tile_overlap",
+          "window_frames",
+          "window_overlap",
+          "color_match",
+          "detail_restore",
+          "static_stabilize",
+          "single_pass_decode",
+          "conditioning",
+          "audio",
+          "parallel_config"
+        ]
+      },
+      "input_specs": {
+        "audio": {
+          "type": "AUDIO"
+        },
+        "color_match": {
+          "choices": [
+            "temporal_affine",
+            "none"
+          ],
+          "default": "temporal_affine",
+          "type": "COMBO"
+        },
+        "conditioning": {
+          "type": "CONDITIONING"
+        },
+        "detail_restore": {
+          "default": 0.0,
+          "type": "FLOAT"
+        },
+        "images": {
+          "type": "IMAGE"
+        },
+        "mode": {
+          "choices": [
+            "fast (base_only)",
+            "quality (base+draft refine)"
+          ],
+          "default": "fast (base_only)",
+          "type": "COMBO"
+        },
+        "parallel_config": {
+          "type": "QF_PARALLEL_CONFIG"
+        },
+        "pssr_pipe": {
+          "type": "PSSR_PIPELINE"
+        },
+        "scale": {
+          "default": 2.0,
+          "type": "FLOAT"
+        },
+        "single_pass_decode": {
+          "default": true,
+          "type": "BOOLEAN"
+        },
+        "static_stabilize": {
+          "default": 0.3,
+          "type": "FLOAT"
+        },
+        "target_height": {
+          "default": 0,
+          "type": "INT"
+        },
+        "target_preset": {
+          "choices": [
+            "auto_from_scale",
+            "1080p",
+            "2k",
+            "4k"
+          ],
+          "default": "auto_from_scale",
+          "type": "COMBO"
+        },
+        "target_width": {
+          "default": 0,
+          "type": "INT"
+        },
+        "tile_overlap": {
+          "default": 64,
+          "type": "INT"
+        },
+        "tile_size": {
+          "default": 0,
+          "type": "INT"
+        },
+        "window_frames": {
+          "default": 33,
+          "type": "INT"
+        },
+        "window_overlap": {
+          "default": 16,
+          "type": "INT"
+        }
+      },
+      "optional_inputs": [
+        "target_preset",
+        "target_width",
+        "target_height",
+        "tile_size",
+        "tile_overlap",
+        "window_frames",
+        "window_overlap",
+        "color_match",
+        "detail_restore",
+        "static_stabilize",
+        "single_pass_decode",
+        "conditioning",
+        "audio",
+        "parallel_config"
+      ],
+      "required_inputs": [
+        "pssr_pipe",
+        "images",
+        "mode",
+        "scale"
+      ],
+      "validate_inputs_params": null
+    },
+    "QuantFuncQwenImage21Loader": {
+      "class_name": "QuantFuncQwenImage21Loader",
+      "function": "load",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [
+          "api_key",
+          "log_level"
+        ],
+        "positional": [
+          "transformer",
+          "model_config",
+          "attention_backend",
+          "sparse_attn",
+          "sol_start_percent",
+          "sol_end_percent",
+          "step_cache",
+          "block_cache",
+          "quality_enhance",
+          "refs_speedup",
+          "pinned_memory",
+          "quality",
+          "sol_tau",
+          "sol_version",
+          "sol_enabled",
+          "sol_window_enabled",
+          "sol_min_tokens",
+          "sol_sink_conditioning",
+          "parallel_config",
+          "refine_steps",
+          "refine_step_anchor",
+          "refine_step_pct"
+        ]
+      },
+      "input_specs": {
+        "attention_backend": {
+          "choices": [
+            "auto",
+            "int8",
+            "i4xi8",
+            "int4",
+            "fp16"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "block_cache": {
+          "default": 0.0,
+          "type": "FLOAT"
+        },
+        "model_config": {
+          "choices": [
+            "qwen-image-2.1-int4"
+          ],
+          "default": "qwen-image-2.1-int4",
+          "type": "COMBO"
+        },
+        "parallel_config": {
+          "type": "QF_PARALLEL_CONFIG"
+        },
+        "pinned_memory": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "quality_enhance": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "refine_step_anchor": {
+          "choices": [
+            "auto",
+            "first",
+            "last"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "refine_steps": {
+          "default": 0,
+          "type": "INT"
+        },
+        "refs_speedup": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "sparse_attn": {
+          "choices": [
+            "off",
+            "balanced",
+            "quality",
+            "fast"
+          ],
+          "default": "off",
+          "type": "COMBO"
+        },
+        "step_cache": {
+          "default": 0.0,
+          "type": "FLOAT"
+        },
+        "transformer": {
+          "type": "COMBO"
+        }
+      },
+      "optional_inputs": [
+        "model_config",
+        "attention_backend",
+        "sparse_attn",
+        "step_cache",
+        "block_cache",
+        "parallel_config",
+        "quality_enhance",
+        "refs_speedup",
+        "pinned_memory",
+        "refine_steps",
+        "refine_step_anchor"
+      ],
+      "required_inputs": [
+        "transformer"
+      ],
+      "validate_inputs_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [],
+        "positional": [
+          "attention_backend",
+          "sparse_attn",
+          "step_cache",
+          "block_cache",
+          "sol_start_percent",
+          "sol_end_percent",
+          "sol_tau",
+          "sol_version",
+          "sol_enabled",
+          "sol_window_enabled",
+          "sol_min_tokens",
+          "sol_sink_conditioning",
+          "refine_steps",
+          "refine_step_pct",
+          "refine_step_anchor"
+        ]
+      }
+    },
+    "QuantFuncQwenImageLoader": {
+      "class_name": "QuantFuncQwenImageLoader",
+      "function": "load",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [
+          "api_key",
+          "log_level"
+        ],
+        "positional": [
+          "transformer",
+          "model_config",
+          "attention_backend",
+          "sparse_attn",
+          "sol_start_percent",
+          "sol_end_percent",
+          "step_cache",
+          "block_cache",
+          "quality_enhance",
+          "refs_speedup",
+          "pinned_memory",
+          "quality",
+          "sol_tau",
+          "sol_version",
+          "sol_enabled",
+          "sol_window_enabled",
+          "sol_min_tokens",
+          "sol_sink_conditioning",
+          "parallel_config",
+          "refine_steps",
+          "refine_step_anchor",
+          "refine_step_pct"
+        ]
+      },
+      "input_specs": {
+        "attention_backend": {
+          "choices": [
+            "auto",
+            "int8",
+            "i4xi8",
+            "int4",
+            "fp16"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "block_cache": {
+          "default": 0.0,
+          "type": "FLOAT"
+        },
+        "model_config": {
+          "choices": [
+            "qwen-image"
+          ],
+          "default": "qwen-image",
+          "type": "COMBO"
+        },
+        "parallel_config": {
+          "type": "QF_PARALLEL_CONFIG"
+        },
+        "pinned_memory": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "quality_enhance": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "refine_step_anchor": {
+          "choices": [
+            "auto",
+            "first",
+            "last"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "refine_steps": {
+          "default": 0,
+          "type": "INT"
+        },
+        "refs_speedup": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "sparse_attn": {
+          "choices": [
+            "off",
+            "balanced",
+            "quality",
+            "fast"
+          ],
+          "default": "off",
+          "type": "COMBO"
+        },
+        "step_cache": {
+          "default": 0.0,
+          "type": "FLOAT"
+        },
+        "transformer": {
+          "type": "COMBO"
+        }
+      },
+      "optional_inputs": [
+        "model_config",
+        "attention_backend",
+        "sparse_attn",
+        "step_cache",
+        "block_cache",
+        "parallel_config",
+        "quality_enhance",
+        "refs_speedup",
+        "pinned_memory",
+        "refine_steps",
+        "refine_step_anchor"
+      ],
+      "required_inputs": [
+        "transformer"
+      ],
+      "validate_inputs_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [],
+        "positional": [
+          "attention_backend",
+          "sparse_attn",
+          "step_cache",
+          "block_cache",
+          "sol_start_percent",
+          "sol_end_percent",
+          "sol_tau",
+          "sol_version",
+          "sol_enabled",
+          "sol_window_enabled",
+          "sol_min_tokens",
+          "sol_sink_conditioning",
+          "refine_steps",
+          "refine_step_pct",
+          "refine_step_anchor"
+        ]
+      }
+    },
+    "QuantFuncRegionRefine": {
+      "class_name": "QuantFuncRegionRefine",
+      "function": "refine",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [],
+        "positional": [
+          "images",
+          "region_track",
+          "model",
+          "vae",
+          "positive",
+          "negative",
+          "ref_images",
+          "canvas_size",
+          "steps",
+          "denoise",
+          "de_shine",
+          "color_match",
+          "mask_mode",
+          "cfg",
+          "seed",
+          "adaptive_denoise",
+          "identity_anchor",
+          "chunk_frames",
+          "overlap_frames",
+          "clip",
+          "parallel_config",
+          "refine_mode",
+          "face_id_model"
+        ]
+      },
+      "input_specs": {
+        "adaptive_denoise": {
+          "default": true,
+          "type": "BOOLEAN"
+        },
+        "canvas_size": {
+          "default": 512,
+          "type": "INT"
+        },
+        "cfg": {
+          "default": 1.0,
+          "type": "FLOAT"
+        },
+        "chunk_frames": {
+          "default": 260,
+          "type": "INT"
+        },
+        "clip": {
+          "type": "CLIP"
+        },
+        "color_match": {
+          "default": 0.85,
+          "type": "FLOAT"
+        },
+        "de_shine": {
+          "default": 0.0,
+          "type": "FLOAT"
+        },
+        "denoise": {
+          "default": 0.35,
+          "type": "FLOAT"
+        },
+        "face_id_model": {
+          "choices": [
+            "auto",
+            "left_to_right",
+            "by_track_order",
+            "off"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "identity_anchor": {
+          "default": true,
+          "type": "BOOLEAN"
+        },
+        "images": {
+          "type": "IMAGE"
+        },
+        "mask_mode": {
+          "choices": [
+            "face_ellipse",
+            "face_rect",
+            "full_crop",
+            "anatomical_5pt"
+          ],
+          "default": "face_ellipse",
+          "type": "COMBO"
+        },
+        "model": {
+          "type": "MODEL"
+        },
+        "negative": {
+          "type": "CONDITIONING"
+        },
+        "overlap_frames": {
+          "default": 9,
+          "type": "INT"
+        },
+        "parallel_config": {
+          "type": "QF_PARALLEL_CONFIG"
+        },
+        "positive": {
+          "type": "CONDITIONING"
+        },
+        "ref_images": {
+          "type": "IMAGE"
+        },
+        "refine_mode": {
+          "choices": [
+            "auto",
+            "refine",
+            "redraw"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "region_track": {
+          "type": "QF_REGION_TRACK"
+        },
+        "seed": {
+          "default": 0,
+          "type": "INT"
+        },
+        "steps": {
+          "default": 2,
+          "type": "INT"
+        },
+        "vae": {
+          "type": "VAE"
+        }
+      },
+      "optional_inputs": [
+        "negative",
+        "ref_images",
+        "canvas_size",
+        "steps",
+        "denoise",
+        "de_shine",
+        "color_match",
+        "mask_mode",
+        "cfg",
+        "seed",
+        "adaptive_denoise",
+        "identity_anchor",
+        "chunk_frames",
+        "overlap_frames",
+        "clip",
+        "parallel_config",
+        "refine_mode",
+        "face_id_model"
+      ],
+      "required_inputs": [
+        "images",
+        "region_track",
+        "model",
+        "vae",
+        "positive"
+      ],
+      "validate_inputs_params": null
+    },
+    "QuantFuncRelayVSRLoader": {
+      "class_name": "QuantFuncRelayVSRLoader",
+      "function": "load",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [
+          "_folder_paths",
+          "_lib",
+          "_runner",
+          "_sm_probe",
+          "_device_count_probe",
+          "_cache_dir",
+          "api_key",
+          "log_level"
+        ],
+        "positional": [
+          "dit_name",
+          "vae_name",
+          "upscale_factor",
+          "attention_backend",
+          "offload_mode",
+          "vram_budget_mb",
+          "parallel_config"
+        ]
+      },
+      "input_specs": {
+        "attention_backend": {
+          "choices": [
+            "auto",
+            "int8",
+            "i4xi8",
+            "int4",
+            "fp16"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "dit_name": {
+          "type": "COMBO"
+        },
+        "offload_mode": {
+          "choices": [
+            "auto",
+            "resident",
+            "block_offload"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "parallel_config": {
+          "type": "QF_PARALLEL_CONFIG"
+        },
+        "upscale_factor": {
+          "choices": [
+            "2",
+            "4"
+          ],
+          "default": "4",
+          "type": "COMBO"
+        },
+        "vae_name": {
+          "type": "COMBO"
+        },
+        "vram_budget_mb": {
+          "default": 0,
+          "type": "INT"
+        }
+      },
+      "optional_inputs": [
+        "parallel_config"
+      ],
+      "required_inputs": [
+        "dit_name",
+        "vae_name",
+        "upscale_factor",
+        "attention_backend",
+        "offload_mode",
+        "vram_budget_mb"
+      ],
+      "validate_inputs_params": null
+    },
+    "QuantFuncRelayVSRUpscale": {
+      "class_name": "QuantFuncRelayVSRUpscale",
+      "function": "upscale",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [
+          "_lib",
+          "_runner",
+          "_sm_probe",
+          "_device_count_probe"
+        ],
+        "positional": [
+          "relayvsr_pipe",
+          "images",
+          "detail",
+          "seed",
+          "noise_scale",
+          "color_correction",
+          "fidelity_blend",
+          "tile_size",
+          "tile_overlap",
+          "audio",
+          "parallel_config"
+        ]
+      },
+      "input_specs": {
+        "audio": {
+          "type": "AUDIO"
+        },
+        "color_correction": {
+          "choices": [
+            "none",
+            "lab",
+            "wavelet",
+            "oklab",
+            "adain"
+          ],
+          "default": "none",
+          "type": "COMBO"
+        },
+        "detail": {
+          "default": 1.0,
+          "type": "FLOAT"
+        },
+        "fidelity_blend": {
+          "default": 1.0,
+          "type": "FLOAT"
+        },
+        "images": {
+          "type": "IMAGE"
+        },
+        "noise_scale": {
+          "default": 1.0,
+          "type": "FLOAT"
+        },
+        "parallel_config": {
+          "type": "QF_PARALLEL_CONFIG"
+        },
+        "relayvsr_pipe": {
+          "type": "QF_RELAYVSR_PIPE"
+        },
+        "seed": {
+          "default": 42,
+          "type": "INT"
+        },
+        "tile_overlap": {
+          "default": 64,
+          "type": "INT"
+        },
+        "tile_size": {
+          "default": 0,
+          "type": "INT"
+        }
+      },
+      "optional_inputs": [
+        "audio",
+        "parallel_config"
+      ],
+      "required_inputs": [
+        "relayvsr_pipe",
+        "images",
+        "detail",
+        "seed",
+        "noise_scale",
+        "color_correction",
+        "fidelity_blend",
+        "tile_size",
+        "tile_overlap"
+      ],
+      "validate_inputs_params": null
+    },
+    "QuantFuncSeedVR2Loader": {
+      "class_name": "QuantFuncSeedVR2Loader",
+      "function": "load",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [
+          "_folder_paths",
+          "_lib",
+          "_runner",
+          "_sm_probe",
+          "_device_count_probe",
+          "_cache_dir",
+          "api_key",
+          "log_level"
+        ],
+        "positional": [
+          "dit_name",
+          "vae_name",
+          "variant",
+          "attention_backend",
+          "offload_mode",
+          "vram_budget_mb",
+          "parallel_config"
+        ]
+      },
+      "input_specs": {
+        "attention_backend": {
+          "choices": [
+            "auto",
+            "int8",
+            "i4xi8",
+            "int4",
+            "fp16"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "dit_name": {
+          "type": "COMBO"
+        },
+        "offload_mode": {
+          "choices": [
+            "auto",
+            "resident",
+            "block_offload"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "parallel_config": {
+          "type": "QF_PARALLEL_CONFIG"
+        },
+        "vae_name": {
+          "type": "COMBO"
+        },
+        "variant": {
+          "choices": [
+            "auto",
+            "3b",
+            "7b"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "vram_budget_mb": {
+          "default": 0,
+          "type": "INT"
+        }
+      },
+      "optional_inputs": [
+        "parallel_config"
+      ],
+      "required_inputs": [
+        "dit_name",
+        "vae_name",
+        "variant",
+        "attention_backend",
+        "offload_mode",
+        "vram_budget_mb"
+      ],
+      "validate_inputs_params": null
+    },
+    "QuantFuncSeedVR2Upscale": {
+      "class_name": "QuantFuncSeedVR2Upscale",
+      "function": "upscale",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [
+          "_lib",
+          "_runner",
+          "_sm_probe",
+          "_device_count_probe"
+        ],
+        "positional": [
+          "seedvr2_pipe",
+          "images",
+          "target_resolution",
+          "batch_size",
+          "seed",
+          "noise_scale",
+          "color_correction",
+          "fidelity_blend",
+          "tile_size",
+          "tile_overlap",
+          "audio",
+          "parallel_config"
+        ]
+      },
+      "input_specs": {
+        "audio": {
+          "type": "AUDIO"
+        },
+        "batch_size": {
+          "default": 5,
+          "type": "INT"
+        },
+        "color_correction": {
+          "choices": [
+            "lab",
+            "wavelet",
+            "oklab",
+            "adain",
+            "none"
+          ],
+          "default": "lab",
+          "type": "COMBO"
+        },
+        "fidelity_blend": {
+          "default": 0.85,
+          "type": "FLOAT"
+        },
+        "images": {
+          "type": "IMAGE"
+        },
+        "noise_scale": {
+          "default": 1.0,
+          "type": "FLOAT"
+        },
+        "parallel_config": {
+          "type": "QF_PARALLEL_CONFIG"
+        },
+        "seed": {
+          "default": 42,
+          "type": "INT"
+        },
+        "seedvr2_pipe": {
+          "type": "QF_SEEDVR2_PIPE"
+        },
+        "target_resolution": {
+          "default": 2160,
+          "type": "INT"
+        },
+        "tile_overlap": {
+          "default": 64,
+          "type": "INT"
+        },
+        "tile_size": {
+          "default": 1024,
+          "type": "INT"
+        }
+      },
+      "optional_inputs": [
+        "audio",
+        "parallel_config"
+      ],
+      "required_inputs": [
+        "seedvr2_pipe",
+        "images",
+        "target_resolution",
+        "batch_size",
+        "seed",
+        "noise_scale",
+        "color_correction",
+        "fidelity_blend",
+        "tile_size",
+        "tile_overlap"
+      ],
+      "validate_inputs_params": null
+    },
+    "QuantFuncVideoResolution": {
+      "class_name": "QuantFuncVideoResolution",
+      "function": "resolve",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [],
+        "positional": [
+          "resolution",
+          "aspect_ratio",
+          "upscale_ratio",
+          "upscale_method"
+        ]
+      },
+      "input_specs": {
+        "aspect_ratio": {
+          "choices": [
+            "16:9 (Widescreen)",
+            "9:16 (Portrait Widescreen)",
+            "1:1 (Square)",
+            "4:3 (Standard)",
+            "3:4 (Portrait Standard)",
+            "3:2 (Photo)",
+            "2:3 (Portrait Photo)",
+            "21:9 (Ultrawide)",
+            "9:21 (Portrait Ultrawide)"
+          ],
+          "default": "16:9 (Widescreen)",
+          "type": "COMBO"
+        },
+        "resolution": {
+          "choices": [
+            "320p",
+            "480p",
+            "720p",
+            "768p",
+            "1080p",
+            "2k",
+            "4k"
+          ],
+          "default": "720p",
+          "type": "COMBO"
+        },
+        "upscale_method": {
+          "choices": [
+            "nearest-exact",
+            "bilinear",
+            "area",
+            "bicubic",
+            "bislerp"
+          ],
+          "default": "nearest-exact",
+          "type": "COMBO"
+        },
+        "upscale_ratio": {
+          "default": 2.0,
+          "type": "FLOAT"
+        }
+      },
+      "optional_inputs": [
+        "upscale_ratio",
+        "upscale_method"
+      ],
+      "required_inputs": [
+        "resolution",
+        "aspect_ratio"
+      ],
+      "validate_inputs_params": null
+    },
+    "QuantFuncWan22Loader": {
+      "class_name": "QuantFuncWan22Loader",
+      "function": "load",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [
+          "api_key",
+          "log_level"
+        ],
+        "positional": [
+          "transformer",
+          "model_config",
+          "attention_backend",
+          "sparse_attn",
+          "sol_start_percent",
+          "sol_end_percent",
+          "step_cache",
+          "block_cache",
+          "quality_enhance",
+          "pinned_memory",
+          "quality",
+          "sol_tau",
+          "sol_version",
+          "sol_enabled",
+          "sol_window_enabled",
+          "sol_min_tokens",
+          "sol_sink_conditioning",
+          "parallel_config",
+          "refine_steps",
+          "refine_step_anchor",
+          "refine_step_pct"
+        ]
+      },
+      "input_specs": {
+        "attention_backend": {
+          "choices": [
+            "auto",
+            "int8",
+            "i4xi8",
+            "int4",
+            "fp16"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "block_cache": {
+          "default": 0.0,
+          "type": "FLOAT"
+        },
+        "model_config": {
+          "choices": [
+            "wan-2.2"
+          ],
+          "default": "wan-2.2",
+          "type": "COMBO"
+        },
+        "parallel_config": {
+          "type": "QF_PARALLEL_CONFIG"
+        },
+        "pinned_memory": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "quality_enhance": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "refine_step_anchor": {
+          "choices": [
+            "auto",
+            "first",
+            "last"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "refine_steps": {
+          "default": 0,
+          "type": "INT"
+        },
+        "sparse_attn": {
+          "choices": [
+            "off",
+            "balanced",
+            "quality",
+            "fast"
+          ],
+          "default": "balanced",
+          "type": "COMBO"
+        },
+        "step_cache": {
+          "default": 0.0,
+          "type": "FLOAT"
+        },
+        "transformer": {
+          "type": "COMBO"
+        }
+      },
+      "optional_inputs": [
+        "model_config",
+        "attention_backend",
+        "sparse_attn",
+        "step_cache",
+        "block_cache",
+        "parallel_config",
+        "quality_enhance",
+        "pinned_memory",
+        "refine_steps",
+        "refine_step_anchor"
+      ],
+      "required_inputs": [
+        "transformer"
+      ],
+      "validate_inputs_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [],
+        "positional": [
+          "attention_backend",
+          "sparse_attn",
+          "step_cache",
+          "block_cache",
+          "sol_start_percent",
+          "sol_end_percent",
+          "sol_tau",
+          "sol_version",
+          "sol_enabled",
+          "sol_window_enabled",
+          "sol_min_tokens",
+          "sol_sink_conditioning",
+          "refine_steps",
+          "refine_step_pct",
+          "refine_step_anchor"
+        ]
+      }
+    },
+    "QuantFuncZImageLoader": {
+      "class_name": "QuantFuncZImageLoader",
+      "function": "load",
+      "function_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [
+          "api_key",
+          "log_level"
+        ],
+        "positional": [
+          "transformer",
+          "model_config",
+          "attention_backend",
+          "sparse_attn",
+          "sol_start_percent",
+          "sol_end_percent",
+          "step_cache",
+          "block_cache",
+          "quality_enhance",
+          "refs_speedup",
+          "pinned_memory",
+          "quality",
+          "sol_tau",
+          "sol_version",
+          "sol_enabled",
+          "sol_window_enabled",
+          "sol_min_tokens",
+          "sol_sink_conditioning",
+          "parallel_config",
+          "refine_steps",
+          "refine_step_anchor",
+          "refine_step_pct"
+        ]
+      },
+      "input_specs": {
+        "attention_backend": {
+          "choices": [
+            "auto",
+            "int8",
+            "i4xi8",
+            "int4",
+            "fp16"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "block_cache": {
+          "default": 0.0,
+          "type": "FLOAT"
+        },
+        "model_config": {
+          "choices": [
+            "z-image"
+          ],
+          "default": "z-image",
+          "type": "COMBO"
+        },
+        "parallel_config": {
+          "type": "QF_PARALLEL_CONFIG"
+        },
+        "pinned_memory": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "quality_enhance": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "refine_step_anchor": {
+          "choices": [
+            "auto",
+            "first",
+            "last"
+          ],
+          "default": "auto",
+          "type": "COMBO"
+        },
+        "refine_steps": {
+          "default": 0,
+          "type": "INT"
+        },
+        "refs_speedup": {
+          "default": false,
+          "type": "BOOLEAN"
+        },
+        "sparse_attn": {
+          "choices": [
+            "off",
+            "balanced",
+            "quality",
+            "fast"
+          ],
+          "default": "off",
+          "type": "COMBO"
+        },
+        "step_cache": {
+          "default": 0.0,
+          "type": "FLOAT"
+        },
+        "transformer": {
+          "type": "COMBO"
+        }
+      },
+      "optional_inputs": [
+        "model_config",
+        "attention_backend",
+        "sparse_attn",
+        "step_cache",
+        "block_cache",
+        "parallel_config",
+        "quality_enhance",
+        "refs_speedup",
+        "pinned_memory",
+        "refine_steps",
+        "refine_step_anchor"
+      ],
+      "required_inputs": [
+        "transformer"
+      ],
+      "validate_inputs_params": {
+        "has_kwarg": false,
+        "has_vararg": false,
+        "kwonly": [],
+        "positional": [
+          "attention_backend",
+          "sparse_attn",
+          "step_cache",
+          "block_cache",
+          "sol_start_percent",
+          "sol_end_percent",
+          "sol_tau",
+          "sol_version",
+          "sol_enabled",
+          "sol_window_enabled",
+          "sol_min_tokens",
+          "sol_sink_conditioning",
+          "refine_steps",
+          "refine_step_pct",
+          "refine_step_anchor"
+        ]
+      }
+    }
+  },
+  "schema_lock_version": 2,
+  "sha256": "4047a68848738abbda625b4183a6bf8dcddb0e1ce6e1e4e7f526c13fe923a319"
+}

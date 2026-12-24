@@ -18,6 +18,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _PLUGIN = os.path.dirname(_HERE)
 sys.path.insert(0, _HERE)
 from _banned_terms import h, selftest, term_hits  # noqa: E402
+from _source_map import read_logical_source  # noqa: E402
 
 _VENDORED = ("bin/tokenizers/",)
 # One backend option is explicitly permitted as a dropdown label. The exception is that exact option
@@ -33,9 +34,14 @@ _EXPLICIT_BACKEND_FILES = {
     "__init__.py",
     "qf_engine.py",
     "qf_modelpatcher.py",
+    "qf_internal/nodes/loaders.py",
+    "qf_internal/runtime_policy/allowlists.py",
+    "qf_internal/runtime_policy/handle.py",
+    "qf_internal/model_patchers/session_mixin.py",
     "tests/enhance_switch_test.py",
     "tests/h3_partial_denoise_contract_test.py",
     "tests/loader_dispatch_test.py",
+    "tests/sampler_policy_guard_test.py",
     "tests/sm86_attention_default_test.py",
 }
 _STRINGISH = {tokenize.STRING, getattr(tokenize, "FSTRING_START", -1), getattr(tokenize, "FSTRING_END", -1)}
@@ -81,7 +87,7 @@ def exemption_selftest():
 def listed_files_selftest():
     """The blanking applies to the listed files only: the real option value (read from __init__.py, never spelled here),
     written as that same whole string constant into files that are not listed, is a hit there and nowhere else."""
-    src = open(os.path.join(_PLUGIN, "__init__.py"), encoding="utf-8").read()
+    src = read_logical_source(_PLUGIN, "__init__.py")
     word = next((t.string[1:-1] for t in tokenize.generate_tokens(io.StringIO(src).readline)
                  if t.type == tokenize.STRING and len(t.string) > 2 and h(t.string[1:-1]) == _EXPLICIT_BACKEND_HASH), None)
     if word is None:

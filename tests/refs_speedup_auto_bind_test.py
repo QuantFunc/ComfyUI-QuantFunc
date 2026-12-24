@@ -26,8 +26,12 @@ from unittest import mock
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
+_TESTS_DIR = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+from _source_map import LEGACY_TO_SUBMODULES, read_logical_source  # noqa: E402
 
 
 def _find_comfy_root() -> Path:
@@ -103,18 +107,38 @@ def _make_textured_rgb(
 
 
 def _exec_mutated_module(src_path: Path, old: str, new: str, *, pkg_name: str, mod_name: str):
-    src = src_path.read_text(encoding="utf-8")
-    if old not in src:
-        raise AssertionError(f"Mutation anchor not found in {src_path.name}: {old!r}")
+    rel_name = src_path.name
+    candidates = [src_path] + [ROOT / sub for sub in LEGACY_TO_SUBMODULES.get(rel_name, ())]
+    chosen = None
+    src = ""
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        txt = cand.read_text(encoding="utf-8")
+        if old in txt:
+            chosen = cand
+            src = txt
+            break
+    if chosen is None:
+        raise AssertionError(f"Mutation anchor not found in {rel_name}: {old!r}")
     mutated = src.replace(old, new, 1)
+    rel_parts = chosen.relative_to(ROOT).with_suffix("").parts
+    eff_pkg = ".".join(rel_parts[:-1]) if len(rel_parts) > 1 else pkg_name
     mod = types.ModuleType(mod_name)
-    mod.__file__ = str(src_path)
-    mod.__package__ = pkg_name
+    mod.__file__ = str(chosen)
+    mod.__package__ = eff_pkg
     sys.modules[mod_name] = mod
     try:
-        exec(compile(mutated, str(src_path), "exec"), mod.__dict__)
+        exec(compile(mutated, str(chosen), "exec"), mod.__dict__)
     finally:
         sys.modules.pop(mod_name, None)
+    if rel_name == "qf_cond_select.py":
+        from qf_internal.cond_select import config as _cs_cfg  # noqa: PLC0415
+
+        if not hasattr(mod, "CondSelectAttachment"):
+            mod.CondSelectAttachment = _cs_cfg.CondSelectAttachment
+        if not hasattr(mod, "ConditionSelectConfig"):
+            mod.ConditionSelectConfig = _cs_cfg.ConditionSelectConfig
     return mod
 
 
@@ -426,34 +450,38 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
             self.assertIsNotNone(l_rgb)
             self.assertEqual(l_rgb.dtype, torch.uint8)
             self.assertEqual(l_rgb.device.type, "cpu")
-            self.assertEqual(tuple(l_rgb.shape), (1, 32, 48, 1))
+            # v0.0.25 4-ch YCbCrA provenance: T=1 preserves full RGB (3-ch) / RGBA (4-ch) uint8
+            self.assertEqual(tuple(l_rgb.shape), (1, 32, 48, 3))
             self.assertTrue(l_rgb.is_contiguous())
-            self.assertEqual(tuple(l_rgba.shape), (1, 32, 48, 1))
-            max_diff = int((l_rgb.to(torch.int16) - l_rgba.to(torch.int16)).abs().max().item())
+            self.assertEqual(tuple(l_rgba.shape), (1, 32, 48, 4))
+            max_diff = int((l_rgb.to(torch.int16) - l_rgba[..., :3].to(torch.int16)).abs().max().item())
             self.assertLessEqual(max_diff, 1)
 
             # Neg1..Pos1, uint8 [0,255], grayscale 1-ch, and encode_tiled
             neg1 = rgb * 2.0 - 1.0
             lat_neg1 = ivae.encode_tiled(neg1)
             l_neg1 = self.qfcs.lookup_latent_provenance(lat_neg1)
-            self.assertEqual(tuple(l_neg1.shape), (1, 32, 48, 1))
+            self.assertEqual(tuple(l_neg1.shape), (1, 32, 48, 3))
             self.assertLessEqual(int((l_rgb.to(torch.int16) - l_neg1.to(torch.int16)).abs().max().item()), 1)
 
-            gray_u8 = l_rgb.clone()
+            gray_u8 = l_rgb[..., :1].clone()
             lat_gray = ivae.encode(gray_u8)
             l_gray = self.qfcs.lookup_latent_provenance(lat_gray)
+            self.assertEqual(tuple(l_gray.shape), (1, 32, 48, 1))
             self.assertTrue(torch.equal(l_gray, gray_u8))
             # Mutating input gray_u8 afterwards must NOT mutate cached provenance
             gray_u8.zero_()
             self.assertFalse(torch.equal(self.qfcs.lookup_latent_provenance(lat_gray), gray_u8))
 
-            # Video VAE capture (T=5, RGB & RGBA)
+            # Video VAE capture (T=5, RGB & RGBA) uses compact 4:2:0 1.5 B/px tuple
             vvae = _LocalVidVAE()
             vid = _make_textured_rgb(5, 36, 52, seed=5, channels=4)
             lat_v = vvae.encode(vid)
             l_v = self.qfcs.lookup_latent_provenance(lat_v)
-            self.assertEqual(tuple(l_v.shape), (5, 32, 48, 1))
-            self.assertEqual(l_v.dtype, torch.uint8)
+            self.assertTrue(self.qfcs._qf_ycbcra.is_ycbcr420_provenance(l_v))
+            self.assertEqual(tuple(l_v[1].shape), (5, 32, 48, 1))
+            self.assertEqual(tuple(l_v[2].shape), (5, 16, 24, 2))
+            self.assertEqual(l_v[1].dtype, torch.uint8)
         finally:
             self.assertTrue(self.qfcs.uninstall_vae_provenance_hook(_LocalImgVAE))
             self.assertFalse(self.qfcs.uninstall_vae_provenance_hook(_LocalImgVAE))
@@ -575,21 +603,21 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
 
         for cls in (_ReEntrantVAE, _Audio1DVAE, _Extra1DVAE):
             self.qfcs.install_vae_provenance_hook(cls)
-        orig_extract = self.qfcs._extract_compact_luma_u8
+        orig_extract = self.qfcs._qf_ycbcra.extract_compact_provenance_cpu
         orig_register = self.qfcs.register_latent_provenance
         extract_calls = 0
 
-        def _counting_extract(px):
+        def _counting_extract(px, *args, **kwargs):
             nonlocal extract_calls
             extract_calls += 1
-            return orig_extract(px)
+            return orig_extract(px, *args, **kwargs)
 
         try:
-            self.qfcs._extract_compact_luma_u8 = _counting_extract
+            self.qfcs._qf_ycbcra.extract_compact_provenance_cpu = _counting_extract
             re_vae = _ReEntrantVAE()
             px1 = _make_textured_rgb(1, 32, 32, seed=31)
             lat1 = re_vae.encode(px1)
-            self.assertEqual(extract_calls, 1, "nested encode -> encode_tiled must extract luma only once")
+            self.assertEqual(extract_calls, 1, "nested encode -> encode_tiled must extract provenance only once")
             self.assertIsNotNone(self.qfcs.lookup_latent_provenance(lat1))
 
             # 1-D audio VAE & extra_1d_channel skipped
@@ -612,7 +640,7 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
             self.assertIsInstance(lat_ok, torch.Tensor)
             self.assertEqual(tuple(lat_ok.shape), (1, 16, 4, 4))
         finally:
-            self.qfcs._extract_compact_luma_u8 = orig_extract
+            self.qfcs._qf_ycbcra.extract_compact_provenance_cpu = orig_extract
             self.qfcs.register_latent_provenance = orig_register
             for cls in (_ReEntrantVAE, _Audio1DVAE, _Extra1DVAE):
                 self.qfcs.uninstall_vae_provenance_hook(cls)
@@ -621,8 +649,8 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
     def test_provenance_registry_lru_dedup_self_prop_gc_aba_and_threads(self):
         import comfy.conds  # noqa: PLC0415
 
-        # 1) Alias deduplication: 4 aliases -> 1 payload, 1x byte count
-        px = _make_textured_rgb(1, 32, 32, seed=41)  # 1024 B luma
+        # 1) Alias deduplication: 4 aliases -> 1 payload, 1x byte count (32x32x3 RGB = 3072 B)
+        px = _make_textured_rgb(1, 32, 32, seed=41)
         lat0 = torch.zeros((1, 16, 4, 4))
         lat1 = torch.zeros((1, 16, 4, 4))
         lat2 = torch.zeros((1, 16, 4, 4))
@@ -634,7 +662,7 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
         st = self.qfcs._provenance_registry_stats()
         self.assertEqual(st["entries"], 4)
         self.assertEqual(st["payloads"], 1)
-        self.assertEqual(st["total_bytes"], 1024)
+        self.assertEqual(st["total_bytes"], 3072)
 
         # 2) src is dst idempotent self-propagation (direct + CONDList batch=1 + concat CFG=1.0)
         luma_before = self.qfcs.lookup_latent_provenance(lat0)
@@ -669,14 +697,14 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
 
         orig_tot = self.qfcs._PROVENANCE_MAX_TOTAL_BYTES
         try:
-            self.qfcs._PROVENANCE_MAX_TOTAL_BYTES = 2048  # fits 2 entries of 32x32=1024 B
+            self.qfcs._PROVENANCE_MAX_TOTAL_BYTES = 6144  # fits 2 entries of 32x32x3=3072 B
             t_a, t_b, t_c = torch.zeros(1), torch.zeros(1), torch.zeros(1)
             self.qfcs.register_latent_provenance(t_a, px)
             self.qfcs.register_latent_provenance(t_b, px)
             # Touch t_a so t_b becomes LRU
             self.assertIsNotNone(self.qfcs.lookup_latent_provenance(t_a))
             self.qfcs.register_latent_provenance(t_c, px)
-            self.assertLessEqual(self.qfcs._provenance_registry_stats()["total_bytes"], 2048)
+            self.assertLessEqual(self.qfcs._provenance_registry_stats()["total_bytes"], 6144)
             self.assertIsNone(self.qfcs.lookup_latent_provenance(t_b))
             self.assertIsNotNone(self.qfcs.lookup_latent_provenance(t_a))
             self.assertIsNotNone(self.qfcs.lookup_latent_provenance(t_c))
@@ -728,10 +756,13 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
         # 7) M06 real mutation kills: drop ABA ref check & drop src is dst guard
         m_aba = _exec_mutated_module(
             ROOT / "qf_cond_select.py",
-            "            if ent.ref() is not tensor:\n"
-            "                self._remove_entry_locked(tid, detach_finalizer=True)\n"
-            "                return None",
-            "            if False:\n                return None",
+            "                    if ent.ref() is tensor:\n"
+            "                        self._entries.move_to_end(tid)\n"
+            "                        return ent.payload\n"
+            "                    self._remove_entry_locked(tid, detach_finalizer=True)",
+            "                    if True:\n"
+            "                        self._entries.move_to_end(tid)\n"
+            "                        return ent.payload",
             pkg_name=self.pkg.__name__,
             mod_name="qf_cond_select_m06_aba",
         )
@@ -770,7 +801,7 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
             pkg_name=self.pkg.__name__,
             mod_name="qf_cond_select_m06_self",
         )
-        m_self_src = (ROOT / "qf_cond_select.py").read_text(encoding="utf-8")
+        m_self_src = read_logical_source(ROOT, "qf_cond_select.py")
         self.assertIn("if src is dst:\n        return", m_self_src)
         x_t = torch.zeros((1, 4, 2, 2))
         m_self.register_latent_provenance(x_t, px)
@@ -785,11 +816,12 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
         self.qfcs.install_vae_provenance_hook(_VidVAE)
         try:
             vae = _VidVAE()
-            px_kf0 = _make_textured_rgb(1, 64, 64, seed=51, quadrant="tl")
-            px_kf1 = _make_textured_rgb(1, 64, 64, seed=52, quadrant="tr")
-            px_imgA = _make_textured_rgb(1, 64, 64, seed=53, quadrant="tl")
-            px_imgB = _make_textured_rgb(1, 64, 64, seed=54, quadrant="br")
-            px_vid = _make_textured_rgb(5, 64, 64, seed=55, quadrant="bl")
+            # Use 320x320 (> 256x256 small-ref pixel exemption; 20x20 latent -> 10x10=100 > 64 tokens)
+            px_kf0 = _make_textured_rgb(1, 320, 320, seed=51, quadrant="tl")
+            px_kf1 = _make_textured_rgb(1, 320, 320, seed=52, quadrant="tr")
+            px_imgA = _make_textured_rgb(1, 320, 320, seed=53, quadrant="tl")
+            px_imgB = _make_textured_rgb(1, 320, 320, seed=54, quadrant="br")
+            px_vid = _make_textured_rgb(5, 320, 320, seed=55, quadrant="bl")
 
             # Force non-contiguous latents via transpose so .contiguous() allocates a NEW tensor inside _begin()!
             def _make_noncontig(lat):
@@ -869,8 +901,8 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
             for idx in (0, 1, 2, 4, 5):
                 self.assertEqual(conds_ab[idx]["keep_mask_b64"], manual_conds[idx]["keep_mask_b64"])
 
-            # H3-Image with 3 image refs
-            px_h3i = [_make_textured_rgb(1, 64, 64, seed=60 + i) for i in range(3)]
+            # H3-Image with 3 image refs (320x320 above small-ref exemption)
+            px_h3i = [_make_textured_rgb(1, 320, 320, seed=60 + i) for i in range(3)]
             lats_h3i = [_make_noncontig(vae.encode(p)) for p in px_h3i]
             mi, eng_i = self._make_h3_image_model()
             mi.set_refs_speedup(True)
@@ -878,7 +910,7 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
             mi._num_steps = 2
             mi._bound_payload = {"refs": [{"kind": "image", "latent": lt} for lt in lats_h3i]}
             mi._capture_cond_select_options({})
-            mi._begin(torch.zeros((1, 24, 1, 4, 4), dtype=torch.bfloat16), torch.zeros((1, 8, 16), dtype=torch.bfloat16))
+            mi._begin(torch.zeros((1, 24, 1, 20, 20), dtype=torch.bfloat16), torch.zeros((1, 8, 16), dtype=torch.bfloat16))
             h3i_conds = eng_i.lib.begin_opts[-1]["av_conds"]
             self.assertEqual(len(h3i_conds), 3)
             for idx in range(3):
@@ -888,18 +920,18 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
             # M03 real mutation kill: move visual_orig_latents.append AFTER .contiguous() -> provenance missed!
             m_h3_mut = _exec_mutated_module(
                 ROOT / "qf_h3_modelpatcher.py",
-                "        for e in (pl.get(\"keyframes\") or []):\n"
-                "            lat = e[\"latent\"]\n"
-                "            visual_orig_latents.append(lat)\n"
-                "            if not lat.is_cuda:\n"
-                "                lat = lat.to(x_video.device)\n"
-                "            lat = lat.contiguous()",
-                "        for e in (pl.get(\"keyframes\") or []):\n"
-                "            lat = e[\"latent\"]\n"
-                "            if not lat.is_cuda:\n"
-                "                lat = lat.to(x_video.device)\n"
-                "            lat = lat.contiguous()\n"
-                "            visual_orig_latents.append(lat)",
+                "            for e in (pl.get(\"keyframes\") or []):\n"
+                "                lat = e[\"latent\"]\n"
+                "                visual_orig_latents.append(lat)\n"
+                "                if not lat.is_cuda:\n"
+                "                    lat = lat.to(x_video.device)\n"
+                "                lat = lat.contiguous()",
+                "            for e in (pl.get(\"keyframes\") or []):\n"
+                "                lat = e[\"latent\"]\n"
+                "                if not lat.is_cuda:\n"
+                "                    lat = lat.to(x_video.device)\n"
+                "                lat = lat.contiguous()\n"
+                "                visual_orig_latents.append(lat)",
                 pkg_name=self.pkg.__name__,
                 mod_name="qf_h3_modelpatcher_m03",
             )
@@ -909,7 +941,12 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
             cfg = self.qfmp.ensure_model_config_attrs(
                 comfy.supported_models.MiniMaxH3({"image_model": "minimax_h3", "disable_unet_model_creation": True})
             )
-            mm_mut = self._init_dials(m_h3_mut.QFH3Model(cfg, eng_mut, device=torch.device("cpu")))
+            import qf_sol as _root_qf_sol  # noqa: PLC0415
+
+            mm_mut = m_h3_mut.QFH3Model(cfg, eng_mut, device=torch.device("cpu"))
+            mm_mut.set_attn_backend("i4xi8")
+            mm_mut.set_sol_options(_root_qf_sol.from_loader(sparse_attn="off"))
+            mm_mut.set_video_enhance(False)
             mm_mut.set_refs_speedup(True)
             mm_mut._stage_schedule({"sample_sigmas": [1.0, 0.5, 0.0]}, "H3")
             mm_mut._capture_cond_select_options({})
@@ -935,8 +972,8 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
         self.qfcs.install_vae_provenance_hook(_ImgVAE)
         try:
             vae = _ImgVAE()
-            pxA = _make_textured_rgb(1, 64, 64, seed=71, quadrant="tl")
-            pxB = _make_textured_rgb(1, 64, 64, seed=72, quadrant="br")
+            pxA = _make_textured_rgb(1, 320, 320, seed=71, quadrant="tl")
+            pxB = _make_textured_rgb(1, 320, 320, seed=72, quadrant="br")
             rawA = vae.encode(pxA)
             rawB = vae.encode(pxB)
 
@@ -1020,9 +1057,10 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
                 self.assertIsNotNone(self.qfcs.lookup_latent_provenance(cat_moss[0]))
                 m_opts = self.qfcs.build_step_ref_session_opts(att, cat_moss)
                 self.assertEqual(len(m_opts["step_ref_keep_masks"]), 1)
+                opts_a_single = self.qfcs.build_step_ref_session_opts(att, [refs_cfg1[0]])
                 self.assertEqual(
                     m_opts["step_ref_keep_masks"][0]["keep_mask_b64"],
-                    opts_ab["step_ref_keep_masks"][0]["keep_mask_b64"],
+                    opts_a_single["step_ref_keep_masks"][0]["keep_mask_b64"],
                 )
             finally:
                 self.qfcs.uninstall_vae_provenance_hook(_MossVAE)
@@ -1120,10 +1158,10 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
         self.assertNotIn("keep_mask_b64", conds_unreg[0])
         self.assertEqual(self.qfcs.build_step_ref_select_plan(att_i, [unreg1]), (None, None))
 
-        # Mixed provenance: ref0 has VAE provenance, ref1 is LoadLatent
-        px0 = _make_textured_rgb(1, 64, 64, seed=91)
-        reg_v = torch.randn((1, 24, 1, 4, 4))
-        reg_i = torch.randn((1, 16, 8, 8))
+        # Mixed provenance: ref0 has VAE provenance, ref1 is LoadLatent (320x320 above small-ref exemption)
+        px0 = _make_textured_rgb(1, 320, 320, seed=91)
+        reg_v = torch.randn((1, 24, 1, 20, 20))
+        reg_i = torch.randn((1, 16, 20, 20))
         self.qfcs.register_latent_provenance(reg_v, px0)
         self.qfcs.register_latent_provenance(reg_i, px0)
 
@@ -1131,8 +1169,8 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
         self.qfcs._log.addHandler(handler)
         try:
             conds_mix = [
-                {"kind": "image", "latent_dims": [1, 24, 1, 4, 4]},
-                {"kind": "image", "latent_dims": [1, 24, 1, 4, 4]},
+                {"kind": "image", "latent_dims": [1, 24, 1, 20, 20]},
+                {"kind": "image", "latent_dims": [1, 24, 1, 20, 20]},
             ]
             _, sched = self.qfcs.build_av_cond_select_plan(
                 att_v, conds_mix, patch_hw=(2, 2), visual_orig_latents=[reg_v, unreg0]
@@ -1174,19 +1212,29 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
                 want,
                 f"mismatch for steps={steps}, last_sigma={last_sig}",
             )
-        # Image family always static/0 regardless of steps/sigma
-        for steps, last_sig in [(4, 0.0), (6, 0.0), (20, 0.0), (3, 0.4)]:
+        # Image family: Qwen-Image-2.1 (has_exact_prefix_cache=True) ALWAYS static/0;
+        # non-prefix-cache image models use prefix_sparse_tail_full/1 for terminal steps >= 4.
+        for steps, last_sig, want_img in [
+            (4, 0.0, ("prefix_sparse_tail_full", 1)),
+            (6, 0.0, ("prefix_sparse_tail_full", 1)),
+            (20, 0.0, ("prefix_sparse_tail_full", 1)),
+            (3, 0.4, ("static", 0)),
+        ]:
             att_img = self.qfcs.build_loader_default_attachment(
                 is_video_model=False, num_steps=steps, last_sigma=last_sig
             )
-            self.assertEqual((att_img.config.schedule_mode, att_img.config.dense_tail_steps), ("static", 0))
+            self.assertEqual((att_img.config.schedule_mode, att_img.config.dense_tail_steps), want_img)
             self.assertTrue(att_img.auto_bind)
             self.assertEqual(att_img.config.tau_m, self.qfcs.DEFAULT_TAU_M)
             self.assertEqual(att_img.config.image_tau_r, self.qfcs.DEFAULT_IMAGE_TAU_R)
+            att_qi21 = self.qfcs.build_loader_default_attachment(
+                is_video_model=False, num_steps=steps, last_sigma=last_sig, has_exact_prefix_cache=True
+            )
+            self.assertEqual((att_qi21.config.schedule_mode, att_qi21.config.dense_tail_steps), ("static", 0))
 
-        # Live QFH3Model._begin check across 4-step, 6-step, 1+3 Stage 1 & Stage 2
-        px = _make_textured_rgb(1, 64, 64, seed=101)
-        kf = torch.randn((1, 24, 1, 4, 4))
+        # Live QFH3Model._begin check across 4-step, 6-step, 1+3 Stage 1 & Stage 2 (above small-ref exemption)
+        px = _make_textured_rgb(1, 320, 320, seed=101)
+        kf = torch.randn((1, 24, 1, 20, 20))
         self.qfcs.register_latent_provenance(kf, px)
 
         def _begin_with_sigmas(sigmas):
@@ -1195,7 +1243,7 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
             m._stage_schedule({"sample_sigmas": sigmas}, "H3")
             m._capture_cond_select_options({})
             m._begin(
-                torch.zeros((1, 24, 2, 4, 4), dtype=torch.bfloat16),
+                torch.zeros((1, 24, 2, 20, 20), dtype=torch.bfloat16),
                 torch.zeros((1, 32, 2, 16), dtype=torch.bfloat16),
                 torch.zeros((1, 8, 16), dtype=torch.bfloat16),
                 {"keyframes": [{"latent": kf, "resolved_frame_index": 0}], "refs": []},
@@ -1205,17 +1253,21 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
         o_4 = _begin_with_sigmas([1.0, 0.75, 0.5, 0.25, 0.0])
         self.assertEqual(o_4["cond_select_schedule"], {"mode": "prefix_sparse_tail_full", "dense_tail_steps": 1})
         o_6 = _begin_with_sigmas([1.0, 0.85, 0.7, 0.5, 0.3, 0.15, 0.0])
-        self.assertEqual(o_6["cond_select_schedule"], {"mode": "prefix_sparse_tail_full", "dense_tail_steps": 2})
+        self.assertEqual(o_6["cond_select_schedule"], {"mode": "prefix_sparse_tail_full", "dense_tail_steps": 1})
+        o_8 = _begin_with_sigmas([1.0, 0.875, 0.75, 0.625, 0.5, 0.375, 0.25, 0.125, 0.0])
+        self.assertEqual(o_8["cond_select_schedule"], {"mode": "prefix_sparse_tail_full", "dense_tail_steps": 2})
         o_s1 = _begin_with_sigmas([1.0, 0.55])
         self.assertNotIn("cond_select_schedule", o_s1)
         self.assertIn("keep_mask_b64", o_s1["av_conds"][0])
         o_s2 = _begin_with_sigmas([0.55, 0.35, 0.15, 0.0])
-        self.assertEqual(o_s2["cond_select_schedule"], {"mode": "prefix_sparse_tail_full", "dense_tail_steps": 1})
+        self.assertNotIn("cond_select_schedule", o_s2)
+        o_s2_4 = _begin_with_sigmas([0.55, 0.4, 0.25, 0.1, 0.0])
+        self.assertEqual(o_s2_4["cond_select_schedule"], {"mode": "prefix_sparse_tail_full", "dense_tail_steps": 1})
 
         # M05 real mutation kills:
         m_sched = _exec_mutated_module(
             ROOT / "qf_cond_select.py",
-            "    if last_sigma is not None and float(last_sigma) > _TERMINAL_SIGMA_EPS:\n"
+            "    if last_sigma is not None and float(last_sigma) > _cfg._TERMINAL_SIGMA_EPS:\n"
             "        return (\"static\", 0)",
             "    if False:\n        return (\"static\", 0)",
             pkg_name=self.pkg.__name__,
@@ -1393,7 +1445,7 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
         self.qfcs.install_vae_provenance_hook(_CacheVAE)
         try:
             vae = _CacheVAE()
-            px = _make_textured_rgb(1, 64, 64, seed=131)
+            px = _make_textured_rgb(1, 320, 320, seed=131)
             # First run: encode once while refs_speedup=False
             cached_lat = vae.encode(px)
             m, eng = self._make_qi21_model()
@@ -1431,26 +1483,28 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
         try:
             px11 = _make_textured_rgb(11, 32, 32, seed=171)  # downscale->3, upscale->9
 
-            # handles_tiling=False -> truncated to maximum=9
+            # handles_tiling=False -> truncated to maximum=9 (4:2:0 compact tuple)
             v_stock = _TiledVidVAE(handles_tiling=False, crop_input=True)
             lat_stock = v_stock.encode_tiled(px11)
             l_stock = self.qfcs.lookup_latent_provenance(lat_stock)
             self.assertIsNotNone(l_stock)
-            self.assertEqual(int(l_stock.shape[0]), 9)
+            self.assertTrue(self.qfcs._qf_ycbcra.is_ycbcr420_provenance(l_stock))
+            self.assertEqual(int(l_stock[1].shape[0]), 9)
 
             # handles_tiling=True (_QuantFuncH3ComfyVAE semantics) -> full T=11 preserved
             v_owned = _TiledVidVAE(handles_tiling=True, crop_input=True)
             lat_owned = v_owned.encode_tiled(px11)
             l_owned = self.qfcs.lookup_latent_provenance(lat_owned)
             self.assertIsNotNone(l_owned)
-            self.assertEqual(int(l_owned.shape[0]), 11)
+            self.assertTrue(self.qfcs._qf_ycbcra.is_ycbcr420_provenance(l_owned))
+            self.assertEqual(int(l_owned[1].shape[0]), 11)
 
-            # crop_input=False preserves odd spatial dims (37x53)
+            # crop_input=False preserves odd spatial dims (37x53, 3-ch RGB)
             px_odd = _make_textured_rgb(1, 37, 53, seed=172)
             v_nocrop = _TiledVidVAE(handles_tiling=True, crop_input=False)
             lat_nocrop = v_nocrop.encode(px_odd)
             l_nocrop = self.qfcs.lookup_latent_provenance(lat_nocrop)
-            self.assertEqual(tuple(l_nocrop.shape), (1, 37, 53, 1))
+            self.assertEqual(tuple(l_nocrop.shape), (1, 37, 53, 3))
 
             # Non-4-D input (3-D / 5-D) and non-4-D/5-D output (3-D) safely skipped
             class _OddShapeVAE:
@@ -1482,7 +1536,7 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
                 pass
             m_no_crop.install_vae_provenance_hook(_VA)
             lat_ma = _VA(handles_tiling=False).encode_tiled(px11)
-            self.assertEqual(int(m_no_crop.lookup_latent_provenance(lat_ma).shape[0]), 11)
+            self.assertEqual(int(m_no_crop.lookup_latent_provenance(lat_ma)[1].shape[0]), 11)
 
             # Mutant B: drop handles_tiling check -> handles_tiling=True wrongly truncates to T=9
             m_over_crop = _exec_mutated_module(
@@ -1496,7 +1550,7 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
                 pass
             m_over_crop.install_vae_provenance_hook(_VB)
             lat_mb = _VB(handles_tiling=True).encode_tiled(px11)
-            self.assertEqual(int(m_over_crop.lookup_latent_provenance(lat_mb).shape[0]), 9)
+            self.assertEqual(int(m_over_crop.lookup_latent_provenance(lat_mb)[1].shape[0]), 9)
 
             # v0.0.27 Track D7: truncates_unaligned_video_frames=True truncates untiled video encode too,
             # while handles_tiling=True without truncates_unaligned_video_frames still keeps full T=11.
@@ -1506,15 +1560,15 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
             self.qfcs.install_vae_provenance_hook(_FastTruncVidVAE)
             try:
                 lat_ft_untiled = _FastTruncVidVAE(handles_tiling=True).encode(px11)
-                self.assertEqual(int(self.qfcs.lookup_latent_provenance(lat_ft_untiled).shape[0]), 9)
+                self.assertEqual(int(self.qfcs.lookup_latent_provenance(lat_ft_untiled)[1].shape[0]), 9)
                 lat_ft_tiled = _FastTruncVidVAE(handles_tiling=True).encode_tiled(px11)
-                self.assertEqual(int(self.qfcs.lookup_latent_provenance(lat_ft_tiled).shape[0]), 9)
+                self.assertEqual(int(self.qfcs.lookup_latent_provenance(lat_ft_tiled)[1].shape[0]), 9)
             finally:
                 self.qfcs.uninstall_vae_provenance_hook(_FastTruncVidVAE)
 
-            # v0.0.27: ref_patch_size=2 halves spatial token grid (8x8 latent -> 4x4 = 16 tokens)
-            px_img = _make_textured_rgb(1, 64, 64, seed=277)
-            ref_lat = torch.randn((1, 16, 8, 8))
+            # v0.0.27: ref_patch_size=2 halves spatial token grid (20x20 latent -> 10x10 = 100 tokens > 64 exemption)
+            px_img = _make_textured_rgb(1, 320, 320, seed=277)
+            ref_lat = torch.randn((1, 16, 20, 20))
             self.qfcs.register_latent_provenance(ref_lat, px_img)
             att_p2 = self.qfcs.CondSelectAttachment(
                 config=self.qfcs.ConditionSelectConfig(
@@ -1528,7 +1582,7 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
                 ref_patch_size=2,
             )
             self.assertIn("step_ref_keep_masks", plan_p2)
-            self.assertEqual(plan_p2["step_ref_keep_masks"][0]["orig_tokens"], 16)
+            self.assertEqual(plan_p2["step_ref_keep_masks"][0]["orig_tokens"], 100)
         finally:
             self.qfcs.uninstall_vae_provenance_hook(_TiledVidVAE)
 
@@ -1564,10 +1618,10 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
             )
             self.assertFalse(self.qfe.options_use_cond_select(eng_h3.lib.begin_opts[-1]))
 
-            # 2) >= 1 visual ref with provenance on legacy engine 0.0.25 MUST fail-closed with RuntimeError
-            px = _make_textured_rgb(1, 64, 64, seed=181)
-            ref_i = torch.randn((1, 16, 8, 8))
-            ref_v = torch.randn((1, 24, 1, 4, 4))
+            # 2) >= 1 visual ref with provenance (above small-ref exemption) on legacy engine 0.0.25 MUST fail-closed
+            px = _make_textured_rgb(1, 320, 320, seed=181)
+            ref_i = torch.randn((1, 16, 20, 20))
+            ref_v = torch.randn((1, 24, 1, 20, 20))
             self.qfcs.register_latent_provenance(ref_i, px)
             self.qfcs.register_latent_provenance(ref_v, px)
 
@@ -1602,8 +1656,8 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
             # Mutant B: bypassing options_use_cond_select in _open_native_session lets legacy engine slip through
             m_mp_m10 = _exec_mutated_module(
                 ROOT / "qf_modelpatcher.py",
-                "        if qfe.options_use_cond_select(opts):",
-                "        if False:",
+                "        has_cond_cs = bool(qfe.options_use_cond_select(opts))",
+                "        has_cond_cs = False",
                 pkg_name=self.pkg.__name__,
                 mod_name="qf_modelpatcher_m10_b",
             )
@@ -1630,13 +1684,13 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
         )
 
         # 1) Positive (all_kept): 0% dropped across all refs strips keep_mask_b64 & suppresses active schedule
-        lat_all = torch.randn((1, 24, 1, 4, 4))
-        self.qfcs.register_latent_provenance(lat_all, torch.rand((1, 64, 64, 3)))
-        conds_all = [{"kind": "image", "latent_dims": [1, 24, 1, 4, 4]}]
+        lat_all = torch.randn((1, 24, 1, 20, 20))
+        self.qfcs.register_latent_provenance(lat_all, torch.rand((1, 320, 320, 3)))
+        conds_all = [{"kind": "image", "latent_dims": [1, 24, 1, 20, 20]}]
         with mock.patch.object(
-            self.qfcs,
+            self.qfcs._mb,
             "_compute_entry_mask",
-            return_value=(torch.ones((1, 2, 2), dtype=torch.bool), None),
+            return_value=(torch.ones((1, 10, 10), dtype=torch.bool), None),
         ):
             tp_all, sched_all = self.qfcs.build_av_cond_select_plan(
                 att_auto, conds_all, patch_hw=(2, 2), visual_orig_latents=[lat_all]
@@ -1646,13 +1700,13 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
         self.assertNotIn("keep_mask_b64", conds_all[0])
         self.assertFalse(self.qfe.options_use_cond_select({"av_conds": conds_all}))
 
-        # 2) Positive (low-ROI < 10% dropped): 1 of 20 tokens (5%) strips low-ROI keep_mask_b64 & suppresses schedule
-        lat_low = torch.randn((1, 24, 1, 8, 10))
-        self.qfcs.register_latent_provenance(lat_low, torch.rand((1, 128, 160, 3)))
-        conds_low = [{"kind": "image", "latent_dims": [1, 24, 1, 8, 10]}]
-        low_mask = torch.ones((1, 4, 5), dtype=torch.bool)
-        low_mask[0, 0, 0] = False  # 1/20 = 5% < 10%
-        with mock.patch.object(self.qfcs, "_compute_entry_mask", return_value=(low_mask, None)):
+        # 2) Positive (low-ROI < 10% dropped): 5 of 100 tokens (5%) strips low-ROI keep_mask_b64 & suppresses schedule
+        lat_low = torch.randn((1, 24, 1, 20, 20))
+        self.qfcs.register_latent_provenance(lat_low, torch.rand((1, 320, 320, 3)))
+        conds_low = [{"kind": "image", "latent_dims": [1, 24, 1, 20, 20]}]
+        low_mask = torch.ones((1, 10, 10), dtype=torch.bool)
+        low_mask[0, 0, :5] = False  # 5/100 = 5% < 10%
+        with mock.patch.object(self.qfcs._mb, "_compute_entry_mask", return_value=(low_mask, None)):
             tp_low, sched_low = self.qfcs.build_av_cond_select_plan(
                 att_auto, conds_low, patch_hw=(2, 2), visual_orig_latents=[lat_low]
             )
@@ -1661,12 +1715,11 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
         self.assertNotIn("keep_mask_b64", conds_low[0])
         self.assertFalse(self.qfe.options_use_cond_select({"av_conds": conds_low}))
 
-        # 3) Boundary (exact 10% dropped): 2 of 20 tokens (10%) keeps mask and active schedule
-        conds_ok = [{"kind": "image", "latent_dims": [1, 24, 1, 8, 10]}]
-        ok_mask = torch.ones((1, 4, 5), dtype=torch.bool)
-        ok_mask[0, 0, 0] = False
-        ok_mask[0, 0, 1] = False  # 2/20 = 10% >= 10%
-        with mock.patch.object(self.qfcs, "_compute_entry_mask", return_value=(ok_mask, None)):
+        # 3) Boundary (exact 10% dropped): 10 of 100 tokens (10%) keeps mask and active schedule
+        conds_ok = [{"kind": "image", "latent_dims": [1, 24, 1, 20, 20]}]
+        ok_mask = torch.ones((1, 10, 10), dtype=torch.bool)
+        ok_mask[0, 0, :] = False  # 10/100 = 10% >= 10%
+        with mock.patch.object(self.qfcs._mb, "_compute_entry_mask", return_value=(ok_mask, None)):
             _, sched_ok = self.qfcs.build_av_cond_select_plan(
                 att_auto, conds_ok, patch_hw=(2, 2), visual_orig_latents=[lat_low]
             )
@@ -1676,12 +1729,12 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
         # 4) Negative: explicit QuantFuncConditionSelect (auto_bind=False) is NEVER auto-bypassed even on 0% or 5% drop
         att_explicit = self.qfcs.CondSelectAttachment(
             config=att_auto.config,
-            reference_pixels=torch.rand((1, 128, 160, 3)),
+            reference_pixels=torch.rand((1, 320, 320, 3)),
             auto_bind=False,
         )
-        for test_mask in (torch.ones((1, 4, 5), dtype=torch.bool), low_mask):
-            conds_exp = [{"kind": "image", "latent_dims": [1, 24, 1, 8, 10]}]
-            with mock.patch.object(self.qfcs, "_compute_entry_mask", return_value=(test_mask, None)):
+        for test_mask in (torch.ones((1, 10, 10), dtype=torch.bool), low_mask):
+            conds_exp = [{"kind": "image", "latent_dims": [1, 24, 1, 20, 20]}]
+            with mock.patch.object(self.qfcs._mb, "_compute_entry_mask", return_value=(test_mask, None)):
                 _, sched_exp = self.qfcs.build_av_cond_select_plan(att_explicit, conds_exp, patch_hw=(2, 2))
             self.assertIn("keep_mask_b64", conds_exp[0])
             self.assertEqual(sched_exp, {"mode": "prefix_sparse_tail_full", "dense_tail_steps": 1})
@@ -1695,14 +1748,83 @@ class RefsSpeedupAutoBindTest(unittest.TestCase):
             mod_name="qf_cond_select_m11",
         )
         att_m11 = m_cs_m11.build_loader_default_attachment(is_video_model=True, num_steps=4, last_sigma=0.0)
-        lat_m11 = torch.randn((1, 24, 1, 8, 10))
-        m_cs_m11.register_latent_provenance(lat_m11, torch.rand((1, 128, 160, 3)))
-        conds_m11 = [{"kind": "image", "latent_dims": [1, 24, 1, 8, 10]}]
-        with mock.patch.object(m_cs_m11, "_compute_entry_mask", return_value=(torch.ones((1, 4, 5), dtype=torch.bool), None)):
+        lat_m11 = torch.randn((1, 24, 1, 20, 20))
+        m_cs_m11.register_latent_provenance(lat_m11, torch.rand((1, 320, 320, 3)))
+        conds_m11 = [{"kind": "image", "latent_dims": [1, 24, 1, 20, 20]}]
+        with mock.patch.object(m_cs_m11._mb, "_compute_entry_mask", return_value=(torch.ones((1, 10, 10), dtype=torch.bool), None)):
             _, sched_m11 = m_cs_m11.build_av_cond_select_plan(
                 att_m11, conds_m11, patch_hw=(2, 2), visual_orig_latents=[lat_m11]
             )
         self.assertEqual(sched_m11, {"mode": "prefix_sparse_tail_full", "dense_tail_steps": 1})
+
+    # ── C7: LTX-2.5 Inplace I2V / V2V frozen prefix fingerprint + soft-strength / T2V 0-op ───────
+    def test_ltx25_inplace_i2v_v2v_and_t2v_noop(self):
+        import gc  # noqa: PLC0415
+
+        self.qfcs._clear_latent_provenance()
+        f_ref, h_tok, w_tok = 2, 8, 8
+        # Build 9-frame (LTX-2.5 temporal stride 8 -> 2 latent frames) video pixels with bright center + flat dark border
+        vid_px = torch.zeros((9, 256, 256, 3), dtype=torch.float32)
+        vid_px[:, 96:160, 96:160, :] = torch.rand((9, 64, 64, 3), dtype=torch.float32)
+        lat_ref = torch.randn((1, 128, f_ref, h_tok, w_tok), dtype=torch.float32)
+
+        class _FakeVideoVAE:
+            latent_dim = 3
+            not_video = False
+            extra_1d_channel = None
+
+        # Register via _record_vae_encode_provenance (stores video content_fp)
+        self.qfcs._record_vae_encode_provenance(_FakeVideoVAE(), vid_px, lat_ref, tiled=False)
+
+        # Mirror LTXVImgToVideoInplace: copy encoded prefix into full noisy video latent, then GC lat_ref
+        samples = torch.randn((1, 128, 4, h_tok, w_tok), dtype=torch.bfloat16)
+        samples[:, :, :f_ref].copy_(lat_ref.to(torch.bfloat16))
+        del lat_ref
+        gc.collect()
+
+        att_auto = self.qfcs.build_loader_default_attachment(is_video_model=True, num_steps=8, last_sigma=0.0)
+
+        # 1) Positive (strength=1.0 -> frame_t_scales=[0.0, 0.0, 1.0, 1.0]): emits step_ref_keep_masks[0] + schedule
+        opts_pos = {}
+        self.qfcs.apply_ltx25_cond_select(
+            opts_pos,
+            attachment=att_auto,
+            frame_t_scales=[0.0, 0.0, 1.0, 1.0],
+            frozen_video_latent=samples[:, :, :f_ref],
+            engine_supports_v030=True,
+        )
+        self.assertIn("step_ref_keep_masks", opts_pos)
+        self.assertEqual(len(opts_pos["step_ref_keep_masks"]), 1)
+        self.assertEqual(opts_pos["step_ref_keep_masks"][0]["orig_tokens"], f_ref * h_tok * w_tok)
+        self.assertIn("keep_mask_b64", opts_pos["step_ref_keep_masks"][0])
+        self.assertEqual(
+            opts_pos.get("cond_select_schedule"),
+            {"mode": "prefix_sparse_tail_full", "dense_tail_steps": 2},
+        )
+
+        # 2) Negative (strength=0.8 soft prefix -> [0.2, 0.2, 1.0, 1.0]): strictly 0-op
+        opts_soft = {}
+        self.qfcs.apply_ltx25_cond_select(
+            opts_soft,
+            attachment=att_auto,
+            frame_t_scales=[0.2, 0.2, 1.0, 1.0],
+            frozen_video_latent=samples[:, :, :f_ref],
+            engine_supports_v030=True,
+        )
+        self.assertNotIn("step_ref_keep_masks", opts_soft)
+        self.assertNotIn("cond_select_schedule", opts_soft)
+
+        # 3) Negative (pure T2V -> frame_t_scales=None): strictly 0-op
+        opts_t2v = {}
+        self.qfcs.apply_ltx25_cond_select(
+            opts_t2v,
+            attachment=att_auto,
+            frame_t_scales=None,
+            frozen_video_latent=None,
+            engine_supports_v030=True,
+        )
+        self.assertNotIn("step_ref_keep_masks", opts_t2v)
+        self.assertNotIn("cond_select_schedule", opts_t2v)
 
 
 if __name__ == "__main__":

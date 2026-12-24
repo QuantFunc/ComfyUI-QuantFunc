@@ -4,6 +4,9 @@ on:
   push:
     tags:
       - "v*"
+    branches:
+      - "main"
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -21,7 +24,20 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Pure-CPU Test Dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install "torch>=2.4" --index-url https://download.pytorch.org/whl/cpu
+          python3 -m pip install pytest numpy "safetensors>=0.4.0" Pillow
+
       - name: Run Registry & OpSec Compliance Gates
+        env:
+          CUDA_VISIBLE_DEVICES: ""
         run: |
           python3 tests/registry_compliance_audit_test.py
           python3 tests/shipped_terms_test.py
@@ -29,6 +45,19 @@ jobs:
           python3 tests/no_hardcoded_values_test.py
           python3 tests/verify_integrity_test.py
           python3 tests/benchmark_opsec_test.py
+
+      - name: Run Plugin Runner Selftest & Full Fail-Closed Test Matrix
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          QF_CI_EXPECTED_COMFY_SKIPS: >-
+            api_key_test.py,cfg_context_key_collision_test.py,checkpoint_convert_test.py,cond_select_node_test.py,dual_transformer_handoff_test.py,enhance_switch_test.py,estimate_cache_and_prefetch_test.py,fast_vae_test.py,fibo2_modelpatcher_test.py,flux2_flux3_modelpatcher_test.py,h3_image_modelpatcher_test.py,h3_partial_denoise_contract_test.py,host_loader_contract_test.py,host_ram_release_test.py,ideogram46_zimage_unit_test.py,loader_dispatch_test.py,modelpatcher_contract_test.py,moss_modelpatcher_test.py,producer_stream_test.py,qwen_image_modelpatcher_test.py,qwenimage21_refs_contract_test.py,reject_list_completeness.py,sm86_attention_default_test.py,text_encoding_test.py,video_resolution_test.py,vram_hooks_and_stability_test.py,vram_ledger_test.py,wan_modelpatcher_test.py
+          QF_CI_NO_COMFY_RUNTIME_ERROR_FILES: >-
+            cond_select_audio_test.py,fast_clip_node_test.py,h3_latent_upscaler_test.py,h3_vae_agile_loading_test.py,h3_vae_native_routing_test.py,h3_vae_test.py,image_cas_test.py,refs_speedup_auto_bind_test.py
+        run: |
+          python3 tests/run_plugin_tests.py --selftest
+          python3 tests/run_plugin_tests.py \
+            --allow-skip-only "$QF_CI_EXPECTED_COMFY_SKIPS" \
+            --skip-no-comfy-files "$QF_CI_NO_COMFY_RUNTIME_ERROR_FILES"
 
       - name: Check Comfy Registry Token
         id: registry_token
@@ -41,7 +70,7 @@ jobs:
           fi
 
       - name: Publish to Comfy Registry
-        if: steps.registry_token.outputs.configured == 'true'
+        if: startsWith(github.ref, 'refs/tags/v') && steps.registry_token.outputs.configured == 'true'
         uses: Comfy-Org/publish-node-action@main
         with:
           personal_access_token: ${{ secrets.REGISTRY_ACCESS_TOKEN }}

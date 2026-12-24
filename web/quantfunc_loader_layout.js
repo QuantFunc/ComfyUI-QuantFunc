@@ -5,7 +5,7 @@
 // layout it is saved with, so a remapped or new node is never remapped again.
 import { app } from "../../scripts/app.js";
 
-const LAYOUT = 10;                 // node.properties.qf_layout of a loader saved with the current order
+const LAYOUT = 12;                 // node.properties.qf_layout of a loader saved with the current order
 const SOL_VERSION = 3;             // node.properties.qf_sol_version of the unified sparse_attn widget schema
 // Earlier saved orders the loaders may meet, with the type each number / switch / dropdown value had: a saved workflow
 // is remapped only when its values have exactly one of these shapes. Layout 3 trailing switch slots leave type empty
@@ -51,6 +51,17 @@ const LAYOUT_9_TAIL = [
 const LAYOUT_9 = Object.fromEntries(
   Object.entries(LAYOUT_7).map(([name, order]) => [name, [...order, ...LAYOUT_9_TAIL]])
 );
+const LAYOUT_11_TAIL = [
+  V("refine_steps", "number"), V("refine_step_anchor", "string"),
+];
+const LAYOUT_11 = Object.fromEntries(
+  Object.entries(LAYOUT_7).map(([name, order]) => [
+    name,
+    name === "QuantFuncLTXLoader"
+      ? [...LAYOUT_7_BASE, ...LAYOUT_11_TAIL, V("refs_speedup", "boolean")]
+      : [...order, ...LAYOUT_11_TAIL],
+  ])
+);
 const EARLIER = {
   QuantFuncLTXLoader: [
     [V("transformer"), V("model_config"), V("attention_backend"), V("sol_tau", "number"),
@@ -67,6 +78,14 @@ const EARLIER = {
     [V("transformer"), V("model_config"), V("attention_backend"), V("sparse_attn", "string"),
      V("sol_start_percent", "number"), V("sol_end_percent", "number"), V("step_cache", "number"),
      V("block_cache", "number"), V("quality_enhance", "boolean"), V("pinned_memory", "boolean")],
+    {
+      maxLayout: 10,
+      order: [...LAYOUT_7_BASE, V("refine_steps", "number"), V("refine_step_anchor", "string")],
+    },
+    {
+      maxLayout: 10,
+      order: [...LAYOUT_7_REFS, V("refine_steps", "number"), V("refine_step_anchor", "string")],
+    },
   ],
   QuantFuncH3Loader: [
     [V("transformer"), V("model_config"), V("attention_backend"), V("sol_tau", "number"),
@@ -256,6 +275,8 @@ function migratedInfo(comfyClass, widgets, info) {
     if (values === undefined) return null;
     if (savedLayout >= LAYOUT && Array.isArray(values) && values.length === serialized.length) {
       byName = Object.fromEntries(serialized.map((w, i) => [w.name, values[i]]));
+    } else if ((savedLayout === 11 || savedLayout === 10) && LAYOUT_11[comfyClass] && matchesOrder(LAYOUT_11[comfyClass], values)) {
+      byName = Object.fromEntries(LAYOUT_11[comfyClass].map(([name], i) => [name, values[i]]));
     } else if (savedLayout === 9 && LAYOUT_9[comfyClass] && matchesOrder(LAYOUT_9[comfyClass], values)) {
       byName = Object.fromEntries(LAYOUT_9[comfyClass].map(([name], i) => [name, values[i]]));
     } else if (savedLayout === 8 && LAYOUT_8[comfyClass] && matchesOrder(LAYOUT_8[comfyClass], values)) {
@@ -269,11 +290,13 @@ function migratedInfo(comfyClass, widgets, info) {
       });
       if (earlierEntry) {
         byName = Object.fromEntries(entryOrder(earlierEntry).map(([name], i) => [name, values[i]]));
+      } else if (savedLayout === 0 && LAYOUT_11[comfyClass] && matchesOrder(LAYOUT_11[comfyClass], values)) {
+        byName = Object.fromEntries(LAYOUT_11[comfyClass].map(([name], i) => [name, values[i]]));
       } else if (savedLayout === 0 && LAYOUT_8[comfyClass] && matchesOrder(LAYOUT_8[comfyClass], values)) {
         byName = Object.fromEntries(LAYOUT_8[comfyClass].map(([name], i) => [name, values[i]]));
       } else if (savedLayout === 0 && LAYOUT_7[comfyClass] && matchesOrder(LAYOUT_7[comfyClass], values)) {
         byName = Object.fromEntries(LAYOUT_7[comfyClass].map(([name], i) => [name, values[i]]));
-      } else if (Array.isArray(values) && values.length === serialized.length) {
+      } else if (savedLayout === 0 && Array.isArray(values) && values.length === serialized.length) {
         byName = Object.fromEntries(serialized.map((w, i) => [w.name, values[i]]));
       } else {
         throw new Error("Unknown QuantFunc loader layout; cannot safely migrate Sol settings");

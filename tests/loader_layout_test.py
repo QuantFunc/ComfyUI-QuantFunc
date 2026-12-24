@@ -33,6 +33,8 @@ import sys
 
 PLUGIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _source_map as _sm  # noqa: E402
 import qf_sol  # noqa: E402
 from qf_sol import from_loader  # noqa: E402
 LOADERS = (
@@ -44,7 +46,7 @@ LOADERS = (
 )
 _LEGACY_SOL_LOADERS = set(LOADERS)
 _REFS_SPEEDUP_LOADERS = {
-    "QuantFuncH3Loader", "QuantFuncH3ImageLoader",
+    "QuantFuncH3Loader", "QuantFuncH3ImageLoader", "QuantFuncLTXLoader",
     "QuantFuncMOSSImageLoader", "QuantFuncQwenImage21Loader",
     "QuantFuncFlux2Loader", "QuantFuncFlux3Loader",
     "QuantFuncQwenImageLoader", "QuantFuncIdeogram46Loader",
@@ -58,7 +60,7 @@ _LINK_ONLY_INPUTS = {"parallel_config"}
 def current_orders():
     """Each loader's widget order as its INPUT_TYPES declares it: required keys, then optional keys."""
     orders = {}
-    for node in ast.walk(ast.parse((PLUGIN / "__init__.py").read_text(encoding="utf-8"))):
+    for node in ast.walk(_sm.parse_logical_ast(PLUGIN, "__init__.py")):
         if isinstance(node, ast.ClassDef) and node.name in LOADERS:
             fn = next(m for m in node.body if isinstance(m, ast.FunctionDef) and m.name == "INPUT_TYPES")
             ret = next(n for n in ast.walk(fn) if isinstance(n, ast.Return)).value
@@ -143,7 +145,7 @@ SAVED = {
     "fibo2_layout6": ("QuantFuncFibo2Loader",
                       ["fb2.safetensors", "fibo2", "auto", "off", True, True, False]),
 }
-DEFAULTS = {"pinned_memory": "DEFAULT_PINNED", "refs_speedup": False}
+DEFAULTS = {"pinned_memory": "DEFAULT_PINNED", "refs_speedup": False, "gpu_devices": "auto"}
 WANT = {
     "ltx_published": {"transformer": "ltx.safetensors", "model_config": "ltx2", "attention_backend": "sage",
                       "sol_tau": 0.7, "step_cache": 0.11, "block_cache": 0.22, "quality_enhance": True,
@@ -243,9 +245,12 @@ for label, want in WANT.items():
     want.setdefault("block_cache", "DEFAULT_block_cache")
     if SAVED[label][0] in _REFS_SPEEDUP_LOADERS:
         want.setdefault("refs_speedup", False)
-    _is_moss = SAVED[label][0] == "QuantFuncMOSSImageLoader"
-    want.setdefault("refine_steps", 1 if _is_moss else 0)
+    _cls_name = SAVED[label][0]
+    _is_moss = _cls_name == "QuantFuncMOSSImageLoader"
+    _is_h3_video = _cls_name == "QuantFuncH3Loader"
+    want.setdefault("refine_steps", 1 if _is_moss else (2 if _is_h3_video else 0))
     want.setdefault("refine_step_anchor", "first" if _is_moss else "auto")
+    want.setdefault("gpu_devices", "auto")
     if any(tok in label for tok in ("_layout3", "_layout4", "_layout5", "_layout6")):
         continue
     raw_tau = want.pop("sol_tau", None)
@@ -262,11 +267,13 @@ const out = { remapped: {}, loaded: {}, stamped: {}, stampedSol: {}, untouched: 
 function widgets(cls) {
   const isVideo = cls === "QuantFuncLTXLoader" || cls === "QuantFuncH3Loader";
   const isMoss = cls === "QuantFuncMOSSImageLoader";
+  const isH3Video = cls === "QuantFuncH3Loader";
   const ws = ORDERS[cls].map(name => ({
     name,
     value: name === "sparse_attn" ? (isVideo ? "balanced" : "off")
-      : name === "refine_steps" ? (isMoss ? 1 : 0)
+      : name === "refine_steps" ? (isMoss ? 1 : (isH3Video ? 2 : 0))
       : name === "refine_step_anchor" ? (isMoss ? "first" : "auto")
+      : name === "gpu_devices" ? "auto"
       : (DEFAULTS[name] ?? "DEFAULT_" + name),
   }));
   const first = ws.findIndex(w => typeof w.value === "string" && %s.includes(w.name));
@@ -312,11 +319,11 @@ const namedL4 = {
 };
 out.namedL4 = values("QuantFuncLTXLoader", widgets("QuantFuncLTXLoader"),
   remappedValues("QuantFuncLTXLoader", widgets("QuantFuncLTXLoader"), namedL4));
-// L3: Layout 10 marked + unmarked currentShape + v3 quality/fast idempotency + Layout 7/8/9 -> 10 migration
-const current = ORDERS.QuantFuncLTXLoader.map(n => (%s.includes(n) ? false : n === "refine_steps" ? 1 : %s.includes(n) ? 0.5 : "x"));
+// L3: Layout 12 marked + unmarked currentShape + v3 quality/fast idempotency + Layout 7/8/9/10/11 -> 12 migration
+const current = ORDERS.QuantFuncLTXLoader.map(n => (%s.includes(n) ? false : n === "refine_steps" ? 1 : %s.includes(n) ? 0.5 : n === "gpu_devices" ? "auto" : "x"));
 current[ORDERS.QuantFuncLTXLoader.indexOf("sparse_attn")] = "quality";
 out.untouched.marked = remappedValues("QuantFuncLTXLoader", widgets("QuantFuncLTXLoader"),
-                                      { widgets_values: current, properties: { qf_layout: 10, qf_sol_version: 3 } });
+                                      { widgets_values: current, properties: { qf_layout: 12, qf_sol_version: 3 } });
 out.untouched.currentShape = remappedValues("QuantFuncLTXLoader", widgets("QuantFuncLTXLoader"),
                                             { widgets_values: current, properties: {} });
 // Krea2 Layout 7 shares 8-slot [str,str,str,str,num,num,bool,bool] shape with Layout 4; Branch 2 qf_layout===7 must win!
@@ -348,11 +355,12 @@ out.untouched.currentShape = remappedValues("QuantFuncLTXLoader", widgets("Quant
     stamp: n4.properties.qf_layout,
   };
 }
-// All 13 loaders Layout 7 -> Layout 9 migration (appending 2-widget refine defaults; MOSS gets 5.0/first)
+// All 13 loaders Layout 7 -> Layout 12 migration (appending 2-widget refine defaults + gpu_devices; MOSS gets 5.0/first)
+const historicalL7Order = (cls) => ORDERS[cls].filter(n => n !== "gpu_devices" && n !== "refine_steps" && n !== "refine_step_anchor" && !(cls === "QuantFuncLTXLoader" && n === "refs_speedup"));
 out.layout7All = {};
 for (const cls of Object.keys(ORDERS)) {
   const ws = widgets(cls);
-  const l7Order = ORDERS[cls].slice(0, -2);
+  const l7Order = historicalL7Order(cls);
   const l7Vals = l7Order.map(name => (
     name === "transformer" ? cls + ".safetensors"
       : name === "model_config" ? "cfg"
@@ -380,7 +388,7 @@ for (const cls of Object.keys(ORDERS)) {
 out.layout8All = {};
 for (const cls of Object.keys(ORDERS)) {
   const ws = widgets(cls);
-  const l7Order = ORDERS[cls].slice(0, -2);
+  const l7Order = historicalL7Order(cls);
   const isMoss = cls === "QuantFuncMOSSImageLoader";
   const l7Vals = l7Order.map(name => (
     name === "transformer" ? cls + ".safetensors"
@@ -431,7 +439,7 @@ for (const cls of Object.keys(ORDERS)) {
 out.layout9All = {};
 for (const cls of Object.keys(ORDERS)) {
   const ws = widgets(cls);
-  const l7Order = ORDERS[cls].slice(0, -2);
+  const l7Order = historicalL7Order(cls);
   const isMoss = cls === "QuantFuncMOSSImageLoader";
   const l7Vals = l7Order.map(name => (
     name === "transformer" ? cls + ".safetensors"
@@ -514,13 +522,58 @@ const h3Current = ["h3.safetensors", "minimax-h3", "int8", "fast", 0.05, 0.02, t
     solVersion: i1.properties.qf_sol_version,
   };
 }
+// All 13 loaders Layout 11 -> Layout 12 & 12 non-LTX Layout 10 -> Layout 12 & savedLayout===0 fallback
+out.layout11All = {};
+for (const cls of Object.keys(ORDERS)) {
+  const ws = widgets(cls);
+  const l11Order = ORDERS[cls].filter(n => n !== "gpu_devices");
+  const isMoss = cls === "QuantFuncMOSSImageLoader";
+  const isH3Video = cls === "QuantFuncH3Loader";
+  const l11Vals = l11Order.map(name => (
+    name === "transformer" ? cls + ".safetensors"
+      : name === "model_config" ? "cfg"
+      : name === "attention_backend" ? "int8"
+      : name === "sparse_attn" ? "fast"
+      : name === "step_cache" ? 0.05
+      : name === "block_cache" ? 0.03
+      : name === "quality_enhance" ? true
+      : name === "audio_enhance" ? false
+      : name === "refs_speedup" ? true
+      : name === "pinned_memory" ? false
+      : name === "refine_steps" ? (isMoss ? 1 : (isH3Video ? 2 : 0))
+      : (isMoss ? "first" : "auto")
+  ));
+  const n11 = { comfyClass: cls, widgets: ws, properties: {} };
+  types[cls].prototype.configure.call(n11, { widgets_values: l11Vals, properties: { qf_layout: 11, qf_sol_version: 3 } });
+  const i11 = types[cls].got.at(-1);
+  types[cls].prototype.configure.call(n11, i11);
+  const i11b = types[cls].got.at(-1);
+  const n0 = { comfyClass: cls, widgets: ws, properties: {} };
+  types[cls].prototype.configure.call(n0, { widgets_values: l11Vals, properties: {} });
+  const i0 = types[cls].got.at(-1);
+  let l10Entry = null;
+  if (cls !== "QuantFuncLTXLoader") {
+    const n10 = { comfyClass: cls, widgets: ws, properties: {} };
+    types[cls].prototype.configure.call(n10, { widgets_values: l11Vals, properties: { qf_layout: 10, qf_sol_version: 3 } });
+    const i10 = types[cls].got.at(-1);
+    l10Entry = { values: values(cls, ws, i10.widgets_values), stamp: n10.properties.qf_layout };
+  }
+  out.layout11All[cls] = {
+    values: values(cls, ws, i11.widgets_values),
+    stamp: n11.properties.qf_layout,
+    idempotent: JSON.stringify(i11) === JSON.stringify(i11b),
+    zeroValues: values(cls, ws, i0.widgets_values),
+    zeroStamp: n0.properties.qf_layout,
+    layout10: l10Entry,
+  };
+}
 const fastValues = current.slice();
 fastValues[ORDERS.QuantFuncLTXLoader.indexOf("sparse_attn")] = "fast";
 out.layout6 = {};
 for (const [k, vals] of [["quality", current], ["fast", fastValues]]) {
   const ws = widgets("QuantFuncLTXLoader");
   const n = { comfyClass: "QuantFuncLTXLoader", widgets: ws, properties: {} };
-  types.QuantFuncLTXLoader.prototype.configure.call(n, { widgets_values: vals, properties: { qf_layout: 10, qf_sol_version: 3 } });
+  types.QuantFuncLTXLoader.prototype.configure.call(n, { widgets_values: vals, properties: { qf_layout: 12, qf_sol_version: 3 } });
   const i1 = types.QuantFuncLTXLoader.got.at(-1);
   types.QuantFuncLTXLoader.prototype.configure.call(n, i1);
   const i2 = types.QuantFuncLTXLoader.got.at(-1);
@@ -570,11 +623,13 @@ for (const cls of [...Object.keys(ORDERS), "KSampler"]) {
 function realWidgets(cls) {
   const isVideo = cls === "QuantFuncLTXLoader" || cls === "QuantFuncH3Loader";
   const isMoss = cls === "QuantFuncMOSSImageLoader";
+  const isH3Video = cls === "QuantFuncH3Loader";
   const ws = ORDERS[cls].map(name => ({
     name,
     value: name === "sparse_attn" ? (isVideo ? "balanced" : "off")
-      : name === "refine_steps" ? (isMoss ? 1 : 0)
+      : name === "refine_steps" ? (isMoss ? 1 : (isH3Video ? 2 : 0))
       : name === "refine_step_anchor" ? (isMoss ? "first" : "auto")
+      : name === "gpu_devices" ? "auto"
       : (%s.includes(name) ? false : name === "block_cache" ? 0.03 : "DEFAULT_" + name),
   }));
   ws.push({ name: "api_key", value: "qf_0123\\u2026cdef", serialize: false });
@@ -752,8 +807,14 @@ class LoaderLayout(unittest.TestCase):
     def test_the_current_orders_put_the_switches_last(self):
         self.assertEqual(sorted(ORDERS), sorted(LOADERS))
         for cls, order in ORDERS.items():
-            self.assertEqual(order[-2:], REFINE_TAIL, cls)
-            main_order = order[:-2]
+            self.assertEqual(order[-1], "gpu_devices", cls)
+            if cls == "QuantFuncLTXLoader":
+                # Append-only v0.0.25 schema lock: refs_speedup then gpu_devices at tail after REFINE_TAIL
+                self.assertEqual(order[-4:], REFINE_TAIL + ["refs_speedup", "gpu_devices"], cls)
+                main_order = order[:-4]
+            else:
+                self.assertEqual(order[-3:], REFINE_TAIL + ["gpu_devices"], cls)
+                main_order = order[:-3]
             self.assertEqual(main_order[-1], "pinned_memory", cls)
             kinds = ["switch" if n in BOOLEANS else "value" for n in main_order]
             self.assertEqual(kinds, sorted(kinds, key=lambda k: k == "switch"), cls)
@@ -772,7 +833,7 @@ class LoaderLayout(unittest.TestCase):
                 got = self.out["loaded"][label]
                 self.assertEqual(got["values"], want)
                 self.assertEqual(got["length"], len(ORDERS[cls]))
-                self.assertEqual(got.get("stamp"), 10)
+                self.assertEqual(got.get("stamp"), 12)
                 self.assertEqual(got.get("propSolVersion"), 3)
                 self.assertEqual(got["named"], want)
                 self.assertEqual(got["version"], 3)
@@ -796,8 +857,8 @@ class LoaderLayout(unittest.TestCase):
         self.assertEqual(self.out["namedL4"], {
             "transformer": "n.safetensors", "model_config": "ltx2", "attention_backend": "i4xi8",
             "step_cache": 0.2, "block_cache": 0.05, "sparse_attn": "fast",
-            "quality_enhance": True, "pinned_memory": False,
-            "refine_steps": 0, "refine_step_anchor": "auto",
+            "quality_enhance": True, "refs_speedup": False, "pinned_memory": False,
+            "refine_steps": 0, "refine_step_anchor": "auto", "gpu_devices": "auto",
         })
 
     def test_l3_nothing_else_is_remapped(self):
@@ -806,42 +867,47 @@ class LoaderLayout(unittest.TestCase):
         for profile in ("quality", "fast"):
             entry = self.out["layout6"][profile]
             self.assertEqual(entry["sparse_attn"], profile)
-            self.assertEqual(entry["stamp"], 10)
+            self.assertEqual(entry["stamp"], 12)
             self.assertEqual(entry["propSolVersion"], 3)
             self.assertEqual(entry["infoSolVersion"], 3)
             self.assertTrue(entry["idempotent"])
         for tag in ("withSolVer", "layoutOnly"):
             krea_l7 = self.out["krea2Layout7"][tag]
-            self.assertEqual(krea_l7["stamp"], 10)
+            self.assertEqual(krea_l7["stamp"], 12)
             self.assertEqual(krea_l7["solVersion"], 3)
             self.assertTrue(krea_l7["idempotent"])
             self.assertEqual(krea_l7["values"], {
                 "transformer": "k.safetensors", "model_config": "krea2", "attention_backend": "fp16",
                 "step_cache": 0.05, "block_cache": 0.03, "sparse_attn": "fast",
                 "quality_enhance": True, "pinned_memory": False,
-                "refine_steps": 0, "refine_step_anchor": "auto",
+                "refine_steps": 0, "refine_step_anchor": "auto", "gpu_devices": "auto",
             })
         krea_l4_unm = self.out["krea2UnmarkedLayout4"]
-        self.assertEqual(krea_l4_unm["stamp"], 10)
+        self.assertEqual(krea_l4_unm["stamp"], 12)
         self.assertEqual(krea_l4_unm["values"]["step_cache"], "DEFAULT_step_cache")
         self.assertEqual(krea_l4_unm["values"]["block_cache"], "DEFAULT_block_cache")
         self.assertEqual(krea_l4_unm["values"]["refine_steps"], 0)
+        self.assertEqual(krea_l4_unm["values"]["gpu_devices"], "auto")
         for cls, l7_entry in self.out["layout7All"].items():
-            with self.subTest(layout7_to_10=cls):
+            with self.subTest(layout7_to_12=cls):
                 is_moss = cls == "QuantFuncMOSSImageLoader"
-                self.assertEqual(l7_entry["stamp"], 10)
+                is_h3_video = cls == "QuantFuncH3Loader"
+                self.assertEqual(l7_entry["stamp"], 12)
                 self.assertTrue(l7_entry["idempotent"])
                 self.assertEqual(l7_entry["values"]["step_cache"], 0.05)
                 self.assertEqual(l7_entry["values"]["block_cache"], 0.03)
-                self.assertEqual(l7_entry["values"]["refine_steps"], 1 if is_moss else 0)
+                self.assertEqual(l7_entry["values"]["refine_steps"], 1 if is_moss else (2 if is_h3_video else 0))
                 self.assertNotIn("refine_algo", l7_entry["values"])
                 self.assertNotIn("refine_step_pct", l7_entry["values"])
                 self.assertEqual(l7_entry["values"]["refine_step_anchor"], "first" if is_moss else "auto")
+                self.assertEqual(l7_entry["values"]["gpu_devices"], "auto")
+                if cls == "QuantFuncLTXLoader":
+                    self.assertIs(l7_entry["values"]["refs_speedup"], False)
         for cls, l8_entry in self.out["layout8All"].items():
-            with self.subTest(layout8_to_10=cls):
+            with self.subTest(layout8_to_12=cls):
                 is_moss = cls == "QuantFuncMOSSImageLoader"
                 exp_steps = 1 if is_moss else 2
-                self.assertEqual(l8_entry["stamp"], 10)
+                self.assertEqual(l8_entry["stamp"], 12)
                 self.assertTrue(l8_entry["idempotent"])
                 self.assertNotIn("refine_algo", l8_entry["values"])
                 self.assertNotIn("refine_algo", l8_entry["named"])
@@ -852,22 +918,46 @@ class LoaderLayout(unittest.TestCase):
                 self.assertEqual(l8_entry["values"]["block_cache"], 0.03)
                 self.assertEqual(l8_entry["values"]["refine_steps"], exp_steps)
                 self.assertEqual(l8_entry["values"]["refine_step_anchor"], "last")
-                self.assertEqual(l8_entry["unmarkedStamp"], 10)
+                self.assertEqual(l8_entry["values"]["gpu_devices"], "auto")
+                self.assertEqual(l8_entry["unmarkedStamp"], 12)
                 self.assertEqual(l8_entry["unmarkedValues"]["refine_steps"], exp_steps)
                 self.assertEqual(l8_entry["unmarkedValues"]["refine_step_anchor"], "last")
+                self.assertEqual(l8_entry["unmarkedValues"]["gpu_devices"], "auto")
+                if cls == "QuantFuncLTXLoader":
+                    self.assertIs(l8_entry["values"]["refs_speedup"], False)
+                    self.assertIs(l8_entry["unmarkedValues"]["refs_speedup"], False)
         for cls, l9_entry in self.out["layout9All"].items():
-            with self.subTest(layout9_to_10=cls):
+            with self.subTest(layout9_to_12=cls):
                 is_moss = cls == "QuantFuncMOSSImageLoader"
                 exp_steps = 1 if is_moss else 3
-                self.assertEqual(l9_entry["stamp"], 10)
+                self.assertEqual(l9_entry["stamp"], 12)
                 self.assertTrue(l9_entry["idempotent"])
                 self.assertNotIn("refine_step_pct", l9_entry["values"])
                 self.assertNotIn("refine_step_pct", l9_entry["named"])
                 self.assertEqual(l9_entry["inputNames"], ["parallel_config"])
                 self.assertEqual(l9_entry["values"]["refine_steps"], exp_steps)
                 self.assertEqual(l9_entry["values"]["refine_step_anchor"], "first" if is_moss else "last")
-                self.assertEqual(l9_entry["zeroStamp"], 10)
+                self.assertEqual(l9_entry["values"]["gpu_devices"], "auto")
+                self.assertEqual(l9_entry["zeroStamp"], 12)
                 self.assertEqual(l9_entry["zeroValues"]["refine_steps"], 0)
+                if cls == "QuantFuncLTXLoader":
+                    self.assertIs(l9_entry["values"]["refs_speedup"], False)
+                    self.assertIs(l9_entry["zeroValues"]["refs_speedup"], False)
+        for cls, l11_entry in self.out["layout11All"].items():
+            with self.subTest(layout11_to_12=cls):
+                is_moss = cls == "QuantFuncMOSSImageLoader"
+                is_h3_video = cls == "QuantFuncH3Loader"
+                self.assertEqual(l11_entry["stamp"], 12)
+                self.assertTrue(l11_entry["idempotent"])
+                self.assertEqual(l11_entry["values"]["gpu_devices"], "auto")
+                self.assertEqual(l11_entry["values"]["refine_steps"], 1 if is_moss else (2 if is_h3_video else 0))
+                self.assertEqual(l11_entry["zeroStamp"], 12)
+                self.assertEqual(l11_entry["zeroValues"]["gpu_devices"], "auto")
+                if cls != "QuantFuncLTXLoader":
+                    self.assertEqual(l11_entry["layout10"]["stamp"], 12)
+                    self.assertEqual(l11_entry["layout10"]["values"]["gpu_devices"], "auto")
+                    self.assertEqual(l11_entry["layout10"]["values"]["step_cache"], 0.05)
+                    self.assertEqual(l11_entry["layout10"]["values"]["block_cache"], 0.03)
         for tag, want_steps, want_anchor in (
             ("h3_zero", 0, "auto"),
             ("h3_small", 1, "last"),
@@ -880,22 +970,23 @@ class LoaderLayout(unittest.TestCase):
         ):
             with self.subTest(layout9_named=tag):
                 entry = self.out["layout9Named"][tag]
-                self.assertEqual(entry["stamp"], 10)
+                self.assertEqual(entry["stamp"], 12)
                 self.assertEqual(entry["values"]["refine_steps"], want_steps)
                 self.assertEqual(entry["values"]["refine_step_anchor"], want_anchor)
+                self.assertEqual(entry["values"]["gpu_devices"], "auto")
                 self.assertNotIn("refine_step_pct", entry["named"])
         h3_unmarked = self.out["h3UnmarkedLayout6"]
-        self.assertEqual(h3_unmarked["stamp"], 10)
+        self.assertEqual(h3_unmarked["stamp"], 12)
         self.assertEqual(h3_unmarked["solVersion"], 3)
         self.assertEqual(h3_unmarked["values"], {
             "transformer": "h3.safetensors", "model_config": "minimax-h3", "attention_backend": "int8",
             "step_cache": 0.05, "block_cache": 0.02, "sparse_attn": "fast",
             "quality_enhance": True, "audio_enhance": False, "refs_speedup": True, "pinned_memory": False,
-            "refine_steps": 0, "refine_step_anchor": "auto",
+            "refine_steps": 2, "refine_step_anchor": "auto", "gpu_devices": "auto",
         })
 
     def test_l4_loader_nodes_are_stamped_when_created(self):
-        self.assertEqual(self.out["stamped"], {**{cls: 10 for cls in LOADERS}, "KSampler": None})
+        self.assertEqual(self.out["stamped"], {**{cls: 12 for cls in LOADERS}, "KSampler": None})
         self.assertEqual(
             self.out["stampedSol"],
             {**{cls: (3 if cls in _LEGACY_SOL_LOADERS else None) for cls in LOADERS}, "KSampler": None},
@@ -922,7 +1013,7 @@ class LoaderLayout(unittest.TestCase):
 
     def test_l5_anomalous_layout2_tail_coercion_and_block_cache_reset(self):
         ltx = self.out["anomalous"]["ltx_shifted"]
-        self.assertEqual(ltx["stamp"], 10)
+        self.assertEqual(ltx["stamp"], 12)
         self.assertEqual(ltx["solVersion"], 3)
         self.assertEqual(ltx["values"]["sparse_attn"], "balanced")
         self.assertIs(ltx["values"]["quality_enhance"], False)
@@ -933,7 +1024,7 @@ class LoaderLayout(unittest.TestCase):
         self.assertIs(ltx_no_def["values"]["pinned_memory"], False)
 
         h3 = self.out["anomalous"]["h3_shifted"]
-        self.assertEqual(h3["stamp"], 10)
+        self.assertEqual(h3["stamp"], 12)
         self.assertEqual(h3["solVersion"], 3)
         self.assertEqual(h3["values"]["sparse_attn"], "balanced")
         self.assertIs(h3["values"]["quality_enhance"], False)
@@ -943,7 +1034,7 @@ class LoaderLayout(unittest.TestCase):
         self.assertAlmostEqual(h3["values"]["block_cache"], 0.03, places=6)
 
         unshifted = self.out["anomalous"]["h3_unshifted_high_bc"]
-        self.assertEqual(unshifted["stamp"], 10)
+        self.assertEqual(unshifted["stamp"], 12)
         self.assertEqual(unshifted["solVersion"], 3)
         self.assertEqual(unshifted["values"]["sparse_attn"], "balanced")
         self.assertAlmostEqual(unshifted["values"]["block_cache"], 0.8, places=6)
@@ -991,9 +1082,10 @@ class LoaderLayout(unittest.TestCase):
             for entry in nodes:
                 with self.subTest(workflow=wf_name, node_id=entry["id"]):
                     vals = entry["values"]
-                    self.assertEqual(entry["stamp"], 10)
+                    self.assertEqual(entry["stamp"], 12)
                     self.assertEqual(entry["solVersion"], 3)
                     self.assertTrue(entry["idempotent"])
+                    self.assertEqual(vals["gpu_devices"], "auto")
                     for sw in ("quality_enhance", "audio_enhance", "refs_speedup", "pinned_memory"):
                         if sw in vals:
                             self.assertIsInstance(vals[sw], bool, f"{wf_name}.{sw}={vals[sw]!r}")
@@ -1004,7 +1096,8 @@ class LoaderLayout(unittest.TestCase):
                     self.assertNotIn("refine_step_pct", vals)
                     self.assertIn(vals["sparse_attn"], ("off", "balanced", "quality", "fast"))
                     is_moss_wf = wf_name.startswith("QuantFunc-MOSS-Image-")
-                    self.assertEqual(vals["refine_steps"], 1 if is_moss_wf else 0)
+                    # All shipped example workflows explicitly set loader refine_steps=0.
+                    self.assertEqual(vals["refine_steps"], 0)
                     self.assertEqual(vals["refine_step_anchor"], "first" if is_moss_wf else "auto")
                     if "block_cache" in vals:
                         self.assertLessEqual(vals["block_cache"], 0.5, f"{wf_name}.block_cache={vals['block_cache']!r}")
@@ -1213,7 +1306,7 @@ class LoaderLayout(unittest.TestCase):
         probe_b3 = (
             'const { remappedValues } = await import("./extensions/ComfyUI-QuantFunc/quantfunc_loader_layout.js");\n'
             'const ORDERS = %s, saved = %s;\n'
-            'const ws = ORDERS.QuantFuncH3Loader.map(name => ({ name, value: name === "refine_steps" ? 0 : "DEF_" + name }));\n'
+            'const ws = ORDERS.QuantFuncH3Loader.map(name => ({ name, value: name === "refine_steps" ? 2 : "DEF_" + name }));\n'
             'remappedValues("QuantFuncH3Loader", ws, { widgets_values: saved, properties: {} });\n'
         )
         d2 = tempfile.mkdtemp(prefix="qf_layout_mc3c_")
@@ -1283,12 +1376,146 @@ class LoaderLayout(unittest.TestCase):
         finally:
             shutil.rmtree(d4, ignore_errors=True)
 
-        # M-C3: inserting refine_steps BEFORE pinned_memory violates Layout 10 prefix identity & trailing invariant
+        # M-C3: inserting refine_steps BEFORE pinned_memory violates Layout 12 prefix identity & trailing invariant
         mut_order = list(ORDERS["QuantFuncH3Loader"])
         mut_order.remove("refine_steps")
         mut_order.insert(mut_order.index("pinned_memory"), "refine_steps")
-        self.assertNotEqual(mut_order[-2:], REFINE_TAIL)
-        self.assertNotEqual(mut_order[:len(ORDERS["QuantFuncH3Loader"]) - 2], ORDERS["QuantFuncH3Loader"][:-2])
+        self.assertNotEqual(mut_order[-3:], REFINE_TAIL + ["gpu_devices"])
+        self.assertNotEqual(mut_order[:len(ORDERS["QuantFuncH3Loader"]) - 3], ORDERS["QuantFuncH3Loader"][:-3])
+
+    def test_m10_mutation_dropping_ltx_layout10_pre_refs(self):
+        """C1 + M-C1: QuantFuncLTXLoader append-only tail refs_speedup + gpu_devices + Layout 10/11 -> Layout 12 migration & mutation."""
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node required for JS layout migration check")
+        ltx_order = ORDERS["QuantFuncLTXLoader"]
+        self.assertEqual(ltx_order[7], "pinned_memory")
+        self.assertEqual(ltx_order[8:10], REFINE_TAIL)
+        self.assertEqual(ltx_order[10], "refs_speedup")
+        self.assertEqual(ltx_order[11], "gpu_devices")
+
+        pre_refs_ltx_10 = [
+            "ltx.safetensors", "ltx2-2.5-22b", "auto", "balanced", 0.05, 0.03,
+            True, False, 0, "auto",
+        ]
+        wip_ltx_11 = [
+            "ltx.safetensors", "ltx2-2.5-22b", "auto", "balanced", 0.05, 0.03,
+            True, True, False, 0, "auto",
+        ]
+        probe_js = (
+            'const { remappedValues } = await import("./extensions/ComfyUI-QuantFunc/quantfunc_loader_layout.js");\n'
+            'import { app } from "./scripts/app.js";\n'
+            'const ORDERS = %s, saved = %s;\n'
+            'const ws = ORDERS.QuantFuncLTXLoader.map(name => ({\n'
+            '  name,\n'
+            '  value: name === "refs_speedup" ? false : name === "refine_steps" ? 0 : name === "gpu_devices" ? "auto" : "DEF_" + name,\n'
+            '}));\n'
+            'const info = { widgets_values: saved, properties: { qf_layout: 10, qf_sol_version: 3 } };\n'
+            'const res = remappedValues("QuantFuncLTXLoader", ws, info);\n'
+            'const T = function () {}; T.prototype.configure = function (x) { T.got = x; };\n'
+            'for (const ext of app.extensions) ext.beforeRegisterNodeDef?.(T, { name: "QuantFuncLTXLoader" });\n'
+            'const node = { comfyClass: "QuantFuncLTXLoader", widgets: ws, properties: {} };\n'
+            'T.prototype.configure.call(node, info);\n'
+            'console.log(JSON.stringify({ stamp: node.properties.qf_layout, values: Object.fromEntries(ORDERS.QuantFuncLTXLoader.map((n, i) => [n, res[i]])) }));\n'
+        )
+        src = (PLUGIN / "web" / "quantfunc_loader_layout.js").read_text(encoding="utf-8")
+
+        # Positive 1: 10-slot v0.0.24 qf_layout=10 migrates cleanly to Layout 11 with refs_speedup=false at tail index 10
+        for label, saved_vals, exp_refs in (("pre_refs_10", pre_refs_ltx_10, False), ("wip_11", wip_ltx_11, True)):
+            d_ok = tempfile.mkdtemp(prefix=f"qf_layout_ltx11_{label}_")
+            try:
+                (Path(d_ok) / "package.json").write_text('{"type": "module"}', encoding="utf-8")
+                (Path(d_ok) / "scripts").mkdir()
+                (Path(d_ok) / "scripts" / "app.js").write_text(_APP_STUB, encoding="utf-8")
+                ext = Path(d_ok) / "extensions" / "ComfyUI-QuantFunc"
+                ext.mkdir(parents=True)
+                (ext / "quantfunc_loader_layout.js").write_text(src, encoding="utf-8")
+                (Path(d_ok) / "probe.mjs").write_text(
+                    probe_js % (json.dumps(ORDERS), json.dumps(saved_vals)), encoding="utf-8"
+                )
+                r_ok = subprocess.run([node, "probe.mjs"], cwd=d_ok, capture_output=True, encoding="utf-8", timeout=30)
+                self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+                got = json.loads(r_ok.stdout.strip().splitlines()[-1])
+                self.assertEqual(got["stamp"], 12)
+                vals = got["values"]
+                self.assertEqual(vals["transformer"], "ltx.safetensors")
+                self.assertEqual(vals["model_config"], "ltx2-2.5-22b")
+                self.assertEqual(vals["attention_backend"], "auto")
+                self.assertEqual(vals["sparse_attn"], "balanced")
+                self.assertAlmostEqual(vals["step_cache"], 0.05)
+                self.assertAlmostEqual(vals["block_cache"], 0.03)
+                self.assertIs(vals["quality_enhance"], True)
+                self.assertIs(vals["refs_speedup"], exp_refs)
+                self.assertIs(vals["pinned_memory"], False)
+                self.assertEqual(vals["refine_steps"], 0)
+                self.assertEqual(vals["refine_step_anchor"], "auto")
+                self.assertEqual(vals["gpu_devices"], "auto")
+            finally:
+                shutil.rmtree(d_ok, ignore_errors=True)
+
+        # M-C1a mutation: dropping the 10-slot maxLayout: 10 EARLIER.QuantFuncLTXLoader entry rejects pre-refs Layout 10
+        anchor_ltx = (
+            '    {\n'
+            '      maxLayout: 10,\n'
+            '      order: [...LAYOUT_7_BASE, V("refine_steps", "number"), V("refine_step_anchor", "string")],\n'
+            '    },'
+        )
+        self.assertIn(anchor_ltx, src, "M-C1a anchor missing in web/quantfunc_loader_layout.js")
+        mut_src = src.replace(anchor_ltx, "", 1)
+        d_mut = tempfile.mkdtemp(prefix="qf_layout_ltx10_mut_")
+        try:
+            (Path(d_mut) / "package.json").write_text('{"type": "module"}', encoding="utf-8")
+            (Path(d_mut) / "scripts").mkdir()
+            (Path(d_mut) / "scripts" / "app.js").write_text(_APP_STUB, encoding="utf-8")
+            ext = Path(d_mut) / "extensions" / "ComfyUI-QuantFunc"
+            ext.mkdir(parents=True)
+            (ext / "quantfunc_loader_layout.js").write_text(mut_src, encoding="utf-8")
+            (Path(d_mut) / "probe.mjs").write_text(
+                probe_js % (json.dumps(ORDERS), json.dumps(pre_refs_ltx_10)), encoding="utf-8"
+            )
+            r_mut = subprocess.run([node, "probe.mjs"], cwd=d_mut, capture_output=True, encoding="utf-8", timeout=30)
+            self.assertNotEqual(r_mut.returncode, 0, "M-C1a mutant unexpectedly migrated pre-refs LTX Layout 10")
+        finally:
+            shutil.rmtree(d_mut, ignore_errors=True)
+
+        # M-C1b mutation: moving refs_speedup BEFORE pinned_memory breaks append-only v0.0.24 prefix compatibility
+        mut_ltx = list(ltx_order)
+        mut_ltx.remove("refs_speedup")
+        mut_ltx.insert(mut_ltx.index("pinned_memory"), "refs_speedup")
+        self.assertNotEqual(mut_ltx[-4:], REFINE_TAIL + ["refs_speedup", "gpu_devices"])
+        self.assertNotEqual(mut_ltx[:10], ltx_order[:10])
+
+    def test_m06_mutation_dropping_layout11_or_layout10_breaks_v0024_migration(self):
+        """M06: dropping LAYOUT_11 branch or savedLayout === 10 match breaks v0.0.24 non-LTX migration."""
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node required for JS layout migration check")
+        src = (PLUGIN / "web" / "quantfunc_loader_layout.js").read_text(encoding="utf-8")
+        anchor = "else if ((savedLayout === 11 || savedLayout === 10) && LAYOUT_11[comfyClass] && matchesOrder(LAYOUT_11[comfyClass], values)) {"
+        self.assertIn(anchor, src, "M06 anchor missing in web/quantfunc_loader_layout.js")
+        moss_v024 = ["m.safetensors", "moss", "int8", "off", 0.0, 0.0, True, True, False, 1, "first"]
+        probe = (
+            'const { remappedValues } = await import("./extensions/ComfyUI-QuantFunc/quantfunc_loader_layout.js");\n'
+            'const ORDERS = %s, saved = %s;\n'
+            'const ws = ORDERS.QuantFuncMOSSImageLoader.map(name => ({ name, value: name === "gpu_devices" ? "auto" : "DEF_" + name }));\n'
+            'remappedValues("QuantFuncMOSSImageLoader", ws, { widgets_values: saved, properties: { qf_layout: 10, qf_sol_version: 3 } });\n'
+        )
+        for tag, replacement in (
+            ("drop_branch", "else if (false) {"),
+            ("drop_layout10", "else if ((savedLayout === 11) && LAYOUT_11[comfyClass] && matchesOrder(LAYOUT_11[comfyClass], values)) {"),
+        ):
+            with self.subTest(mutant=tag):
+                d_mut = tempfile.mkdtemp(prefix=f"qf_layout_m06_{tag}_")
+                try:
+                    (Path(d_mut) / "package.json").write_text('{"type": "module"}', encoding="utf-8")
+                    (Path(d_mut) / "scripts").mkdir()
+                    (Path(d_mut) / "scripts" / "app.js").write_text(_APP_STUB, encoding="utf-8")
+                    ext = Path(d_mut) / "extensions" / "ComfyUI-QuantFunc"
+                    ext.mkdir(parents=True)
+                    (ext / "quantfunc_loader_layout.js").write_text(src.replace(anchor, replacement, 1), encoding="utf-8")
+                    (Path(d_mut) / "probe.mjs").write_text(probe % (json.dumps(ORDERS), json.dumps(moss_v024)), encoding="utf-8")
+                    r_mut = subprocess.run([node, "probe.mjs"], cwd=d_mut, capture_output=True, encoding="utf-8", timeout=30)
+                    self.assertNotEqual(r_mut.returncode, 0, f"M06 mutant {tag} unexpectedly migrated v0.0.24 MOSS Layout 10")
+                finally:
+                    shutil.rmtree(d_mut, ignore_errors=True)
 
 
 if __name__ == "__main__":

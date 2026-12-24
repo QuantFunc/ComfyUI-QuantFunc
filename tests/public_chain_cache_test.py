@@ -39,18 +39,25 @@ class PublicChain(foundation["UnifiedLoRATests"]):
             return result
 
         handle.create = classmethod(create)
+        qfe.normalize_weight_bit_mode = lambda v=None: "auto"
         self.env["QFLazyEngine"] = f["ActualLazy"]
         self.env["qfe"] = qfe
+        self.env["_cp"].qfe = qfe
         self.deps["get_engine"] = cache["_get_engine"]
         for name in ("family_build", "rebuild_of", "lora_stack_of"):
             install([function(Q / "qf_modelpatcher.py", name)], self.env)
-        source = ast.parse((Q / "__init__.py").read_text(encoding="utf-8"))
+        source = ast.parse(foundation["_read_src"](Q / "__init__.py"))
         cls = next(n for n in ast.walk(source) if isinstance(n, ast.ClassDef) and n.name == "QuantFuncNativeLoRA")
         env = {
             "qfmp": NS(rebuild_of=self.env["rebuild_of"], lora_stack_of=self.env["lora_stack_of"]),
             "_resolve_lora": lambda name: str(self.path),
             "_lora_choices": lambda: ["adapter"],
         }
+        env["_util"] = NS(
+            qfmp=env["qfmp"],
+            _resolve_lora=env["_resolve_lora"],
+            _lora_choices=env["_lora_choices"],
+        )
         install([cls], env)
         self.node = env["QuantFuncNativeLoRA"]()
         self.node._refuse_foreign_lora_format = lambda path: None

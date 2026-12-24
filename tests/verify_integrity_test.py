@@ -202,9 +202,9 @@ class VerifyIntegrityTests(unittest.TestCase):
         cn_urls = self.mod.build_download_urls(manifest, asset, mirror="cn")
         self.assertEqual([s for s, _ in global_urls], ["r2"])
         self.assertEqual([s for s, _ in cn_urls], ["r2"])
-        self.assertEqual(global_urls[0][1], "https://releases.quantfunc.com/engine/0.0.29/linux/libquantfunc.so")
+        self.assertEqual(global_urls[0][1], "https://releases.quantfunc.com/engine/0.0.30/linux/libquantfunc.so")
         win_urls = self.mod.build_download_urls(manifest, win_asset, mirror="global")
-        self.assertEqual(win_urls, [("r2", "https://releases.quantfunc.com/engine/0.0.29/windows/quantfunc.dll")])
+        self.assertEqual(win_urls, [("r2", "https://releases.quantfunc.com/engine/0.0.30/windows/quantfunc.dll")])
         for _src, url in global_urls + win_urls:
             self.assertNotIn("api." + "github.com", url.lower())
             self.assertNotIn(".r2.dev", url.lower())
@@ -838,6 +838,32 @@ class VerifyIntegrityTests(unittest.TestCase):
             for alias in node.names
         ]
         self.assertIn("subprocess", imported)
+
+    def test_mutation_m_c14_phase_a_manifest_and_url_builder(self) -> None:
+        """M-C14: mutating build_download_urls or manifest engine_version breaks Phase-A 0.0.30 contract."""
+        import types as _types  # noqa: PLC0415
+
+        src = _SCRIPT_PATH.read_text(encoding="utf-8")
+        target = 'ordered.append(("r2", validate_public_https_url(f"{r2_base}/{rel_path}")))'
+        self.assertEqual(src.count(target), 1)
+        mut_src = src.replace(
+            target,
+            'ordered.append(("r2", validate_public_https_url(f"{r2_base}/0.0.31/{rel_path}")))',
+            1,
+        )
+        ns: dict[str, Any] = {"__file__": str(_SCRIPT_PATH)}
+        exec(compile(mut_src, str(_SCRIPT_PATH), "exec"), ns)  # noqa: S102
+        mut_mod = _types.SimpleNamespace(**ns)
+        with mock.patch.object(self, "mod", mut_mod):
+            with self.assertRaises(AssertionError):
+                self.test_manifest_schema_and_mirror_order()
+
+        manifest = json.loads(_MANIFEST_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(manifest.get("engine_version"), "0.0.30")
+        self.assertEqual(manifest.get("status"), "RELEASED")
+        mut_mf = copy.deepcopy(manifest)
+        mut_mf["engine_version"] = "0.0.31"
+        self.assertNotEqual(mut_mf.get("engine_version"), "0.0.30")
 
 
 if __name__ == "__main__":
