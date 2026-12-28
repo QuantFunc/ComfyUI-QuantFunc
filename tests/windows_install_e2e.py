@@ -5,9 +5,9 @@ runs *_test.py): it needs a Windows GPU box, the DLL builder's staged files and 
 Nothing is uploaded anywhere during this check. The staged release is
 served over LOCAL HTTPS on 127.0.0.1 with a throwaway CA made for this run (its private key never touches the disk when
 the `cryptography` package is there; with the openssl CLI it is deleted right after signing):
-  stage   <out>/stage/version.json (the live version.json + a win32 "<version>" entry with "kernel_so": true),
-          <out>/stage/<version>/verify.json ("win32": the SHA-256 of every staged file, cross-checked against the DLL
-          builder's own verify.json when given), <out>/stage/<version>/windows/{sets.json, <set>/<file>}
+  stage   <out>/stage/latest_manifest.json (copied from --latest-manifest when provided),
+          <out>/stage/<version>/signed_manifest.json (copied from --signed-manifest when provided),
+          <out>/stage/<version>/windows/<set>/<file>
   A.      the plugin's OWN install_engine(0, base_url=base, allow_private_mirror=True). The ONLY deviation from production
           is the local stage URL + allow_private_mirror=True for 127.0.0.1. The install process trusts the throwaway CA
           through SSL_CERT_FILE — the plugin fetches with urllib's default context, whose set_default_verify_paths()
@@ -18,8 +18,9 @@ the `cryptography` package is there; with the openssl CLI it is deleted right af
 
 Run with that ComfyUI's python, from anywhere; the plugin is the folder this file sits in (a FRESH copy: `git archive`
 of the plugin commit into ComfyUI\\custom_nodes\\ComfyUI-QuantFunc, no local build lock, QF_NATIVE_SO_PATH unset):
-  python tests\\windows_install_e2e.py --staged <dir with windows\\sets.json and windows\\<set>\\...> --comfy <ComfyUI>
-         [--fixer-verify <the builder's verify.json>] [--xfm <QI-2.1 model file name>] [--out <dir>]
+  python tests\\windows_install_e2e.py --staged <dir with windows\\<set>\\...> --comfy <ComfyUI>
+         [--signed-manifest <signed_manifest.json>] [--latest-manifest <latest_manifest.json>]
+         [--xfm <QI-2.1 model file name>] [--out <dir>]
 Pre-flight without a GPU (any OS): --dry-run stubs torch / the GPU / the Windows platform and runs the stage, the TLS
 measurement and step A only."""
 import argparse
@@ -30,6 +31,7 @@ import http.server
 import importlib.util
 import json
 import os
+import re
 import shutil
 import ssl
 import subprocess
@@ -42,7 +44,6 @@ import urllib.request
 import uuid
 
 PLUGIN = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-LIVE = "https://www.modelscope.cn/models/QuantFunc/Plugin/resolve/master/version.json"
 # Minimal standalone Windows installer QI-2.1 smoke prompt (without optional Lightning LoRA dependency).
 PROMPT = {
     "2": {"inputs": {"transformer": "qwen-image-2.1-quantfunc-int4-r128-i8sidecar.qfc.safetensors",
@@ -71,11 +72,11 @@ def sha256(path):
     return h.hexdigest()
 
 
-def build_stage(staged, stage, version, plugin_req, fixer_verify):
-    """The QuantFunc/Plugin layout of ONE Windows release, from the builder's staged windows\\ folder."""
+def build_stage(staged, stage, version, signed_manifest_path, latest_manifest_path):
+    """Stage ONE signed Windows release layout (no retired unauthenticated manifests)."""
     src = os.path.join(staged, "windows")
-    if not os.path.isfile(os.path.join(src, "sets.json")):
-        sys.exit(f"--staged must hold windows\\sets.json (got {src})")
+    if not os.path.isdir(src):
+        sys.exit(f"--staged must contain a windows\\ directory (got {src})")
     body = {}
     for root, _, files in os.walk(src):
         for n in files:
@@ -84,16 +85,13 @@ def build_stage(staged, stage, version, plugin_req, fixer_verify):
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.copyfile(os.path.join(root, n), dst)
             body[rel] = sha256(dst)
-    # PC Engine O1 Windows split layout:
-    #   - Host DLLs (quantfunc.dll / quantfunc-12.dll) MUST have zero CUDA PE imports.
-    #   - Per-SM kernel plugins (sm*/libquantfunc_kernels.dll / sm*/libquantfunc_kernels-12.dll)
-    #     MUST carry their expected CUDA major in their PE imports.
     spec = importlib.util.spec_from_file_location("qf_engine_stage", os.path.join(PLUGIN, "qf_engine.py"))
     qfe = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(qfe)
     hosts_by_name = {dll: major for major, dll in qfe._ENGINE_PLATFORMS["windows"]["hosts"].items()}
     valid_majors = set(qfe._ENGINE_PLATFORMS["windows"]["hosts"])
     wrong_hosts, wrong_kernels, found_hosts, found_kernels = [], [], set(), set()
+    staged_sms_by_major = {}
     for rel in sorted(body):
         parts = rel.split("/")
         name = parts[-1]
@@ -112,6 +110,10 @@ def build_stage(staged, stage, version, plugin_req, fixer_verify):
                 wrong_kernels.append(rel)
             if got in valid_majors:
                 found_kernels.add(got)
+                if len(parts) > 1:
+                    staged_sms_by_major.setdefault(got, set()).update(
+                        int(s) for s in re.findall(r"sm(\d+)", parts[0].lower())
+                    )
     if wrong_hosts:
         sys.exit(f"staged host DLLs unexpectedly import CUDA (O1 zero-CUDA host required): {wrong_hosts}")
     if wrong_kernels:
@@ -119,36 +121,19 @@ def build_stage(staged, stage, version, plugin_req, fixer_verify):
     matched_majors = sorted(found_hosts & found_kernels)
     if not matched_majors:
         sys.exit(f"staged release incomplete: hosts={sorted(found_hosts)} kernels={sorted(found_kernels)}")
-    if fixer_verify:
-        with open(fixer_verify, encoding="utf-8") as fv:
-            theirs = json.load(fv).get("win32", {})
-        bad = sorted(k for k in body if theirs.get(k) != body[k])
-        if bad:
-            sys.exit(f"the staged files do not match the builder's verify.json: {bad}")
-        print(f"   staged files match the builder's verify.json ({len(body)} of {len(theirs)} keys staged)")
-    with open(os.path.join(stage, version, "verify.json"), "w", encoding="utf-8") as f:
-        json.dump({"schema": 1, "win32": body}, f)
-    try:
-        with urllib.request.urlopen(LIVE, timeout=30) as r:
-            doc = json.loads(r.read())
-        origin = "the live version.json"
-    except Exception as e:  # noqa: BLE001 — offline: a minimal document still exercises the pick
-        doc, origin = {"linux": {}, "win32": {}}, f"a minimal version.json (live one unreachable: {type(e).__name__})"
-    win32 = {k: v for k, v in (doc.get("win32") or {}).items()
-             if not (isinstance(v, dict) and v.get("kernel_so"))}
-    win32[version] = {"comfy": plugin_req, "comfy-12": plugin_req, "lib": version,
-                      "lib-12": version, "kernel_so": True}
-    doc["win32"] = win32
-    with open(os.path.join(stage, "version.json"), "w", encoding="utf-8") as f:
-        json.dump(doc, f)
-    with open(os.path.join(stage, version, "windows", "sets.json"), encoding="utf-8") as sf:
-        sets_doc = json.load(sf).get("sets", {})
-    sms = sorted({s for v in sets_doc.values() for s in v if s in qfe._CONSUMER_SMS})
-    if not sms:
-        sys.exit("staged sets.json has no consumer SM architecture")
-    dry_major = 13 if 13 in matched_majors else matched_majors[-1]
-    dry_sm = 89 if 89 in sms else sms[0]
-    print(f"   stage: {origin} + win32 {version}; files: {sorted(body)}")
+    if not signed_manifest_path or not os.path.isfile(signed_manifest_path):
+        sys.exit("--signed-manifest is required (legacy unauthenticated manifest layout was retired in v0.0.31)")
+    os.makedirs(os.path.join(stage, version), exist_ok=True)
+    shutil.copyfile(signed_manifest_path, os.path.join(stage, version, "signed_manifest.json"))
+    latest_src = latest_manifest_path or signed_manifest_path
+    shutil.copyfile(latest_src, os.path.join(stage, "latest_manifest.json"))
+    eligible_majors = [m for m in matched_majors if staged_sms_by_major.get(m)]
+    if not eligible_majors:
+        sys.exit(f"staged release has no sm-tagged kernel directory for matched CUDA majors {matched_majors}")
+    dry_major = 13 if 13 in eligible_majors else eligible_majors[-1]
+    staged_sms = sorted(staged_sms_by_major[dry_major])
+    dry_sm = 89 if 89 in staged_sms else staged_sms[0]
+    print(f"   stage: signed manifest {version}; dry target cu{dry_major}/sm{dry_sm}; files: {sorted(body)}")
     return dry_major, dry_sm
 
 
@@ -252,22 +237,36 @@ if dry:   # no GPU / not Windows: stub what only the box can answer; the install
 print("platform row:", qfe._BIN_SUBDIR, qfe._engine_platform()["key"], "| driver CUDA", qfe._driver_cuda_major())
 major, sm = qfe.engine_choice(0)
 print(f"engine_choice(0): torch CUDA {major}, GPU SM {sm}")
+if dry and (major != dry_major or sm != dry_sm):
+    sys.exit(f"dry-run mismatch: engine_choice returned (cu{major}, sm{sm}) != staged (cu{dry_major}, sm{dry_sm})")
 t0 = time.time(); m = qfe.install_engine(0, base_url=base, allow_private_mirror=True)
 print(f"install_engine: {time.time() - t0:.1f} s, status {qfe.engine_install_status()}")
 print("marker:", json.dumps(m, sort_keys=True))
 with qfe._private_mirror_scope(True):
-    man = json.loads(qfe._engine_http_get(f"{base}/{m['version']}/verify.json"))["win32"]
-pair_dir = os.path.join(qfe._engine_bin_dir(), f"{m['version']}-{m['set']}-cu{m['cuda']}")
+    raw_env = qfe._engine_http_get_limited(f"{base}/latest_manifest.json", qfe._REMOTE_MANIFEST_ENVELOPE_MAX_BYTES)
+    man_doc = qfe.verify_signed_manifest_envelope(raw_env)
+    major_doc = (((man_doc.get("platforms") or {}).get("win32") or {}).get("cuda_majors") or {}).get(str(m["cuda"])) or {}
+pair_dir = qfe._installed_pair_dir_for_marker(qfe._engine_bin_dir(), m, read_pair_id_fn=qfe.pe_pair_id)
+if pair_dir is None:
+    raise AssertionError(
+        f"installed pair dir unresolved for marker {m.get('version')}-{m.get('set')}-cu{m.get('cuda')} "
+        "(missing or corrupt active.json / pair_id mismatch)"
+    )
 host_dll = os.path.join(pair_dir, m["host"])
 kern_dll = os.path.join(pair_dir, m["kernel"])
-for label, path, fname in (("host", host_dll, m["host"]), ("kernel", kern_dll, m["kernel"])):
+host_entry = major_doc.get("host") or {}
+kernel_entry = (major_doc.get("kernels") or {}).get(m["set"]) or {}
+for label, path, fname, entry in (
+    ("host", host_dll, m["host"], host_entry),
+    ("kernel", kern_dll, m["kernel"], kernel_entry),
+):
     with open(path, "rb") as fh:
         b = fh.read()
-    key = qfe._manifest_key(m["set"], fname, m["cuda"], man)
-    ok = hashlib.sha256(b).hexdigest() == man.get(key)
-    print(f"{label} {key}: {len(b)} B md5 {hashlib.md5(b).hexdigest()} sha256==verify.json {ok}")
+    expected = entry.get("sha256")
+    ok = bool(expected) and hashlib.sha256(b).hexdigest() == expected
+    print(f"{label} {fname}: {len(b)} B md5 {hashlib.md5(b).hexdigest()} sha256_ok={ok}")
     if not ok:
-        sys.exit(f"{label} sha256 mismatch for {key}")
+        sys.exit(f"{label} sha256 mismatch or missing digest for {fname}")
 print("host PE imports:", qfe._pe_imports(host_dll), "forbidden CUDA:", qfe._host_forbidden_cuda_pe(host_dll))
 print("kernel PE imports:", qfe._pe_imports(kern_dll), "CUDA major:", qfe._so_cuda_major(kern_dll))
 qfe.assert_toolchain_compatible(host_dll)
@@ -334,9 +333,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--staged", required=True)
     ap.add_argument("--comfy")
-    ap.add_argument("--version", default="0.0.14")
-    ap.add_argument("--plugin-req", default="0.0.08")
-    ap.add_argument("--fixer-verify")
+    ap.add_argument("--version", default="0.0.31")
+    ap.add_argument("--signed-manifest")
+    ap.add_argument("--latest-manifest")
     ap.add_argument("--xfm", default=PROMPT["2"]["inputs"]["transformer"])
     ap.add_argument("--port", type=int, default=18913)
     ap.add_argument("--out")
@@ -351,14 +350,14 @@ def main():
         env[k] = ",".join(x for x in (env.get(k, ""), "127.0.0.1,localhost") if x)
     print(f"plugin {PLUGIN} | out {out} | bin\\windows holds {sorted(os.listdir(os.path.join(PLUGIN, 'bin', 'windows')))}")
     try:
-        print("== stage (the QuantFunc/Plugin layout, local only)")
-        dry_major, dry_sm = build_stage(a.staged, stage, a.version, a.plugin_req, a.fixer_verify)
+        print("== stage (signed manifest layout, local only)")
+        dry_major, dry_sm = build_stage(a.staged, stage, a.version, a.signed_manifest, a.latest_manifest)
         ca, crt, key, how = make_tls(tls)
         srv, base = serve(stage, crt, key)
         print(f"   serving {base} (throwaway CA via {how}); the CA is trusted only by the install process below")
         trusted = dict(env, SSL_CERT_FILE=ca)       # urllib's default context honours it (measured just below)
         for label, e in (("with SSL_CERT_FILE", trusted), ("without (control)", env)):
-            r = subprocess.run([sys.executable, "-c", FETCH, base + "/version.json"], env=dict(e, PYTHONIOENCODING="utf-8"),
+            r = subprocess.run([sys.executable, "-c", FETCH, base + "/latest_manifest.json"], env=dict(e, PYTHONIOENCODING="utf-8"),
                                capture_output=True, encoding="utf-8", errors="replace")
             print(f"   urllib default context {label}: {r.stdout.strip()}")
         print("== A: the plugin's installer against the local stage")

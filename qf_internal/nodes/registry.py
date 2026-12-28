@@ -29,7 +29,14 @@ if _util._IMPORT_OK:
     from ..vsr.seedvr2 import QuantFuncSeedVR2Loader, QuantFuncSeedVR2Upscale
     from ..vsr.relayvsr import QuantFuncRelayVSRLoader, QuantFuncRelayVSRUpscale
     from ..vsr.flashvsr import QuantFuncFlashVSRLoader, QuantFuncFlashVSRUpscale
+    from ..vsr.kandinsky_sr import (
+        QuantFuncKandinskyImageSRLoader,
+        QuantFuncKandinskyImageSRUpscale,
+        QuantFuncKandinskyVideoSRLoader,
+        QuantFuncKandinskyVideoSRUpscale,
+    )
     from ..clip.node import QuantFuncFastCLIP
+    from .save_video_node import QuantFuncSaveVideo
     from .unload_node import QuantFuncUnloadVRAM
 
     _util.NODE_CLASS_MAPPINGS.update({
@@ -43,6 +50,7 @@ if _util._IMPORT_OK:
         "QuantFuncFlux3Loader": _ldr.QuantFuncFlux3Loader,
         "QuantFuncQwenImageLoader": _ldr.QuantFuncQwenImageLoader,
         "QuantFuncWan22Loader": _ldr.QuantFuncWan22Loader,
+        "QuantFuncScail2Loader": _ldr.QuantFuncScail2Loader,
         "QuantFuncIdeogram46Loader": _ldr.QuantFuncIdeogram46Loader,
         "QuantFuncZImageLoader": _ldr.QuantFuncZImageLoader,
         "QuantFuncFibo2Loader": _ldr.QuantFuncFibo2Loader,
@@ -67,7 +75,12 @@ if _util._IMPORT_OK:
         "QuantFuncRelayVSRUpscale": QuantFuncRelayVSRUpscale,
         "QuantFuncFlashVSRLoader": QuantFuncFlashVSRLoader,
         "QuantFuncFlashVSRUpscale": QuantFuncFlashVSRUpscale,
+        "QuantFuncKandinskyImageSRLoader": QuantFuncKandinskyImageSRLoader,
+        "QuantFuncKandinskyImageSRUpscale": QuantFuncKandinskyImageSRUpscale,
+        "QuantFuncKandinskyVideoSRLoader": QuantFuncKandinskyVideoSRLoader,
+        "QuantFuncKandinskyVideoSRUpscale": QuantFuncKandinskyVideoSRUpscale,
         "QuantFuncFastCLIP": QuantFuncFastCLIP,
+        "QuantFuncSaveVideo": QuantFuncSaveVideo,
         "QuantFuncUnloadVRAM": QuantFuncUnloadVRAM,
     })
     _util.NODE_DISPLAY_NAME_MAPPINGS.update({
@@ -81,6 +94,7 @@ if _util._IMPORT_OK:
         "QuantFuncFlux3Loader": "QuantFunc FLUX.3 Loader",
         "QuantFuncQwenImageLoader": "QuantFunc Qwen-Image Loader",
         "QuantFuncWan22Loader": "QuantFunc Wan 2.2 Loader",
+        "QuantFuncScail2Loader": "QuantFunc SCAIL-2 Loader",
         "QuantFuncIdeogram46Loader": "QuantFunc Ideogram 4.6 Loader",
         "QuantFuncZImageLoader": "QuantFunc Z-Image Loader",
         "QuantFuncFibo2Loader": "QuantFunc FIBO-2.0 Loader",
@@ -105,7 +119,12 @@ if _util._IMPORT_OK:
         "QuantFuncRelayVSRUpscale": "QuantFunc RelayVSR Upscale",
         "QuantFuncFlashVSRLoader": "QuantFunc FlashVSR Loader",
         "QuantFuncFlashVSRUpscale": "QuantFunc FlashVSR Upscale",
+        "QuantFuncKandinskyImageSRLoader": "QuantFunc Kandinsky ImageSR 2.0 Loader",
+        "QuantFuncKandinskyImageSRUpscale": "QuantFunc Kandinsky ImageSR 2.0 Upscale",
+        "QuantFuncKandinskyVideoSRLoader": "QuantFunc Kandinsky 6.0 Video SR Loader",
+        "QuantFuncKandinskyVideoSRUpscale": "QuantFunc Kandinsky 6.0 Video SR Upscale",
         "QuantFuncFastCLIP": "QuantFunc Fast CLIP",
+        "QuantFuncSaveVideo": "QuantFunc Save Video",
         "QuantFuncUnloadVRAM": "QuantFunc Unload VRAM",
     })
 
@@ -141,6 +160,17 @@ if _util._IMPORT_OK:
         _serve_api_key_route()
     except Exception as _qf_route_exc:  # noqa: BLE001
         _util._log.warning("[qf_native] API key route not added: %s", ascii(_qf_route_exc))
+
+    def _serve_telemetry_route():
+        srv = getattr(getattr(sys.modules.get("server"), "PromptServer", None), "instance", None)
+        if srv is not None:
+            from ..introspection import telemetry as _qf_tel
+            _qf_tel.register_telemetry_route(srv.routes)
+
+    try:
+        _serve_telemetry_route()
+    except Exception as _qf_tel_route_exc:  # noqa: BLE001
+        _util._log.warning("[qf_native] telemetry route not added: %s", ascii(_qf_tel_route_exc))
 
     def _announce_device_id_bg():
         if sys is None or sys.is_finalizing():

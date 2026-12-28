@@ -1483,7 +1483,7 @@
     },
     {
       "id": 27,
-      "type": "SaveVideo",
+      "type": "QuantFuncSaveVideo",
       "pos": [
         2821,
         220
@@ -1497,13 +1497,24 @@
       "mode": 0,
       "inputs": [
         {
-          "localized_name": "video",
           "name": "video",
+          "shape": 7,
           "type": "VIDEO",
           "link": 34
         },
         {
-          "localized_name": "filename_prefix",
+          "name": "images",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "audio",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": null
+        },
+        {
           "name": "filename_prefix",
           "type": "STRING",
           "widget": {
@@ -1512,54 +1523,62 @@
           "link": null
         },
         {
-          "localized_name": "codec",
-          "name": "format.codec",
-          "type": "COMFY_DYNAMICCOMBO_V3",
+          "name": "encoder",
+          "type": "COMBO",
           "widget": {
-            "name": "format.codec"
+            "name": "encoder"
           },
           "link": null
         },
         {
-          "localized_name": "format",
-          "name": "format",
-          "type": "COMFY_DYNAMICCOMBO_V3",
+          "name": "crf",
+          "type": "INT",
           "widget": {
-            "name": "format"
+            "name": "crf"
           },
           "link": null
         },
         {
-          "localized_name": "codec",
-          "name": "codec",
+          "name": "preset",
+          "type": "COMBO",
+          "widget": {
+            "name": "preset"
+          },
+          "link": null
+        },
+        {
+          "name": "fps",
           "shape": 7,
-          "type": "COMFY_DYNAMICCOMBO_V3",
+          "type": "FLOAT",
           "widget": {
-            "name": "codec"
+            "name": "fps"
           },
           "link": null
         }
       ],
       "outputs": [
         {
-          "localized_name": "video",
           "name": "video",
           "type": "VIDEO",
           "links": null
         }
       ],
-      "properties": {},
+      "properties": {
+        "Node name for S&R": "QuantFuncSaveVideo"
+      },
       "widgets_values": [
         "video/QuantFunc_LTX25_t2v",
         "auto",
-        "auto",
-        "auto"
+        18,
+        "fast",
+        24.0
       ],
       "widgets_values_named": {
         "filename_prefix": "video/QuantFunc_LTX25_t2v",
-        "format": "auto",
-        "format.codec": "auto",
-        "codec": "auto"
+        "encoder": "auto",
+        "crf": 18,
+        "preset": "fast",
+        "fps": 24.0
       }
     },
     {

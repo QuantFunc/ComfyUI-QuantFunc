@@ -126,14 +126,14 @@ def main():
     hits = bt.desc_hits(strings) + bt.term_hits(strings) + bt.mode_id_hits(strings)
     check(f"tooltip clean of banned terms (hits={hits})", not hits)
 
-    # All 13 loaders call _attn_backend_input() and validate attention_backend
+    # All 14 loaders call _attn_backend_input() and validate attention_backend
     tree = ast.parse(src)
     loaders = (
         "QuantFuncLTXLoader", "QuantFuncKrea2Loader", "QuantFuncQwenImage21Loader",
         "QuantFuncH3Loader", "QuantFuncH3ImageLoader", "QuantFuncMOSSImageLoader",
         "QuantFuncFlux2Loader", "QuantFuncFlux3Loader", "QuantFuncQwenImageLoader",
-        "QuantFuncWan22Loader", "QuantFuncIdeogram46Loader", "QuantFuncZImageLoader",
-        "QuantFuncFibo2Loader",
+        "QuantFuncWan22Loader", "QuantFuncScail2Loader", "QuantFuncIdeogram46Loader",
+        "QuantFuncZImageLoader", "QuantFuncFibo2Loader",
     )
     per = {c: 0 for c in loaders}
     ideo_tooltip_strs = []
@@ -149,7 +149,7 @@ def main():
                             v.value for v in ast.walk(kw.value)
                             if isinstance(v, ast.Constant) and isinstance(v.value, str)
                         )
-    check(f"all 13 loaders use _attn_backend_input() ({per})", all(v == 1 for v in per.values()))
+    check(f"all 14 loaders use _attn_backend_input() ({per})", all(v == 1 for v in per.values()))
     ideo_tooltip_text = "".join(ideo_tooltip_strs)
     ideo_hits = (
         bt.desc_hits(ideo_tooltip_text)

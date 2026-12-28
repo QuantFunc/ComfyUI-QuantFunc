@@ -1,10 +1,13 @@
 """L2 FastVAE submodule `fast_vae_core`."""
+from collections import OrderedDict
+import copy
 from ..capi import abi_helpers as _cabi
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import math
 import os
 import re
+import stat
 import struct
 import threading
 from types import SimpleNamespace
@@ -31,6 +34,22 @@ try:
 except Exception:  # noqa: BLE001
     qfcs = None
 
+
+
+def _is_hard_release_all_active(qfe_mod=None):
+    """Delegate hard-release check to single-source unload_node.is_hard_release_all_active()."""
+    unload_mod = _qf_fac_vae.loaded_submodule("qf_unload", __package__) or _qf_fac_vae.loaded_internal_submodule(
+        "nodes.unload_node", __package__
+    )
+    fn = getattr(unload_mod, "is_hard_release_all_active", None) if unload_mod is not None else None
+    if callable(fn):
+        return bool(fn())
+    eff_qfe = qfe if qfe_mod is None else qfe_mod
+    return bool(
+        eff_qfe is not None
+        and callable(getattr(eff_qfe, "in_unload_all_models", None))
+        and eff_qfe.in_unload_all_models()
+    )
 
 
 NODE_DISPLAY_NAME = "QuantFunc Universal Fast VAE"
@@ -67,6 +86,40 @@ _H3_ANCHOR_KEYS = tuple(
 
 _FAST_COMFY_CLASSES_CACHE = None
 _FAST_COMFY_CLASSES_LOCK = threading.Lock()
+_FAST_VAE_SPEC_CACHE_MAX_ENTRIES = 16
+_FAST_VAE_REJECT_CACHE_MAX_ENTRIES = 4
+_FAST_VAE_SPEC_CACHE_MAX_BYTES = 10 << 20
+_FAST_VAE_SPEC_CACHE = OrderedDict()
+_FAST_VAE_REJECT_CACHE = OrderedDict()
+_FAST_VAE_SPEC_CACHE_LOCK = threading.Lock()
+_FAST_VAE_SPEC_CACHE_STATE = SimpleNamespace(cur_bytes=0)
+
+
+def clear_fast_vae_spec_cache():
+    """Clear the bounded ``stat4``-keyed FastVAE checkpoint spec and reject LRUs."""
+    with _FAST_VAE_SPEC_CACHE_LOCK:
+        _FAST_VAE_SPEC_CACHE.clear()
+        _FAST_VAE_REJECT_CACHE.clear()
+        _FAST_VAE_SPEC_CACHE_STATE.cur_bytes = 0
+
+
+def _release_fast_vae_spec_cache(ctx):
+    if ctx is not None:
+        if getattr(ctx, "device_id", None) is not None:
+            return 0
+        if bool(getattr(ctx, "preserve_small_cpu_caches", False)):
+            return 0
+    clear_fast_vae_spec_cache()
+    return 0
+
+
+qfe._qf_cache_reg.CACHE_REGISTRY.register_cache(  # noqa: SLF001
+    "qf_fast_vae.spec_cache",
+    offload_vram=None,
+    release_all=_release_fast_vae_spec_cache,
+    holds_gpu_resources=False,
+    symbols=("_FAST_VAE_SPEC_CACHE", "_FAST_VAE_REJECT_CACHE"),
+)
 
 # Cross-stage VRAM policy constants (registered in tests/no_hardcoded_values_test.py::ALLOWED).
 _FAST_VAE_DECODE_2D_CHANNELS = 512
@@ -74,6 +127,7 @@ _FAST_VAE_DECODE_3D_CHANNELS = 128
 _FAST_VAE_ENCODE_2D_CHANNELS = 384
 _FAST_VAE_ENCODE_3D_CHANNELS = 96
 _FAST_VAE_3D_WINDOW_CHUNKS = 4
+_FAST_VAE_VIDEO_DECODE_TILE_BATCH_MULT = 1.5
 
 
 def _fast_vae_working_set_bytes(shape, dt_size, *, spatial_ratio, temporal_ratio, is_encode, family=None):
@@ -126,10 +180,26 @@ def _fast_vae_working_set_bytes(shape, dt_size, *, spatial_ratio, temporal_ratio
     return b * h_px * w_px * int(dt_size) * _FAST_VAE_DECODE_2D_CHANNELS
 
 
-def _fast_vae_stage_vram_bytes(vae_weights_bytes, act_work_bytes, floor_bytes, device, *, vram_budget_bytes=0):
-    """Compute Fast VAE cross-stage VRAM demand: weights + untiled working set + reserve, capped at 85%."""
+def _is_multiframe_latent_shape(shape):
+    """Return True for unknown shape or 5-D multi-frame video latents [B, C, T>1, H, W]."""
+    return shape is None or (len(shape) == 5 and int(shape[2]) > 1)
+
+
+def _fast_vae_stage_vram_bytes(
+    vae_weights_bytes,
+    act_work_bytes,
+    floor_bytes,
+    device,
+    *,
+    vram_budget_bytes=0,
+    is_video_decode=False,
+):
+    """Compute Fast VAE cross-stage VRAM demand: weights + untiled/balanced working set + reserve, capped at 95%."""
     weights = max(0, int(vae_weights_bytes or 0))
-    work = max(int(act_work_bytes or 0), int(floor_bytes or 0))
+    act = int(act_work_bytes or 0)
+    if is_video_decode and act > 0:
+        act = int(act * _FAST_VAE_VIDEO_DECODE_TILE_BATCH_MULT)
+    work = max(act, int(floor_bytes or 0))
     total_vram = qfe.cuda_total_vram_bytes(device)
     headroom = int(
         qfe.stage_vram_safety_margin_bytes(
@@ -634,469 +704,601 @@ def _read_ltx25_stats_and_meta(fh, data_start, tensors, metadata, *, prefix=""):
     return stats, cfg_obj
 
 
+def _fast_vae_spec_cache_key(path_s):
+    try:
+        st = os.stat(path_s)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or int(st.st_ino) == 0:
+        return None
+    try:
+        canon = os.path.normcase(os.path.realpath(path_s))
+    except OSError:
+        canon = os.path.normcase(os.path.abspath(path_s))
+    return (canon, (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns)))
+
+
+def _get_cached_fast_vae_spec(ckey, *, path_s, raise_on_unsupported):
+    with _FAST_VAE_SPEC_CACHE_LOCK:
+        entry = _FAST_VAE_SPEC_CACHE.get(ckey)
+        if entry is not None:
+            _FAST_VAE_SPEC_CACHE.move_to_end(ckey)
+        else:
+            entry = _FAST_VAE_REJECT_CACHE.get(ckey)
+            if entry is None:
+                return None
+            _FAST_VAE_REJECT_CACHE.move_to_end(ckey)
+        spec_tpl, rej_code, rej_detail, _est_bytes = entry
+        if rej_code is not None and raise_on_unsupported:
+            raise ValueError(f"QuantFuncFastVAE [{rej_code}]: {rej_detail}")
+        cloned = copy.deepcopy(spec_tpl)
+    return replace(cloned, path=path_s)
+
+
+def _put_cached_fast_vae_spec(ckey, spec, *, reject_code=None, reject_detail=None):
+    cloned = copy.deepcopy(spec)
+    est_bytes = qfe.estimate_python_object_bytes((cloned, reject_code, reject_detail))
+    if est_bytes <= 0 or est_bytes > _FAST_VAE_SPEC_CACHE_MAX_BYTES:
+        return
+    is_reject = reject_code is not None or getattr(cloned, "family", None) == "unsupported"
+    with _FAST_VAE_SPEC_CACHE_LOCK:
+        for tbl in (_FAST_VAE_SPEC_CACHE, _FAST_VAE_REJECT_CACHE):
+            old = tbl.pop(ckey, None)
+            if old is not None:
+                _FAST_VAE_SPEC_CACHE_STATE.cur_bytes = max(0, _FAST_VAE_SPEC_CACHE_STATE.cur_bytes - old[3])
+        target_tbl = _FAST_VAE_REJECT_CACHE if is_reject else _FAST_VAE_SPEC_CACHE
+        target_cap = _FAST_VAE_REJECT_CACHE_MAX_ENTRIES if is_reject else _FAST_VAE_SPEC_CACHE_MAX_ENTRIES
+        while target_tbl and len(target_tbl) >= target_cap:
+            _, evicted = target_tbl.popitem(last=False)
+            _FAST_VAE_SPEC_CACHE_STATE.cur_bytes = max(0, _FAST_VAE_SPEC_CACHE_STATE.cur_bytes - evicted[3])
+        while _FAST_VAE_SPEC_CACHE_STATE.cur_bytes + est_bytes > _FAST_VAE_SPEC_CACHE_MAX_BYTES:
+            if _FAST_VAE_REJECT_CACHE:
+                _, evicted = _FAST_VAE_REJECT_CACHE.popitem(last=False)
+                _FAST_VAE_SPEC_CACHE_STATE.cur_bytes = max(0, _FAST_VAE_SPEC_CACHE_STATE.cur_bytes - evicted[3])
+            elif not is_reject and _FAST_VAE_SPEC_CACHE:
+                _, evicted = _FAST_VAE_SPEC_CACHE.popitem(last=False)
+                _FAST_VAE_SPEC_CACHE_STATE.cur_bytes = max(0, _FAST_VAE_SPEC_CACHE_STATE.cur_bytes - evicted[3])
+            else:
+                break
+        if _FAST_VAE_SPEC_CACHE_STATE.cur_bytes + est_bytes <= _FAST_VAE_SPEC_CACHE_MAX_BYTES:
+            target_tbl[ckey] = (cloned, reject_code, reject_detail, est_bytes)
+            _FAST_VAE_SPEC_CACHE_STATE.cur_bytes += est_bytes
+
+
 def detect_fast_vae_checkpoint(path, *, raise_on_unsupported=False):
     """Detect and fail-closed validate any supported VAE checkpoint from its safetensors header."""
     path_s = os.fspath(path)
+    pre_key = _fast_vae_spec_cache_key(path_s)
+    if pre_key is not None:
+        cached = _get_cached_fast_vae_spec(
+            pre_key, path_s=path_s, raise_on_unsupported=bool(raise_on_unsupported)
+        )
+        if cached is not None:
+            return cached
+    spec, rej_code, rej_detail, fstat_ok = _detect_fast_vae_checkpoint_uncached(
+        path, path_s=path_s, pre_key=pre_key
+    )
+    if pre_key is not None and fstat_ok and _fast_vae_spec_cache_key(path_s) == pre_key:
+        _put_cached_fast_vae_spec(
+            pre_key, spec, reject_code=rej_code, reject_detail=rej_detail
+        )
+    if rej_code is not None and raise_on_unsupported:
+        raise ValueError(f"QuantFuncFastVAE [{rej_code}]: {rej_detail}")
+    return copy.deepcopy(spec)
+
+
+def _detect_fast_vae_checkpoint_uncached(path, *, path_s, pre_key):
     with qfh3._open_validated_safetensors_fd(path) as (fh, file_size):
+        fstat_ok = False
+        fst_pre = None
+        if pre_key is not None:
+            try:
+                fst_pre = os.fstat(fh.fileno())
+                if int(fst_pre.st_ino) != 0 and (
+                    int(fst_pre.st_dev),
+                    int(fst_pre.st_ino),
+                    int(fst_pre.st_size),
+                    int(fst_pre.st_mtime_ns),
+                ) == pre_key[1]:
+                    fstat_ok = True
+            except (AttributeError, OSError, ValueError):
+                fstat_ok = False
         tensors, metadata, data_start, _fsize = qfh3._parse_safetensors_header_from_fh(
             fh, file_size, path=path_s
         )
-        dom_dtype = _dominant_float_dtype(tensors)
-
-        def _reject(code, detail):
-            if raise_on_unsupported:
-                raise ValueError(f"QuantFuncFastVAE [{code}]: {detail}")
-            return _unsupported_spec(path_s, code, checkpoint_dtype=dom_dtype)
-
-        # 1. Explicit fail-closed rejections before family dispatch.
-        if "pre_block.attn.zero_k_bias" in tensors:
-            return _reject("VF_REJ_AUD", "Audio VAE checkpoints are not supported by QuantFuncFastVAE")
-
-        has_ltx_aud_dec = "audio_vae.decoder.conv_in.conv.weight" in tensors
-        has_ltx_voc = (
-            "vocoder.vocoder.resblocks.0.convs1.0.weight" in tensors
-            or "vocoder.resblocks.0.convs1.0.weight" in tensors
+        rej_box = [None, None]
+        spec = _classify_fast_vae_from_parsed(
+            path_s,
+            fh=fh,
+            data_start=data_start,
+            tensors=tensors,
+            metadata=metadata,
+            rej_box=rej_box,
+            pre_key=pre_key,
+            fstat_ok=fstat_ok,
         )
-        if has_ltx_aud_dec and has_ltx_voc:
-            if any(info["dtype"] in _FP8_ST_DTYPES for info in tensors.values()):
-                return _reject("VF_REJ_FP8", "FP8 VAE checkpoints are not supported by native acceleration")
-            quant = _validate_conv_quant_metadata(fh, data_start, tensors, metadata)
-            ltx_stats, cfg_obj = _read_ltx25_stats_and_meta(
-                fh, data_start, tensors, metadata, prefix="audio_vae."
-            )
-            d = _ltx25_defaults()
-            av_cfg = cfg_obj.get("audio_vae", {}) if isinstance(cfg_obj, dict) else {}
-            av_model = av_cfg.get("model", {}) if isinstance(av_cfg, dict) else {}
-            av_params = av_model.get("params", {}) if isinstance(av_model, dict) else {}
-            dd = av_params.get("ddconfig", {}) if isinstance(av_params, dict) else {}
-            voc_cfg = cfg_obj.get("vocoder", {}) if isinstance(cfg_obj, dict) else {}
-            bwe_cfg = voc_cfg.get("bwe", {}) if isinstance(voc_cfg, dict) else {}
-            has_bwe = bool(bwe_cfg) or any("bwe" in k for k in tensors)
-            z_ch = int(dd.get("z_channels", tensors["audio_vae.decoder.conv_in.conv.weight"]["shape"][1] or d.audio_z_ch))
-            in_ch = int(dd.get("in_channels", d.audio_ch))
-            out_ch = int(dd.get("out_ch", d.audio_ch))
-            mel_bins = int(dd.get("mel_bins", d.audio_mel_bins))
-            freq_bins = max(1, mel_bins // d.audio_ds)
-            sr_in = int(av_params.get("sampling_rate", d.audio_sr_in))
-            stft_cfg = av_cfg.get("preprocessing", {}).get("stft", {}) if isinstance(av_cfg, dict) else {}
-            hop_len = int(stft_cfg.get("hop_length", d.audio_hop)) if isinstance(stft_cfg, dict) else d.audio_hop
-            default_sr_out = d.audio_sr_out_bwe if has_bwe else d.audio_sr_out_base
-            sr_out = int(bwe_cfg.get("output_sampling_rate", default_sr_out)) if isinstance(bwe_cfg, dict) else default_sr_out
-            has_enc = "audio_vae.encoder.conv_in.conv.weight" in tensors or "encoder.conv_in.conv.weight" in tensors
-            return FastVaeSpec(
-                path=path_s,
-                family="ltx25_audio",
-                vae_arch="ltx25_audio",
-                key_style="ltx25_audio",
-                latent_channels=z_ch,
-                in_channels=in_ch,
-                out_channels=out_ch,
-                spatial_downscale_ratio=d.audio_ratio,
-                temporal_downscale_ratio=1,
-                latent_dim=2,
-                not_video=True,
-                truncates_unaligned_video_frames=False,
-                pad_channel_value=None,
-                has_encoder=has_enc,
-                has_bn=False,
-                has_quant_conv=False,
-                has_post_quant_conv=False,
-                patch_size=1,
-                temporal_kernel=1,
-                quant=quant,
-                checkpoint_dtype=dom_dtype,
-                ltx_stats=ltx_stats,
-                audio_info={
-                    "latent_frequency_bins": freq_bins,
-                    "input_sample_rate": sr_in,
-                    "output_sample_rate": sr_out,
-                    "mel_hop_length": hop_len,
-                    "latent_downsample_factor": d.audio_ds,
-                    "has_bwe": has_bwe,
-                    "audio_channels": out_ch,
-                },
-            )
-        if has_ltx_aud_dec or has_ltx_voc:
-            return _reject("VF_REJ_AUD", "Audio VAE checkpoints are not supported by QuantFuncFastVAE")
+        if fstat_ok and fst_pre is not None:
+            try:
+                fst_post = os.fstat(fh.fileno())
+                fstat_ok = int(fst_post.st_ino) != 0 and (
+                    int(fst_post.st_dev),
+                    int(fst_post.st_ino),
+                    int(fst_post.st_size),
+                    int(fst_post.st_mtime_ns),
+                ) == pre_key[1]
+            except (AttributeError, OSError, ValueError):
+                fstat_ok = False
+        return spec, rej_box[0], rej_box[1], fstat_ok
 
-        is_h3_candidate = (
-            any(k in tensors for k in _H3_ANCHOR_KEYS)
-            or qfh3._is_sealed_h3_video_vae_header(metadata, tensors)
+
+def _classify_fast_vae_from_parsed(
+    path_s, *, fh, data_start, tensors, metadata, rej_box, pre_key=None, fstat_ok=False
+):
+    dom_dtype = _dominant_float_dtype(tensors)
+
+    def _reject(code, detail):
+        rej_box[0] = code
+        rej_box[1] = detail
+        return _unsupported_spec(path_s, code, checkpoint_dtype=dom_dtype)
+
+    # 1. Explicit fail-closed rejections before family dispatch.
+    if "pre_block.attn.zero_k_bias" in tensors:
+        return _reject("VF_REJ_AUD", "Audio VAE checkpoints are not supported by QuantFuncFastVAE")
+
+    has_ltx_aud_dec = "audio_vae.decoder.conv_in.conv.weight" in tensors
+    has_ltx_voc = (
+        "vocoder.vocoder.resblocks.0.convs1.0.weight" in tensors
+        or "vocoder.resblocks.0.convs1.0.weight" in tensors
+    )
+    if has_ltx_aud_dec and has_ltx_voc:
+        if any(info["dtype"] in _FP8_ST_DTYPES for info in tensors.values()):
+            return _reject("VF_REJ_FP8", "FP8 VAE checkpoints are not supported by native acceleration")
+        quant = _validate_conv_quant_metadata(fh, data_start, tensors, metadata)
+        ltx_stats, cfg_obj = _read_ltx25_stats_and_meta(
+            fh, data_start, tensors, metadata, prefix="audio_vae."
+        )
+        d = _ltx25_defaults()
+        av_cfg = cfg_obj.get("audio_vae", {}) if isinstance(cfg_obj, dict) else {}
+        av_model = av_cfg.get("model", {}) if isinstance(av_cfg, dict) else {}
+        av_params = av_model.get("params", {}) if isinstance(av_model, dict) else {}
+        dd = av_params.get("ddconfig", {}) if isinstance(av_params, dict) else {}
+        voc_cfg = cfg_obj.get("vocoder", {}) if isinstance(cfg_obj, dict) else {}
+        bwe_cfg = voc_cfg.get("bwe", {}) if isinstance(voc_cfg, dict) else {}
+        has_bwe = bool(bwe_cfg) or any("bwe" in k for k in tensors)
+        z_ch = int(dd.get("z_channels", tensors["audio_vae.decoder.conv_in.conv.weight"]["shape"][1] or d.audio_z_ch))
+        in_ch = int(dd.get("in_channels", d.audio_ch))
+        out_ch = int(dd.get("out_ch", d.audio_ch))
+        mel_bins = int(dd.get("mel_bins", d.audio_mel_bins))
+        freq_bins = max(1, mel_bins // d.audio_ds)
+        sr_in = int(av_params.get("sampling_rate", d.audio_sr_in))
+        stft_cfg = av_cfg.get("preprocessing", {}).get("stft", {}) if isinstance(av_cfg, dict) else {}
+        hop_len = int(stft_cfg.get("hop_length", d.audio_hop)) if isinstance(stft_cfg, dict) else d.audio_hop
+        default_sr_out = d.audio_sr_out_bwe if has_bwe else d.audio_sr_out_base
+        sr_out = int(bwe_cfg.get("output_sampling_rate", default_sr_out)) if isinstance(bwe_cfg, dict) else default_sr_out
+        has_enc = "audio_vae.encoder.conv_in.conv.weight" in tensors or "encoder.conv_in.conv.weight" in tensors
+        return FastVaeSpec(
+            path=path_s,
+            family="ltx25_audio",
+            vae_arch="ltx25_audio",
+            key_style="ltx25_audio",
+            latent_channels=z_ch,
+            in_channels=in_ch,
+            out_channels=out_ch,
+            spatial_downscale_ratio=d.audio_ratio,
+            temporal_downscale_ratio=1,
+            latent_dim=2,
+            not_video=True,
+            truncates_unaligned_video_frames=False,
+            pad_channel_value=None,
+            has_encoder=has_enc,
+            has_bn=False,
+            has_quant_conv=False,
+            has_post_quant_conv=False,
+            patch_size=1,
+            temporal_kernel=1,
+            quant=quant,
+            checkpoint_dtype=dom_dtype,
+            ltx_stats=ltx_stats,
+            audio_info={
+                "latent_frequency_bins": freq_bins,
+                "input_sample_rate": sr_in,
+                "output_sample_rate": sr_out,
+                "mel_hop_length": hop_len,
+                "latent_downsample_factor": d.audio_ds,
+                "has_bwe": has_bwe,
+                "audio_channels": out_ch,
+            },
+        )
+    if has_ltx_aud_dec or has_ltx_voc:
+        return _reject("VF_REJ_AUD", "Audio VAE checkpoints are not supported by QuantFuncFastVAE")
+
+    is_h3_candidate = (
+        any(k in tensors for k in _H3_ANCHOR_KEYS)
+        or qfh3._is_sealed_h3_video_vae_header(metadata, tensors)
+        or qfh3._has_crisp_vae_signature(metadata, tensors)
+    )
+
+    if not is_h3_candidate and any(info["dtype"] in _FP8_ST_DTYPES for info in tensors.values()):
+        return _reject(
+            "VF_REJ_FP8",
+            "FP8 VAE checkpoints are not supported by native acceleration",
         )
 
-        if not is_h3_candidate and any(info["dtype"] in _FP8_ST_DTYPES for info in tensors.values()):
-            return _reject(
-                "VF_REJ_FP8",
-                "FP8 VAE checkpoints are not supported by native acceleration",
+    is_ltx_na = "decoder.conv_in_x_t.weight" in tensors
+    is_ltx_conv = "decoder.up_blocks.0.res_blocks.0.conv1.conv.weight" in tensors
+    if is_ltx_na or is_ltx_conv:
+        quant = _validate_conv_quant_metadata(fh, data_start, tensors, metadata)
+        ltx_stats, cfg_obj = _read_ltx25_stats_and_meta(fh, data_start, tensors, metadata)
+        d = _ltx25_defaults()
+        cin = tensors.get("decoder.conv_in.weight") or tensors.get("decoder.conv_in.conv.weight")
+        z_ch = int(cin["shape"][1]) if (cin is not None and len(cin["shape"]) >= 2) else d.video_z_ch
+        has_enc = "encoder.conv_in.conv.weight" in tensors or "encoder.conv_in.weight" in tensors
+        return FastVaeSpec(
+            path=path_s,
+            family="ltx25_video_na" if is_ltx_na else "ltx25_video_conv",
+            vae_arch="ltx25_video",
+            key_style="ltx25_na" if is_ltx_na else "ltx25_conv",
+            latent_channels=z_ch,
+            in_channels=d.video_ch,
+            out_channels=d.video_ch,
+            spatial_downscale_ratio=d.video_sp_ratio,
+            temporal_downscale_ratio=d.video_tm_ratio,
+            latent_dim=3,
+            not_video=False,
+            truncates_unaligned_video_frames=False,
+            pad_channel_value=None,
+            has_encoder=has_enc,
+            has_bn=False,
+            has_quant_conv=False,
+            has_post_quant_conv=False,
+            patch_size=4,
+            temporal_kernel=3,
+            quant=quant,
+            checkpoint_dtype=dom_dtype,
+            ltx_stats=ltx_stats,
+        )
+
+    if "decoder.conv_in.conv.weight" in tensors:
+        return _reject(
+            "VF_REJ_COG",
+            "CogVideoX and legacy 3D conv VAE checkpoints are outside Universal Fast VAE scope",
+        )
+
+    if (
+        "decoder.up_blocks.2.upsamplers.0.upscale_conv.weight" in tensors
+        or any(k.endswith(".upscale_conv.weight") for k in tensors)
+    ):
+        return _reject("VF_REJ_SEEDVR2", "SeedVR2 VAE checkpoints are not supported natively")
+
+    if "decoder.mid.block_1.mix_factor" in tensors:
+        return _reject("VF_REJ_SVD", "SVD Temporal VideoDecoder checkpoints are not supported natively")
+
+    if any(k.startswith("student.dconv_encoder.") for k in tensors):
+        return _reject("VF_REJ_MAGE", "Mage-VAE checkpoints are not supported natively")
+
+    if "decoder.22.bias" in tensors or (
+        "decoder.1.weight" in tensors and "decoder.conv_in.weight" not in tensors
+    ):
+        return _reject("VF_REJ_TAE", "TAESD/TAEHV checkpoints are not supported natively")
+
+    # 2. MiniMax-H3 video/image VAE delegation (dense, INT8, unsealed 4-bit, and sealed 4-bit).
+    if is_h3_candidate:
+        try:
+            h3_spec = qfh3.detect_h3_vae_checkpoint(
+                path_s,
+                validate_scales=True,
+                _parsed_fd=(fh, data_start, tensors, metadata, pre_key, fstat_ok),
             )
-
-        is_ltx_na = "decoder.conv_in_x_t.weight" in tensors
-        is_ltx_conv = "decoder.up_blocks.0.res_blocks.0.conv1.conv.weight" in tensors
-        if is_ltx_na or is_ltx_conv:
-            quant = _validate_conv_quant_metadata(fh, data_start, tensors, metadata)
-            ltx_stats, cfg_obj = _read_ltx25_stats_and_meta(fh, data_start, tensors, metadata)
-            d = _ltx25_defaults()
-            cin = tensors.get("decoder.conv_in.weight") or tensors.get("decoder.conv_in.conv.weight")
-            z_ch = int(cin["shape"][1]) if (cin is not None and len(cin["shape"]) >= 2) else d.video_z_ch
-            has_enc = "encoder.conv_in.conv.weight" in tensors or "encoder.conv_in.weight" in tensors
-            return FastVaeSpec(
-                path=path_s,
-                family="ltx25_video_na" if is_ltx_na else "ltx25_video_conv",
-                vae_arch="ltx25_video",
-                key_style="ltx25_na" if is_ltx_na else "ltx25_conv",
-                latent_channels=z_ch,
-                in_channels=d.video_ch,
-                out_channels=d.video_ch,
-                spatial_downscale_ratio=d.video_sp_ratio,
-                temporal_downscale_ratio=d.video_tm_ratio,
-                latent_dim=3,
-                not_video=False,
-                truncates_unaligned_video_frames=False,
-                pad_channel_value=None,
-                has_encoder=has_enc,
-                has_bn=False,
-                has_quant_conv=False,
-                has_post_quant_conv=False,
-                patch_size=4,
-                temporal_kernel=3,
-                quant=quant,
-                checkpoint_dtype=dom_dtype,
-                ltx_stats=ltx_stats,
-            )
-
-        if "decoder.conv_in.conv.weight" in tensors:
-            return _reject(
-                "VF_REJ_COG",
-                "CogVideoX and legacy 3D conv VAE checkpoints are outside Universal Fast VAE scope",
-            )
-
-        if (
-            "decoder.up_blocks.2.upsamplers.0.upscale_conv.weight" in tensors
-            or any(k.endswith(".upscale_conv.weight") for k in tensors)
-        ):
-            return _reject("VF_REJ_SEEDVR2", "SeedVR2 VAE checkpoints are not supported natively")
-
-        if "decoder.mid.block_1.mix_factor" in tensors:
-            return _reject("VF_REJ_SVD", "SVD Temporal VideoDecoder checkpoints are not supported natively")
-
-        if any(k.startswith("student.dconv_encoder.") for k in tensors):
-            return _reject("VF_REJ_MAGE", "Mage-VAE checkpoints are not supported natively")
-
-        if "decoder.22.bias" in tensors or (
-            "decoder.1.weight" in tensors and "decoder.conv_in.weight" not in tensors
-        ):
-            return _reject("VF_REJ_TAE", "TAESD/TAEHV checkpoints are not supported natively")
-
-        # 2. MiniMax-H3 video/image VAE delegation (dense, INT8, unsealed 4-bit, and sealed 4-bit).
-        if is_h3_candidate:
+        except TypeError:
             h3_spec = qfh3.detect_h3_vae_checkpoint(path_s, validate_scales=True)
-            h3_arch_map = {
-                "sol": "minimax_h3_sol",
-                "vit2d": "minimax_h3_image",
-                "ph3_vit": "minimax_ph3_image",
-                "vit3d": "minimax_h3_native",
-                "sealed_h3": "auto",
-            }
-            return FastVaeSpec(
-                path=path_s,
-                family="h3",
-                vae_arch=h3_arch_map.get(h3_spec.arch, "minimax_h3_native"),
-                key_style="h3",
-                latent_channels=int(h3_spec.latent_channels),
-                in_channels=int(h3_spec.out_channels),
-                out_channels=int(h3_spec.out_channels),
-                spatial_downscale_ratio=int(h3_spec.vae_ratio),
-                temporal_downscale_ratio=int(h3_spec.vae_ratio_t),
-                latent_dim=3,
-                not_video=(int(h3_spec.vae_ratio_t) == 1),
-                truncates_unaligned_video_frames=False,
-                pad_channel_value=None,
-                has_encoder=bool(h3_spec.has_encoder),
-                has_bn=False,
-                has_quant_conv=(h3_spec.quant_conv_prefix is not None),
-                has_post_quant_conv=(h3_spec.post_quant_conv_prefix is not None),
-                patch_size=1,
-                temporal_kernel=1,
-                quant=str(h3_spec.quant),
-                checkpoint_dtype=dom_dtype,
-                h3_spec=h3_spec,
-            )
-
-        # 3. Family B: Wan Causal 3D (Wan 2.1 / Wan 2.2 TI2V / Qwen-Image Classic & Layered / Qwen-Image 2.1)
-        is_diffusers_wan = (
-            "decoder.up_blocks.0.resnets.0.norm1.gamma" in tensors
-            and "decoder.conv_in.weight" in tensors
-            and len(tensors["decoder.conv_in.weight"]["shape"]) == 5
+        h3_arch_map = {
+            "sol": "minimax_h3_sol",
+            "crisp": "minimax_h3_crisp",
+            "vit2d": "minimax_h3_image",
+            "ph3_vit": "minimax_ph3_image",
+            "vit3d": "minimax_h3_native",
+            "sealed_h3": "auto",
+        }
+        return FastVaeSpec(
+            path=path_s,
+            family="h3",
+            vae_arch=h3_arch_map.get(h3_spec.arch, "minimax_h3_native"),
+            key_style="h3",
+            latent_channels=int(h3_spec.latent_channels),
+            in_channels=int(h3_spec.out_channels),
+            out_channels=int(h3_spec.out_channels),
+            spatial_downscale_ratio=int(h3_spec.vae_ratio),
+            temporal_downscale_ratio=int(h3_spec.vae_ratio_t),
+            latent_dim=3,
+            not_video=(int(h3_spec.vae_ratio_t) == 1),
+            truncates_unaligned_video_frames=False,
+            pad_channel_value=None,
+            has_encoder=bool(h3_spec.has_encoder),
+            has_bn=False,
+            has_quant_conv=(h3_spec.quant_conv_prefix is not None),
+            has_post_quant_conv=(h3_spec.post_quant_conv_prefix is not None),
+            patch_size=1,
+            temporal_kernel=1,
+            quant=str(h3_spec.quant),
+            checkpoint_dtype=dom_dtype,
+            h3_spec=h3_spec,
         )
-        is_native_wan = "decoder.middle.0.residual.0.gamma" in tensors
 
-        if is_diffusers_wan or is_native_wan:
-            quant = _validate_conv_quant_metadata(fh, data_start, tensors, metadata)
-            if is_diffusers_wan:
-                cin = tensors["decoder.conv_in.weight"]["shape"]
-                cout = tensors.get("decoder.conv_out.weight")
-                if cout is None or len(cout["shape"]) != 5:
-                    raise ValueError("QuantFuncFastVAE: Diffusers Wan checkpoint missing 5D decoder.conv_out.weight")
-                z_dim = int(cin[1])
-                out_ch = int(cout["shape"][0])
-                tk = int(cout["shape"][2])
-                has_enc = "encoder.conv_in.weight" in tensors
-                in_ch = int(tensors["encoder.conv_in.weight"]["shape"][1]) if has_enc else out_ch
-                n_sp = len({int(m.group(1)) for k in tensors for m in (_WAN_DIFFUSERS_SPATIAL_UP_RE.match(k),) if m})
-                n_tm = len({int(m.group(1)) for k in tensors for m in (_WAN_DIFFUSERS_TIME_UP_RE.match(k),) if m})
-                sp_ratio = 1 << (n_sp if n_sp > 0 else 3)
-                tm_ratio = 1 << (n_tm if n_tm > 0 else 2)
-                return FastVaeSpec(
-                    path=path_s,
-                    family="wan_causal_3d",
-                    vae_arch="wan21_causal3d",
-                    key_style="diffusers_wan",
-                    latent_channels=z_dim,
-                    in_channels=in_ch,
-                    out_channels=out_ch,
-                    spatial_downscale_ratio=sp_ratio,
-                    temporal_downscale_ratio=tm_ratio,
-                    latent_dim=3,
-                    not_video=False,
-                    truncates_unaligned_video_frames=(tm_ratio > 1),
-                    pad_channel_value=1.0 if out_ch == 4 or in_ch == 4 else None,
-                    has_encoder=has_enc,
-                    has_bn=False,
-                    has_quant_conv=("quant_conv.weight" in tensors),
-                    has_post_quant_conv=("post_quant_conv.weight" in tensors),
-                    patch_size=1,
-                    temporal_kernel=tk,
-                    quant=quant,
-                    checkpoint_dtype=dom_dtype,
-                )
+    # 3. Family B: Wan Causal 3D (Wan 2.1 / Wan 2.2 TI2V / Qwen-Image Classic & Layered / Qwen-Image 2.1)
+    is_diffusers_wan = (
+        "decoder.up_blocks.0.resnets.0.norm1.gamma" in tensors
+        and "decoder.conv_in.weight" in tensors
+        and len(tensors["decoder.conv_in.weight"]["shape"]) == 5
+    )
+    is_native_wan = "decoder.middle.0.residual.0.gamma" in tensors
 
-            conv1 = tensors.get("decoder.conv1.weight")
-            head2 = tensors.get("decoder.head.2.weight")
-            if conv1 is None or head2 is None or len(conv1["shape"]) != 5 or len(head2["shape"]) != 5:
-                raise ValueError("QuantFuncFastVAE: Wan checkpoint missing 5D decoder.conv1.weight / decoder.head.2.weight")
-            z_dim = int(conv1["shape"][1])
-            head_out_ch = int(head2["shape"][0])
-            tk = int(head2["shape"][2])
-            has_enc = "encoder.conv1.weight" in tensors
-            is_nested = "decoder.upsamples.0.upsamples.0.residual.2.weight" in tensors
-
-            if is_nested and tk == 1:
-                # Qwen-Image 2.1: 5-stage Wan 2.2 layout, temporal_kernel=1, patch_size=1, 4ch RGBA
-                stages = {int(m.group(1)) for k in tensors for m in (_WAN_NESTED_STAGE_RE.match(k),) if m}
-                sp_ups = {
-                    (int(m.group(1)), int(m.group(2)))
-                    for k in tensors
-                    for m in (_WAN_NESTED_SPATIAL_UP_RE.match(k),)
-                    if m
-                }
-                n_sp = len(sp_ups) if sp_ups else max(1, len(stages) - 1)
-                sp_ratio = 1 << n_sp
-                in_ch = int(tensors["encoder.conv1.weight"]["shape"][1]) if has_enc else head_out_ch
-                return FastVaeSpec(
-                    path=path_s,
-                    family="wan_causal_3d",
-                    vae_arch="qwen_image21_causal3d",
-                    key_style="wan22",
-                    latent_channels=z_dim,
-                    in_channels=in_ch,
-                    out_channels=head_out_ch,
-                    spatial_downscale_ratio=sp_ratio,
-                    temporal_downscale_ratio=1,
-                    latent_dim=2,
-                    not_video=True,
-                    truncates_unaligned_video_frames=False,
-                    pad_channel_value=1.0,
-                    has_encoder=has_enc,
-                    has_bn=False,
-                    has_quant_conv=("conv1.weight" in tensors),
-                    has_post_quant_conv=("conv2.weight" in tensors),
-                    patch_size=1,
-                    temporal_kernel=1,
-                    quant=quant,
-                    checkpoint_dtype=dom_dtype,
-                )
-
-            if is_nested:
-                # Wan 2.2 TI2V 5B (48ch, patch_size=2, 4x16x16)
-                patch_size = 2 if (head_out_ch > 4 and head_out_ch % 4 == 0) else 1
-                out_ch = head_out_ch // (patch_size * patch_size)
-                enc_in_raw = int(tensors["encoder.conv1.weight"]["shape"][1]) if has_enc else head_out_ch
-                in_ch = enc_in_raw // (patch_size * patch_size) if (patch_size > 1 and enc_in_raw % (patch_size * patch_size) == 0) else out_ch
-                sp_ups = {
-                    (int(m.group(1)), int(m.group(2)))
-                    for k in tensors
-                    for m in (_WAN_NESTED_SPATIAL_UP_RE.match(k),)
-                    if m
-                }
-                tm_ups = {
-                    (int(m.group(1)), int(m.group(2)))
-                    for k in tensors
-                    for m in (_WAN_NESTED_TIME_UP_RE.match(k),)
-                    if m
-                }
-                n_sp = len(sp_ups) if sp_ups else 3
-                n_tm = len(tm_ups) if tm_ups else 2
-                sp_ratio = (1 << n_sp) * patch_size
-                tm_ratio = 1 << n_tm
-                return FastVaeSpec(
-                    path=path_s,
-                    family="wan_causal_3d",
-                    vae_arch="wan22_ti2v_causal3d",
-                    key_style="wan22",
-                    latent_channels=z_dim,
-                    in_channels=in_ch,
-                    out_channels=out_ch,
-                    spatial_downscale_ratio=sp_ratio,
-                    temporal_downscale_ratio=tm_ratio,
-                    latent_dim=3,
-                    not_video=False,
-                    truncates_unaligned_video_frames=(tm_ratio > 1),
-                    pad_channel_value=1.0 if out_ch == 4 or in_ch == 4 else None,
-                    has_encoder=has_enc,
-                    has_bn=False,
-                    has_quant_conv=("conv1.weight" in tensors),
-                    has_post_quant_conv=("conv2.weight" in tensors),
-                    patch_size=patch_size,
-                    temporal_kernel=tk,
-                    quant=quant,
-                    checkpoint_dtype=dom_dtype,
-                )
-
-            # Wan 2.1 flat layout (16ch 3D RGB/RGBA)
-            n_sp = len({int(m.group(1)) for k in tensors for m in (_WAN_FLAT_SPATIAL_UP_RE.match(k),) if m})
-            n_tm = len({int(m.group(1)) for k in tensors for m in (_WAN_FLAT_TIME_UP_RE.match(k),) if m})
+    if is_diffusers_wan or is_native_wan:
+        quant = _validate_conv_quant_metadata(fh, data_start, tensors, metadata)
+        if is_diffusers_wan:
+            cin = tensors["decoder.conv_in.weight"]["shape"]
+            cout = tensors.get("decoder.conv_out.weight")
+            if cout is None or len(cout["shape"]) != 5:
+                raise ValueError("QuantFuncFastVAE: Diffusers Wan checkpoint missing 5D decoder.conv_out.weight")
+            z_dim = int(cin[1])
+            out_ch = int(cout["shape"][0])
+            tk = int(cout["shape"][2])
+            has_enc = "encoder.conv_in.weight" in tensors
+            in_ch = int(tensors["encoder.conv_in.weight"]["shape"][1]) if has_enc else out_ch
+            n_sp = len({int(m.group(1)) for k in tensors for m in (_WAN_DIFFUSERS_SPATIAL_UP_RE.match(k),) if m})
+            n_tm = len({int(m.group(1)) for k in tensors for m in (_WAN_DIFFUSERS_TIME_UP_RE.match(k),) if m})
             sp_ratio = 1 << (n_sp if n_sp > 0 else 3)
             tm_ratio = 1 << (n_tm if n_tm > 0 else 2)
-            in_ch = int(tensors["encoder.conv1.weight"]["shape"][1]) if has_enc else head_out_ch
             return FastVaeSpec(
                 path=path_s,
                 family="wan_causal_3d",
                 vae_arch="wan21_causal3d",
-                key_style="wan21",
+                key_style="diffusers_wan",
                 latent_channels=z_dim,
                 in_channels=in_ch,
-                out_channels=head_out_ch,
+                out_channels=out_ch,
                 spatial_downscale_ratio=sp_ratio,
                 temporal_downscale_ratio=tm_ratio,
                 latent_dim=3,
                 not_video=False,
                 truncates_unaligned_video_frames=(tm_ratio > 1),
-                pad_channel_value=1.0 if head_out_ch == 4 or in_ch == 4 else None,
+                pad_channel_value=1.0 if out_ch == 4 or in_ch == 4 else None,
                 has_encoder=has_enc,
                 has_bn=False,
-                has_quant_conv=("conv1.weight" in tensors),
-                has_post_quant_conv=("conv2.weight" in tensors),
+                has_quant_conv=("quant_conv.weight" in tensors),
+                has_post_quant_conv=("post_quant_conv.weight" in tensors),
                 patch_size=1,
                 temporal_kernel=tk,
                 quant=quant,
                 checkpoint_dtype=dom_dtype,
             )
 
-        # 4. Family A: AutoencoderKL2D (FLUX.2 32ch+BN, FLUX.1/Z-Image 16ch, SDXL/SD3 4ch/16ch)
-        if "decoder.conv_in.weight" in tensors:
-            cin_info = tensors["decoder.conv_in.weight"]
-            cin_shape = cin_info["shape"]
-            if len(cin_shape) == 5 and int(cin_shape[1]) in (32, 64):
-                return _reject(
-                    "VF_REJ_HUNYUAN",
-                    "5D HunyuanVideo VAE checkpoints are not supported by AutoencoderKL2D",
-                )
-            if len(cin_shape) == 4 and int(cin_shape[1]) == 64:
-                return _reject(
-                    "VF_REJ_HUNYUAN",
-                    "64ch 32x HunyuanVideo VAE checkpoints are not supported by AutoencoderKL2D",
-                )
-            if len(cin_shape) != 4:
-                return _reject(
-                    "VF_REJ_UNSUPPORTED",
-                    f"Unsupported decoder.conv_in.weight rank {len(cin_shape)}",
-                )
+        conv1 = tensors.get("decoder.conv1.weight")
+        head2 = tensors.get("decoder.head.2.weight")
+        if conv1 is None or head2 is None or len(conv1["shape"]) != 5 or len(head2["shape"]) != 5:
+            raise ValueError("QuantFuncFastVAE: Wan checkpoint missing 5D decoder.conv1.weight / decoder.head.2.weight")
+        z_dim = int(conv1["shape"][1])
+        head_out_ch = int(head2["shape"][0])
+        tk = int(head2["shape"][2])
+        has_enc = "encoder.conv1.weight" in tensors
+        is_nested = "decoder.upsamples.0.upsamples.0.residual.2.weight" in tensors
 
-            is_diffusers = (
-                "decoder.up_blocks.0.resnets.0.conv1.weight" in tensors
-                or "decoder.up_blocks.0.resnets.0.norm1.weight" in tensors
-            )
-            is_comfy = "decoder.up.0.block.0.conv1.weight" in tensors
-            if is_diffusers == is_comfy:
-                return _reject(
-                    "VF_REJ_UNSUPPORTED",
-                    "2D VAE checkpoint must match either ComfyUI/BFL or Diffusers up-block layout",
-                )
-            cout_info = tensors.get("decoder.conv_out.weight")
-            if cout_info is None or len(cout_info["shape"]) != 4:
-                raise ValueError("QuantFuncFastVAE: 2D VAE checkpoint missing 4D decoder.conv_out.weight")
-
-            quant = _validate_conv_quant_metadata(fh, data_start, tensors, metadata)
-            z_ch = int(cin_shape[1])
-            out_ch = int(cout_info["shape"][0])
-            has_enc = "encoder.conv_in.weight" in tensors
-            in_ch = int(tensors["encoder.conv_in.weight"]["shape"][1]) if has_enc else out_ch
-            has_bn = "bn.running_mean" in tensors or "bn.running_var" in tensors
-            if has_bn:
-                if "bn.running_mean" not in tensors or "bn.running_var" not in tensors:
-                    raise ValueError("QuantFuncFastVAE: incomplete FLUX.2 batch-norm statistics")
-                bm_info = tensors["bn.running_mean"]
-                bv_info = tensors["bn.running_var"]
-                if bm_info["dtype"] not in _DENSE_ST_DTYPES or bv_info["dtype"] not in _DENSE_ST_DTYPES:
-                    raise ValueError("QuantFuncFastVAE: bn.running_mean/var must have floating dtype")
-                if tuple(bm_info["shape"]) != (4 * z_ch,) or tuple(bv_info["shape"]) != (4 * z_ch,):
-                    raise ValueError(
-                        f"QuantFuncFastVAE: bn.running_mean/var shape {bm_info['shape']}/{bv_info['shape']} "
-                        f"!= expected {(4 * z_ch,)}"
-                    )
-
-            if is_diffusers:
-                ups = {int(m.group(1)) for k in tensors for m in (_DIFFUSERS_UPSAMPLER_RE.match(k),) if m}
-                lvls = {int(m.group(1)) for k in tensors for m in (_DIFFUSERS_UP_BLOCK_RE.match(k),) if m}
-            else:
-                ups = {int(m.group(1)) for k in tensors for m in (_COMFY_UPSAMPLER_RE.match(k),) if m}
-                lvls = {int(m.group(1)) for k in tensors for m in (_COMFY_UP_BLOCK_RE.match(k),) if m}
-            n_up = len(ups) if ups else max(1, len(lvls) - 1)
-            base_ratio = 1 << n_up
-
-            has_qc = "quant_conv.weight" in tensors or "encoder.quant_conv.weight" in tensors
-            has_pqc = "post_quant_conv.weight" in tensors or "decoder.post_quant_conv.weight" in tensors
-            if has_bn:
-                vae_arch = "flux2_kl2d"
-                patch_size = 2
-                latent_ch = 4 * z_ch
-                sp_ratio = base_ratio * 2
-            elif z_ch == 16 and not has_pqc:
-                vae_arch = "flux1_kl2d"
-                patch_size = 1
-                latent_ch = z_ch
-                sp_ratio = base_ratio
-            else:
-                vae_arch = "sdxl_kl2d"
-                patch_size = 1
-                latent_ch = z_ch
-                sp_ratio = base_ratio
-
+        if is_nested and tk == 1:
+            # Qwen-Image 2.1: 5-stage Wan 2.2 layout, temporal_kernel=1, patch_size=1, 4ch RGBA
+            stages = {int(m.group(1)) for k in tensors for m in (_WAN_NESTED_STAGE_RE.match(k),) if m}
+            sp_ups = {
+                (int(m.group(1)), int(m.group(2)))
+                for k in tensors
+                for m in (_WAN_NESTED_SPATIAL_UP_RE.match(k),)
+                if m
+            }
+            n_sp = len(sp_ups) if sp_ups else max(1, len(stages) - 1)
+            sp_ratio = 1 << n_sp
+            in_ch = int(tensors["encoder.conv1.weight"]["shape"][1]) if has_enc else head_out_ch
             return FastVaeSpec(
                 path=path_s,
-                family="autoencoder_kl_2d",
-                vae_arch=vae_arch,
-                key_style="diffusers" if is_diffusers else "comfy",
-                latent_channels=latent_ch,
+                family="wan_causal_3d",
+                vae_arch="qwen_image21_causal3d",
+                key_style="wan22",
+                latent_channels=z_dim,
                 in_channels=in_ch,
-                out_channels=out_ch,
+                out_channels=head_out_ch,
                 spatial_downscale_ratio=sp_ratio,
                 temporal_downscale_ratio=1,
                 latent_dim=2,
                 not_video=True,
                 truncates_unaligned_video_frames=False,
-                pad_channel_value=1.0 if out_ch == 4 or in_ch == 4 else None,
+                pad_channel_value=1.0,
                 has_encoder=has_enc,
-                has_bn=has_bn,
-                has_quant_conv=has_qc,
-                has_post_quant_conv=has_pqc,
-                patch_size=patch_size,
+                has_bn=False,
+                has_quant_conv=("conv1.weight" in tensors),
+                has_post_quant_conv=("conv2.weight" in tensors),
+                patch_size=1,
                 temporal_kernel=1,
                 quant=quant,
                 checkpoint_dtype=dom_dtype,
             )
 
-        return _reject("VF_REJ_UNSUPPORTED", "Unrecognized VAE checkpoint layout")
+        if is_nested:
+            # Wan 2.2 TI2V 5B (48ch, patch_size=2, 4x16x16)
+            patch_size = 2 if (head_out_ch > 4 and head_out_ch % 4 == 0) else 1
+            out_ch = head_out_ch // (patch_size * patch_size)
+            enc_in_raw = int(tensors["encoder.conv1.weight"]["shape"][1]) if has_enc else head_out_ch
+            in_ch = enc_in_raw // (patch_size * patch_size) if (patch_size > 1 and enc_in_raw % (patch_size * patch_size) == 0) else out_ch
+            sp_ups = {
+                (int(m.group(1)), int(m.group(2)))
+                for k in tensors
+                for m in (_WAN_NESTED_SPATIAL_UP_RE.match(k),)
+                if m
+            }
+            tm_ups = {
+                (int(m.group(1)), int(m.group(2)))
+                for k in tensors
+                for m in (_WAN_NESTED_TIME_UP_RE.match(k),)
+                if m
+            }
+            n_sp = len(sp_ups) if sp_ups else 3
+            n_tm = len(tm_ups) if tm_ups else 2
+            sp_ratio = (1 << n_sp) * patch_size
+            tm_ratio = 1 << n_tm
+            return FastVaeSpec(
+                path=path_s,
+                family="wan_causal_3d",
+                vae_arch="wan22_ti2v_causal3d",
+                key_style="wan22",
+                latent_channels=z_dim,
+                in_channels=in_ch,
+                out_channels=out_ch,
+                spatial_downscale_ratio=sp_ratio,
+                temporal_downscale_ratio=tm_ratio,
+                latent_dim=3,
+                not_video=False,
+                truncates_unaligned_video_frames=(tm_ratio > 1),
+                pad_channel_value=1.0 if out_ch == 4 or in_ch == 4 else None,
+                has_encoder=has_enc,
+                has_bn=False,
+                has_quant_conv=("conv1.weight" in tensors),
+                has_post_quant_conv=("conv2.weight" in tensors),
+                patch_size=patch_size,
+                temporal_kernel=tk,
+                quant=quant,
+                checkpoint_dtype=dom_dtype,
+            )
+
+        # Wan 2.1 flat layout (16ch 3D RGB/RGBA)
+        n_sp = len({int(m.group(1)) for k in tensors for m in (_WAN_FLAT_SPATIAL_UP_RE.match(k),) if m})
+        n_tm = len({int(m.group(1)) for k in tensors for m in (_WAN_FLAT_TIME_UP_RE.match(k),) if m})
+        sp_ratio = 1 << (n_sp if n_sp > 0 else 3)
+        tm_ratio = 1 << (n_tm if n_tm > 0 else 2)
+        in_ch = int(tensors["encoder.conv1.weight"]["shape"][1]) if has_enc else head_out_ch
+        return FastVaeSpec(
+            path=path_s,
+            family="wan_causal_3d",
+            vae_arch="wan21_causal3d",
+            key_style="wan21",
+            latent_channels=z_dim,
+            in_channels=in_ch,
+            out_channels=head_out_ch,
+            spatial_downscale_ratio=sp_ratio,
+            temporal_downscale_ratio=tm_ratio,
+            latent_dim=3,
+            not_video=False,
+            truncates_unaligned_video_frames=(tm_ratio > 1),
+            pad_channel_value=1.0 if head_out_ch == 4 or in_ch == 4 else None,
+            has_encoder=has_enc,
+            has_bn=False,
+            has_quant_conv=("conv1.weight" in tensors),
+            has_post_quant_conv=("conv2.weight" in tensors),
+            patch_size=1,
+            temporal_kernel=tk,
+            quant=quant,
+            checkpoint_dtype=dom_dtype,
+        )
+
+    # 4. Family A: AutoencoderKL2D (FLUX.2 32ch+BN, FLUX.1/Z-Image 16ch, SDXL/SD3 4ch/16ch)
+    if "decoder.conv_in.weight" in tensors:
+        cin_info = tensors["decoder.conv_in.weight"]
+        cin_shape = cin_info["shape"]
+        if len(cin_shape) == 5 and int(cin_shape[1]) in (32, 64):
+            return _reject(
+                "VF_REJ_HUNYUAN",
+                "5D HunyuanVideo VAE checkpoints are not supported by AutoencoderKL2D",
+            )
+        if len(cin_shape) == 4 and int(cin_shape[1]) == 64:
+            return _reject(
+                "VF_REJ_HUNYUAN",
+                "64ch 32x HunyuanVideo VAE checkpoints are not supported by AutoencoderKL2D",
+            )
+        if len(cin_shape) != 4:
+            return _reject(
+                "VF_REJ_UNSUPPORTED",
+                f"Unsupported decoder.conv_in.weight rank {len(cin_shape)}",
+            )
+
+        is_diffusers = (
+            "decoder.up_blocks.0.resnets.0.conv1.weight" in tensors
+            or "decoder.up_blocks.0.resnets.0.norm1.weight" in tensors
+        )
+        is_comfy = "decoder.up.0.block.0.conv1.weight" in tensors
+        if is_diffusers == is_comfy:
+            return _reject(
+                "VF_REJ_UNSUPPORTED",
+                "2D VAE checkpoint must match either ComfyUI/BFL or Diffusers up-block layout",
+            )
+        cout_info = tensors.get("decoder.conv_out.weight")
+        if cout_info is None or len(cout_info["shape"]) != 4:
+            raise ValueError("QuantFuncFastVAE: 2D VAE checkpoint missing 4D decoder.conv_out.weight")
+
+        quant = _validate_conv_quant_metadata(fh, data_start, tensors, metadata)
+        z_ch = int(cin_shape[1])
+        out_ch = int(cout_info["shape"][0])
+        has_enc = "encoder.conv_in.weight" in tensors
+        in_ch = int(tensors["encoder.conv_in.weight"]["shape"][1]) if has_enc else out_ch
+        has_bn = "bn.running_mean" in tensors or "bn.running_var" in tensors
+        if has_bn:
+            if "bn.running_mean" not in tensors or "bn.running_var" not in tensors:
+                raise ValueError("QuantFuncFastVAE: incomplete FLUX.2 batch-norm statistics")
+            bm_info = tensors["bn.running_mean"]
+            bv_info = tensors["bn.running_var"]
+            if bm_info["dtype"] not in _DENSE_ST_DTYPES or bv_info["dtype"] not in _DENSE_ST_DTYPES:
+                raise ValueError("QuantFuncFastVAE: bn.running_mean/var must have floating dtype")
+            if tuple(bm_info["shape"]) != (4 * z_ch,) or tuple(bv_info["shape"]) != (4 * z_ch,):
+                raise ValueError(
+                    f"QuantFuncFastVAE: bn.running_mean/var shape {bm_info['shape']}/{bv_info['shape']} "
+                    f"!= expected {(4 * z_ch,)}"
+                )
+
+        if is_diffusers:
+            ups = {int(m.group(1)) for k in tensors for m in (_DIFFUSERS_UPSAMPLER_RE.match(k),) if m}
+            lvls = {int(m.group(1)) for k in tensors for m in (_DIFFUSERS_UP_BLOCK_RE.match(k),) if m}
+        else:
+            ups = {int(m.group(1)) for k in tensors for m in (_COMFY_UPSAMPLER_RE.match(k),) if m}
+            lvls = {int(m.group(1)) for k in tensors for m in (_COMFY_UP_BLOCK_RE.match(k),) if m}
+        n_up = len(ups) if ups else max(1, len(lvls) - 1)
+        base_ratio = 1 << n_up
+
+        has_qc = "quant_conv.weight" in tensors or "encoder.quant_conv.weight" in tensors
+        has_pqc = "post_quant_conv.weight" in tensors or "decoder.post_quant_conv.weight" in tensors
+        if has_bn:
+            vae_arch = "flux2_kl2d"
+            patch_size = 2
+            latent_ch = 4 * z_ch
+            sp_ratio = base_ratio * 2
+        elif z_ch == 16 and not has_pqc:
+            vae_arch = "flux1_kl2d"
+            patch_size = 1
+            latent_ch = z_ch
+            sp_ratio = base_ratio
+        else:
+            vae_arch = "sdxl_kl2d"
+            patch_size = 1
+            latent_ch = z_ch
+            sp_ratio = base_ratio
+
+        return FastVaeSpec(
+            path=path_s,
+            family="autoencoder_kl_2d",
+            vae_arch=vae_arch,
+            key_style="diffusers" if is_diffusers else "comfy",
+            latent_channels=latent_ch,
+            in_channels=in_ch,
+            out_channels=out_ch,
+            spatial_downscale_ratio=sp_ratio,
+            temporal_downscale_ratio=1,
+            latent_dim=2,
+            not_video=True,
+            truncates_unaligned_video_frames=False,
+            pad_channel_value=1.0 if out_ch == 4 or in_ch == 4 else None,
+            has_encoder=has_enc,
+            has_bn=has_bn,
+            has_quant_conv=has_qc,
+            has_post_quant_conv=has_pqc,
+            patch_size=patch_size,
+            temporal_kernel=1,
+            quant=quant,
+            checkpoint_dtype=dom_dtype,
+        )
+
+    return _reject("VF_REJ_UNSUPPORTED", "Unrecognized VAE checkpoint layout")
 
 
 # -- Diffusers AutoencoderKLWan -> Wan 2.1 fallback key remapper --------------
@@ -1492,7 +1694,10 @@ class _QuantFuncFastVaeModel(nn.Module):
 
     def memory_required(self, input_shape=None, cond_shapes=None, **_kw):
         if self._qf is not None and callable(getattr(self._qf, "cold_vram_need_bytes", None)):
-            cold = self._qf.cold_vram_need_bytes()
+            try:
+                cold = self._qf.cold_vram_need_bytes(allow_network_estimate=False)
+            except TypeError:
+                cold = self._qf.cold_vram_need_bytes()
             if cold is not None and getattr(cold, "bytes", None) is not None:
                 return int(getattr(cold, "working_set_floor_bytes", 0) or 0)
         return int(getattr(self, "_qf_cold_fallback_bytes", 0) or 0)
@@ -1554,6 +1759,14 @@ class _QuantFuncFastVaeModel(nn.Module):
             return torch.device("cuda", did)
         return None
 
+    def _is_video_decode_op(self, shape, *, is_encode=False) -> bool:
+        return (
+            not is_encode
+            and self.family != "ltx25_audio"
+            and int(getattr(self, "temporal_downscale_ratio", 1) or 1) > 1
+            and _is_multiframe_latent_shape(shape)
+        )
+
     def _stage_vram_needed_bytes(self, shape, cuda_dev, *, is_encode=False, dtype=None):
         eff_dt = self.compute_dtype if dtype is None else dtype
         dt_size = 4 if eff_dt == torch.float32 else 2
@@ -1591,14 +1804,20 @@ class _QuantFuncFastVaeModel(nn.Module):
             cold_fn = getattr(self._qf, "cold_vram_need_bytes", None)
             if callable(cold_fn):
                 try:
-                    cold = cold_fn()
+                    try:
+                        cold = cold_fn(allow_network_estimate=False)
+                    except TypeError:
+                        cold = cold_fn()
                     cold_b = int(getattr(cold, "bytes", 0) or 0) if cold is not None else 0
                 except Exception:  # noqa: BLE001
                     cold_b = 0
             weights = max(cap, res, cold_b, int(getattr(self, "_qf_cold_fallback_bytes", 0) or 0))
         floor = int(self.memory_required(shape) or 0)
         budget = int(getattr(self._qf, "vram_budget_bytes", 0) or 0) if self._qf is not None else 0
-        return _fast_vae_stage_vram_bytes(weights, act_work, floor, cuda_dev, vram_budget_bytes=budget)
+        is_vid_dec = self._is_video_decode_op(shape, is_encode=is_encode)
+        return _fast_vae_stage_vram_bytes(
+            weights, act_work, floor, cuda_dev, vram_budget_bytes=budget, is_video_decode=is_vid_dec
+        )
 
     def _reclaim_vram_for_op(
         self, shape, tensor_device=None, *, is_encode=False, dtype=None, parallel_rank_pin=None
@@ -1609,7 +1828,17 @@ class _QuantFuncFastVaeModel(nn.Module):
         needed = self._stage_vram_needed_bytes(shape, cuda_dev, is_encode=is_encode, dtype=dtype)
         if needed <= 0:
             return 0
-        return qfe.reclaim_comfy_vram_for_stage(needed, cuda_dev, keep_patchers=self._stage_keep_objects())
+        keep_objs = self._stage_keep_objects()
+        residual = qfe.compute_stage_residual_vram_needed(needed, keep_objs, cuda_dev)
+        if residual <= 0:
+            return 0
+        is_vid_dec = self._is_video_decode_op(shape, is_encode=is_encode)
+        return qfe.reclaim_comfy_vram_for_stage(
+            residual,
+            cuda_dev,
+            keep_patchers=keep_objs,
+            allow_surgical_partial=(not is_vid_dec),
+        )
 
     def _ensure_native_or_fallback(self):
         if not self._qf_is_native_vae or self._qf is None:
@@ -1639,7 +1868,7 @@ class _QuantFuncFastVaeModel(nn.Module):
     def _cleanup_native_on_error(self, exc):
         try:
             if self._qf is not None and callable(getattr(self._qf, "unload_vram", None)):
-                req = qfe.QF_UINT64_MAX if qfe.is_oom_exception(exc) else 0
+                req = qfe.QF_UINT64_MAX if (_is_hard_release_all_active() or qfe.is_oom_exception(exc)) else 0
                 if req > 0 and callable(getattr(qfe, "offload_handle_vram_with_oom_fallback", None)):
                     qfe.offload_handle_vram_with_oom_fallback(self._qf, req, allow_retire=True)
                 else:
@@ -1955,7 +2184,7 @@ class _QuantFuncFastVaeModel(nn.Module):
             latent_dtype=int(in_qf_dt),
             out_dtype=int(out_qf_dt),
             out_layout=int(spec_c.layout_bthwc if layout_bthwc else spec_c.layout_bcthw),
-            color_space=int(spec_c.color_rgb_01),
+            color_space=int(spec_c.color_rgb_u8 if write_buf.dtype == torch.uint8 else spec_c.color_rgb_01),
             temporal_mode=int(spec_c.temporal_auto),
             flags=int(flags),
             t_global_offset=0,
@@ -1977,7 +2206,11 @@ class _QuantFuncFastVaeModel(nn.Module):
             raise
         if not direct_write:
             src_out = (write_buf.squeeze(1) if layout_bthwc else write_buf.squeeze(2)) if is_4d else write_buf
-            output_buffer.copy_(src_out.to(device=output_buffer.device, dtype=output_buffer.dtype))
+            if output_buffer.dtype == torch.uint8 and src_out.is_floating_point():
+                src_out = (src_out.float().clamp(0.0, 1.0) * 255.0).round().to(device=output_buffer.device, dtype=torch.uint8)
+            else:
+                src_out = src_out.to(device=output_buffer.device, dtype=output_buffer.dtype)
+            output_buffer.copy_(src_out)
         return output_buffer
 
     def decode(self, z, output_buffer=None, *, parallel_rank_pin=None, timestep=None):

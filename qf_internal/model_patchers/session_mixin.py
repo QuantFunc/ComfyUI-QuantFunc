@@ -390,6 +390,20 @@ class QFSessionModelMixin:
                     k1 = int(self._ctx_key_assigner.key(("__qf_cfg_b1", s1, d1)))
         return c0, c1, k0, k1, b0, b1, d0, d1, s0, s1
 
+    @staticmethod
+    def _build_pending_cfg_begin_pairs(pairs_map):
+        out = []
+        for ps, pk in sorted(pairs_map.items(), key=lambda item: int(item[1])):
+            s0, s1, k0, k1 = ps
+            out.append({
+                "pair_key": int(pk),
+                "seq0": int(s0),
+                "seq1": int(s1),
+                "key_b0": int(k0),
+                "key_b1": int(k1),
+            })
+        return out
+
     def _register_cfg_parallel_pair(
         self, s0, s1, k0, k1, b0, b1, d0, d1, *, reset_existing=False, preserve_step_state=False
     ):
@@ -438,16 +452,7 @@ class QFSessionModelMixin:
         self._max_ctx_seq = max(int(getattr(self, "_max_ctx_seq", 0) or 0), req_seq)
 
         if pairs_map and supports_pairs:
-            self._pending_cfg_begin_pairs = [
-                {
-                    "pair_key": int(pk),
-                    "seq0": int(ps[0]),
-                    "seq1": int(ps[1]),
-                    "key_b0": int(ps[2]),
-                    "key_b1": int(ps[3]),
-                }
-                for ps, pk in sorted(pairs_map.items(), key=lambda item: item[1])
-            ]
+            self._pending_cfg_begin_pairs = self._build_pending_cfg_begin_pairs(pairs_map)
             self._pending_cfg_begin_pairs_map = dict(pairs_map)
         else:
             self._pending_cfg_begin_pairs = None
@@ -1468,6 +1473,29 @@ class QFSessionModelMixin:
                     )
                 if not _skip_soft_empty:
                     _soft_empty_fn(_dev)
+            # Drain any in-flight background PyTorch CUDA warmup BEFORE qf_xfm_session_begin /
+            # CUDA Graph Capture so background empty_cache() (cudaFree) never races session begin.
+            _cancel_wu = getattr(qfe, "cancel_torch_cuda_warmup", None)
+            if callable(_cancel_wu):
+                if isinstance(_dev, int) and not isinstance(_dev, bool):
+                    _wu_dev_id = _dev
+                elif _dev is not None:
+                    _wu_dev_id = getattr(_dev, "index", None)
+                else:
+                    _wu_dev_id = None
+                if _wu_dev_id is None:
+                    _wu_dev_id = getattr(self._qf, "device_id", None)
+                try:
+                    _wu_stopped = bool(_cancel_wu(device_id=_wu_dev_id, wait=True, clear_done=False))
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"QuantFunc: failed to drain background PyTorch CUDA warmup before session begin: {exc}"
+                    ) from exc
+                if not _wu_stopped:
+                    raise RuntimeError(
+                        "QuantFunc: background PyTorch CUDA warmup did not stop before session begin; "
+                        "aborting to avoid concurrent cudaFree / CUDA Graph capture race"
+                    )
             _ps_fn = getattr(_cp, "_resolve_producer_stream_ptr", None)
             bpx.producer_stream = _ps_fn(_dev) if _ps_fn is not None else 0
             sync_fn = getattr(qfe, "_sync_host_reserved_vram_env", None)
@@ -1476,29 +1504,54 @@ class QFSessionModelMixin:
             auth_code = getattr(qfe, "QF_ERR_AUTH", None)
             _begin_nc = getattr(self._qf, "_begin_native_call", None)
             _end_nc = getattr(self._qf, "_end_native_call", None)
-            if callable(_begin_nc) and callable(_end_nc):
-                _xfm_ptr = _begin_nc(missing_msg=f"qf_xfm_session_begin ({tag}): no live transformer")
-                try:
-                    st = lib.qf_xfm_session_begin(_xfm_ptr, _abi.byref(bpx), _abi.byref(session))
-                finally:
-                    _end_nc()
-            else:
-                st = lib.qf_xfm_session_begin(self._qf.xfm, _abi.byref(bpx), _abi.byref(session))
-            if allow_busy_retry and st != qfe.QF_OK and (
-                    auth_code is None or st != auth_code) and (
-                    st == qfe.QF_ERR_BUSY or "busy" in (qfe.last_err(lib) or "").lower()):
-                time.sleep(_cp._BUSY_BEGIN_RETRY_S)
-                self._qf.end_session_if_open()
+
+            def _do_session_begin():
                 if callable(_begin_nc) and callable(_end_nc):
                     _xfm_ptr = _begin_nc(missing_msg=f"qf_xfm_session_begin ({tag}): no live transformer")
                     try:
-                        st = lib.qf_xfm_session_begin(_xfm_ptr, _abi.byref(bpx), _abi.byref(session))
+                        return lib.qf_xfm_session_begin(_xfm_ptr, _abi.byref(bpx), _abi.byref(session))
                     finally:
                         _end_nc()
-                else:
-                    st = lib.qf_xfm_session_begin(self._qf.xfm, _abi.byref(bpx), _abi.byref(session))
+                return lib.qf_xfm_session_begin(self._qf.xfm, _abi.byref(bpx), _abi.byref(session))
+
+            st = _do_session_begin()
+            _cached_err = None
+            _did_key_refresh = False
+            _did_busy_retry = False
+            while st != qfe.QF_OK:
+                if (not _did_key_refresh) and st == auth_code and auth_code is not None:
+                    _cached_err = qfe.last_err(lib)
+                    if "QF_KEY_CHANGED" in str(_cached_err or ""):
+                        _did_key_refresh = True
+                        _apply_key_fn = getattr(self._qf, "_apply_runtime_api_key", None)
+                        if callable(_apply_key_fn):
+                            try:
+                                _apply_key_fn(force=True)
+                            except TypeError:
+                                _apply_key_fn()
+                        else:
+                            _sync_auth_fn = getattr(qfe, "_sync_native_auth_config", None)
+                            if callable(_sync_auth_fn):
+                                _sync_auth_fn(lib, device_id=max(0, int(getattr(self._qf, "device_id", 0) or 0)))
+                        _cached_err = None
+                        st = _do_session_begin()
+                        continue
+                    break
+                if allow_busy_retry and (not _did_busy_retry) and (auth_code is None or st != auth_code):
+                    _busy_match = st == qfe.QF_ERR_BUSY
+                    if not _busy_match:
+                        _cached_err = qfe.last_err(lib)
+                        _busy_match = "busy" in str(_cached_err or "").lower()
+                    if _busy_match:
+                        _did_busy_retry = True
+                        time.sleep(_cp._BUSY_BEGIN_RETRY_S)
+                        self._qf.end_session_if_open()
+                        _cached_err = None
+                        st = _do_session_begin()
+                        continue
+                break
             if st != qfe.QF_OK:
-                err = qfe.last_err(lib)
+                err = _cached_err if _cached_err is not None else qfe.last_err(lib)
                 if auth_code is not None and st == auth_code:
                     fmt_auth = getattr(qfe, "_format_license_auth_error", None)
                     if callable(fmt_auth):
@@ -1518,7 +1571,12 @@ class QFSessionModelMixin:
         self._qf.current_session = session
         self._qf_sess_t0 = time.monotonic()
         self._qf_pending_warm_bytes = 0
-        self._qf_evicted_since_last_session = False
+        _set_ev = getattr(qfe, "set_qf_eviction_state", None)
+        if callable(_set_ev):
+            _set_ev(self, "clean")
+        else:
+            self._qf_eviction_state = "clean"
+            self._qf_evicted_since_last_session = False
         self._sess_max_context_seq = mcd1
         self._bound_cfg_pairs = dict(pending_pairs_map) if isinstance(pending_pairs_map, dict) else {}
         self._bound_cfg_bias_digests = (
@@ -1549,12 +1607,17 @@ class QFSessionModelMixin:
                     self._qf.end_session_if_open()
         finally:
             self._qf_pending_warm_bytes = 0
-            self._qf_evicted_since_last_session = False
+            _set_ev = getattr(qfe, "set_qf_eviction_state", None)
+            if callable(_set_ev):
+                _set_ev(self, "clean")
+            else:
+                self._qf_eviction_state = "clean"
+                self._qf_evicted_since_last_session = False
             self._release_scratch_buffers()
             self._reset_run_cond_state()
             self._qf_conds_done = True
 
-    def set_step_cache(self, t):
+    def set_step_cache(self, t, diff_beta=0.0):
         if isinstance(t, bool):
             raise ValueError(f"qf_native: step_cache must be a finite number in [0.0, 1.0], got {t!r}")
         try:
@@ -1563,7 +1626,9 @@ class QFSessionModelMixin:
             raise ValueError(f"qf_native: step_cache must be a finite number in [0.0, 1.0], got {t!r}") from exc
         if not math.isfinite(v) or v < 0.0 or v > 1.0:
             raise ValueError(f"qf_native: step_cache={v!r} must be finite and in [0.0, 1.0]")
+        beta = qfe.normalize_step_cache_diff_beta(diff_beta)
         self._step_cache = v
+        self._step_cache_diff_beta = beta
 
     def set_block_cache(self, t):
         if isinstance(t, bool):
@@ -1611,7 +1676,7 @@ class QFSessionModelMixin:
         self._loader_refs_speedup = bool(on)
 
     _SESSION_DIALS = (
-        "_step_cache", "_block_cache", "_attn_backend", "_sol_tau",
+        "_step_cache", "_step_cache_diff_beta", "_block_cache", "_attn_backend", "_sol_tau",
         "_sol_options", "_video_enhance", "_cond_select_options", "_loader_refs_speedup",
         "_qf_parallel_cfg", "_qf_refine_steps", "_qf_refine_step_pct", "_qf_refine_step_anchor",
     )
@@ -1692,10 +1757,13 @@ class QFSessionModelMixin:
         active_sampler = _qf_sampler_policy.get_active_sampler()
         is_stoch = bool(active_sampler is not None and active_sampler.is_stochastic)
         te = float(getattr(self, "_step_cache", 0.0) or 0.0)
+        scb = float(getattr(self, "_step_cache_diff_beta", 0.0) or 0.0)
         tf = float(getattr(self, "_block_cache", 0.0) or 0.0)
         if not is_stoch:
             if te > 0.0:
                 o["step_cache_thresh"] = te
+                if scb > 0.0:
+                    o["step_cache_diff_beta"] = scb
             if tf > 0.0:
                 o["block_cache_thresh"] = tf
         rpin = getattr(self, "_qf_rank_pin", None)
@@ -1746,7 +1814,14 @@ class QFSessionModelMixin:
             options = qf_sol.from_loader(sol_tau=getattr(self, "_sol_tau", None))
         ns = getattr(self, "_num_steps", None)
         total_steps = ns if isinstance(ns, int) and not isinstance(ns, bool) and ns > 0 else None
-        sparse = options.native(getattr(self, "model_sampling", None), total_steps=total_steps)
+        raw_offset = getattr(self, "_qf_sparse_step_offset", 0)
+        if isinstance(raw_offset, bool) or not isinstance(raw_offset, int) or raw_offset < 0:
+            raise ValueError(f"QuantFunc: _qf_sparse_step_offset must be a non-negative int, got {raw_offset!r}")
+        sparse = options.native(
+            getattr(self, "model_sampling", None),
+            total_steps=total_steps,
+            step_offset=raw_offset,
+        )
         if sparse is not None:
             out["sparse"] = sparse
         return out
@@ -1992,7 +2067,13 @@ class QFSessionModelMixin:
                             retired = False
                         else:
                             retired = False
-                        self._qf_evicted_since_last_session = not retired
+                        _ev_st = "clean" if retired else "evicted"
+                        _set_ev = getattr(qfe, "set_qf_eviction_state", None)
+                        if callable(_set_ev):
+                            _set_ev(self, _ev_st)
+                        else:
+                            self._qf_eviction_state = _ev_st
+                            self._qf_evicted_since_last_session = not retired
                         self._qf_pending_warm_bytes = 0
                     elif callable(getattr(eng, "unload_vram", None)):
                         eng.unload_vram(0)
@@ -2024,7 +2105,13 @@ class QFSessionModelMixin:
                     retired = False
                 else:
                     retired = False
-                self._qf_evicted_since_last_session = not retired
+                _ev_st = "clean" if retired else "evicted"
+                _set_ev = getattr(qfe, "set_qf_eviction_state", None)
+                if callable(_set_ev):
+                    _set_ev(self, _ev_st)
+                else:
+                    self._qf_eviction_state = _ev_st
+                    self._qf_evicted_since_last_session = not retired
                 self._qf_pending_warm_bytes = 0
             except Exception as ul_exc:  # noqa: BLE001
                 if _log_obj is not None:
@@ -2076,6 +2163,13 @@ class QFSessionModelMixin:
             err = qfe.last_err(lib)
             auth_code = getattr(qfe, "QF_ERR_AUTH", None)
             if auth_code is not None and st == auth_code:
+                if "QF_KEY_CHANGED" in str(err or ""):
+                    _target_h = getattr(self._qf, "_real", self._qf)
+                    if _target_h is not None:
+                        try:
+                            _target_h.applied_api_key_epoch = -1
+                        except Exception:  # noqa: BLE001
+                            pass
                 fmt_auth = getattr(qfe, "_format_license_auth_error", None)
                 if callable(fmt_auth):
                     key_hint = (
@@ -2130,6 +2224,13 @@ class QFSessionModelMixin:
             err = qfe.last_err(lib)
             auth_code = getattr(qfe, "QF_ERR_AUTH", None)
             if auth_code is not None and st == auth_code:
+                if "QF_KEY_CHANGED" in str(err or ""):
+                    _target_h = getattr(self._qf, "_real", self._qf)
+                    if _target_h is not None:
+                        try:
+                            _target_h.applied_api_key_epoch = -1
+                        except Exception:  # noqa: BLE001
+                            pass
                 fmt_auth = getattr(qfe, "_format_license_auth_error", None)
                 if callable(fmt_auth):
                     key_hint = (

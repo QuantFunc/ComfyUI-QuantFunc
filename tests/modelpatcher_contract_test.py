@@ -3333,14 +3333,19 @@ class ModelPatcherContract(unittest.TestCase):
             try:
                 t2_obs["in_unload"] = p_qfe.in_unload_all_models()
                 p_t2.detach(unpatch_all=True)
+                t2_obs["destroys_during_t2"] = list(dit_t2.destroys)
+                t2_obs["unloads_during_t2"] = len(dit_t2.unloads)
             finally:
                 release.set()
                 t1.join(timeout=5.0)
             t2_obs["pending_after_t1"] = getattr(plugin._UNLOAD_ALL_TLS, "post_unload_all_sweep_pending", False)
             self.assertFalse(t2_obs["in_unload"])
             self.assertFalse(t2_obs["pending_after_t1"])
-            self.assertEqual(dit_t2.destroys, [])       # Thread 2 did NOT retire!
-            self.assertEqual(len(dit_t2.unloads), 1)    # Thread 2 used normal unload_vram!
+            self.assertEqual(t2_obs["destroys_during_t2"], [])  # Thread 2 did NOT retire!
+            self.assertEqual(t2_obs["unloads_during_t2"], 1)    # Thread 2 used normal unload_vram!
+            # After Thread 1 finishes POST /free sweep, idle detached lazy wrapper retires cleanly (0 extra D2H).
+            self.assertEqual(len(dit_t2.destroys), 1)
+            self.assertEqual(len(dit_t2.unloads), 1)
 
             # reference_audio_pending() == True & closed == False MUST refuse retire_for_full_unload under unload_all_models
             for guard_kind in ("ref_audio_pending", "session_busy"):
@@ -3387,8 +3392,8 @@ class ModelPatcherContract(unittest.TestCase):
 
             # P10-M1: setting TLS pending flag BEFORE orig_unload_all_models causes inner soft_empty to consume it early
             mut_m1 = hooks_src.replace(
-                "res = orig_unload_all_models(*args, **kwargs)",
-                "_UNLOAD_ALL_TLS.post_unload_all_sweep_pending = True\n                res = orig_unload_all_models(*args, **kwargs)",
+                '_cleanup_models_safe("pre-unload")',
+                '_UNLOAD_ALL_TLS.post_unload_all_sweep_pending = True\n                _cleanup_models_safe("pre-unload")',
                 1,
             ).replace(
                 "                _UNLOAD_ALL_TLS.post_unload_all_sweep_pending = True\n\n        unload_all_models._qf_vram_lifecycle_hook",

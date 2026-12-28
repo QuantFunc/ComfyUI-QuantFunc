@@ -451,7 +451,9 @@ class QuantFuncFlashVSRUpscale:
             loader_hint="QuantFuncFlashVSRLoader",
             lib=lib,
             runner=runner,
-            lib_resolver=lambda: qf_vsr_common.try_resolve_native_lib(None),
+            lib_resolver=lambda: qf_vsr_common.try_resolve_native_lib(
+                None, device_id=flashvsr_pipe.get("primary_device_id")
+            ),
             forbidden_strategies=("ulysses_sp", "stage_split"),
             sm_probe=_sm_probe,
             device_count_probe=_device_count_probe,
@@ -520,7 +522,7 @@ class QuantFuncFlashVSRUpscale:
         work_out_w = (in_w + pad_in_w) * scale
 
         if runner is None and lib is None:
-            lib = qf_vsr_common.try_resolve_native_lib(lib)
+            lib = qf_vsr_common.try_resolve_native_lib(lib, device_id=primary_dev_id)
         xfm_ctx = flashvsr_pipe.get("_xfm_ctx")
         vae_ctx = flashvsr_pipe.get("_vae_ctx")
 

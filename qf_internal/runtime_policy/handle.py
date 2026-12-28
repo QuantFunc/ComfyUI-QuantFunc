@@ -9,8 +9,10 @@ import json
 import math
 import operator
 import os
+import re
 import sys
 import threading
+from typing import NamedTuple
 import weakref
 
 from .. import _facade as _qf_fac
@@ -31,12 +33,18 @@ _HOST_OOM_CB_REF = None
 _HOST_OOM_CB_FN = None
 _HOST_OOM_CB_ATEXIT_REGISTERED = False
 
-_STAGE_DIT_VRAM_CAP_PCT = 90
-_STAGE_VAE_VRAM_CAP_PCT = 85
+_STAGE_DIT_VRAM_CAP_PCT = 97
+_STAGE_VAE_VRAM_CAP_PCT = 95
 _STAGE_SAFETY_MARGIN_MIN_BYTES = 512 << 20
 _STAGE_SAFETY_MARGIN_MAX_BYTES = 1536 << 20
 _STAGE_SAFETY_MARGIN_PCT = 5
 _STAGE_COMFY_RESERVE_CAP_DIV = 4
+_PARTIAL_UNLOAD_FULL_EVICT_MIN_BYTES = 64 << 20
+_PARTIAL_UNLOAD_FULL_EVICT_NUM = 3
+_PARTIAL_UNLOAD_FULL_EVICT_DEN = 4
+_COMFY_LOAD_MODELS_GPU_MEM_NUM = 11
+_COMFY_LOAD_MODELS_GPU_MEM_DEN = 10
+_QF_EVICTION_STATES = frozenset({"clean", "surgical_partial", "evicted"})
 
 _STAGE_RECLAIM_TLS = threading.local()
 _ACTIVE_STAGE_PATCHERS_LOCK = threading.RLock()
@@ -325,6 +333,21 @@ def _call_retire_for_full_unload(retire_fn, *, non_blocking: bool = False) -> bo
     return bool(retire_fn(non_blocking=non_blocking) if pass_nb else retire_fn())
 
 
+def _call_retire_for_full_unload_no_bg(retire_fn, *, non_blocking: bool = False) -> bool:
+    """Invoke retire_for_full_unload with run_bg_cancel=False when supported (outer caller runs post_unload_cb)."""
+    kwargs = {}
+    try:
+        params = inspect.signature(retire_fn).parameters
+        has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if "non_blocking" in params or has_varkw:
+            kwargs["non_blocking"] = non_blocking
+        if "run_bg_cancel" in params or has_varkw:
+            kwargs["run_bg_cancel"] = False
+    except (TypeError, ValueError):
+        kwargs = {}
+    return bool(retire_fn(**kwargs))
+
+
 def finish_zero_torch_patcher_load(
     patcher,
     device_to=None,
@@ -335,6 +358,8 @@ def finish_zero_torch_patcher_load(
     """Complete ModelPatcher.load() bookkeeping for zero-Torch-byte native patchers without super().load()."""
     mdl = getattr(patcher, "model", None)
     if mdl is not None:
+        if device_to is not None:
+            mdl.device = device_to
         mdl.model_loaded_weight_memory = 0
         mdl.model_lowvram = False
         mdl.lowvram_patch_counter = 0
@@ -425,7 +450,7 @@ def stage_vram_safety_margin_bytes(device, *, total_vram_bytes=0, vram_budget_by
 
 
 def compute_stage_vram_target_bytes(raw_needed_bytes, total_vram_bytes, *, is_vae=False):
-    """Cap a cross-stage VRAM eviction target at 90% (DiT) or 85% (VAE) of total GPU VRAM."""
+    """Cap a cross-stage VRAM eviction target at 97% (DiT) or 95% (VAE) of total GPU VRAM."""
     raw = max(0, int(raw_needed_bytes or 0))
     total = int(total_vram_bytes or 0)
     if raw <= 0 or total <= 0:
@@ -543,16 +568,760 @@ def _is_dead_loaded_model(lm):
     return getattr(lm, "model", None) is None
 
 
-def _is_partially_unloaded_model(lm):
+class ComfyLoadMemBudget(NamedTuple):
+    """De-duplicated `mm.load_models_gpu` memory budget with explicit `minimum_inference_memory()` floor."""
+
+    memory_required: int
+    effective_free_target: int
+    loaded_on_device: int
+    unloaded_on_device: int
+
+
+class NativeStageVramResult(NamedTuple):
+    """Outcome of single-source `prepare_native_stage_vram()` admission sequence."""
+
+    ready: bool
+    budget: ComfyLoadMemBudget | None
+    residual_needed: int
+
+
+def _comfy_memory_bounds(cmm) -> tuple[int, int]:
+    """Safely query `(minimum_inference_memory, extra_reserved_memory)` from ComfyUI `model_management`."""
+    if cmm is None:
+        return (0, 0)
+    min_inf = 0
+    min_inf_fn = getattr(cmm, "minimum_inference_memory", None)
+    if callable(min_inf_fn):
+        try:
+            raw = min_inf_fn()
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
+                min_inf = max(0, int(math.ceil(raw)))
+        except Exception:  # noqa: BLE001
+            min_inf = 0
+    extra_res = 0
+    extra_res_fn = getattr(cmm, "extra_reserved_memory", None)
+    if callable(extra_res_fn):
+        try:
+            raw = extra_res_fn()
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
+                extra_res = max(0, int(math.ceil(raw)))
+        except Exception:  # noqa: BLE001
+            extra_res = 0
+    return (min_inf, extra_res)
+
+
+def _comfy_patcher_device_accounting(patcher, device) -> tuple[int, int]:
+    """Return `(loaded_on_device, unloaded_on_device)` matching ComfyUI `device == current_loaded_device()`."""
+    if patcher is None:
+        return (0, 0)
+    load_dev = getattr(patcher, "load_device", None)
+    if load_dev is not None and device is not None:
+        if not _same_cuda_device(load_dev, device):
+            try:
+                same_dev = bool(load_dev == device)
+            except Exception:  # noqa: BLE001
+                same_dev = False
+            if not same_dev:
+                return (0, 0)
+    m_size = 0
+    size_fn = getattr(patcher, "model_size", None)
+    if callable(size_fn):
+        try:
+            raw = size_fn()
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
+                m_size = max(0, int(raw))
+        except Exception:  # noqa: BLE001
+            m_size = 0
+    m_loaded = 0
+    loaded_fn = getattr(patcher, "loaded_size", None)
+    if callable(loaded_fn):
+        try:
+            raw = loaded_fn()
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
+                m_loaded = max(0, int(raw))
+        except Exception:  # noqa: BLE001
+            m_loaded = 0
+    cur_dev = None
+    cur_dev_fn = getattr(patcher, "current_loaded_device", None)
+    if callable(cur_dev_fn):
+        try:
+            cur_dev = cur_dev_fn()
+        except Exception:  # noqa: BLE001
+            cur_dev = None
+    on_device = False
+    if cur_dev is not None and device is not None:
+        try:
+            on_device = bool(device == cur_dev)
+        except Exception:  # noqa: BLE001
+            on_device = False
+        if not on_device and isinstance(device, int) and not isinstance(device, bool):
+            on_device = _same_cuda_device(cur_dev, device)
+    if on_device:
+        return (m_loaded, max(0, m_size - m_loaded))
+    return (0, m_size)
+
+
+def _expand_comfy_models_for_accounting(models):
+    """Order-preserving dedup of `models` + `model_patches_models()`, matching ComfyUI `load_models_gpu`."""
+    if models is None:
+        return ()
+    raw = models if isinstance(models, (list, tuple, set)) else (models,)
+    out = []
+    seen = set()
+    for m in raw:
+        if m is None:
+            continue
+        mid = id(m)
+        if mid not in seen:
+            seen.add(mid)
+            out.append(m)
+        sub_fn = getattr(m, "model_patches_models", None)
+        if callable(sub_fn):
+            try:
+                subs = sub_fn()
+            except Exception:  # noqa: BLE001
+                subs = ()
+            if subs:
+                for sm in subs:
+                    if sm is None:
+                        continue
+                    smid = id(sm)
+                    if smid not in seen:
+                        seen.add(smid)
+                        out.append(sm)
+    return tuple(out)
+
+
+def compute_comfy_load_models_gpu_free_target(models, device, *, memory_required=0, cmm=None) -> int:
+    """Compute the free-VRAM target that ComfyUI `load_models_gpu()` passes to `free_memory()`."""
+    eff_cmm = _get_comfy_model_management() if cmm is None else cmm
+    min_inf, extra_res = _comfy_memory_bounds(eff_cmm)
+    mem_req = 0
+    if not isinstance(memory_required, bool) and memory_required is not None:
+        try:
+            if isinstance(memory_required, (int, float)) and math.isfinite(memory_required):
+                mem_req = max(0, int(memory_required))
+        except (TypeError, ValueError, OverflowError):
+            mem_req = 0
+    unloaded_total = 0
+    for m in _expand_comfy_models_for_accounting(models):
+        _loaded_on_dev, unloaded_on_dev = _comfy_patcher_device_accounting(m, device)
+        unloaded_total += unloaded_on_dev
+    extra_mem = max(min_inf, mem_req + extra_res)
+    unloaded_scaled = (unloaded_total * _COMFY_LOAD_MODELS_GPU_MEM_NUM) // _COMFY_LOAD_MODELS_GPU_MEM_DEN
+    return unloaded_scaled + extra_mem
+
+
+def compute_comfy_load_models_gpu_budget(stage_needed_bytes, patcher, device, cmm=None) -> ComfyLoadMemBudget:
+    """Compute de-duplicated `memory_required` for `mm.load_models_gpu([patcher], ...)`.
+
+    Models already loaded on `device` subtract `loaded_on_device`; unloaded/cross-device weights
+    subtract ComfyUI's `1.1x` load headroom plus `extra_reserved_memory()`, and `effective_free_target`
+    honestly reports ComfyUI's unavoidable `minimum_inference_memory()` floor.
+    """
+    stage_need = 0
+    if not isinstance(stage_needed_bytes, bool) and stage_needed_bytes is not None:
+        try:
+            if isinstance(stage_needed_bytes, (int, float)) and math.isfinite(stage_needed_bytes):
+                stage_need = max(0, int(stage_needed_bytes))
+        except (TypeError, ValueError, OverflowError):
+            stage_need = 0
+    eff_cmm = _get_comfy_model_management() if cmm is None else cmm
+    min_inf, extra_res = _comfy_memory_bounds(eff_cmm)
+    loaded_on_dev = 0
+    unloaded_on_dev = 0
+    for m in _expand_comfy_models_for_accounting(patcher):
+        l_b, u_b = _comfy_patcher_device_accounting(m, device)
+        loaded_on_dev += l_b
+        unloaded_on_dev += u_b
+    residual_need = max(0, stage_need - loaded_on_dev)
+    unloaded_ceil = (
+        unloaded_on_dev * _COMFY_LOAD_MODELS_GPU_MEM_NUM + _COMFY_LOAD_MODELS_GPU_MEM_DEN - 1
+    ) // _COMFY_LOAD_MODELS_GPU_MEM_DEN
+    mem_req = max(0, residual_need - unloaded_ceil - extra_res)
+    effective_free_target = unloaded_ceil + max(min_inf, mem_req + extra_res)
+    return ComfyLoadMemBudget(
+        memory_required=mem_req,
+        effective_free_target=effective_free_target,
+        loaded_on_device=loaded_on_dev,
+        unloaded_on_device=unloaded_on_dev,
+    )
+
+
+def _resident_vram_bytes_on_device(owner_or_patchers, device) -> tuple[int, int]:
+    """Return `(max_patcher_loaded_on_dev, max_native_resident_on_dev)` for `owner_or_patchers` on `device`."""
+    if owner_or_patchers is None:
+        return (0, 0)
+    objs = (
+        owner_or_patchers
+        if isinstance(owner_or_patchers, (list, tuple, set, frozenset))
+        else (owner_or_patchers,)
+    )
+    dev_idx = _cuda_device_index(device)
+    patcher_loaded_on_dev = 0
+    resident_vram_on_dev = 0
+    seen_eng = set()
+    for obj in objs:
+        if obj is None:
+            continue
+        loaded_on_dev, _unloaded = _comfy_patcher_device_accounting(obj, device)
+        if loaded_on_dev > patcher_loaded_on_dev:
+            patcher_loaded_on_dev = loaded_on_dev
+        if dev_idx is not None:
+            cand_engs = []
+            eng_fn = getattr(obj, "_engine", None)
+            if callable(eng_fn):
+                try:
+                    e = eng_fn()
+                    if e is not None:
+                        cand_engs.append(e)
+                except Exception:  # noqa: BLE001
+                    pass
+            e_qf = getattr(obj, "_qf", None)
+            if e_qf is not None:
+                cand_engs.append(e_qf)
+            inner = getattr(obj, "model", None)
+            if inner is not None and inner is not obj:
+                e_inner = getattr(inner, "_qf", None)
+                if e_inner is not None:
+                    cand_engs.append(e_inner)
+            if callable(getattr(obj, "resident_vram_bytes", None)):
+                cand_engs.append(obj)
+            for eng in cand_engs:
+                real = getattr(eng, "_real", eng)
+                eid = id(real)
+                if eid in seen_eng:
+                    continue
+                seen_eng.add(eid)
+                eng_dev = getattr(eng, "device_id", None)
+                if eng_dev is None or isinstance(eng_dev, bool):
+                    eng_dev = getattr(real, "device_id", None)
+                if isinstance(eng_dev, int) and not isinstance(eng_dev, bool) and eng_dev >= 0 and eng_dev != dev_idx:
+                    continue
+                res_b = safe_resident_vram_bytes(eng)
+                if res_b > resident_vram_on_dev:
+                    resident_vram_on_dev = res_b
+    return (patcher_loaded_on_dev, resident_vram_on_dev)
+
+
+def compute_stage_residual_vram_needed(stage_needed_bytes, owner_or_patchers, device) -> int:
+    """Deduct weights already resident on `device` from `stage_needed_bytes` (zero double-billing)."""
+    if isinstance(stage_needed_bytes, bool) or stage_needed_bytes is None:
+        return 0
+    try:
+        if not isinstance(stage_needed_bytes, (int, float)) or not math.isfinite(stage_needed_bytes):
+            return 0
+        stage_need = max(0, int(stage_needed_bytes))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if stage_need <= 0:
+        return 0
+    patcher_loaded_on_dev, resident_vram_on_dev = _resident_vram_bytes_on_device(owner_or_patchers, device)
+    return max(0, stage_need - max(patcher_loaded_on_dev, resident_vram_on_dev))
+
+
+def prepare_native_stage_vram(
+    patcher,
+    stage_needed_bytes,
+    device,
+    *,
+    ensure_ready_fn=None,
+    keep_patchers=(),
+    force_full_load=False,
+    register_on_gpu=True,
+    is_heavy_stage=False,
+    cmm=None,
+) -> NativeStageVramResult:
+    """Single-source native stage admission: pre-reclaim -> ensure -> de-duplicated load_models_gpu -> residual reclaim."""
+    stage_need = 0
+    if not isinstance(stage_needed_bytes, bool) and stage_needed_bytes is not None:
+        try:
+            if isinstance(stage_needed_bytes, (int, float)) and math.isfinite(stage_needed_bytes):
+                stage_need = max(0, int(stage_needed_bytes))
+        except (TypeError, ValueError, OverflowError):
+            stage_need = 0
+    raw_keep = (patcher,) + _normalize_keep_patchers(keep_patchers)
+    keep_objs = []
+    seen_keep = set()
+    for obj in raw_keep:
+        if obj is None:
+            continue
+        oid = id(obj)
+        if oid not in seen_keep:
+            seen_keep.add(oid)
+            keep_objs.append(obj)
+    keep_tuple = tuple(keep_objs)
+    allow_surgical = not bool(is_heavy_stage)
+
+    # (a) Pre-load reclaim (deducts weights already resident on `device` so warm runs never over-evict).
+    pre_need = compute_stage_residual_vram_needed(stage_need, keep_tuple, device)
+    if pre_need > 0:
+        reclaim_comfy_vram_for_stage(
+            pre_need,
+            device,
+            keep_patchers=keep_tuple,
+            allow_surgical_partial=allow_surgical,
+        )
+
+    # (b) Materialize native handle / ensure readiness (abort cleanly on native refusal / fallback).
+    if callable(ensure_ready_fn):
+        ready = ensure_ready_fn()
+        if ready is False:
+            return NativeStageVramResult(ready=False, budget=None, residual_needed=0)
+
+    # (c) Register patcher on GPU with de-duplicated ComfyUI `load_models_gpu` memory_required.
+    eff_cmm = _get_comfy_model_management() if cmm is None else cmm
+    budget = None
+    if register_on_gpu and patcher is not None:
+        patcher_loaded, native_res = _resident_vram_bytes_on_device(keep_tuple, device)
+        # If ensure_ready_fn already placed native weights in VRAM while patcher.current_loaded_device()
+        # is still off-device, avoid billing those already-allocated bytes twice inside load_models_gpu.
+        extra_native_on_dev = max(0, native_res - patcher_loaded)
+        budget = compute_comfy_load_models_gpu_budget(
+            max(0, stage_need - extra_native_on_dev),
+            patcher,
+            device,
+            cmm=eff_cmm,
+        )
+        load_fn = getattr(eff_cmm, "load_models_gpu", None) if eff_cmm is not None else None
+        if callable(load_fn):
+            if budget.effective_free_target > 0:
+                cmm_free = _safe_cmm_free_memory(eff_cmm, device)
+                if cmm_free is not None and cmm_free < budget.effective_free_target:
+                    reclaim_comfy_vram_for_stage(
+                        budget.effective_free_target,
+                        device,
+                        keep_patchers=keep_tuple,
+                        allow_surgical_partial=allow_surgical,
+                    )
+            load_fn(
+                [patcher],
+                memory_required=budget.memory_required,
+                force_full_load=bool(force_full_load),
+            )
+
+    # (d) Post-load residual reclaim (strictly deducts loaded/resident weights on `device`).
+    residual_need = compute_stage_residual_vram_needed(stage_need, keep_tuple, device)
+    if residual_need > 0:
+        reclaim_comfy_vram_for_stage(
+            residual_need,
+            device,
+            keep_patchers=keep_tuple,
+            allow_surgical_partial=allow_surgical,
+        )
+    return NativeStageVramResult(ready=True, budget=budget, residual_needed=residual_need)
+
+
+def _resolve_eviction_state_model(target):
+    if target is None:
+        return None
+    if (
+        hasattr(target, "_qf_eviction_state")
+        or hasattr(target, "_qf_evicted_since_last_session")
+        or hasattr(target, "_qf")
+    ):
+        return target
+    inner = getattr(target, "model", None)
+    return inner if inner is not None else target
+
+
+def set_qf_eviction_state(target, state: str) -> str:
+    """Single-source writer atomically syncing `_qf_eviction_state` and `_qf_evicted_since_last_session`."""
+    if not isinstance(state, str) or state not in _QF_EVICTION_STATES:
+        raise ValueError(
+            f"invalid QuantFunc eviction state {state!r}; expected one of {sorted(_QF_EVICTION_STATES)}"
+        )
+    mdl = _resolve_eviction_state_model(target)
+    if mdl is not None:
+        mdl._qf_eviction_state = state
+        mdl._qf_evicted_since_last_session = state != "clean"
+    return state
+
+
+def get_qf_eviction_state(target) -> str:
+    """Return canonical eviction state ('clean' | 'surgical_partial' | 'evicted') for a model or patcher."""
+    mdl = _resolve_eviction_state_model(target)
+    if mdl is None:
+        return "clean"
+    if not bool(getattr(mdl, "_qf_evicted_since_last_session", False)):
+        return "clean"
+    raw = getattr(mdl, "_qf_eviction_state", None)
+    if isinstance(raw, str) and raw in ("surgical_partial", "evicted"):
+        return raw
+    return "evicted"
+
+
+def should_escalate_partial_unload_to_full(want_bytes, resident_bytes) -> bool:
+    """Single-source integer escalation threshold shared by Trap B and Trap C: `4 * want >= 3 * resident`."""
+    if isinstance(want_bytes, bool) or isinstance(resident_bytes, bool):
+        return False
+    try:
+        want = int(want_bytes or 0)
+        res = int(resident_bytes or 0)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if want <= 0 or res < _PARTIAL_UNLOAD_FULL_EVICT_MIN_BYTES:
+        return False
+    return want >= res or (_PARTIAL_UNLOAD_FULL_EVICT_DEN * want >= _PARTIAL_UNLOAD_FULL_EVICT_NUM * res)
+
+
+def can_credit_pending_warm_as_freed(*, surgical_partial: bool = False) -> bool:
+    """Return False inside `free_memory()` or `surgical_partial=True` so virtual pending bytes are never forged as freed."""
+    return (not bool(surgical_partial)) and (not in_free_memory())
+
+
+def _probe_raw_patcher_torch_model_size(mp) -> tuple[int, bool]:
+    """Return `(raw_torch_bytes, probe_failed)` for `mp` (including 1D model_sampling buffers)."""
+    if mp is None:
+        return (0, False)
+    fn = getattr(mp, "_torch_model_size", None)
+    if callable(fn):
+        try:
+            raw = fn()
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
+                return (max(0, int(raw)), False)
+        except Exception:  # noqa: BLE001
+            return (1, True)
+    raw_sz = getattr(mp, "size", 0)
+    if isinstance(raw_sz, (int, float)) and not isinstance(raw_sz, bool) and math.isfinite(raw_sz):
+        return (max(0, int(raw_sz)), False)
+    return (0, False)
+
+
+def _raw_patcher_torch_model_size(mp) -> int:
+    """Return raw Torch-side module_size bytes reported by patcher (including 1D model_sampling buffers)."""
+    raw, failed = _probe_raw_patcher_torch_model_size(mp)
+    return 1 if failed else raw
+
+
+def _patcher_non_sampling_torch_weight_bytes(mp) -> int:
+    """Return real Torch layer weight bytes owned by `mp`, excluding 1D `model_sampling.*` schedule buffers.
+
+    All real ComfyUI `BaseModel` instances carry a `model_sampling` submodule whose 1D schedule buffers
+    (`sigmas`, `log_sigmas`, `grid`, etc.) make `super().model_size()` non-zero even for pure-native
+    QuantFunc DiT models with zero PyTorch layer parameters/buffers.
+
+    Fail-closed contract:
+      - If raw `_torch_model_size()` raises, immediately return 1 (fail-closed, never canceled by buffers).
+      - If raw `_torch_model_size()` is 0, immediately return 0 (preserves all stub tests).
+      - If `mp.model` is not a real `torch.nn.Module`, or reflection fails, return raw bytes (> 0).
+      - Any non-zero `nn.Parameter` anywhere (including under `model_sampling`), any non-1D buffer, or any
+        non-zero buffer outside `model_sampling` is counted as real Torch weight (> 0).
+      - Only 1D schedule buffers under `mp.model.model_sampling` are excluded (zero byte-size guessing).
+    """
+    raw_torch, probe_failed = _probe_raw_patcher_torch_model_size(mp)
+    if probe_failed:
+        return 1
+    if raw_torch == 0:
+        return 0
+    mdl = getattr(mp, "model", None)
+    if mdl is None:
+        return raw_torch
+    try:
+        import torch  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        return raw_torch
+    if not isinstance(mdl, torch.nn.Module):
+        return raw_torch
+    try:
+        non_sampling_bytes = 0
+        for _pname, param in mdl.named_parameters():
+            if param is not None:
+                nb = int(param.nbytes)
+                if nb > 0:
+                    non_sampling_bytes += nb
+        has_ms_submod = isinstance(getattr(mdl, "model_sampling", None), torch.nn.Module)
+        sampling_persistent_bytes = 0
+        for mod_prefix, submod in mdl.named_modules():
+            in_sampling = has_ms_submod and (
+                mod_prefix == "model_sampling" or mod_prefix.startswith("model_sampling.")
+            )
+            non_pers = getattr(submod, "_non_persistent_buffers_set", ()) or ()
+            bufs = getattr(submod, "_buffers", None)
+            if not isinstance(bufs, dict):
+                continue
+            for bname, buf in bufs.items():
+                if buf is None:
+                    continue
+                nb = int(buf.nbytes)
+                if nb <= 0:
+                    continue
+                if in_sampling and getattr(buf, "ndim", None) == 1:
+                    if bname not in non_pers:
+                        sampling_persistent_bytes += nb
+                else:
+                    non_sampling_bytes += nb
+    except Exception:  # noqa: BLE001
+        return max(1, raw_torch)
+    if non_sampling_bytes > 0:
+        return max(non_sampling_bytes, max(0, raw_torch - sampling_persistent_bytes))
+    if sampling_persistent_bytes > 0:
+        obj_patches = getattr(mp, "object_patches", None)
+        obj_backup = getattr(mp, "object_patches_backup", None)
+        has_ms_patch = (
+            (isinstance(obj_patches, dict) and "model_sampling" in obj_patches)
+            or (isinstance(obj_backup, dict) and "model_sampling" in obj_backup)
+        )
+        cached_sz = getattr(mp, "size", 0)
+        if (
+            has_ms_patch
+            and isinstance(cached_sz, (int, float))
+            and not isinstance(cached_sz, bool)
+            and math.isfinite(cached_sz)
+            and raw_torch == max(0, int(cached_sz))
+        ):
+            return 0
+    return max(0, raw_torch - sampling_persistent_bytes)
+
+
+def _patcher_torch_model_size(mp) -> int:
+    """Return Torch-side weight bytes owned by patcher (0 for pure-native QuantFunc patchers)."""
+    return _patcher_non_sampling_torch_weight_bytes(mp)
+
+
+def _is_qf_surgical_partial_capable(lm) -> bool:
+    """Return True iff `lm` wraps a pure-native `QFModelPatcher` supporting surgical partial unload."""
+    mp = getattr(lm, "model", None)
+    if mp is None:
+        return False
+    if getattr(mp, "_qf_supports_surgical_partial_unload", False) is not True:
+        return False
+    if _patcher_torch_model_size(mp) != 0:
+        return False
+    if not callable(getattr(mp, "partially_unload", None)):
+        return False
+    inner = getattr(mp, "model", None)
+    if inner is None or getattr(inner, "_qf", None) is None:
+        return False
+    return True
+
+
+def _loaded_model_resident_vram_bytes(lm) -> int:
+    """Query best-effort live resident VRAM bytes of a ComfyUI `LoadedModel`."""
+    mp = getattr(lm, "model", None)
+    inner = getattr(mp, "model", None) if mp is not None else None
+    eng = None
+    if mp is not None:
+        eng_fn = getattr(mp, "_engine", None)
+        if callable(eng_fn):
+            try:
+                eng = eng_fn()
+            except Exception:  # noqa: BLE001
+                eng = None
+    if eng is None and inner is not None:
+        eng = getattr(inner, "_qf", None)
+    if eng is not None:
+        res_b = safe_resident_vram_bytes_or_none(eng)
+        if res_b is not None:
+            return res_b
+    loaded_fn = getattr(lm, "model_loaded_memory", None)
+    if callable(loaded_fn):
+        try:
+            raw = loaded_fn()
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
+                return max(0, int(raw))
+        except Exception:  # noqa: BLE001
+            pass
+    if mp is not None:
+        ls = getattr(mp, "loaded_size", None)
+        if callable(ls):
+            try:
+                raw = ls()
+                if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
+                    return max(0, int(raw))
+            except Exception:  # noqa: BLE001
+                pass
+    return 0
+
+
+def _estimate_single_block_bytes(eng, resident_bytes: int) -> int:
+    """Best-effort single-block VRAM granularity estimate for surgical partial unload."""
+    if eng is None or resident_bytes <= 0:
+        return 0
+    real = getattr(eng, "_real", None)
+    objs = (eng, real) if real is not None and real is not eng else (eng,)
+    for obj in objs:
+        for attr in ("single_block_bytes", "single_block_vram_bytes", "avg_block_bytes"):
+            val = getattr(obj, attr, None)
+            if callable(val):
+                try:
+                    val = val()
+                except Exception:  # noqa: BLE001
+                    val = None
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val > 0:
+                return int(val)
+        for count_attr in ("resident_blocks", "num_resident_blocks"):
+            cnt = getattr(obj, count_attr, None)
+            if callable(cnt):
+                try:
+                    cnt = cnt()
+                except Exception:  # noqa: BLE001
+                    cnt = None
+            if isinstance(cnt, int) and not isinstance(cnt, bool) and cnt > 0:
+                return (resident_bytes + cnt - 1) // cnt
+    return 0
+
+
+def _try_surgical_partial_unload_loaded_model(lm, want_bytes: int, torch_mod=None) -> bool:
+    """Attempt bounded surgical tail-block unload on an eligible pure-native `QFModelPatcher`.
+
+    Returns True iff physical VRAM was released and `res_after > 0` (leaving `surgical_partial` prefix
+    resident). Returns False so the caller degrades cleanly to `_unload_loaded_model_full` on
+    escalation (`4 * max(want, single_block_est) >= 3 * resident`), unsupported patcher, `freed <= 0`,
+    or `res_after <= 0`.
+    """
+    if want_bytes <= 0 or not _is_qf_surgical_partial_capable(lm):
+        return False
+    mp = getattr(lm, "model", None)
+    inner = getattr(mp, "model", None) if mp is not None else None
+    eng = None
+    eng_fn = getattr(mp, "_engine", None)
+    if callable(eng_fn):
+        try:
+            eng = eng_fn()
+        except Exception:  # noqa: BLE001
+            eng = None
+    if eng is None and inner is not None:
+        eng = getattr(inner, "_qf", None)
+    resident = _loaded_model_resident_vram_bytes(lm)
+    if resident <= 0:
+        return False
+    single_block_est = _estimate_single_block_bytes(eng, resident)
+    eff_want = max(int(want_bytes), single_block_est)
+    if should_escalate_partial_unload_to_full(eff_want, resident):
+        return False
+    offload_dev = getattr(mp, "offload_device", None)
+    if offload_dev is None and torch_mod is not None:
+        dev_fn = getattr(torch_mod, "device", None)
+        if callable(dev_fn):
+            try:
+                offload_dev = dev_fn("cpu")
+            except Exception:  # noqa: BLE001
+                offload_dev = None
+    try:
+        freed = int(mp.partially_unload(offload_dev, int(want_bytes), surgical_partial=True) or 0)
+    except Exception:  # noqa: BLE001
+        return False
+    if freed <= 0:
+        return False
+    res_after = _loaded_model_resident_vram_bytes(lm)
+    if res_after <= 0:
+        if inner is not None:
+            set_qf_eviction_state(inner, "evicted")
+        return False
+    if inner is not None:
+        set_qf_eviction_state(inner, "surgical_partial")
+    return True
+
+
+def _soft_offload_dead_vae_cache_vram(cuda_dev):
+    """Soft-offload VRAM (unload_vram(0), keeping Host backup warm) from dead-consumer cached VAEs on cuda_dev."""
+    h3a = _qf_fac.loaded_internal_submodule("vae.h3_audio_vae", __package__)
+    if h3a is None:
+        return 0
+    cache = getattr(h3a, "_VAE_CACHE", None)
+    consumers = getattr(h3a, "_VAE_CONSUMERS", None)
+    lock = getattr(h3a, "_VAE_CACHE_LOCK", None)
+    sweep_cond = getattr(h3a, "_VAE_SWEEP_COND", None)
+    sweeping_keys = getattr(h3a, "_VAE_SWEEPING_KEYS", None)
+    if cache is None or consumers is None or lock is None:
+        return 0
+    h3i = _qf_fac.loaded_internal_submodule("vae.h3_image_vae", __package__)
+    retire_fn = getattr(h3i, "_retire_vae_handle", None) if h3i is not None else None
+    dev_idx = _cuda_device_index(cuda_dev)
+    tid = threading.get_ident()
+    targets = []
+    with lock:
+        for k, eng in list(cache.items()):
+            if sweeping_keys is not None and k in sweeping_keys:
+                continue
+            if eng is None or getattr(eng, "vae", None) is None:
+                continue
+            if not callable(getattr(eng, "unload_vram", None)):
+                continue
+            refs = [r for r in consumers.get(k, ()) if r() is not None]
+            if refs:
+                consumers[k] = refs
+                continue
+            eng_dev = getattr(eng, "device_id", None)
+            if dev_idx is not None and isinstance(eng_dev, int) and not isinstance(eng_dev, bool) and eng_dev != dev_idx:
+                continue
+            if sweeping_keys is not None:
+                sweeping_keys[k] = tid
+            targets.append((k, eng))
+    freed_total = 0
+    for k, eng in targets:
+        try:
+            res_fn = getattr(eng, "resident_vram_bytes", None)
+            res_before = None
+            retire_needed = False
+            if not callable(res_fn):
+                retire_needed = True
+            else:
+                try:
+                    res_before = int(res_fn())
+                except Exception:  # noqa: BLE001
+                    retire_needed = True
+            freed_reported = False
+            res_after = None
+            if not retire_needed and res_before is not None and res_before > 0:
+                try:
+                    f, retired = offload_handle_vram_with_oom_fallback(
+                        eng, 0, allow_retire=True, non_blocking=True, raise_non_oom=True,
+                    )
+                except Exception:  # noqa: BLE001
+                    f, retired = 0, False
+                    retire_needed = True
+                if retired:
+                    freed_total += max(int(f or 0), res_before)
+                    freed_reported = True
+                    retire_needed = True
+                elif not retire_needed:
+                    f_int = max(0, int(f or 0))
+                    if f_int > 0:
+                        freed_total += f_int
+                        freed_reported = True
+                    try:
+                        res_after = int(res_fn())
+                    except Exception:  # noqa: BLE001
+                        retire_needed = True
+                    else:
+                        if not (res_after == 0 and getattr(eng, "vae", None) is not None):
+                            retire_needed = True
+            if retire_needed and callable(retire_fn):
+                if retire_fn(k, requester=None, expected_real=eng):
+                    if not freed_reported:
+                        delta = max(res_before if isinstance(res_before, int) and res_before > 0 else 1, 1)
+                        freed_total += delta
+                        note_free_memory_native_freed(delta)
+                    elif isinstance(res_after, int) and res_after > 0:
+                        freed_total += res_after
+                        note_free_memory_native_freed(res_after)
+        finally:
+            if sweeping_keys is not None:
+                with lock:
+                    if sweeping_keys.get(k) == tid:
+                        sweeping_keys.pop(k, None)
+                    if sweep_cond is not None:
+                        sweep_cond.notify_all()
+    return freed_total
+
+
+def _is_partially_unloaded_model(lm, *, phys_total=0):
+    del phys_total  # retained for call-site compatibility; zero GPU-capacity cliff
     try:
         mp = getattr(lm, "model", None)
         inner = getattr(mp, "model", None) if mp is not None else None
         if inner is not None and getattr(inner, "_qf", None) is not None:
-            # A QuantFunc native model (e.g. QuantFunc INT4 whose conservative cold_bytes upper
-            # bound exceeds actual GPU resident_vram_bytes) is NOT a partially-unloaded zombie
-            # unless it was actually evicted/partially-unloaded since its last session.
-            if not bool(getattr(inner, "_qf_evicted_since_last_session", False)):
-                return False
+            # Pure-native QuantFunc models (torch_size == 0) manage block residency in C++
+            # (block_offload prefixes and intentional surgical partial tail-block yields).
+            # Hybrid patchers (torch_size > 0) are never exempted so half-unloaded Torch
+            # layers still get cleaned up cleanly.
+            if _patcher_torch_model_size(mp) == 0:
+                if not bool(getattr(inner, "_qf_evicted_since_last_session", False)):
+                    return False
+                if getattr(inner, "_qf_eviction_state", None) == "surgical_partial":
+                    return False
         off_fn = getattr(lm, "model_offloaded_memory", None)
         loaded_fn = getattr(lm, "model_loaded_memory", None)
         if callable(off_fn) and callable(loaded_fn):
@@ -581,13 +1350,27 @@ def _unload_loaded_model_full(lm, loaded_models):
     unload_fn = getattr(lm, "model_unload", None)
     if not callable(unload_fn):
         return False
+    missing = object()
+
+    def _pop_if_zombie():
+        try:
+            real_ref = getattr(lm, "real_model", missing)
+        except Exception:  # noqa: BLE001
+            return False
+        if real_ref is not missing and not callable(real_ref):
+            _remove_loaded_model_by_identity(loaded_models, lm)
+            return True
+        return False
+
     try:
         unloaded = bool(unload_fn())
     except Exception:  # noqa: BLE001
+        _pop_if_zombie()
         return False
     if unloaded:
         _remove_loaded_model_by_identity(loaded_models, lm)
         return True
+    _pop_if_zombie()
     try:
         mp = getattr(lm, "model", None)
         ls = getattr(mp, "loaded_size", None) if mp is not None else None
@@ -702,7 +1485,16 @@ def _safe_cmm_free_memory(cmm, cuda_dev):
     return None
 
 
-def _idle_eviction_candidates(loaded_models, cuda_dev, keep_objs, *, require_not_currently_used=False, cmm=None):
+def _idle_eviction_candidates(
+    loaded_models,
+    cuda_dev,
+    keep_objs,
+    *,
+    require_not_currently_used=False,
+    cmm=None,
+    phys_total=0,
+    partial_cache=None,
+):
     """Return non-kept CUDA LoadedModels ordered: idle+partial-zombie first, fast/AIMDO before legacy."""
     candidates = []
     for pos, lm in enumerate(list(loaded_models)):
@@ -721,7 +1513,14 @@ def _idle_eviction_candidates(loaded_models, cuda_dev, keep_objs, *, require_not
         cur_used = bool(getattr(lm, "currently_used", False))
         if require_not_currently_used and cur_used:
             continue
-        partial = _is_partially_unloaded_model(lm)
+        if partial_cache is not None:
+            lm_id = id(lm)
+            partial = partial_cache.get(lm_id)
+            if partial is None:
+                partial = _is_partially_unloaded_model(lm, phys_total=phys_total)
+                partial_cache[lm_id] = partial
+        else:
+            partial = _is_partially_unloaded_model(lm, phys_total=phys_total)
         legacy_rank = 1 if _classify_loaded_model_evict_kind(lm, cmm) == "legacy" else 0
         # Priority: not currently_used first, partially-unloaded zombies first,
         # instant AIMDO/QuantFunc evictions before slow legacy pageable DtoH, then reverse recency.
@@ -738,11 +1537,241 @@ def _normalize_keep_patchers(keep_patchers):
     return (keep_patchers,)
 
 
+_SURGICAL_MIN_YIELD_BYTES = 256 * 1024 * 1024
+_SURGICAL_MAX_YIELD_BYTES = 2 * (1 << 30)
+
+
+def _resolve_native_unload_targets(target_objs, *, device=None):
+    """Return deduplicated `(owner_obj, engine_handle)` pairs exposing callable `unload_vram`."""
+    if not target_objs:
+        return []
+    dev_idx = _cuda_device_index(device) if device is not None else None
+    targets = []
+    seen = set()
+    for obj in target_objs:
+        if obj is None:
+            continue
+        eng = None
+        eng_fn = getattr(obj, "_engine", None)
+        if callable(eng_fn):
+            try:
+                eng = eng_fn()
+            except Exception:  # noqa: BLE001
+                eng = None
+        if eng is None:
+            eng = getattr(getattr(obj, "model", None), "_qf", None)
+        if eng is None:
+            eng = getattr(obj, "_qf", None)
+        if eng is None and callable(getattr(obj, "unload_vram", None)):
+            eng = obj
+        if eng is None or not callable(getattr(eng, "unload_vram", None)):
+            continue
+        if device is not None:
+            eng_dev = getattr(eng, "device_id", None)
+            if isinstance(eng_dev, int) and not isinstance(eng_dev, bool):
+                if dev_idx is not None and int(eng_dev) != dev_idx:
+                    continue
+            else:
+                load_dev = getattr(obj, "load_device", None)
+                if load_dev is not None and getattr(load_dev, "type", None) == "cuda":
+                    if not _same_cuda_device(load_dev, device):
+                        continue
+        ident = id(eng)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        targets.append((obj, eng))
+    return targets
+
+
+def _sync_model_after_native_unload(owner_obj, freed_bytes, *, surgical_partial: bool = False):
+    """Keep patcher warm/eviction flags, schedule cache, and free_memory ledger in sync after unload."""
+    freed = int(freed_bytes or 0)
+    if freed <= 0:
+        return
+    mdl = getattr(owner_obj, "model", owner_obj) if owner_obj is not None else None
+    if mdl is not None:
+        if (
+            hasattr(mdl, "_qf_evicted_since_last_session")
+            or hasattr(mdl, "_qf_eviction_state")
+            or hasattr(mdl, "_qf")
+        ):
+            set_qf_eviction_state(mdl, "surgical_partial" if surgical_partial else "evicted")
+        if hasattr(mdl, "_qf_pending_warm_bytes"):
+            old_pending = int(getattr(mdl, "_qf_pending_warm_bytes", 0) or 0)
+            mdl._qf_pending_warm_bytes = max(0, old_pending - freed)
+        clr_sched = getattr(mdl, "_clear_schedule_cache", None)
+        if callable(clr_sched):
+            try:
+                clr_sched()
+            except Exception:  # noqa: BLE001
+                pass
+    try:
+        note_free_memory_native_freed(max(1, freed))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def surgical_yield_native_vram(
+    needed_bytes,
+    device,
+    *,
+    target_patchers=None,
+    keep_patchers=None,
+    min_yield_bytes=_SURGICAL_MIN_YIELD_BYTES,
+    max_yield_bytes=_SURGICAL_MAX_YIELD_BYTES,
+    resident_frac=0.5,
+    full_evict=False,
+    escalate_to_full=False,
+    torch_mod=None,
+    mm_mod=None,
+):
+    """Partially offload only tail blocks of target or idle resident QuantFunc native models.
+
+    When `target_patchers` is None, discovers idle resident QuantFunc models in
+    `comfy.model_management.current_loaded_models`, excluding `keep_patchers` and active-stage
+    patchers so downstream stages (upscaler, VSR, SR, OpenH3) never evict their own handles.
+    """
+    if torch_mod is None:
+        try:
+            import torch as torch_mod  # noqa: PLC0415
+        except Exception:  # noqa: BLE001
+            return 0
+    if isinstance(device, int) and not isinstance(device, bool):
+        dev_fn = getattr(torch_mod, "device", None)
+        if device < 0 or not callable(dev_fn):
+            return 0
+        run_dev = dev_fn("cuda", int(device))
+    else:
+        run_dev = device
+    if getattr(run_dev, "type", "cpu") != "cuda":
+        return 0
+    if not full_evict and int(needed_bytes or 0) <= 0:
+        return 0
+
+    cmm = mm_mod if mm_mod is not None else _get_comfy_model_management()
+    if target_patchers is not None:
+        targets = _resolve_native_unload_targets(target_patchers, device=run_dev)
+    else:
+        loaded_models = getattr(cmm, "current_loaded_models", None) if cmm is not None else None
+        if not isinstance(loaded_models, list) or not loaded_models:
+            return 0
+        keep_objs = _normalize_keep_patchers(keep_patchers) + _snapshot_active_stage_patchers()
+        cand_objs = [
+            getattr(lm, "model", None)
+            for lm in _idle_eviction_candidates(loaded_models, run_dev, keep_objs, cmm=cmm)
+        ]
+        targets = _resolve_native_unload_targets(cand_objs)
+    if not targets:
+        return 0
+
+    cuda_mod = getattr(torch_mod, "cuda", None)
+    mem_info_fn = getattr(cuda_mod, "mem_get_info", None) if cuda_mod is not None else None
+    free_vram = None
+    if not full_evict:
+        if not callable(mem_info_fn):
+            return 0
+        try:
+            free_vram = int(mem_info_fn(run_dev)[0])
+        except Exception:  # noqa: BLE001
+            return 0
+        raw_shortfall = int(needed_bytes) - free_vram
+        if raw_shortfall <= 0:
+            return 0
+        hi = max(0, int(max_yield_bytes))
+        lo = min(hi, max(0, int(min_yield_bytes)))
+        remaining = min(hi, max(lo, raw_shortfall))
+    else:
+        remaining = _cs.QF_UINT64_MAX
+
+    log_obj = _cb.logger(__name__)
+    total_freed = 0
+    for owner_obj, eng in targets:
+        if not full_evict and remaining <= 0:
+            break
+        req = _cs.QF_UINT64_MAX if full_evict else remaining
+        resident = -1
+        if not full_evict:
+            res_fn = getattr(eng, "resident_vram_bytes", None)
+            if callable(res_fn):
+                try:
+                    resident = int(res_fn())
+                except Exception:  # noqa: BLE001
+                    resident = -1
+                if resident == 0:
+                    continue
+                if resident > 0 and resident_frac is not None:
+                    frac_cap = max(1, int(resident * float(resident_frac)))
+                    req = min(req, frac_cap)
+                if escalate_to_full and resident > 0 and should_escalate_partial_unload_to_full(req, resident):
+                    req = _cs.QF_UINT64_MAX
+        if req <= 0:
+            continue
+        mdl = getattr(owner_obj, "model", owner_obj)
+        end_fn = getattr(eng, "end_session_if_open", None)
+        if callable(end_fn):
+            try:
+                was_open, closed = end_fn()
+                if was_open and closed and mdl is not None and hasattr(mdl, "_qf_needs_begin"):
+                    mdl._qf_needs_begin = True
+                if not closed:
+                    log_obj.warning("[qf_native] surgical native VRAM yield skipped (session still open)")
+                    continue
+            except Exception as exc:  # noqa: BLE001
+                log_obj.warning("[qf_native] session close before surgical native VRAM yield failed: %s", exc)
+                continue
+        try:
+            freed = int(eng.unload_vram(req) or 0)
+        except Exception as exc:  # noqa: BLE001
+            log_obj.warning("[qf_native] surgical native VRAM yield skipped (busy or error): %s", exc)
+            continue
+        if freed > 0:
+            total_freed += freed
+            if not full_evict:
+                remaining -= freed
+            did_full = bool(full_evict) or (req >= _cs.QF_UINT64_MAX)
+            if not did_full:
+                res_after = safe_resident_vram_bytes_or_none(eng)
+                if res_after is not None and res_after == 0:
+                    did_full = True
+            _sync_model_after_native_unload(owner_obj, freed, surgical_partial=(not did_full))
+            if not full_evict and callable(mem_info_fn):
+                try:
+                    if int(mem_info_fn(run_dev)[0]) >= int(needed_bytes):
+                        break
+                except Exception:  # noqa: BLE001
+                    pass
+
+    if total_freed > 0:
+        log_obj.info(
+            "[qf_native] surgical native VRAM yield released %.2f MiB (need=%.2f MiB, pre_free=%s, full=%s)",
+            total_freed / (1024.0 * 1024.0),
+            int(needed_bytes or 0) / (1024.0 * 1024.0),
+            f"{free_vram / (1024.0 * 1024.0):.2f} MiB" if free_vram is not None else "n/a",
+            full_evict,
+        )
+        soft_fn = getattr(cmm, "soft_empty_cache", None) if cmm is not None else None
+        if callable(soft_fn):
+            try:
+                soft_fn()
+            except Exception:  # noqa: BLE001
+                pass
+        empty_fn = getattr(cuda_mod, "empty_cache", None) if cuda_mod is not None else None
+        if callable(empty_fn):
+            try:
+                if not callable(getattr(cuda_mod, "is_available", None)) or cuda_mod.is_available():
+                    empty_fn()
+            except Exception:  # noqa: BLE001
+                pass
+    return total_freed
+
+
 def reclaim_comfy_vram_for_stage(
     needed_free_bytes,
     device,
     keep_patchers=(),
     force_full_evict_idle_non_kept=True,
+    allow_surgical_partial=True,
 ):
     """Reclaim idle ComfyUI GPU models cleanly before a native DiT/VAE stage via documented ComfyUI APIs.
 
@@ -771,6 +1800,7 @@ def reclaim_comfy_vram_for_stage(
                 d,
                 keep_patchers=keep_patchers,
                 force_full_evict_idle_non_kept=force_full_evict_idle_non_kept,
+                allow_surgical_partial=allow_surgical_partial,
             )
             for d in devs
         ]
@@ -794,13 +1824,30 @@ def reclaim_comfy_vram_for_stage(
             return 0
     loaded_models = getattr(cmm, "current_loaded_models", None) if cmm is not None else None
     keep_objs = None
+    partial_cache = {}
+
+    def _is_partial_cached(lm):
+        lm_id = id(lm)
+        cached = partial_cache.get(lm_id)
+        if cached is None:
+            cached = _is_partially_unloaded_model(lm, phys_total=_phys_total or 0)
+            partial_cache[lm_id] = cached
+        return cached
+
     zombies = []
     if force_full_evict_idle_non_kept and isinstance(loaded_models, list) and loaded_models:
         keep_objs = _normalize_keep_patchers(keep_patchers) + _snapshot_active_stage_patchers()
         zombies = [
             lm
-            for lm in _idle_eviction_candidates(loaded_models, cuda_dev, keep_objs, cmm=cmm)
-            if _is_partially_unloaded_model(lm)
+            for lm in _idle_eviction_candidates(
+                loaded_models,
+                cuda_dev,
+                keep_objs,
+                cmm=cmm,
+                phys_total=_phys_total or 0,
+                partial_cache=partial_cache,
+            )
+            if _is_partial_cached(lm)
         ]
     if phys_free >= needed and not zombies:
         return phys_free
@@ -894,17 +1941,37 @@ def reclaim_comfy_vram_for_stage(
                 if phys_free >= needed:
                     return phys_free
 
+        # Soft-offload VRAM from passive-GC'd cached native VAEs (keeping Host backup warm)
+        # before evicting live resident models.
+        if phys_free < needed:
+            dead_vae_freed = _soft_offload_dead_vae_cache_vram(cuda_dev)
+            if dead_vae_freed > 0:
+                _flush_cache()
+                updated, _ = _cuda_mem_get_info(torch, cuda_dev)
+                if updated is not None:
+                    phys_free = updated
+                if phys_free >= needed:
+                    return phys_free
+
         # Step 1 (when force_full_evict_idle_non_kept): cleanly full-unload eligible idle non-kept
         # models via LoadedModel.model_unload() BEFORE calling cmm.free_memory(), skipping ComfyUI's
         # partial-unload host-pin/unpin storm. Instant AIMDO dynamic & QuantFunc evictions run ahead
         # of legacy non-AIMDO third-party ModelPatcher pageable CPU DtoH transfers, and non-zombie
         # legacy models are evicted only when free VRAM actually remains below needed.
         if force_full_evict_idle_non_kept and isinstance(loaded_models, list):
-            candidates = _idle_eviction_candidates(loaded_models, cuda_dev, keep_objs, cmm=cmm)
+            candidates = _idle_eviction_candidates(
+                loaded_models,
+                cuda_dev,
+                keep_objs,
+                cmm=cmm,
+                phys_total=_phys_total or 0,
+                partial_cache=partial_cache,
+            )
             cmm_free_sufficient = None
+            surgical_candidates = []
             for lm in candidates:
                 need_more = phys_free < needed
-                is_zombie = _is_partially_unloaded_model(lm)
+                is_zombie = _is_partial_cached(lm)
                 if not need_more and not is_zombie:
                     continue
                 if not is_zombie and _classify_loaded_model_evict_kind(lm, cmm) == "legacy":
@@ -914,13 +1981,61 @@ def reclaim_comfy_vram_for_stage(
                         continue
                 if not any(cur is lm for cur in loaded_models) or _is_dead_loaded_model(lm):
                     continue
-                if _unload_loaded_model_full(lm, loaded_models):
+                did_reclaim = False
+                used_surgical = False
+                if (
+                    allow_surgical_partial
+                    and not is_zombie
+                    and need_more
+                    and _is_qf_surgical_partial_capable(lm)
+                ):
+                    did_reclaim = _try_surgical_partial_unload_loaded_model(
+                        lm, max(0, needed - phys_free), torch_mod=torch
+                    )
+                    used_surgical = did_reclaim
+                if not did_reclaim:
+                    did_reclaim = _unload_loaded_model_full(lm, loaded_models)
+                if did_reclaim:
+                    if used_surgical:
+                        surgical_candidates.append(lm)
                     _flush_cache()
                     updated, _ = _cuda_mem_get_info(torch, cuda_dev)
                     if updated is None:
                         updated = _safe_cmm_free_memory(cmm, cuda_dev)
                     if updated is not None:
                         phys_free = updated
+            # Bounded surgical top-up when Pass 1 left phys_free slightly shy of needed (e.g. block
+            # granularity or CUDA allocator fragmentation) so we avoid falling into ComfyUI's
+            # free_memory() -> LoadedModel.model_unload() -> detach() cliff.
+            if phys_free < needed and allow_surgical_partial and surgical_candidates:
+                for _top_round in (0, 1):
+                    if phys_free >= needed:
+                        break
+                    made_progress = False
+                    for lm in list(surgical_candidates):
+                        if phys_free >= needed:
+                            break
+                        if not any(cur is lm for cur in loaded_models) or _is_dead_loaded_model(lm):
+                            continue
+                        if not _is_qf_surgical_partial_capable(lm):
+                            continue
+                        prev_free = phys_free
+                        top_ok = _try_surgical_partial_unload_loaded_model(
+                            lm, max(0, needed - phys_free), torch_mod=torch
+                        )
+                        if not top_ok:
+                            top_ok = _unload_loaded_model_full(lm, loaded_models)
+                        if top_ok:
+                            _flush_cache()
+                            updated, _ = _cuda_mem_get_info(torch, cuda_dev)
+                            if updated is None:
+                                updated = _safe_cmm_free_memory(cmm, cuda_dev)
+                            if updated is not None:
+                                phys_free = updated
+                            if phys_free > prev_free:
+                                made_progress = True
+                    if not made_progress:
+                        break
             if phys_free >= needed:
                 return phys_free
             if cmm_free_sufficient is not None and cmm_free_sufficient >= needed:
@@ -1233,13 +2348,16 @@ def is_handle_protected_in_free_memory(patcher, model=None, eng=None):
     return False
 
 
+_NATIVE_STATUS_RE = re.compile(r"\bstatus\s+(\d+)\b")
+
+
 def is_oom_exception(exc):
     """Detect structured QF_ERR_OOM, torch.cuda.OutOfMemoryError, MemoryError, or OOM messages."""
     if exc is None:
         return False
     st = getattr(exc, "qf_status", None)
-    if isinstance(st, int) and not isinstance(st, bool) and st == _cs.QF_ERR_OOM:
-        return True
+    if isinstance(st, int) and not isinstance(st, bool):
+        return st == _cs.QF_ERR_OOM
     try:
         import torch  # noqa: PLC0415
         oom_cls = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
@@ -1250,6 +2368,9 @@ def is_oom_exception(exc):
     if isinstance(exc, MemoryError):
         return True
     msg = str(exc).lower()
+    m_status = _NATIVE_STATUS_RE.search(msg)
+    if m_status is not None and int(m_status.group(1)) != _cs.QF_ERR_OOM:
+        return False
     return (
         "out of memory" in msg
         or "qf_err_oom" in msg
@@ -1277,29 +2398,45 @@ def _run_holder_post_unload_cb(hld, *, log_obj=None, context: str = "_post_unloa
         return
     try:
         post_cb()
+        try:
+            hld._qf_post_unload_idle_ran = True  # noqa: SLF001
+        except Exception:  # noqa: BLE001
+            pass
     except Exception as exc:  # noqa: BLE001
         eff_log = log_obj if log_obj is not None else _cb.logger(__name__)
         eff_log.warning("[qf_native] FastCLIP %s failed: %s", context, exc)
 
 
-def safe_resident_vram_bytes(handle, *, non_blocking: bool = False):
-    """Best-effort query of resident VRAM bytes on any QuantFunc handle; returns 0 on error."""
+def safe_resident_vram_bytes_or_none(handle, *, non_blocking: bool = False):
+    """Query resident VRAM bytes on any QuantFunc handle; returns None if missing/unsupported/error."""
     if handle is None:
         return 0
     fn = getattr(handle, "resident_vram_bytes", None)
     if not callable(fn):
-        return 0
+        return None
     try:
         if non_blocking:
             try:
                 params = inspect.signature(fn).parameters
                 if "non_blocking" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
-                    return max(0, int(fn(non_blocking=True) or 0))
+                    val = fn(non_blocking=True)
+                else:
+                    val = fn()
             except (TypeError, ValueError):
-                pass
-        return max(0, int(fn() or 0))
+                val = fn()
+        else:
+            val = fn()
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            return None
+        return int(val)
     except Exception:  # noqa: BLE001
-        return 0
+        return None
+
+
+def safe_resident_vram_bytes(handle, *, non_blocking: bool = False):
+    """Best-effort query of resident VRAM bytes on any QuantFunc handle; returns 0 on error."""
+    res = safe_resident_vram_bytes_or_none(handle, non_blocking=non_blocking)
+    return 0 if res is None else int(res)
 
 
 def _is_raw_handle_shared_in_caches(handle):
@@ -1799,7 +2936,8 @@ def device_supports_native_bf16(device=None, lib=None):
 
 _FORBIDDEN_CREATE_KEYS = frozenset({
     "cache_mode", "cache_thresh", "step_cache", "block_cache",
-    "step_cache_thresh", "block_cache_thresh",
+    "step_cache_thresh", "block_cache_thresh", "step_cache_diff_beta",
+    "ref_mask_flag",
     "cat_keep_ratio", "cat_external_signal",
     "sparse", "sparse_cdf", "sol", "sol_s2", "s2_cubin_path",
     "quality", "video_enhance", "audio_enhance",
@@ -1833,7 +2971,7 @@ def _refuse_session_knobs_in_create(config_json):
 
 
 def validate_create_config(config_json):
-    """Enforce deep retired-key refusal and top-level 22-key CREATE_CONFIG_ALLOWLIST (fail-closed)."""
+    """Enforce deep retired-key refusal and top-level 23-key CREATE_CONFIG_ALLOWLIST (fail-closed)."""
     if config_json is None:
         return None
     if isinstance(config_json, (str, bytes, bytearray)):
@@ -1922,7 +3060,7 @@ def _normalize_cfg_context_pairs(raw_pairs):
 
 
 def validate_session_options(options_json, *, lib=None):
-    """Enforce top-level SESSION_OPTIONS_ALLOWLIST, bounds, and <0.0.30 V030_SESSION_KEYS degradation."""
+    """Enforce top-level SESSION_OPTIONS_ALLOWLIST, bounds, and <0.0.30/<0.0.31 session-key gates."""
     if options_json is None:
         return {}
     if isinstance(options_json, (str, bytes, bytearray)):
@@ -1952,6 +3090,10 @@ def validate_session_options(options_json, *, lib=None):
         out["cuda_graph_mode"] = _qf_allowlists.normalize_cuda_graph_mode(out["cuda_graph_mode"])
     if "allow_empty_ref_step" in out and out["allow_empty_ref_step"] is not None:
         out["allow_empty_ref_step"] = _qf_allowlists.normalize_allow_empty_ref_step(out["allow_empty_ref_step"])
+    if "ref_mask_flag" in out and out["ref_mask_flag"] is not None:
+        out["ref_mask_flag"] = _qf_allowlists.normalize_ref_mask_flag(out["ref_mask_flag"])
+    if "step_cache_diff_beta" in out and out["step_cache_diff_beta"] is not None:
+        out["step_cache_diff_beta"] = _qf_allowlists.normalize_step_cache_diff_beta(out["step_cache_diff_beta"])
     ref_norm = normalize_refine_options(out)
     out.update(ref_norm)
     if lib is not None and _vp.is_real_or_versioned_engine_lib(lib) and not _vp.engine_supports_v030(lib):
@@ -1971,6 +3113,21 @@ def validate_session_options(options_json, *, lib=None):
                     _vp.assert_engine_supports_v030(lib, "allow_empty_ref_step=True")
             elif v30_key == "refine_steps":
                 _vp.assert_engine_supports_v030(lib, "refine_steps")
+    if lib is not None and _vp.is_real_or_versioned_engine_lib(lib) and not _vp.engine_supports_v031(lib):
+        for v31_key in _qf_allowlists.V031_SESSION_KEYS:
+            if v31_key not in out:
+                continue
+            val = out[v31_key]
+            if v31_key == "step_cache_diff_beta":
+                if val is None or val == 0.0:
+                    out.pop(v31_key, None)
+                else:
+                    _vp.assert_engine_supports_v031(lib, f"step_cache_diff_beta={val!r}")
+            elif v31_key == "ref_mask_flag":
+                if val is None:
+                    out.pop(v31_key, None)
+                else:
+                    _vp.assert_engine_supports_v031(lib, f"ref_mask_flag={val!r}")
     return out
 
 
@@ -2226,7 +3383,36 @@ def create_transformer(lib, *, create_params=None, **create_kwargs):
             raise RuntimeError(
                 f"QuantFunc PC Engine unsupported configuration or GPU (consumer SM 7.5/8.6/8.9/12.0 required): {detail}")
         raise RuntimeError(f"QuantFunc engine failed to load transformer (status {st}): {detail}")
+    _maybe_log_free_wm_notice_from_cfg(
+        lib,
+        device_id=max(0, int(getattr(p, "device_id", 0) or 0)),
+        config_json=getattr(p, "config_json", None),
+    )
     return handle
+
+
+def _maybe_log_free_wm_notice_from_cfg(lib, *, device_id=0, config_json=None):
+    """Best-effort one-time Perpetual Free (Watermarked) notice after successful native create."""
+    lic_path = None
+    try:
+        cfg_doc = None
+        if isinstance(config_json, dict):
+            cfg_doc = config_json
+        elif config_json:
+            cfg_txt = (
+                bytes(config_json).decode("utf-8", "replace")
+                if isinstance(config_json, (bytes, bytearray))
+                else str(config_json)
+            )
+            cfg_doc = json.loads(cfg_txt)
+        if isinstance(cfg_doc, dict) and isinstance(cfg_doc.get("license_path"), str):
+            lic_path = cfg_doc["license_path"].strip() or None
+    except Exception:  # noqa: BLE001
+        lic_path = None
+    try:
+        _au.maybe_log_free_wm_notice(lib, device_id=max(0, int(device_id or 0)), license_path=lic_path)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _is_interpreter_finalizing(obj, g):
@@ -2255,6 +3441,12 @@ _LIVE_XFM_HANDLES_LOCK = threading.RLock()
 def live_xfm_handles():
     """Return a thread-safe snapshot list of live QFEngineHandle instances."""
     _cs._drain_deferred_raw_c_destroys()
+    with _LIVE_XFM_HANDLES_LOCK:
+        return list(_LIVE_XFM_HANDLES)
+
+
+def live_xfm_handles_readonly():
+    """Return a read-only snapshot list of live QFEngineHandle instances without draining deferred destroys."""
     with _LIVE_XFM_HANDLES_LOCK:
         return list(_LIVE_XFM_HANDLES)
 
@@ -2959,6 +4151,12 @@ def live_vae_handles():
         return list(_LIVE_VAE_HANDLES)
 
 
+def live_vae_handles_readonly():
+    """Return a read-only snapshot list of live VAE/AudioVAE/Upscaler handles without draining deferred destroys."""
+    with _LIVE_VAE_HANDLES_LOCK:
+        return list(_LIVE_VAE_HANDLES)
+
+
 def register_vae_shutdown_hook(fn):
     """Register an idempotent pre-finalization hook invoked before orphan VAE handle teardown."""
     if not callable(fn):
@@ -2966,6 +4164,46 @@ def register_vae_shutdown_hook(fn):
     with _LIVE_VAE_HANDLES_LOCK:
         if fn not in _VAE_SHUTDOWN_HOOKS:
             _VAE_SHUTDOWN_HOOKS.append(fn)
+
+
+def _rewrite_config_api_key(config_json, api_key_override):
+    """Extract auth overrides and overwrite/strip stale config_json api_key when api_key_override is given."""
+    cfg_key, cfg_url, cfg_cache = _au._extract_auth_overrides_from_config(config_json)
+    if api_key_override is None:
+        return config_json, cfg_key, cfg_url, cfg_cache
+    if not isinstance(api_key_override, str):
+        raise ValueError(f"api_key_override must be a string or None, got {type(api_key_override).__name__}")
+    raw_ov = api_key_override.strip()
+    if not raw_ov:
+        ov_str = ""
+    else:
+        resolved = _au._resolve_api_key_override(raw_ov)
+        if not resolved:
+            raise ValueError("api_key_override could not be resolved to an API key")
+        ov_str = resolved.strip()
+    eff_cfg = config_json
+    if config_json is not None:
+        if isinstance(config_json, dict):
+            doc = dict(config_json)
+            if "api_key" in doc:
+                if ov_str:
+                    doc["api_key"] = ov_str
+                else:
+                    doc.pop("api_key", None)
+            eff_cfg = doc
+        elif isinstance(config_json, (str, bytes, bytearray)):
+            try:
+                raw_s = bytes(config_json).decode("utf-8") if isinstance(config_json, (bytes, bytearray)) else config_json
+                parsed = json.loads(raw_s)
+                if isinstance(parsed, dict) and "api_key" in parsed:
+                    if ov_str:
+                        parsed["api_key"] = ov_str
+                    else:
+                        parsed.pop("api_key", None)
+                    eff_cfg = json.dumps(parsed, allow_nan=False)
+            except (ValueError, UnicodeDecodeError):
+                eff_cfg = config_json
+    return eff_cfg, (ov_str or None), cfg_url, cfg_cache
 
 
 def make_vae_create_params(*, weights_path, device_id=0, config_json=None):
@@ -2990,7 +4228,7 @@ def make_vae_create_params(*, weights_path, device_id=0, config_json=None):
     return p
 
 
-def estimate_vae_vram(lib, create_params, *, api_key_override=None, _sync_auth=True):
+def estimate_vae_vram(lib, create_params, *, api_key_override=None, server_url=None, cache_dir=None, _sync_auth=True):
     """Header-only VAE VRAM estimate via qf_vae_estimate_vram (no GPU allocation)."""
     if not _dl.has_native_vae_api(lib):
         return _cs.ColdNeed(None, None)
@@ -2998,9 +4236,12 @@ def estimate_vae_vram(lib, create_params, *, api_key_override=None, _sync_auth=T
     if fn is None or not callable(fn):
         return _cs.ColdNeed(None, None)
     if _sync_auth:
+        cfg_key, cfg_url, cfg_cache = _au._extract_auth_overrides_from_config(getattr(create_params, "config_json", None))
         _au._sync_native_auth_config(
             lib,
-            api_key_override=api_key_override,
+            api_key_override=api_key_override if api_key_override is not None else cfg_key,
+            server_url=server_url if server_url is not None else cfg_url,
+            cache_dir=cache_dir if cache_dir is not None else cfg_cache,
             device_id=max(0, int(getattr(create_params, "device_id", 0) or 0)),
         )
     est = _cs.QFVramEstimate(struct_size=ctypes.sizeof(_cs.QFVramEstimate))
@@ -3042,9 +4283,15 @@ class QFVaeEngineHandle:
             raise QFVaeUnsupportedError(
                 "QuantFunc engine library does not provide native VAE C-API symbols"
             )
-        p = make_vae_create_params(weights_path=weights_path, device_id=device_id, config_json=config_json)
-        _, _, ov_cache = _au._extract_auth_overrides_from_config(config_json)
-        _au._sync_native_auth_config(lib, api_key_override=api_key_override, cache_dir=ov_cache, device_id=max(0, int(device_id)))
+        eff_cfg, eff_key, ov_url, ov_cache = _rewrite_config_api_key(config_json, api_key_override)
+        p = make_vae_create_params(weights_path=weights_path, device_id=device_id, config_json=eff_cfg)
+        _au._sync_native_auth_config(
+            lib,
+            api_key_override=eff_key,
+            server_url=ov_url,
+            cache_dir=ov_cache,
+            device_id=max(0, int(device_id)),
+        )
         cold = cold_estimate if (cold_estimate is not None and getattr(cold_estimate, "bytes", None) is not None) else None
         if cold is None:
             try:
@@ -3081,6 +4328,7 @@ class QFVaeEngineHandle:
                 inst.capacity_bytes = int(inst.resident_vram_bytes())
             except Exception:  # noqa: BLE001
                 pass
+        _maybe_log_free_wm_notice_from_cfg(lib, device_id=device_id, config_json=config_json)
         return inst
 
     def __init__(self, lib, vae, *, capacity_bytes=0, cold_estimate=None, device_id=0):
@@ -3409,18 +4657,33 @@ def make_audio_vae_create_params(*, weights_path, device_id=0, config_json=None)
     p._keep = [_cs._enc(weights_path)]
     p.weights_path = p._keep[0]
     if config_json is not None:
+        parsed = None
         if isinstance(config_json, dict):
-            filtered = {k: v for k, v in config_json.items() if k in AUDIO_VAE_CREATE_CONFIG_ALLOWLIST}
-            cj = json.dumps(filtered, allow_nan=False) if filtered else None
+            parsed = config_json
+        elif isinstance(config_json, (str, bytes, bytearray)):
+            raw_s = bytes(config_json).decode("utf-8") if isinstance(config_json, (bytes, bytearray)) else config_json
+            if raw_s.strip():
+                try:
+                    obj = json.loads(raw_s)
+                except ValueError as exc:
+                    raise ValueError(f"audio vae config_json must be valid JSON object: {exc}") from exc
+                if not isinstance(obj, dict):
+                    raise ValueError(f"audio vae config_json must be a JSON object, got {type(obj).__name__}")
+                parsed = obj
         else:
-            cj = config_json
-        if cj is not None:
-            p._keep.append(_cs._enc(cj))
-            p.config_json = p._keep[-1]
+            raise ValueError(
+                f"audio vae config_json must be a dict, str, bytes, or None, got {type(config_json).__name__}"
+            )
+        if parsed is not None:
+            filtered = {k: v for k, v in parsed.items() if k in AUDIO_VAE_CREATE_CONFIG_ALLOWLIST}
+            cj = json.dumps(filtered, allow_nan=False) if filtered else None
+            if cj is not None:
+                p._keep.append(_cs._enc(cj))
+                p.config_json = p._keep[-1]
     return p
 
 
-def estimate_audio_vae_vram(lib, create_params, *, api_key_override=None, _sync_auth=True):
+def estimate_audio_vae_vram(lib, create_params, *, api_key_override=None, server_url=None, cache_dir=None, _sync_auth=True):
     """Header-only Audio VAE VRAM estimate via qf_audio_vae_estimate_vram."""
     if not _dl.has_native_audio_api(lib):
         return _cs.ColdNeed(None, None)
@@ -3428,9 +4691,12 @@ def estimate_audio_vae_vram(lib, create_params, *, api_key_override=None, _sync_
     if fn is None or not callable(fn):
         return _cs.ColdNeed(None, None)
     if _sync_auth:
+        cfg_key, cfg_url, cfg_cache = _au._extract_auth_overrides_from_config(getattr(create_params, "config_json", None))
         _au._sync_native_auth_config(
             lib,
-            api_key_override=api_key_override,
+            api_key_override=api_key_override if api_key_override is not None else cfg_key,
+            server_url=server_url if server_url is not None else cfg_url,
+            cache_dir=cache_dir if cache_dir is not None else cfg_cache,
             device_id=max(0, int(getattr(create_params, "device_id", 0) or 0)),
         )
     est = _cs.QFVramEstimate(struct_size=ctypes.sizeof(_cs.QFVramEstimate))
@@ -3498,9 +4764,15 @@ class QFAudioVaeEngineHandle(QFVaeEngineHandle):
             raise QFVaeUnsupportedError(
                 "QuantFunc engine library does not provide native Audio VAE C-API symbols"
             )
-        p = make_audio_vae_create_params(weights_path=weights_path, device_id=device_id, config_json=config_json)
-        _, _, ov_cache = _au._extract_auth_overrides_from_config(config_json)
-        _au._sync_native_auth_config(lib, api_key_override=api_key_override, cache_dir=ov_cache, device_id=max(0, int(device_id)))
+        eff_cfg, eff_key, ov_url, ov_cache = _rewrite_config_api_key(config_json, api_key_override)
+        p = make_audio_vae_create_params(weights_path=weights_path, device_id=device_id, config_json=eff_cfg)
+        _au._sync_native_auth_config(
+            lib,
+            api_key_override=eff_key,
+            server_url=ov_url,
+            cache_dir=ov_cache,
+            device_id=max(0, int(device_id)),
+        )
         cold = cold_estimate if (cold_estimate is not None and getattr(cold_estimate, "bytes", None) is not None) else None
         if cold is None:
             try:
@@ -3537,6 +4809,7 @@ class QFAudioVaeEngineHandle(QFVaeEngineHandle):
                 inst.capacity_bytes = int(inst.resident_vram_bytes())
             except Exception:  # noqa: BLE001
                 pass
+        _maybe_log_free_wm_notice_from_cfg(lib, device_id=device_id, config_json=config_json)
         return inst
 
     _native_destroy_fn_name = "qf_audio_vae_destroy"

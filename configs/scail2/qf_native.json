@@ -1,0 +1,84 @@
+{
+  "family": "scail2",
+  "display": "SCAIL-2 (14B Animation & Character Replacement)",
+  "notes": "SCAIL-2 14B video-only animation and character replacement transformer (single/multi-reference, optional half-resolution pose guide, binary identity masks, and long-video chunk continuation); legacy SCAIL-Preview and Wan 2.1 checkpoints are refused fail-closed.",
+  "min_engine_version": "0.0.31",
+  "require_header_check": true,
+  "allowed_geometries": [
+    {
+      "variant": "14b",
+      "dim": 5120,
+      "num_heads": 40,
+      "head_dim": 128,
+      "in_dim": 20,
+      "mask_dim": 28,
+      "out_dim": 16,
+      "ffn_dim": 13824,
+      "num_layers": 40,
+      "clip_dim": 1280,
+      "text_dim": 4096,
+      "patch_size": [
+        1,
+        2,
+        2
+      ]
+    }
+  ],
+  "concat_mask_channels": 4,
+  "max_av_conds": 16,
+  "max_clip_seq_len": 4096,
+  "rope_scale_min": 0.001,
+  "rope_scale_max": 1000.0,
+  "required_anchors": [
+    "patch_embedding_mask.weight",
+    "patch_embedding_pose.weight",
+    "patch_embedding.weight",
+    "head.modulation",
+    "img_emb.proj.1.weight"
+  ],
+  "required_block0_linear_stems": [
+    "blocks.0.cross_attn.k_img"
+  ],
+  "exclude_tensor_hints": [
+    "vace_",
+    "control_adapter.",
+    "casual_audio_encoder.",
+    "audio_proj.",
+    "face_adapter.",
+    "patch_embedding_global.",
+    "lq_proj_in.",
+    "ref_conv.",
+    "condition_embedder.image_embedder.",
+    ".attn2.add_k_proj.",
+    ".attn2.add_v_proj.",
+    ".attn2.norm_added_k.",
+    "double_blocks.",
+    "single_blocks.",
+    "input_blocks.",
+    "middle_block.",
+    "output_blocks."
+  ],
+  "sampling_settings": {
+    "shift": 5.0
+  },
+  "file_hints": {
+    "transformer1": [
+      "*scail*2*convrot*",
+      "*scail*2*fp8*",
+      "*scail*2*fp16*",
+      "*scail*2*nvfp4*",
+      "*scail*2*quantfunc*"
+    ]
+  },
+  "exclude_file_hints": [
+    "*vae*",
+    "*text_encoder*",
+    "*umt5*",
+    "*t5*",
+    "*clip*",
+    "*lora*",
+    "*mxfp8*",
+    "*mxpf8*",
+    "*preview*"
+  ]
+}

@@ -1,9 +1,8 @@
-"""Frozen v0.0.30 create_config (23-key) & session_options (48-key) allowlists and validators.
+"""Frozen v0.0.31 create_config (23-key) & session_options (50-key) allowlists and validators.
 
-Byte-locked to design_v030_phase0_frozen_abi_contract.md Sec.3.3:
+Byte-locked to v0.0.30 frozen ABI + v0.0.31 additive session options:
   - CREATE_CONFIG_ALLOWLIST (23 keys): + "weight_bit_mode" ("auto"|"w4"|"a4w3"|"a4w2")
-  - SESSION_OPTIONS_ALLOWLIST (48 keys): + "refine_steps", "prefix_2x", "cuda_graph_mode",
-    "allow_empty_ref_step"
+  - SESSION_OPTIONS_ALLOWLIST (50 keys): + "ref_mask_flag", "step_cache_diff_beta"
 """
 from __future__ import annotations
 
@@ -35,10 +34,12 @@ SESSION_OPTIONS_ALLOWLIST = frozenset({
     "parallel_rank_pin", "refine_step_pct", "refine_algo", "refine_step_anchor",
     "cfg_context_pairs",
     "refine_steps", "prefix_2x", "cuda_graph_mode", "allow_empty_ref_step",
+    "ref_mask_flag", "step_cache_diff_beta",
 })
 
 V030_CREATE_CONFIG_KEYS = frozenset({"weight_bit_mode"})
 V030_SESSION_KEYS = frozenset({"refine_steps", "prefix_2x", "cuda_graph_mode", "allow_empty_ref_step"})
+V031_SESSION_KEYS = frozenset({"ref_mask_flag", "step_cache_diff_beta"})
 
 VALID_WEIGHT_BIT_MODES = frozenset({"auto", "w4", "a4w3", "a4w2"})
 VALID_PREFIX_2X_MODES = frozenset({"auto", "on", "off"})
@@ -102,6 +103,27 @@ def normalize_allow_empty_ref_step(value: Any) -> bool:
             f"CA_OPT_AERS: allow_empty_ref_step must be a boolean, got {value!r}"
         )
     return value
+
+
+def normalize_ref_mask_flag(value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(
+            f"CA_OPT_RMF_T: ref_mask_flag must be a boolean, got {value!r}"
+        )
+    return value
+
+
+def normalize_step_cache_diff_beta(value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(
+            f"CA_OPT_SCB: step_cache_diff_beta must be a finite number in [0.0, 1.0], got {value!r}"
+        )
+    fp = float(value)
+    if not math.isfinite(fp) or fp < 0.0 or fp > 1.0:
+        raise ValueError(
+            f"CA_OPT_SCB: step_cache_diff_beta must be finite in [0.0, 1.0], got {value!r}"
+        )
+    return fp
 
 
 def normalize_refine_options(opts: Any) -> dict[str, Any]:

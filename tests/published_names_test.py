@@ -374,6 +374,20 @@ def main():
         # flashvsr (2)
         ("flashvsr", "*flashvsr*", "flashvsr_1.3b.safetensors"),
         ("flashvsr", "*flash_vsr*", "flash_vsr_1.3b.safetensors"),
+        # scail2 (5)
+        ("scail2", "*scail*2*convrot*", "wan2.1_14B_SCAIL_2_int8_convrot.safetensors"),
+        ("scail2", "*scail*2*fp8*", "wan2.1_14B_SCAIL_2_fp8_scaled.safetensors"),
+        ("scail2", "*scail*2*fp16*", "wan2.1_14B_SCAIL_2_fp16.safetensors"),
+        ("scail2", "*scail*2*nvfp4*", "scail2_14b_nvfp4.safetensors"),
+        ("scail2", "*scail*2*quantfunc*", "scail2_14b_quantfunc_int4.safetensors"),
+        # kandinsky_imagesr (3)
+        ("kandinsky_imagesr", "*kandinsky*imagesr*", "kandinsky_imagesr_2_base_4b.safetensors"),
+        ("kandinsky_imagesr", "*kandinsky*image_sr*", "kandinsky_image_sr_2_flash_2b.safetensors"),
+        ("kandinsky_imagesr", "*kandinsky*image-sr*", "kandinsky-image-sr-2-base.safetensors"),
+        # kandinsky_vsr (3)
+        ("kandinsky_vsr", "*kandinsky*vsr*", "kandinsky_6_vsr_2_distilled.safetensors"),
+        ("kandinsky_vsr", "*kandinsky*video_sr*", "kandinsky_6_video_sr_2.safetensors"),
+        ("kandinsky_vsr", "*kandinsky*video-sr*", "kandinsky-6-video-sr-2.safetensors"),
     ]
     all_preset_names = sorted(presets)
     actual_added = {

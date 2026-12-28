@@ -1,4 +1,4 @@
-"""L4 QuantFunc DiT model loader nodes (all 13 families) and family registry."""
+"""L4 QuantFunc DiT model loader nodes (all 14 families) and family registry."""
 import importlib
 import inspect
 import json
@@ -9,13 +9,25 @@ import sys
 from .. import _facade as _qf_fac_n
 from . import utility_nodes as _util
 
+_MULTIMODAL_VLM_FAMILIES = frozenset({
+    "minimax-h3",
+    "minimax-h3-image",
+    "qwen-image",
+    "qwenimage21",
+    "moss-image",
+    "ideogram46",
+    "fibo2",
+    "flux3",
+    "krea2",
+})
+
 if _util._IMPORT_OK:
     _FAMILY_MODULES = (
         "qf_ltx_modelpatcher", "qf_h3_modelpatcher", "qf_krea2_modelpatcher",
         "qf_qwenimage21_modelpatcher", "qf_h3_image_modelpatcher", "qf_moss_modelpatcher",
         "qf_flux2_modelpatcher", "qf_flux3_modelpatcher", "qf_qwen_image_modelpatcher",
-        "qf_wan_modelpatcher", "qf_ideogram46_modelpatcher", "qf_zimage_modelpatcher",
-        "qf_fibo2_modelpatcher",
+        "qf_wan_modelpatcher", "qf_scail2_modelpatcher", "qf_ideogram46_modelpatcher",
+        "qf_zimage_modelpatcher", "qf_fibo2_modelpatcher",
     )
     _FAMILY_BUILDERS = {}
     _FAMILY_MATCHERS = []
@@ -29,8 +41,8 @@ if _util._IMPORT_OK:
             "peek_engine": _util._peek_engine,
             "estimate_engine": _util._estimate_engine,
             "recipe_key": _util._canonical_recipe_key,
-            "retire_engine": lambda ckey, real, req: _util._retire_handle(
-                ckey, real, req, keep_binding=True, reason="unload_all_models"
+            "retire_engine": lambda ckey, real, req, destroy=True: _util._retire_handle(
+                ckey, real, req, keep_binding=False, reason="unload_all_models", destroy=destroy
             ),
         }
         for mod_name in _FAMILY_MODULES:
@@ -169,12 +181,39 @@ if _util._IMPORT_OK:
             if par_token is not None:
                 par_cv.reset(par_token)
             _util.qfmp.LOADER_SIG.reset(token)
-        pf_fn = getattr(_util, "_start_os_pagecache_prefetch", None)
-        if pf_fn is not None:
-            try:
-                pf_fn(xfm1)
-            except Exception:  # noqa: BLE001
-                pass
+        bg_started = False
+        try:
+            first_item = res[0] if isinstance(res, tuple) and res else res
+            mdl = getattr(first_item, "model", None)
+            eng = getattr(mdl, "_qf", None) if mdl is not None else None
+            start_bg = getattr(eng, "start_bg_preload", None) if eng is not None else None
+            if callable(start_bg):
+                enc_res_fn = getattr(_qfe_mod, "default_bg_dit_enc_reserve_bytes", None)
+                enc_reserve = 0
+                if callable(enc_res_fn):
+                    try:
+                        enc_reserve = int(
+                            enc_res_fn(
+                                int(getattr(eng, "device_id", 0) or 0),
+                                is_multimodal=(family in _MULTIMODAL_VLM_FAMILIES),
+                            )
+                            or 0
+                        )
+                    except Exception:  # noqa: BLE001
+                        enc_reserve = 0
+                try:
+                    bg_started = bool(start_bg(enc_reserve_bytes=enc_reserve))
+                except TypeError:
+                    bg_started = bool(start_bg())
+        except Exception:  # noqa: BLE001
+            bg_started = False
+        if not bg_started:
+            pf_fn = getattr(_util, "_start_os_pagecache_prefetch", None)
+            if pf_fn is not None:
+                try:
+                    pf_fn(xfm1)
+                except Exception:  # noqa: BLE001
+                    pass
         return res
 
     _STEP_CACHE_INPUT = ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.005,
@@ -988,6 +1027,52 @@ if _util._IMPORT_OK:
             "Loads a QuantFunc Wan 2.2 video model (A14B T2V/I2V High/Low experts and TI2V-5B; Wan 2.1 is not "
             "supported) for ComfyUI's standard samplers - use it in place of the usual diffusion-model loader. "
             + _COMMON_LIMITS)
+
+        def load(self, transformer, model_config=None,
+                 attention_backend="auto", sparse_attn=None, sol_start_percent=None, sol_end_percent=None,
+                 step_cache=0.0, block_cache=0.0, quality_enhance=None, pinned_memory=False,
+                 quality=None, sol_tau=None, sol_version=None, sol_enabled=None,
+                 sol_window_enabled=None, sol_min_tokens=None, sol_sink_conditioning=None,
+                 parallel_config=None,
+                 refine_steps=None, refine_step_anchor="auto", refine_step_pct=None, gpu_devices="auto"):
+            p, _ = self._load_common(
+                transformer, model_config, attention_backend, quality_enhance, quality, pinned_memory,
+                sparse_attn, sol_tau, sol_version, sol_enabled, sol_window_enabled,
+                sol_start_percent, sol_end_percent, sol_min_tokens, sol_sink_conditioning,
+                step_cache=step_cache, block_cache=block_cache, parallel_config=parallel_config,
+                refine_steps=refine_steps, refine_step_pct=refine_step_pct, refine_step_anchor=refine_step_anchor,
+                gpu_devices=gpu_devices)
+            return (p,)
+
+    class QuantFuncScail2Loader(_QuantFuncLoaderBase):
+        """SCAIL-2 (14B animation and character replacement) video loader."""
+
+        QF_FAMILY = "scail2"
+        _SUPPORTS_STAGE_SPLIT_ODD_WORLD = True
+
+        @classmethod
+        def INPUT_TYPES(cls):
+            return {"required": {
+                "transformer": (_util._transformer_choices(),
+                                {"tooltip": "The QuantFunc SCAIL-2 model file in models/diffusion_models (14B animation and character replacement; legacy Preview and Wan 2.1 are not supported)."}),
+            }, "optional": {
+                "model_config": _model_config_input("scail2"),
+                "attention_backend": _attn_backend_input(),
+                "sparse_attn": _SPARSE_ATTN_ON_INPUT,
+                "step_cache": _STEP_CACHE_INPUT,
+                "block_cache": _BLOCK_CACHE_INPUT,
+                "parallel_config": _util._PARALLEL_CONFIG_INPUT,
+                "quality_enhance": _QUALITY_ENHANCE_INPUT,
+                "pinned_memory": _PINNED_MEMORY_INPUT,
+                "refine_steps": _REFINE_STEPS_INPUT,
+                "refine_step_anchor": _REFINE_STEP_ANCHOR_INPUT,
+                "gpu_devices": _gpu_devices_input(),
+            }, "hidden": dict(_QUALITY_LEGACY_HIDDEN)}
+
+        DESCRIPTION = (
+            "Loads a QuantFunc SCAIL-2 video model (14B animation and character replacement with optional pose "
+            "guide and reference masks) for ComfyUI's standard samplers - use it in place of the usual "
+            "diffusion-model loader. " + _COMMON_LIMITS)
 
         def load(self, transformer, model_config=None,
                  attention_backend="auto", sparse_attn=None, sol_start_percent=None, sol_end_percent=None,

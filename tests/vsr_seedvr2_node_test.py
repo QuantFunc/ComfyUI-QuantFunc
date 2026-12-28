@@ -2606,10 +2606,25 @@ def test_lab_luminance_weight_and_t_lat_session_frames() -> None:
     std_mix = float(out_mix.std(unbiased=False).item())
     assert abs(std_keep - std_wav) < 1e-4, f"luminance_weight=1.0 must preserve post-wavelet luma std {std_wav}, got {std_keep}"
     assert abs(std_match - std_ref) < 1e-4, f"luminance_weight=0.0 must match ref luma std {std_ref}, got {std_match}"
-    expected_mix = 0.8 * out_keep + 0.2 * out_match
-    assert torch.allclose(out_mix, expected_mix, atol=1e-4), "luminance_weight=0.8 must equal 0.8*keep + 0.2*match"
-    assert abs(std_mix - (0.8 * std_keep + 0.2 * std_match)) < 1e-4 and std_mix > 0.20, (
-        f"luminance_weight=0.8 inverted? std_mix={std_mix}, keep={std_keep}, match={std_match}"
+
+    def _cie_l_star(rgb: torch.Tensor) -> torch.Tensor:
+        c01 = rgb.clamp(0.0, 1.0)
+        lin = torch.where(c01 <= 0.04045, c01 / 12.92, ((c01 + 0.055) / 1.055).clamp_min(1e-8).pow(2.4))
+        y = 0.2126729 * lin[..., 0:1] + 0.7151522 * lin[..., 1:2] + 0.0721750 * lin[..., 2:3]
+        d3 = (6.0 / 29.0) ** 3
+        k = 1.0 / (3.0 * (6.0 / 29.0) ** 2)
+        fy = torch.where(y > d3, y.clamp_min(1e-8).pow(1.0 / 3.0), y * k + (4.0 / 29.0))
+        return 116.0 * fy - 16.0
+
+    expected_l_mix = 0.8 * _cie_l_star(out_keep) + 0.2 * _cie_l_star(out_match)
+    assert torch.allclose(_cie_l_star(out_mix), expected_l_mix, atol=1e-4), (
+        "luminance_weight=0.8 must linearly blend CIE L* as 0.8*L_keep + 0.2*L_match"
+    )
+    assert std_match < std_mix < std_keep and std_mix > 0.20, (
+        f"luminance_weight=0.8 monotonicity failed: std_mix={std_mix}, keep={std_keep}, match={std_match}"
+    )
+    assert abs(std_mix - (0.8 * std_keep + 0.2 * std_match)) < 5e-3, (
+        f"luminance_weight=0.8 std_mix drifted from sRGB blend estimate: std_mix={std_mix}, keep={std_keep}, match={std_match}"
     )
 
 
