@@ -1,17 +1,14 @@
 """L2 FastCLIP submodule `probe_config`."""
 from __future__ import annotations
 
-from collections import OrderedDict
 from collections.abc import Mapping
 import contextlib
-import copy
 from ..capi import abi_helpers as _cabi
 from ..capi import vram_budget as _qf_vb
 import json
 import mmap
 import os
 import re
-import stat
 import threading
 from types import SimpleNamespace
 from typing import Any
@@ -203,10 +200,6 @@ def _clip_limits() -> SimpleNamespace:
         gemma3_rope_theta_sliding=10000.0,
         gemma3_rope_scale=8.0,
         qwen3_vl_rope_theta=5000000.0,
-        qwen3_vl_deepstack_indexes=(8, 16, 24),
-        max_deepstack_indexes=3,
-        max_vision_depth=128,
-        max_sibling_config_bytes=1024 * 1024,
         mistral3_24b_rope_theta=1000000000.0,
         mistral3_full_num_layers=40,
         embed_cache_max_rows=2048,
@@ -302,7 +295,10 @@ def _resolve_auto_clip_type(tensors: dict[str, dict[str, Any]]) -> str:
         "model.language_model.layers.0.linear_attn.A_log" in tensors
         or "model.layers.0.linear_attn.A_log" in tensors
     )
-    has_q_norm = _has_q_norm(tensors)
+    has_q_norm = (
+        "model.layers.0.self_attn.q_norm.weight" in tensors
+        or "model.language_model.layers.0.self_attn.q_norm.weight" in tensors
+    )
     k_bias = tensors.get("model.layers.0.self_attn.k_proj.bias")
     k_bias_dim = int(k_bias["shape"][0]) if k_bias and k_bias["shape"] else 0
 
@@ -321,8 +317,14 @@ def _resolve_auto_clip_type(tensors: dict[str, dict[str, Any]]) -> str:
         "model.layers.47.self_attn.q_norm.weight" in tensors
         or "model.language_model.layers.47.self_attn.q_norm.weight" in tensors
     )
-    has_gemma_post_ffn = _has_post_ffn_norm(tensors)
-    has_l5_vproj = _has_l5_vproj(tensors)
+    has_gemma_post_ffn = (
+        "model.layers.0.post_feedforward_layernorm.weight" in tensors
+        or "model.language_model.layers.0.post_feedforward_layernorm.weight" in tensors
+    )
+    has_l5_vproj = (
+        "model.layers.5.self_attn.v_proj.weight" in tensors
+        or "model.language_model.layers.5.self_attn.v_proj.weight" in tensors
+    )
     if has_gemma_l47_qnorm and (
         (
             not has_l5_vproj
@@ -379,129 +381,12 @@ def _is_embed_weight_base(name: str) -> bool:
     return base in _EMBED_WEIGHT_PREFIXES
 
 
-_CLIP_INSPECT_CACHE_MAX_ENTRIES = 8
-_CLIP_INSPECT_CACHE_MAX_BYTES = 10 << 20
-_CLIP_INSPECT_CACHE: OrderedDict[tuple[Any, ...], tuple[dict[str, Any], int]] = OrderedDict()
-_CLIP_INSPECT_CACHE_LOCK = threading.Lock()
-_CLIP_INSPECT_CACHE_STATE = SimpleNamespace(cur_bytes=0)
-
-
-def _clip_canon_path(path: str) -> str:
-    return _qfh._canon_cache_path(path)  # noqa: SLF001
-
-
-def _clip_stat4_from_stat(st: os.stat_result | Any) -> tuple[int, int, int, int] | None:
-    if st is None or not stat.S_ISREG(st.st_mode) or int(st.st_ino) == 0:
-        return None
-    return (int(st.st_size), int(st.st_mtime_ns), int(st.st_ino), int(st.st_dev))
-
-
-def _clip_stat4_regular(path: str) -> tuple[int, int, int, int] | None:
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    return _clip_stat4_from_stat(st)
-
-
-def clear_clip_inspect_cache() -> None:
-    """Clear the bounded ``stat4``-keyed CLIP safetensors inspect metadata LRU."""
-    with _CLIP_INSPECT_CACHE_LOCK:
-        _CLIP_INSPECT_CACHE.clear()
-        _CLIP_INSPECT_CACHE_STATE.cur_bytes = 0
-
-
-def _release_clip_inspect_cache(ctx: Any) -> int:
-    if ctx is not None:
-        if getattr(ctx, "device_id", None) is not None:
-            return 0
-        if bool(getattr(ctx, "preserve_small_cpu_caches", False)):
-            return 0
-    clear_clip_inspect_cache()
-    return 0
-
-
-_qfe._qf_cache_reg.CACHE_REGISTRY.register_cache(  # noqa: SLF001
-    "qf_fast_clip.inspect_cache",
-    offload_vram=None,
-    release_all=_release_clip_inspect_cache,
-    holds_gpu_resources=False,
-    symbols=("_CLIP_INSPECT_CACHE",),
-)
-
-
-def peek_cached_clip_resolved_type(
-    real_path: str,
-    type_name: str = "auto",
-    *,
-    stat4: tuple[int, int, int, int] | None = None,
-) -> str | None:
-    """Return cached ``resolved_type`` for a verified regular file without opening it, or ``None``."""
-    if stat4 is not None:
-        if len(stat4) != 4 or int(stat4[2]) == 0:
-            return None
-        s4 = (int(stat4[0]), int(stat4[1]), int(stat4[2]), int(stat4[3]))
-    else:
-        s4 = _clip_stat4_regular(real_path)
-    if s4 is None:
-        return None
-    ckey = (_clip_canon_path(real_path), s4, str(type_name))
-    with _CLIP_INSPECT_CACHE_LOCK:
-        entry = _CLIP_INSPECT_CACHE.get(ckey)
-        if entry is None:
-            return None
-        _CLIP_INSPECT_CACHE.move_to_end(ckey)
-        res = entry[0].get("resolved_type")
-        return str(res) if res is not None else None
-
-
-def _get_cached_clip_inspect(ckey: tuple[Any, ...]) -> dict[str, Any] | None:
-    with _CLIP_INSPECT_CACHE_LOCK:
-        entry = _CLIP_INSPECT_CACHE.get(ckey)
-        if entry is None:
-            return None
-        _CLIP_INSPECT_CACHE.move_to_end(ckey)
-        return copy.deepcopy(entry[0])
-
-
-def _put_cached_clip_inspect(ckey: tuple[Any, ...], result: dict[str, Any]) -> None:
-    cloned = copy.deepcopy(result)
-    est_bytes = _qfe.estimate_python_object_bytes(cloned)
-    if est_bytes <= 0 or est_bytes > _CLIP_INSPECT_CACHE_MAX_BYTES:
-        return
-    with _CLIP_INSPECT_CACHE_LOCK:
-        old = _CLIP_INSPECT_CACHE.pop(ckey, None)
-        if old is not None:
-            _CLIP_INSPECT_CACHE_STATE.cur_bytes = max(0, _CLIP_INSPECT_CACHE_STATE.cur_bytes - old[1])
-        while _CLIP_INSPECT_CACHE and (
-            len(_CLIP_INSPECT_CACHE) >= _CLIP_INSPECT_CACHE_MAX_ENTRIES
-            or _CLIP_INSPECT_CACHE_STATE.cur_bytes + est_bytes > _CLIP_INSPECT_CACHE_MAX_BYTES
-        ):
-            _, evicted = _CLIP_INSPECT_CACHE.popitem(last=False)
-            _CLIP_INSPECT_CACHE_STATE.cur_bytes = max(0, _CLIP_INSPECT_CACHE_STATE.cur_bytes - evicted[1])
-        if _CLIP_INSPECT_CACHE_STATE.cur_bytes + est_bytes <= _CLIP_INSPECT_CACHE_MAX_BYTES:
-            _CLIP_INSPECT_CACHE[ckey] = (cloned, est_bytes)
-            _CLIP_INSPECT_CACHE_STATE.cur_bytes += est_bytes
-
-
 def inspect_clip_checkpoint(clip_path: str, *, type_name: str = "auto") -> dict[str, Any]:
     """Perform bounded header-only inspection of a CLIP safetensors checkpoint."""
     lim = _clip_limits()
     real_path = _resolve_regular_clip_path(clip_path)
-    pre_s4 = _clip_stat4_regular(real_path)
-    ckey = (_clip_canon_path(real_path), pre_s4, str(type_name)) if pre_s4 is not None else None
-    if ckey is not None:
-        cached_res = _get_cached_clip_inspect(ckey)
-        if cached_res is not None:
-            return cached_res
     fh, file_size = _open_regular_ro(real_path)
-    fst_pre = None
-    fst_post = None
     try:
-        try:
-            fst_pre = os.fstat(fh.fileno())
-        except (AttributeError, OSError, ValueError):
-            fst_pre = None
         try:
             tensors, metadata, data_start = _qfh.read_safetensors_header_entries(  # noqa: SLF001
                 fh, file_size, path=real_path, max_bytes=lim.max_header_bytes
@@ -511,13 +396,8 @@ def inspect_clip_checkpoint(clip_path: str, *, type_name: str = "auto") -> dict[
 
         if _qfh.is_sealed_quantfunc_stub(metadata, tensors):
             resolved_type = str(type_name or "auto").strip().lower() or "auto"
-            try:
-                fst_post = os.fstat(fh.fileno())
-            except (AttributeError, OSError, ValueError):
-                fst_post = None
-            sealed_res = {
+            return {
                 "path": real_path,
-                "real_path": real_path,
                 "file_size": file_size,
                 "resolved_type": resolved_type,
                 "tensors": tensors,
@@ -534,15 +414,6 @@ def inspect_clip_checkpoint(clip_path: str, *, type_name: str = "auto") -> dict[
                 "hidden_size": 0,
                 "intermediate_size": 0,
             }
-            if (
-                ckey is not None
-                and pre_s4 is not None
-                and _clip_stat4_from_stat(fst_pre) == pre_s4
-                and _clip_stat4_from_stat(fst_post) == pre_s4
-                and _clip_stat4_regular(real_path) == pre_s4
-            ):
-                _put_cached_clip_inspect(ckey, sealed_res)
-            return copy.deepcopy(sealed_res)
 
         quant_formats: set[str] = set()
         embed_quant_formats: set[str] = set()
@@ -553,53 +424,49 @@ def inspect_clip_checkpoint(clip_path: str, *, type_name: str = "auto") -> dict[
         packed_legacy_candidates: list[str] = []
         has_bare_int_linear = False
         cq_payload_cache: dict[bytes, tuple[str, dict[str, Any]]] = {}
-        cq_items: list[tuple[int, int, str, dict[str, Any]]] = []
-        for name, info in tensors.items():
-            if name.endswith(_PACKED_LEGACY_SUFFIXES):
-                packed_legacy_candidates.append(name)
-            if name.endswith(".comfy_quant"):
-                lo, hi = info["data_offsets"]
-                cq_items.append((int(lo), int(hi), name, info))
-        cq_items.sort(key=lambda item: (item[0], item[1]))
         mm = None
         mm_tried = False
         try:
-            for lo, hi, name, info in cq_items:
-                nbytes = hi - lo
-                if nbytes < 2 or nbytes > lim.max_comfy_quant_bytes or info["dtype"] not in ("U8", "I8"):
-                    raise RuntimeError(f"QuantFuncFastCLIP: invalid .comfy_quant tensor {name!r}")
-                if lo < 0 or data_start + hi > file_size:
-                    raise RuntimeError(f"QuantFuncFastCLIP: truncated .comfy_quant tensor {name!r}")
-                if not mm_tried:
-                    mm = _open_mmap_ro(fh, file_size)
-                    mm_tried = True
-                if mm is not None:
-                    payload = mm[data_start + lo : data_start + hi]
-                else:
-                    fh.seek(data_start + lo)
-                    payload = fh.read(nbytes)
-                if len(payload) != nbytes:
-                    raise RuntimeError(f"QuantFuncFastCLIP: truncated .comfy_quant tensor {name!r}")
-                cached = cq_payload_cache.get(payload)
-                if cached is not None:
-                    fmt, cq = cached
-                else:
-                    try:
-                        cq = _qfh.strict_json_loads(payload.decode("utf-8"), context=name)
-                    except Exception as exc:
-                        raise RuntimeError(f"QuantFuncFastCLIP: invalid .comfy_quant JSON in {name!r}: {exc}") from exc
-                    if not isinstance(cq, dict) or "format" not in cq:
-                        raise RuntimeError(f"QuantFuncFastCLIP: missing 'format' in {name!r}")
-                    fmt = str(cq["format"]).strip().lower()
-                    cq_payload_cache[payload] = (fmt, cq)
-                quant_formats.add(fmt)
-                if fmt == "nvfp4":
-                    nvfp4_bases.add(name[: -len(".comfy_quant")])
-                if _is_embed_weight_base(name):
-                    embed_quant_formats.add(fmt)
-                else:
-                    linear_quant_formats.add(fmt)
-                comfy_quant_entries.append((name, dict(cq)))
+            for name, info in tensors.items():
+                if name.endswith(_PACKED_LEGACY_SUFFIXES):
+                    packed_legacy_candidates.append(name)
+                if name.endswith(".comfy_quant"):
+                    lo, hi = info["data_offsets"]
+                    nbytes = hi - lo
+                    if nbytes < 2 or nbytes > lim.max_comfy_quant_bytes or info["dtype"] not in ("U8", "I8"):
+                        raise RuntimeError(f"QuantFuncFastCLIP: invalid .comfy_quant tensor {name!r}")
+                    if lo < 0 or data_start + hi > file_size:
+                        raise RuntimeError(f"QuantFuncFastCLIP: truncated .comfy_quant tensor {name!r}")
+                    if not mm_tried:
+                        mm = _open_mmap_ro(fh, file_size)
+                        mm_tried = True
+                    if mm is not None:
+                        payload = mm[data_start + lo : data_start + hi]
+                    else:
+                        fh.seek(data_start + lo)
+                        payload = fh.read(nbytes)
+                    if len(payload) != nbytes:
+                        raise RuntimeError(f"QuantFuncFastCLIP: truncated .comfy_quant tensor {name!r}")
+                    cached = cq_payload_cache.get(payload)
+                    if cached is not None:
+                        fmt, cq = cached
+                    else:
+                        try:
+                            cq = _qfh.strict_json_loads(payload.decode("utf-8"), context=name)
+                        except Exception as exc:
+                            raise RuntimeError(f"QuantFuncFastCLIP: invalid .comfy_quant JSON in {name!r}: {exc}") from exc
+                        if not isinstance(cq, dict) or "format" not in cq:
+                            raise RuntimeError(f"QuantFuncFastCLIP: missing 'format' in {name!r}")
+                        fmt = str(cq["format"]).strip().lower()
+                        cq_payload_cache[payload] = (fmt, cq)
+                    quant_formats.add(fmt)
+                    if fmt == "nvfp4":
+                        nvfp4_bases.add(name[: -len(".comfy_quant")])
+                    if _is_embed_weight_base(name):
+                        embed_quant_formats.add(fmt)
+                    else:
+                        linear_quant_formats.add(fmt)
+                    comfy_quant_entries.append((name, dict(cq)))
         finally:
             if mm is not None:
                 mm.close()
@@ -662,10 +529,6 @@ def inspect_clip_checkpoint(clip_path: str, *, type_name: str = "auto") -> dict[
                 ):
                     has_bare_int_linear = True
                     break
-        try:
-            fst_post = os.fstat(fh.fileno())
-        except (AttributeError, OSError, ValueError):
-            fst_post = None
     finally:
         fh.close()
 
@@ -681,7 +544,7 @@ def inspect_clip_checkpoint(clip_path: str, *, type_name: str = "auto") -> dict[
         embed_quant_format = "mixed"
     else:
         embed_quant_format = None
-    result = {
+    return {
         "real_path": real_path,
         "resolved_type": resolved_type,
         "tensors": tensors,
@@ -697,15 +560,6 @@ def inspect_clip_checkpoint(clip_path: str, *, type_name: str = "auto") -> dict[
         "hidden_size": hidden,
         "intermediate_size": inter,
     }
-    if (
-        ckey is not None
-        and pre_s4 is not None
-        and _clip_stat4_from_stat(fst_pre) == pre_s4
-        and _clip_stat4_from_stat(fst_post) == pre_s4
-        and _clip_stat4_regular(real_path) == pre_s4
-    ):
-        _put_cached_clip_inspect(ckey, result)
-    return copy.deepcopy(result)
 
 
 def _format_legacy_packed_error(real_path: str) -> str:
@@ -969,161 +823,10 @@ def _resolve_clip_arch_hint(type_name: str, tensors: Mapping[str, Any]) -> int:
     return int(direct.get(norm, _qf_capi.QF_CLIP_ARCH_UNKNOWN))
 
 
-_DEEPSTACK_MERGER_IDX_RE = re.compile(r"(?:^|\.)deepstack_merger_list\.(\d+)\.")
-
-
-def _normalize_deepstack_indexes(raw: Any) -> tuple[int, ...] | None:
-    """Validate 1..3 strictly increasing vision layer indexes in [0, 128)."""
-    if raw is None or isinstance(raw, (str, bytes, bytearray, Mapping)):
-        return None
-    if not isinstance(raw, (list, tuple)):
-        return None
-    lim = _clip_limits()
-    if not (1 <= len(raw) <= lim.max_deepstack_indexes):
-        return None
-    vals: list[int] = []
-    for item in raw:
-        if isinstance(item, bool) or not isinstance(item, int):
-            return None
-        if not (0 <= item < lim.max_vision_depth):
-            return None
-        if vals and item <= vals[-1]:
-            return None
-        vals.append(int(item))
-    return tuple(vals)
-
-
-def _count_detected_deepstack_mergers(tensors: Mapping[str, Any] | None) -> int:
-    if not isinstance(tensors, Mapping):
-        return 0
-    seen: set[int] = set()
-    for key in tensors:
-        if not isinstance(key, str):
-            continue
-        m = _DEEPSTACK_MERGER_IDX_RE.search(key)
-        if m is not None:
-            seen.add(int(m.group(1)))
-    return len(seen)
-
-
-def _extract_deepstack_indexes_from_obj(obj: Any) -> tuple[int, ...] | None:
-    if isinstance(obj, str):
-        lim = _clip_limits()
-        if len(obj.encode("utf-8")) > lim.max_sibling_config_bytes:
-            return None
-        try:
-            obj = json.loads(obj)
-        except Exception:  # noqa: BLE001
-            return None
-    if isinstance(obj, (list, tuple)):
-        return _normalize_deepstack_indexes(obj)
-    if not isinstance(obj, Mapping):
-        return None
-    vc = obj.get("vision_config")
-    if isinstance(vc, str):
-        res_vc = _extract_deepstack_indexes_from_obj(vc)
-        if res_vc is not None:
-            return res_vc
-    elif isinstance(vc, Mapping):
-        res_vc = _normalize_deepstack_indexes(vc.get("deepstack_visual_indexes"))
-        if res_vc is not None:
-            return res_vc
-    return _normalize_deepstack_indexes(obj.get("deepstack_visual_indexes"))
-
-
-def _read_sibling_config_deepstack_indexes(real_path: str | None) -> tuple[int, ...] | None:
-    if not real_path or not isinstance(real_path, str):
-        return None
-    cfg_path = os.path.join(os.path.dirname(real_path), "config.json")
-    try:
-        if not os.path.isfile(cfg_path):
-            return None
-        lim = _clip_limits()
-        if os.path.getsize(cfg_path) > lim.max_sibling_config_bytes:
-            return None
-        with open(cfg_path, "r", encoding="utf-8") as fh:
-            raw_obj = json.load(fh)
-    except Exception:  # noqa: BLE001
-        return None
-    return _extract_deepstack_indexes_from_obj(raw_obj)
-
-
-def _resolve_deepstack_visual_indexes(
-    *,
-    metadata: Mapping[str, Any] | None = None,
-    real_path: str | None = None,
-    wrapped_indexes: Any = None,
-    tensors: Mapping[str, Any] | None = None,
-    arch_hint: int = _qf_capi.QF_CLIP_ARCH_UNKNOWN,
-    allow_fallback: bool = True,
-) -> tuple[tuple[int, ...] | None, str]:
-    """4-tier deepstack_visual_indexes resolution: (1) __metadata__ -> (2) sibling config.json -> (3) wrapped.visual -> (4) Qwen3-VL default."""
-    if isinstance(metadata, Mapping):
-        for mkey in ("vision_config", "deepstack_visual_indexes", "config", "hf_config"):
-            if mkey in metadata:
-                cand = _extract_deepstack_indexes_from_obj(metadata.get(mkey))
-                if cand is not None:
-                    return cand, "metadata"
-    sib = _read_sibling_config_deepstack_indexes(real_path)
-    if sib is not None:
-        return sib, "sibling_config"
-    wrapped_norm = _normalize_deepstack_indexes(wrapped_indexes)
-    if wrapped_norm is not None:
-        return wrapped_norm, "wrapped_visual"
-    if allow_fallback and isinstance(tensors, Mapping):
-        lim = _clip_limits()
-        n_mergers = _count_detected_deepstack_mergers(tensors)
-        if (
-            n_mergers == len(lim.qwen3_vl_deepstack_indexes)
-            and _has_q_norm(tensors)
-            and arch_hint in (_qf_capi.QF_CLIP_ARCH_UNKNOWN, _qf_capi.QF_CLIP_ARCH_QWEN3)
-        ):
-            return lim.qwen3_vl_deepstack_indexes, "default_qwen3_vl"
-    return None, ""
-
-
-def _engine_supports_clip_vision_config(lib: Any) -> bool:
-    """Return True iff loaded engine supports v0.0.31 `vision_config` in clip config_json.
-
-    Real CDLLs and versioned engine handles must report version >= 0.0.31 so pairing newer
-    ComfyUI-QuantFunc with a v0.0.30 engine DLL omits `vision_config` (avoiding `QF:CA_CLP_CFG_KEY`).
-    Unversioned synthetic test doubles remain eligible so unit tests exercise v0.0.31 paths.
-    """
-    if lib is None:
-        return False
-    is_ver_fn = getattr(_qfe, "is_real_or_versioned_engine_lib", None)
-    sup_v031_fn = getattr(_qfe, "engine_supports_v031", None)
-    if callable(is_ver_fn) and is_ver_fn(lib):
-        return bool(callable(sup_v031_fn) and sup_v031_fn(lib))
-    return True
-
-
-def _sanitize_clip_config_json_for_lib(config_json_bytes: bytes | None, lib: Any) -> bytes | None:
-    """Strip v0.0.31-only `vision_config` key when targeting an engine library < 0.0.31."""
-    if not config_json_bytes or _engine_supports_clip_vision_config(lib):
-        return config_json_bytes
-    try:
-        parsed = json.loads(config_json_bytes.decode("utf-8"))
-    except Exception:  # noqa: BLE001
-        return config_json_bytes
-    if not isinstance(parsed, dict) or "vision_config" not in parsed:
-        return config_json_bytes
-    cleaned = {k: v for k, v in parsed.items() if k != "vision_config"}
-    if not cleaned:
-        return None
-    return json.dumps(cleaned, separators=(",", ":")).encode("utf-8")
-
-
 def _build_clip_config_json(
     resolved_type: str,
     tensors: Mapping[str, Any],
     arch_hint: int,
-    *,
-    metadata: Mapping[str, Any] | None = None,
-    real_path: str | None = None,
-    wrapped_indexes: Any = None,
-    vision_config: Mapping[str, Any] | None = None,
-    include_vision_config: bool = True,
 ) -> bytes | None:
     del resolved_type
     lim = _clip_limits()
@@ -1143,23 +846,6 @@ def _build_clip_config_json(
         for p in ("q", "k", "v")
     )
 
-    eff_vision_cfg: dict[str, Any] | None = None
-    if include_vision_config:
-        if isinstance(vision_config, Mapping):
-            ds_from_vc = _normalize_deepstack_indexes(vision_config.get("deepstack_visual_indexes"))
-            if ds_from_vc is not None:
-                eff_vision_cfg = {"deepstack_visual_indexes": list(ds_from_vc)}
-        else:
-            ds_resolved, _ds_src = _resolve_deepstack_visual_indexes(
-                metadata=metadata,
-                real_path=real_path,
-                wrapped_indexes=wrapped_indexes,
-                tensors=tensors,
-                arch_hint=arch_hint,
-            )
-            if ds_resolved is not None:
-                eff_vision_cfg = {"deepstack_visual_indexes": list(ds_resolved)}
-
     is_gemma3 = arch_hint == _qf_capi.QF_CLIP_ARCH_GEMMA3 or (
         arch_hint == _qf_capi.QF_CLIP_ARCH_UNKNOWN
         and has_post_ffn
@@ -1178,20 +864,13 @@ def _build_clip_config_json(
             },
             "rope_scaling": {"factor": lim.gemma3_rope_scale},
         }
-        if eff_vision_cfg is not None:
-            payload["vision_config"] = eff_vision_cfg
         return json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
     if arch_hint == _qf_capi.QF_CLIP_ARCH_GEMMA4 or has_post_ffn:
-        if eff_vision_cfg is not None:
-            return json.dumps({"vision_config": eff_vision_cfg}, separators=(",", ":")).encode("utf-8")
         return None
 
     if has_q_norm and has_visual and arch_hint in (_qf_capi.QF_CLIP_ARCH_UNKNOWN, _qf_capi.QF_CLIP_ARCH_QWEN3):
-        q3_payload: dict[str, Any] = {"rope_theta": lim.qwen3_vl_rope_theta}
-        if eff_vision_cfg is not None:
-            q3_payload["vision_config"] = eff_vision_cfg
-        return json.dumps(q3_payload, separators=(",", ":")).encode("utf-8")
+        return json.dumps({"rope_theta": lim.qwen3_vl_rope_theta}, separators=(",", ":")).encode("utf-8")
 
     if (
         (not has_q_norm)
@@ -1206,12 +885,7 @@ def _build_clip_config_json(
         n_layers = _infer_text_num_layers(tensors)
         if 0 < n_layers < lim.mistral3_full_num_layers:
             mistral_payload["final_norm"] = False
-        if eff_vision_cfg is not None:
-            mistral_payload["vision_config"] = eff_vision_cfg
         return json.dumps(mistral_payload, separators=(",", ":")).encode("utf-8")
-
-    if eff_vision_cfg is not None:
-        return json.dumps({"vision_config": eff_vision_cfg}, separators=(",", ":")).encode("utf-8")
 
     return None
 
@@ -1333,4 +1007,11 @@ _qfe._qf_cache_reg.CACHE_REGISTRY.register_handle_provider(  # noqa: SLF001
 
 
 def _non_inference_ctx(torch_mod: Any) -> contextlib.ExitStack:
-    return _qfe._non_inference_ctx_l1(torch_mod)  # noqa: SLF001
+    stack = contextlib.ExitStack()
+    inf_fn = getattr(torch_mod, "inference_mode", None)
+    if callable(inf_fn):
+        stack.enter_context(inf_fn(False))
+    ng_fn = getattr(torch_mod, "no_grad", None)
+    if callable(ng_fn):
+        stack.enter_context(ng_fn())
+    return stack

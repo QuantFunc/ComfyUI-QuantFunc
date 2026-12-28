@@ -2969,7 +2969,6 @@ def test_sm120_use_nvfp4_guidance_popup_end_to_end(plugin_env: dict[str, Any], t
                     _folder_paths=fake_fp,
                     _lib=mock_clip_lib,
                     _comfy_load_clip=lambda **_kw: "STOCK_CLIP",
-                    _native_builder=lambda *, holder, **_kw: holder._ensure_handle_open(),
                 )
             return fb_calls[0]
 

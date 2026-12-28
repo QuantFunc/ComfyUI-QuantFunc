@@ -2,7 +2,6 @@
 from .. import _facade as _qf_fac_n
 """qf_native -- ComfyUI plugin for QuantFunc PC Engine (LTX-2.5, MiniMax-H3, Krea-2, Qwen-Image-2.1)."""
 import atexit
-import contextlib
 from contextvars import ContextVar
 import inspect
 import json
@@ -181,53 +180,13 @@ def _resolve_keyfile():
 
 
 def _read_auth(ui_key=None):
-    env_url = os.environ.get("QF_SERVER_URL", "").strip()
-    surl = env_url or "https://service.quantfunc.com"
+    surl = os.environ.get("QF_SERVER_URL", "https://service.quantfunc.com")
+    if ui_key:
+        return ui_key, surl
+    key = os.environ.get("QUANTFUNC_API_KEY", "")
     raw_keyfile = _resolve_keyfile()
     keyfile = qf_api_key.config_to_read(raw_keyfile)
-
-    def _pick_server_url(cfg_doc, default_doc):
-        if env_url:
-            return env_url
-        if isinstance(cfg_doc, dict) and isinstance(cfg_doc.get("server_url"), str) and cfg_doc["server_url"].strip():
-            return cfg_doc["server_url"].strip()
-        if isinstance(default_doc, dict) and isinstance(default_doc.get("server_url"), str) and default_doc["server_url"].strip():
-            return default_doc["server_url"].strip()
-        return "https://service.quantfunc.com"
-
-    def _read_url_docs_best_effort():
-        if env_url:
-            return None, None
-        c, dc = None, None
-        if keyfile and os.path.exists(keyfile):
-            try:
-                with open(keyfile, encoding="utf-8") as fh:
-                    c = json.load(fh)
-            except (OSError, ValueError):
-                pass
-        if keyfile == raw_keyfile:
-            try:
-                dc = qf_api_key.load_defaults(raw_keyfile)
-            except (OSError, ValueError):
-                pass
-        return c, dc
-
-    if ui_key:
-        c, dc = _read_url_docs_best_effort()
-        return ui_key, _pick_server_url(c, dc)
-
-    eff_fn = getattr(qf_api_key, "effective_api_key", None) if qf_api_key is not None else None
-    mem_key = eff_fn() if callable(eff_fn) else None
-
-    if isinstance(mem_key, str):
-        c, dc = _read_url_docs_best_effort()
-        return mem_key, _pick_server_url(c, dc)
-
-    key = os.environ.get("QUANTFUNC_API_KEY", "")
-    if key:
-        c, dc = _read_url_docs_best_effort()
-        return key, _pick_server_url(c, dc)
-    if keyfile and os.path.exists(keyfile):
+    if not key and keyfile and os.path.exists(keyfile):
         try:
             with open(keyfile, encoding="utf-8") as fh:
                 c = json.load(fh)
@@ -241,11 +200,14 @@ def _read_auth(ui_key=None):
                 f"is then not read), or restore the file: reinstall or update the QuantFunc plugin.")
         raw_key = c.get("api_key", "")
         key = raw_key.strip() if isinstance(raw_key, str) else ""
-        dc = qf_api_key.load_defaults(raw_keyfile) if keyfile == raw_keyfile else None
-        if not key and isinstance(dc, dict):
+        if isinstance(c.get("server_url"), str) and c.get("server_url"):
+            surl = c["server_url"]
+        if not key and keyfile == raw_keyfile:
+            dc = qf_api_key.load_defaults(raw_keyfile)
             dkey = dc.get("api_key", "")
             key = dkey.strip() if isinstance(dkey, str) else ""
-        surl = _pick_server_url(c, dc)
+            if not c.get("server_url") and isinstance(dc.get("server_url"), str) and dc.get("server_url"):
+                surl = dc["server_url"]
     return key, surl
 
 
@@ -327,22 +289,8 @@ def _live_pipeline_models(ckey):
         return [r() for r in refs]
 
 
-def _retire_handle(
-    ckey,
-    eng,
-    requester=None,
-    *,
-    keep_binding=False,
-    reason="",
-    force_shutdown=False,
-    destroy=True,
-):
-    """Single authorized .destroy() chokepoint: refuses while any live foreign consumer is bound.
-
-    When ``destroy=False``, atomically revokes cache visibility under ``_ENGINE_IDENTITY_LOCK``
-    without calling ``eng.destroy()`` (allowing callers holding outer locks to destroy safely
-    outside lock scope).
-    """
+def _retire_handle(ckey, eng, requester=None, *, keep_binding=False, reason="", force_shutdown=False):
+    """Single authorized .destroy() chokepoint: refuses while any live foreign consumer is bound."""
     if eng is None:
         return False
     with _ENGINE_IDENTITY_LOCK:
@@ -364,8 +312,6 @@ def _retire_handle(
             if not keep_binding:
                 _PIPELINE_MODELS.pop(ckey, None)
                 _PIPELINE_SIGS.pop(ckey, None)
-    if not destroy:
-        return True
     try:
         shutdown_fn = getattr(eng, "_destroy_for_shutdown", None) if force_shutdown else None
         if callable(shutdown_fn):
@@ -378,19 +324,13 @@ def _retire_handle(
 
 
 def _sweep_dead_pipelines(keep_key=None, *, ignore_pending_sigs=False):
-    freed = 0
     for k in _dead_keys(ignore_pending_sigs=ignore_pending_sigs):
         if k == keep_key:
             continue
         with _ENGINE_IDENTITY_LOCK:
             eng = _PIPELINE_CACHE.get(k)
-        if eng is None:
-            continue
-        before = qfe.safe_resident_vram_bytes(eng, non_blocking=True)
-        if _retire_handle(k, eng, None, reason="host-RAM sweep"):
-            freed += max(0, before)
+        if eng is not None and _retire_handle(k, eng, None, reason="host-RAM sweep"):
             qfe.info("[qf_native] host-RAM sweep: destroyed cached transformer whose model was GC'd", flush=True)
-    return freed
 
 
 def _shutdown_all_pipelines():
@@ -538,10 +478,7 @@ def _h3_vae_mod():
     mod = globals().get("qf_h3_vae")
     if mod is not None:
         return mod
-    mod = _qf_fac_n.loaded_submodule("qf_h3_vae", __package__)
-    if mod is not None:
-        return mod
-    return _qf_fac_n.loaded_internal_submodule("vae.h3_image_vae", __package__)
+    return _qf_fac_n.loaded_submodule("qf_h3_vae", __package__)
 
 
 def _dead_vae_stats_safe():
@@ -554,82 +491,33 @@ def _sweep_dead_vae_safe(keep_key=None):
     mod = _h3_vae_mod()
     fn = getattr(mod, "_sweep_dead_vae_handles", None) if mod is not None else None
     if callable(fn):
-        return max(0, int(fn(keep_key) or 0))
-    return 0
-
-
-def _vram_pressure_vae_sweep_scope_safe():
-    mod = _h3_vae_mod()
-    fn = getattr(mod, "_vram_pressure_vae_sweep_scope", None) if mod is not None else None
-    return fn() if callable(fn) else contextlib.nullcontext()
+        fn(keep_key)
 
 
 def _loaded_submodule(name):
     return _qf_fac_n.loaded_submodule(name, __package__)
 
 
-def _lazy_engine_mod():
-    fn = getattr(_qf_fac_n, "loaded_internal_submodule", None)
-    return fn("model_patchers.lazy_engine", __package__) if callable(fn) else None
-
-
 def _clear_upscaler_cache_safe():
     if not _IMPORT_OK:
-        return 0
-    freed = 0
+        return
     up = globals().get("qfh3up")
     if up is not None:
-        clear_cpu = getattr(up, "clear_upscaler_cache", None)
-        if callable(clear_cpu):
+        for name in ("clear_upscaler_cache", "clear_native_upscaler_cache"):
+            fn = getattr(up, name, None)
+            if not callable(fn):
+                continue
             try:
-                clear_cpu()
+                fn()
             except Exception as exc:  # noqa: BLE001
                 _log.warning("[qf_native] upscaler cache clear skipped: %s", ascii(exc))
-        native_pool = getattr(up, "_NATIVE_UPSCALER_POOL", None)
-        if native_pool is not None and callable(getattr(native_pool, "clear_and_measure_freed_bytes", None)):
-            try:
-                freed += max(0, int(native_pool.clear_and_measure_freed_bytes() or 0))
-            except Exception as exc:  # noqa: BLE001
-                _log.warning("[qf_native] native upscaler cache clear skipped: %s", ascii(exc))
-        else:
-            clear_nat = getattr(up, "clear_native_upscaler_cache", None)
-            if callable(clear_nat):
-                try:
-                    clear_nat()
-                except Exception as exc:  # noqa: BLE001
-                    _log.warning("[qf_native] upscaler cache clear skipped: %s", ascii(exc))
     regen = _loaded_submodule("qf_openh3_regenerate") or globals().get("qf_openh3_regenerate")
-    if regen is not None:
-        regen_pool = getattr(regen, "_UPSCALER_POOL", None)
-        if regen_pool is not None and callable(getattr(regen_pool, "clear_and_measure_freed_bytes", None)):
-            try:
-                freed += max(0, int(regen_pool.clear_and_measure_freed_bytes() or 0))
-            except Exception as exc:  # noqa: BLE001
-                _log.warning("[qf_native] openh3_regenerate upscaler cache clear skipped: %s", ascii(exc))
-        else:
-            clear_regen = getattr(regen, "clear_upscaler_cache", None)
-            if callable(clear_regen):
-                try:
-                    clear_regen()
-                except Exception as exc:  # noqa: BLE001
-                    _log.warning("[qf_native] openh3_regenerate upscaler cache clear skipped: %s", ascii(exc))
-    _load_internal = getattr(_qf_fac_n, "loaded_internal_submodule", None)
-    kand_sr = _load_internal("vsr.kandinsky_sr", __package__) if callable(_load_internal) else None
-    if kand_sr is not None:
-        kand_pool = getattr(kand_sr, "_KANDINSKY_UPSCALER_POOL", None)
-        if kand_pool is not None and callable(getattr(kand_pool, "clear_and_measure_freed_bytes", None)):
-            try:
-                freed += max(0, int(kand_pool.clear_and_measure_freed_bytes() or 0))
-            except Exception as exc:  # noqa: BLE001
-                _log.warning("[qf_native] kandinsky_sr upscaler cache clear skipped: %s", ascii(exc))
-        else:
-            clear_kand = getattr(kand_sr, "clear_upscaler_cache", None)
-            if callable(clear_kand):
-                try:
-                    clear_kand()
-                except Exception as exc:  # noqa: BLE001
-                    _log.warning("[qf_native] kandinsky_sr upscaler cache clear skipped: %s", ascii(exc))
-    return freed
+    clear_regen = getattr(regen, "clear_upscaler_cache", None) if regen is not None else None
+    if callable(clear_regen):
+        try:
+            clear_regen()
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("[qf_native] openh3_regenerate upscaler cache clear skipped: %s", ascii(exc))
 
 
 def _clear_detector_cache_safe():
@@ -670,10 +558,10 @@ def _install_host_ram_release():
             held = dit_held + vae_held + clip_held
             if count:
                 available = comfy.model_management.get_free_memory(cpu)
-                if available < target:
+                if available < target + held:
                     qfe.info(
                         f"[qf_native] host RAM: {int(available) >> 20} MB available, under ComfyUI's "
-                        f"{int(target) >> 20} MB headroom ({held >> 20} MB in {count} dropped model(s)): releasing",
+                        f"{int(target) >> 20} MB headroom plus {held >> 20} MB in {count} dropped model(s): releasing",
                         flush=True)
                     if dit_count:
                         try:
@@ -681,42 +569,24 @@ def _install_host_ram_release():
                         except Exception as exc:  # noqa: BLE001
                             _log.warning("[qf_native] host-RAM pipeline sweep skipped: %s", ascii(exc))
                     if vae_count:
-                        sweep_vae = True
-                        if dit_count:
-                            try:
-                                sweep_vae = comfy.model_management.get_free_memory(cpu) < target
-                            except Exception:  # noqa: BLE001
-                                sweep_vae = True
-                        if sweep_vae:
-                            try:
-                                _sweep_dead_vae_safe(None)
-                            except Exception as exc:  # noqa: BLE001
-                                _log.warning("[qf_native] host-RAM VAE sweep skipped: %s", ascii(exc))
+                        try:
+                            _sweep_dead_vae_safe(None)
+                        except Exception as exc:  # noqa: BLE001
+                            _log.warning("[qf_native] host-RAM VAE sweep skipped: %s", ascii(exc))
                     if clip_count:
                         try:
-                            avail_after = comfy.model_management.get_free_memory(cpu)
-                        except Exception:  # noqa: BLE001
-                            avail_after = available
-                        if callable(stats_fn):
-                            try:
-                                clip_count, clip_held = stats_fn()
-                            except Exception:  # noqa: BLE001
-                                pass
-                        if clip_count and avail_after < target:
-                            try:
-                                active_stage = qfe._snapshot_active_stage_patchers()  # noqa: SLF001
-                                active_ids, active_idents = qfe._expand_protected_identities(active_stage)  # noqa: SLF001
-                                ctx = qfe._qf_cache_reg.UnloadContext(
-                                    mode="release_all",
-                                    device_id=None,
-                                    active_ids=frozenset(active_ids),
-                                    active_idents=frozenset(active_idents),
-                                    mm=comfy.model_management,
-                                    preserve_small_cpu_caches=True,
-                                )
-                                qfe._qf_cache_reg.CACHE_REGISTRY.release_pool("qf_fast_clip.clip_caches", ctx)
-                            except Exception as exc:  # noqa: BLE001
-                                _log.warning("[qf_native] host-RAM FastCLIP cache sweep skipped: %s", ascii(exc))
+                            active_stage = qfe._snapshot_active_stage_patchers()  # noqa: SLF001
+                            active_ids, active_idents = qfe._expand_protected_identities(active_stage)  # noqa: SLF001
+                            ctx = qfe._qf_cache_reg.UnloadContext(
+                                mode="release_all",
+                                device_id=None,
+                                active_ids=frozenset(active_ids),
+                                active_idents=frozenset(active_idents),
+                                mm=comfy.model_management,
+                            )
+                            qfe._qf_cache_reg.CACHE_REGISTRY.release_pool("qf_fast_clip.clip_caches", ctx)
+                        except Exception as exc:  # noqa: BLE001
+                            _log.warning("[qf_native] host-RAM FastCLIP cache sweep skipped: %s", ascii(exc))
         except Exception as exc:  # noqa: BLE001
             _log.warning("[qf_native] host-RAM release skipped: %s", ascii(exc))
         return freed
@@ -766,12 +636,8 @@ def _active_cuda_device_indices():
             did = getattr(hld, "device_id", None)
             if isinstance(did, int) and not isinstance(did, bool) and did >= 0:
                 devs.add(did)
-    _load_internal = getattr(_qf_fac_n, "loaded_internal_submodule", None)
-    for up_mod in (
-        _loaded_submodule("qf_h3_latent_upscaler"),
-        _loaded_submodule("qf_openh3_regenerate"),
-        _load_internal("vsr.kandinsky_sr", __package__) if callable(_load_internal) else None,
-    ):
+    for up_name in ("qf_h3_latent_upscaler", "qf_openh3_regenerate"):
+        up_mod = _loaded_submodule(up_name)
         idx_fn = getattr(up_mod, "active_upscaler_cuda_device_indices", None) if up_mod is not None else None
         if callable(idx_fn):
             try:
@@ -781,34 +647,6 @@ def _active_cuda_device_indices():
             except Exception:  # noqa: BLE001
                 pass
     return sorted(devs)
-
-
-_MISSING_ATTR = object()
-
-
-def _drop_stale_loaded_models(mm, label):
-    """Drop LoadedModel entries whose real_model attribute exists and is non-callable."""
-    loaded = getattr(mm, "current_loaded_models", None)
-    if not isinstance(loaded, list) or not loaded:
-        return 0
-    dropped = 0
-    for idx in range(len(loaded) - 1, -1, -1):
-        cur = loaded[idx]
-        try:
-            real_ref = getattr(cur, "real_model", _MISSING_ATTR)
-        except Exception:  # noqa: BLE001
-            continue
-        if real_ref is not _MISSING_ATTR and not callable(real_ref):
-            loaded.pop(idx)
-            dropped += 1
-    if dropped:
-        _log.warning(
-            "[qf_native] %s dropped %d zombie LoadedModel entr%s with non-callable real_model",
-            label,
-            dropped,
-            "y" if dropped == 1 else "ies",
-        )
-    return dropped
 
 
 def _install_vram_lifecycle_hooks():
@@ -856,7 +694,6 @@ def _install_vram_lifecycle_hooks():
 
         def free_memory(memory_required, device, *args, **kwargs):
             if qfe.in_unload_all_models():
-                _drop_stale_loaded_models(mm, "free_memory")
                 return orig_free_memory(memory_required, device, *args, **kwargs)
             pins_map = _LOAD_MODELS_GPU_NATIVE_PINS.get()
             if pins_map:
@@ -878,109 +715,53 @@ def _install_vram_lifecycle_hooks():
                                 args = tuple(args_l)
             keep_loaded = kwargs["keep_loaded"] if "keep_loaded" in kwargs else (args[0] if args else ())
             _UNLOAD_ALL_TLS.post_unload_all_sweep_pending = False
-            fm_tokens = qfe._enter_free_memory(keep_loaded=keep_loaded)
-            try:
-                _drop_stale_loaded_models(mm, "free_memory")
-                _le_mod = _lazy_engine_mod()
-                bg_barrier_fn = getattr(_le_mod, "bg_preload_unload_barrier", None) if _le_mod is not None else None
-                cancel_bg_all = getattr(_le_mod, "cancel_all_bg_preloads", None) if _le_mod is not None else None
-                under_pressure = False
-                if getattr(device, "type", None) == "cuda":
-                    try:
-                        res_map = getattr(_le_mod, "_INFLIGHT_PRELOAD_RESERVED_BYTES", None) if _le_mod is not None else None
-                        def _bg_reserved_for(dev_obj):
-                            if not isinstance(res_map, dict) or not res_map:
-                                return 0
-                            idx = getattr(dev_obj, "index", None)
-                            if idx is None:
-                                try:
-                                    idx = int(torch.cuda.current_device())
-                                except Exception:  # noqa: BLE001
-                                    idx = 0
-                            return max(0, int(res_map.get(int(idx), 0) or 0))
-                        avail_dev = mm.get_free_memory(device)
-                        bg_res_dev = _bg_reserved_for(device)
-                        under_pressure = (avail_dev < memory_required) or (
-                            bg_res_dev > 0 and (avail_dev - bg_res_dev) < memory_required
-                        )
-                        if not under_pressure:
-                            for d in _active_cuda_device_indices():
-                                cand = torch.device("cuda", d)
-                                if cand != device:
-                                    avail_c = mm.get_free_memory(cand)
-                                    bg_res_c = _bg_reserved_for(cand)
-                                    if avail_c < memory_required or (
-                                        bg_res_c > 0 and (avail_c - bg_res_c) < memory_required
-                                    ):
-                                        under_pressure = True
-                                        break
-                    except Exception as exc:  # noqa: BLE001
-                        _log.warning("[qf_native] VRAM-pressure check skipped: %s", ascii(exc))
-                bg_all_stopped = True
-                barrier_cm = (
-                    bg_barrier_fn()
-                    if (under_pressure and callable(bg_barrier_fn))
-                    else contextlib.nullcontext()
-                )
-                with barrier_cm:
-                    if under_pressure and callable(cancel_bg_all):
-                        try:
-                            if not bool(cancel_bg_all(wait=True)):
-                                bg_all_stopped = False
-                                _log.warning("[qf_native] free_memory bg preload cancel timed out; skipping unsafe sweep/flush")
-                        except Exception as exc:  # noqa: BLE001
-                            bg_all_stopped = False
-                            _log.warning("[qf_native] free_memory bg preload cancel skipped: %s", ascii(exc))
+            if getattr(device, "type", None) == "cuda":
+                try:
+                    under_pressure = mm.get_free_memory(device) < memory_required
+                    if not under_pressure:
+                        for d in _active_cuda_device_indices():
+                            cand = torch.device("cuda", d)
+                            if cand != device and mm.get_free_memory(cand) < memory_required:
+                                under_pressure = True
+                                break
                     if under_pressure:
-                        if bg_all_stopped:
-                            try:
-                                _sweep_dead_pipelines(None, ignore_pending_sigs=False)
-                            except Exception as exc:  # noqa: BLE001
-                                _log.warning("[qf_native] VRAM-pressure pipeline sweep skipped: %s", ascii(exc))
                         try:
-                            with _vram_pressure_vae_sweep_scope_safe():
-                                _sweep_dead_vae_safe(None)
+                            _sweep_dead_pipelines(None, ignore_pending_sigs=False)
+                        except Exception as exc:  # noqa: BLE001
+                            _log.warning("[qf_native] VRAM-pressure pipeline sweep skipped: %s", ascii(exc))
+                        try:
+                            _sweep_dead_vae_safe(None)
                         except Exception as exc:  # noqa: BLE001
                             _log.warning("[qf_native] VRAM-pressure VAE sweep skipped: %s", ascii(exc))
-                    res = orig_free_memory(memory_required, device, *args, **kwargs)
-                    if getattr(device, "type", None) == "cuda":
-                        try:
-                            still_short = mm.get_free_memory(device) < memory_required
-                        except Exception:  # noqa: BLE001
-                            still_short = False
-                        if still_short:
-                            extra_cm = (
-                                bg_barrier_fn()
-                                if (not under_pressure and callable(bg_barrier_fn))
-                                else contextlib.nullcontext()
-                            )
-                            with extra_cm:
-                                if not under_pressure and callable(cancel_bg_all):
-                                    try:
-                                        if not bool(cancel_bg_all(wait=True)):
-                                            bg_all_stopped = False
-                                            _log.warning("[qf_native] free_memory post-check bg preload cancel timed out")
-                                    except Exception as exc:  # noqa: BLE001
-                                        bg_all_stopped = False
-                                        _log.warning("[qf_native] free_memory post-check bg preload cancel skipped: %s", ascii(exc))
-                                unload_mod = _loaded_submodule("qf_unload")
-                                if unload_mod is None:
-                                    try:
-                                        from . import unload_node as unload_mod  # noqa: PLC0415
-                                    except Exception:  # noqa: BLE001
-                                        unload_mod = None
-                                rec_fn = (
-                                    getattr(unload_mod, "reclaim_untracked_native_vram", None)
-                                    if unload_mod is not None
-                                    else None
-                                )
-                                if callable(rec_fn):
-                                    try:
-                                        rec_fn(device, memory_required, keep_loaded=keep_loaded)
-                                    except Exception as exc:  # noqa: BLE001
-                                        _log.warning("[qf_native] untracked native VRAM reclaim skipped: %s", ascii(exc))
-                        if fm_tokens[3][0] > 0 and bg_all_stopped:
-                            _cuda_empty_cache_all_active(primary_dev=None, include_dev=device)
+                except Exception as exc:  # noqa: BLE001
+                    _log.warning("[qf_native] VRAM-pressure orphan sweep skipped: %s", ascii(exc))
+            fm_tokens = qfe._enter_free_memory(keep_loaded=keep_loaded)
+            try:
+                res = orig_free_memory(memory_required, device, *args, **kwargs)
+                if getattr(device, "type", None) == "cuda":
+                    try:
+                        still_short = mm.get_free_memory(device) < memory_required
+                    except Exception:  # noqa: BLE001
+                        still_short = False
+                    if still_short:
+                        unload_mod = _loaded_submodule("qf_unload")
+                        if unload_mod is None:
+                            try:
+                                from . import unload_node as unload_mod  # noqa: PLC0415
+                            except Exception:  # noqa: BLE001
+                                unload_mod = None
+                        rec_fn = (
+                            getattr(unload_mod, "reclaim_untracked_native_vram", None)
+                            if unload_mod is not None
+                            else None
+                        )
+                        if callable(rec_fn):
+                            try:
+                                rec_fn(device, memory_required, keep_loaded=keep_loaded)
+                            except Exception as exc:  # noqa: BLE001
+                                _log.warning("[qf_native] untracked native VRAM reclaim skipped: %s", ascii(exc))
+                    if fm_tokens[3][0] > 0:
+                        _cuda_empty_cache_all_active(primary_dev=None, include_dev=device)
                 return res
             finally:
                 qfe._exit_free_memory(fm_tokens)
@@ -1052,7 +833,6 @@ def _install_vram_lifecycle_hooks():
             pins_tok = _LOAD_MODELS_GPU_NATIVE_PINS.set(pins_map if pins_map else None)
             try:
                 with qfe.active_stage_patchers(*all_dedup):
-                    _drop_stale_loaded_models(mm, "load_models_gpu")
                     return orig_load_models_gpu(models_list, *args, **kwargs)
             finally:
                 _LOAD_MODELS_GPU_NATIVE_PINS.reset(pins_tok)
@@ -1067,101 +847,18 @@ def _install_vram_lifecycle_hooks():
 
         def unload_all_models(*args, **kwargs):
             token = qfe._enter_unload_all_models()
-            barrier_ctx = None
             try:
-                _le_mod = _lazy_engine_mod()
-                bg_barrier = getattr(_le_mod, "bg_preload_unload_barrier", None) if _le_mod is not None else None
-                if callable(bg_barrier):
-                    barrier_ctx = bg_barrier()
-                    barrier_ctx.__enter__()
-                bg_all_stopped = True
-                cancel_bg_all = getattr(_le_mod, "cancel_all_bg_preloads", None) if _le_mod is not None else None
-                if callable(cancel_bg_all):
-                    try:
-                        try:
-                            bg_stopped = bool(cancel_bg_all(wait=True, include_torch_warmup=False))
-                        except TypeError:
-                            bg_stopped = bool(cancel_bg_all(wait=True))
-                        if not bg_stopped:
-                            bg_all_stopped = False
-                            _log.warning(
-                                "[qf_native] pre-unload bg preload cancel timed out; skipping unsafe handle teardown/empty_cache"
-                            )
-                    except Exception as exc:  # noqa: BLE001
-                        bg_all_stopped = False
-                        _log.warning("[qf_native] pre-unload bg preload cancel skipped: %s", ascii(exc))
-                wu_all_stopped = True
-                cancel_wu = getattr(qfe, "cancel_torch_cuda_warmup", None)
-                if callable(cancel_wu):
-                    try:
-                        if not bool(cancel_wu(wait=True)):
-                            wu_all_stopped = False
-                            _log.warning(
-                                "[qf_native] pre-unload torch warmup cancel timed out; skipping empty_cache"
-                            )
-                    except Exception as exc:  # noqa: BLE001
-                        wu_all_stopped = False
-                        _log.warning("[qf_native] pre-unload torch warmup cancel skipped: %s", ascii(exc))
-                hard_freed = 0
-                if bg_all_stopped:
-                    try:
-                        hard_freed += max(0, int(_sweep_dead_pipelines(None, ignore_pending_sigs=True) or 0))
-                    except Exception as exc:  # noqa: BLE001
-                        _log.warning("[qf_native] pre-unload pipeline sweep skipped: %s", ascii(exc))
                 try:
-                    hard_freed += max(0, int(_sweep_dead_vae_safe(None) or 0))
+                    _sweep_dead_pipelines(None, ignore_pending_sigs=True)
+                except Exception as exc:  # noqa: BLE001
+                    _log.warning("[qf_native] pre-unload pipeline sweep skipped: %s", ascii(exc))
+                try:
+                    _sweep_dead_vae_safe(None)
                 except Exception as exc:  # noqa: BLE001
                     _log.warning("[qf_native] pre-unload VAE sweep skipped: %s", ascii(exc))
-                hard_freed += max(0, int(_clear_upscaler_cache_safe() or 0))
+                _clear_upscaler_cache_safe()
                 _clear_detector_cache_safe()
-
-                def _cleanup_models_safe(label):
-                    _drop_stale_loaded_models(mm, label)
-                    cleanup_fn = getattr(mm, "cleanup_models", None)
-                    if callable(cleanup_fn):
-                        try:
-                            cleanup_fn()
-                        except Exception as c_exc:  # noqa: BLE001
-                            _log.warning("[qf_native] %s cleanup_models skipped: %s", label, ascii(c_exc))
-
-                _cleanup_models_safe("pre-unload")
-                unload_mod = _loaded_submodule("qf_unload")
-                if unload_mod is None:
-                    try:
-                        from . import unload_node as unload_mod  # noqa: PLC0415
-                    except Exception:  # noqa: BLE001
-                        unload_mod = None
-                in_hard_release = bool(
-                    unload_mod is not None
-                    and callable(getattr(unload_mod, "in_hard_release_all_scope", None))
-                    and unload_mod.in_hard_release_all_scope()
-                )
-                pre_stage = qfe._snapshot_active_stage_patchers()  # noqa: SLF001
-                pre_ids, pre_idents = qfe._expand_protected_identities(pre_stage)  # noqa: SLF001
-                pre_loaded = (
-                    unload_mod._snapshot_loaded_models_vram(mm, pre_ids, pre_idents)  # noqa: SLF001
-                    if (in_hard_release and unload_mod is not None and callable(getattr(unload_mod, "_snapshot_loaded_models_vram", None)))
-                    else []
-                )
-                res = None
-                max_retries = 2
-                for attempt in range(max_retries + 1):
-                    try:
-                        res = orig_unload_all_models(*args, **kwargs)
-                        break
-                    except IndexError as exc:
-                        if attempt >= max_retries or not getattr(mm, "current_loaded_models", None):
-                            raise
-                        _log.warning(
-                            "[qf_native] unload_all_models hit IndexError during mid-loop cleanup "
-                            "(attempt %d/%d); retrying after cleanup_models(): %s",
-                            attempt + 1,
-                            max_retries + 1,
-                            ascii(exc),
-                        )
-                        _cleanup_models_safe("retry")
-                if in_hard_release and unload_mod is not None and callable(getattr(unload_mod, "_measure_unloaded_models_vram", None)):
-                    hard_freed += max(0, int(unload_mod._measure_unloaded_models_vram(pre_loaded, mm) or 0))  # noqa: SLF001
+                res = orig_unload_all_models(*args, **kwargs)
                 active_stage = qfe._snapshot_active_stage_patchers()  # noqa: SLF001
                 active_ids, active_idents = qfe._expand_protected_identities(active_stage)  # noqa: SLF001
                 unload_ctx = qfe._qf_cache_reg.UnloadContext(
@@ -1170,70 +867,45 @@ def _install_vram_lifecycle_hooks():
                     active_ids=frozenset(active_ids),
                     active_idents=frozenset(active_idents),
                     mm=mm,
-                    preserve_small_cpu_caches=(not in_hard_release),
                 )
-                if bg_all_stopped:
-                    try:
-                        hard_freed += max(0, int(_sweep_dead_pipelines(None, ignore_pending_sigs=True) or 0))
-                    except Exception as exc:  # noqa: BLE001
-                        _log.warning("[qf_native] post-detach pipeline sweep skipped: %s", ascii(exc))
                 try:
-                    hard_freed += max(0, int(_sweep_dead_vae_safe(None) or 0))
+                    _sweep_dead_pipelines(None, ignore_pending_sigs=True)
+                except Exception as exc:  # noqa: BLE001
+                    _log.warning("[qf_native] post-detach pipeline sweep skipped: %s", ascii(exc))
+                try:
+                    _sweep_dead_vae_safe(None)
                 except Exception as exc:  # noqa: BLE001
                     _log.warning("[qf_native] post-detach VAE sweep skipped: %s", ascii(exc))
                 try:
-                    hard_freed += max(
-                        0,
-                        int(qfe._qf_cache_reg.CACHE_REGISTRY.release_pool("qf_fast_clip.clip_caches", unload_ctx) or 0),
-                    )
+                    qfe._qf_cache_reg.CACHE_REGISTRY.release_pool("qf_fast_clip.clip_caches", unload_ctx)
                 except Exception as exc:  # noqa: BLE001
                     _log.warning("[qf_native] post-detach FastCLIP cache release skipped: %s", ascii(exc))
+                unload_mod = _loaded_submodule("qf_unload")
+                if unload_mod is None:
+                    try:
+                        from . import unload_node as unload_mod  # noqa: PLC0415
+                    except Exception:  # noqa: BLE001
+                        unload_mod = None
                 sweep_fn = (
                     getattr(unload_mod, "sweep_untracked_native_for_unload_all", None)
                     if unload_mod is not None
                     else None
                 )
-                if bg_all_stopped and callable(sweep_fn):
+                if callable(sweep_fn):
                     try:
-                        if in_hard_release:
-                            hard_freed += max(0, int(sweep_fn(preserve_small_cpu_caches=False) or 0))
-                        else:
-                            clip_mod = _clip_node_mod()
-                            scope_fn = (
-                                getattr(clip_mod, "soft_unload_all_preserve_scope", None)
-                                if clip_mod is not None
-                                else None
-                            )
-                            preserve_ctx = scope_fn() if callable(scope_fn) else contextlib.nullcontext()
-                            with preserve_ctx:
-                                hard_freed += max(0, int(sweep_fn() or 0))
+                        sweep_fn()
                     except Exception as exc:  # noqa: BLE001
                         _log.warning("[qf_native] post-detach untracked native sweep skipped: %s", ascii(exc))
                 try:
-                    try:
-                        hard_freed += max(
-                            0,
-                            int(
-                                qfe._qf_cache_reg.CACHE_REGISTRY.offload_all_vram(
-                                    unload_ctx,
-                                    skip_pools=("qf_engine.torch_warmup",),
-                                )
-                                or 0
-                            ),
-                        )
-                    except TypeError:
-                        hard_freed += max(0, int(qfe._qf_cache_reg.CACHE_REGISTRY.offload_all_vram(unload_ctx) or 0))
+                    qfe._qf_cache_reg.CACHE_REGISTRY.offload_all_vram(unload_ctx)
                 except Exception as exc:  # noqa: BLE001
                     _log.warning("[qf_native] post-detach offload_all_vram skipped: %s", ascii(exc))
-                if in_hard_release and unload_mod is not None and callable(getattr(unload_mod, "_record_hard_release_freed_bytes", None)):
-                    unload_mod._record_hard_release_freed_bytes(hard_freed, hook_ran=True)  # noqa: SLF001
-                if bg_all_stopped:
-                    drain_fn = getattr(qfe, "_drain_deferred_raw_c_destroys", None)
-                    if callable(drain_fn):
-                        try:
-                            drain_fn()
-                        except Exception:  # noqa: BLE001
-                            pass
+                drain_fn = getattr(qfe, "_drain_deferred_raw_c_destroys", None)
+                if callable(drain_fn):
+                    try:
+                        drain_fn()
+                    except Exception:  # noqa: BLE001
+                        pass
                 for _cast_fn_name in (
                     "release_comfy_stream_cast_buffers",
                     "release_comfy_aimdo_cast_buffers",
@@ -1248,23 +920,11 @@ def _install_vram_lifecycle_hooks():
                                 _cast_fn_name,
                                 ascii(exc),
                             )
-                if not wu_all_stopped and callable(cancel_wu):
-                    # Non-blocking status refresh (zero double-wait): if warmup finished cleanly
-                    # during orig_unload_all_models, recover wu_all_stopped accurately.
-                    try:
-                        wu_all_stopped = bool(cancel_wu(wait=False, clear_done=False))
-                    except Exception:  # noqa: BLE001
-                        wu_all_stopped = False
-                if bg_all_stopped and wu_all_stopped:
-                    _cuda_empty_cache_all_active()
+                _cuda_empty_cache_all_active()
                 return res
             finally:
-                try:
-                    if barrier_ctx is not None:
-                        barrier_ctx.__exit__(None, None, None)
-                finally:
-                    qfe._exit_unload_all_models(token)
-                    _UNLOAD_ALL_TLS.post_unload_all_sweep_pending = True
+                qfe._exit_unload_all_models(token)
+                _UNLOAD_ALL_TLS.post_unload_all_sweep_pending = True
 
         unload_all_models._qf_vram_lifecycle_hook = True
         unload_all_models._qf_hook_owner = _HOOK_OWNER
@@ -1816,8 +1476,6 @@ def _get_engine(weights_path, create_cfg=None, device_id=0, api_key=None):
                     cancel_fn(weights_path)
                 return eng, ckey
         _sweep_dead_pipelines(ckey)
-        key_epoch_fn = getattr(qfe, "session_key_epoch", None)
-        epoch_before = int(key_epoch_fn()) if callable(key_epoch_fn) else 0
         params = _prepare_params(weights_path, create_cfg, device_id, api_key)
         est_fn = globals().get("_estimate_vram_cached")
         cold = est_fn(lib, params, weights_path, device_id) if est_fn is not None else qfe.estimate_vram(lib, params)
@@ -1832,11 +1490,7 @@ def _get_engine(weights_path, create_cfg=None, device_id=0, api_key=None):
             if not pre_cancelled and cancel_fn is not None:
                 cancel_fn(weights_path)
         eng.applied_api_key = api_key
-        eng.applied_api_key_epoch = epoch_before
         eng.host_weight_bytes = cold_bytes
-        eng.cold_estimate = cold
-        if isinstance(create_cfg, dict) and isinstance(create_cfg.get("offload_mode"), str):
-            eng.offload_mode = create_cfg["offload_mode"]
         actual_res = 0
         res_fn = getattr(eng, "resident_vram_bytes", None)
         if callable(res_fn):
@@ -1849,33 +1503,9 @@ def _get_engine(weights_path, create_cfg=None, device_id=0, api_key=None):
                 eng.capacity_bytes = min(cold_bytes, max(actual_res, min_off))
             else:
                 eng.capacity_bytes = max(actual_res, cold_bytes)
-        _qfmp_mod = globals().get("qfmp")
-        _acq_fn = getattr(_qfmp_mod, "_current_engine_cache_acquisition", None) if _qfmp_mod is not None else None
-        acq = _acq_fn() if callable(_acq_fn) else None
-        p_guard = getattr(acq, "publish_guard", None) if acq is not None else None
-        aborted_pre_pub = False
-
-        def _check_and_publish():
-            nonlocal aborted_pre_pub
-            if acq is not None and callable(getattr(acq, "is_aborted", None)) and acq.is_aborted():
-                aborted_pre_pub = True
-            else:
-                with _ENGINE_IDENTITY_LOCK:
-                    _PIPELINE_CACHE[ckey] = eng
-                    _pin_pipeline_consumer_locked(ckey)
-
-        if callable(p_guard):
-            with p_guard():
-                _check_and_publish()
-        else:
-            _check_and_publish()
-        if aborted_pre_pub:
-            try:
-                eng.destroy()
-            except Exception:  # noqa: BLE001
-                pass
-            _cancel_exc = getattr(acq, "cancelled_exc", None) or RuntimeError
-            raise _cancel_exc()
+        with _ENGINE_IDENTITY_LOCK:
+            _PIPELINE_CACHE[ckey] = eng
+            _pin_pipeline_consumer_locked(ckey)
         return eng, ckey
 
 
@@ -2051,44 +1681,9 @@ if _IMPORT_OK:
                 video = comfy.utils.common_upscale(video, out_w // px, out_h // px, upscale_method, "disabled")
                 out.pop("qf_neural_upscaled", None)
             else:
-                exc_up = False
-                try:
-                    video = qfh3up.upscale_video_latent(video, out_h // px, out_w // px, model_path, sharpness=sharp,
+                video = qfh3up.upscale_video_latent(video, out_h // px, out_w // px, model_path, sharpness=sharp,
                                                      parallel_config=parallel_config)
-                    out["qf_neural_upscaled"] = True
-                except BaseException:
-                    exc_up = True
-                    raise
-                finally:
-                    unload_fn = getattr(qfh3up, "unload_native_upscaler_cache_vram", None)
-                    vid_dev = getattr(video, "device", None)
-                    dev_idx = None
-                    if getattr(vid_dev, "type", None) == "cuda":
-                        raw_idx = getattr(vid_dev, "index", None)
-                        dev_idx = 0 if raw_idx is None else int(raw_idx)
-                    elif isinstance(parallel_config, dict) and parallel_config.get("devices"):
-                        dev_idx = int(parallel_config["devices"][0])
-                    node_budget_mb = 0
-                    if isinstance(samples, dict):
-                        vb_s = samples.get("vram_budget_mb", 0)
-                        if isinstance(vb_s, int) and not isinstance(vb_s, bool) and vb_s > 0:
-                            node_budget_mb = int(vb_s)
-                    keep_fn = getattr(qfh3up, "should_keep_upscaler_resident", None)
-                    keep_res = (
-                        (not exc_up)
-                        and dev_idx is not None
-                        and callable(keep_fn)
-                        and bool(
-                            keep_fn(
-                                dev_id=dev_idx,
-                                parallel_config=parallel_config,
-                                vram_budget_mb=node_budget_mb,
-                                qfe_mod=qfe,
-                            )
-                        )
-                    )
-                    if callable(unload_fn) and not keep_res:
-                        unload_fn()
+                out["qf_neural_upscaled"] = True
             out["samples"] = comfy.nested_tensor.NestedTensor((video, audio))
             return (out, out_w, out_h)
 

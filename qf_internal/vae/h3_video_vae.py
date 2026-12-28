@@ -1962,8 +1962,8 @@ class _QuantFunc36LDecoder(nn.Module):
 
         rope_axes = 2 if self.is_vit2d else 3
         freq_dim = self.rot_dim // (2 * rope_axes)
-        # Keep inv_freq as a non-buffer FP64 attribute so parent `.to(bf16)` cannot truncate frequencies.
-        self._inv_freq_fp64 = 1.0 / (self.rope_theta ** (torch.arange(freq_dim, dtype=torch.float64) / float(freq_dim)))
+        inv_freq = 1.0 / (self.rope_theta ** (torch.arange(freq_dim, dtype=torch.float32) / float(freq_dim)))
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
         self.register_buffer("qk_norm_scale", torch.ones(self.dim_head, dtype=target_dtype), persistent=False)
 
         (
@@ -1978,10 +1978,6 @@ class _QuantFunc36LDecoder(nn.Module):
             self.register_tokens = reg_param
         else:
             self.register_parameter("register_tokens", None)
-
-    @property
-    def inv_freq(self):
-        return self._inv_freq_fp64
 
     def _build_rope(self, t, h, w, num_suffix, device, dtype):
         if self.is_vit2d:
@@ -2007,7 +2003,7 @@ class _QuantFunc36LDecoder(nn.Module):
         img_ids = torch.stack(torch.meshgrid(*coords_list, indexing="ij"), dim=-1).reshape(1, -1, rope_axes)
         suffix_ids = torch.zeros((1, num_suffix, rope_axes), device=device, dtype=torch.float32)
         all_ids = torch.cat([img_ids, suffix_ids], dim=1)
-        angles = (2.0 * math.pi) * all_ids[:, :, :, None] * self._inv_freq_fp64.to(device=device, dtype=torch.float32)[None, None, None, :]
+        angles = (2.0 * math.pi) * all_ids[:, :, :, None] * self.inv_freq.to(device=device, dtype=torch.float32)[None, None, None, :]
         angles = angles.flatten(2, 3)
         c, s = torch.cos(angles), torch.sin(angles)
         table = torch.stack([c, -s, s, c], dim=-1).reshape(1, all_ids.shape[1], 1, angles.shape[-1], 2, 2)

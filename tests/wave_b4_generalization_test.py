@@ -376,7 +376,6 @@ class TestWaveB4ComfyGeneralization(unittest.TestCase):
                     "_pc": None,
                     "_hl": None,
                     "mp": stub_mp,
-                    "bg_prefetcher": None,
                     "_offload_aux_modules": lambda _d: None,
                 }
                 exec(compile(ast.Module(body=[detach_fn_ast], type_ignores=[]), "clip_detach", "exec"), ns_clip)
@@ -530,7 +529,6 @@ class TestWaveB4ComfyGeneralization(unittest.TestCase):
                     "QuantFuncFlux3Loader": common_std_with_refs,
                     "QuantFuncQwenImageLoader": common_std_with_refs,
                     "QuantFuncWan22Loader": common_no_refs,
-                    "QuantFuncScail2Loader": common_no_refs,
                     "QuantFuncIdeogram46Loader": common_std_with_refs,
                     "QuantFuncZImageLoader": common_std_with_refs,
                     "QuantFuncFibo2Loader": common_std_with_refs,

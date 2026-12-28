@@ -937,14 +937,14 @@ def test_pillar1_cross_stage_vram_eviction_and_mutations():
         "P1-3: _host_oom_reclaim_trampoline evicts idle model, protects active executing model, blocks recursion, skips soft_empty_cache",
     )
 
-    # 4. Boundary: 6 GB and 8 GB GPU caps never request > 97% (DiT) or > 95% (VAE) and never raise OOM
+    # 4. Boundary: 6 GB and 8 GB GPU caps never request > 90% (DiT) or > 85% (VAE) and never raise OOM
     for tier_gb in (6, 8):
         tier_b = tier_gb * GiB
         capped_dit = qfe.compute_stage_vram_target_bytes(25 * GiB, tier_b, is_vae=False)
         capped_vae = qfe.compute_stage_vram_target_bytes(25 * GiB, tier_b, is_vae=True)
         check(
-            capped_dit == (tier_b * 97) // 100 and capped_vae == (tier_b * 95) // 100,
-            f"P1-4a: {tier_gb}GB GPU caps DiT at 97% ({capped_dit >> 20} MB) and VAE at 95% ({capped_vae >> 20} MB)",
+            capped_dit == (tier_b * 90) // 100 and capped_vae == (tier_b * 85) // 100,
+            f"P1-4a: {tier_gb}GB GPU caps DiT at 90% ({capped_dit >> 20} MB) and VAE at 85% ({capped_vae >> 20} MB)",
         )
         # Reclaim with no remaining idle models and phys_free still below cap returns cleanly (0 OOM)
         with (
@@ -1186,43 +1186,40 @@ def test_pillar1_cross_stage_vram_eviction_and_mutations():
         m_d._release_scratch_buffers = lambda: state_d.__setitem__("scratch_cleared", state_d["scratch_cleared"] + 1)
         return _patcher(m_d), calls, state_d
 
-    # 7a. Positive: 20 GiB idle DiT with 16 GiB peer request (80% >= 75%) escalates cleanly to QF_UINT64_MAX
+    # 7a. Positive: 20 GiB idle DiT with 8.8 GiB peer request (44% >= 25%) escalates cleanly to QF_UINT64_MAX
     p_big, c_big, st_big = _mk_dit_patcher(20 * GiB)
-    freed_big = p_big.partially_unload(cpu, 16 * GiB)
+    freed_big = p_big.partially_unload(cpu, int(8.8 * GiB))
     check(
         freed_big == 20 * GiB and c_big == [qfe.QF_UINT64_MAX] and st_big["held"] == 0 and st_big["scratch_cleared"] == 1,
-        f"P1-7a: idle 20 GiB DiT with 16 GiB request escalates to full unload (calls={c_big}, held={st_big['held']})",
+        f"P1-7a: idle 20 GiB DiT with 8.8 GiB request escalates to full unload (calls={c_big}, held={st_big['held']})",
     )
 
-    # 7b. Boundary: exact 75% (15 GiB of 20 GiB) escalates; 15 GiB - 1 (<75%) delegates partial
+    # 7b. Boundary: exact 25% (5 GiB of 20 GiB) escalates; 20% (4 GiB of 20 GiB) delegates partial
     p_eq, c_eq, st_eq = _mk_dit_patcher(20 * GiB)
-    freed_eq = p_eq.partially_unload(cpu, 15 * GiB)
+    freed_eq = p_eq.partially_unload(cpu, 5 * GiB)
     p_lo, c_lo, st_lo = _mk_dit_patcher(20 * GiB)
-    freed_lo = p_lo.partially_unload(cpu, 15 * GiB - 1)
+    freed_lo = p_lo.partially_unload(cpu, 4 * GiB)
     check(
         freed_eq == 20 * GiB and c_eq == [qfe.QF_UINT64_MAX] and st_eq["held"] == 0
-        and freed_lo == 15 * GiB - 1 and c_lo == [15 * GiB - 1] and st_lo["held"] == 5 * GiB + 1 and st_lo["scratch_cleared"] == 0,
-        "P1-7b: partially_unload boundary: >=75% full-unloads, <75% delegates partial delta",
+        and freed_lo == 4 * GiB and c_lo == [4 * GiB] and st_lo["held"] == 16 * GiB and st_lo["scratch_cleared"] == 0,
+        "P1-7b: partially_unload boundary: >=25% full-unloads, <25% delegates partial delta",
     )
 
-    # 7c. Negative: busy session, self-trim partially_load(-delta) / surgical_partial=True, and tiny models (<64 MiB) never escalate
+    # 7c. Negative: busy session, self-trim partially_load(-delta), and tiny models (<64 MiB) never escalate
     p_busy, c_busy, st_busy = _mk_dit_patcher(20 * GiB, busy=True)
-    freed_b = p_busy.partially_unload(cpu, 16 * GiB)
+    freed_b = p_busy.partially_unload(cpu, int(8.8 * GiB))
     p_trim, c_trim, st_trim = _mk_dit_patcher(20 * GiB)
-    p_trim.partially_load(cpu, -16 * GiB)
-    p_surg, c_surg, st_surg = _mk_dit_patcher(20 * GiB)
-    freed_s = p_surg.partially_unload(cpu, 16 * GiB, surgical_partial=True)
+    p_trim.partially_load(cpu, -int(8.8 * GiB))
     p_tiny, c_tiny, st_tiny = _mk_dit_patcher(4096)
     freed_t = p_tiny.partially_unload(cpu, 2048)
     check(
-        freed_b == 0 and c_busy == [16 * GiB] and st_busy["held"] == 20 * GiB
-        and c_trim == [16 * GiB] and st_trim["held"] == 4 * GiB
-        and freed_s == 16 * GiB and c_surg == [16 * GiB] and st_surg["held"] == 4 * GiB
+        freed_b == 0 and c_busy == [int(8.8 * GiB)] and st_busy["held"] == 20 * GiB
+        and c_trim == [int(8.8 * GiB)] and st_trim["held"] == 20 * GiB - int(8.8 * GiB)
         and freed_t == 2048 and c_tiny == [2048] and st_tiny["held"] == 2048,
-        "P1-7c: busy session, self-trim partially_load(-delta), surgical_partial=True, and tiny models (<64 MiB) do not escalate partially_unload",
+        "P1-7c: busy session, self-trim partially_load(-delta), and tiny models (<64 MiB) do not escalate partially_unload",
     )
 
-    # 7d. Mutation: disabling should_escalate_partial_unload_to_full leaves 4 GiB DiT fragmented on GPU
+    # 7d. Mutation: disabling _PARTIAL_UNLOAD_FULL_EVICT_FRAC escalation leaves half-evicted 11.2 GiB DiT resident
     pu_src = textwrap.dedent(inspect.getsource(qfmp.QFModelPatcher.partially_unload))
     pu_anchor = "unload_target = qfe.QF_UINT64_MAX"
     assert pu_anchor in pu_src
@@ -1231,10 +1228,10 @@ def test_pillar1_cross_stage_vram_eviction_and_mutations():
     ns_pu["_QFMPBase"] = qfmp.QFModelPatcher
     exec(compile(mut_pu_src, "<mut_no_full_evict_escalation>", "exec"), ns_pu)
     p_m7, c_m7, st_m7 = _mk_dit_patcher(20 * GiB)
-    freed_m7 = ns_pu["partially_unload"](p_m7, cpu, 16 * GiB)
+    freed_m7 = ns_pu["partially_unload"](p_m7, cpu, int(8.8 * GiB))
     check(
-        freed_m7 == 16 * GiB and c_m7 == [16 * GiB] and st_m7["held"] == 4 * GiB,
-        "P1-M4: mutation disabling partial-unload escalation leaves 4 GiB DiT fragmented on GPU (killed RED)",
+        freed_m7 == int(8.8 * GiB) and c_m7 == [int(8.8 * GiB)] and st_m7["held"] == 20 * GiB - int(8.8 * GiB),
+        "P1-M4: mutation disabling partial-unload escalation leaves 11.2 GiB DiT fragmented on GPU (killed RED)",
     )
 
     # 8. Zero-thrashing eviction order in reclaim_comfy_vram_for_stage: direct full-evict BEFORE free_memory()

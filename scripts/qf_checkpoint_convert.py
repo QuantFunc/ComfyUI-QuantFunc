@@ -541,11 +541,11 @@ def _strict_json_loads(text: str, context: str) -> Any:
             object_pairs_hook=_no_dup_hook,
             parse_constant=_reject_const,
         )
-        _reject_nul_in_json_strings(obj, context)
     except DataIntegrityError:
         raise
     except (ValueError, RecursionError) as exc:
         raise DataIntegrityError(f"invalid JSON in {context}: {exc}") from exc
+    _reject_nul_in_json_strings(obj, context)
     return obj
 
 

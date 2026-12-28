@@ -17,7 +17,6 @@ import importlib.util
 import io
 import json
 import os
-import pathlib
 import shutil
 import struct
 import sys
@@ -26,7 +25,6 @@ import threading
 import time
 import types
 import urllib.error
-import urllib.response
 
 _PLUGIN = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -69,127 +67,40 @@ class _Resp(io.BytesIO):
         return self._url
 
 
-_TEST_REL_SEED = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
-
-
 class Release:
-    """Fake PC Engine release repo serving Ed25519-signed manifests + zero-CUDA host & per-SM kernel plugins."""
+    """Fake PC Engine release repo with zero-CUDA host + consumer per-SM kernel plugins."""
 
     def __init__(self, version="0.0.14", plugin_req="0.0.08", sets=CONSUMER_SETS):
         self.files, self.fetched, self.offline = {}, [], False
         self.version = version
-        self.plugin_req = plugin_req
-        self.sets = sets
-        self.is_win = False
-        self.extra_versions = {}
-        self.manifest = {"schema": 2, "linux": {}}
+        body = {}
         for major in (13, 12):
             h = f"HOST-{version}-cu{major}".encode()
             self.files[f"{version}/linux/{HOSTS[major]}"] = h
+            body[HOSTS[major]] = sha(h)
             for gset in (sets or CONSUMER_SETS):
                 kname = kernel_for(None, major)
                 k = f"KERNEL-{version}-{gset}-cu{major}".encode()
                 self.files[f"{version}/linux/{gset}/{kname}"] = k
+                body[f"{gset}/{kname}"] = sha(k)
+        self.manifest = {"schema": 1, "linux": body}
+        if sets is not None:
+            self.set_sets(json.dumps({"schema": 2, "sets": sets}).encode())
+        self.publish()
+        self.entries = {
+            "0.0.12": {"comfy": "0.0.06", "comfy-12": "0.0.06", "lib": "0.0.12", "lib-12": "0.0.12"},
+            version: {"comfy": plugin_req, "comfy-12": plugin_req, "lib": version, "lib-12": version, "kernel_so": True},
+        }
+        self.files["version.json"] = json.dumps({"linux": self.entries}).encode()
+
+    def set_sets(self, raw, hashed=True):
+        self.files[f"{self.version}/linux/sets.json"] = raw
+        if hashed:
+            self.manifest["linux"]["sets.json"] = sha(raw)
         self.publish()
 
-    def _build_signed_doc(self, ver, plugin_req):
-        plat_key = "win32" if self.is_win else "linux"
-        plat_subdir = "windows" if self.is_win else "linux"
-        hosts_map = WIN_DLLS if self.is_win else HOSTS
-        sets_map = self.sets or CONSUMER_SETS
-        majors = {}
-        for major in (13, 12):
-            hname = hosts_map[major]
-            hrel = f"{ver}/{plat_subdir}/{hname}"
-            hdata = self.files.get(hrel, b"placeholder-host")
-            kname = kernel_for(None, major, win=self.is_win)
-            kernels = {}
-            for gset in sets_map:
-                krel = f"{ver}/{plat_subdir}/{gset}/{kname}"
-                kdata = self.files.get(krel)
-                if kdata is not None:
-                    kernels[gset] = {
-                        "filename": kname,
-                        "asset_name": f"quantfunc-{ver}-{plat_key}-{gset}-cu{major}-{kname}",
-                        "rel_path": krel,
-                        "sha256": self.manifest.get(plat_key, {}).get(f"{gset}/{kname}", sha(kdata)),
-                        "size_bytes": len(kdata),
-                    }
-            if not kernels:
-                krel = f"{ver}/{plat_subdir}/sm89/{kname}"
-                kernels["sm89"] = {
-                    "filename": kname,
-                    "asset_name": f"quantfunc-{ver}-{plat_key}-sm89-cu{major}-{kname}",
-                    "rel_path": krel,
-                    "sha256": sha(b"placeholder-kernel"),
-                    "size_bytes": 18,
-                }
-            majors[str(major)] = {
-                "host": {
-                    "filename": hname,
-                    "asset_name": f"quantfunc-{ver}-{plat_key}-cu{major}-{hname}",
-                    "rel_path": hrel,
-                    "sha256": self.manifest.get(plat_key, {}).get(hname, sha(hdata)),
-                    "size_bytes": len(hdata),
-                },
-                "kernels": kernels,
-            }
-        r2_b = (getattr(self, "base_url", None) or qfe._ENGINE_SOURCES["r2"]).rstrip("/")
-        other_key = "linux" if self.is_win else "win32"
-        other_subdir = "linux" if self.is_win else "windows"
-        other_hosts = HOSTS if self.is_win else WIN_DLLS
-        other_majors = {}
-        for major in (13, 12):
-            oh = other_hosts[major]
-            ok_name = kernel_for(None, major, win=not self.is_win)
-            other_majors[str(major)] = {
-                "host": {
-                    "filename": oh,
-                    "asset_name": f"quantfunc-{ver}-{other_key}-cu{major}-{oh}",
-                    "rel_path": f"{ver}/{other_subdir}/{oh}",
-                    "sha256": sha(b"placeholder-host"),
-                    "size_bytes": 16,
-                },
-                "kernels": {
-                    gset: {
-                        "filename": ok_name,
-                        "asset_name": f"quantfunc-{ver}-{other_key}-{gset}-cu{major}-{ok_name}",
-                        "rel_path": f"{ver}/{other_subdir}/{gset}/{ok_name}",
-                        "sha256": sha(b"placeholder-kernel"),
-                        "size_bytes": 18,
-                    }
-                    for gset in sets_map
-                },
-            }
-        return {
-            "schema": 2,
-            "status": "RELEASED",
-            "engine_version": ver,
-            "min_comfy_version": plugin_req,
-            "min_sdk_version": "0.0.08",
-            "release_tag": f"engine-{ver}",
-            "release_notes_url": f"{r2_b}/{ver}/RELEASE_NOTES.md",
-            "sets": {k: list(v) for k, v in sets_map.items()},
-            "sources": {"r2_base": r2_b, "cn_base": None, "mirror_order": {"global": ["r2"], "cn": ["cn", "r2"]}},
-            "windows_authenticode": {
-                "required": False,
-                "subject_org": "MYNDEER LLC",
-                "require_chain": True,
-                "require_timestamp": True,
-            },
-            "platforms": {plat_key: {"cuda_majors": majors}, other_key: {"cuda_majors": other_majors}},
-        }
-
     def publish(self):
-        if "_TEST_ED25519_SIGN" not in globals():
-            return
-        doc = self._build_signed_doc(self.version, self.plugin_req)
-        env_bytes = _make_signed_envelope(doc, _TEST_REL_SEED)
-        self.files["latest_manifest.json"] = env_bytes
-        self.files[f"{self.version}/signed_manifest.json"] = env_bytes
-        for extra_ver, extra_req in self.extra_versions.items():
-            edoc = self._build_signed_doc(extra_ver, extra_req)
-            self.files[f"{extra_ver}/signed_manifest.json"] = _make_signed_envelope(edoc, _TEST_REL_SEED)
+        self.files[f"{self.version}/verify.json"] = json.dumps(self.manifest).encode()
 
     def open(self, url):
         if self.offline:
@@ -206,7 +117,7 @@ class Release:
         assert rel is not None, url
         self.fetched.append(rel)
         if rel not in self.files:
-            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+            raise OSError(f"404 {rel}")
         return _Resp(self.files[rel], "https://cdn.example/" + rel)
 
 
@@ -215,17 +126,13 @@ class WinRelease(Release):
 
     def __init__(self, version="0.0.14", plugin_req="0.0.08"):
         self.files, self.fetched, self.offline, self.version = {}, [], False, version
-        self.plugin_req = plugin_req
-        self.sets = CONSUMER_SETS
-        self.is_win = True
-        self.extra_versions = {}
-        self.manifest = {"schema": 2, "win32": {}}
+        self.entries = {"0.0.12": {"comfy": "0.0.06", "comfy-12": "0.0.06", "lib": "0.0.12", "lib-12": "0.0.12"}}
         self.add(version, plugin_req)
 
     def add(self, version, plugin_req="0.0.08", tamper=None):
-        self.version = version
-        self.plugin_req = plugin_req
-        body = {}
+        raw = json.dumps({"schema": 2, "sets": CONSUMER_SETS}).encode() + b"\r\n"
+        self.files[f"{version}/windows/sets.json"] = raw
+        body = {"sets.json": sha(raw)}
         for major, dll in WIN_DLLS.items():
             hdata = f"WINHOST-{version}-cu{major}".encode()
             self.files[f"{version}/windows/{dll}"] = hdata
@@ -236,8 +143,10 @@ class WinRelease(Release):
                 self.files[f"{version}/windows/{gset}/{kname}"] = kdata
                 body[f"{gset}/{kname}"] = sha(
                     b"tampered" if tamper == f"{gset}/{kname}" else kdata)
-        self.manifest["win32"] = body
-        self.publish()
+        self.files[f"{version}/verify.json"] = json.dumps({"schema": 1, "win32": body}).encode()
+        self.entries[version] = {"comfy": plugin_req, "comfy-12": plugin_req, "lib": version, "lib-12": version,
+                                 "kernel_so": True}
+        self.files["version.json"] = json.dumps({"linux": {}, "win32": self.entries}).encode()
 
 
 class _FakeMsvcrt(types.ModuleType):
@@ -365,15 +274,11 @@ class Env:
         qfe.pe_pair_id = fake_win_pair_id
         qfe.platform.machine = lambda: machine
         qfe._ENGINE_DEVICE = 0
-        if "latest_manifest.json" not in release.files and hasattr(release, "publish"):
-            release.publish()
-        qfe._MANIFEST_VERIFY_PUBKEYS = {
-            "qf-manifest-ed25519-2026-v1": _TEST_ED25519_PUB(_TEST_REL_SEED).hex()
-        }
+        qfe._MANIFEST_VERIFY_PUBKEYS = {}
         qfe._load_bundled_manifest_info = lambda: (
-            {"status": "PENDING_STAGE1_RELEASE", "engine_version": "0.0.08"},
+            {"status": "PENDING_STAGE1_RELEASE", "engine_version": "0.0.28"},
             False,
-            None,
+            "0.0.28",
         )
         qfe._engine_status("idle")
 
@@ -856,7 +761,6 @@ def _test_r2_sources_cn_hotswitch_and_base_url():
 
     with Env(Release("0.0.28"), sm=89, plugin_version="0.0.22"):
         # Bypass #5 (empty pubkeys + PENDING_STAGE1_RELEASE) -> --source cn raises ValueError with 0 HTTP calls
-        qfe._MANIFEST_VERIFY_PUBKEYS = {}
         hits_bp5 = []
         qfe._engine_http_open = lambda u: (hits_bp5.append(u), _Resp(b"{}", u))[1]
         cn_bp5_refused = False
@@ -928,14 +832,12 @@ def _test_r2_sources_cn_hotswitch_and_base_url():
         except RuntimeError:
             corp_tamper_closed = not any("version.json" in u for u in corp_hits)
 
-        # 404 on <corp_base>/latest_manifest.json with non-finalized bundled fails closed (zero version.json)
-        del corp_urls[f"{corp_base}/latest_manifest.json"]
-        corp_hits.clear()
-        corp_leg_ok = False
-        try:
-            qfe.check_engine_update(0, base_url=corp_base, allow_private_mirror=True)
-        except RuntimeError as exc:
-            corp_leg_ok = ("retired" in str(exc).lower() and corp_hits == [f"{corp_base}/latest_manifest.json"])
+        # 404 on <corp_base>/latest_manifest.json falls back cleanly to legacy <corp_base>/version.json
+        legacy_rel = Release("0.0.14")
+        legacy_rel.base_url = corp_base
+        qfe._engine_http_open = legacy_rel.open
+        chk_leg = qfe.check_engine_update(0, base_url=corp_base, allow_private_mirror=True)
+        corp_leg_ok = (chk_leg["manifest_source"] == "legacy_fallback" and chk_leg["latest_version"] == "0.0.14")
 
     check("R2-#13 _ENGINE_SOURCES non-empty, --source cn hotswitch/refusals, --mirror auto/env, retired sources & --base-url R2 mirror",
           sources_clean and retired_ok and mir_ok and cn_bp5_refused and hotswitch_ok and cn_null_refused
@@ -949,23 +851,19 @@ def _test_r2_state1_state2_and_bypasses():
     pub_hex = _TEST_ED25519_PUB(seed).hex()
     mf28, _, _ = _build_static_manifest("0.0.28")
 
-    # State 1: PENDING_STAGE1_RELEASE + 404 remote -> fails closed (legacy endpoint retired, zero version.json)
+    # State 1: PENDING_STAGE1_RELEASE + 404 remote -> legacy fallback
     rel14 = Release("0.0.14")
     with Env(rel14, sm=89, plugin_version="0.0.22"):
         qfe._MANIFEST_VERIFY_PUBKEYS = {"qf-manifest-ed25519-2026-v1": pub_hex}
-        qfe._engine_http_open = lambda u: (_ for _ in ()).throw(urllib.error.HTTPError(u, 404, "Not Found", {}, None))
-        s1_ok = False
-        try:
-            qfe.check_engine_update(0)
-        except RuntimeError as exc:
-            s1_ok = "retired" in str(exc).lower()
+        chk_s1 = qfe.check_engine_update(0)
+        s1_ok = chk_s1["manifest_source"] == "legacy_fallback" and chk_s1["latest_version"] == "0.0.14"
 
     # State 2: Finalized bundled manifest + 404 remote -> bundled (also verify real on-disk finalized manifest)
     saved_bundled = qfe._load_bundled_manifest_info
     real_doc, real_fin, real_ver = saved_bundled()
     real_bundled_ok = (
         real_fin is True
-        and real_ver == "0.0.31"
+        and real_ver == "0.0.30"
         and isinstance(real_doc, dict)
         and real_doc.get("status") == "RELEASED"
         and (real_doc.get("windows_authenticode") or {}).get("required") is False
@@ -991,11 +889,8 @@ def _test_r2_state1_state2_and_bypasses():
                 qfe._ENGINE_BASE_URL = "https://hook-override.example/engine"
                 rel_hook = Release("0.0.14")
                 qfe._engine_http_open = rel_hook.open
-                bp3_ok = False
-                try:
-                    qfe.check_engine_update(0)
-                except RuntimeError as exc:
-                    bp3_ok = ("retired" in str(exc).lower() and not rel_hook.fetched)
+                qfe.check_engine_update(0)
+                bp3_ok = not any("latest_manifest.json" in f for f in rel_hook.fetched)
             finally:
                 qfe._ENGINE_BASE_URL = saved_base
 
@@ -1125,12 +1020,7 @@ def _test_r2_state4_security_strict_downgrade_and_compat():
 
     with Env(Release("0.0.28"), sm=89, plugin_version="0.0.22") as env:
         qfe._MANIFEST_VERIFY_PUBKEYS = {"qf-manifest-ed25519-2026-v1": pub_hex}
-        qfe._load_bundled_manifest_info = lambda: (
-            {"status": "PENDING_STAGE1_RELEASE", "engine_version": "0.0.28"},
-            False,
-            "0.0.28",
-        )
-        # Bundled floor is 0.0.28 -> remote 0.0.27 rejected
+        # Bundled floor is 0.0.28 (from configs/engine_manifest.json) -> remote 0.0.27 rejected
         qfe._engine_http_open = lambda u: _Resp(env27, u)
         bundled_dg_refused = False
         try:
@@ -1211,8 +1101,8 @@ def _test_r2_state4_security_strict_downgrade_and_compat():
         )
     check(
         "R2-#15b Patched 0.0.29 bundled floor rejects 0.0.28 downgrade (--force NOT exempt) & upgrades cleanly to 0.0.30",
-        qfe._TARGET_ENGINE_VERSION == "0.0.31"
-        and qfe._ENGINE_HTTP_USER_AGENT == "QuantFunc-ComfyUI/0.0.31"
+        qfe._TARGET_ENGINE_VERSION == "0.0.30"
+        and qfe._ENGINE_HTTP_USER_AGENT == "QuantFunc-ComfyUI/0.0.30"
         and floor29_chk_refused
         and floor29_inst_refused
         and floor29_upgrade30_ok,
@@ -2031,19 +1921,21 @@ def _test_r2_windows_authenticode_policy():
             finally:
                 qfe.verify_windows_authenticode = saved_auth
 
-        # Retired legacy version.json/verify.json-only mirror fails closed with zero legacy hits
+        # Legacy _install_pair (verify.json) ALWAYS enforces Authenticode fail-closed
         with Env(WinRelease("0.0.18"), sm=120, machine="AMD64", plugin_version="0.0.22"):
-            leg_hits = []
-            def _leg_open(u):
-                leg_hits.append(u)
-                if u.endswith(("/version.json", "/verify.json", "/sets.json")):
-                    return _Resp(b'{"schema":1}', u)
-                raise urllib.error.HTTPError(u, 404, "Not Found", {}, None)
-            qfe._engine_http_open = _leg_open
+            saved_auth = qfe.verify_windows_authenticode
+            leg_orgs = []
             try:
-                qfe.install_engine(0, base_url="https://10.0.0.60/legacy", allow_private_mirror=True)
-            except RuntimeError as exc:
-                legacy_refused = ("retired" in str(exc).lower() and leg_hits == ["https://10.0.0.60/legacy/latest_manifest.json"])
+                qfe.verify_windows_authenticode = lambda _p, expected_org=qfe._WINDOWS_AUTH_ORG, **_kw: (
+                    leg_orgs.append(expected_org),
+                    (False, "unsigned"),
+                )[1]
+                try:
+                    qfe.install_engine(0)
+                except RuntimeError as exc:
+                    legacy_refused = ("untrusted windows binary" in str(exc).lower() and leg_orgs == [qfe._WINDOWS_AUTH_ORG])
+            finally:
+                qfe.verify_windows_authenticode = saved_auth
 
     check(
         "R2-#22 signed-manifest windows_authenticode policy (required=False waiver keeps PE/SHA guards, fail-closed defaults, org casing & legacy verify.json)",
@@ -2145,28 +2037,41 @@ def main():
               "aarch64" in got_arm and "aarch64" in got_chk and not rel.fetched and not env.pairs(),
               (got_arm, got_chk))
 
-    # 3) Signed manifest validation replaces legacy sets.json validation (missing/traversal/schema)
+    # 3) sets.json validation: missing, traversal name, schema != 2, hash mismatch
     rel = Release(sets=None)
     with Env(rel) as env:
-        bad_mf = rel._build_signed_doc("0.0.14", "0.0.08")
-        bad_mf["sets"] = {"../x": [89]}
-        # validate_engine_manifest checks set keys when resolving download plans; reject traversal set key
-        plan_err = False
         try:
-            qfe.resolve_manifest_download_plan(bad_mf, plat_key="linux", major=13, gpu_set="../x")
-        except (ValueError, qfe.EngineNotInstallable):
-            plan_err = True
-        check("traversal gpu_set refused by resolve_manifest_download_plan", plan_err)
+            qfe.install_engine()
+            check("release without sets.json refused", False)
+        except RuntimeError as e:
+            check("release without sets.json refused", "publishes no sets.json" in str(e) and env.marker() is None)
+    rel = Release()
+    rel.set_sets(json.dumps({"schema": 2, "sets": {"../x": [89]}}).encode())
+    with Env(rel) as env:
+        try:
+            qfe.install_engine()
+            check("traversal sets.json class name refused", False)
+        except RuntimeError as e:
+            check("traversal sets.json class name refused", "GPU-class map" in str(e) and not env.pairs())
+    rel = Release()
+    rel.set_sets(rel.files["0.0.14/linux/sets.json"] + b" ", hashed=False)
+    with Env(rel) as env:
+        try:
+            qfe.install_engine()
+            check("tampered sets.json hash refused", False)
+        except RuntimeError as e:
+            check("tampered sets.json hash refused", "sets.json" in str(e))
     res = {}
     for label, schema in (("schema 1", 1), ("float 2.0", 2.0)):
-        bad_mf = Release()._build_signed_doc("0.0.14", "0.0.08")
-        bad_mf["schema"] = schema
-        try:
-            qfe.validate_engine_manifest(bad_mf, require_hashes=True)
-            res[label] = "accepted!"
-        except ValueError:
-            res[label] = True
-    check("signed manifest schema != int 2 refused", res == {"schema 1": True, "float 2.0": True}, res)
+        rel = Release()
+        rel.set_sets(json.dumps({"schema": schema, "sets": CONSUMER_SETS}).encode())
+        with Env(rel, sm=89) as env:
+            try:
+                qfe.install_engine()
+                res[label] = "installed!"
+            except RuntimeError as e:
+                res[label] = "schema" in str(e) and not env.pairs()
+    check("sets.json schema != int 2 refused", res == {"schema 1": True, "float 2.0": True}, res)
 
     # 4) Present + matching: nothing re-downloaded
     rel = Release()
@@ -2175,14 +2080,14 @@ def main():
         rel.fetched.clear()
         qfe.install_engine()
         check("present + matching: nothing re-downloaded",
-              rel.fetched == ["latest_manifest.json"], rel.fetched)
+              rel.fetched == ["version.json", "0.0.14/verify.json", "0.0.14/linux/sets.json"], rel.fetched)
 
-    # 5) Upgrade, corrupt download refusal, removing older-than-previous pair
+    # 5) Upgrade, corrupt download refusal, removing older-than-previous pair, per-CUDA-flavor version selection
     old = Release("0.0.14")
     with Env(old) as env:
         qfe.install_engine()
         new = Release("0.0.15")
-        new.files[f"0.0.15/linux/{HOSTS[13]}"] = b"X" * len(new.files[f"0.0.15/linux/{HOSTS[13]}"])
+        new.files[f"0.0.15/linux/{HOSTS[13]}"] = b"HOST-tampered-cu13"
         qfe._engine_http_open = new.open
         try:
             qfe.install_engine()
@@ -2200,6 +2105,18 @@ def main():
               after15 == ("0.0.15", ["0.0.14-sm89-cu13", "0.0.15-sm89-cu13"])
               and after16 == ("0.0.16", ["0.0.15-sm89-cu13", "0.0.16-sm89-cu13"]), f"{after15} {after16}")
 
+    both = Release("0.0.14")
+    newer = Release("0.0.15")
+    both.files.update({k: v for k, v in newer.files.items() if k != "version.json"})
+    both.entries["0.0.15"] = dict(newer.entries["0.0.15"], **{"comfy-12": "0.0.99"})
+    both.files["version.json"] = json.dumps({"linux": both.entries}).encode()
+    picked = {}
+    for major in (13, 12):
+        with Env(both, torch_major=major) as env:
+            qfe.install_engine()
+            picked[major] = env.marker("sm89", major)["version"]
+    check("per CUDA flavor: cu13 takes 0.0.15, cu12 stays on 0.0.14", picked == {13: "0.0.15", 12: "0.0.14"}, picked)
+
     # 6) All-or-nothing on missing kernel; offline handling; traversal version; HTTPS only
     rel = Release()
     with Env(rel) as env:
@@ -2207,7 +2124,7 @@ def main():
         try:
             qfe.install_engine()
             check("missing kernel installs nothing", False)
-        except (OSError, urllib.error.HTTPError):
+        except OSError:
             check("missing kernel installs nothing (no marker, no host, no temp)",
                   env.marker() is None and env.read("0.0.14-sm89-cu13", HOSTS[13]) is None and not env.leftovers())
     for installed in (True, False):
@@ -2232,20 +2149,23 @@ def main():
             try:
                 qfe.install_engine()
                 inst_err = "installed!"
-            except RuntimeError as e:
+            except OSError as e:
                 inst_err = str(e)
-            check(f"manual install_engine while offline ({'installed' if installed else 'missing'}) fails closed",
-                  "retired" in inst_err, inst_err)
+            check(f"manual install_engine while offline ({'installed' if installed else 'missing'}) raises OSError",
+                  "unreachable" in inst_err, inst_err)
     rel = Release()
+    rel.files["version.json"] = json.dumps({"linux": {"../../../tmp/x": {
+        "comfy": "0.0.01", "comfy-12": "0.0.01", "lib": "0.0.99", "lib-12": "0.0.99", "kernel_so": True}}}).encode()
     with Env(rel) as env:
         try:
-            qfe.install_engine(version="../../../tmp/x")
+            qfe.install_engine()
             outcome = "installed!"
         except Exception as e:  # noqa: BLE001
             outcome = f"{type(e).__name__}: {e}"
-        check("traversal version refused", outcome.startswith("ValueError") and not env.pairs())
+        check("traversal version refused", outcome.startswith("EngineNotInstallable") and not env.pairs())
 
     import email.message
+    import urllib.response
 
     def _mk_http_resp(url, code=200, body=b"{}", location=None):
         hdrs = email.message.Message()
@@ -2582,6 +2502,8 @@ def main():
             qfe._pe_imports = o_pe
         check("Windows O1 install guard refuses quantfunc.dll importing cudart64_13.dll",
               "zero CUDA PE imports" in win_o1 and env.marker("sm89", 13) is None and not env.leftovers(), win_o1[:80])
+    check("addon regex accepts .so, .dll, and .dylib (macOS ready)",
+          all(qfe._ENGINE_ADDON_RE.fullmatch(n) for n in ("libextra.so", "extra.dll", "libextra.dylib")))
 
     real_sleep, slept = qfe.time.sleep, []
     qfe.time.sleep = slept.append
@@ -2601,17 +2523,42 @@ def main():
     check("Windows install lock waits only on EACCES and fails loudly on EINVAL",
           waited == ("sm89", ["nblck", "nblck", "nblck", "unlock"], [1, 1]) and non_eacces)
 
-    # 14) Signed manifest rejects path traversal in asset filenames (legacy add-on path retired)
-    bad_rel_doc = Release()._build_signed_doc("0.0.14", "0.0.08")
-    bad_rel_doc["platforms"]["linux"]["cuda_majors"]["13"]["host"]["filename"] = "../escape.so"
-    try:
-        qfe.validate_engine_manifest(bad_rel_doc, require_hashes=True)
-        trav_ok = False
-    except ValueError:
-        trav_ok = True
-    check("signed manifest rejects traversal filename", trav_ok)
+    # 14) Add-ons: valid, best-effort failure, traversal refusal (walking isolated env.parent, NEVER /tmp!)
+    ADD = {13: "libquantfunc_extra.so", 12: "libquantfunc_extra-12.so"}
 
-    # 15) Canonical 0.0.18 signed-manifest layout (cu13 & cu12): download paths, SHA-256, zero-CUDA host, real .qf_pair_id
+    def with_addons(rel, names=ADD):
+        manifest = json.loads(rel.files[f"{rel.version}/verify.json"])
+        for major, name in names.items():
+            for gset in CONSUMER_SETS:
+                data = f"ADDON-{rel.version}-{gset}-cu{major}".encode()
+                rel.files[f"{rel.version}/linux/{gset}/{name}"] = data
+                manifest["linux"][f"{gset}/{name}"] = sha(data)
+        rel.files[f"{rel.version}/verify.json"] = json.dumps(manifest).encode()
+        rel.manifest = manifest
+        rel.entries[rel.version].update({"addons": [names[13]], "addons-12": [names[12]]})
+        rel.files["version.json"] = json.dumps({"linux": rel.entries}).encode()
+        return rel
+
+    rel = with_addons(Release())
+    evil = ["../escape.so", "sub/x.so", ".hidden.so", HOSTS[13], HOSTS[12],
+            kernel_for(89, 13), kernel_for(89, 12), ".engine-sm89-cu13.json"]
+    for name in evil:
+        rel.files.setdefault(f"0.0.14/linux/sm89/{name}", b"EVIL")
+        rel.manifest["linux"].setdefault(qfe._manifest_key("sm89", name), sha(b"EVIL"))
+    rel.publish()
+    rel.entries["0.0.14"]["addons"] = evil
+    rel.files["version.json"] = json.dumps({"linux": rel.entries}).encode()
+    with Env(rel, sm=89) as env:
+        m = qfe.install_engine()
+        planted = [os.path.join(r, f) for r, _, fs in os.walk(env.parent) for f in fs
+                   if f in ("escape.so", "x.so", ".hidden.so")]
+        check("add-on: path traversal / hidden / marker refused unfetched; host/kernel untouched",
+              m["version"] == "0.0.14" and not planted
+              and env.read("0.0.14-sm89-cu13", HOSTS[13]) == rel.files[f"0.0.14/linux/{HOSTS[13]}"]
+              and env.read("0.0.14-sm89-cu13", kernel_for(89, 13)) == rel.files[f"0.0.14/linux/sm89/{kernel_for(89, 13)}"],
+              (planted, rel.fetched))
+
+    # 15) ModelScope 0.0.18 canonical layout (cu13 & cu12): download paths, SHA-256, zero-CUDA host, real .qf_pair_id, regex/legacy rejection
     good_names = ("libquantfunc_kernels.so", "libquantfunc_kernels-12.so")
     bad_names = ("libquantfunc_kernels_cuda_sm89.so", "../libquantfunc_kernels.so",
                  "sm89/libquantfunc_kernels.so", "libquantfunc_kernels-13.so",
@@ -2619,6 +2566,38 @@ def main():
     check("_ENGINE_KERNEL_RE accepts canonical 0.0.17/0.0.18 Linux names and rejects unexpected/traversal",
           all(qfe._ENGINE_KERNEL_RE.fullmatch(n) for n in good_names)
           and not any(qfe._ENGINE_KERNEL_RE.fullmatch(n) for n in bad_names))
+
+    rel18 = Release("0.0.18")
+    hashes18 = rel18.manifest["linux"]
+    try:
+        qfe._resolve_kernel_for_set("0.0.18", "sm89", 89, 13, {"sm89/LibQuantFunc_Kernels.so": sha(b"CASE")})
+        linux_mixed_case = "accepted!"
+    except RuntimeError as e:
+        linux_mixed_case = str(e)
+    with windows():
+        win_ci_13 = qfe._resolve_kernel_for_set(
+            "0.0.18", "sm89", 89, 13, {"sm89/LibQuantFunc_Kernels.DLL": sha(b"WIN13")})
+        win_ci_12 = qfe._resolve_kernel_for_set(
+            "0.0.18", "sm89", 89, 12, {"sm89/LibQuantFunc_Kernels-12.DLL": sha(b"WIN12")})
+        try:
+            qfe._resolve_kernel_for_set(
+                "0.0.18", "sm89", 89, 13,
+                {"sm89/libquantfunc_kernels.dll": sha(b"A"), "sm89/LibQuantFunc_Kernels.DLL": sha(b"B")})
+            win_dup_ci = "accepted!"
+        except RuntimeError as e:
+            win_dup_ci = str(e)
+    check("_manifest_key & _resolve_kernel_for_set: Linux strict case, Windows case-insensitive & duplicate collision refused",
+          qfe._manifest_key("sm89", "libquantfunc.so") == "libquantfunc.so"
+          and qfe._manifest_key("sm89", "libquantfunc-12.so") == "libquantfunc-12.so"
+          and qfe._manifest_key("sm89", "libquantfunc_kernels.so", 13, hashes18) == "sm89/libquantfunc_kernels.so"
+          and qfe._manifest_key("sm89", "libquantfunc_kernels-12.so", 12, hashes18) == "sm89/libquantfunc_kernels-12.so"
+          and qfe._resolve_kernel_for_set("0.0.18", "sm89", 89, 13, hashes18) == "libquantfunc_kernels.so"
+          and qfe._resolve_kernel_for_set("0.0.18", "sm89", 89, 12, hashes18) == "libquantfunc_kernels-12.so"
+          and "no per-SM CUDA kernel plugin" in linux_mixed_case
+          and win_ci_13 == "LibQuantFunc_Kernels.DLL"
+          and win_ci_12 == "LibQuantFunc_Kernels-12.DLL"
+          and "no per-SM CUDA kernel plugin" in win_dup_ci,
+          (linux_mixed_case, win_ci_13, win_ci_12, win_dup_ci))
 
     for major, hname, kname in ((13, "libquantfunc.so", "libquantfunc_kernels.so"),
                                 (12, "libquantfunc-12.so", "libquantfunc_kernels-12.so")):
@@ -2638,7 +2617,8 @@ def main():
         with Env(rel, torch_major=major, driver_major=13, sm=89) as env:
             qfe._elf_pair_id = env._saved["_elf_pair_id"]
             m = qfe.install_engine()
-            want_fetched = ["latest_manifest.json", f"0.0.18/linux/{hname}", f"0.0.18/linux/sm89/{kname}"]
+            want_fetched = ["version.json", "0.0.18/verify.json", "0.0.18/linux/sets.json",
+                            f"0.0.18/linux/{hname}", f"0.0.18/linux/sm89/{kname}"]
             pair = f"0.0.18-sm89-cu{major}"
             check(f"0.0.18 cu{major}: exact download, SHA-256, zero-CUDA host, real .qf_pair_id",
                   rel.fetched == want_fetched and m["host"] == hname and m["kernel"] == kname
@@ -2652,7 +2632,7 @@ def main():
             bad_rel.manifest["linux"][hname] = sha(elf_h)
             bad_rel.manifest["linux"][f"sm89/{kname}"] = sha(elf_k)
             bad_rel.publish()
-            bad_rel.files[rel_path] = b"X" * len(bad_rel.files[rel_path])
+            bad_rel.files[rel_path] = b"TAMPERED-" + target_label.encode()
             with Env(bad_rel, torch_major=major, driver_major=13, sm=89) as env:
                 qfe._elf_pair_id = env._saved["_elf_pair_id"]
                 try:
@@ -2697,20 +2677,33 @@ def main():
                 check(f"0.0.18 cu{major}: real ELF {pid_label} .qf_pair_id refused",
                       "not one build" in msg and env.marker("sm89", major) is None and not env.leftovers(), msg[:80])
 
-    # Legacy cu13/ subdir or cross-CUDA fallback is retired; verify signed manifest rejects missing kernel entry
-    cu12_missing_doc = Release("0.0.18")._build_signed_doc("0.0.18", "0.0.08")
-    del cu12_missing_doc["platforms"]["linux"]["cuda_majors"]["12"]["kernels"]["sm89"]
-    with Env(Release("0.0.18"), torch_major=12, sm=89) as env:
-        qfe._engine_http_open = lambda u: _Resp(_make_signed_envelope(cu12_missing_doc, _TEST_REL_SEED), u)
+    # Legacy cu13/ subdir or cross-CUDA fallback must be refused
+    legacy_rel = Release("0.0.18")
+    del legacy_rel.manifest["linux"]["sm89/libquantfunc_kernels.so"]
+    legacy_rel.manifest["linux"]["sm89/cu13/libquantfunc_kernels.so"] = sha(b"LEGACY")
+    legacy_rel.publish()
+    with Env(legacy_rel, torch_major=13, sm=89) as env:
         try:
             qfe.install_engine()
             msg = "installed!"
-        except (qfe.EngineNotInstallable, RuntimeError) as e:
+        except RuntimeError as e:
             msg = str(e)
-        check("cu12 without sm89 kernel entry refused (never falls back to cu13)",
-              "no sm89 entry" in msg.lower() and env.marker("sm89", 12) is None and not env.pairs(), msg[:80])
+        check("legacy sm89/cu13/ manifest key without sm89/libquantfunc_kernels.so refused",
+              "no per-SM CUDA kernel plugin" in msg and env.marker("sm89", 13) is None and not env.pairs(), msg[:80])
 
-    # 16) T1: POSIX umask 0002 fresh install hardens bin_dir, pair, host, kernel, and .part pre-replace
+    cu12_missing_rel = Release("0.0.18")
+    del cu12_missing_rel.manifest["linux"]["sm89/libquantfunc_kernels-12.so"]
+    cu12_missing_rel.publish()
+    with Env(cu12_missing_rel, torch_major=12, sm=89) as env:
+        try:
+            qfe.install_engine()
+            msg = "installed!"
+        except RuntimeError as e:
+            msg = str(e)
+        check("cu12 without sm89/libquantfunc_kernels-12.so refused (never falls back to cu13)",
+              "no per-SM CUDA kernel plugin" in msg and env.marker("sm89", 12) is None and not env.pairs(), msg[:80])
+
+    # 16) T1: POSIX umask 0002 fresh install hardens bin_dir, pair, host, kernel, addon, and .part pre-replace
     old_umask = os.umask(0o002)
     try:
         rel_u = Release()
@@ -2738,18 +2731,33 @@ def main():
             )
             check("T1a umask 0002: fresh install hardens dir/.so to 0755, marker to 0644, .part pre-replace",
                   modes_ok, pre_modes)
+
+        rel_ua = with_addons(Release())
+        with Env(rel_ua, sm=89) as env:
+            pre_modes, real_replace = [], os.replace
+            qfe.os.replace = lambda a, b: (
+                pre_modes.append((os.path.basename(b), os.stat(a).st_mode & 0o777)),
+                real_replace(a, b),
+            )[1]
+            try:
+                qfe.install_engine()
+            finally:
+                qfe.os.replace = real_replace
+            addon_mode = os.stat(env.path("0.0.14-sm89-cu13", ADD[13])).st_mode & 0o777
+            check("T1b umask 0002: addon .part hardened to 0755 before os.replace",
+                  addon_mode == 0o755 and (ADD[13], 0o755) in pre_modes, (addon_mode, pre_modes))
     finally:
         os.umask(old_umask)
 
     # 17) T2: 0775/0664 self-heal on skip branch & resolve_so_path; _harden_posix_mode O_NOFOLLOW/OSError/nt; symlink fail-closed
-    rel_heal = Release()
+    rel_heal = with_addons(Release())
     with Env(rel_heal, sm=89) as env:
         qfe.install_engine()
         pair = "0.0.14-sm89-cu13"
         kname = kernel_for(89, 13)
         mpath = env.path(".engine-sm89-cu13.json")
         os.chmod(env.path(pair), 0o775)
-        for fn in (HOSTS[13], kname):
+        for fn in (HOSTS[13], kname, ADD[13]):
             os.chmod(env.path(pair, fn), 0o664)
         os.chmod(mpath, 0o664)
         rel_heal.fetched.clear()
@@ -2757,10 +2765,10 @@ def main():
         skip_healed = (
             not any(f.endswith(".so") for f in rel_heal.fetched)
             and (os.stat(env.path(pair)).st_mode & 0o777) == 0o755
-            and all((os.stat(env.path(pair, fn)).st_mode & 0o777) == 0o755 for fn in (HOSTS[13], kname))
+            and all((os.stat(env.path(pair, fn)).st_mode & 0o777) == 0o755 for fn in (HOSTS[13], kname, ADD[13]))
             and (os.stat(mpath).st_mode & 0o777) == 0o644
         )
-        check("T2a already-matching skip branch heals 0775/0664 dir/.so/marker with 0 binary fetches",
+        check("T2a already-matching skip branch heals 0775/0664 dir/.so/addon/marker with 0 binary fetches",
               skip_healed, rel_heal.fetched)
 
         os.chmod(env.dir, 0o775)
@@ -2916,7 +2924,7 @@ def main():
 
         # Pre-replace failure (tampered SHA on new download) preserves old files & marker verbatim
         bad_r = _new_sha_release("badsha")
-        bad_r.files[f"0.0.14/linux/{HOSTS[13]}"] = b"X" * len(bad_r.files[f"0.0.14/linux/{HOSTS[13]}"])
+        bad_r.files[f"0.0.14/linux/{HOSTS[13]}"] = b"CORRUPTED"
         qfe._engine_http_open = bad_r.open
         try:
             qfe.install_engine()
@@ -3190,13 +3198,20 @@ def main():
 
     # 23) T21: Windows locked-DLL rename-aside, stale cleanup, non-Windows/fresh-install guards, and fail-closed rollback
     def _win_rel_bytes(hdata, kdata, addons=None):
-        _ = addons
         wr = WinRelease("0.0.18")
         wr.files["0.0.18/windows/quantfunc.dll"] = hdata
         wr.files["0.0.18/windows/sm120a/libquantfunc_kernels.dll"] = kdata
-        wr.manifest["win32"]["quantfunc.dll"] = sha(hdata)
-        wr.manifest["win32"]["sm120a/libquantfunc_kernels.dll"] = sha(kdata)
-        wr.publish()
+        vdoc = json.loads(wr.files["0.0.18/verify.json"])
+        vdoc["win32"]["quantfunc.dll"] = sha(hdata)
+        vdoc["win32"]["sm120a/libquantfunc_kernels.dll"] = sha(kdata)
+        if addons:
+            verdoc = json.loads(wr.files["version.json"])
+            verdoc["win32"]["0.0.18"]["addons"] = list(addons.keys())
+            wr.files["version.json"] = json.dumps(verdoc).encode()
+            for aname, adata in addons.items():
+                wr.files[f"0.0.18/windows/sm120a/{aname}"] = adata
+                vdoc["win32"][f"sm120a/{aname}"] = sha(adata)
+        wr.files["0.0.18/verify.json"] = json.dumps(vdoc).encode()
         return wr
 
     # (a) Non-Windows PermissionError on os.replace MUST NOT rename aside
@@ -3244,16 +3259,14 @@ def main():
 
         # (c) Positive rename-aside with locked stale survivor, legitimate add-on containing '.stale-',
         #     stale symlink/dir immunity, skip-branch & update-branch cleanup, and locked-stale OSError tolerance
-        wrel1 = _win_rel_bytes(b"MZ-HOST-V1", b"MZ-KERN-V1")
+        wrel1 = _win_rel_bytes(b"MZ-HOST-V1", b"MZ-KERN-V1", addons={"helper.stale-1.dll": b"ADDON-OK"})
         with Env(wrel1, sm=120, torch_major=13, driver_major=13, machine="AMD64") as env:
             qfe.install_engine()
             pair = "0.0.18-sm120a-cu13"
             pair_dir = env.path(pair)
             marker_path = os.path.join(env.dir, ".engine-sm120a-cu13.json")
-            with open(os.path.join(pair_dir, "helper.stale-1.dll"), "wb") as af:
-                af.write(b"ADDON-OK")
 
-            wrel2 = _win_rel_bytes(b"MZ-HOST-V2", b"MZ-KERN-V2")
+            wrel2 = _win_rel_bytes(b"MZ-HOST-V2", b"MZ-KERN-V2", addons={"helper.stale-1.dll": b"ADDON-OK"})
             qfe._engine_http_open = wrel2.open
             real_replace = os.replace
             real_remove = os.remove
@@ -3320,7 +3333,7 @@ def main():
             pre_stale = os.path.join(pair_dir, ".quantfunc.dll.stale-777-deadbeef")
             with open(pre_stale, "wb") as sf:
                 sf.write(b"OLD-STALE")
-            wrel2b = _win_rel_bytes(b"MZ-HOST-V2B", b"MZ-KERN-V2B")
+            wrel2b = _win_rel_bytes(b"MZ-HOST-V2B", b"MZ-KERN-V2B", addons={"helper.stale-1.dll": b"ADDON-OK"})
             qfe._engine_http_open = wrel2b.open
             qfe.install_engine()
             update_cleaned_ok = (
@@ -3408,51 +3421,161 @@ def main():
                   win_rename_ok and skip_cleaned_ok and update_cleaned_ok and rb1_ok and rb2_ok and rb3_ok and rb4_ok,
                   (win_rename_ok, skip_cleaned_ok, update_cleaned_ok, rb1_ok, rb2_ok, rb3_ok, rb4_ok))
 
-    # 24) C09: Shipped bin/{linux,windows}/version.json & signed-manifest min_comfy_version compatibility matrix
+    # 24) C09: Plugin 0.0.25 version.json & Engine 0.0.28/0.0.29 release matrix (0.0.08..0.0.25 pick 0.0.28; 0.0.07 rejects)
     shipped_ver = {}
     for plat_dir in ("linux", "windows"):
         vpath = os.path.join(_PLUGIN, "bin", plat_dir, "version.json")
         with open(vpath, encoding="utf-8") as vf:
             shipped_ver[plat_dir] = json.load(vf)
-    check("C09 shipped bin/{linux,windows}/version.json equal {'comfy': '0.0.26'}",
-          shipped_ver == {"linux": {"comfy": "0.0.26"}, "windows": {"comfy": "0.0.26"}}, shipped_ver)
+    check("C09 shipped bin/{linux,windows}/version.json equal {'comfy': '0.0.25'}",
+          shipped_ver == {"linux": {"comfy": "0.0.25"}, "windows": {"comfy": "0.0.25"}}, shipped_ver)
 
+    stanza17 = {"comfy": "0.0.07", "comfy-12": "0.0.07", "sdk": "0.0.07", "sdk-12": "0.0.07",
+                "lib": "0.0.17", "lib-12": "0.0.17", "kernel_so": True}
+    stanza18 = {"comfy": "0.0.08", "comfy-12": "0.0.08", "sdk": "0.0.08", "sdk-12": "0.0.08",
+                "lib": "0.0.18", "lib-12": "0.0.18", "kernel_so": True}
+    stanza19 = {"comfy": "0.0.08", "comfy-12": "0.0.08", "sdk": "0.0.08", "sdk-12": "0.0.08",
+                "lib": "0.0.19", "lib-12": "0.0.19", "kernel_so": True}
+    stanza22 = {"comfy": "0.0.08", "comfy-12": "0.0.08", "sdk": "0.0.08", "sdk-12": "0.0.08",
+                "lib": "0.0.22", "lib-12": "0.0.22", "kernel_so": True}
+    stanza23 = {"comfy": "0.0.08", "comfy-12": "0.0.08", "sdk": "0.0.08", "sdk-12": "0.0.08",
+                "lib": "0.0.23", "lib-12": "0.0.23", "kernel_so": True}
+    stanza24 = {"comfy": "0.0.08", "comfy-12": "0.0.08", "sdk": "0.0.08", "sdk-12": "0.0.08",
+                "lib": "0.0.24", "lib-12": "0.0.24", "kernel_so": True}
+    stanza25 = {"comfy": "0.0.08", "comfy-12": "0.0.08", "sdk": "0.0.08", "sdk-12": "0.0.08",
+                "lib": "0.0.25", "lib-12": "0.0.25", "kernel_so": True}
+    stanza26 = {"comfy": "0.0.08", "comfy-12": "0.0.08", "sdk": "0.0.08", "sdk-12": "0.0.08",
+                "lib": "0.0.26", "lib-12": "0.0.26", "kernel_so": True}
+    stanza27 = {"comfy": "0.0.08", "comfy-12": "0.0.08", "sdk": "0.0.08", "sdk-12": "0.0.08",
+                "lib": "0.0.27", "lib-12": "0.0.27", "kernel_so": True}
+    stanza28 = {"comfy": "0.0.08", "comfy-12": "0.0.08", "sdk": "0.0.08", "sdk-12": "0.0.08",
+                "lib": "0.0.28", "lib-12": "0.0.28", "kernel_so": True}
+    matrix_versions = {"0.0.17": stanza17, "0.0.18": stanza18, "0.0.19": stanza19,
+                       "0.0.22": stanza22, "0.0.23": stanza23, "0.0.24": stanza24,
+                       "0.0.25": stanza25, "0.0.26": stanza26, "0.0.27": stanza27,
+                       "0.0.28": stanza28}
+    matrix_no17 = {"0.0.18": stanza18, "0.0.19": stanza19,
+                   "0.0.22": stanza22, "0.0.23": stanza23, "0.0.24": stanza24,
+                   "0.0.25": stanza25, "0.0.26": stanza26, "0.0.27": stanza27,
+                   "0.0.28": stanza28}
+    pick_ok = True
+    pick_details = {}
+    for pver, want_with_17, want_no_17 in (("0.0.25", "0.0.28", "0.0.28"),
+                                           ("0.0.24", "0.0.28", "0.0.28"),
+                                           ("0.0.23", "0.0.28", "0.0.28"),
+                                           ("0.0.22", "0.0.28", "0.0.28"),
+                                           ("0.0.21", "0.0.28", "0.0.28"),
+                                           ("0.0.20", "0.0.28", "0.0.28"),
+                                           ("0.0.19", "0.0.28", "0.0.28"),
+                                           ("0.0.18", "0.0.28", "0.0.28"),
+                                           ("0.0.17", "0.0.28", "0.0.28"),
+                                           ("0.0.16", "0.0.28", "0.0.28"),
+                                           ("0.0.15", "0.0.28", "0.0.28"),
+                                           ("0.0.14", "0.0.28", "0.0.28"),
+                                           ("0.0.13", "0.0.28", "0.0.28"),
+                                           ("0.0.12", "0.0.28", "0.0.28"),
+                                           ("0.0.11", "0.0.28", "0.0.28"),
+                                           ("0.0.10", "0.0.28", "0.0.28"),
+                                           ("0.0.09", "0.0.28", "0.0.28"),
+                                           ("0.0.08", "0.0.28", "0.0.28"),
+                                           ("0.0.07", "0.0.17", None)):
+        for major in (13, 12):
+            got17 = qfe._engine_pick_version(matrix_versions, pver, major)
+            got_no17 = qfe._engine_pick_version(matrix_no17, pver, major)
+            pick_details[(pver, major)] = (got17, got_no17)
+            if got17 != want_with_17 or got_no17 != want_no_17:
+                pick_ok = False
+    check("C09 _engine_pick_version matrix: 0.0.08..0.0.25 pick 0.0.28, 0.0.07 rejects 0.0.28..0.0.18 (cu12/cu13)",
+          pick_ok, pick_details)
+
+    # Linux & Windows end-to-end 0.0.28 (and legacy 0.0.19) install/upgrade/refusal across 0.0.25 / 0.0.24 / 0.0.23 / 0.0.22 / 0.0.21 / 0.0.20 / 0.0.09 / 0.0.08 / 0.0.07
+    rel26_27 = Release("0.0.27", plugin_req="0.0.08")
     rel27 = Release("0.0.28", plugin_req="0.0.08")
+    rel26_27.files.update({k: v for k, v in rel27.files.items() if k != "version.json"})
+    rel26_27.entries = {"0.0.27": dict(stanza27), "0.0.28": dict(stanza28)}
+    rel26_27.files["version.json"] = json.dumps({"linux": rel26_27.entries}).encode()
     e2e_lin27 = {}
     for major in (13, 12):
-        for pver in ("0.0.25", "0.0.09", "0.0.08"):
-            with Env(rel27, torch_major=major, driver_major=major, sm=89, plugin_version=pver) as env:
+        for pver in ("0.0.25", "0.0.24", "0.0.23", "0.0.22", "0.0.21", "0.0.20", "0.0.09", "0.0.08"):
+            with Env(rel26_27, torch_major=major, driver_major=major, sm=89, plugin_version=pver) as env:
                 qfe.install_engine()
                 e2e_lin27[(pver, major)] = env.marker("sm89", major)["version"]
-        with Env(rel27, torch_major=major, driver_major=major, sm=89, plugin_version="0.0.07") as env:
+        with Env(rel26_27, torch_major=major, driver_major=major, sm=89, plugin_version="0.0.07") as env:
             try:
                 qfe.install_engine()
                 e2e_lin27[("0.0.07", major)] = "installed!"
             except RuntimeError as exc:
                 e2e_lin27[("0.0.07", major)] = type(exc).__name__
-    check("C09 Linux install_engine: 0.0.25, 0.0.09 & 0.0.08 install 0.0.28, 0.0.07 refuses (cu12/cu13)",
-          all(e2e_lin27[(p, m)] == "0.0.28" for p in ("0.0.25", "0.0.09", "0.0.08") for m in (13, 12))
+    check("C09 Linux install_engine: 0.0.25, 0.0.24, 0.0.23, 0.0.22, 0.0.21, 0.0.20, 0.0.09 & 0.0.08 install 0.0.28, 0.0.07 refuses (cu12/cu13)",
+          all(e2e_lin27[(p, m)] == "0.0.28" for p in ("0.0.25", "0.0.24", "0.0.23", "0.0.22", "0.0.21", "0.0.20", "0.0.09", "0.0.08") for m in (13, 12))
           and all(e2e_lin27[("0.0.07", m)] == "EngineNotInstallable" for m in (13, 12)), e2e_lin27)
 
     with windows():
-        wr27 = WinRelease("0.0.28", plugin_req="0.0.08")
+        wr26_27 = WinRelease("0.0.27", plugin_req="0.0.08")
+        wr26_27.add("0.0.28", plugin_req="0.0.08")
+        wr26_27.entries = {"0.0.27": dict(stanza27), "0.0.28": dict(stanza28)}
+        wr26_27.files["version.json"] = json.dumps({"linux": {}, "win32": wr26_27.entries}).encode()
         e2e_win27 = {}
         for major in (13, 12):
-            for pver in ("0.0.25", "0.0.09", "0.0.08"):
-                with Env(wr27, torch_major=major, driver_major=major, sm=120,
+            for pver in ("0.0.25", "0.0.24", "0.0.23", "0.0.22", "0.0.21", "0.0.20", "0.0.09", "0.0.08"):
+                with Env(wr26_27, torch_major=major, driver_major=major, sm=120,
                          plugin_version=pver, machine="AMD64") as env:
                     qfe.install_engine()
                     e2e_win27[(pver, major)] = env.marker("sm120a", major)["version"]
-            with Env(wr27, torch_major=major, driver_major=major, sm=120,
+            with Env(wr26_27, torch_major=major, driver_major=major, sm=120,
                      plugin_version="0.0.07", machine="AMD64") as env:
                 try:
                     qfe.install_engine()
                     e2e_win27[("0.0.07", major)] = "installed!"
                 except RuntimeError as exc:
                     e2e_win27[("0.0.07", major)] = type(exc).__name__
-        check("C09 Windows install_engine: 0.0.25, 0.0.09 & 0.0.08 install 0.0.28, 0.0.07 refuses (cu12/cu13)",
-              all(e2e_win27[(p, m)] == "0.0.28" for p in ("0.0.25", "0.0.09", "0.0.08") for m in (13, 12))
+        check("C09 Windows install_engine: 0.0.25, 0.0.24, 0.0.23, 0.0.22, 0.0.21, 0.0.20, 0.0.09 & 0.0.08 install 0.0.28, 0.0.07 refuses (cu12/cu13)",
+              all(e2e_win27[(p, m)] == "0.0.28" for p in ("0.0.25", "0.0.24", "0.0.23", "0.0.22", "0.0.21", "0.0.20", "0.0.09", "0.0.08") for m in (13, 12))
               and all(e2e_win27[("0.0.07", m)] == "EngineNotInstallable" for m in (13, 12)), e2e_win27)
+
+    rel18_19 = Release("0.0.18", plugin_req="0.0.08")
+    rel19 = Release("0.0.19", plugin_req="0.0.08")
+    rel18_19.files.update({k: v for k, v in rel19.files.items() if k != "version.json"})
+    rel18_19.entries = {"0.0.18": dict(stanza18), "0.0.19": dict(stanza19)}
+    rel18_19.files["version.json"] = json.dumps({"linux": rel18_19.entries}).encode()
+    e2e_lin = {}
+    for major in (13, 12):
+        for pver in ("0.0.09", "0.0.08"):
+            with Env(rel18_19, torch_major=major, driver_major=major, sm=89, plugin_version=pver) as env:
+                qfe.install_engine()
+                e2e_lin[(pver, major)] = env.marker("sm89", major)["version"]
+        with Env(rel18_19, torch_major=major, driver_major=major, sm=89, plugin_version="0.0.07") as env:
+            try:
+                qfe.install_engine()
+                e2e_lin[("0.0.07", major)] = "installed!"
+            except RuntimeError as exc:
+                e2e_lin[("0.0.07", major)] = type(exc).__name__
+    check("C09 Linux install_engine: 0.0.09 & 0.0.08 install 0.0.19, 0.0.07 refuses (cu12/cu13)",
+          all(e2e_lin[(p, m)] == "0.0.19" for p in ("0.0.09", "0.0.08") for m in (13, 12))
+          and all(e2e_lin[("0.0.07", m)] == "EngineNotInstallable" for m in (13, 12)), e2e_lin)
+
+    with windows():
+        wr18_19 = WinRelease("0.0.18", plugin_req="0.0.08")
+        wr18_19.add("0.0.19", plugin_req="0.0.08")
+        wr18_19.entries = {"0.0.18": dict(stanza18), "0.0.19": dict(stanza19)}
+        wr18_19.files["version.json"] = json.dumps({"linux": {}, "win32": wr18_19.entries}).encode()
+        e2e_win = {}
+        for major in (13, 12):
+            for pver in ("0.0.09", "0.0.08"):
+                with Env(wr18_19, torch_major=major, driver_major=major, sm=120,
+                         plugin_version=pver, machine="AMD64") as env:
+                    qfe.install_engine()
+                    e2e_win[(pver, major)] = env.marker("sm120a", major)["version"]
+            with Env(wr18_19, torch_major=major, driver_major=major, sm=120,
+                     plugin_version="0.0.07", machine="AMD64") as env:
+                try:
+                    qfe.install_engine()
+                    e2e_win[("0.0.07", major)] = "installed!"
+                except RuntimeError as exc:
+                    e2e_win[("0.0.07", major)] = type(exc).__name__
+        check("C09 Windows install_engine: 0.0.09 & 0.0.08 install 0.0.19, 0.0.07 refuses (cu12/cu13)",
+              all(e2e_win[(p, m)] == "0.0.19" for p in ("0.0.09", "0.0.08") for m in (13, 12))
+              and all(e2e_win[("0.0.07", m)] == "EngineNotInstallable" for m in (13, 12)), e2e_win)
 
     # 25) Track D5 Rev 3 (C02..C13 + M-C2/M-C2b/M-C5/M-C6):
     #     Manual-only engine updates, zero auto-pull, preflight zero-FS-side-effect validation,
@@ -3653,11 +3776,10 @@ def main():
     # C10 + C10b: Explicit --version install/refusal + force=True reinstall + rollback on tamper
     rel_c10 = Release("0.0.14")
     rel_c10_15 = Release("0.0.15")
-    rel_c10.files.update({k: v for k, v in rel_c10_15.files.items() if k != "latest_manifest.json"})
-    rel_c10.extra_versions = {"0.0.15": "0.0.08", "0.0.99": "0.0.99"}
-    rel_c10.files[f"0.0.99/linux/{HOSTS[13]}"] = b"HOST-0.0.99-cu13"
-    rel_c10.files[f"0.0.99/linux/sm89/{kernel_for(89, 13)}"] = b"KERNEL-0.0.99-sm89-cu13"
-    rel_c10.publish()
+    rel_c10.files.update({k: v for k, v in rel_c10_15.files.items() if k != "version.json"})
+    rel_c10.entries["0.0.15"] = dict(rel_c10_15.entries["0.0.15"])
+    rel_c10.entries["0.0.99"] = dict(rel_c10_15.entries["0.0.15"], comfy="0.0.99", lib="0.0.99")
+    rel_c10.files["version.json"] = json.dumps({"linux": rel_c10.entries}).encode()
     with Env(rel_c10, sm=89) as env:
         qfe.install_engine(version="0.0.14")
         pinned_14 = env.marker()["version"] == "0.0.14"
@@ -3677,7 +3799,7 @@ def main():
         did_redl = sum(1 for f in rel_c10.fetched if f.endswith(".so")) == 2
         # force=True tamper rollback preserves intact pair & marker
         orig_host_bytes = env.read("0.0.14-sm89-cu13", HOSTS[13])
-        rel_c10.files[f"0.0.14/linux/{HOSTS[13]}"] = b"X" * len(rel_c10.files[f"0.0.14/linux/{HOSTS[13]}"])
+        rel_c10.files[f"0.0.14/linux/{HOSTS[13]}"] = b"HOST-tampered-force-cu13"
         force_rolled_back = False
         try:
             qfe.install_engine(version="0.0.14", force=True)
@@ -4231,15 +4353,7 @@ def main():
           and missing_trust_refused,
           (hw_info, lic_info))
 
-    allowlist_counts = (
-        len(qfe.CREATE_CONFIG_ALLOWLIST) == 23
-        and len(qfe.SESSION_OPTIONS_ALLOWLIST) == 50
-        and len(qfe._FORBIDDEN_CREATE_KEYS) == 27
-        and "ref_mask_flag" in qfe.SESSION_OPTIONS_ALLOWLIST
-        and "step_cache_diff_beta" in qfe.SESSION_OPTIONS_ALLOWLIST
-        and "step_cache_diff_beta" in qfe._FORBIDDEN_CREATE_KEYS
-        and "ref_mask_flag" in qfe._FORBIDDEN_CREATE_KEYS
-    )
+    allowlist_counts = (len(qfe.CREATE_CONFIG_ALLOWLIST) == 23 and len(qfe.SESSION_OPTIONS_ALLOWLIST) == 48)
     bad_create_refused = False
     try:
         qfe.make_create_params(weights_path="/tmp/w.safetensors", config_json={"family": "bad_key"})
@@ -4268,20 +4382,20 @@ def main():
         bad_algo_refused = True
     norm_sess = qfe.validate_session_options({"refine_step_pct": 25.0, "refine_algo": "INT8CONVROT", "refine_step_anchor": "LAST"})
     norm_ends = qfe.validate_session_options({"refine_step_pct": 25.0, "refine_step_anchor": "ENDS"})
-    check("T9d CREATE_CONFIG_ALLOWLIST (23), SESSION_OPTIONS_ALLOWLIST (50) & _FORBIDDEN_CREATE_KEYS (27) fail-closed guards (2xq4 rejected, ends accepted)",
+    check("T9d CREATE_CONFIG_ALLOWLIST (22) & SESSION_OPTIONS_ALLOWLIST (44) fail-closed guards (2xq4 rejected, ends accepted)",
           allowlist_counts and bad_create_refused and bad_xfm_create_refused and bad_sess_refused and bad_algo_refused
           and qfe.VALID_REFINE_ALGOS == frozenset({"int8convrot"})
           and qfe.VALID_REFINE_STEP_ANCHORS == frozenset({"auto", "first", "last", "ends"})
           and qfe.DEFAULT_REFINE_ALGO == "int8convrot"
           and norm_sess["refine_algo"] == "int8convrot" and norm_sess["refine_step_anchor"] == "last"
           and norm_ends["refine_step_anchor"] == "ends" and "refine_algo" not in norm_ends,
-          (len(qfe.CREATE_CONFIG_ALLOWLIST), len(qfe.SESSION_OPTIONS_ALLOWLIST), len(qfe._FORBIDDEN_CREATE_KEYS), norm_sess, norm_ends))
+          (len(qfe.CREATE_CONFIG_ALLOWLIST), len(qfe.SESSION_OPTIONS_ALLOWLIST), norm_sess, norm_ends))
 
     disk_mf = qfe._active_static_manifest(None)
     disk_mf_ok = (
         isinstance(disk_mf, dict)
         and disk_mf.get("status") == "RELEASED"
-        and disk_mf.get("engine_version") == "0.0.31"
+        and disk_mf.get("engine_version") == "0.0.30"
         and (disk_mf.get("windows_authenticode") or {}).get("required") is False
     )
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".json", delete=False) as pend_tmp:
@@ -4617,260 +4731,10 @@ def main():
     _test_r2_hardening_and_coverage_gaps()
     _test_r2_windows_authenticode_policy()
     _test_device_id_probe_and_announce(_compile_qfe_func_mutant)
-    _test_track_5a_sunset_and_hardening(_compile_qfe_func_mutant)
     test_engine_supports_v030_and_ends_anchor_gate()
-    _test_windows_e2e_pair_id_dir_resolution()
-    _test_corrupt_active_json_disallows_legacy_fallback()
 
     print("ENGINE_INSTALL:", "PASS" if bad == 0 else f"FAIL ({bad} wrong)")
     return 1 if bad else 0
-
-
-def _test_track_5a_sunset_and_hardening(compile_mutant):
-    """Track 5a: offline 0-HTTP, forced CN + R2 failover, 3 URL trajectories, manifest conflict, typed 404, retired server, zero legacy symbols & mutations."""
-    seed = _TEST_REL_SEED
-    pub_hex = _TEST_ED25519_PUB(seed).hex()
-    kid = "qf-manifest-ed25519-2026-v1"
-    host_b = b"HOST-0.0.30-cu13"
-    kern_b = b"KERNEL-0.0.30-sm89-cu13"
-    mf30, urls30, _ = _build_static_manifest(
-        "0.0.30", linux_host_bytes=host_b, linux_kernel_bytes=kern_b, min_comfy="0.0.22"
-    )
-    cn_base = "https://cn-edge.quantfunc.com/engine"
-    r2_base = qfe._ENGINE_SOURCES["r2"]
-    mf_cn, urls_cn, _ = _build_static_manifest(
-        "0.0.31", cn_base=cn_base, linux_host_bytes=host_b, linux_kernel_bytes=kern_b, min_comfy="0.0.22"
-    )
-    env_cn = _make_signed_envelope(mf_cn, seed)
-
-    # 1) 5a-03 & M-5a-2: Strict offline 0-HTTP (complete cache OK; missing/corrupt/force refuse with byte-identical assets & marker)
-    with Env(Release("0.0.30"), sm=89, plugin_version="0.0.25") as env:
-        qfe._load_bundled_manifest_info = lambda: (mf30, True, "0.0.30")
-        qfe._engine_http_open = lambda u: _Resp(urls30[u], u)
-        qfe.install_engine(0, manifest=mf30)
-        mpath = env.path(".engine-sm89-cu13.json")
-        hpath = env.path("0.0.30-sm89-cu13", HOSTS[13])
-        kpath = env.path("0.0.30-sm89-cu13", kernel_for(89, 13))
-        orig_m, orig_h, orig_k = open(mpath, "rb").read(), open(hpath, "rb").read(), open(kpath, "rb").read()
-
-        hits = []
-        qfe._engine_http_open = lambda u: (hits.append(u), (_ for _ in ()).throw(AssertionError(u)))[1]
-        os.environ[qfe._ENV_OFFLINE_MANIFEST] = "1"
-        ok_reuse = qfe.install_engine(0)["version"] == "0.0.30" and hits == [] and open(mpath, "rb").read() == orig_m
-
-        force_refused = False
-        try:
-            qfe.install_engine(0, force=True)
-        except RuntimeError:
-            force_refused = (
-                hits == [] and open(mpath, "rb").read() == orig_m
-                and open(hpath, "rb").read() == orig_h and open(kpath, "rb").read() == orig_k
-                and not env.leftovers()
-            )
-        corrupt_bytes = b"CORRUPT-OFFLINE"
-        open(kpath, "wb").write(corrupt_bytes)
-        corrupt_refused = False
-        try:
-            qfe.install_engine(0)
-        except RuntimeError:
-            corrupt_refused = (
-                hits == [] and open(mpath, "rb").read() == orig_m
-                and open(kpath, "rb").read() == corrupt_bytes and not env.leftovers()
-            )
-        os.remove(mpath)
-        shutil.rmtree(env.path("0.0.30-sm89-cu13"))
-        miss_refused = False
-        try:
-            qfe.install_engine(0)
-        except RuntimeError:
-            miss_refused = (
-                hits == [] and not env.leftovers() and not env.pairs()
-                and not any(f.endswith((".so", ".dll")) for f in os.listdir(env.dir))
-            )
-        # M-5a-2 mutation: dropping `if eff_offline:` in _install_pair_from_manifest attempts outbound HTTP
-        mut_ipm = compile_mutant("_install_pair_from_manifest", lambda s: s.replace("if eff_offline:", "if False:"))
-        mut_hits = []
-        saved_fetch = qfe._engine_fetch_to
-        try:
-            qfe._engine_fetch_to = lambda u, *_a, **_kw: (mut_hits.append(u), (_ for _ in ()).throw(RuntimeError("hit net")))[1]
-            mut_ipm(env.dir, 0, mf30, offline=True)
-            m5a2_ok = False
-        except RuntimeError as exc:
-            m5a2_ok = "hit net" in str(exc) and len(mut_hits) == 1
-        finally:
-            qfe._engine_fetch_to = saved_fetch
-        os.environ.pop(qfe._ENV_OFFLINE_MANIFEST, None)
-    check("5a-03/M-5a-2 strict offline 0-HTTP reuse, missing/corrupt/force byte-exact refusal & mutation",
-          ok_reuse and force_refused and corrupt_refused and miss_refused and m5a2_ok,
-          (ok_reuse, force_refused, corrupt_refused, miss_refused, m5a2_ok))
-
-    # 2) 5a-04: Forced CN actual fetch success & auto/cn->r2 failover (separate envelope_reqs vs asset_reqs)
-    env_reqs, asset_reqs = [], []
-    cn_fail = {"on": False}
-    def _cn_router(u):
-        if u.endswith(("/latest_manifest.json", "/signed_manifest.json")):
-            env_reqs.append(u)
-            if u == f"{r2_base}/latest_manifest.json":
-                return _Resp(env_cn, u)
-            raise urllib.error.HTTPError(u, 404, "Not Found", {}, None)
-        asset_reqs.append(u)
-        if cn_fail["on"] and u.startswith(cn_base):
-            raise urllib.error.HTTPError(u, 503, "CN down", {}, None)
-        return _Resp(urls_cn[u], u)
-
-    with Env(Release("0.0.31"), sm=89, plugin_version="0.0.25") as env:
-        qfe._MANIFEST_VERIFY_PUBKEYS = {kid: pub_hex}
-        qfe._engine_http_open = _cn_router
-        res_cn = qfe.install_engine(0, source="cn")
-        cn_direct_ok = (
-            res_cn["version"] == "0.0.31"
-            and env_reqs == [f"{r2_base}/latest_manifest.json"]
-            and asset_reqs == [
-                f"{cn_base}/0.0.31/linux/{HOSTS[13]}",
-                f"{cn_base}/0.0.31/linux/sm89/{kernel_for(89, 13)}",
-            ]
-        )
-    env_reqs.clear()
-    asset_reqs.clear()
-    cn_fail["on"] = True
-    saved_sleep = qfe.time.sleep
-    qfe.time.sleep = lambda _t: None
-    try:
-        with Env(Release("0.0.31"), sm=89, plugin_version="0.0.25") as env:
-            qfe._MANIFEST_VERIFY_PUBKEYS = {kid: pub_hex}
-            qfe._engine_http_open = _cn_router
-            res_fo = qfe.install_engine(0, source="auto", mirror="cn")
-            cn_fo_ok = (
-                res_fo["version"] == "0.0.31"
-                and env_reqs == [f"{r2_base}/latest_manifest.json"]
-                and asset_reqs[0] == f"{cn_base}/0.0.31/linux/{HOSTS[13]}"
-                and f"{r2_base}/0.0.31/linux/{HOSTS[13]}" in asset_reqs
-                and f"{r2_base}/0.0.31/linux/sm89/{kernel_for(89, 13)}" in asset_reqs
-            )
-    finally:
-        qfe.time.sleep = saved_sleep
-    check("5a-04 forced CN actual fetch success & CN->R2 failover (envelope vs asset tracking)",
-          cn_direct_ok and cn_fo_ok, (cn_direct_ok, cn_fo_ok))
-
-    # 3) 5a-05/06/M-5a-3/M-5a-4: 3 URL trajectories, manifest conflict, typed 404, official latest 503/timeout fallback & anti-downgrade mutant
-    corp_base = "https://10.0.0.88/corp"
-    req_log = []
-    fault = {"exc": None}
-    def _corp_router(u):
-        req_log.append(u)
-        if fault["exc"] is not None:
-            raise fault["exc"]
-        if u.endswith(("/latest_manifest.json", "/signed_manifest.json")):
-            raise urllib.error.HTTPError(u, 404, "Not Found", {}, None)
-        if u == f"{corp_base}/0.0.30/linux/{HOSTS[13]}":
-            return _Resp(host_b, u)
-        if u == f"{corp_base}/0.0.30/linux/sm89/{kernel_for(89, 13)}":
-            return _Resp(kern_b, u)
-        raise urllib.error.HTTPError(u, 404, "Not Found", {}, None)
-
-    with Env(Release("0.0.30"), sm=89, plugin_version="0.0.25") as env:
-        qfe._MANIFEST_VERIFY_PUBKEYS = {kid: pub_hex}
-        qfe._load_bundled_manifest_info = lambda: (mf30, True, "0.0.30")
-        qfe._engine_http_open = _corp_router
-
-        req_log.clear()
-        chk_t1 = qfe.check_engine_update(0, base_url=corp_base, allow_private_mirror=True)
-        t1_ok = req_log == [f"{corp_base}/latest_manifest.json"] and chk_t1["manifest_source"] == "bundled"
-
-        req_log.clear()
-        inst_t2 = qfe.install_engine(0, base_url=corp_base, allow_private_mirror=True, version="0.0.30")
-        t2_ok = req_log[0] == f"{corp_base}/0.0.30/signed_manifest.json" and inst_t2["version"] == "0.0.30"
-
-        req_log.clear()
-        t3_ok = False
-        try:
-            qfe.install_engine(0, base_url=corp_base, allow_private_mirror=True, version="0.0.18")
-        except qfe.EngineNotInstallable:
-            t3_ok = req_log == [f"{corp_base}/0.0.18/signed_manifest.json"]
-
-        # Explicit Python API manifest= vs version= conflict
-        mf_conflict_ok = False
-        try:
-            qfe.check_engine_update(0, manifest=mf30, version="0.0.18")
-        except ValueError:
-            mf_conflict_ok = True
-
-        # Non-404 errors containing "404" must NEVER trigger custom 404 fallback
-        non404_ok = True
-        for bad_exc in (
-            http.client.IncompleteRead(b"x" * 404, 1000),
-            urllib.error.URLError("timeout on port 4040"),
-            urllib.error.HTTPError(f"{corp_base}/latest_manifest.json", 503, "Down", {}, None),
-            TimeoutError("drop"),
-        ):
-            fault["exc"] = bad_exc
-            try:
-                qfe.check_engine_update(0, base_url=corp_base, allow_private_mirror=True)
-                non404_ok = False
-            except RuntimeError as exc:
-                if "retired" not in str(exc).lower():
-                    non404_ok = False
-        # Official R2 latest 503/timeout STILL falls back to bundled 0.0.30
-        fault["exc"] = urllib.error.HTTPError(f"{r2_base}/latest_manifest.json", 503, "Down", {}, None)
-        off_503_ok = qfe.check_engine_update(0)["manifest_source"] == "bundled"
-        fault["exc"] = TimeoutError("r2 timeout")
-        off_to_ok = qfe.check_engine_update(0)["manifest_source"] == "bundled"
-        fault["exc"] = None
-
-        # M-5a-3 mutation: restoring `"404" in str(exc)` misclassifies IncompleteRead(404) as HTTP 404
-        mut_404 = compile_mutant(
-            "_is_http_404",
-            lambda s: s.replace(
-                "isinstance(exc, urllib.error.HTTPError) and exc.code == 404",
-                "(isinstance(exc, urllib.error.HTTPError) and exc.code == 404) or ('404' in str(exc))",
-            ),
-        )
-        m5a3_ok = mut_404(urllib.error.URLError("timeout on port 4040")) is True and qfe._is_http_404(urllib.error.URLError("timeout on port 4040")) is False
-
-        # M-5a-4 mutation: removing _assert_no_bundled_downgrade in State C2 custom 404 permits 0.0.32 -> 0.0.30
-        mut_res = compile_mutant(
-            "_resolve_effective_manifest",
-            lambda s: s.replace(
-                "_assert_no_bundled_downgrade(bundled_ver, installed_ver, requested_version)\n                return bundled_doc, \"bundled\", custom_base",
-                "return bundled_doc, \"bundled\", custom_base",
-            ),
-        )
-        mut_doc, mut_src, _ = mut_res(
-            requested_version=None, installed_ver="0.0.32",
-            base_url=corp_base, allow_private_mirror=True,
-        )
-        m5a4_ok = mut_src == "bundled" and mut_doc["engine_version"] == "0.0.30"
-    check("5a-05/06/M-5a-3/M-5a-4 3 URL trajectories, manifest conflict, typed 404, official fallback & mutations",
-          all((t1_ok, t2_ok, t3_ok, mf_conflict_ok, non404_ok, off_503_ok, off_to_ok, m5a3_ok, m5a4_ok)),
-          (t1_ok, t2_ok, t3_ok, mf_conflict_ok, non404_ok, off_503_ok, off_to_ok, m5a3_ok, m5a4_ok))
-
-    # 4) 5a-08: Zero deleted legacy symbols, retained symbols present, zero legacy literals in prod .py
-    deleted = (
-        "_engine_http_get", "_engine_pick_version", "_manifest_key", "_resolve_kernel_for_set",
-        "_engine_sets", "_install_addons", "_select_release_version", "_install_pair",
-        "_ENGINE_ADDON_RE", "_ENGINE_VERIFY_SCHEMA_MAX",
-    )
-    missing_deleted = all(not hasattr(qfe, s) for s in deleted)
-    has_retained = all(hasattr(qfe, s) for s in ("_read_plugin_version", "_cleanup_stale", "_active_static_manifest"))
-    forbidden = ("verify.json", "QuantFunc/plugin", "QuantFunc/Plugin", "sets.json", "legacy_fallback")
-    prod_hits = []
-    for sub in (os.path.join(_PLUGIN, "qf_internal"),):
-        for root, _, fnames in os.walk(sub):
-            for fn in fnames:
-                if not fn.endswith(".py"):
-                    continue
-                fp = os.path.join(root, fn)
-                txt = open(fp, encoding="utf-8").read()
-                for tok in forbidden:
-                    if tok in txt:
-                        prod_hits.append((fp, tok))
-    for single in (os.path.join(_PLUGIN, "qf_engine.py"), os.path.join(_PLUGIN, "update.py")):
-        txt = open(single, encoding="utf-8").read()
-        for tok in forbidden:
-            if tok in txt:
-                prod_hits.append((single, tok))
-    check("5a-08 zero deleted legacy symbols, retained symbols intact & zero legacy literals in prod .py",
-          missing_deleted and has_retained and not prod_hits, (missing_deleted, has_retained, prod_hits))
 
 
 def test_engine_supports_v030_and_ends_anchor_gate():
@@ -5115,165 +4979,6 @@ def _test_device_id_probe_and_announce(compile_mutant):
         qfe.say = saved_say
         qfe.query_hardware_ids = saved_qhw
         qfe.has_native_trust_api = saved_trust
-
-
-def _test_windows_e2e_pair_id_dir_resolution():
-    """Item 6: windows_install_e2e resolves immutable releases/<ver>-<set>-cu<major>-<pid[:12]>/ with pair_id."""
-    pid = "713aab0b8682c8d1de628477b85d569e"
-    e2e_src = (pathlib.Path(__file__).resolve().parent / "windows_install_e2e.py").read_text(encoding="utf-8")
-    old_expr = "os.path.join(qfe._engine_bin_dir(), f\"{m['version']}-{m['set']}-cu{m['cuda']}\")"
-    new_expr = "qfe._installed_pair_dir_for_marker(qfe._engine_bin_dir(), m, read_pair_id_fn=qfe.pe_pair_id)"
-    with tempfile.TemporaryDirectory() as tmp:
-        stage_dir = pathlib.Path(tmp) / "stage"
-        host_src = stage_dir / "quantfunc.dll"
-        kern_src = stage_dir / "libquantfunc_kernels.dll"
-        rt1_src = stage_dir / "cudart64_13.dll"
-        rt2_src = stage_dir / "cublas64_13.dll"
-        stage_dir.mkdir(parents=True, exist_ok=True)
-        for fp, body in (
-            (host_src, b"HOST"),
-            (kern_src, b"KERN"),
-            (rt1_src, b"RT1"),
-            (rt2_src, b"RT2"),
-        ):
-            fp.write_bytes(body)
-        file_map = {p.name: str(p) for p in (host_src, kern_src, rt1_src, rt2_src)}
-        sha_map = {name: sha(pathlib.Path(p).read_bytes()) for name, p in file_map.items()}
-        imm_dir, rel_dir = qfe.stage_and_commit_immutable_release(
-            tmp,
-            version="0.0.31",
-            gpu_set="sm89",
-            cuda_major=13,
-            pair_id=pid,
-            file_map=file_map,
-            sha256_map=sha_map,
-        )
-        m = {
-            "version": "0.0.31",
-            "set": "sm89",
-            "cuda": 13,
-            "host": "quantfunc.dll",
-            "kernel": "libquantfunc_kernels.dll",
-        }
-        old_fn = qfe.pe_pair_id
-        try:
-            qfe.pe_pair_id = lambda _p: pid
-            resolved = qfe._installed_pair_dir_for_marker(tmp, m, read_pair_id_fn=qfe.pe_pair_id)
-        finally:
-            qfe.pe_pair_id = old_fn
-        expected_dir = str(pathlib.Path(tmp) / "releases" / f"0.0.31-sm89-cu13-{pid[:12]}")
-        all_four_present = all(os.path.isfile(os.path.join(resolved, fn)) for fn in file_map)
-        legacy_dir_missing = not os.path.exists(os.path.join(tmp, "0.0.31-sm89-cu13"))
-        check(
-            "WIN-E2E-PAIRID resolves releases/<ver>-<set>-cu<major>-<pid[:12]>/ with all 4 DLLs when un-suffixed dir is absent",
-            old_expr not in e2e_src
-            and new_expr in e2e_src
-            and resolved == expected_dir
-            and resolved == str(imm_dir)
-            and rel_dir.endswith(f"-{pid[:12]}")
-            and all_four_present
-            and legacy_dir_missing,
-            (resolved, expected_dir, all_four_present, legacy_dir_missing),
-        )
-
-
-def _test_corrupt_active_json_disallows_legacy_fallback():
-    """Corrupt/traversal active.json coexisting with a hash-matching legacy dir must report _pair_intact=False and allow self-heal."""
-    host_b = b"HOST-0.0.31-cu13"
-    kern_b = b"KERNEL-0.0.31-sm89-cu13"
-    mf, urls, _ = _build_static_manifest(
-        "0.0.31", linux_host_bytes=host_b, linux_kernel_bytes=kern_b, min_comfy="0.0.22"
-    )
-    host_name = HOSTS[13]
-    kern_name = kernel_for(89, 13)
-    with Env(Release("0.0.31"), sm=89, plugin_version="0.0.25") as env:
-        qfe._load_bundled_manifest_info = lambda: (mf, True, "0.0.31")
-        hits = []
-        qfe._engine_http_open = lambda u: (hits.append(u), _Resp(urls[u], u))[1]
-        legacy_dir = pathlib.Path(env.dir) / "0.0.31-sm89-cu13"
-        legacy_dir.mkdir(parents=True, exist_ok=True)
-        (legacy_dir / host_name).write_bytes(host_b)
-        (legacy_dir / kern_name).write_bytes(kern_b)
-        m = {
-            "version": "0.0.31",
-            "set": "sm89",
-            "cuda": 13,
-            "sms": [89],
-            "host": host_name,
-            "kernel": kern_name,
-            "sha256": {host_name: sha(host_b), kern_name: sha(kern_b)},
-        }
-        (pathlib.Path(env.dir) / ".engine-sm89-cu13.json").write_text(json.dumps(m), encoding="utf-8")
-        check(
-            "ACTIVE-CORRUPT baseline legacy dir intact when active.json is absent",
-            qfe._pair_intact(m) is True and qfe.has_ready_so() is True,
-            (qfe._pair_intact(m), qfe.has_ready_so()),
-        )
-        active_p = pathlib.Path(env.dir) / "active.json"
-        corrupt_cases = [
-            ("invalid-json", lambda: active_p.write_bytes(b"{not-json")),
-            (
-                "traversal",
-                lambda: active_p.write_bytes(
-                    json.dumps(
-                        {
-                            "rel_dir": "../escape",
-                            "version": "0.0.31",
-                            "gpu_set": "sm89",
-                            "cuda_major": 13,
-                            "pair_id": "a" * 32,
-                        }
-                    ).encode("utf-8")
-                ),
-            ),
-        ]
-        if hasattr(os, "symlink"):
-            corrupt_cases.append(
-                ("dangling-symlink", lambda: os.symlink(pathlib.Path(env.dir) / "missing_target.json", active_p))
-            )
-        for label, corrupt_fn in corrupt_cases:
-            active_p.unlink(missing_ok=True)
-            corrupt_fn()
-            pair_res = qfe._installed_pair_dir_for_marker(env.dir, m)
-            intact = qfe._pair_intact(m)
-            ready = qfe.has_ready_so()
-            check(
-                f"ACTIVE-CORRUPT ({label}) refuses legacy fallback and matches has_ready_so()==False",
-                pair_res is None and intact is False and ready is False,
-                (pair_res, intact, ready),
-            )
-            upd = qfe.check_engine_update(manifest=mf, device_idx=0, cuda_major=13, sm=89)
-            check(
-                f"ACTIVE-CORRUPT ({label}) check_engine_update treats damaged install as needing repair",
-                upd.get("status") == "update_available"
-                and upd.get("update_available") is True
-                and "corrupted" in str(upd.get("detail", "")),
-                upd,
-            )
-            hits.clear()
-            healed = qfe._install_pair_from_manifest(env.dir, 0, mf, force=False, allow_private_mirror=False)
-            check(
-                f"ACTIVE-CORRUPT ({label}) install(force=False) self-heals without TypeError",
-                isinstance(healed, dict)
-                and healed.get("version") == "0.0.31"
-                and len(hits) > 0
-                and not os.path.islink(active_p)
-                and qfe.has_ready_so() is True
-                and qfe._pair_intact(healed) is True
-                and qfe._pair_intact(m) is True,
-                (healed, len(hits), os.path.islink(active_p), qfe.has_ready_so(), qfe._pair_intact(m)),
-            )
-            hits.clear()
-            reused = qfe.install_engine(0, force=False, manifest=mf, allow_private_mirror=False, cuda_major=13, sm=89)
-            check(
-                f"ACTIVE-CORRUPT ({label}) second install_engine(force=False) reuses repaired dir with 0 downloads",
-                isinstance(reused, dict)
-                and reused.get("version") == "0.0.31"
-                and len(hits) == 0
-                and qfe.has_ready_so() is True
-                and qfe._pair_intact(reused) is True,
-                (reused, len(hits), qfe.has_ready_so()),
-            )
 
 
 if __name__ == "__main__":

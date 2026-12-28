@@ -29,10 +29,10 @@ if str(REPO_ROOT / "tests") not in sys.path:
 import _source_map as _sm  # noqa: E402
 import public_opsec_ip_hygiene_test as _opsec  # noqa: E402
 
-_EXPECTED_WORKFLOW_COUNT = 49
-_EXPECTED_LOADER_COUNT = 56
+_EXPECTED_WORKFLOW_COUNT = 44
+_EXPECTED_LOADER_COUNT = 54
 _EXPECTED_REFS_SPEEDUP_COUNT = 46
-_EXPECTED_FASTCLIP_COUNT = 40
+_EXPECTED_FASTCLIP_COUNT = 38
 
 _SCALAR_WIDGET_TYPES = frozenset({"INT", "FLOAT", "STRING", "BOOLEAN", "COMBO"})
 _SEED_WIDGET_NAMES = frozenset({"seed", "noise_seed"})
@@ -47,7 +47,6 @@ _DIT_LOADER_TYPES = frozenset({
     "QuantFuncFlux3Loader",
     "QuantFuncQwenImageLoader",
     "QuantFuncWan22Loader",
-    "QuantFuncScail2Loader",
     "QuantFuncIdeogram46Loader",
     "QuantFuncZImageLoader",
     "QuantFuncFibo2Loader",
@@ -65,7 +64,6 @@ _CACHE_CTORS = frozenset({
     "deque",
     "BoundedEstimateCache",
     "_LatentProvenanceRegistry",
-    "NativeUpscalerPool",
 })
 
 # Strict 5-layer qf_internal/ DAG
@@ -280,29 +278,6 @@ def _check_litegraph_link_integrity(
     return errors
 
 
-def _validate_node_widget_enums(
-    wf_name: str,
-    node: dict[str, Any],
-    slots: list[tuple[str, Any, bool]],
-    mapped: dict[str, Any],
-) -> list[str]:
-    """Validate static enum/combo widget values against live node INPUT_TYPES() candidate lists."""
-    errors: list[str] = []
-    ntype = str(node.get("type") or "")
-    for name, spec, _has_ctrl in slots:
-        if not (isinstance(spec, (tuple, list)) and spec and isinstance(spec[0], (list, tuple))):
-            continue
-        cands = list(spec[0])
-        if len(cands) < 2:
-            continue
-        if name in mapped and mapped[name] not in cands:
-            errors.append(
-                f"{wf_name}: node {node.get('id')}({ntype}).{name}={mapped[name]!r} "
-                f"not in allowed choices {cands!r}"
-            )
-    return errors
-
-
 def test_all_44_workflows_schema_sacrosanct_defaults_and_litegraph_integrity(
     live_node_classes: dict[str, Any],
 ) -> None:
@@ -341,7 +316,6 @@ def test_all_44_workflows_schema_sacrosanct_defaults_and_litegraph_integrity(
                     f"outside expected [{min_len}, {max_len}]"
                 )
             mapped = _map_widgets_values(slots, wvals)
-            errors.extend(_validate_node_widget_enums(wf_path.name, node, slots, mapped))
 
             # Every QuantFunc DiT loader must be stamped qf_layout == 12
             if ntype in _DIT_LOADER_TYPES:
@@ -405,17 +379,6 @@ def test_mutation_arm_litegraph_muted_hazard_fails_closed(
     errs2 = _check_litegraph_link_integrity("mut_lora.json", mut_lora_wf, live_node_classes)
     assert any("QuantFuncNativeLoRA" in e for e in errs2), f"Expected muted LoRA hazard error, got {errs2}"
 
-    # Mutation 3: bogus enum widget value on QuantFunc-Kandinsky-6.0-VSR-2.0.json MUST fail closed
-    kvsr_doc = json.loads((WORKFLOWS_DIR / "QuantFunc-Kandinsky-6.0-VSR-2.0.json").read_text(encoding="utf-8"))
-    unode = next(n for n in kvsr_doc["nodes"] if n.get("type") == "QuantFuncKandinskyVideoSRUpscale")
-    u_cls = live_node_classes["QuantFuncKandinskyVideoSRUpscale"]
-    u_slots, _ = _widget_slots_for_node_cls(u_cls)
-    u_wvals = list(unode["widgets_values"])
-    u_wvals[-1] = "bogus"  # stitch_mode enum
-    u_mapped = _map_widgets_values(u_slots, u_wvals)
-    errs3 = _validate_node_widget_enums("QuantFunc-Kandinsky-6.0-VSR-2.0.json", unode, u_slots, u_mapped)
-    assert any("stitch_mode" in e and "bogus" in e for e in errs3), f"Expected bogus enum error, got {errs3}"
-
 
 def test_public_opsec_ip_hygiene_zero_violations() -> None:
     all_errors: list[str] = []
@@ -477,15 +440,10 @@ def test_arm_c_cache_registry_exact_100_percent_and_mutation() -> None:
     assert len(discovered) >= 30, f"Expected >= 30 module-level caches, found {len(discovered)}"
     assert not unregistered, f"Arm C-CACHE-REGISTRY violation: unregistered caches {unregistered}"
 
-    # Executable mutation arm: an unregistered _UNREG_TEST_CACHE = {} or NativeUpscalerPool MUST be flagged
-    mut_syms = _find_module_caches_in_source(
-        "_UNREG_TEST_CACHE = {}\n_UNREG_TEST_POOL = NativeUpscalerPool(name='mut', isolate_by_auth=True)\n",
-        "<mut>",
-    )
+    # Executable mutation arm: an unregistered _UNREG_TEST_CACHE = {} MUST be flagged
+    mut_syms = _find_module_caches_in_source("_UNREG_TEST_CACHE = {}\n", "<mut>")
     assert "_UNREG_TEST_CACHE" in mut_syms
     assert "_UNREG_TEST_CACHE" not in registered
-    assert "_UNREG_TEST_POOL" in mut_syms
-    assert "_UNREG_TEST_POOL" not in registered
 
 
 def _check_layer_imports_for_source(rel_path_posix: str, source: str) -> list[str]:

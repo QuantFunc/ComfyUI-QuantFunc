@@ -40,8 +40,6 @@ _ATTENTION_BACKEND_ALIASES: dict[str, str] = {
     "flash": "fp16",
 }
 VALID_VSR_ARCHES: tuple[str, ...] = ("seedvr2", "relayvsr", "flashvsr")
-VALID_KANDINSKY_SR_ARCHES: tuple[str, ...] = ("kandinsky_imagesr", "kandinsky_vsr")
-VALID_VSR_MANIFEST_ARCHES: tuple[str, ...] = VALID_VSR_ARCHES + VALID_KANDINSKY_SR_ARCHES
 VAE_CREATE_CONFIG_ALLOWLIST: frozenset[str] = frozenset({
     "vae_arch",
     "compute_dtype",
@@ -88,8 +86,6 @@ class _VsrLimits(NamedTuple):
     max_wavelet_levels: int
     low_vram_threshold_bytes: int
     gpu_blend_min_bytes: int
-    stage_headroom_min_bytes: int
-    stage_headroom_multiplier: int
     gpu_blend_max_bytes: int
     gpu_blend_vram_ratio: float
     t4_mid_vram_unload_bytes: int
@@ -98,7 +94,6 @@ class _VsrLimits(NamedTuple):
     color_fix_max_elements: int
     color_fix_batch_elem_cap: int
     color_fix_batch_max_bytes: int
-    color_fix_strict_native_min_dim: int
     max_pos_emb_bytes: int
 
 
@@ -122,8 +117,6 @@ def vsr_limits() -> _VsrLimits:
         max_wavelet_levels=8,
         low_vram_threshold_bytes=7 * 1024 * 1024 * 1024,
         gpu_blend_min_bytes=256 * 1024 * 1024,
-        stage_headroom_min_bytes=256 * 1024 * 1024,
-        stage_headroom_multiplier=4,
         gpu_blend_max_bytes=2 * 1024 * 1024 * 1024,
         gpu_blend_vram_ratio=0.25,
         t4_mid_vram_unload_bytes=18 * 1024 * 1024 * 1024,
@@ -132,7 +125,6 @@ def vsr_limits() -> _VsrLimits:
         color_fix_max_elements=_qf_capi.QF_VSR_POST_MAX_ELEMENTS,
         color_fix_batch_elem_cap=48 * 1024 * 1024,
         color_fix_batch_max_bytes=192 * 1024 * 1024,
-        color_fix_strict_native_min_dim=128,
         max_pos_emb_bytes=16 * 1024 * 1024,
     )
 
@@ -372,21 +364,10 @@ def _release_xfm_workspace_best_effort(
     )
 
 
-def _release_vae_vram_best_effort(
-    lib: Any, vae_ptr: Any, *, bytes_requested: int | None = None
-) -> int:
-    """Unload cached native VAE GPU weights/buffers via ``qf_vae_unload_vram(bytes_requested)``.
-
-    Pass ``bytes_requested=0`` for Engine ``>= 0.0.31`` reloadable soft-evict (``FullEvict``,
-    preserving ``HostWeightBackupSlab``); omit (``None`` -> ``QF_UINT64_MAX``) for ``ReleaseAll``
-    or backward compatibility with ``< 0.0.31`` engines.
-    """
+def _release_vae_vram_best_effort(lib: Any, vae_ptr: Any) -> int:
+    """Unload cached native VAE GPU weights/buffers via ``qf_vae_unload_vram(QF_UINT64_MAX)``."""
     return _release_handle_vram_best_effort(
-        lib,
-        vae_ptr,
-        attr_name="vae",
-        fn_name="qf_vae_unload_vram",
-        bytes_requested=bytes_requested,
+        lib, vae_ptr, attr_name="vae", fn_name="qf_vae_unload_vram"
     )
 
 
@@ -538,8 +519,6 @@ class _VsrSessionScopeState:
         "active_key",
         "active_lib",
         "active_xfm_ptr",
-        "active_xfm_ctx",
-        "active_xfm_guarded",
         "active_sess_ptr",
         "active_sess_end_fn",
         "deferred_unload_targets",
@@ -560,8 +539,6 @@ class _VsrSessionScopeState:
         self.active_key: tuple[Any, ...] | None = None
         self.active_lib: Any = None
         self.active_xfm_ptr: Any = None
-        self.active_xfm_ctx: Any = None
-        self.active_xfm_guarded: bool = False
         self.active_sess_ptr: Any = None
         self.active_sess_end_fn: Any = None
         self.deferred_unload_targets: list[tuple[Any, Any]] = []
@@ -569,77 +546,6 @@ class _VsrSessionScopeState:
 
 
 _VSR_SESSION_TLS = threading.local()
-
-
-def _unwrap_native_handle(ctx: Any) -> Any:
-    """Return underlying native handle for a lazy wrapper, or ``ctx`` unchanged."""
-    if ctx is None:
-        return None
-    real = getattr(ctx, "_real", None)
-    return real if real is not None else ctx
-
-
-def _begin_handle_native_call(ctx: Any, *, missing_msg: str = "QuantFunc: no live native handle") -> tuple[Any, bool]:
-    """Protect ``ctx`` (real handle or mock) against concurrent unload/destroy while in a native call."""
-    tgt = _unwrap_native_handle(ctx)
-    if tgt is None:
-        return None, False
-    begin_fn = getattr(tgt, "_begin_native_call", None)
-    if callable(begin_fn):
-        begin_fn(missing_msg=missing_msg)
-        return tgt, True
-    if hasattr(tgt, "__dict__") or hasattr(tgt, "_active_native_calls"):
-        lock = getattr(tgt, "_destroy_lock", None)
-        if lock is not None:
-            lock.acquire()
-        try:
-            tgt._active_native_calls = int(getattr(tgt, "_active_native_calls", 0) or 0) + 1
-            return tgt, True
-        except (AttributeError, TypeError):
-            return tgt, False
-        finally:
-            if lock is not None:
-                lock.release()
-    return tgt, False
-
-
-def _end_handle_native_call(tgt: Any, guarded: bool = True) -> None:
-    """Release protection acquired by ``_begin_handle_native_call``."""
-    if not guarded or tgt is None:
-        return
-    end_fn = getattr(tgt, "_end_native_call", None)
-    if callable(end_fn):
-        end_fn()
-        return
-    lock = getattr(tgt, "_destroy_lock", None)
-    if lock is not None:
-        lock.acquire()
-    try:
-        cur = int(getattr(tgt, "_active_native_calls", 0) or 0)
-        tgt._active_native_calls = max(0, cur - 1)
-    except (AttributeError, TypeError):
-        pass
-    finally:
-        if lock is not None:
-            lock.release()
-
-
-def _set_handle_session(tgt: Any, sess_val: Any) -> None:
-    """Publish or clear ``current_session`` on ``tgt`` under ``_destroy_lock`` when supported."""
-    if tgt is None:
-        return
-    if not (hasattr(tgt, "__dict__") or hasattr(tgt, "current_session")):
-        return
-    lock = getattr(tgt, "_destroy_lock", None)
-    if lock is not None:
-        lock.acquire()
-    try:
-        tgt.current_session = sess_val
-    except (AttributeError, TypeError):
-        pass
-    finally:
-        if lock is not None:
-            lock.release()
 
 
 def _current_vsr_session_scope() -> _VsrSessionScopeState | None:
@@ -652,24 +558,16 @@ def _close_scope_session(scope: _VsrSessionScopeState, *, suppress_errors: bool)
     sess_ptr = scope.active_sess_ptr
     end_fn = scope.active_sess_end_fn
     lib = scope.active_lib
-    xfm_tgt = scope.active_xfm_ctx
-    xfm_guarded = bool(scope.active_xfm_guarded)
     scope.active_key = None
     scope.active_lib = None
     scope.active_xfm_ptr = None
-    scope.active_xfm_ctx = None
-    scope.active_xfm_guarded = False
     scope.active_sess_ptr = None
     scope.active_sess_end_fn = None
-    try:
-        if sess_ptr is None or not callable(end_fn):
-            return
-        st_end = int(end_fn(sess_ptr))
-        if st_end != _qf_capi.QF_OK and not suppress_errors:
-            raise RuntimeError(_format_capi_error(lib, "qf_xfm_session_end", st_end))
-    finally:
-        _set_handle_session(xfm_tgt, None)
-        _end_handle_native_call(xfm_tgt, xfm_guarded)
+    if sess_ptr is None or not callable(end_fn):
+        return
+    st_end = int(end_fn(sess_ptr))
+    if st_end != _qf_capi.QF_OK and not suppress_errors:
+        raise RuntimeError(_format_capi_error(lib, "qf_xfm_session_end", st_end))
 
 
 def _acquire_or_reuse_vsr_session(
@@ -679,12 +577,11 @@ def _acquire_or_reuse_vsr_session(
     bp: Any,
     reuse_key: tuple[Any, ...],
     allow_hoist: bool = True,
-    xfm_ctx: Any = None,
 ) -> tuple[Any, bool]:
     """Acquire or reuse a hoisted DiT session from the active scope, or open a standalone one.
 
     Returns ``(sess_ptr_value, owns_session)``. When ``owns_session`` is True, the caller must
-    invoke ``qf_xfm_session_end(sess_ptr_value)`` and release any handle guard in a ``finally`` block.
+    invoke ``qf_xfm_session_end(sess_ptr_value)`` in a ``finally`` block.
     """
     sess_begin_fn = getattr(lib, "qf_xfm_session_begin", None)
     sess_end_fn = getattr(lib, "qf_xfm_session_end", None)
@@ -700,53 +597,24 @@ def _acquire_or_reuse_vsr_session(
             _close_scope_session(scope, suppress_errors=False)
         bp.width = max(int(scope.max_tile_w), int(bp.width))
         bp.height = max(int(scope.max_tile_h), int(bp.height))
-        xfm_tgt, xfm_guarded = _begin_handle_native_call(
-            xfm_ctx,
-            missing_msg="QuantFunc VSR: no live transformer handle for qf_xfm_session_begin",
-        )
-        try:
-            sess_ptr = _cabi.c_void_p()
-            st_begin = int(sess_begin_fn(xfm_ptr, _cabi.byref(bp), _cabi.byref(sess_ptr)))
-            if st_begin != _qf_capi.QF_OK or not sess_ptr.value:
-                raise RuntimeError(_format_capi_error(lib, "qf_xfm_session_begin", st_begin))
-            _set_handle_session(xfm_tgt, sess_ptr.value)
-        except BaseException:
-            _set_handle_session(xfm_tgt, None)
-            _end_handle_native_call(xfm_tgt, xfm_guarded)
-            raise
+        sess_ptr = _cabi.c_void_p()
+        st_begin = int(sess_begin_fn(xfm_ptr, _cabi.byref(bp), _cabi.byref(sess_ptr)))
+        if st_begin != _qf_capi.QF_OK or not sess_ptr.value:
+            raise RuntimeError(_format_capi_error(lib, "qf_xfm_session_begin", st_begin))
         scope.active_key = reuse_key
         scope.active_lib = lib
         scope.active_xfm_ptr = xfm_ptr
-        scope.active_xfm_ctx = xfm_tgt
-        scope.active_xfm_guarded = xfm_guarded
         scope.active_sess_ptr = sess_ptr.value
         scope.active_sess_end_fn = sess_end_fn
         return sess_ptr.value, False
 
     if scope is not None and scope.active_sess_ptr is not None:
         _close_scope_session(scope, suppress_errors=False)
-    xfm_tgt, xfm_guarded = _begin_handle_native_call(
-        xfm_ctx,
-        missing_msg="QuantFunc VSR: no live transformer handle for qf_xfm_session_begin",
-    )
-    try:
-        sess_ptr = _cabi.c_void_p()
-        st_begin = int(sess_begin_fn(xfm_ptr, _cabi.byref(bp), _cabi.byref(sess_ptr)))
-        if st_begin != _qf_capi.QF_OK or not sess_ptr.value:
-            raise RuntimeError(_format_capi_error(lib, "qf_xfm_session_begin", st_begin))
-        _set_handle_session(xfm_tgt, sess_ptr.value)
-    except BaseException:
-        _set_handle_session(xfm_tgt, None)
-        _end_handle_native_call(xfm_tgt, xfm_guarded)
-        raise
+    sess_ptr = _cabi.c_void_p()
+    st_begin = int(sess_begin_fn(xfm_ptr, _cabi.byref(bp), _cabi.byref(sess_ptr)))
+    if st_begin != _qf_capi.QF_OK or not sess_ptr.value:
+        raise RuntimeError(_format_capi_error(lib, "qf_xfm_session_begin", st_begin))
     return sess_ptr.value, True
-
-
-def _release_standalone_vsr_session_guard(xfm_ctx: Any) -> None:
-    """Clear ``current_session`` and decrement ``_active_native_calls`` for a standalone VSR session."""
-    xfm_tgt = _unwrap_native_handle(xfm_ctx)
-    _set_handle_session(xfm_tgt, None)
-    _end_handle_native_call(xfm_tgt, xfm_tgt is not None)
 
 
 @contextlib.contextmanager
@@ -822,53 +690,6 @@ def assert_vsr_engine_version(lib: Any) -> None:
         raise RuntimeError(
             "Loaded QuantFunc Engine library is missing VSR ABI v17 symbols (#75..#82). "
             "Please update QuantFunc Engine to >= 0.0.28."
-        )
-
-
-def bind_kandinsky_sr_capi(lib: Any) -> bool:
-    """Bind core DiT/VAE + optional upscaler/VSR signatures required by Kandinsky SR."""
-    if lib is None:
-        return False
-    _bind_vsr_core_signatures(lib)
-    _v = _cabi.c_void_p
-    core_step_sigs = (
-        ("qf_default_step_params", _qf_capi.QFStepParams, []),
-        ("qf_xfm_step", _cabi.c_int, [_v, _cabi.POINTER(_qf_capi.QFStepParams)]),
-    )
-    _qf_capi.bind_optional_signatures(lib, core_step_sigs)
-    _qf_capi.bind_optional_signatures(lib, _qf_capi._OPTIONAL_UPSCALER_CAPI_SIGNATURES)  # noqa: SLF001
-    _qf_capi.bind_optional_signatures(lib, _qf_capi._OPTIONAL_VSR_CAPI_SIGNATURES)  # noqa: SLF001
-    required_syms = (
-        "qf_xfm_create",
-        "qf_xfm_session_begin",
-        "qf_xfm_step",
-        "qf_xfm_session_end",
-        "qf_vae_create",
-        "qf_vae_encode",
-        "qf_vae_decode",
-    )
-    return all(callable(getattr(lib, sym, None)) for sym in required_syms)
-
-
-def assert_kandinsky_sr_engine_version(lib: Any) -> None:
-    """Fail-closed unless ``lib`` meets >= 0.0.31 and exposes Kandinsky SR C-API symbols."""
-    min_ver = getattr(_qfe, "_MIN_ENGINE_VERSION_V031", (0, 0, 31))
-    parsed = _qfe.engine_version_tuple(lib)
-    if parsed is None or parsed < min_ver:
-        raw_ver = None
-        if lib is not None and callable(getattr(lib, "qf_version", None)):
-            try:
-                raw_ver = lib.qf_version()
-            except Exception:  # noqa: BLE001
-                raw_ver = None
-        raise RuntimeError(
-            f"QuantFunc Kandinsky SR requires QuantFunc Engine >= {'.'.join(str(x) for x in min_ver)}, "
-            f"found {raw_ver!r}."
-        )
-    if not bind_kandinsky_sr_capi(lib):
-        raise RuntimeError(
-            "Loaded QuantFunc Engine library is missing required DiT/VAE C-API symbols for Kandinsky SR. "
-            "Please update QuantFunc Engine to >= 0.0.31."
         )
 
 
@@ -1508,262 +1329,3 @@ def _cuda_stream_ptr(device: Any, torch_mod: Any | None) -> int:
         return 0
     raw = int(getattr(cur_fn(device), "cuda_stream", 0) or 0)
     return raw if raw != 0 else 1
-
-
-def _resolve_peer_cuda_device_idx(peer: Any) -> int | None:
-    if peer is None:
-        return None
-    dev = getattr(peer, "device_id", None)
-    if isinstance(dev, int) and not isinstance(dev, bool) and dev >= 0:
-        return int(dev)
-    return None
-
-
-def _is_peer_same_cuda_device(
-    peer: Any,
-    step_dev_idx: int | None,
-    *,
-    torch_mod: Any = None,
-) -> bool:
-    if step_dev_idx is None:
-        return True
-    p_dev = _resolve_peer_cuda_device_idx(peer)
-    if p_dev is None:
-        if int(step_dev_idx) > 0:
-            return False
-        cuda_mod = getattr(torch_mod, "cuda", None) if torch_mod is not None else None
-        cnt_fn = getattr(cuda_mod, "device_count", None) if cuda_mod is not None else None
-        if callable(cnt_fn):
-            try:
-                if int(cnt_fn()) > 1:
-                    return False
-            except Exception:  # noqa: BLE001
-                pass
-        return True
-    return p_dev == step_dev_idx
-
-
-def _torch_cuda_reserved_bytes_safe(torch_mod: Any, device: Any) -> int:
-    cuda_mod = getattr(torch_mod, "cuda", None)
-    fn = getattr(cuda_mod, "memory_reserved", None) if cuda_mod is not None else None
-    if not callable(fn):
-        return 0
-    try:
-        val = fn(device)
-        return max(0, int(val)) if isinstance(val, int) and not isinstance(val, bool) else 0
-    except Exception:  # noqa: BLE001
-        return 0
-
-
-def ensure_stage_cuda_headroom(
-    lib: Any,
-    *,
-    peer_ctx: Any,
-    peer_kind: str,
-    device: Any,
-    min_bytes: int,
-    torch_mod: Any,
-    dit_ctx: Any = None,
-    dit_resident_bytes: int | None = None,
-    dit_ws_bytes: int = 0,
-    vram_budget_mb: int = 0,
-    vram_budget_bytes: int = 0,
-    extra_peers: Sequence[tuple[Any, str]] = (),
-    offload_peer_fn: Callable[[Any, Any, str], Any] | None = None,
-    empty_cache_fn: Callable[[Any, Any], Any] | None = None,
-    did_empty_cache_out: list[bool] | None = None,
-) -> bool:
-    """Single-probe stage CUDA headroom + DiT/peer coexistence guard shared across VSR/Kandinsky SR."""
-    if getattr(device, "type", None) != "cuda":
-        return False
-    cuda_mod = getattr(torch_mod, "cuda", None)
-    mem_info_fn = getattr(cuda_mod, "mem_get_info", None) if cuda_mod is not None else None
-    if not callable(mem_info_fn):
-        return False
-
-    dev_idx = getattr(device, "index", None)
-    if not (isinstance(dev_idx, int) and not isinstance(dev_idx, bool)):
-        cur_fn = getattr(cuda_mod, "current_device", None)
-        try:
-            dev_idx = int(cur_fn()) if callable(cur_fn) else None
-        except Exception:  # noqa: BLE001
-            dev_idx = None
-
-    def _do_empty_cache() -> None:
-        if callable(empty_cache_fn):
-            empty_cache_fn(torch_mod, device)
-        else:
-            ef = getattr(cuda_mod, "empty_cache", None)
-            if callable(ef):
-                try:
-                    ef()
-                except Exception:  # noqa: BLE001
-                    pass
-        if isinstance(did_empty_cache_out, list):
-            if did_empty_cache_out:
-                did_empty_cache_out[0] = True
-            else:
-                did_empty_cache_out.append(True)
-
-    def _do_offload(p_ctx: Any, p_kind: str) -> None:
-        if p_ctx is None or not _is_peer_same_cuda_device(p_ctx, dev_idx, torch_mod=torch_mod):
-            return
-        if callable(offload_peer_fn):
-            offload_peer_fn(lib, p_ctx, p_kind)
-            return
-        soft_req = 0 if p_kind in ("vae", "lu", "upscaler") else int(_qf_capi.QF_UINT64_MAX)
-        ul_fn = getattr(p_ctx, "unload_vram", None)
-        if callable(ul_fn):
-            try:
-                ul_fn(soft_req)
-                return
-            except TypeError:
-                try:
-                    ul_fn()
-                    return
-                except Exception:  # noqa: BLE001
-                    pass
-            except Exception:  # noqa: BLE001
-                pass
-        if p_kind == "xfm":
-            _release_xfm_workspace_best_effort(lib, p_ctx)
-        elif p_kind == "vae":
-            _release_vae_vram_best_effort(lib, p_ctx, bytes_requested=0)
-        elif p_kind in ("lu", "upscaler"):
-            _release_handle_vram_best_effort(
-                lib, p_ctx, attr_name="handle", fn_name="qf_upscaler_unload_vram", bytes_requested=0
-            )
-
-    all_peers: list[tuple[Any, str]] = []
-    if peer_ctx is not None:
-        all_peers.append((peer_ctx, peer_kind))
-    for ep_ctx, ep_kind in (extra_peers or ()):
-        if ep_ctx is not None:
-            all_peers.append((ep_ctx, ep_kind))
-
-    lim = vsr_limits()
-    threshold = max(
-        int(lim.stage_headroom_min_bytes),
-        int(lim.stage_headroom_multiplier) * max(0, int(min_bytes)),
-    )
-    try:
-        _mem_pair = mem_info_fn(device)
-        phys_free = max(0, int(_mem_pair[0]))
-        phys_total = max(0, int(_mem_pair[1])) if len(_mem_pair) > 1 else 0
-    except Exception:  # noqa: BLE001
-        return False
-
-    res_or_none = getattr(_qfe, "safe_resident_vram_bytes_or_none", None) if _qfe is not None else None
-
-    def _query_res(obj: Any) -> int | None:
-        if obj is None:
-            return 0
-        if callable(res_or_none):
-            return res_or_none(obj, non_blocking=True)
-        fn = getattr(obj, "resident_vram_bytes", None)
-        if not callable(fn):
-            return None
-        try:
-            val = fn()
-            return int(val) if isinstance(val, int) and not isinstance(val, bool) and val >= 0 else None
-        except Exception:  # noqa: BLE001
-            return None
-
-    def _eff_budget_bytes() -> int:
-        node_mb = (
-            int(vram_budget_mb)
-            if isinstance(vram_budget_mb, int) and not isinstance(vram_budget_mb, bool) and vram_budget_mb > 0
-            else 0
-        )
-        pos: list[int] = []
-        eff_fn = getattr(_qfe, "effective_vram_budget_bytes", None) if _qfe is not None else None
-        if callable(eff_fn):
-            base_b = int(eff_fn(node_mb) or 0)
-            if base_b > 0:
-                pos.append(base_b)
-        else:
-            raw_env = (os.environ.get("QF_VRAM_BUDGET_MB") or "").strip()
-            if raw_env:
-                try:
-                    emb = int(raw_env)
-                    if emb > 0:
-                        pos.append(emb << 20)
-                except ValueError:
-                    pass
-            if node_mb > 0:
-                pos.append(node_mb << 20)
-        if isinstance(vram_budget_bytes, int) and not isinstance(vram_budget_bytes, bool) and vram_budget_bytes > 0:
-            pos.append(int(vram_budget_bytes))
-        return min(pos) if pos else 0
-
-    eff_b = _eff_budget_bytes()
-    eff_total = min(phys_total, eff_b) if (eff_b > 0 and phys_total > 0) else (eff_b if eff_b > 0 else phys_total)
-    is_wddm_env = (os.name == "nt") or ((os.environ.get("QF_WDDM_SIMULATE") or "").strip().lower() in ("1", "true", "yes", "on"))
-    wddm_coexist_pad = (
-        min(3 << 30, max(2 << 30, (eff_total * 18) // 100))
-        if (is_wddm_env and eff_total > 0)
-        else (2 << 30)
-    )
-    coexist_margin = max(2 << 30, wddm_coexist_pad)
-
-    def _coexist_needs_reclaim(cur_phys_free: int) -> bool:
-        if int(dit_ws_bytes or 0) <= 0:
-            return False
-        same_peers = [(p, k) for p, k in all_peers if _is_peer_same_cuda_device(p, dev_idx, torch_mod=torch_mod)]
-        if not same_peers:
-            return False
-        peer_vals = [_query_res(p) for p, _k in same_peers]
-        if not any(v is None or v > 0 for v in peer_vals):
-            return False
-        if dit_resident_bytes is not None:
-            dit_res = max(0, int(dit_resident_bytes))
-        else:
-            dr = _query_res(dit_ctx)
-            dit_res = max(0, int(dr)) if dr is not None else 0
-        if eff_b > 0:
-            peer_known = (
-                dit_res
-                + sum(int(v) for v in peer_vals if v is not None and v > 0)
-                + _torch_cuda_reserved_bytes_safe(torch_mod, device)
-            )
-            eff_free = min(cur_phys_free, max(0, eff_b - peer_known))
-        else:
-            eff_free = cur_phys_free
-        return (eff_free + dit_res) < (int(dit_ws_bytes) + coexist_margin)
-
-    need_stage = phys_free < threshold
-    need_coexist = _coexist_needs_reclaim(phys_free)
-    if not need_stage and not need_coexist:
-        return False
-
-    if need_stage and not need_coexist:
-        _do_empty_cache()
-        try:
-            phys_free = max(0, int(mem_info_fn(device)[0]))
-        except Exception:  # noqa: BLE001
-            return False
-        need_stage = phys_free < threshold
-        need_coexist = _coexist_needs_reclaim(phys_free)
-        if not need_stage and not need_coexist:
-            return False
-        yield_fn = getattr(_qfe, "surgical_yield_native_vram", None) if _qfe is not None else None
-        if callable(yield_fn):
-            keep_peer = (peer_ctx,) if peer_ctx is not None else ()
-            if int(yield_fn(threshold, device, target_patchers=None, keep_patchers=keep_peer, torch_mod=torch_mod) or 0) > 0:
-                try:
-                    phys_free = max(0, int(mem_info_fn(device)[0]))
-                    if phys_free >= threshold and not _coexist_needs_reclaim(phys_free):
-                        return True
-                except Exception:  # noqa: BLE001
-                    pass
-
-    if not all_peers:
-        return False
-    did_any = False
-    for p_ctx, p_kind in all_peers:
-        if _is_peer_same_cuda_device(p_ctx, dev_idx, torch_mod=torch_mod):
-            _do_offload(p_ctx, p_kind)
-            did_any = True
-    if did_any:
-        _do_empty_cache()
-    return did_any

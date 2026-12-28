@@ -207,22 +207,6 @@ def assert_engine_supports_v030(lib, feature="step-level 'ends' refinement ancho
     _assert_min_engine_version(lib, _cs._MIN_ENGINE_VERSION_V030, feature)
 
 
-def engine_supports_v031(lib=None):
-    """Return True iff loaded engine version is >= _MIN_ENGINE_VERSION_V031 (0.0.31)."""
-    target = _rs._LIB if lib is None else lib
-    ver = engine_version_tuple(target)
-    return bool(
-        ver is not None
-        and ver != _cs._LEGACY_PLACEHOLDER_VERSION
-        and ver >= _cs._MIN_ENGINE_VERSION_V031
-    )
-
-
-def assert_engine_supports_v031(lib, feature="v0.0.31 session option"):
-    """Fail closed when loaded engine library reports missing/unparseable, legacy *-pc, or < (0, 0, 31) version."""
-    _assert_min_engine_version(lib, _cs._MIN_ENGINE_VERSION_V031, feature)
-
-
 def engine_supports_cfg_context_pairs(lib=None):
     """Return True iff loaded engine version is >= _MIN_ENGINE_VERSION_CFG_CONTEXT_PAIRS (0.0.30)."""
     target = _rs._LIB if lib is None else lib

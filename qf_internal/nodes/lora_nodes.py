@@ -155,8 +155,6 @@ if _util._IMPORT_OK:
                 lora_families.add("flux2")
             if any(tok in family_fields for tok in ("wan2.2", "wan-2.2", "wan_2.2", "wan22", "wan-22", "wan_22")):
                 lora_families.add("wan")
-            if any(tok in family_fields for tok in ("scail2", "scail-2", "scail_2")):
-                lora_families.add("scail2")
             if any(tok in family_fields for tok in ("ideogram-4.6", "ideogram_4.6", "ideogram4.6", "ideogram46")):
                 lora_families.add("ideogram46")
             if any(tok in family_fields for tok in ("z-image", "z_image", "zimage")):

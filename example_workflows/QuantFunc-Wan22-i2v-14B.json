@@ -672,7 +672,7 @@
     },
     {
       "id": 14,
-      "type": "QuantFuncSaveVideo",
+      "type": "SaveVideo",
       "pos": [
         2880,
         210
@@ -687,87 +687,32 @@
       "inputs": [
         {
           "name": "video",
-          "shape": 7,
           "type": "VIDEO",
           "link": 18
-        },
-        {
-          "name": "images",
-          "shape": 7,
-          "type": "IMAGE",
-          "link": null
-        },
-        {
-          "name": "audio",
-          "shape": 7,
-          "type": "AUDIO",
-          "link": null
-        },
-        {
-          "name": "filename_prefix",
-          "type": "STRING",
-          "widget": {
-            "name": "filename_prefix"
-          },
-          "link": null
-        },
-        {
-          "name": "encoder",
-          "type": "COMBO",
-          "widget": {
-            "name": "encoder"
-          },
-          "link": null
-        },
-        {
-          "name": "crf",
-          "type": "INT",
-          "widget": {
-            "name": "crf"
-          },
-          "link": null
-        },
-        {
-          "name": "preset",
-          "type": "COMBO",
-          "widget": {
-            "name": "preset"
-          },
-          "link": null
-        },
-        {
-          "name": "fps",
-          "shape": 7,
-          "type": "FLOAT",
-          "widget": {
-            "name": "fps"
-          },
-          "link": null
         }
       ],
       "outputs": [
         {
-          "name": "video",
+          "name": "VIDEO",
           "type": "VIDEO",
-          "links": null
+          "links": null,
+          "slot_index": 0
         }
       ],
       "properties": {
-        "Node name for S&R": "QuantFuncSaveVideo"
+        "Node name for S&R": "SaveVideo"
       },
       "widgets_values": [
         "video/QuantFunc_Wan22_i2v_14B",
         "auto",
-        18,
-        "fast",
-        16.0
+        "auto",
+        "auto"
       ],
       "widgets_values_named": {
         "filename_prefix": "video/QuantFunc_Wan22_i2v_14B",
-        "encoder": "auto",
-        "crf": 18,
-        "preset": "fast",
-        "fps": 16.0
+        "format": "auto",
+        "format.codec": "auto",
+        "codec": "auto"
       }
     }
   ],

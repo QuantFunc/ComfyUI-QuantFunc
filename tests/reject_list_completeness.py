@@ -85,14 +85,13 @@ _AUDITED_MODELS = (
     #  • cross_attn — emitted as c_crossattn (the one channel the engine takes).
     #  • latent_shapes — NOT dropped: comfy sets model.latent_shapes and _apply_model uses it to
     #    split the PACKED [B,1,N] AV latent into its video/audio halves (a dedicated mechanism).
-    #  • minimax_audio_cond_noise_aug / minimax_visual_cond_noise_aug — CONSUMED: validated in
-    #    QFH3Model.extra_conds ([0.0, 1.0]) and forwarded to the engine as session options
-    #    (fail-closed on older engines when non-default).
+    #  • minimax_audio_cond_noise_aug — CONSUMED: validated in QFH3Model.extra_conds ([0.0, 1.0]) and
+    #    forwarded to the engine as options_json.audio_cond_noise_aug (fail-closed on older engines when != 1.0).
     #  • seed — the engine denoises the latent comfy's sampler already noised, so the seam needs no
     #    seed of its own; comfy's own use of it (noise/unclip) is upstream of this model.
     _Model("MiniMaxH3", "qf_h3_modelpatcher.py",
            {"minimax_keyframes", "minimax_refs", "minimax_token_tags", "minimax_payload",
-            "minimax_audio_cond_noise_aug", "minimax_visual_cond_noise_aug", "latent_shapes", "seed"},
+            "minimax_audio_cond_noise_aug", "latent_shapes", "seed"},
            ("concat_cond", "encode_adm")),
     # Krea-2 t2i (QFKrea2Model) — was UNAUDITED (the roster scan flagged it red on every run, blocking the
     # per-model report for every other row). Its reject-list = reference_latents/reference_latents_method
@@ -154,12 +153,6 @@ _AUDITED_MODELS = (
     _Model("WAN22", "qf_wan_modelpatcher.py",
            {"concat_latent_image", "concat_mask", "concat_mask_index", "denoise_mask"},
            ("concat_cond", "encode_adm")),
-    #  • WAN21_SCAIL2 (QFScail2Model): consumes reference_latents, pose_video_latent, driving_mask_28ch,
-    #    ref_mask_28ch, ref_mask_flag, clip_vision_output, concat_mask, and denoise_mask (4ch history_mask).
-    _Model("WAN21_SCAIL2", "qf_scail2_modelpatcher.py",
-           {"concat_mask", "denoise_mask", "clip_vision_output", "reference_latents",
-            "pose_video_latent", "driving_mask_28ch", "ref_mask_28ch", "ref_mask_flag"},
-           ("concat_cond", "encode_adm")),
     #  • Lumina2 (QFZImageModel): consumes attention_mask (TE padding mask) & reference_latents (Omni);
     #    denoise_mask honoured by sampler.
     _Model("Lumina2", "qf_zimage_modelpatcher.py",
@@ -186,16 +179,14 @@ def _resolve_plugin_path(model):
 
 
 def _method_body(src, cls, meth):
-    m = re.search(r"^class\s+" + re.escape(cls) + r"\s*(?:\(|:)", src, re.M)
-    if not m:
+    i = src.find(f"class {cls}")
+    if i < 0:
         return ""
-    i = m.start()
     nxt = re.search(r"\nclass \w", src[i + 5:])
     b = src[i: i + 5 + nxt.start()] if nxt else src[i:]
-    km = re.search(r"^\s+def\s+" + re.escape(meth) + r"\s*\(", b, re.M)
-    if not km:
+    k = b.find(f"def {meth}")
+    if k < 0:
         return ""
-    k = km.start()
     nd = re.search(r"\n    def \w", b[k + 5:])
     return b[k: k + 5 + nd.start()] if nd else b[k: k + 3000]
 
@@ -262,14 +253,14 @@ def _compute(comfy_root, model):
     chain = "".join(_method_body(src, c, "extra_conds") for c in _mro(src, model.comfy_class))
     for callee in model.callees:
         chain += _effective_body(src, model.comfy_class, callee)
-    consumed = set(re.findall(r'kwargs\.get\(\s*["\']([a-z0-9_]+)["\']', chain))
+    consumed = set(re.findall(r'kwargs\.get\(\s*["\']([a-z_]+)["\']', chain))
     consumed -= _INFRA_KEYS
     plugin_path = _resolve_plugin_path(model)
     if not os.path.isfile(plugin_path):
         return None  # plugin file not found — parse miss, not a false PASS
     pm = _read_plugin_source(plugin_path)
     m = re.search(r"_ENGINE_IGNORED_COND_KEYS\s*=\s*\(([^)]*)\)", pm, re.S)
-    guarded = set(re.findall(r'["\']([a-z0-9_]+)["\']', m.group(1))) if m else set()
+    guarded = set(re.findall(r'["\']([a-z_]+)["\']', m.group(1))) if m else set()
     uncovered = consumed - guarded - model.covered_elsewhere
     return (sorted(consumed), sorted(guarded), sorted(model.covered_elsewhere & consumed), sorted(uncovered))
 
@@ -501,7 +492,7 @@ def _selftest():
         if not os.path.isfile(pp):
             print("[FAIL] selftest: %s plugin file missing: %s" % (m.comfy_class, pp))
             bad += 1
-        elif "_ENGINE_IGNORED_COND_KEYS" not in _read_plugin_source(pp):
+        elif "_ENGINE_IGNORED_COND_KEYS" not in open(pp, encoding="utf-8", errors="replace").read():
             print("[FAIL] selftest: %s plugin %s has no _ENGINE_IGNORED_COND_KEYS" % (m.comfy_class, m.plugin))
             bad += 1
     # DERIVED-ROSTER gate (_derived_roster_defects — the generality fix), proven BOTH directions here because it
@@ -561,55 +552,6 @@ def _selftest():
     finally:
         _PLUGIN_DIR = _real_plugin_dir
         shutil.rmtree(_d3, ignore_errors=True)
-    # (neg-4) Digit-bearing kwarg key detection & deletion mutations for WAN21_SCAIL2
-    # (driving_mask_28ch and ref_mask_28ch): prove [a-z0-9_]+ catches both keys while [a-z_]+ would miss them.
-    _d4 = tempfile.mkdtemp(prefix="qfrl_sel4_")
-    try:
-        _comfy_dir = os.path.join(_d4, "comfy")
-        os.makedirs(_comfy_dir, exist_ok=True)
-        _fake_mb = (
-            "class BaseModel:\n"
-            "    def extra_conds(self, **kwargs):\n"
-            "        return {}\n"
-            "    def concat_cond(self, **kwargs):\n"
-            "        return None\n"
-            "    def encode_adm(self, **kwargs):\n"
-            "        return None\n"
-            "class WAN21_SCAIL2(BaseModel):\n"
-            "    def extra_conds(self, **kwargs):\n"
-            "        kwargs.get('driving_mask_28ch', None)\n"
-            "        kwargs.get('ref_mask_28ch', None)\n"
-            "        return {}\n"
-        )
-        with open(os.path.join(_comfy_dir, "model_base.py"), "w", encoding="utf-8") as _fh:
-            _fh.write(_fake_mb)
-        # Old [a-z_]+ regex misses both digit-bearing keys.
-        if re.findall(r'kwargs\.get\(\s*["\']([a-z_]+)["\']', _fake_mb):
-            print("[FAIL] selftest: legacy [a-z_]+ unexpectedly matched digit-bearing keys")
-            bad += 1
-        _base_scail2 = _Model(
-            "WAN21_SCAIL2",
-            "qf_scail2_modelpatcher.py",
-            {"driving_mask_28ch", "ref_mask_28ch"},
-            ("concat_cond", "encode_adm"),
-        )
-        _res_ok = _compute(_d4, _base_scail2)
-        if _res_ok is None or _res_ok[3] != [] or "driving_mask_28ch" not in _res_ok[0] or "ref_mask_28ch" not in _res_ok[0]:
-            print("[FAIL] selftest: WAN21_SCAIL2 digit-bearing key positive check failed (%r)" % (_res_ok,))
-            bad += 1
-        for _drop_key in ("driving_mask_28ch", "ref_mask_28ch"):
-            _mut_model = _Model(
-                "WAN21_SCAIL2",
-                "qf_scail2_modelpatcher.py",
-                {"driving_mask_28ch", "ref_mask_28ch"} - {_drop_key},
-                ("concat_cond", "encode_adm"),
-            )
-            _res_mut = _compute(_d4, _mut_model)
-            if _res_mut is None or _res_mut[3] != [_drop_key]:
-                print("[FAIL] selftest: deleting %s from covered_elsewhere did not trip uncovered (%r)" % (_drop_key, _res_mut))
-                bad += 1
-    finally:
-        shutil.rmtree(_d4, ignore_errors=True)
     print("REJECT_LIST_SELFTEST:",
           ("PASS — comfy-absent run is loud ([SKIP]+exit %d); audit model-agnostic (LTXV+Krea2); derived-roster "
            "gate proven both ways (clean real dir → no defect; unaudited seam + vacuous scan + seamless family "

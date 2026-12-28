@@ -405,18 +405,12 @@ _OPTIONAL_ENHANCE_CAPI_SIGNATURES = (
 # Kept outside frozen 25-symbol _CAPI_SIGNATURES and 35-symbol __all__ so older
 # host libraries (<0.0.28, 25..57 symbols) continue loading cleanly.
 
-QF_DTYPE_FP4_E2M1_PACKED = 7
 QF_DTYPE_UINT8 = 9
 
 QF_VAE_LAYOUT_BCTHW = 0
 QF_VAE_LAYOUT_BTHWC = 1
 QF_VAE_COLOR_RAW = 0
 QF_VAE_COLOR_RGB_01 = 1
-QF_VAE_COLOR_RGB_U8 = 2
-QF_VAE_COLOR_RGB_NEG1_1 = 3
-QF_VAE_TEMPORAL_AUTO = 0
-QF_VAE_TEMPORAL_SOL_ALIGNED = 1
-QF_VAE_TEMPORAL_CAUSAL_CONTINUOUS = 2
 
 QF_VAE_FLAG_APPLY_LATENT_DENORM = 1 << 0
 QF_VAE_FLAG_LATENT_IS_HOST = 1 << 1
@@ -971,8 +965,7 @@ QF_CLIP_FLAG_FORCE_DENSE = 1 << 3
 QF_CLIP_FLAG_HAS_MROPE_3D = 1 << 4
 QF_CLIP_FLAG_OUTPUT_ALL_STACK = 1 << 5
 QF_CLIP_FLAG_TRUNCATE_RIGHT_PAD = 1 << 6
-QF_CLIP_FLAG_VISION_ENCODE = 1 << 7
-QF_CLIP_FLAG_KNOWN_MASK = 0xFF
+QF_CLIP_FLAG_KNOWN_MASK = 0x7F
 
 
 class QFClipConfig(ctypes.Structure):
@@ -1033,25 +1026,6 @@ class QFClipEncodeParams(ctypes.Structure):
     ]
 
 
-class QFClipEncodeParamsV2(ctypes.Structure):
-    """Additive v0.0.31 V2 vision-encode extension of QFClipEncodeParams (200 B, LP64/LLP64 zero-hole)."""
-
-    _fields_ = [
-        ("base", QFClipEncodeParams),
-        ("vision_patches_ptr", ctypes.c_void_p),
-        ("vision_patches_bytes", ctypes.c_size_t),
-        ("vision_patches_count", ctypes.c_int32),
-        ("vision_patches_dtype", ctypes.c_uint32),
-        ("vision_patches_is_host", ctypes.c_uint32),
-        ("num_vision_grids", ctypes.c_int32),
-        ("vision_grid_thw_host", ctypes.POINTER(ctypes.c_int32)),
-        ("vision_out_deepstack_dev", ctypes.POINTER(ctypes.c_void_p)),
-        ("vision_out_deepstack_bytes_each", ctypes.c_size_t),
-        ("vision_out_num_deepstack", ctypes.c_int32),
-        ("vision_flags", ctypes.c_uint32),
-    ]
-
-
 _OPTIONAL_CLIP_CAPI_SIGNATURES = (
     ("qf_clip_probe", ctypes.c_int, [ctypes.c_char_p, ctypes.POINTER(QFClipConfig), ctypes.POINTER(QFClipInfo)]),
     ("qf_clip_create", ctypes.c_int, [ctypes.c_char_p, ctypes.POINTER(QFClipConfig), ctypes.POINTER(_V)]),
@@ -1065,7 +1039,7 @@ _OPTIONAL_CLIP_CAPI_SIGNATURES = (
     ),
     ("qf_clip_unload_vram", ctypes.c_int, [_V, ctypes.POINTER(ctypes.c_uint64)]),
     ("qf_clip_resident_vram_bytes", ctypes.c_int, [_V, ctypes.POINTER(ctypes.c_uint64)]),
-    ("qf_clip_get_stats", ctypes.c_int, [_V, _V, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]),
+    ("qf_clip_get_stats", ctypes.c_int, [_V, ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]),
 )
 
 ALL_OPTIONAL_V028_CAPI_SIGNATURES = (

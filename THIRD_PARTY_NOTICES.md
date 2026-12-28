@@ -29,9 +29,8 @@ responsible for complying with each upstream license, revenue threshold, and geo
 | **Revenue-Threshold Community** | **MiniMax-H3** & **MiniMax-H3-Image** | `MiniMax-H3 Community License` (`< $20M` threshold + applicable geographic & compliance terms) | `QuantFunc Pro 4-bit` subscription (subject to user's upstream compliance); single-GPU official formats `$0` / offline |
 | **Revenue-Threshold Community** | **LTX-2.5** (`22B AV` + Connectors) | Lightricks LTX Community License (`< $10M`/yr revenue threshold) | Community-standard / legacy free 4-bit **FREE (`$0`)**, 100% offline; subject to upstream `< $10M` terms |
 | **Revenue-Threshold Community** | **Krea-2** (`Turbo` / `Base`) | Krea Community / Commercial Threshold (`< $1M`/yr revenue and `< 50` seats) | Community-standard / legacy free 4-bit **FREE (`$0`)**, 100% offline; subject to upstream `< $1M` / `< 50`-seat terms |
-| **Permissive Apache-2.0** | **MOSS-Image** | `Apache License 2.0` | `QuantFunc Pro 4-bit` subscription (`4-bit` Published); single-GPU official formats `$0` / offline |
+| **Permissive Apache-2.0** | **MOSS-Image** | `Apache License 2.0` | `QuantFunc Pro 4-bit` subscription (`4-bit` coming soon); single-GPU official formats `$0` / offline |
 | **Permissive Apache-2.0** | **FLUX.2 `[klein] 4B`**, **Qwen-Image / Qwen-Image-Edit 2511 (60L)**, **Wan 2.2** (A14B & TI2V-5B), **Z-Image** (Turbo / Base / Omni) | `Apache License 2.0` | Official formats `$0` / 100% offline |
-| **Permissive MIT / Apache-2.0** | **SCAIL-2** (`14B Animation & Character Replacement`, `zai-org/SCAIL` / `SCAIL-2`, `qf_scail2_modelpatcher.py`) | Model weights `MIT License`; upstream reference code `Apache License 2.0` | Single-GPU official formats `$0` / 100% offline; user complies with upstream terms |
 | **Text Encoders (`QuantFuncFastCLIP` · 7 Native Architectures)** | `Qwen3`, `Qwen3-VL`, `Qwen2.5-VL`, `Mistral-Small-3.1`, `Llama-3`, `Gemma-3` (`LTX-2.5`), `Gemma-4`, `UMT5-XXL` | Respective upstream model licenses (Apache-2.0 / Llama Community / Gemma Terms, etc.) | Local acceleration & offline conversion only (`$0` / 100% offline); user complies with upstream terms |
 
 ---
@@ -68,12 +67,7 @@ responsible for complying with each upstream license, revenue threshold, and geo
 - **License**: MIT License (`MIT`, integration code) / Apache License, Version 2.0 (`Apache-2.0`, model weights)
 - **Copyright**: Copyright (c) 2026 LBH-123-AI
 
-### 7. Kandinsky ImageSR 2.0 & Kandinsky 6.0 Video SR 2.0
-- **Upstream Projects**: `kandinskylab/kandinsky-image-sr` (ImageSR 2.0 Base 4B & Flash 2B), `kandinskylab/kandinsky-video-sr` (Kandinsky 6.0 Video SR 2.0 Distilled / Teacher & 3D Latent Upscaler), `black-forest-labs/FLUX.1-schnell` 2D VAE, and `KVAE-3D-2.0-t4s16` (`qf_internal/vsr/kandinsky_sr.py`, `configs/kandinsky_imagesr/`, `configs/kandinsky_vsr/`, `QuantFunc-Kandinsky-ImageSR-2.0.json`, `QuantFunc-Kandinsky-ImageSR-2.0-Flash.json`, `QuantFunc-Kandinsky-6.0-VSR-2.0.json`)
-- **License**: MIT License (`MIT`) for `kandinsky-image-sr`; MIT License (`MIT`) / Apache License, Version 2.0 (`Apache-2.0`) for `kandinsky-video-sr`; Apache License, Version 2.0 (`Apache-2.0`) for `FLUX.1-schnell` VAE and `KVAE-3D-2.0-t4s16`
-- **Copyright**: Copyright (c) Kandinsky Lab / Black Forest Labs / respective contributors
-
-### 8. InsightFace (SCRFD-2.5G Face Detector & ArcFace / `buffalo_m` Identity Embedding)
+### 7. InsightFace (SCRFD-2.5G Face Detector & ArcFace / `buffalo_m` Identity Embedding)
 - **Upstream Project**: `deepinsight/insightface` (`qf_face_detect.py`, `qf_face_id.py`, `qf_region_refine.py`)
 - **License**: MIT License (`MIT`, **source code**); **Non-Commercial Research Only** (**default pretrained ONNX weights**: `2.5g_bnkps.onnx` / `det_2.5g.onnx` SCRFD-2.5G and `w600k_mbf.onnx` ArcFace / `buffalo_m.zip`)
 - **Important Commercial Notice**: QuantFunc does not bundle, host, or automatically download InsightFace `.onnx` weights. Commercial production deployments using InsightFace pretrained weights must obtain appropriate upstream commercial licensing from the rights holders, substitute commercially licensed ONNX weights, or use the built-in 256-D OKLab Torso / order modes in `qf_face_id.py`, which do not rely on InsightFace weights.
@@ -84,6 +78,6 @@ responsible for complying with each upstream license, revenue threshold, and geo
 
 `ComfyUI-QuantFunc` and QuantFunc (MYNDEER LLC) are independent projects and are **not**
 affiliated with, endorsed by, or sponsored by NVIDIA, Ideogram AI, Inc., Black Forest Labs,
-Alibaba Qwen, MiniMax, Lightricks, Krea, Bria AI, Zhipu AI / SCAIL-2 contributors, HiDream-ai,
-OpenImagingLab, ByteDance Seed, Kandinsky Lab, DeepInsight / InsightFace, LBH-123-AI, or any other upstream
-provider. All trademarks, product names, and model names belong to their respective owners.
+Alibaba Qwen, MiniMax, Lightricks, Krea, Bria AI, HiDream-ai, OpenImagingLab, ByteDance Seed,
+DeepInsight / InsightFace, LBH-123-AI, or any other upstream provider. All trademarks, product
+names, and model names belong to their respective owners.

@@ -26,12 +26,6 @@ except Exception:  # noqa: BLE001
 
 from . import fast_vae_core as _fvc
 
-
-def _is_hard_release_all_active():
-    """Delegate hard-release check to fast_vae_core single-source helper."""
-    return _fvc._is_hard_release_all_active(qfe)
-
-
 # -- ComfyUI ModelPatcher + comfy.sd.VAE wrapper (lazy class factory) ---------
 
 def _get_fast_comfy_vae_classes():
@@ -91,18 +85,6 @@ def _get_fast_comfy_vae_classes():
                 eng = self._engine()
                 return base if eng is None else base + int(eng.resident_vram_bytes())
 
-            def current_loaded_device(self):
-                eng = self._engine()
-                if eng is not None:
-                    res_fn = getattr(eng, "resident_vram_bytes", None)
-                    if callable(res_fn):
-                        try:
-                            if int(res_fn()) > 0:
-                                return self.load_device
-                        except Exception:  # noqa: BLE001
-                            pass
-                return super().current_loaded_device()
-
             def model_size(self):
                 base = int(super().model_size())
                 eng = self._engine()
@@ -113,13 +95,7 @@ def _get_fast_comfy_vae_classes():
                 if resident or cap:
                     return max(1, base + max(resident, cap))
                 cold_fn = getattr(eng, "cold_vram_need_bytes", None)
-                if callable(cold_fn):
-                    try:
-                        cold = cold_fn(allow_network_estimate=False)
-                    except TypeError:
-                        cold = cold_fn()
-                else:
-                    cold = None
+                cold = cold_fn() if callable(cold_fn) else None
                 cold_bytes = int(getattr(cold, "bytes", 0) or 0) if cold is not None else 0
                 if cold is not None and getattr(cold, "bytes", None) is not None and cold_bytes > 0:
                     total_vram = None
@@ -196,14 +172,10 @@ def _get_fast_comfy_vae_classes():
                 else:
                     want = max(0, min(int(memory_to_free), u64_max))
                 eng = self._engine()
-                hard_release = _is_hard_release_all_active()
-                if (hard_release or want > 0) and eng is not None and callable(getattr(eng, "unload_vram", None)):
-                    # Reloadable VAE contract: 0ULL -> FullEvict (keep HostWeightBackupSlab),
-                    # QF_UINT64_MAX -> ReleaseAll (free HostWeightBackupSlab to 0 B).
-                    unload_req = u64_max if hard_release else (0 if want == u64_max else want)
+                if want > 0 and eng is not None and callable(getattr(eng, "unload_vram", None)):
                     try:
                         freed_native, retired = qfe.offload_handle_vram_with_oom_fallback(
-                            eng, unload_req, allow_retire=True, raise_non_oom=True,
+                            eng, want, allow_retire=True, raise_non_oom=True,
                         )
                         if freed_native > 0 or retired:
                             qfe.note_free_memory_native_freed(max(1, freed_native))
@@ -261,9 +233,8 @@ def _get_fast_comfy_vae_classes():
                                     retired = False
                         if not retired and eng is not None and callable(getattr(eng, "unload_vram", None)):
                             try:
-                                unload_req = qfe.QF_UINT64_MAX if _is_hard_release_all_active() else 0
                                 freed_native, retired = qfe.offload_handle_vram_with_oom_fallback(
-                                    eng, unload_req, allow_retire=True, raise_non_oom=True,
+                                    eng, qfe.QF_UINT64_MAX, allow_retire=True, raise_non_oom=True,
                                 )
                             except Exception as exc:  # noqa: BLE001
                                 if _log_ref is not None:
@@ -390,16 +361,7 @@ def _get_fast_comfy_vae_classes():
                         )
                     weights, budget = _vae_weights_and_budget()
                     return _fvc._fast_vae_stage_vram_bytes(
-                        weights,
-                        act_work,
-                        floor,
-                        getattr(self, "device", device),
-                        vram_budget_bytes=budget,
-                        is_video_decode=(
-                            spec.family != "ltx25_audio"
-                            and int(r_t or 1) > 1
-                            and _fvc._is_multiframe_latent_shape(shape)
-                        ),
+                        weights, act_work, floor, getattr(self, "device", device), vram_budget_bytes=budget
                     )
 
                 def _memory_used_encode(shape=None, dt=None):
@@ -464,46 +426,12 @@ def _get_fast_comfy_vae_classes():
                         fb = self.first_stage_model._fallback_vae
                 return fb
 
-            def _reclaim_stage_vram(self, needed_bytes, *, target_device=None, allow_surgical_partial=True):
+            def _reclaim_stage_vram(self, needed_bytes, *, target_device=None):
                 keep_objs = (self.patcher, self.first_stage_model, getattr(self.first_stage_model, "_qf", None))
                 qfe.reclaim_comfy_vram_for_stage(
                     needed_bytes,
                     self.device if target_device is None else target_device,
                     keep_patchers=keep_objs,
-                    allow_surgical_partial=allow_surgical_partial,
-                )
-
-            def _is_heavy_video_decode(self, shape):
-                fsm = self.first_stage_model
-                fn = getattr(fsm, "_is_video_decode_op", None)
-                if callable(fn):
-                    return bool(fn(shape, is_encode=False))
-                return bool(
-                    getattr(fsm, "family", None) != "ltx25_audio"
-                    and int(getattr(fsm, "temporal_downscale_ratio", 1) or 1) > 1
-                    and _fvc._is_multiframe_latent_shape(shape)
-                )
-
-            def _prepare_native_stage(
-                self,
-                needed_bytes,
-                rank_dev,
-                *,
-                ensure_ready_fn,
-                parallel_rank_pin=None,
-                is_heavy_stage=False,
-            ):
-                keep_extra = (self.first_stage_model, getattr(self.first_stage_model, "_qf", None))
-                return qfe.prepare_native_stage_vram(
-                    self.patcher,
-                    needed_bytes,
-                    rank_dev,
-                    ensure_ready_fn=ensure_ready_fn,
-                    keep_patchers=keep_extra,
-                    force_full_load=self.disable_offload,
-                    register_on_gpu=(parallel_rank_pin is None),
-                    is_heavy_stage=is_heavy_stage,
-                    cmm=mm,
                 )
 
             def _sync_audio_output_sample_rate(self):
@@ -535,15 +463,14 @@ def _get_fast_comfy_vae_classes():
                 if self.first_stage_model.family == "ltx25_audio":
                     memory_used = self.memory_used_decode(samples_in.shape, self.vae_dtype)
                     rank_dev = self._rank_stage_device(parallel_rank_pin)
-                    stage_res = self._prepare_native_stage(
-                        memory_used,
-                        rank_dev,
-                        ensure_ready_fn=self._ensure_native_ready,
-                        parallel_rank_pin=parallel_rank_pin,
-                        is_heavy_stage=False,
-                    )
-                    if not stage_res.ready:
+                    self._reclaim_stage_vram(memory_used, target_device=rank_dev)
+                    if not self._ensure_native_ready():
                         return self._fallback_stock().decode(samples_in, vae_options=vae_options or {})
+                    if parallel_rank_pin is None:
+                        mm.load_models_gpu(
+                            [self.patcher], memory_required=memory_used, force_full_load=self.disable_offload
+                        )
+                        self._reclaim_stage_vram(memory_used, target_device=rank_dev)
                     out = self.first_stage_model._decode_audio_native_impl(
                         samples_in, output_device=self.output_device, parallel_rank_pin=parallel_rank_pin
                     )
@@ -554,19 +481,16 @@ def _get_fast_comfy_vae_classes():
                     samples_in = samples_in[:, :, 0]
                 memory_used = self.memory_used_decode(samples_in.shape, self.vae_dtype)
                 rank_dev = self._rank_stage_device(parallel_rank_pin)
-                is_heavy = self._is_heavy_video_decode(samples_in.shape)
-                stage_res = self._prepare_native_stage(
-                    memory_used,
-                    rank_dev,
-                    ensure_ready_fn=self._ensure_native_ready,
-                    parallel_rank_pin=parallel_rank_pin,
-                    is_heavy_stage=is_heavy,
-                )
-                if not stage_res.ready:
+                self._reclaim_stage_vram(memory_used, target_device=rank_dev)
+                if not self._ensure_native_ready():
                     if parallel_rank_pin is not None:
                         with self.first_stage_model._backend_lock:
                             return self._fallback_stock().decode(samples_in, vae_options=vae_options or {})
                     return self._fallback_stock().decode(samples_in, vae_options=vae_options or {})
+
+                if parallel_rank_pin is None:
+                    mm.load_models_gpu([self.patcher], memory_required=memory_used, force_full_load=self.disable_offload)
+                    self._reclaim_stage_vram(memory_used, target_device=rank_dev)
                 decode_ts = self._extract_decode_timestep(vae_options)
                 try:
                     return self.first_stage_model.decode_bthwc(
@@ -612,14 +536,8 @@ def _get_fast_comfy_vae_classes():
                 if self.first_stage_model.family == "ltx25_audio":
                     memory_used = self.memory_used_decode(samples.shape, self.vae_dtype)
                     rank_dev = self._rank_stage_device(parallel_rank_pin)
-                    stage_res = self._prepare_native_stage(
-                        memory_used,
-                        rank_dev,
-                        ensure_ready_fn=self._ensure_native_ready,
-                        parallel_rank_pin=parallel_rank_pin,
-                        is_heavy_stage=False,
-                    )
-                    if not stage_res.ready:
+                    self._reclaim_stage_vram(memory_used, target_device=rank_dev)
+                    if not self._ensure_native_ready():
                         return self._fallback_stock().decode_tiled(
                             samples,
                             tile_x=tile_x,
@@ -628,6 +546,11 @@ def _get_fast_comfy_vae_classes():
                             tile_t=tile_t,
                             overlap_t=overlap_t,
                         )
+                    if parallel_rank_pin is None:
+                        mm.load_models_gpu(
+                            [self.patcher], memory_required=memory_used, force_full_load=self.disable_offload
+                        )
+                        self._reclaim_stage_vram(memory_used, target_device=rank_dev)
                     out = self.first_stage_model._decode_audio_native_impl(
                         samples, output_device=self.output_device, parallel_rank_pin=parallel_rank_pin
                     )
@@ -645,15 +568,8 @@ def _get_fast_comfy_vae_classes():
                     est_shape = self._tile_bounded_shape(samples.shape, tile_x, tile_y, tile_t)
                 memory_used = self.memory_used_decode(est_shape, self.vae_dtype)
                 rank_dev = self._rank_stage_device(parallel_rank_pin)
-                is_heavy = self._is_heavy_video_decode(est_shape)
-                stage_res = self._prepare_native_stage(
-                    memory_used,
-                    rank_dev,
-                    ensure_ready_fn=self._ensure_native_ready,
-                    parallel_rank_pin=parallel_rank_pin,
-                    is_heavy_stage=is_heavy,
-                )
-                if not stage_res.ready:
+                self._reclaim_stage_vram(memory_used, target_device=rank_dev)
+                if not self._ensure_native_ready():
                     return self._fallback_stock().decode_tiled(
                         samples,
                         tile_x=tile_x,
@@ -662,6 +578,9 @@ def _get_fast_comfy_vae_classes():
                         tile_t=tile_t,
                         overlap_t=overlap_t,
                     )
+                if parallel_rank_pin is None:
+                    mm.load_models_gpu([self.patcher], memory_required=memory_used, force_full_load=self.disable_offload)
+                    self._reclaim_stage_vram(memory_used, target_device=rank_dev)
 
                 r_t = max(1, int(self.first_stage_model.temporal_downscale_ratio))
                 t_lat = int(samples.shape[2]) if samples.ndim == 5 else 1
@@ -768,28 +687,21 @@ def _get_fast_comfy_vae_classes():
                 if self.first_stage_model.family == "ltx25_audio":
                     pcm_bcl = pixel_samples.movedim(-1, 1) if pixel_samples.ndim == 3 else pixel_samples
                     memory_used = self.memory_used_encode(pcm_bcl.shape, self.vae_dtype)
-
-                    def _ensure_audio_enc_ready():
-                        if not self._ensure_native_ready():
-                            return False
-                        if not qfe.has_native_audio_ex_api(self.first_stage_model._qf.lib):
-                            if self.first_stage_model._require_native:
-                                raise RuntimeError(
-                                    "QuantFuncFastVAE: backend='native' requested for audio encode, "
-                                    "but loaded engine library lacks qf_audio_vae_encode_ex C-API"
-                                )
-                            return False
-                        return True
-
-                    stage_res = self._prepare_native_stage(
-                        memory_used,
-                        rank_dev,
-                        ensure_ready_fn=_ensure_audio_enc_ready,
-                        parallel_rank_pin=parallel_rank_pin,
-                        is_heavy_stage=False,
-                    )
-                    if not stage_res.ready:
+                    self._reclaim_stage_vram(memory_used, target_device=rank_dev)
+                    if not self._ensure_native_ready():
                         return self._fallback_stock().encode(pixel_samples)
+                    if not qfe.has_native_audio_ex_api(self.first_stage_model._qf.lib):
+                        if self.first_stage_model._require_native:
+                            raise RuntimeError(
+                                "QuantFuncFastVAE: backend='native' requested for audio encode, "
+                                "but loaded engine library lacks qf_audio_vae_encode_ex C-API"
+                            )
+                        return self._fallback_stock().encode(pixel_samples)
+                    if parallel_rank_pin is None:
+                        mm.load_models_gpu(
+                            [self.patcher], memory_required=memory_used, force_full_load=self.disable_offload
+                        )
+                        self._reclaim_stage_vram(memory_used, target_device=rank_dev)
                     return self.first_stage_model._encode_audio_native_impl(
                         pcm_bcl,
                         sample_rate=getattr(self, "audio_sample_rate", _fvc._ltx25_defaults().audio_sr_in),
@@ -799,31 +711,22 @@ def _get_fast_comfy_vae_classes():
 
                 px = self._prepare_encode_pixels_bthwc(pixel_samples)
                 memory_used = self.memory_used_encode(px.shape, self.vae_dtype)
-
-                def _ensure_vae_enc_ready():
-                    if not self._ensure_native_ready():
-                        return False
-                    if not _fvc.has_native_vae_encode_api(self.first_stage_model._qf.lib):
-                        if self.first_stage_model._require_native:
-                            raise RuntimeError(
-                                "QuantFuncFastVAE: backend='native' requested for encode, "
-                                "but loaded engine library lacks qf_vae_encode* C-API symbols"
-                            )
-                        return False
-                    return True
-
-                stage_res = self._prepare_native_stage(
-                    memory_used,
-                    rank_dev,
-                    ensure_ready_fn=_ensure_vae_enc_ready,
-                    parallel_rank_pin=parallel_rank_pin,
-                    is_heavy_stage=False,
-                )
-                if not stage_res.ready:
+                self._reclaim_stage_vram(memory_used, target_device=rank_dev)
+                if not self._ensure_native_ready():
                     if parallel_rank_pin is not None:
                         with self.first_stage_model._backend_lock:
                             return self._fallback_stock().encode(pixel_samples)
                     return self._fallback_stock().encode(pixel_samples)
+                if not _fvc.has_native_vae_encode_api(self.first_stage_model._qf.lib):
+                    if self.first_stage_model._require_native:
+                        raise RuntimeError(
+                            "QuantFuncFastVAE: backend='native' requested for encode, "
+                            "but loaded engine library lacks qf_vae_encode* C-API symbols"
+                        )
+                    return self._fallback_stock().encode(pixel_samples)
+                if parallel_rank_pin is None:
+                    mm.load_models_gpu([self.patcher], memory_required=memory_used, force_full_load=self.disable_offload)
+                    self._reclaim_stage_vram(memory_used, target_device=rank_dev)
                 try:
                     out = self.first_stage_model.encode_bthwc(
                         px,
@@ -870,27 +773,8 @@ def _get_fast_comfy_vae_classes():
                 if self.first_stage_model.family == "ltx25_audio":
                     pcm_bcl = pixel_samples.movedim(-1, 1) if pixel_samples.ndim == 3 else pixel_samples
                     memory_used = self.memory_used_encode(pcm_bcl.shape, self.vae_dtype)
-
-                    def _ensure_audio_enc_tiled_ready():
-                        if not self._ensure_native_ready():
-                            return False
-                        if not qfe.has_native_audio_ex_api(self.first_stage_model._qf.lib):
-                            if self.first_stage_model._require_native:
-                                raise RuntimeError(
-                                    "QuantFuncFastVAE: backend='native' requested for audio encode_tiled, "
-                                    "but loaded engine library lacks qf_audio_vae_encode_ex C-API"
-                                )
-                            return False
-                        return True
-
-                    stage_res = self._prepare_native_stage(
-                        memory_used,
-                        rank_dev,
-                        ensure_ready_fn=_ensure_audio_enc_tiled_ready,
-                        parallel_rank_pin=parallel_rank_pin,
-                        is_heavy_stage=False,
-                    )
-                    if not stage_res.ready:
+                    self._reclaim_stage_vram(memory_used, target_device=rank_dev)
+                    if not self._ensure_native_ready():
                         return self._fallback_stock().encode_tiled(
                             pixel_samples,
                             tile_x=tile_x,
@@ -899,6 +783,25 @@ def _get_fast_comfy_vae_classes():
                             tile_t=tile_t,
                             overlap_t=overlap_t,
                         )
+                    if not qfe.has_native_audio_ex_api(self.first_stage_model._qf.lib):
+                        if self.first_stage_model._require_native:
+                            raise RuntimeError(
+                                "QuantFuncFastVAE: backend='native' requested for audio encode_tiled, "
+                                "but loaded engine library lacks qf_audio_vae_encode_ex C-API"
+                            )
+                        return self._fallback_stock().encode_tiled(
+                            pixel_samples,
+                            tile_x=tile_x,
+                            tile_y=tile_y,
+                            overlap=overlap,
+                            tile_t=tile_t,
+                            overlap_t=overlap_t,
+                        )
+                    if parallel_rank_pin is None:
+                        mm.load_models_gpu(
+                            [self.patcher], memory_required=memory_used, force_full_load=self.disable_offload
+                        )
+                        self._reclaim_stage_vram(memory_used, target_device=rank_dev)
                     return self.first_stage_model._encode_audio_native_impl(
                         pcm_bcl,
                         sample_rate=getattr(self, "audio_sample_rate", _fvc._ltx25_defaults().audio_sr_in),
@@ -908,27 +811,8 @@ def _get_fast_comfy_vae_classes():
 
                 px = self._prepare_encode_pixels_bthwc(pixel_samples)
                 memory_used = self.memory_used_encode(px.shape, self.vae_dtype)
-
-                def _ensure_vae_enc_tiled_ready():
-                    if not self._ensure_native_ready():
-                        return False
-                    if not _fvc.has_native_vae_encode_api(self.first_stage_model._qf.lib):
-                        if self.first_stage_model._require_native:
-                            raise RuntimeError(
-                                "QuantFuncFastVAE: backend='native' requested for encode_tiled, "
-                                "but loaded engine library lacks qf_vae_encode* C-API symbols"
-                            )
-                        return False
-                    return True
-
-                stage_res = self._prepare_native_stage(
-                    memory_used,
-                    rank_dev,
-                    ensure_ready_fn=_ensure_vae_enc_tiled_ready,
-                    parallel_rank_pin=parallel_rank_pin,
-                    is_heavy_stage=False,
-                )
-                if not stage_res.ready:
+                self._reclaim_stage_vram(memory_used, target_device=rank_dev)
+                if not self._ensure_native_ready():
                     return self._fallback_stock().encode_tiled(
                         pixel_samples,
                         tile_x=tile_x,
@@ -937,6 +821,23 @@ def _get_fast_comfy_vae_classes():
                         tile_t=tile_t,
                         overlap_t=overlap_t,
                     )
+                if not _fvc.has_native_vae_encode_api(self.first_stage_model._qf.lib):
+                    if self.first_stage_model._require_native:
+                        raise RuntimeError(
+                            "QuantFuncFastVAE: backend='native' requested for encode_tiled, "
+                            "but loaded engine library lacks qf_vae_encode* C-API symbols"
+                        )
+                    return self._fallback_stock().encode_tiled(
+                        pixel_samples,
+                        tile_x=tile_x,
+                        tile_y=tile_y,
+                        overlap=overlap,
+                        tile_t=tile_t,
+                        overlap_t=overlap_t,
+                    )
+                if parallel_rank_pin is None:
+                    mm.load_models_gpu([self.patcher], memory_required=memory_used, force_full_load=self.disable_offload)
+                    self._reclaim_stage_vram(memory_used, target_device=rank_dev)
                 r_s = self.first_stage_model.spatial_downscale_ratio
                 th, tw, ov = _qf_tile_alg.align_encode_spatial_tiles(tile_x, tile_y, overlap, r_s)
                 if px.ndim == 5:
@@ -1226,7 +1127,6 @@ def load_fast_comfy_vae(
             vram_budget_mb=vram_budget_mb,
             lazy=lazy,
             parallel_config=parallel_config,
-            pre_detected_spec=getattr(spec, "h3_spec", None),
         )
 
     if spec.family in ("ltx25_video_na", "ltx25_video_conv", "ltx25_audio") and norm_sparse != "auto":

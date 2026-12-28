@@ -2,20 +2,16 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextvars import ContextVar
 from ..capi import abi_helpers as _cabi
 import json
 import math
 import os
-import threading
 from types import SimpleNamespace
 from typing import Any, NamedTuple
-import weakref
 
 from .. import _facade as _qf_fac_vsr
 _qf_capi = _qf_fac_vsr.import_root_module("qf_capi", __name__)
 from ..runtime_policy import _engine_facade as _qfe
-from ..runtime_policy import cache_registry as _qf_cache_reg
 from ..introspection import safetensors_header as _qfh
 _qmg = _qf_fac_vsr.import_root_module("qf_multigpu", __name__)
 try:
@@ -73,369 +69,13 @@ def validate_family_checkpoint_header(
     return shapes
 
 
-_LIVE_LAZY_VSR_HANDLES_LOCK = threading.RLock()
-_LIVE_LAZY_VSR_XFM_HANDLES: weakref.WeakSet[Any] = weakref.WeakSet()
-_LIVE_LAZY_VSR_VAE_HANDLES: weakref.WeakSet[Any] = weakref.WeakSet()
-
-
-def _live_lazy_vsr_xfm_handles() -> list[Any]:
-    with _LIVE_LAZY_VSR_HANDLES_LOCK:
-        return list(_LIVE_LAZY_VSR_XFM_HANDLES)
-
-
-def _live_lazy_vsr_vae_handles() -> list[Any]:
-    with _LIVE_LAZY_VSR_HANDLES_LOCK:
-        return list(_LIVE_LAZY_VSR_VAE_HANDLES)
-
-
-_qf_cache_reg.CACHE_REGISTRY.register_lazy_wrapper_provider(
-    "qf_vsr.lazy_xfm_handles",
-    _live_lazy_vsr_xfm_handles,
-    kind="xfm",
-)
-_qf_cache_reg.CACHE_REGISTRY.register_lazy_wrapper_provider(
-    "qf_vsr.lazy_vae_handles",
-    _live_lazy_vsr_vae_handles,
-    kind="vae",
-)
-
-
-class _QFLazyVsrHandle:
-    """Lazy-reopen native handle proxy for VSR/PSSR/Kandinsky-SR pipes.
-
-    Supports zero-D2H retirement on ``POST /free`` and ``QuantFuncUnloadVRAM(release_all)``
-    while transparently recreating the underlying native handle on subsequent runs.
-    """
-
-    _kind: str = "generic"
-    _ptr_attr: str = ""
-    _live_registry: weakref.WeakSet[Any] | None = None
-
-    def __init__(
-        self,
-        real: Any,
-        *,
-        factory: Callable[[], Any],
-        lib: Any = None,
-        device_id: int = 0,
-        host_weight_bytes: int = 0,
-        vram_budget_bytes: int = 0,
-        arch: str | None = None,
-    ) -> None:
-        self._lock = threading.RLock()
-        self._real: Any = real
-        self._factory: Callable[[], Any] = factory
-        self._lib: Any = lib
-        self._device_id: int = int(device_id or 0)
-        self._host_weight_bytes: int = max(0, int(host_weight_bytes or 0))
-        self._vram_budget_bytes: int = max(0, int(vram_budget_bytes or 0))
-        self._capacity_bytes: int = max(0, int(getattr(real, "capacity_bytes", 0) or 0))
-        self._arch: str | None = arch or getattr(real, "arch", None)
-        reg = self._live_registry
-        if reg is not None:
-            with _LIVE_LAZY_VSR_HANDLES_LOCK:
-                reg.add(self)
-
-    @property
-    def materialized(self) -> bool:
-        real = self._real
-        return real is not None and getattr(real, self._ptr_attr, None) is not None
-
-    @property
-    def lib(self) -> Any:
-        real = self._real
-        if real is not None and getattr(real, "lib", None) is not None:
-            return real.lib
-        return self._lib
-
-    @property
-    def arch(self) -> str | None:
-        real = self._real
-        if real is not None and getattr(real, "arch", None) is not None:
-            return real.arch
-        return self._arch
-
-    @property
-    def device_id(self) -> int:
-        real = self._real
-        if real is not None:
-            return int(getattr(real, "device_id", self._device_id))
-        return self._device_id
-
-    @device_id.setter
-    def device_id(self, value: int) -> None:
-        self._device_id = int(value or 0)
-        real = self._real
-        if real is not None:
-            real.device_id = self._device_id
-
-    @property
-    def capacity_bytes(self) -> int:
-        real = self._real
-        if real is not None:
-            val = getattr(real, "capacity_bytes", None)
-            if val is not None:
-                return int(val)
-        return self._capacity_bytes
-
-    @capacity_bytes.setter
-    def capacity_bytes(self, value: int) -> None:
-        self._capacity_bytes = max(0, int(value or 0))
-        real = self._real
-        if real is not None:
-            real.capacity_bytes = self._capacity_bytes
-
-    @property
-    def host_weight_bytes(self) -> int:
-        real = self._real
-        if real is not None:
-            val = getattr(real, "host_weight_bytes", None)
-            if val is not None:
-                return int(val)
-        return self._host_weight_bytes
-
-    @host_weight_bytes.setter
-    def host_weight_bytes(self, value: int) -> None:
-        self._host_weight_bytes = max(0, int(value or 0))
-        real = self._real
-        if real is not None:
-            real.host_weight_bytes = self._host_weight_bytes
-
-    @property
-    def vram_budget_bytes(self) -> int:
-        real = self._real
-        if real is not None:
-            val = getattr(real, "vram_budget_bytes", None)
-            if val is not None:
-                return int(val)
-        return self._vram_budget_bytes
-
-    @vram_budget_bytes.setter
-    def vram_budget_bytes(self, value: int) -> None:
-        self._vram_budget_bytes = max(0, int(value or 0))
-        real = self._real
-        if real is not None:
-            real.vram_budget_bytes = self._vram_budget_bytes
-
-    def ensure(self) -> Any:
-        real = self._real
-        if real is not None and getattr(real, self._ptr_attr, None) is not None:
-            return real
-        with self._lock:
-            real = self._real
-            if real is not None and getattr(real, self._ptr_attr, None) is not None:
-                return real
-            in_unload_fn = getattr(_qfe, "in_unload_all_models", None)
-            if callable(in_unload_fn) and in_unload_fn():
-                raise RuntimeError(
-                    "QuantFunc VSR: deferred handle reopen aborted while VRAM unload is active"
-                )
-            new_real = self._factory()
-            if new_real is None or getattr(new_real, self._ptr_attr, None) is None:
-                raise RuntimeError(f"QuantFunc VSR: lazy {self._kind} factory returned an empty handle")
-            if getattr(new_real, "device_id", None) is None:
-                new_real.device_id = self._device_id
-            else:
-                self._device_id = int(new_real.device_id)
-            if self._host_weight_bytes > 0 and not getattr(new_real, "host_weight_bytes", 0):
-                new_real.host_weight_bytes = self._host_weight_bytes
-            if self._vram_budget_bytes > 0 and not getattr(new_real, "vram_budget_bytes", 0):
-                new_real.vram_budget_bytes = self._vram_budget_bytes
-            cap = getattr(new_real, "capacity_bytes", None)
-            if cap is not None:
-                self._capacity_bytes = max(0, int(cap or 0))
-            if getattr(new_real, "arch", None) is not None:
-                self._arch = new_real.arch
-            self._real = new_real
-            return new_real
-
-    def resident_vram_bytes(self, non_blocking: bool = False) -> int:
-        real = self._real
-        if real is None or getattr(real, self._ptr_attr, None) is None:
-            return 0
-        return _qfe.safe_resident_vram_bytes(real, non_blocking=non_blocking)
-
-    def unload_vram(self, bytes_requested: int = _qfe.QF_UINT64_MAX) -> int:
-        real = self._real
-        if real is None or getattr(real, self._ptr_attr, None) is None:
-            return 0
-        return int(real.unload_vram(bytes_requested) or 0)
-
-    def retire_for_full_unload(self, *, non_blocking: bool = False) -> bool:
-        """Destroy the underlying native handle with zero D2H while retaining the reopen factory."""
-        if not self._lock.acquire(blocking=not non_blocking):
-            return False
-        real = None
-        try:
-            real = self._real
-            if real is None:
-                return False
-            if getattr(real, self._ptr_attr, None) is None:
-                self._real = None
-                return False
-            if self._kind == "xfm" and getattr(real, "current_session", None) is not None:
-                return False
-            if (
-                int(getattr(real, "_active_native_calls", 0) or 0) > 0
-                or bool(getattr(real, "_destroying", False))
-                or bool(getattr(real, "_session_ending", False))
-            ):
-                return False
-            if self._kind == "xfm":
-                ref_fn = getattr(real, "reference_audio_pending", None)
-                if callable(ref_fn) and ref_fn():
-                    return False
-            self._real = None
-        finally:
-            self._lock.release()
-
-        retired = False
-        try:
-            retire_oom_fn = getattr(real, "_retire_on_oom", None)
-            if callable(retire_oom_fn):
-                retired = bool(retire_oom_fn())
-            else:
-                dlock = getattr(real, "_destroy_lock", None)
-                dlock_acquired = False
-                if non_blocking and dlock is not None and callable(getattr(dlock, "acquire", None)):
-                    dlock_acquired = bool(dlock.acquire(blocking=False))
-                    if not dlock_acquired:
-                        retired = False
-                        return False
-                try:
-                    if (
-                        getattr(real, "_destroying", False)
-                        or int(getattr(real, "_active_native_calls", 0) or 0) > 0
-                        or (self._kind == "xfm" and getattr(real, "current_session", None) is not None)
-                    ):
-                        retired = False
-                    else:
-                        destroy_fn = getattr(real, "destroy", None)
-                        if callable(destroy_fn):
-                            destroy_fn()
-                            retired = getattr(real, self._ptr_attr, None) is None
-                finally:
-                    if dlock_acquired and dlock is not None:
-                        dlock.release()
-        except Exception:  # noqa: BLE001
-            retired = getattr(real, self._ptr_attr, None) is None
-        finally:
-            if not retired:
-                with self._lock:
-                    if self._real is None and getattr(real, self._ptr_attr, None) is not None:
-                        self._real = real
-        return retired
-
-    def destroy(self) -> None:
-        self.retire_for_full_unload(non_blocking=False)
-
-
-class QFLazyVsrXfmHandle(_QFLazyVsrHandle):
-    """Lazy-reopen transformer handle proxy for VSR/PSSR/Kandinsky-SR pipelines."""
-
-    _kind = "xfm"
-    _ptr_attr = "xfm"
-    _live_registry = _LIVE_LAZY_VSR_XFM_HANDLES
-
-    @property
-    def xfm(self) -> Any:
-        real = self._real
-        return None if real is None else getattr(real, "xfm", None)
-
-    @xfm.setter
-    def xfm(self, value: Any) -> None:
-        real = self._real
-        if real is not None:
-            real.xfm = value
-        if value is None:
-            self._real = None
-
-    @property
-    def current_session(self) -> Any:
-        real = self._real
-        return None if real is None else getattr(real, "current_session", None)
-
-    @current_session.setter
-    def current_session(self, value: Any) -> None:
-        self.ensure().current_session = value
-
-    def end_session_if_open(self) -> tuple[bool, bool]:
-        real = self._real
-        if real is None:
-            return (False, True)
-        fn = getattr(real, "end_session_if_open", None)
-        return fn() if callable(fn) else (False, True)
-
-    def reference_audio_pending(self) -> bool:
-        real = self._real
-        if real is None:
-            return False
-        fn = getattr(real, "reference_audio_pending", None)
-        return bool(fn()) if callable(fn) else False
-
-
-class QFLazyVsrVaeHandle(_QFLazyVsrHandle):
-    """Lazy-reopen VAE handle proxy for VSR/PSSR/Kandinsky-SR pipelines."""
-
-    _kind = "vae"
-    _ptr_attr = "vae"
-    _live_registry = _LIVE_LAZY_VSR_VAE_HANDLES
-
-    @property
-    def vae(self) -> Any:
-        real = self._real
-        return None if real is None else getattr(real, "vae", None)
-
-    @vae.setter
-    def vae(self, value: Any) -> None:
-        real = self._real
-        if real is not None:
-            real.vae = value
-        if value is None:
-            self._real = None
-
-    def new_encode_params(self) -> Any:
-        return self.ensure().new_encode_params()
-
-    def new_decode_params(self) -> Any:
-        return self.ensure().new_decode_params()
-
-    def query_encode_output_shape(self, params: Any) -> Any:
-        return self.ensure().query_encode_output_shape(params)
-
-    def query_output_shape(self, params: Any) -> Any:
-        return self.ensure().query_output_shape(params)
-
-    def encode(self, params: Any) -> Any:
-        return self.ensure().encode(params)
-
-    def decode(self, params: Any) -> Any:
-        return self.ensure().decode(params)
-
-
-def ensure_vsr_handle(ctx: Any) -> Any:
-    """Return a materialized native handle for lazy VSR wrappers, or ``ctx`` unchanged."""
-    if ctx is None:
-        return None
-    ensure_fn = getattr(ctx, "ensure", None)
-    if callable(ensure_fn):
-        return ensure_fn()
-    return ctx
-
-
-def try_resolve_native_lib(lib: Any = None, *, device_id: int | None = None) -> Any | None:
+def try_resolve_native_lib(lib: Any = None) -> Any | None:
     """Return supplied ctypes library or try loading native runtime via qf_engine without failing on missing DLL."""
     if lib is not None:
         _vabi.bind_vsr_capi(lib)
         return lib
     try:
-        if device_id is not None:
-            try:
-                loaded = _qfe.load_lib(device_id=int(device_id))
-            except TypeError:
-                loaded = _qfe.load_lib()
-        else:
-            loaded = _qfe.load_lib()
+        loaded = _qfe.load_lib()
         _vabi.bind_vsr_capi(loaded)
         return loaded
     except Exception:  # noqa: BLE001
@@ -568,20 +208,14 @@ def create_vsr_pipe_bundle(
     if isinstance(vae_parallel, dict) and vae_parallel.get("devices"):
         vae_dev = int(vae_parallel["devices"][0])
 
-    try:
-        resolved_lib = try_resolve_native_lib(lib, device_id=int(primary_dev))
-    except TypeError:
-        resolved_lib = try_resolve_native_lib(lib)
+    resolved_lib = try_resolve_native_lib(lib)
     if runner is None and resolved_lib is None:
         raise RuntimeError(
             "QuantFunc PC Engine (>= 0.0.28) with ABI v17 VSR exports is required to load VSR models; "
             "run 'python update.py --engine-only' to install or update the engine."
         )
     if resolved_lib is not None:
-        if family in _vabi.VALID_KANDINSKY_SR_ARCHES:
-            _vabi.assert_kandinsky_sr_engine_version(resolved_lib)
-        else:
-            _vabi.assert_vsr_engine_version(resolved_lib)
+        _vabi.assert_vsr_engine_version(resolved_lib)
 
     node_metadata: dict[str, Any] = {
         "family": family,
@@ -629,10 +263,21 @@ def create_vsr_pipe_bundle(
     }
 
     if runner is None and resolved_lib is not None:
-        try:
-            dit_sz = int(os.path.getsize(dit_path)) if dit_path else 0
-        except OSError:
-            dit_sz = 0
+        holder = bundle.get("_api_key_holder")
+        explicit_key = holder.get() if isinstance(holder, _vabi.SecretTokenHolder) and holder.is_present else None
+        _qfe._sync_native_auth_config(  # noqa: SLF001
+            resolved_lib,
+            api_key_override=explicit_key,
+            device_id=int(primary_dev),
+        )
+        auth_cfg = build_create_config_with_auth(bundle)
+        xfm_ctx = _qfe.QFEngineHandle.create(
+            resolved_lib,
+            weights_path=dit_path,
+            device_id=int(primary_dev),
+            config_json=auth_cfg,
+        )
+        xfm_ctx.device_id = int(primary_dev)
         vae_cfg: dict[str, Any] = {
             "offload_mode": offload,
             "vram_budget_mb": budget_mb,
@@ -657,76 +302,19 @@ def create_vsr_pipe_bundle(
                 vae_cfg["latents_mean"] = [float(x) for x in l_mean]
                 vae_cfg["latents_std"] = [float(x) for x in l_std]
         vae_cfg = validate_vae_create_config(vae_cfg)
-
-        create_cfg_snapshot = dict(bundle.get("create_config") or {})
-        api_key_holder = bundle.get("_api_key_holder")
-
-        def _make_xfm_handle() -> Any:
-            explicit_key = (
-                api_key_holder.get()
-                if isinstance(api_key_holder, _vabi.SecretTokenHolder) and api_key_holder.is_present
-                else None
-            )
-            _qfe._sync_native_auth_config(  # noqa: SLF001
-                resolved_lib,
-                api_key_override=explicit_key,
-                device_id=int(primary_dev),
-            )
-            auth_cfg = dict(_qfe.validate_create_config(create_cfg_snapshot) or {})
-            if explicit_key:
-                auth_cfg["api_key"] = explicit_key
-            yield_fn = getattr(_qfe, "surgical_yield_native_vram", None)
-            if callable(yield_fn):
-                yield_fn(max(dit_sz + (1 << 30), 2 << 30), int(primary_dev), target_patchers=None, keep_patchers=())
-            ctx = _qfe.QFEngineHandle.create(
-                resolved_lib,
-                weights_path=dit_path,
-                device_id=int(primary_dev),
-                config_json=auth_cfg,
-                capacity_bytes=dit_sz,
-            )
-            ctx.device_id = int(primary_dev)
-            ctx.host_weight_bytes = dit_sz
-            ctx.vram_budget_bytes = max(0, int(budget_mb)) << 20
-            return ctx
-
-        def _make_vae_handle() -> Any:
-            explicit_key = (
-                api_key_holder.get()
-                if isinstance(api_key_holder, _vabi.SecretTokenHolder) and api_key_holder.is_present
-                else None
-            )
-            return _create_vsr_vae_handle(
+        try:
+            vae_ctx = _create_vsr_vae_handle(
                 resolved_lib,
                 vae_path=vae_path,
                 device_id=int(vae_dev),
                 vae_cfg=vae_cfg,
                 api_key_override=explicit_key,
             )
-
-        xfm_real = _make_xfm_handle()
-        try:
-            vae_real = _make_vae_handle()
         except BaseException:
-            _cleanup_xfm_handle_on_error(resolved_lib, xfm_real)
+            _cleanup_xfm_handle_on_error(resolved_lib, xfm_ctx)
             raise
-        bundle["_xfm_ctx"] = QFLazyVsrXfmHandle(
-            xfm_real,
-            factory=_make_xfm_handle,
-            lib=resolved_lib,
-            device_id=int(primary_dev),
-            host_weight_bytes=dit_sz,
-            vram_budget_bytes=max(0, int(budget_mb)) << 20,
-            arch=family,
-        )
-        bundle["_vae_ctx"] = QFLazyVsrVaeHandle(
-            vae_real,
-            factory=_make_vae_handle,
-            lib=resolved_lib,
-            device_id=int(vae_dev),
-            vram_budget_bytes=max(0, int(budget_mb)) << 20,
-            arch=str(vae_cfg.get("vae_arch") or family),
-        )
+        bundle["_xfm_ctx"] = xfm_ctx
+        bundle["_vae_ctx"] = vae_ctx
 
     return bundle
 
@@ -920,7 +508,6 @@ def _encode_seedvr2_cond_17ch(
             )
         return cond_latent.to(device=step_device, dtype=act_dtype).contiguous()
 
-    vae_ctx = ensure_vsr_handle(vae_ctx)
     encode_fn = getattr(lib, "qf_vae_encode", None)
     has_full_handle_enc = callable(getattr(vae_ctx, "encode", None)) and _qfe.has_native_vae_encode_api(lib)
     if vae_ctx is None or (not has_full_handle_enc and not callable(encode_fn)):
@@ -994,16 +581,9 @@ def _encode_seedvr2_cond_17ch(
     if has_full_handle_enc:
         vae_ctx.encode(ep)
     else:
-        vae_tgt, vae_guarded = _vabi._begin_handle_native_call(
-            vae_ctx,
-            missing_msg="QuantFunc VSR native VAE encode requires a live vae_ctx",
-        )
-        try:
-            st_enc = int(encode_fn(vae_ptr, _cabi.byref(ep)))
-            if st_enc != _qf_capi.QF_OK:
-                raise RuntimeError(_vabi._format_capi_error(lib, "qf_vae_encode", st_enc))
-        finally:
-            _vabi._end_handle_native_call(vae_tgt, vae_guarded)
+        st_enc = int(encode_fn(vae_ptr, _cabi.byref(ep)))
+        if st_enc != _qf_capi.QF_OK:
+            raise RuntimeError(_vabi._format_capi_error(lib, "qf_vae_encode", st_enc))
     del lq_scaled
 
     mask_ones = torch_mod.ones(
@@ -1058,10 +638,7 @@ def _decode_vsr_latent(
     """Decode VSR latent via ``qf_vae_decode`` (SeedVR2 / wan21_causal3d) or ``qf_vae_decode_cond``."""
     if vae_ctx is None:
         raise RuntimeError(f"QuantFunc VSR arch={arch!r} requires a live vae_ctx for decode")
-    vae_ctx = ensure_vsr_handle(vae_ctx)
     vae_ptr = getattr(vae_ctx, "vae", vae_ctx)
-    if vae_ptr is None:
-        raise RuntimeError(f"QuantFunc VSR arch={arch!r} requires a live vae_ctx for decode")
     eff_dev = step_device if step_device is not None else velocity_buf.device
     stream_ptr = _vabi._cuda_stream_ptr(eff_dev, torch_mod)
     base_flags = 0
@@ -1120,16 +697,9 @@ def _decode_vsr_latent(
         if callable(getattr(vae_ctx, "decode", None)) and _qfe.has_native_vae_api(lib):
             vae_ctx.decode(dp)
         elif callable(dec_fn):
-            vae_tgt, vae_guarded = _vabi._begin_handle_native_call(
-                vae_ctx,
-                missing_msg=f"QuantFunc native VAE decode for {arch} requires a live vae_ctx",
-            )
-            try:
-                st_dec = int(dec_fn(vae_ptr, _cabi.byref(dp)))
-                if st_dec != _qf_capi.QF_OK:
-                    raise RuntimeError(_vabi._format_capi_error(lib, "qf_vae_decode", st_dec))
-            finally:
-                _vabi._end_handle_native_call(vae_tgt, vae_guarded)
+            st_dec = int(dec_fn(vae_ptr, _cabi.byref(dp)))
+            if st_dec != _qf_capi.QF_OK:
+                raise RuntimeError(_vabi._format_capi_error(lib, "qf_vae_decode", st_dec))
         else:
             raise RuntimeError(f"QuantFunc native runtime lacks qf_vae_decode for {arch} ({vae_arch}) decode")
         return
@@ -1165,76 +735,9 @@ def _decode_vsr_latent(
     if dec_cond.device.type == "cpu":
         cond_flags |= abi.vae_cond_flag_is_host
     dp.cond_flags = int(cond_flags)
-    vae_tgt, vae_guarded = _vabi._begin_handle_native_call(
-        vae_ctx,
-        missing_msg=f"QuantFunc native VAE decode_cond for {arch} requires a live vae_ctx",
-    )
-    try:
-        st_dec = int(lib.qf_vae_decode_cond(vae_ptr, _cabi.byref(dp)))
-        if st_dec != _qf_capi.QF_OK:
-            raise RuntimeError(_vabi._format_capi_error(lib, "qf_vae_decode_cond", st_dec))
-    finally:
-        _vabi._end_handle_native_call(vae_tgt, vae_guarded)
-
-
-_VSR_TILE_STEP_CTX: ContextVar[tuple[int, int] | None] = ContextVar(
-    "_vsr_tile_step_ctx", default=None
-)
-
-
-def _resolve_vsr_step_progress(
-    stream_chunk_index: int,
-    total_stream_chunks: int | None,
-    *,
-    tile_index: int | None = None,
-    total_tiles: int | None = None,
-) -> tuple[int, int]:
-    """Return bounded `(step_index, total_steps)` for multi-tile or multi-chunk VSR runs."""
-    n_chunks = 0 if total_stream_chunks is None else int(total_stream_chunks)
-    if n_chunks < 0:
-        raise ValueError(f"total_stream_chunks must be >= 0, got {total_stream_chunks!r}")
-    chunk_idx = int(stream_chunk_index)
-    if n_chunks > 1:
-        if chunk_idx < 0 or chunk_idx >= n_chunks:
-            raise ValueError(
-                f"stream_chunk_index={chunk_idx} out of bounds for total_stream_chunks={n_chunks}"
-            )
-    else:
-        n_chunks = 1
-        chunk_idx = 0
-
-    if total_tiles is not None:
-        n_tiles = int(total_tiles)
-        if n_tiles < 0:
-            raise ValueError(f"total_tiles must be >= 0, got {total_tiles!r}")
-        t_pos = 0 if tile_index is None else int(tile_index)
-        if n_tiles > 1:
-            if t_pos < 0 or t_pos >= n_tiles:
-                raise ValueError(f"tile_index={t_pos} out of bounds for total_tiles={n_tiles}")
-        else:
-            n_tiles = 1
-            t_pos = 0
-    else:
-        tile_ctx = _VSR_TILE_STEP_CTX.get()
-        if tile_ctx is not None and int(tile_ctx[1]) > 1:
-            t_pos, n_tiles = int(tile_ctx[0]), int(tile_ctx[1])
-            if t_pos < 0 or t_pos >= n_tiles:
-                raise ValueError(f"tile context index={t_pos} out of bounds for total_tiles={n_tiles}")
-        else:
-            t_pos, n_tiles = 0, 1
-
-    eff_total = n_chunks * n_tiles
-    if eff_total <= 1:
-        return 0, 1
-    return chunk_idx * n_tiles + t_pos, eff_total
-
-
-def _invoke_with_tile_step(fn: Callable[..., Any], tile_pos: int, total_tiles: int, *args: Any) -> Any:
-    tok = _VSR_TILE_STEP_CTX.set((int(tile_pos), int(total_tiles)))
-    try:
-        return fn(*args)
-    finally:
-        _VSR_TILE_STEP_CTX.reset(tok)
+    st_dec = int(lib.qf_vae_decode_cond(vae_ptr, _cabi.byref(dp)))
+    if st_dec != _qf_capi.QF_OK:
+        raise RuntimeError(_vabi._format_capi_error(lib, "qf_vae_decode_cond", st_dec))
 
 
 def execute_native_vsr_step(
@@ -1254,7 +757,6 @@ def execute_native_vsr_step(
     total_stream_chunks: int | None = None,
     is_final_stream_chunk: bool | None = None,
     tile_index: int = 0,
-    total_tiles: int | None = None,
     topk_ratio: float = 0.0,
     kv_ratio: float = 0.0,
     local_range: int = 0,
@@ -1606,14 +1108,8 @@ def execute_native_vsr_step(
         sp.base.context_dims = (_cabi.c_int32 * 3)(0, 0, 0)
     sp.base.context_dtype = compute_qf_dtype
     sp.base.sigma = float(eff_sigma)
-    eff_step_index, eff_total_steps = _resolve_vsr_step_progress(
-        stream_chunk_index,
-        total_stream_chunks,
-        tile_index=tile_index,
-        total_tiles=total_tiles,
-    )
-    sp.base.step_index = int(eff_step_index)
-    sp.base.total_steps = int(eff_total_steps)
+    sp.base.step_index = 0
+    sp.base.total_steps = 1
     sp.base.cfg_context_key = int(seed) & ((1 << 64) - 1)
     stream_ptr = _vabi._cuda_stream_ptr(step_device, torch_mod)
     if hasattr(sp.base, "producer_stream"):
@@ -1648,16 +1144,13 @@ def execute_native_vsr_step(
     sp._opts = cond_bytes
     sp.options_json = cond_bytes
 
-    xfm_ctx = ensure_vsr_handle(xfm_ctx)
     xfm_ptr = getattr(xfm_ctx, "xfm", xfm_ctx)
-    if xfm_ptr is None:
-        raise RuntimeError(f"QuantFunc VSR arch={eff_arch!r} requires a live xfm_ctx")
     default_bp_fn = getattr(lib, "qf_default_session_begin_params", None)
     bp = default_bp_fn() if callable(default_bp_fn) else _qf_capi.QFSessionBeginParams()
     bp.struct_size = _cabi.sizeof(_qf_capi.QFSessionBeginParams)
     bp.width = int(out_w)
     bp.height = int(out_h)
-    bp.num_steps = int(eff_total_steps)
+    bp.num_steps = 1
     if ctx_dev is not None:
         max_ctx_dims = (int(ctx_dev.shape[0]), int(ctx_dev.shape[1]), int(ctx_dev.shape[2]))
         bp.max_context_dims = (_cabi.c_int32 * 3)(*max_ctx_dims)
@@ -1694,44 +1187,16 @@ def execute_native_vsr_step(
         _vabi._ptr_identity(xfm_ptr),
         int(t),
         int(compute_qf_dtype),
-        int(eff_total_steps),
+        1,
         max_ctx_dims,
         sess_opt_bytes,
     )
-    will_reuse_session = (
-        scope is not None
-        and allow_hoist
-        and scope.active_sess_ptr is not None
-        and scope.active_key == reuse_key
-    )
-    if not will_reuse_session:
-        dit_ws_b = max(
-            0,
-            int(getattr(xfm_ctx, "capacity_bytes", 0) or 0),
-            int(getattr(xfm_ctx, "host_weight_bytes", 0) or 0),
-        )
-        dit_vb_b = max(0, int(getattr(xfm_ctx, "vram_budget_bytes", 0) or 0))
-        min_dit_b = int(latent_buf.numel()) * int(latent_buf.element_size()) + int(step_cond.numel()) * int(step_cond.element_size())
-        _vabi.ensure_stage_cuda_headroom(
-            lib,
-            peer_ctx=vae_ctx,
-            peer_kind="vae",
-            device=step_device,
-            min_bytes=min_dit_b,
-            torch_mod=torch_mod,
-            dit_ctx=xfm_ctx,
-            dit_ws_bytes=dit_ws_b,
-            vram_budget_mb=max(0, int(vram_budget_mb or 0)),
-            vram_budget_bytes=dit_vb_b,
-            empty_cache_fn=_vabi._cuda_empty_cache_best_effort,
-        )
     sess_ptr_val, owns_session = _vabi._acquire_or_reuse_vsr_session(
         lib,
         xfm_ptr=xfm_ptr,
         bp=bp,
         reuse_key=reuse_key,
         allow_hoist=allow_hoist,
-        xfm_ctx=xfm_ctx,
     )
     if phase != "dit" and hoist_flashvsr and is_low_vram and scope is not None:
         scope.deferred_unload_targets.append((lib, xfm_ptr))
@@ -1750,18 +1215,15 @@ def execute_native_vsr_step(
         raise
     finally:
         if owns_session:
-            try:
-                if step_ok:
-                    st_end = int(sess_end_fn(sess_ptr_val))
-                    if st_end != _qf_capi.QF_OK:
-                        raise RuntimeError(_vabi._format_capi_error(lib, "qf_xfm_session_end", st_end))
-                else:
-                    try:
-                        sess_end_fn(sess_ptr_val)
-                    except Exception:  # noqa: BLE001
-                        pass
-            finally:
-                _vabi._release_standalone_vsr_session_guard(xfm_ctx)
+            if step_ok:
+                st_end = int(sess_end_fn(sess_ptr_val))
+                if st_end != _qf_capi.QF_OK:
+                    raise RuntimeError(_vabi._format_capi_error(lib, "qf_xfm_session_end", st_end))
+            else:
+                try:
+                    sess_end_fn(sess_ptr_val)
+                except Exception:  # noqa: BLE001
+                    pass
         if not step_ok:
             try:
                 if _qfe.is_oom_exception(step_exc):
@@ -1999,18 +1461,6 @@ def run_tiled_upscale(
         low_vram_mode=low_vram,
         hoist_flashvsr_low_vram=(eff_budget_bytes == 0 or eff_budget_bytes > lim.t4_mid_vram_unload_bytes),
     ) as scope:
-        yield_fn = getattr(_qfe, "surgical_yield_native_vram", None)
-        if callable(yield_fn) and getattr(rgb.device, "type", "cpu") == "cuda" and eff_budget_bytes > 0:
-            keep_vsr = ()
-            if isinstance(pipe_bundle, Mapping):
-                keep_vsr = tuple(h for h in (pipe_bundle.get("_xfm_ctx"), pipe_bundle.get("_vae_ctx")) if h is not None)
-            yield_fn(
-                min(eff_budget_bytes, max(int(lim.stage_headroom_min_bytes), 2 << 30)),
-                rgb.device,
-                target_patchers=None,
-                keep_patchers=keep_vsr,
-                torch_mod=torch_mod,
-            )
         if (
             len(rects) == 1
             and rects[0]["out_x0"] == 0
@@ -2018,7 +1468,7 @@ def run_tiled_upscale(
             and rects[0]["out_x1"] == out_w
             and rects[0]["out_y1"] == out_h
         ):
-            single = _invoke_with_tile_step(tile_fn, 0, 1, rgb, out_h, out_w, rects[0])
+            single = tile_fn(rgb, out_h, out_w, rects[0])
             out_single = single[:, :out_h, :out_w, :]
             if _vabi._device_key(out_single.device) != _vabi._device_key(rgb.device):
                 out_single = out_single.to(device=rgb.device)
@@ -2098,17 +1548,9 @@ def run_tiled_upscale(
             if use_two_phase:
                 assert phase_dit_fn is not None and phase_vae_fn is not None
                 phase_states: list[Any] = []
-                n_rects = len(rects)
-                for tile_pos, rect in enumerate(rects):
+                for rect in rects:
                     tile_in, tile_out_h, tile_out_w = _slice_tile_in(rect)
-                    phase_states.append(
-                        (
-                            rect,
-                            tile_out_h,
-                            tile_out_w,
-                            _invoke_with_tile_step(phase_dit_fn, tile_pos, n_rects, tile_in, tile_out_h, tile_out_w, rect),
-                        )
-                    )
+                    phase_states.append((rect, tile_out_h, tile_out_w, phase_dit_fn(tile_in, tile_out_h, tile_out_w, rect)))
                     del tile_in
                 _vabi._close_scope_session(scope, suppress_errors=False)
                 if between_phases_fn is not None:
@@ -2123,10 +1565,9 @@ def run_tiled_upscale(
                     tile_pred = None
                     w2d = wy = wx = None
             else:
-                n_rects = len(rects)
-                for tile_pos, rect in enumerate(rects):
+                for rect in rects:
                     tile_in, tile_out_h, tile_out_w = _slice_tile_in(rect)
-                    tile_pred = _invoke_with_tile_step(tile_fn, tile_pos, n_rects, tile_in, tile_out_h, tile_out_w, rect).float()
+                    tile_pred = tile_fn(tile_in, tile_out_h, tile_out_w, rect).float()
                     del tile_in
                     _accum_tile(rect, tile_pred, tile_out_h, tile_out_w)
                     del tile_pred, w2d, wy, wx

@@ -327,31 +327,6 @@
      "arm": "transformer1"
     }
    }
-  },
-  "SCAIL-2-QuantFunc-4bit": {
-   "loader": "native",
-   "files": {
-    "scail2_14b_nvfp4.safetensors": {
-     "preset": "scail2",
-     "arm": "transformer1"
-    },
-    "scail2_14b_quantfunc_int4.safetensors": {
-     "preset": "scail2",
-     "arm": "transformer1"
-    },
-    "wan2.1_14B_SCAIL_2_fp16.safetensors": {
-     "preset": "scail2",
-     "arm": "transformer1"
-    },
-    "wan2.1_14B_SCAIL_2_fp8_scaled.safetensors": {
-     "preset": "scail2",
-     "arm": "transformer1"
-    },
-    "wan2.1_14B_SCAIL_2_int8_convrot.safetensors": {
-     "preset": "scail2",
-     "arm": "transformer1"
-    }
-   }
   }
  }
 }

@@ -551,7 +551,6 @@ UI_SOURCE_FILES = (
     "qf_vsr_seedvr2.py",
     "qf_vsr_relayvsr.py",
     "qf_vsr_flashvsr.py",
-    "qf_internal/vsr/kandinsky_sr.py",
     "qf_h3_progressive_sampler.py",
     "qf_h3_vae.py",
     "qf_fast_vae.py",
@@ -561,7 +560,6 @@ UI_SOURCE_FILES = (
     "qf_video_resolution.py",
     "qf_h3_conditioning.py",
     "qf_ideogram46_modelpatcher.py",
-    "qf_internal/nodes/save_video_node.py",
     "qf_unload.py",
 )
 DEFAULT_RAISE_EXC_NAMES = frozenset({

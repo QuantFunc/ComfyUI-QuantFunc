@@ -325,7 +325,7 @@
     },
     {
       "id": 7,
-      "type": "QuantFuncSaveVideo",
+      "type": "SaveVideo",
       "pos": [
         1820,
         240
@@ -340,87 +340,23 @@
       "inputs": [
         {
           "name": "video",
-          "shape": 7,
           "type": "VIDEO",
           "link": 8
-        },
-        {
-          "name": "images",
-          "shape": 7,
-          "type": "IMAGE",
-          "link": null
-        },
-        {
-          "name": "audio",
-          "shape": 7,
-          "type": "AUDIO",
-          "link": null
-        },
-        {
-          "name": "filename_prefix",
-          "type": "STRING",
-          "widget": {
-            "name": "filename_prefix"
-          },
-          "link": null
-        },
-        {
-          "name": "encoder",
-          "type": "COMBO",
-          "widget": {
-            "name": "encoder"
-          },
-          "link": null
-        },
-        {
-          "name": "crf",
-          "type": "INT",
-          "widget": {
-            "name": "crf"
-          },
-          "link": null
-        },
-        {
-          "name": "preset",
-          "type": "COMBO",
-          "widget": {
-            "name": "preset"
-          },
-          "link": null
-        },
-        {
-          "name": "fps",
-          "shape": 7,
-          "type": "FLOAT",
-          "widget": {
-            "name": "fps"
-          },
-          "link": null
         }
       ],
-      "outputs": [
-        {
-          "name": "video",
-          "type": "VIDEO",
-          "links": null
-        }
-      ],
+      "outputs": [],
       "properties": {
-        "Node name for S&R": "QuantFuncSaveVideo"
+        "Node name for S&R": "SaveVideo"
       },
       "widgets_values": [
         "video/QuantFunc_Upscale_FlashVSR_4K",
         "auto",
-        18,
-        "fast",
-        24.0
+        "auto"
       ],
       "widgets_values_named": {
         "filename_prefix": "video/QuantFunc_Upscale_FlashVSR_4K",
-        "encoder": "auto",
-        "crf": 18,
-        "preset": "fast",
-        "fps": 24.0
+        "format": "auto",
+        "codec": "auto"
       }
     }
   ],

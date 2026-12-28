@@ -18,20 +18,11 @@ except Exception:  # noqa: BLE001
 
 from . import capi_abi as _vabi
 
-def _wavelet_blur_2d(
-    img_nchw: Any,
-    radius: int,
-    torch_mod: Any,
-    *,
-    strict_dilations: bool = False,
-) -> Any:
-    """3x3 dilated binomial blur (strict_dilations=True skips small-image radius clamping)."""
-    if strict_dilations:
-        r = int(radius)
-    else:
-        h, w = int(img_nchw.shape[-2]), int(img_nchw.shape[-1])
-        max_safe_r = max(0, min(h, w) - 1)
-        r = min(int(radius), max_safe_r)
+def _wavelet_blur_2d(img_nchw: Any, radius: int, torch_mod: Any) -> Any:
+    """3x3 dilated Gaussian blur matching SeedVR2 wavelet decomposition with safe small-image clamp."""
+    h, w = int(img_nchw.shape[-2]), int(img_nchw.shape[-1])
+    max_safe_r = max(0, min(h, w) - 1)
+    r = min(int(radius), max_safe_r)
     if r <= 0:
         return img_nchw
     pad = (r, r, r, r)
@@ -56,7 +47,6 @@ def _color_fix_frame_torch(
     fidelity_blend: float,
     wavelet_levels: int,
     torch_mod: Any,
-    strict_dilations: bool = False,
 ) -> Any:
     """Pure-PyTorch reference color_fix operating on a single [H, W, 3] frame in [0, 1]."""
     if mode == "none" or fidelity_blend == 0.0:
@@ -75,102 +65,36 @@ def _color_fix_frame_torch(
         # Wavelet low-frequency transfer (shared base for wavelet, lab, oklab)
         s_nchw = src_f.permute(2, 0, 1).unsqueeze(0)
         r_nchw = ref_f.permute(2, 0, 1).unsqueeze(0)
-        if strict_dilations and mode == "wavelet":
-            delta = r_nchw - s_nchw
-            for lvl in range(wavelet_levels):
-                delta = _wavelet_blur_2d(delta, 1 << lvl, torch_mod, strict_dilations=True)
-            wav = (s_nchw + delta).squeeze(0).permute(1, 2, 0)
-        else:
-            s_cur, r_cur = s_nchw, r_nchw
-            s_high = torch_mod.zeros_like(s_nchw)
-            for lvl in range(wavelet_levels):
-                radius = 1 << lvl
-                s_low = _wavelet_blur_2d(s_cur, radius, torch_mod, strict_dilations=strict_dilations)
-                r_low = _wavelet_blur_2d(r_cur, radius, torch_mod, strict_dilations=strict_dilations)
-                s_high = s_high + (s_cur - s_low)
-                s_cur, r_cur = s_low, r_low
-            wav = (s_high + r_cur).squeeze(0).permute(1, 2, 0)
+        s_cur, r_cur = s_nchw, r_nchw
+        s_high = torch_mod.zeros_like(s_nchw)
+        for lvl in range(wavelet_levels):
+            radius = 1 << lvl
+            s_low = _wavelet_blur_2d(s_cur, radius, torch_mod)
+            r_low = _wavelet_blur_2d(r_cur, radius, torch_mod)
+            s_high = s_high + (s_cur - s_low)
+            s_cur, r_cur = s_low, r_low
+        wav = (s_high + r_cur).squeeze(0).permute(1, 2, 0)
         if mode == "wavelet":
             corr = wav
         else:
-            # Perceptual color-space statistical alignment: CIE L*a*b* (D65) vs OKLab (Ottosson).
-            def _srgb_to_linear(c: Any) -> Any:
-                c01 = c.clamp(0.0, 1.0)
-                return torch_mod.where(c01 <= 0.04045, c01 / 12.92, ((c01 + 0.055) / 1.055).clamp_min(eps).pow(2.4))
-
-            def _linear_to_srgb(c: Any) -> Any:
-                c01 = c.clamp(0.0, 1.0)
-                return torch_mod.where(c01 <= 0.0031308, c01 * 12.92, 1.055 * c01.clamp_min(eps).pow(1.0 / 2.4) - 0.055)
-
-            def _to_perceptual(rgb: Any) -> Any:
-                lin = _srgb_to_linear(rgb)
-                r, g, b = lin[..., 0:1], lin[..., 1:2], lin[..., 2:3]
-                if mode == "lab":
-                    x = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047
-                    y = 0.2126729 * r + 0.7151522 * g + 0.0721750 * b
-                    z = (0.0193339 * r + 0.1191920 * g + 0.9503041 * b) / 1.08883
-                    d3 = (6.0 / 29.0) ** 3
-                    k = 1.0 / (3.0 * (6.0 / 29.0) ** 2)
-                    def _f_xyz(t: Any) -> Any:
-                        t_pos = t.clamp_min(0.0)
-                        return torch_mod.where(t_pos > d3, t_pos.clamp_min(eps).pow(1.0 / 3.0), t_pos * k + (4.0 / 29.0))
-                    fx, fy, fz = _f_xyz(x), _f_xyz(y), _f_xyz(z)
-                    return torch_mod.cat((116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)), dim=-1)
-                l_c = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
-                m_c = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
-                s_c = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
-                l_r = torch_mod.sign(l_c) * l_c.abs().clamp_min(eps).pow(1.0 / 3.0)
-                m_r = torch_mod.sign(m_c) * m_c.abs().clamp_min(eps).pow(1.0 / 3.0)
-                s_r = torch_mod.sign(s_c) * s_c.abs().clamp_min(eps).pow(1.0 / 3.0)
-                return torch_mod.cat((
-                    0.2104542553 * l_r + 0.7936177850 * m_r - 0.0040720468 * s_r,
-                    1.9779984951 * l_r - 2.4285922050 * m_r + 0.4505937099 * s_r,
-                    0.0259040371 * l_r + 0.7827717662 * m_r - 0.8086757660 * s_r,
-                ), dim=-1)
-
-            def _from_perceptual(cs: Any) -> Any:
-                c0, c1, c2 = cs[..., 0:1], cs[..., 1:2], cs[..., 2:3]
-                if mode == "lab":
-                    fy = (c0 + 16.0) / 116.0
-                    fx = fy + c1 / 500.0
-                    fz = fy - c2 / 200.0
-                    d = 6.0 / 29.0
-                    def _finv(t: Any) -> Any:
-                        return torch_mod.where(t > d, t.clamp_min(0.0).pow(3.0), 3.0 * d * d * (t - 4.0 / 29.0))
-                    x = _finv(fx) * 0.95047
-                    y = _finv(fy)
-                    z = _finv(fz) * 1.08883
-                    r = 3.2404542 * x - 1.5371385 * y - 0.4985314 * z
-                    g = -0.9692660 * x + 1.8760108 * y + 0.0415560 * z
-                    b = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z
-                    return _linear_to_srgb(torch_mod.cat((r, g, b), dim=-1))
-                l_r = c0 + 0.3963377774 * c1 + 0.2158037573 * c2
-                m_r = c0 - 0.1055613458 * c1 - 0.0638541728 * c2
-                s_r = c0 - 0.0894841775 * c1 - 1.2914855480 * c2
-                l_c = l_r * l_r * l_r
-                m_c = m_r * m_r * m_r
-                s_c = s_r * s_r * s_r
-                r = 4.0767416621 * l_c - 3.3077115913 * m_c + 0.2309699292 * s_c
-                g = -1.2684380046 * l_c + 2.6097574011 * m_c - 0.3413193965 * s_c
-                b = -0.0041960863 * l_c - 0.7034186147 * m_c + 1.7076147010 * s_c
-                return _linear_to_srgb(torch_mod.cat((r, g, b), dim=-1))
-
-            s_cs = _to_perceptual(wav)
-            r_cs = _to_perceptual(ref_f)
-            s_l, s_ab = s_cs[..., 0:1], s_cs[..., 1:3]
-            r_l, r_ab = r_cs[..., 0:1], r_cs[..., 1:3]
-            ab_mean_s = s_ab.mean(dim=(0, 1), keepdim=True)
-            ab_std_s = s_ab.std(dim=(0, 1), unbiased=False, keepdim=True).clamp_min(eps)
-            ab_mean_r = r_ab.mean(dim=(0, 1), keepdim=True)
-            ab_std_r = r_ab.std(dim=(0, 1), unbiased=False, keepdim=True)
-            adj_ab = ((s_ab - ab_mean_s) / ab_std_s) * ab_std_r + ab_mean_r
-            l_mean_s = s_l.mean(dim=(0, 1), keepdim=True)
-            l_std_s = s_l.std(dim=(0, 1), unbiased=False, keepdim=True).clamp_min(eps)
-            l_mean_r = r_l.mean(dim=(0, 1), keepdim=True)
-            l_std_r = r_l.std(dim=(0, 1), unbiased=False, keepdim=True)
-            matched_l = ((s_l - l_mean_s) / l_std_s) * l_std_r + l_mean_r
-            adj_l = luminance_weight * s_l + (1.0 - luminance_weight) * matched_l
-            corr = _from_perceptual(torch_mod.cat((adj_l, adj_ab), dim=-1))
+            # Per-channel luminance vs chroma weighted statistical alignment (D65/OKLab proxy)
+            luma_weights = torch_mod.tensor([0.2126, 0.7152, 0.0722], device=src_f.device, dtype=src_f.dtype)
+            s_luma = (wav * luma_weights).sum(dim=-1, keepdim=True)
+            r_luma = (ref_f * luma_weights).sum(dim=-1, keepdim=True)
+            s_chroma = wav - s_luma
+            r_chroma = ref_f - r_luma
+            c_mean_s = s_chroma.mean(dim=(0, 1), keepdim=True)
+            c_std_s = s_chroma.std(dim=(0, 1), unbiased=False, keepdim=True).clamp_min(eps)
+            c_mean_r = r_chroma.mean(dim=(0, 1), keepdim=True)
+            c_std_r = r_chroma.std(dim=(0, 1), unbiased=False, keepdim=True)
+            adj_chroma = ((s_chroma - c_mean_s) / c_std_s) * c_std_r + c_mean_r
+            l_mean_s = s_luma.mean(dim=(0, 1), keepdim=True)
+            l_std_s = s_luma.std(dim=(0, 1), unbiased=False, keepdim=True).clamp_min(eps)
+            l_mean_r = r_luma.mean(dim=(0, 1), keepdim=True)
+            l_std_r = r_luma.std(dim=(0, 1), unbiased=False, keepdim=True)
+            matched_luma = ((s_luma - l_mean_s) / l_std_s) * l_std_r + l_mean_r
+            adj_luma = luminance_weight * s_luma + (1.0 - luminance_weight) * matched_luma
+            corr = adj_luma + adj_chroma
 
     corr = corr.clamp(0.0, 1.0)
     out = src_f + float(fidelity_blend) * (corr - src_f)
@@ -190,7 +114,6 @@ def apply_vsr_color_fix_streaming(
     xfm_ctx: Any = None,
     torch_mod: Any = None,
     is_low_vram: bool = False,
-    strict_dilations: bool = False,
 ) -> Any:
     """Run full-frame-assembled batched GPU (or streaming CPU) color correction across all frames."""
     if torch_mod is None:
@@ -230,15 +153,8 @@ def apply_vsr_color_fix_streaming(
     out_frames = torch_mod.zeros_like(src_frames)
 
     # Guard against single-frame volumes exceeding QF_VSR_POST_MAX_ELEMENTS (256M) to prevent CA_VCF_VOL.
-    # For strict_dilations=True, route small frames (<128) to exact PyTorch so un-clamped dilations hold.
     oversized_single_frame = frame_elems > lim.color_fix_max_elements
-    strict_small_bypass = bool(strict_dilations) and (min(h, w) < int(lim.color_fix_strict_native_min_dim))
-    use_native = (
-        (lib is not None)
-        and _vabi.has_vsr_capi(lib)
-        and (not oversized_single_frame)
-        and (not strict_small_bypass)
-    )
+    use_native = (lib is not None) and _vabi.has_vsr_capi(lib) and (not oversized_single_frame)
 
     if use_native:
         raw_vae = getattr(vae_ctx, "vae", vae_ctx) if vae_ctx is not None else None
@@ -347,7 +263,6 @@ def apply_vsr_color_fix_streaming(
             fidelity_blend=blend,
             wavelet_levels=wavelet_levels,
             torch_mod=torch_mod,
-            strict_dilations=bool(strict_dilations),
         )
     return out_frames
 

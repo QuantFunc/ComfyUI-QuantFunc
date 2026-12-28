@@ -190,8 +190,7 @@ def test_capi_structs_enums_and_old_engine_compat() -> None:
         | qf_capi.QF_CLIP_CFG_FLAG_NVFP4_W4A16_EXEC
         | qf_capi.QF_CLIP_CFG_FLAG_NVFP4_MXFP8_EXEC
     ) == 0x7
-    assert qf_capi.QF_CLIP_FLAG_VISION_ENCODE == 0x80
-    assert qf_capi.QF_CLIP_FLAG_KNOWN_MASK == 0xFF
+    assert qf_capi.QF_CLIP_FLAG_KNOWN_MASK == 0x7F
     assert (
         qf_capi.QF_CLIP_FLAG_FINAL_NORM_TAPS
         | qf_capi.QF_CLIP_FLAG_OUTPUT_FP32
@@ -200,8 +199,7 @@ def test_capi_structs_enums_and_old_engine_compat() -> None:
         | qf_capi.QF_CLIP_FLAG_HAS_MROPE_3D
         | qf_capi.QF_CLIP_FLAG_OUTPUT_ALL_STACK
         | qf_capi.QF_CLIP_FLAG_TRUNCATE_RIGHT_PAD
-        | qf_capi.QF_CLIP_FLAG_VISION_ENCODE
-    ) == 0xFF
+    ) == 0x7F
     assert qf_capi.QF_CLIP_SPARSE_OFF == 0 and qf_capi.QF_CLIP_SPARSE_BALANCED == 1 and qf_capi.QF_CLIP_SPARSE_FAST == 2
     assert qf_capi.QF_CLIP_ARCH_GEMMA3 == 7
 
@@ -684,8 +682,7 @@ def test_native_clip_encode_flags_4_wrappers_and_unload_after_encode() -> None:
             self.hidden = hidden
             self.layers = layers
             self.qf_dtype = qf_dtype
-            self._initial_resident = 123_456
-            self.resident = self._initial_resident
+            self.resident = 123_456
             self.encode_calls: list[dict[str, Any]] = []
             self.unload_calls = 0
             self.destroyed = 0
@@ -712,12 +709,10 @@ def test_native_clip_encode_flags_4_wrappers_and_unload_after_encode() -> None:
 
         def qf_clip_create(self, _p: bytes, cfg_ptr: Any, out_h: Any) -> int:
             out_h._obj.value = 0xCAFE1111
-            self.resident = self._initial_resident
             return qf_capi.QF_OK
 
         def qf_clip_destroy(self, _h: Any) -> None:
             self.destroyed += 1
-            self.resident = 0
 
         def qf_clip_get_info(self, _h: Any, _i: Any) -> int:
             return qf_capi.QF_OK
@@ -1296,8 +1291,6 @@ def test_clip_security_vlm_arch_hint_and_ffi_mutations() -> None:
 
             def qf_clip_encode(self, _h: Any, ep_p: Any) -> int:
                 ep = ep_p._obj
-                if int(ep.flags) & int(qf_capi.QF_CLIP_FLAG_VISION_ENCODE):
-                    return qf_capi.QF_ERR_UNSUPPORTED
                 self.last_ep_flags = int(ep.flags)
                 self.last_ds_cnt = int(ep.num_deepstack)
                 self.last_vis_cnt = int(ep.num_visual_tokens)
@@ -1325,8 +1318,6 @@ def test_clip_security_vlm_arch_hint_and_ffi_mutations() -> None:
             _folder_paths=fp,
             _lib=vlib,
         )
-        assert seen_arch_hints == [qf_capi.QF_CLIP_ARCH_MISTRAL]
-        clip_mis._qf_fast_clip_holder._ensure_handle_open()
         assert seen_arch_hints == [qf_capi.QF_CLIP_ARCH_MISTRAL, qf_capi.QF_CLIP_ARCH_MISTRAL]
         clip_mis._qf_fast_clip_holder.close()
 
@@ -2487,7 +2478,6 @@ def test_default_keep_resident_load_models_gpu_noop_and_teardown() -> None:
             self.hidden = int(hidden)
             self.layers = int(layers)
             self.unload_calls = 0
-            self.destroy_calls = 0
             self.encode_calls: list[dict[str, Any]] = []
             self.reload_on_encode = False
 
@@ -2513,12 +2503,10 @@ def test_default_keep_resident_load_models_gpu_noop_and_teardown() -> None:
 
         def qf_clip_create(self, _p: bytes, _c: Any, out_h: Any) -> int:
             out_h._obj.value = 0xCAFE8801
-            self.resident = self.initial_resident
             return qf_capi.QF_OK
 
         def qf_clip_destroy(self, _h: Any) -> None:
-            self.destroy_calls += 1
-            self.resident = 0
+            pass
 
         def qf_clip_get_info(self, _h: Any, _i: Any) -> int:
             return qf_capi.QF_OK
@@ -2627,7 +2615,7 @@ def test_default_keep_resident_load_models_gpu_noop_and_teardown() -> None:
                     str(ckpt_p.name), type="flux3", _folder_paths=fp, _lib=unload_lib, unload_after_encode=True
                 )
                 clip_unload.cond_stage_model.encode_token_weights({"qwen3vl_4b": [[(10, 1.0), (20, 1.0)]]})
-                assert (unload_lib.unload_calls + unload_lib.destroy_calls) == 1
+                assert unload_lib.unload_calls == 1
                 assert clip_unload.patcher.loaded_size() == 0
                 assert clip_unload.patcher.model_size() >= 123_456
             finally:
@@ -3103,7 +3091,6 @@ def test_gemma3_and_config_json_passthrough() -> None:
             (clip_g3,) = loader.load_clip(
                 str(g3_p.name), type="auto", _folder_paths=fp, _lib=_CfgCaptureLib(), _native_builder=_stub_builder
             )
-            clip_g3._qf_fast_clip_holder._ensure_handle_open()
             clip_g3._qf_fast_clip_holder.close()
             assert len(captured) == 2
             assert captured[0][0] == "probe" and captured[1][0] == "create"
@@ -3116,7 +3103,6 @@ def test_gemma3_and_config_json_passthrough() -> None:
             (clip_m30,) = loader.load_clip(
                 str(m30_p.name), type="flux2", _folder_paths=fp, _lib=_CfgCaptureLib(), _native_builder=_stub_builder
             )
-            clip_m30._qf_fast_clip_holder._ensure_handle_open()
             clip_m30._qf_fast_clip_holder.close()
             assert len(captured) == 2
             assert captured[0][1] == qf_capi.QF_CLIP_ARCH_MISTRAL and captured[1][1] == qf_capi.QF_CLIP_ARCH_MISTRAL
@@ -5467,14 +5453,14 @@ def test_mutation_m11_and_m12_guards() -> None:
 
     def _mut_companion_limit_failopen(src: str) -> str:
         t = (
-            "        if is_companion and nbytes > lim.max_aux_tensor_bytes:\n"
+            "        if cbytes < 0 or cbytes > lim.max_aux_tensor_bytes:\n"
             "            raise RuntimeError(\n"
-            '                f"QuantFuncFastCLIP: auxiliary companion tensor {key!r} size {nbytes} "\n'
+            '                f"QuantFuncFastCLIP: auxiliary companion tensor {ckey!r} size {cbytes} "\n'
             '                f"exceeds limit {lim.max_aux_tensor_bytes}"\n'
             "            )"
         )
         assert t in src
-        return src.replace(t, "        if is_companion and nbytes > lim.max_aux_tensor_bytes:\n            pass", 1)
+        return src.replace(t, "        if cbytes < 0 or cbytes > lim.max_aux_tensor_bytes:\n            return None", 1)
 
     def _mut_drop_pre_encode_tls_clear(src: str) -> str:
         t = (
@@ -6091,8 +6077,6 @@ def test_default_int8_attention_and_safe_downgrade() -> None:
                 str(q3_p.name), type="minimax", _folder_paths=fp, _lib=lib_q3, _native_builder=_stub_builder
             )
             assert lib_q3.probe_attn_modes == [qf_capi.QF_CLIP_ATTN_INT8], f"SM{sm}: {lib_q3.probe_attn_modes}"
-            assert lib_q3.create_attn_modes == [], f"SM{sm}: expected lazy create"
-            obj._qf_clip_holder._ensure_handle_open()
             assert lib_q3.create_attn_modes == [qf_capi.QF_CLIP_ATTN_INT8], f"SM{sm}: {lib_q3.create_attn_modes}"
             obj._qf_clip_holder.close()
 
@@ -6108,7 +6092,6 @@ def test_default_int8_attention_and_safe_downgrade() -> None:
                     str(p.name), type=tname, _folder_paths=fp, _lib=lib_dg, _native_builder=_stub_builder
                 )
                 assert lib_dg.probe_attn_modes == [qf_capi.QF_CLIP_ATTN_AUTO], (p.name, sm, lib_dg.probe_attn_modes)
-                obj._qf_clip_holder._ensure_handle_open()
                 assert lib_dg.create_attn_modes == [qf_capi.QF_CLIP_ATTN_AUTO], (p.name, sm, lib_dg.create_attn_modes)
                 obj._qf_clip_holder.close()
 
@@ -6131,7 +6114,6 @@ def test_default_int8_attention_and_safe_downgrade() -> None:
             finally:
                 qf_engine._gpu_sm = saved_gpu_sm  # noqa: SLF001
             assert lib_q25.probe_attn_modes == [expect_mode], (sm, lib_q25.probe_attn_modes)
-            obj._qf_clip_holder._ensure_handle_open()
             assert lib_q25.create_attn_modes == [expect_mode], (sm, lib_q25.create_attn_modes)
             obj._qf_clip_holder.close()
 
@@ -6151,7 +6133,6 @@ def test_default_int8_attention_and_safe_downgrade() -> None:
                 _native_builder=_stub_builder,
             )
             assert lib_exp.probe_attn_modes == [mode_i]
-            obj._qf_clip_holder._ensure_handle_open()
             assert lib_exp.create_attn_modes == [mode_i]
             obj._qf_clip_holder.close()
 
@@ -6161,7 +6142,6 @@ def test_default_int8_attention_and_safe_downgrade() -> None:
             str(q3_p.name), type="minimax", _folder_paths=fp, _lib=lib_pr, _native_builder=_stub_builder
         )
         assert lib_pr.probe_attn_modes == [qf_capi.QF_CLIP_ATTN_INT8, qf_capi.QF_CLIP_ATTN_AUTO]
-        obj_pr._qf_clip_holder._ensure_handle_open()
         assert lib_pr.create_attn_modes == [qf_capi.QF_CLIP_ATTN_AUTO]
         obj_pr._qf_clip_holder.close()
 
@@ -6206,7 +6186,6 @@ def test_default_int8_attention_and_safe_downgrade() -> None:
         (obj_cr,) = loader.load_clip(
             str(q3_p.name), type="minimax", _folder_paths=fp, _lib=lib_cr, _native_builder=_stub_builder
         )
-        obj_cr._qf_clip_holder._ensure_handle_open()
         assert lib_cr.create_attn_modes == [qf_capi.QF_CLIP_ATTN_INT8, qf_capi.QF_CLIP_ATTN_AUTO]
         obj_cr._qf_clip_holder.close()
 
@@ -6217,46 +6196,39 @@ def test_default_int8_attention_and_safe_downgrade() -> None:
                 (qf_capi.QF_ERR_UNSUPPORTED, b"TE_ATTN_D: create retry still unsupported"),
             ]
         )
-        (obj_cr_dup,) = loader.load_clip(
+        _assert_raises(
+            RuntimeError,
+            loader.load_clip,
             str(q3_p.name),
             type="minimax",
             _folder_paths=fp,
             _lib=lib_cr_dup,
             _native_builder=_stub_builder,
-        )
-        _assert_raises(
-            RuntimeError,
-            obj_cr_dup._qf_clip_holder._ensure_handle_open,
             match="TE_ATTN_D: create retry still unsupported",
         )
         assert lib_cr_dup.create_attn_modes == [qf_capi.QF_CLIP_ATTN_INT8, qf_capi.QF_CLIP_ATTN_AUTO]
-        obj_cr_dup._qf_clip_holder.close()
 
         lib_post = _SmAwareClipLib(sm_arch=89, info_arch=qf_capi.QF_CLIP_ARCH_UNKNOWN, info_head_dim=256)
         (obj_post,) = loader.load_clip(
             str(q3_p.name), type="minimax", _folder_paths=fp, _lib=lib_post, _native_builder=_stub_builder
         )
         assert lib_post.probe_attn_modes == [qf_capi.QF_CLIP_ATTN_INT8]
-        obj_post._qf_clip_holder._ensure_handle_open()
         assert lib_post.create_attn_modes == [qf_capi.QF_CLIP_ATTN_AUTO]
         obj_post._qf_clip_holder.close()
 
         # Negative: unrelated QF_ERR_UNSUPPORTED on create must NOT retry with auto
         lib_unrel = _SmAwareClipLib(create_failures=[(qf_capi.QF_ERR_UNSUPPORTED, b"TE_FMT_UNSUP: bad format")])
-        (obj_unrel,) = loader.load_clip(
+        _assert_raises(
+            RuntimeError,
+            loader.load_clip,
             str(q3_p.name),
             type="minimax",
             _folder_paths=fp,
             _lib=lib_unrel,
             _native_builder=_stub_builder,
-        )
-        _assert_raises(
-            RuntimeError,
-            obj_unrel._qf_clip_holder._ensure_handle_open,
             match="TE_FMT_UNSUP",
         )
         assert lib_unrel.create_attn_modes == [qf_capi.QF_CLIP_ATTN_INT8]
-        obj_unrel._qf_clip_holder.close()
 
         # 6) Vision-prefix q_norm exclusion & non-Gemma type="auto" text q_norm head_dim > 128 downgrade
         vis_only_tensors = {
@@ -6314,7 +6286,6 @@ def test_default_int8_attention_and_safe_downgrade() -> None:
             str(q3vl_vis_p.name), type="minimax", _folder_paths=fp, _lib=lib_q3vl_vis, _native_builder=_stub_builder
         )
         assert lib_q3vl_vis.probe_attn_modes == [qf_capi.QF_CLIP_ATTN_INT8]
-        obj_vis._qf_clip_holder._ensure_handle_open()
         assert lib_q3vl_vis.create_attn_modes == [qf_capi.QF_CLIP_ATTN_INT8]
         obj_vis._qf_clip_holder.close()
 
@@ -6328,7 +6299,6 @@ def test_default_int8_attention_and_safe_downgrade() -> None:
             str(q3_d256_p.name), type="minimax", _folder_paths=fp, _lib=lib_q3_d256, _native_builder=_stub_builder
         )
         assert lib_q3_d256.probe_attn_modes == [qf_capi.QF_CLIP_ATTN_AUTO]
-        obj_d256._qf_clip_holder._ensure_handle_open()
         assert lib_q3_d256.create_attn_modes == [qf_capi.QF_CLIP_ATTN_AUTO]
         obj_d256._qf_clip_holder.close()
 
@@ -6521,960 +6491,6 @@ def test_default_int8_attention_and_safe_downgrade() -> None:
         h_auth1.close()
 
 
-def test_track10e_f_vision_span_dedup_bg_prefetch_and_embed_coalesce() -> None:
-    """Track 10E-F U10/U13/M08: 16B span down-align, zero-copy gate, storage-dedup 2x64MiB H2D, finally offload, inference escape, bg prefetch, coalesced embed."""
-    import contextlib  # noqa: PLC0415
-    import threading  # noqa: PLC0415
-    from qf_internal.clip import comfy_adapter as _ca  # noqa: PLC0415
-
-    # (a) _coalesce_st_spans 16B down-align:
-    #     - mixed dtype BF16[2,4)+FP32[4,8) uses zero-copy view
-    #     - unaligned-offset FP32[2,6) (rel_off % 4 == 2, e.g. a8w4 82B .comfy_quant) copies into an aligned independent buffer
-    #     - bad byte length (nbytes % itemsize != 0), negative rel_off, and OOB span strictly fail-closed
-    spans_mixed = _ca._coalesce_st_spans([("b", 2, 4), ("f", 4, 8)])  # noqa: SLF001
-    assert len(spans_mixed) == 1
-    assert spans_mixed[0][0] == 0 and spans_mixed[0][1] == 8
-    raw_mix = bytearray(8)
-    bf_val = torch.tensor([3.5], dtype=torch.bfloat16)
-    fp_val = torch.tensor([-1.25], dtype=torch.float32)
-    raw_mix[2:4] = bytes(bf_val.view(torch.uint8).tolist())
-    raw_mix[4:8] = bytes(fp_val.view(torch.uint8).tolist())
-    t_bf = _ca._tensor_from_owned_span(  # noqa: SLF001
-        (raw_mix, 2, 2), {"dtype": "BF16", "shape": [1]}, "b", torch, allow_shared_span_view=True
-    )
-    t_fp = _ca._tensor_from_owned_span(  # noqa: SLF001
-        (raw_mix, 4, 4), {"dtype": "F32", "shape": [1]}, "f", torch, allow_shared_span_view=True
-    )
-    assert torch.equal(t_bf, bf_val) and torch.equal(t_fp, fp_val)
-    t_bf[0] = 7.0
-    t_fp[0] = 2.5
-    assert float(torch.frombuffer(raw_mix, dtype=torch.bfloat16, count=1, offset=2).item()) == 7.0
-    assert float(torch.frombuffer(raw_mix, dtype=torch.float32, count=1, offset=4).item()) == 2.5
-
-    spans_unalign = _ca._coalesce_st_spans([("unalign", 2, 6)])  # noqa: SLF001
-    assert spans_unalign[0][0] == 0 and spans_unalign[0][1] == 6
-    raw_unalign = bytearray(6)
-    raw_unalign[2:6] = bytes(fp_val.view(torch.uint8).tolist())
-    t_unalign = _ca._tensor_from_owned_span(  # noqa: SLF001
-        (raw_unalign, 2, 4), {"dtype": "F32", "shape": [1]}, "unalign", torch, allow_shared_span_view=True
-    )
-    assert torch.equal(t_unalign, fp_val)
-    t_unalign[0] = 11.0
-    # Must NOT alias the unaligned source buffer even when allow_shared_span_view=True!
-    assert float(torch.frombuffer(raw_unalign, dtype=torch.float32, count=1, offset=2).item()) == -1.25
-
-    for bad_entry, bad_info in (
-        ((bytearray(8), 0, 6), {"dtype": "F32", "shape": [1]}),   # nbytes % itemsize != 0
-        ((bytearray(8), -2, 4), {"dtype": "F32", "shape": [1]}),  # rel_off < 0
-        ((bytearray(6), 4, 4), {"dtype": "F32", "shape": [1]}),   # rel_off + nbytes > len(span_buf)
-    ):
-        _assert_raises(
-            RuntimeError,
-            _ca._tensor_from_owned_span,  # noqa: SLF001
-            bad_entry,
-            bad_info,
-            "bad",
-            torch,
-        )
-    # Zero-copy vs clone contract on _tensor_from_owned_span
-    shared_buf = bytearray(64)
-    shared_buf[0:4] = bytes(fp_val.view(torch.uint8).tolist())
-    v_zc = _ca._tensor_from_owned_span(  # noqa: SLF001
-        (shared_buf, 0, 4), {"dtype": "F32", "shape": [1]}, "zc", torch, allow_shared_span_view=True
-    )
-    v_cl = _ca._tensor_from_owned_span(  # noqa: SLF001
-        (shared_buf, 0, 4), {"dtype": "F32", "shape": [1]}, "cl", torch, allow_shared_span_view=False
-    )
-    v_zc[0] = 9.0
-    assert float(torch.frombuffer(shared_buf, dtype=torch.float32, count=1, offset=0).item()) == 9.0
-    assert float(v_cl.item()) == -1.25
-
-    # Dense (>=90%) vs sparse (<90%) vision span read path in _read_small_aux_tensors
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        dense_t1 = torch.arange(16, dtype=torch.float32)
-        dense_t2 = torch.arange(16, 32, dtype=torch.float32)
-        dense_p = _write_safetensors(
-            root / "vis_dense.safetensors",
-            {
-                "visual.a.weight": _tensor_entry(dense_t1, "F32"),
-                "visual.b.weight": _tensor_entry(dense_t2, "F32"),
-            },
-        )
-        hdr_d = qf_fast_clip.inspect_clip_checkpoint(str(dense_p), type_name="minimax")
-        clone_calls_dense = [0]
-        orig_clone = torch.Tensor.clone
-
-        def _spy_clone(self_t: Any, *a: Any, **kw: Any) -> Any:
-            clone_calls_dense[0] += 1
-            return orig_clone(self_t, *a, **kw)
-
-        torch.Tensor.clone = _spy_clone
-        try:
-            _tok, vis_d = _ca._read_small_aux_tensors(  # noqa: SLF001
-                str(dense_p), hdr_d, torch, include_text=False, include_vision=True, target_dtype=torch.float32
-            )
-        finally:
-            torch.Tensor.clone = orig_clone
-        assert clone_calls_dense[0] == 0, f"dense vision span must skip clone, got {clone_calls_dense[0]}"
-        assert torch.equal(vis_d["visual.a.weight"], dense_t1) and torch.equal(vis_d["visual.b.weight"], dense_t2)
-
-        # Sparse (<90%): large gap tensor in middle (skipped text key) forces cloning
-        gap_blob = b"\x00" * 4096
-        sparse_p = _write_safetensors(
-            root / "vis_sparse.safetensors",
-            {
-                "visual.a.weight": _tensor_entry(dense_t1, "F32"),
-                "model.layers.0.input_layernorm.weight": ("U8", [len(gap_blob)], gap_blob),
-                "visual.b.weight": _tensor_entry(dense_t2, "F32"),
-            },
-        )
-        hdr_s = qf_fast_clip.inspect_clip_checkpoint(str(sparse_p), type_name="minimax")
-        clone_calls_sparse = [0]
-
-        def _spy_clone_sp(self_t: Any, *a: Any, **kw: Any) -> Any:
-            clone_calls_sparse[0] += 1
-            return orig_clone(self_t, *a, **kw)
-
-        torch.Tensor.clone = _spy_clone_sp
-        try:
-            _tok, vis_s = _ca._read_small_aux_tensors(  # noqa: SLF001
-                str(sparse_p), hdr_s, torch, include_text=False, include_vision=True, target_dtype=torch.float32
-            )
-        finally:
-            torch.Tensor.clone = orig_clone
-        assert clone_calls_sparse[0] == 2, f"sparse vision span must clone both tensors, got {clone_calls_sparse[0]}"
-        assert torch.equal(vis_s["visual.a.weight"], dense_t1) and torch.equal(vis_s["visual.b.weight"], dense_t2)
-
-        # Exact 0.90 boundary (144/160 = 0.90 -> 0 clones) vs below (140/160 = 0.875 -> clones)
-        b_90 = torch.arange(36, dtype=torch.float32)  # 144 B
-        b_90_p = _write_safetensors(
-            root / "vis_exact_90.safetensors",
-            {
-                "visual.a.weight": _tensor_entry(b_90, "F32"),
-                "model.layers.0.input_layernorm.weight": ("U8", [16], b"\x00" * 16),
-                "visual.b.weight": ("U8", [0], b""),
-            },
-        )
-        hdr_90 = qf_fast_clip.inspect_clip_checkpoint(str(b_90_p), type_name="minimax")
-        b_90_p_span = _write_safetensors(
-            root / "vis_exact_90_span.safetensors",
-            {
-                "visual.a.weight": _tensor_entry(b_90[:18], "F32"),  # 72 B
-                "model.layers.0.input_layernorm.weight": ("U8", [16], b"\x00" * 16),  # 16 B gap
-                "visual.b.weight": _tensor_entry(b_90[18:], "F32"),  # 72 B -> total span 160 B, surviving 144 B (0.90 exact)
-            },
-        )
-        hdr_90s = qf_fast_clip.inspect_clip_checkpoint(str(b_90_p_span), type_name="minimax")
-        c_90 = [0]
-        torch.Tensor.clone = lambda self_t, *a, **kw: (c_90.__setitem__(0, c_90[0] + 1), orig_clone(self_t, *a, **kw))[1]
-        try:
-            _ca._read_small_aux_tensors(str(b_90_p_span), hdr_90s, torch, include_text=False, include_vision=True, target_dtype=torch.float32)  # noqa: SLF001
-        finally:
-            torch.Tensor.clone = orig_clone
-        assert c_90[0] == 0, f"exact 0.90 utilization must stay zero-copy, got clones={c_90[0]}"
-        del hdr_90
-
-        b_below = _write_safetensors(
-            root / "vis_below_90_span.safetensors",
-            {
-                "visual.a.weight": _tensor_entry(b_90[:17], "F32"),  # 68 B
-                "model.layers.0.input_layernorm.weight": ("U8", [20], b"\x00" * 20),  # 20 B gap
-                "visual.b.weight": _tensor_entry(b_90[18:], "F32"),  # 72 B -> total span 160 B, surviving 140 B (0.875)
-            },
-        )
-        hdr_b90 = qf_fast_clip.inspect_clip_checkpoint(str(b_below), type_name="minimax")
-        c_b90 = [0]
-        torch.Tensor.clone = lambda self_t, *a, **kw: (c_b90.__setitem__(0, c_b90[0] + 1), orig_clone(self_t, *a, **kw))[1]
-        try:
-            _ca._read_small_aux_tensors(str(b_below), hdr_b90, torch, include_text=False, include_vision=True, target_dtype=torch.float32)  # noqa: SLF001
-        finally:
-            torch.Tensor.clone = orig_clone
-        assert c_b90[0] == 2, f"0.875 utilization must clone both tensors, got {c_b90[0]}"
-
-        # include_text=True, include_vision=True MUST clone even when 100% dense
-        c_both = [0]
-        torch.Tensor.clone = lambda self_t, *a, **kw: (c_both.__setitem__(0, c_both[0] + 1), orig_clone(self_t, *a, **kw))[1]
-        try:
-            _ca._read_small_aux_tensors(str(dense_p), hdr_d, torch, include_text=True, include_vision=True, target_dtype=torch.float32)  # noqa: SLF001
-        finally:
-            torch.Tensor.clone = orig_clone
-        assert c_both[0] == 2, f"include_text=True must force clone, got {c_both[0]}"
-
-        # Pure text (include_text=True, include_vision=False) excludes visual.* cleanly
-        text_vis_p = _write_safetensors(
-            root / "pure_text.safetensors",
-            {
-                "text_connector.w.weight": _tensor_entry(torch.ones((2, 2), dtype=torch.float32), "F32"),
-                "visual.v.weight": _tensor_entry(torch.ones((2, 2), dtype=torch.float32), "F32"),
-            },
-        )
-        hdr_tv = qf_fast_clip.inspect_clip_checkpoint(str(text_vis_p), type_name="minimax")
-        _tok_pt, aux_pt = _ca._read_small_aux_tensors(str(text_vis_p), hdr_tv, torch, include_text=True, include_vision=False, target_dtype=torch.float32)  # noqa: SLF001
-        assert set(aux_pt.keys()) == {"text_connector.w.weight"}
-
-        # CWE-400 pin-amplification regression: 4 MiB quantized I8 weight + 8 B BF16 bias MUST NOT pin 4 MiB bytearray!
-        big_i8 = torch.zeros((1024, 4096), dtype=torch.int8)  # 4 MiB
-        big_sc = torch.ones((1024, 1), dtype=torch.float32)
-        tiny_bias = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.bfloat16)  # 8 B
-        mix_q_p = _write_safetensors(
-            root / "vis_mix_quant_bias.safetensors",
-            {
-                "visual.q.weight": _tensor_entry(big_i8, "I8"),
-                "visual.q.weight_scale": _tensor_entry(big_sc, "F32"),
-                "visual.q.bias": _tensor_entry(tiny_bias, "BF16"),
-                "visual.q.comfy_quant": _cq_entry({"format": "int8_tensorwise", "convrot": False}),
-            },
-        )
-        hdr_mq = qf_fast_clip.inspect_clip_checkpoint(str(mix_q_p), type_name="minimax")
-        _tok_mq, aux_mq = _ca._read_small_aux_tensors(str(mix_q_p), hdr_mq, torch, include_text=False, include_vision=True, target_dtype=torch.bfloat16)  # noqa: SLF001
-        assert aux_mq["visual.q.bias"].untyped_storage().nbytes() == 8, aux_mq["visual.q.bias"].untyped_storage().nbytes()
-        assert torch.equal(aux_mq["visual.q.bias"], tiny_bias)
-
-        # SM75 BF16->FP16 cast span regression: 4 MiB BF16 weight (cast!) + 8 B FP32 bias MUST NOT pin 4 MiB bytearray!
-        big_bf16 = torch.ones((1024, 2048), dtype=torch.bfloat16)  # 4 MiB
-        tiny_f32 = torch.tensor([1.5, -2.5], dtype=torch.float32)  # 8 B
-        mix_cast_p = _write_safetensors(
-            root / "vis_mix_cast_bias.safetensors",
-            {
-                "visual.big.weight": _tensor_entry(big_bf16, "BF16"),
-                "visual.small.bias": _tensor_entry(tiny_f32, "F32"),
-            },
-        )
-        hdr_mc = qf_fast_clip.inspect_clip_checkpoint(str(mix_cast_p), type_name="minimax")
-        _tok_mc, aux_mc = _ca._read_small_aux_tensors(str(mix_cast_p), hdr_mc, torch, include_text=False, include_vision=True, target_dtype=torch.float16)  # noqa: SLF001
-        assert aux_mc["visual.small.bias"].untyped_storage().nbytes() == 8, aux_mc["visual.small.bias"].untyped_storage().nbytes()
-        assert torch.equal(aux_mc["visual.small.bias"], tiny_f32)
-
-        # _read_coalesced_st_spans negative span_lo & truncated EOF fail-closed
-        import io as _io  # noqa: PLC0415
-        _assert_raises(RuntimeError, _ca._read_coalesced_st_spans, _io.BytesIO(b"\x00" * 16), 0, [(-16, 4, [("x", -2, 4)])], 16)  # noqa: SLF001
-        _assert_raises(RuntimeError, _ca._read_coalesced_st_spans, _io.BytesIO(b"\x00" * 4), 0, [(0, 8, [("x", 0, 8)])], 8)  # noqa: SLF001
-
-        # Mutation arms for aligned_lo = cur_lo & _SPAN_ALIGN_MASK and (rel_off % itemsize) != 0 copy fallback
-        import types as _types  # noqa: PLC0415
-        _ca_src = Path(_ca.__file__).read_text(encoding="utf-8")
-        def _mk_ca_mut(old_s: str, new_s: str, name_m: str) -> Any:
-            assert old_s in _ca_src, f"missing mutation anchor: {old_s!r}"
-            mm = _types.ModuleType(name_m)
-            mm.__dict__.update(_ca.__dict__)
-            exec(compile(_ca_src.replace(old_s, new_s, 1), _ca.__file__, "exec"), mm.__dict__)
-            return mm
-
-        mut_no_align = _mk_ca_mut("aligned_lo = cur_lo & _SPAN_ALIGN_MASK", "aligned_lo = cur_lo", "_ca_mut_no_align")
-        assert mut_no_align._coalesce_st_spans([("b", 2, 4), ("f", 4, 8)])[0][0] == 2  # noqa: SLF001
-
-        mut_no_unalign_copy = _mk_ca_mut(
-            "if (rel_off % itemsize) != 0:",
-            "if False:",
-            "_ca_mut_no_unalign_copy",
-        )
-        raw_ua_m = bytearray(6)
-        raw_ua_m[2:6] = bytes(fp_val.view(torch.uint8).tolist())
-        t_ua_m = mut_no_unalign_copy._tensor_from_owned_span(  # noqa: SLF001
-            (raw_ua_m, 2, 4), {"dtype": "F32", "shape": [1]}, "unalign", torch, allow_shared_span_view=True
-        )
-        t_ua_m[0] = 99.0
-        # Without copy fallback, mutation illegally aliases the unaligned source buffer!
-        assert float(torch.frombuffer(raw_ua_m, dtype=torch.float32, count=1, offset=2).item()) == 99.0
-
-    # (b) _move_vision_root_to_device_fast: storage dedup (params + buffers + transposed (2,3)/(3,2) + offset + 2x64MiB ring + finally sync)
-    def _make_fake_cuda_env(
-        *,
-        fail_h2d_at: int | None = None,
-        fail_record_at: int | None = None,
-        fail_pin_at: int | None = None,
-        fail_ev_sync: bool = False,
-        fail_cuda_sync: bool = False,
-    ) -> tuple[Any, Any, list[Any]]:
-        ops: list[Any] = []
-        fake_dev = SimpleNamespace(type="cuda", index=0)
-        h2d_count = [0]
-        rec_count = [0]
-        pin_count = [0]
-
-        class _FakeTensorBox:
-            def __init__(self, real: torch.Tensor) -> None:
-                self._t = real
-
-            def copy_(self, src: Any, non_blocking: bool = False) -> Any:
-                src_real = src._t if isinstance(src, _FakeTensorBox) else src
-                if non_blocking:
-                    idx = h2d_count[0]
-                    h2d_count[0] += 1
-                    ops.append(("h2d_nb", idx, int(src_real.numel())))
-                    if fail_h2d_at is not None and idx == fail_h2d_at:
-                        raise RuntimeError("injected h2d error")
-                else:
-                    ops.append(("stage_copy", int(src_real.numel())))
-                self._t.copy_(src_real)
-                return self
-
-            def __getitem__(self, slc: Any) -> Any:
-                return _FakeTensorBox(self._t[slc])
-
-            def untyped_storage(self) -> Any:
-                return self._t.untyped_storage()
-
-            def set_(self, st: Any, off: int, sz: tuple[int, ...], stride: tuple[int, ...]) -> Any:
-                self._t.set_(st, off, sz, stride)
-                return self._t
-
-        class _FakeEvent:
-            def __init__(self) -> None:
-                self.eid = len([o for o in ops if o[0] == "ev_new"])
-                ops.append(("ev_new", self.eid))
-
-            def record(self) -> None:
-                idx = rec_count[0]
-                rec_count[0] += 1
-                ops.append(("ev_record", self.eid, idx))
-                if fail_record_at is not None and idx == fail_record_at:
-                    raise RuntimeError("injected record error")
-
-            def synchronize(self) -> None:
-                ops.append(("ev_sync", self.eid))
-                if fail_ev_sync:
-                    raise RuntimeError("secondary ev sync error")
-
-        def _fake_empty(shape: Any, dtype: Any = None, device: Any = None, pin_memory: bool = False) -> Any:
-            if pin_memory:
-                pidx = pin_count[0]
-                pin_count[0] += 1
-                ops.append(("pin_alloc", tuple(shape)))
-                if fail_pin_at is not None and pidx == fail_pin_at:
-                    raise RuntimeError("pinned alloc failed")
-                return _FakeTensorBox(torch.empty(shape, dtype=dtype))
-            if device is fake_dev:
-                if tuple(shape) == (0,):
-                    return torch.empty(shape, dtype=dtype)
-                ops.append(("arena_alloc", tuple(shape)))
-                return _FakeTensorBox(torch.empty(shape, dtype=dtype))
-            return torch.empty(shape, dtype=dtype)
-
-        def _fake_cuda_sync(_d: Any = None) -> None:
-            ops.append(("cuda_sync",))
-            if fail_cuda_sync:
-                raise RuntimeError("secondary cuda sync error")
-
-        fake_cuda = SimpleNamespace(
-            Event=_FakeEvent,
-            device=lambda _d: contextlib.nullcontext(),
-            synchronize=_fake_cuda_sync,
-        )
-        fake_torch = SimpleNamespace(
-            uint8=torch.uint8,
-            strided=torch.strided,
-            empty=_fake_empty,
-            cuda=fake_cuda,
-        )
-        return fake_torch, fake_dev, ops
-
-    base = torch.arange(12, dtype=torch.float32)
-    other_bf16 = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.bfloat16)
-    v_mod = torch.nn.Module()
-    v_mod.p_a = torch.nn.Parameter(base[:6].view(2, 3))
-    v_mod.register_buffer("b_t", base[:6].view(2, 3).t())  # (3,2) transposed alias of p_a!
-    v_mod.register_buffer("b_off", base[6:].view(3, 2))    # offset=6 alias of same storage!
-    v_mod.p_bf16 = torch.nn.Parameter(other_bf16)          # distinct mixed-dtype storage
-    v_mod.register_buffer("b_empty", torch.empty((0,), dtype=torch.float32))
-    assert v_mod.p_a.untyped_storage().data_ptr() == v_mod.b_t.untyped_storage().data_ptr() == v_mod.b_off.untyped_storage().data_ptr()
-    orig_p_a = v_mod.p_a.clone()
-    orig_b_t = v_mod.b_t.clone()
-    orig_b_off = v_mod.b_off.clone()
-    orig_b_t_stride = v_mod.b_t.stride()
-    orig_bf16 = v_mod.p_bf16.clone()
-
-    fake_torch, fake_dev, ops = _make_fake_cuda_env()
-    orig_chunk = _ca._VISION_H2D_CHUNK_BYTES  # noqa: SLF001
-    _ca._VISION_H2D_CHUNK_BYTES = 16  # noqa: SLF001
-    try:
-        # Stub .to() only for the empty tensor
-        orig_to = torch.Tensor.to
-        torch.Tensor.to = lambda self_t, dev=None, *a, **kw: self_t if dev is fake_dev else orig_to(self_t, dev, *a, **kw)
-        try:
-            _ca._move_vision_root_to_device_fast(v_mod, fake_dev, fake_torch)  # noqa: SLF001
-        finally:
-            torch.Tensor.to = orig_to
-    finally:
-        _ca._VISION_H2D_CHUNK_BYTES = orig_chunk  # noqa: SLF001
-
-    pin_allocs = [o for o in ops if o[0] == "pin_alloc"]
-    assert len(pin_allocs) == 2 and all(o[1] == (16,) for o in pin_allocs), ops
-    h2d_ops = [o for o in ops if o[0] == "h2d_nb"]
-    # 48 B shared storage (copied ONCE: 16+16+16) + 8 B BF16 storage (8) => 4 chunks total, 56 bytes total
-    assert sum(o[2] for o in h2d_ops) == 48 + 8 and len(h2d_ops) == 4, h2d_ops
-    # Slot 0 MUST be synchronized BEFORE chunk 2 reuses slot 0!
-    idx_sync_0 = next(i for i, o in enumerate(ops) if o == ("ev_sync", 0))
-    idx_h2d_2 = next(i for i, o in enumerate(ops) if o[0] == "h2d_nb" and o[1] == 2)
-    assert idx_sync_0 < idx_h2d_2, ops
-    # Aliasing, shapes, strides, mixed dtype values all preserved!
-    assert (
-        v_mod.p_a.untyped_storage().data_ptr()
-        == v_mod.b_t.untyped_storage().data_ptr()
-        == v_mod.b_off.untyped_storage().data_ptr()
-        == v_mod.p_bf16.untyped_storage().data_ptr()
-    )
-    assert tuple(v_mod.p_a.shape) == (2, 3) and tuple(v_mod.b_t.shape) == (3, 2)
-    assert v_mod.b_t.stride() == orig_b_t_stride
-    assert torch.equal(v_mod.p_a, orig_p_a) and torch.equal(v_mod.b_t, orig_b_t)
-    assert torch.equal(v_mod.b_off, orig_b_off) and torch.equal(v_mod.p_bf16, orig_bf16)
-
-    # Error cleanup in finally: (1) mid-loop H2D failure still syncs pending events
-    v_err = torch.nn.Module()
-    v_err.p = torch.nn.Parameter(torch.arange(16, dtype=torch.float32))  # 64 B -> 4 chunks of 16 B
-    ft_e1, fd_e1, ops_e1 = _make_fake_cuda_env(fail_h2d_at=1)
-    _ca._VISION_H2D_CHUNK_BYTES = 16  # noqa: SLF001
-    try:
-        _assert_raises(RuntimeError, _ca._move_vision_root_to_device_fast, v_err, fd_e1, ft_e1)  # noqa: SLF001
-    finally:
-        _ca._VISION_H2D_CHUNK_BYTES = orig_chunk  # noqa: SLF001
-    assert ("ev_sync", 0) in ops_e1, ops_e1
-
-    # Error cleanup in finally: (2) Event.record failure after copy_ invokes cuda.synchronize
-    ft_e2, fd_e2, ops_e2 = _make_fake_cuda_env(fail_record_at=0)
-    _ca._VISION_H2D_CHUNK_BYTES = 16  # noqa: SLF001
-    try:
-        _assert_raises(RuntimeError, _ca._move_vision_root_to_device_fast, v_err, fd_e2, ft_e2)  # noqa: SLF001
-    finally:
-        _ca._VISION_H2D_CHUNK_BYTES = orig_chunk  # noqa: SLF001
-    assert ("cuda_sync",) in ops_e2, ops_e2
-
-    # Error cleanup in finally: (3) original H2D/record exception MUST NOT be masked by secondary sync failure
-    ft_e3, fd_e3, ops_e3 = _make_fake_cuda_env(fail_h2d_at=1, fail_ev_sync=True, fail_cuda_sync=True)
-    _ca._VISION_H2D_CHUNK_BYTES = 16  # noqa: SLF001
-    exc_e3: BaseException | None = None
-    try:
-        try:
-            _ca._move_vision_root_to_device_fast(v_err, fd_e3, ft_e3)  # noqa: SLF001
-        except RuntimeError as exc:
-            exc_e3 = exc
-    finally:
-        _ca._VISION_H2D_CHUNK_BYTES = orig_chunk  # noqa: SLF001
-    assert exc_e3 is not None and "injected h2d error" in str(exc_e3), exc_e3
-    assert ("cuda_sync",) in ops_e3 and ("ev_sync", 0) in ops_e3
-
-    # pin_memory=True alloc failure (slot 0 and slot 1) falls back cleanly to v_root.to(target_dev)
-    for bad_slot in (0, 1):
-        pin_fb: list[Any] = []
-        ft_p, fd_p, _ops_p = _make_fake_cuda_env(fail_pin_at=bad_slot)
-        v_pin = SimpleNamespace(
-            parameters=lambda: [torch.arange(8, dtype=torch.float32)],
-            buffers=lambda: [],
-            to=lambda d, _fb=pin_fb: _fb.append(d),
-        )
-        _ca._move_vision_root_to_device_fast(v_pin, fd_p, ft_p)  # noqa: SLF001
-        assert pin_fb == [fd_p], f"pin_memory failure at slot {bad_slot} did not fall back"
-
-    # is_quantized / is_conj / is_neg fallback to v_root.to(target_dev)
-    for label_fb, fake_t in (
-        ("non_cpu", SimpleNamespace(device=SimpleNamespace(type="mps"), is_sparse=False)),
-        ("quantized", SimpleNamespace(device=SimpleNamespace(type="cpu"), is_sparse=False, is_quantized=True)),
-        ("conj", SimpleNamespace(device=SimpleNamespace(type="cpu"), is_sparse=False, is_conj=lambda: True, untyped_storage=lambda: None)),
-        ("neg", SimpleNamespace(device=SimpleNamespace(type="cpu"), is_sparse=False, is_neg=lambda: True, untyped_storage=lambda: None)),
-    ):
-        fallback_calls: list[Any] = []
-        fake_mod = SimpleNamespace(
-            parameters=lambda _t=fake_t: [_t],
-            buffers=lambda: [],
-            to=lambda d, _fb=fallback_calls: _fb.append(d),
-        )
-        _ca._move_vision_root_to_device_fast(fake_mod, fake_dev, fake_torch)  # noqa: SLF001
-        assert fallback_calls == [fake_dev], label_fb
-
-    # Mutation arm: removing pre-reuse ev.synchronize() leaves slot 0 unsynced before chunk 2
-    mut_no_ev_sync = _mk_ca_mut(
-        "if ring_pending[slot]:\n                            ring_events[slot].synchronize()",
-        "if False:\n                            ring_events[slot].synchronize()",
-        "_ca_mut_no_ev_sync",
-    )
-    ft_ms, fd_ms, ops_ms = _make_fake_cuda_env()
-    mut_no_ev_sync._VISION_H2D_CHUNK_BYTES = 16  # noqa: SLF001
-    v_ms = torch.nn.Module()
-    v_ms.p = torch.nn.Parameter(torch.arange(16, dtype=torch.float32))
-    mut_no_ev_sync._move_vision_root_to_device_fast(v_ms, fd_ms, ft_ms)  # noqa: SLF001
-    ms_syncs = [i for i, o in enumerate(ops_ms) if o == ("ev_sync", 0)]
-    ms_h2d_2 = next(i for i, o in enumerate(ops_ms) if o[0] == "h2d_nb" and o[1] == 2)
-    assert all(i > ms_h2d_2 for i in ms_syncs), ops_ms
-
-    # (c) preprocess_embed immediate offload + inference_mode escape + M08 mutations
-    def _run_preprocess_contract(ca_mod: Any, *, raise_in_fn: bool = False, raise_in_store: bool = False, cache_hit: bool = False) -> tuple[bool, bool, bool]:
-        class _NoopLib:
-            def qf_last_error(self) -> bytes:
-                return b""
-
-            def qf_clip_destroy(self, _h: Any) -> None:
-                pass
-
-        seen_inf: list[bool] = []
-        offload_calls: list[int] = []
-
-        class _VisTr(torch.nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.visual = torch.nn.Linear(4, 4, bias=False)
-                # Ensure text_connector is None to cover tc is None path!
-                self.text_connector = None
-
-            def preprocess_embed(self, _emb: Any, _dev: Any) -> Any:
-                seen_inf.append(bool(torch.is_inference_mode_enabled()))
-                if raise_in_fn:
-                    raise RuntimeError("vit boom")
-                toks = torch.ones((2, 4), dtype=torch.float32)
-                return toks, {"deepstack": [torch.zeros((1, 4), dtype=torch.float32)]}
-
-            def forward(self, _x: Any, embeds: Any = None, **_kw: Any) -> Any:
-                return embeds, embeds
-
-        info = qf_capi.QFClipInfo()
-        info.struct_size = ctypes.sizeof(qf_capi.QFClipInfo)
-        info.arch = qf_capi.QF_CLIP_ARCH_QWEN3
-        info.hidden_size = 4
-        info.num_layers = 1
-        info.act_dtype = qf_capi.QF_DTYPE_FP32
-        holder = qf_fast_clip._FastClipHandleHolder(  # noqa: SLF001
-            lib=_NoopLib(),
-            clip_handle=0x9101,
-            info=info,
-            device_id=0,
-            unload_after_encode=False,
-            real_path="/fake/vis.safetensors",
-            cfg_snapshot={"attn_backend": "auto"},
-            ckpt_stat4=(1, 1, 1, 1),
-        )
-        te = torch.nn.Module()
-        te.transformer = _VisTr()
-        fake_clip = SimpleNamespace(
-            cond_stage_model=te,
-            patcher=SimpleNamespace(load_device=torch.device("cpu"), offload_device=torch.device("cpu")),
-        )
-        orig_offload = ca_mod._offload_single_aux_module  # noqa: SLF001
-        ca_mod._offload_single_aux_module = lambda m, d, t: (offload_calls.append(1), orig_offload(m, d, t))[1]  # noqa: SLF001
-        try:
-            ca_mod._attach_fast_clip_adapters(fake_clip, holder, {}, torch)  # noqa: SLF001
-            if raise_in_store:
-                holder.store_vision_cache = lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("cache write boom"))
-            emb_arg = {"type": "image", "data": torch.zeros((1, 4, 4, 3), dtype=torch.float32)}
-            if cache_hit:
-                key_pair = holder.compute_vision_cache_key(
-                    te.transformer._wrapped_box[0], 0, (emb_arg, torch.device("cpu")), {}, torch  # noqa: SLF001
-                )
-                assert key_pair is not None
-                holder.store_vision_cache(key_pair[0], (torch.zeros((2, 4)), {"deepstack": []}), torch)
-            any_inf = False
-            with torch.inference_mode():
-                try:
-                    res = te.transformer.preprocess_embed(emb_arg, torch.device("cpu"))
-                    any_inf = bool(res[0].is_inference()) or any(bool(t.is_inference()) for t in res[1]["deepstack"])
-                except RuntimeError:
-                    pass
-            return (bool(seen_inf and seen_inf[0]), any_inf, len(offload_calls) >= 1)
-        finally:
-            ca_mod._offload_single_aux_module = orig_offload  # noqa: SLF001
-            holder.close()
-
-    in_inf, out_is_inf, did_offload = _run_preprocess_contract(_ca)
-    assert in_inf is True and out_is_inf is False and did_offload is True
-    assert _run_preprocess_contract(_ca, raise_in_fn=True)[2] is True
-    assert _run_preprocess_contract(_ca, raise_in_store=True)[2] is True
-    assert _run_preprocess_contract(_ca, cache_hit=True)[2] is True
-
-    # M08 mutations: dropping `finally: _offload_aux_modules()` or dropping `_clone_out_of_inference_mode` MUST fail!
-    def _compile_ca_mutant(old: str, new: str) -> Any:
-        import types as _types  # noqa: PLC0415
-
-        src = Path(_ca.__file__).read_text(encoding="utf-8")
-        assert old in src, f"mutation anchor missing: {old!r}"
-        mod_mut = _types.ModuleType("_ca_mut_m08")
-        mod_mut.__dict__.update(_ca.__dict__)
-        exec(compile(src.replace(old, new, 1), _ca.__file__, "exec"), mod_mut.__dict__)
-        return mod_mut
-
-    mut_no_offload = _compile_ca_mutant(
-        "                                        finally:\n"
-        "                                            if exc_in_pre or _should_offload_vision_after_preprocess(\n"
-        "                                                h_live, target_dev, _vr_refs, torch_mod\n"
-        "                                            ):\n"
-        "                                                _offload_aux_modules()",
-        "                                        finally:\n                                            pass",
-    )
-    assert _run_preprocess_contract(mut_no_offload, raise_in_fn=True)[2] is False
-
-    mut_no_escape = _compile_ca_mutant(
-        "out_val = _clone_out_of_inference_mode(raw_out_val, torch_mod)",
-        "out_val = raw_out_val",
-    )
-    assert _run_preprocess_contract(mut_no_escape)[1] is True
-
-    # (d) _BgVisionPrefetcher cancel/join/timeout zero late publish + _post_unload_cb thin-wrap
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        st_p = _write_safetensors(
-            root / "bg_vis.safetensors",
-            {
-                "model.layers.0.input_layernorm.weight": ("BF16", [4], b"\x00" * 8),
-                "visual.w.weight": _tensor_entry(torch.ones((2, 2), dtype=torch.float32), "F32"),
-            },
-        )
-        hdr = qf_fast_clip.inspect_clip_checkpoint(str(st_p), type_name="minimax")
-        entered = threading.Event()
-        release = threading.Event()
-        orig_read_aux = _ca._read_small_aux_tensors  # noqa: SLF001
-
-        def _slow_read_aux(*_a: Any, **_kw: Any) -> Any:
-            entered.set()
-            release.wait(timeout=2.0)
-            return {}, {"visual.w.weight": torch.ones((2, 2), dtype=torch.float32)}
-
-        _ca._read_small_aux_tensors = _slow_read_aux  # noqa: SLF001
-        try:
-            pf = _ca._BgVisionPrefetcher(real_path=str(st_p), hdr_info=hdr, torch_mod=torch, aux_dtype=torch.float32)  # noqa: SLF001
-            assert pf.start() is True
-            assert entered.wait(timeout=1.0)
-            # Cancel before worker finishes -> timed-out cancel returns False, then after release NO late publish!
-            assert pf.cancel_and_join(timeout_s=0.02) is False
-            release.set()
-            if pf._thread is not None:  # noqa: SLF001
-                pf._thread.join(timeout=1.0)  # noqa: SLF001
-            assert pf._prefetched_sd is None  # noqa: SLF001
-            assert pf.consume() == (False, None)
-
-            # Timeout inside consume() also bumps generation and prevents late publish!
-            entered.clear()
-            release.clear()
-            pf2 = _ca._BgVisionPrefetcher(real_path=str(st_p), hdr_info=hdr, torch_mod=torch, aux_dtype=torch.float32)  # noqa: SLF001
-            assert pf2.start() is True
-            assert entered.wait(timeout=1.0)
-            assert pf2.consume(timeout_s=0.02) == (False, None)
-            release.set()
-            if pf2._thread is not None:  # noqa: SLF001
-                pf2._thread.join(timeout=1.0)  # noqa: SLF001
-            assert pf2._prefetched_sd is None  # noqa: SLF001
-
-            # _worker exception falls back cleanly to synchronous _read_small_aux_tensors
-            def _boom_read_aux(*_a: Any, **_kw: Any) -> Any:
-                raise RuntimeError("bg worker boom")
-
-            _ca._read_small_aux_tensors = _boom_read_aux  # noqa: SLF001
-            pf_err = _ca._BgVisionPrefetcher(real_path=str(st_p), hdr_info=hdr, torch_mod=torch, aux_dtype=torch.float32)  # noqa: SLF001
-            assert pf_err.start() is True
-            assert pf_err.consume(timeout_s=1.0) == (False, None)
-            _ca._read_small_aux_tensors = _slow_read_aux  # noqa: SLF001
-
-            # Mutation arm: dropping `_cancel_ev.is_set() or _gen != my_gen` allows late publish!
-            mut_late_pub = _mk_ca_mut(
-                "if self._cancel_ev.is_set() or self._gen != my_gen:",
-                "if False:",
-                "_ca_mut_late_pub",
-            )
-            mut_late_pub._read_small_aux_tensors = _slow_read_aux  # noqa: SLF001
-            entered.clear()
-            release.clear()
-            pf_mut = mut_late_pub._BgVisionPrefetcher(real_path=str(st_p), hdr_info=hdr, torch_mod=torch, aux_dtype=torch.float32)  # noqa: SLF001
-            assert pf_mut.start() is True
-            assert entered.wait(timeout=1.0)
-            assert pf_mut.cancel_and_join(timeout_s=0.02) is False
-            release.set()
-            if pf_mut._thread is not None:  # noqa: SLF001
-                pf_mut._thread.join(timeout=1.0)  # noqa: SLF001
-            assert pf_mut._prefetched_sd is not None  # noqa: SLF001 (mutation must kill zero-late-publish oracle!)
-
-            # _attach_fast_clip_adapters mid-attach exception leaks 0 threads (install_aux_vram_guard & _install_prompt_text_recorder)
-            for fail_site in ("guard", "recorder"):
-                entered.clear()
-                release.clear()
-                orig_guard = _ca.install_aux_vram_guard
-                orig_rec = _ca._install_prompt_text_recorder  # noqa: SLF001
-                orig_env_le = os.environ.get("QF_CLIP_BG_VISION_PREFETCH")
-                os.environ["QF_CLIP_BG_VISION_PREFETCH"] = "1"
-                if fail_site == "guard":
-                    _ca.install_aux_vram_guard = lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("guard boom"))
-                else:
-                    def _boom_rec(*_a: Any, **_kw: Any) -> None:
-                        entered.wait(timeout=1.0)
-                        release.set()
-                        raise RuntimeError("rec boom")
-                    _ca._install_prompt_text_recorder = _boom_rec  # noqa: SLF001
-                class _LeakLib:
-                    def qf_last_error(self) -> bytes:
-                        return b""
-                    def qf_clip_destroy(self, _h: Any) -> None:
-                        pass
-                info_lk = qf_capi.QFClipInfo()
-                info_lk.struct_size = ctypes.sizeof(qf_capi.QFClipInfo)
-                info_lk.arch = qf_capi.QF_CLIP_ARCH_QWEN3
-                info_lk.hidden_size = 4
-                info_lk.num_layers = 1
-                info_lk.act_dtype = qf_capi.QF_DTYPE_FP32
-                h_lk = qf_fast_clip._FastClipHandleHolder(lib=_LeakLib(), clip_handle=0x9301, info=info_lk, device_id=0, unload_after_encode=False)  # noqa: SLF001
-                te_lk = torch.nn.Module()
-                te_lk.transformer = torch.nn.Module()
-                te_lk.transformer.visual = torch.nn.Linear(2, 2, bias=False, device="meta")
-                te_lk.transformer.forward = lambda *_a, **_kw: None
-                fc_lk = SimpleNamespace(cond_stage_model=te_lk, patcher=SimpleNamespace(load_device=torch.device("cpu"), offload_device=torch.device("cpu")))
-                try:
-                    _assert_raises(RuntimeError, _ca._attach_fast_clip_adapters, fc_lk, h_lk, {}, torch, real_path=str(st_p), hdr_info=hdr, aux_dtype=torch.float32)  # noqa: SLF001
-                finally:
-                    _ca.install_aux_vram_guard = orig_guard
-                    _ca._install_prompt_text_recorder = orig_rec  # noqa: SLF001
-                    if orig_env_le is None:
-                        os.environ.pop("QF_CLIP_BG_VISION_PREFETCH", None)
-                    else:
-                        os.environ["QF_CLIP_BG_VISION_PREFETCH"] = orig_env_le
-                    release.set()
-                    h_lk.close()
-                alive_bg = [t for t in threading.enumerate() if t.name == "qf-bg-vision-prefetch" and t.is_alive()]
-                assert not alive_bg, f"leaked bg prefetch thread on {fail_site}: {alive_bg}"
-
-            # _attach_fast_clip_adapters with QF_CLIP_BG_VISION_PREFETCH=1 wraps _post_unload_cb (no parallel holder field)
-            import functools as _functools  # noqa: PLC0415
-            for lifecycle in ("close", "close_if_idle", "retire_for_full_unload", "retire_none_handle", "destroy_nonblocking", "encode_post_unload", "wraps_retire"):
-                entered.clear()
-                release.clear()
-                class _NoopLib2:
-                    def qf_last_error(self) -> bytes:
-                        return b""
-                    def qf_clip_destroy(self, _h: Any) -> None:
-                        pass
-                    def qf_clip_unload_vram(self, _h: Any, freed_ptr: Any) -> int:
-                        return qf_capi.QF_OK
-                    def qf_clip_encode(self, _h: Any, ep_p: Any) -> int:
-                        ep = ep_p._obj
-                        fill = torch.zeros((int(ep.out_hidden_bytes) // 4,), dtype=torch.float32)
-                        ctypes.memmove(int(ep.out_hidden_dev), int(fill.data_ptr()), int(ep.out_hidden_bytes))
-                        return qf_capi.QF_OK
-                info2 = qf_capi.QFClipInfo()
-                info2.struct_size = ctypes.sizeof(qf_capi.QFClipInfo)
-                info2.arch = qf_capi.QF_CLIP_ARCH_QWEN3
-                info2.hidden_size = 4
-                info2.num_layers = 1
-                info2.act_dtype = qf_capi.QF_DTYPE_FP32
-                h2 = qf_fast_clip._FastClipHandleHolder(  # noqa: SLF001
-                    lib=_NoopLib2(),
-                    clip_handle=0x9201,
-                    info=info2,
-                    device_id=0,
-                    unload_after_encode=(lifecycle == "encode_post_unload"),
-                )
-                before_fields = set(h2.__dict__.keys())
-                te2 = torch.nn.Module()
-                te2.transformer = torch.nn.Module()
-                te2.transformer.visual = torch.nn.Linear(2, 2, bias=False, device="meta")
-                te2.transformer.forward = lambda *_a, **_kw: None
-                fc2 = SimpleNamespace(
-                    cond_stage_model=te2,
-                    patcher=SimpleNamespace(load_device=torch.device("cpu"), offload_device=torch.device("cpu")),
-                )
-                orig_env = os.environ.get("QF_CLIP_BG_VISION_PREFETCH")
-                os.environ["QF_CLIP_BG_VISION_PREFETCH"] = "1"
-                try:
-                    _ca._attach_fast_clip_adapters(  # noqa: SLF001
-                        fc2, h2, {}, torch, real_path=str(st_p), hdr_info=hdr, aux_dtype=torch.float32
-                    )
-                finally:
-                    if orig_env is None:
-                        os.environ.pop("QF_CLIP_BG_VISION_PREFETCH", None)
-                    else:
-                        os.environ["QF_CLIP_BG_VISION_PREFETCH"] = orig_env
-                # Strictly NO new parallel callback field on holder!
-                added_cb_fields = {k for k in set(h2.__dict__.keys()) - before_fields if "cb" in k or "prefetch" in k or "cancel" in k}
-                assert not added_cb_fields, f"unexpected parallel callback fields: {added_cb_fields}"
-                assert entered.wait(timeout=1.0)
-                cancel_hits = [0]
-                nb_hits = [0]
-                orig_pf_cancel = _ca._BgVisionPrefetcher.cancel_and_join  # noqa: SLF001
-                orig_pf_nb = _ca._BgVisionPrefetcher.cancel_nonblocking  # noqa: SLF001
-
-                def _spy_pf_cancel(self_pf: Any, timeout_s: float | None = None) -> bool:
-                    cancel_hits[0] += 1
-                    release.set()
-                    return orig_pf_cancel(self_pf, timeout_s=timeout_s)
-
-                def _spy_pf_nb(self_pf: Any) -> None:
-                    nb_hits[0] += 1
-                    release.set()
-                    orig_pf_nb(self_pf)
-
-                _ca._BgVisionPrefetcher.cancel_and_join = _spy_pf_cancel  # noqa: SLF001
-                _ca._BgVisionPrefetcher.cancel_nonblocking = _spy_pf_nb  # noqa: SLF001
-                try:
-                    if lifecycle == "wraps_retire":
-                        raw_cb = h2._post_unload_cb  # noqa: SLF001
-                        @_functools.wraps(raw_cb)
-                        def _wrapped_cb(_r: Any = raw_cb) -> None:
-                            _r()
-                        h2._post_unload_cb = _wrapped_cb  # noqa: SLF001
-                        assert h2.retire_for_full_unload() is True
-                        assert cancel_hits[0] == 1
-                    elif lifecycle == "retire_none_handle":
-                        h2.clip_handle = None
-                        assert h2.retire_for_full_unload() is False
-                        assert cancel_hits[0] == 1
-                    elif lifecycle == "destroy_nonblocking":
-                        h2.destroy_nonblocking()
-                        assert nb_hits[0] == 1 and cancel_hits[0] == 0
-                    elif lifecycle == "close":
-                        h2.close()
-                        assert cancel_hits[0] == 1
-                    elif lifecycle == "close_if_idle":
-                        assert h2.close_if_idle(non_blocking=True) is True
-                        assert cancel_hits[0] == 1
-                    elif lifecycle == "retire_for_full_unload":
-                        assert h2.retire_for_full_unload() is True
-                        assert cancel_hits[0] == 1
-                    else:
-                        # Real holder.encode() post-unload path (NOT manual unload_vram!)
-                        h2.encode(input_ids_host=torch.tensor([[1, 2]], dtype=torch.int32), torch_mod=torch)
-                        assert cancel_hits[0] == 1
-                finally:
-                    _ca._BgVisionPrefetcher.cancel_and_join = orig_pf_cancel  # noqa: SLF001
-                    _ca._BgVisionPrefetcher.cancel_nonblocking = orig_pf_nb  # noqa: SLF001
-                    release.set()
-                    h2.close()
-        finally:
-            _ca._read_small_aux_tensors = orig_read_aux  # noqa: SLF001
-
-    # (e) U13: _HostEmbedRowReader coalesced weight & scale reads + strict < boundaries + deferred PerToken NaN
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        w_i8 = torch.randint(-100, 100, (16, 8), dtype=torch.int8)
-        sc_f32 = torch.linspace(0.05, 0.8, 16, dtype=torch.float32).reshape(16, 1)
-        sc_f32[1, 0] = float("nan")  # unrequested NaN row between 0 and 2!
-        st_emb = _write_safetensors(
-            root / "emb_coal.safetensors",
-            {
-                "model.embed_tokens.weight": _tensor_entry(w_i8, "I8"),
-                "model.embed_tokens.weight_scale": _tensor_entry(sc_f32, "F32"),
-                "model.layers.0.input_layernorm.weight": ("BF16", [8], b"\x00" * 16),
-            },
-        )
-        hdr_e = qf_fast_clip.inspect_clip_checkpoint(str(st_emb), type_name="minimax")
-        rr = _ca._HostEmbedRowReader(  # noqa: SLF001
-            real_path=str(st_emb),
-            hdr_info=hdr_e,
-            embed_prefix="model.embed_tokens",
-            scale_by_sqrt_h=False,
-            torch_mod=torch,
-        )
-        # Coalesced [0, 2] spans unrequested NaN row 1 -> succeeds with w_io=1 < 2 and sc_io=1 < 2!
-        out_02 = rr.lookup(torch.tensor([[0, 2]], dtype=torch.int32), out_dtype=torch.float32, device=torch.device("cpu"), torch_mod=torch)
-        exp_02 = w_i8[[0, 2]].float() * sc_f32[[0, 2]]
-        assert torch.allclose(out_02[0], exp_02, atol=1e-6)
-        assert rr.last_lookup_row_reads == 2
-        assert rr.last_lookup_weight_io_reads == 1 < rr.last_lookup_row_reads
-        assert rr.last_lookup_scale_io_reads == 1 < rr.last_lookup_row_reads
-        assert rr.last_lookup_io_reads == 1 < rr.last_lookup_row_reads
-
-        # All-hot hit -> 0==0
-        _ = rr.lookup(torch.tensor([[0, 2]], dtype=torch.int32), out_dtype=torch.float32, device=torch.device("cpu"), torch_mod=torch)
-        assert (rr.last_lookup_row_reads, rr.last_lookup_io_reads, rr.last_lookup_weight_io_reads, rr.last_lookup_scale_io_reads) == (0, 0, 0, 0)
-
-        # Single cold row [4] -> 1==1
-        _ = rr.lookup(torch.tensor([[4]], dtype=torch.int32), out_dtype=torch.float32, device=torch.device("cpu"), torch_mod=torch)
-        assert (rr.last_lookup_row_reads, rr.last_lookup_io_reads, rr.last_lookup_weight_io_reads, rr.last_lookup_scale_io_reads) == (1, 1, 1, 1)
-
-        # Gap exceeding max_gap -> io == row == 2
-        orig_gap = _ca._EMBED_COALESCE_MAX_GAP_BYTES  # noqa: SLF001
-        _ca._EMBED_COALESCE_MAX_GAP_BYTES = 2  # noqa: SLF001
-        try:
-            _ = rr.lookup(torch.tensor([[6, 10]], dtype=torch.int32), out_dtype=torch.float32, device=torch.device("cpu"), torch_mod=torch)
-        finally:
-            _ca._EMBED_COALESCE_MAX_GAP_BYTES = orig_gap  # noqa: SLF001
-        assert (rr.last_lookup_row_reads, rr.last_lookup_io_reads, rr.last_lookup_weight_io_reads, rr.last_lookup_scale_io_reads) == (2, 2, 2, 2)
-
-        # Span exceeding _EMBED_COALESCE_MAX_SPAN_BYTES splits into 2 IO reads
-        orig_span = _ca._EMBED_COALESCE_MAX_SPAN_BYTES  # noqa: SLF001
-        _ca._EMBED_COALESCE_MAX_SPAN_BYTES = 16  # noqa: SLF001 (2 rows * 8 B = 16 B, 3-row span = 24 B > 16 B)
-        try:
-            _ = rr.lookup(torch.tensor([[12, 14]], dtype=torch.int32), out_dtype=torch.float32, device=torch.device("cpu"), torch_mod=torch)
-        finally:
-            _ca._EMBED_COALESCE_MAX_SPAN_BYTES = orig_span  # noqa: SLF001
-        assert rr.last_lookup_row_reads == 2 and rr.last_lookup_weight_io_reads == 2
-
-        # Empty ids (bsz==0 / seq_len==0) reset all 4 counters to 0 after prior cold read
-        for empty_shape in ((0, 3), (1, 0)):
-            _ = rr.lookup(torch.empty(empty_shape, dtype=torch.int32), out_dtype=torch.float32, device=torch.device("cpu"), torch_mod=torch)
-            assert (rr.last_lookup_row_reads, rr.last_lookup_io_reads, rr.last_lookup_weight_io_reads, rr.last_lookup_scale_io_reads) == (0, 0, 0, 0)
-
-        # All 5 embedding dtypes (I8, BF16, F16, F32, F8_E4M3) coalesce bit-exact
-        for dt_name, torch_dt, needs_sc in (
-            ("I8", torch.int8, True),
-            ("BF16", torch.bfloat16, False),
-            ("F16", torch.float16, False),
-            ("F32", torch.float32, False),
-            ("F8_E4M3", torch.float8_e4m3fn, True),
-        ):
-            w_5 = (torch.arange(32, dtype=torch.float32).reshape(4, 8) * 0.25).to(torch_dt)
-            entries_5: dict[str, Any] = {
-                "model.embed_tokens.weight": _tensor_entry(w_5, dt_name),
-                "model.layers.0.input_layernorm.weight": ("BF16", [8], b"\x00" * 16),
-            }
-            if needs_sc:
-                entries_5["model.embed_tokens.weight_scale"] = _tensor_entry(torch.full((4, 1), 0.5, dtype=torch.float32), "F32")
-            p_5 = _write_safetensors(root / f"emb_{dt_name}.safetensors", entries_5)
-            h_5 = qf_fast_clip.inspect_clip_checkpoint(str(p_5), type_name="minimax")
-            rr_5 = _ca._HostEmbedRowReader(real_path=str(p_5), hdr_info=h_5, embed_prefix="model.embed_tokens", scale_by_sqrt_h=False, torch_mod=torch)  # noqa: SLF001
-            got_5 = rr_5.lookup(torch.tensor([[0, 2]], dtype=torch.int32), out_dtype=torch.float32, device=torch.device("cpu"), torch_mod=torch)
-            exp_5 = w_5.float()[[0, 2]] * (0.5 if needs_sc else 1.0)
-            assert torch.allclose(got_5[0], exp_5, atol=1e-3), dt_name
-            assert rr_5.last_lookup_weight_io_reads == 1 and rr_5.last_lookup_row_reads == 2
-
-        # Truncated single-row and multi-row span reads fail-closed with RuntimeError
-        import io as _io_emb  # noqa: PLC0415
-        dst_tr = torch.empty((2, 8), dtype=torch.uint8)
-        _assert_raises(RuntimeError, _ca._read_coalesced_rows, _io_emb.BytesIO(b"\x00" * 4), 0, 8, [0], dst_tr, torch, kind_label="embedding row")  # noqa: SLF001
-        _assert_raises(RuntimeError, _ca._read_coalesced_rows, _io_emb.BytesIO(b"\x00" * 10), 0, 8, [0, 1], dst_tr, torch, kind_label="embedding row")  # noqa: SLF001
-
-        # Requesting NaN row [1] MUST raise ValueError
-        _assert_raises(
-            ValueError,
-            rr.lookup,
-            torch.tensor([[1]], dtype=torch.int32),
-            out_dtype=torch.float32,
-            device=torch.device("cpu"),
-            torch_mod=torch,
-        )
-
-        # Scalar NaN rejected right in __init__
-        st_nan_sc = _write_safetensors(
-            root / "emb_scalar_nan.safetensors",
-            {
-                "model.embed_tokens.weight": _tensor_entry(w_i8, "I8"),
-                "model.embed_tokens.weight_scale": _tensor_entry(torch.tensor(float("nan"), dtype=torch.float32), "F32"),
-                "model.layers.0.input_layernorm.weight": ("BF16", [8], b"\x00" * 16),
-            },
-        )
-        hdr_ns = qf_fast_clip.inspect_clip_checkpoint(str(st_nan_sc), type_name="minimax")
-        _assert_raises(
-            ValueError,
-            _ca._HostEmbedRowReader,  # noqa: SLF001
-            real_path=str(st_nan_sc),
-            hdr_info=hdr_ns,
-            embed_prefix="model.embed_tokens",
-            scale_by_sqrt_h=False,
-            torch_mod=torch,
-        )
-
-        # M10 mutation arms: skipping PerToken or Scalar NaN validation must fail to reject NaN
-        mut_skip_pt_nan = _mk_ca_mut(
-            "if not bool(torch_mod.isfinite(row_scales).all().item()):",
-            "if False:",
-            "_ca_mut_skip_pt_nan",
-        )
-        rr_pt_m = mut_skip_pt_nan._HostEmbedRowReader(real_path=str(st_emb), hdr_info=hdr_e, embed_prefix="model.embed_tokens", scale_by_sqrt_h=False, torch_mod=torch)  # noqa: SLF001
-        got_nan_m = rr_pt_m.lookup(torch.tensor([[1]], dtype=torch.int32), out_dtype=torch.float32, device=torch.device("cpu"), torch_mod=torch)
-        assert bool(torch.isnan(got_nan_m).any().item())
-
-        mut_skip_sc_nan = _mk_ca_mut(
-            "if not math.isfinite(scalar_scale_f32):",
-            "if False:",
-            "_ca_mut_skip_sc_nan",
-        )
-        rr_sc_m = mut_skip_sc_nan._HostEmbedRowReader(real_path=str(st_nan_sc), hdr_info=hdr_ns, embed_prefix="model.embed_tokens", scale_by_sqrt_h=False, torch_mod=torch)  # noqa: SLF001
-        import math as _math  # noqa: PLC0415
-        assert _math.isnan(rr_sc_m._scalar_scale_f32)  # noqa: SLF001
-
-
 def run_all() -> None:
     test_capi_structs_enums_and_old_engine_compat()
     test_ui_schema_33_types_boolean_order_and_zero_api_key()
@@ -7507,8 +6523,7 @@ def run_all() -> None:
     test_mutation_m11_and_m12_guards()
     test_obsolete_qweight_and_bare_2d_int_detection()
     test_default_int8_attention_and_safe_downgrade()
-    test_track10e_f_vision_span_dedup_bg_prefetch_and_embed_coalesce()
-    print("OK: fast_clip_node_test passed (32/32)")
+    print("OK: fast_clip_node_test passed (31/31)")
 
 
 if __name__ == "__main__":

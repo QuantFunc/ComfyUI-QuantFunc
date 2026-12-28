@@ -18,7 +18,6 @@ class UnloadContext:
     active_ids: frozenset[int]
     active_idents: frozenset[Any]
     mm: Any = None
-    preserve_small_cpu_caches: bool = False
 
 
 @dataclass(frozen=True)
@@ -136,17 +135,9 @@ class VramCacheRegistry:
         with self._lock:
             return frozenset(self._registered_symbols)
 
-    def offload_all_vram(
-        self,
-        ctx: UnloadContext,
-        *,
-        skip_pools: frozenset[str] | tuple[str, ...] = (),
-    ) -> int:
+    def offload_all_vram(self, ctx: UnloadContext) -> int:
         freed = 0
-        skip_set = frozenset(skip_pools) if skip_pools else frozenset()
         for entry in self.list_pools():
-            if entry.name in skip_set:
-                continue
             if not entry.holds_gpu_resources or entry.offload_vram is None:
                 continue
             try:
@@ -169,9 +160,7 @@ class VramCacheRegistry:
         freed = 0
         for entry in self.list_pools():
             try:
-                val = max(0, int(entry.release_all(ctx) or 0))
-                if entry.holds_gpu_resources:
-                    freed += val
+                freed += max(0, int(entry.release_all(ctx) or 0))
             except Exception:  # noqa: BLE001
                 pass
         return freed

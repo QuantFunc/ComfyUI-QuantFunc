@@ -1,8 +1,5 @@
 """L2 H3 VAE submodule `h3_image_vae`."""
 from collections import OrderedDict
-from collections.abc import Mapping
-from contextlib import contextmanager
-from contextvars import ContextVar
 from ..capi import abi_helpers as _cabi
 import gc
 import hashlib
@@ -33,134 +30,6 @@ from . import tile_algebra as _qf_tile_alg
 
 from . import h3_audio_vae as _h3a
 from . import h3_video_vae as _h3v
-
-_VALID_VAE_OUTPUT_DTYPES = {
-    "fp32": torch.float32,
-    "float32": torch.float32,
-    "fp16": torch.float16,
-    "float16": torch.float16,
-}
-_TORCH_UINT8 = getattr(torch, "uint8", None)
-if _TORCH_UINT8 is not None:
-    _VALID_VAE_OUTPUT_DTYPES["uint8"] = _TORCH_UINT8
-    _VALID_VAE_OUTPUT_DTYPES["u8"] = _TORCH_UINT8
-_VAE_ENV_OUTPUT_DTYPE = "QF_VAE_OUTPUT_DTYPE"
-_IN_VRAM_PRESSURE_VAE_SWEEP = ContextVar("qf_in_vram_pressure_vae_sweep", default=False)
-
-
-@contextmanager
-def _vram_pressure_vae_sweep_scope():
-    """Mark a CUDA VRAM-pressure dead-VAE sweep so 1 MRU reloadable handle can soft-offload instead of destroy."""
-    token = _IN_VRAM_PRESSURE_VAE_SWEEP.set(True)
-    try:
-        yield
-    finally:
-        _IN_VRAM_PRESSURE_VAE_SWEEP.reset(token)
-
-
-def _is_host_ram_healthy_for_mru_vae():
-    """Return True iff host RAM has enough headroom to retain 1 passive-GC MRU warm VAE backup."""
-    headroom = int(_h3a._VAE_MRU_MIN_HOST_RAM_HEADROOM_BYTES)
-    cmm_mem = sys.modules.get("comfy.memory_management")
-    if cmm_mem is not None:
-        try:
-            raw_hr = int(getattr(cmm_mem, "RAM_CACHE_HEADROOM", 0) or 0)
-            if raw_hr > headroom:
-                headroom = raw_hr
-        except Exception:  # noqa: BLE001
-            pass
-    avail = None
-    cmm_mod = sys.modules.get("comfy.model_management")
-    if cmm_mod is not None and callable(getattr(cmm_mod, "get_free_memory", None)):
-        try:
-            raw_avail = cmm_mod.get_free_memory(torch.device("cpu"))
-            if isinstance(raw_avail, (int, float)) and not isinstance(raw_avail, bool) and math.isfinite(raw_avail):
-                avail = max(0, int(raw_avail))
-        except Exception:  # noqa: BLE001
-            avail = None
-    if avail is None:
-        try:
-            from ..introspection import telemetry as _qf_tel  # noqa: PLC0415
-            ram_info = _qf_tel._read_host_ram_readonly()  # noqa: SLF001
-            eff = ram_info.get("effective_available_bytes") if isinstance(ram_info, dict) else None
-            if isinstance(eff, int) and not isinstance(eff, bool):
-                avail = max(0, eff)
-        except Exception:  # noqa: BLE001
-            avail = None
-    if avail is None:
-        return False
-    return avail >= headroom
-
-
-def _is_multiframe_latent_shape(shape):
-    """Return True for unknown shape or 5-D multi-frame video latents [B, C, T>1, H, W]."""
-    return shape is None or (len(shape) == 5 and int(shape[2]) > 1)
-
-
-def _wait_if_vae_key_sweeping_locked(ckey):
-    """Block other threads until an in-flight MRU soft-offload/retire on ckey finishes (caller holds _VAE_CACHE_LOCK)."""
-    tid = threading.get_ident()
-    while _h3a._VAE_SWEEPING_KEYS.get(ckey) not in (None, tid):
-        _h3a._VAE_SWEEP_COND.wait()
-
-
-def _resolve_vae_output_dtype(vae_options, default_dtype):
-    """Resolve optional VAE decode output_dtype ('fp32'/'fp16'/'uint8') via vae_options or env."""
-    raw = None
-    if isinstance(vae_options, Mapping) and "output_dtype" in vae_options:
-        cand = vae_options["output_dtype"]
-        if cand is not None:
-            raw = cand
-    if raw is None:
-        env_raw = os.environ.get(_VAE_ENV_OUTPUT_DTYPE)
-        if env_raw is None or env_raw == "":
-            return default_dtype
-        raw = env_raw
-    if isinstance(raw, torch.dtype) and raw in (torch.float32, torch.float16, torch.uint8):
-        return raw
-    if isinstance(raw, str):
-        resolved = _VALID_VAE_OUTPUT_DTYPES.get(raw.strip().lower())
-        if resolved is not None:
-            return resolved
-    raise ValueError(
-        f"QuantFuncH3VAE: invalid output_dtype {raw!r}; expected 'fp32', 'fp16', or 'uint8'"
-    )
-
-
-def _is_hard_release_all_active():
-    """Delegate hard-release check to single-source unload_node.is_hard_release_all_active()."""
-    unload_mod = _qf_fac_vae.loaded_submodule("qf_unload", __package__) or _qf_fac_vae.loaded_internal_submodule(
-        "nodes.unload_node", __package__
-    )
-    fn = getattr(unload_mod, "is_hard_release_all_active", None) if unload_mod is not None else None
-    if callable(fn):
-        return bool(fn())
-    return bool(qfe is not None and callable(getattr(qfe, "in_unload_all_models", None)) and qfe.in_unload_all_models())
-
-
-def _convert_vae_output_tensor(tensor, device, dtype):
-    """Convert decoded VAE tensor to target device/dtype with [0,1]->[0,255] uint8 scaling."""
-    if dtype == torch.uint8 and tensor.is_floating_point():
-        return (tensor.float().clamp(0.0, 1.0) * 255.0).round().to(device=device, dtype=torch.uint8)
-    return tensor.to(device=device, dtype=dtype)
-
-
-def _describe_native_vae_compute_dtype(model, target_device, target_dtype, requested_dtype):
-    """Report actual native C++ VAE compute dtype ('bf16' on SM80+, 'fp16' on SM75) separately from py_dtype."""
-    if not getattr(model, "_qf_is_native_vae", False):
-        return "n/a"
-    req_norm = str(requested_dtype).strip().lower()
-    if req_norm != "auto":
-        return {torch.float16: "fp16", torch.bfloat16: "bf16", torch.float32: "fp32"}.get(target_dtype, str(target_dtype))
-    dev = torch.device(target_device)
-    if dev.type == "cuda" and torch.cuda.is_available():
-        try:
-            major, _minor = torch.cuda.get_device_capability(dev)
-            return "bf16" if int(major) >= 8 else "fp16"
-        except Exception:  # noqa: BLE001
-            return "auto"
-    return "fp32"
-
 
 def _get_comfy_vae_classes():
     """Lazily build and cache ComfyUI-facing subclasses decorated with @console_safe_methods."""
@@ -664,18 +533,6 @@ def _get_comfy_vae_classes():
                     return base
                 return base + int(eng.resident_vram_bytes())
 
-            def current_loaded_device(self):
-                eng = self._engine()
-                if eng is not None:
-                    res_fn = getattr(eng, "resident_vram_bytes", None)
-                    if callable(res_fn):
-                        try:
-                            if int(res_fn()) > 0:
-                                return self.load_device
-                        except Exception:  # noqa: BLE001
-                            pass
-                return super().current_loaded_device()
-
             def model_size(self):
                 base = int(self._torch_model_size())
                 eng = self._engine()
@@ -686,13 +543,7 @@ def _get_comfy_vae_classes():
                 if resident or cap:
                     return max(1, base + max(resident, cap))
                 cold_fn = getattr(eng, "cold_vram_need_bytes", None)
-                if callable(cold_fn):
-                    try:
-                        cold = cold_fn(allow_network_estimate=False)
-                    except TypeError:
-                        cold = cold_fn()
-                else:
-                    cold = getattr(eng, "cold_estimate", None)
+                cold = cold_fn() if callable(cold_fn) else getattr(eng, "cold_estimate", None)
                 cold_bytes = int(getattr(cold, "bytes", 0) or 0) if cold is not None else 0
                 if cold is not None and getattr(cold, "bytes", None) is not None and cold_bytes > 0:
                     total_vram = None
@@ -768,20 +619,16 @@ def _get_comfy_vae_classes():
                 else:
                     want = max(0, min(int(memory_to_free), u64_max))
                 eng = self._engine()
-                hard_release = _is_hard_release_all_active()
-                if (hard_release or want > 0) and eng is not None and callable(getattr(eng, "unload_vram", None)):
-                    # Reloadable VAE contract: 0ULL -> FullEvict (keep HostWeightBackupSlab),
-                    # QF_UINT64_MAX -> ReleaseAll (free HostWeightBackupSlab to 0 B).
-                    unload_req = u64_max if hard_release else (0 if want == u64_max else want)
+                if want > 0 and eng is not None and callable(getattr(eng, "unload_vram", None)):
                     try:
                         if qfe is not None and callable(getattr(qfe, "offload_handle_vram_with_oom_fallback", None)):
                             freed_native, retired = qfe.offload_handle_vram_with_oom_fallback(
-                                eng, unload_req, allow_retire=True, raise_non_oom=True,
+                                eng, want, allow_retire=True, raise_non_oom=True,
                             )
                             if freed_native > 0 or retired:
                                 qfe.note_free_memory_native_freed(max(1, freed_native))
                         else:
-                            freed_native = int(eng.unload_vram(unload_req))
+                            freed_native = int(eng.unload_vram(want))
                     except Exception as exc:  # noqa: BLE001 - busy / OOM handler must not crash unload
                         _log.warning("[qf_native] VAE partial VRAM unload skipped (busy or error): %s", exc)
                 if int(self._torch_model_size()) == 0:
@@ -876,15 +723,14 @@ def _get_comfy_vae_classes():
                         if not retired and eng is not None and callable(getattr(eng, "unload_vram", None)):
                             try:
                                 u64_max = qfe.QF_UINT64_MAX if qfe is not None else (1 << 64) - 1
-                                unload_req = u64_max if _is_hard_release_all_active() else 0
                                 if qfe is not None and callable(
                                     getattr(qfe, "offload_handle_vram_with_oom_fallback", None)
                                 ):
                                     freed_native, retired = qfe.offload_handle_vram_with_oom_fallback(
-                                        eng, unload_req, allow_retire=True, raise_non_oom=True,
+                                        eng, u64_max, allow_retire=True, raise_non_oom=True,
                                     )
                                 else:
-                                    freed_native = int(eng.unload_vram(unload_req))
+                                    freed_native = int(eng.unload_vram(u64_max))
                             except Exception as exc:  # noqa: BLE001 - OOM / POST /free must not raise
                                 if _log_ref is not None:
                                     _log_ref.warning("[qf_native] VAE full VRAM unload during detach returned error: %s", exc)
@@ -1002,7 +848,7 @@ def _get_comfy_vae_classes():
                     budget = int(getattr(eng, "vram_budget_bytes", 0) or 0) if eng is not None else 0
                     return weights, budget
 
-                def _memory_used_decode(shape=None, dt=None, *, device_override=None):
+                def _memory_used_decode(shape=None, dt=None):
                     eff_dt = vae_dtype if dt is None else dt
                     base_est = (
                         _estimate_decode_memory(
@@ -1021,17 +867,11 @@ def _get_comfy_vae_classes():
                         else 0
                     )
                     weights, budget = _vae_weights_and_budget()
-                    eff_dev = getattr(self, "device", device) if device_override is None else device_override
                     return _h3_vae_stage_vram_bytes(
-                        weights,
-                        base_est,
-                        floor,
-                        eff_dev,
-                        vram_budget_bytes=budget,
-                        is_video_decode=(not self.not_video and _is_multiframe_latent_shape(shape)),
+                        weights, base_est, floor, getattr(self, "device", device), vram_budget_bytes=budget
                     )
 
-                def _memory_used_encode(shape=None, dt=None, *, device_override=None):
+                def _memory_used_encode(shape=None, dt=None):
                     eff_dt = vae_dtype if dt is None else dt
                     base_est = _estimate_encode_memory(*_shape_thw(shape), eff_dt) if shape is not None else 0
                     fsm = getattr(self, "first_stage_model", None)
@@ -1041,9 +881,8 @@ def _get_comfy_vae_classes():
                         else 0
                     )
                     weights, budget = _vae_weights_and_budget()
-                    eff_dev = getattr(self, "device", device) if device_override is None else device_override
                     return _h3_vae_stage_vram_bytes(
-                        weights, base_est, floor, eff_dev, vram_budget_bytes=budget
+                        weights, base_est, floor, getattr(self, "device", device), vram_budget_bytes=budget
                     )
 
                 self.memory_used_encode = _memory_used_encode
@@ -1070,22 +909,22 @@ def _get_comfy_vae_classes():
                 return self.size
 
             def _decode_tiled_owned(self, samples, **kwargs):
-                vae_options = kwargs.pop("vae_options", None)
-                target_dt = _resolve_vae_output_dtype(vae_options, self.vae_output_dtype())
-                fsm = self.first_stage_model
-                if getattr(fsm, "_qf_is_native_vae", False):
-                    out = fsm.decode_tiled(
-                        samples.to(device=self.device, dtype=self.vae_dtype),
-                        output_dtype=target_dt,
-                        **kwargs,
-                    )
-                else:
-                    out = fsm.decode_tiled(
-                        samples.to(device=self.device, dtype=self.vae_dtype), **kwargs
-                    )
+                out = self.first_stage_model.decode_tiled(
+                    samples.to(device=self.device, dtype=self.vae_dtype), **kwargs
+                )
+                target_dt = self.vae_output_dtype()
                 if out.device != self.output_device or out.dtype != target_dt:
-                    out = _convert_vae_output_tensor(out, self.output_device, target_dt)
+                    out = out.to(device=self.output_device, dtype=target_dt)
                 return self.process_output(out)
+
+            def _reclaim_stage_vram(self, needed_bytes, *, target_device=None):
+                keep_objs = (self.patcher, self.first_stage_model, getattr(self.first_stage_model, "_qf", None))
+                if qfe is not None and callable(getattr(qfe, "reclaim_comfy_vram_for_stage", None)):
+                    qfe.reclaim_comfy_vram_for_stage(
+                        needed_bytes,
+                        self.device if target_device is None else target_device,
+                        keep_patchers=keep_objs,
+                    )
 
             def _decode_impl(self, samples_in, vae_options=None, *, parallel_rank_pin=None, device_id=None):
                 self.throw_exception_if_invalid()
@@ -1111,51 +950,29 @@ def _get_comfy_vae_classes():
                     if (eff_dev_id is not None and getattr(self.device, "type", None) == "cuda")
                     else self.device
                 )
-                try:
-                    memory_used = self.memory_used_decode(samples_in.shape, self.vae_dtype, device_override=rank_dev)
-                except TypeError:
-                    memory_used = self.memory_used_decode(samples_in.shape, self.vae_dtype)
+                memory_used = self.memory_used_decode(samples_in.shape, self.vae_dtype)
                 z_in = samples_in.to(dtype=self.vae_dtype) if samples_in.dtype != self.vae_dtype else samples_in
-                is_vid_dec = bool(
-                    not getattr(self, "not_video", False)
-                    and getattr(fsm, "vae_ratio_t", 1) > 1
-                    and _is_multiframe_latent_shape(z_in.shape)
-                )
-                stage_need = memory_used
-                stage_need_fn = getattr(fsm, "_stage_vram_needed_bytes", None)
-                if callable(stage_need_fn):
-                    try:
-                        fsm_need = int(
-                            stage_need_fn(z_in.shape, rank_dev, is_encode=False, dtype=z_in.dtype) or 0
-                        )
-                        if fsm_need > stage_need:
-                            stage_need = fsm_need
-                    except Exception:  # noqa: BLE001
-                        pass
-                target_dt = _resolve_vae_output_dtype(vae_options, self.vae_output_dtype())
-                keep_extra = (fsm, getattr(fsm, "_qf", None))
-                stage_res = qfe.prepare_native_stage_vram(
-                    getattr(self, "patcher", None),
-                    stage_need,
-                    rank_dev,
-                    ensure_ready_fn=lambda: fsm._ensure_native_handle_or_fallback(rank_dev),
-                    keep_patchers=keep_extra,
-                    force_full_load=bool(getattr(self, "disable_offload", False)),
-                    register_on_gpu=(pin is None),
-                    is_heavy_stage=is_vid_dec,
-                    cmm=mm,
-                )
-                if not stage_res.ready:
+                reclaim_op = getattr(fsm, "_reclaim_vram_for_op", None)
+                if callable(reclaim_op):
+                    reclaim_op(
+                        z_in.shape, tensor_device=rank_dev, is_encode=False, dtype=z_in.dtype, parallel_rank_pin=pin
+                    )
+                else:
+                    self._reclaim_stage_vram(memory_used, target_device=rank_dev)
+                if not fsm._ensure_native_handle_or_fallback(rank_dev):
                     lock = getattr(fsm, "_backend_lock", None)
                     if lock is not None:
                         with lock:
                             out_fb = fsm.decode(z_in)
                     else:
                         out_fb = fsm.decode(z_in)
-                    out_fb = _convert_vae_output_tensor(out_fb, self.output_device, target_dt)
+                    out_fb = out_fb.to(device=self.output_device, dtype=self.vae_output_dtype())
                     out_fb = self.process_output(out_fb)
                     return out_fb.movedim(1, -1)
 
+                if pin is None:
+                    mm.load_models_gpu([self.patcher], memory_required=memory_used, force_full_load=self.disable_offload)
+                target_dt = self.vae_output_dtype()
                 out_dev = self.output_device
                 try:
                     out = fsm.decode_bthwc(
@@ -1274,80 +1091,6 @@ def _get_comfy_vae_classes():
                     parallel_rank_pin=parallel_rank_pin,
                 )
 
-            def decode_tiled(
-                self, samples, tile_x=None, tile_y=None, overlap=None, tile_t=None, overlap_t=None, vae_options=None
-            ):
-                fsm = self.first_stage_model
-                if not getattr(fsm, "_qf_is_native_vae", False) or qfe is None:
-                    return super().decode_tiled(
-                        samples, tile_x=tile_x, tile_y=tile_y, overlap=overlap, tile_t=tile_t, overlap_t=overlap_t
-                    )
-                self.throw_exception_if_invalid()
-                bounded_shape = (
-                    self._tile_bounded_shape(samples.shape, tile_x, tile_y, tile_t)
-                    if callable(getattr(self, "_tile_bounded_shape", None))
-                    else samples.shape
-                )
-                mem_dec_fn = getattr(self, "memory_used_decode", None)
-                stage_need = int(mem_dec_fn(bounded_shape, self.vae_dtype) or 0) if callable(mem_dec_fn) else 0
-                stage_need_fn = getattr(fsm, "_stage_vram_needed_bytes", None)
-                if callable(stage_need_fn):
-                    try:
-                        fsm_need = int(
-                            stage_need_fn(bounded_shape, self.device, is_encode=False, dtype=self.vae_dtype) or 0
-                        )
-                        if fsm_need > stage_need:
-                            stage_need = fsm_need
-                    except Exception:  # noqa: BLE001
-                        pass
-                is_vid_dec = bool(
-                    not getattr(self, "not_video", False)
-                    and getattr(fsm, "vae_ratio_t", 1) > 1
-                    and _is_multiframe_latent_shape(samples.shape)
-                )
-                keep_extra = (fsm, getattr(fsm, "_qf", None))
-                ensure_fn = getattr(fsm, "_ensure_native_handle_or_fallback", None)
-                stage_res = qfe.prepare_native_stage_vram(
-                    getattr(self, "patcher", None),
-                    stage_need,
-                    self.device,
-                    ensure_ready_fn=(lambda: ensure_fn(self.device)) if callable(ensure_fn) else None,
-                    keep_patchers=keep_extra,
-                    force_full_load=bool(getattr(self, "disable_offload", False)),
-                    register_on_gpu=True,
-                    is_heavy_stage=is_vid_dec,
-                    cmm=mm,
-                )
-                if not stage_res.ready:
-                    return super().decode_tiled(
-                        samples, tile_x=tile_x, tile_y=tile_y, overlap=overlap, tile_t=tile_t, overlap_t=overlap_t
-                    )
-
-                import contextlib as _cl  # noqa: PLC0415
-
-                dev_ctx_fn = getattr(mm, "cuda_device_context", None)
-                dev_ctx = dev_ctx_fn(self.device) if callable(dev_ctx_fn) else _cl.nullcontext()
-                owned_args = (
-                    self._owned_tiled_args(tile_x, tile_y, overlap, tile_t, overlap_t)
-                    if callable(getattr(self, "_owned_tiled_args", None))
-                    else {
-                        k: v
-                        for k, v in (
-                            ("tile_x", tile_x),
-                            ("tile_y", tile_y),
-                            ("overlap", overlap),
-                            ("tile_t", tile_t),
-                            ("overlap_t", overlap_t),
-                        )
-                        if v is not None
-                    }
-                )
-                if vae_options is not None:
-                    owned_args["vae_options"] = vae_options
-                with dev_ctx:
-                    output = self._decode_tiled_owned(samples, **owned_args)
-                return output.movedim(1, -1)
-
             def encode_rank_local(self, pixel_samples, *, parallel_rank_pin=0, device_id=None):
                 self.throw_exception_if_invalid()
                 pin = int(parallel_rank_pin)
@@ -1364,37 +1107,9 @@ def _get_comfy_vae_classes():
                         cropped = cropped.movedim(1, 0).unsqueeze(0)
                     else:
                         cropped = cropped.unsqueeze(2)
+                pixels_in = self.process_input(cropped).to(dtype=self.vae_dtype)
                 eff_dev_id = fsm._pin_device_id(pin) if device_id is None else int(device_id)
                 rank_dev = torch.device("cuda", eff_dev_id) if self.device.type == "cuda" else self.device
-                if qfe is not None:
-                    mem_enc_fn = getattr(self, "memory_used_encode", None)
-                    if callable(mem_enc_fn):
-                        try:
-                            memory_used = int(mem_enc_fn(cropped.shape, self.vae_dtype, device_override=rank_dev) or 0)
-                        except TypeError:
-                            memory_used = int(mem_enc_fn(cropped.shape, self.vae_dtype) or 0)
-                    else:
-                        memory_used = 0
-                    keep_extra = (fsm, getattr(fsm, "_qf", None))
-                    ensure_fn = getattr(fsm, "_ensure_native_handle_or_fallback", None)
-                    stage_res = qfe.prepare_native_stage_vram(
-                        getattr(self, "patcher", None),
-                        memory_used,
-                        rank_dev,
-                        ensure_ready_fn=(lambda: ensure_fn(rank_dev)) if callable(ensure_fn) else None,
-                        keep_patchers=keep_extra,
-                        force_full_load=bool(getattr(self, "disable_offload", False)),
-                        register_on_gpu=False,
-                        is_heavy_stage=False,
-                        cmm=mm,
-                    )
-                    if not stage_res.ready:
-                        lock = getattr(fsm, "_backend_lock", None)
-                        if lock is not None:
-                            with lock:
-                                return super().encode(pixel_samples)
-                        return super().encode(pixel_samples)
-                pixels_in = self.process_input(cropped).to(dtype=self.vae_dtype)
                 out = fsm.encode(pixels_in, device=rank_dev, parallel_rank_pin=pin)
                 out = out.to(device=self.output_device, dtype=self.vae_output_dtype())
                 if self.format_encoded is not None:
@@ -1410,192 +1125,10 @@ def _get_comfy_vae_classes():
                     _qfcs._record_vae_encode_provenance(self, pixel_samples, out, tiled=False)
                 return out
 
-            def encode_tiled(
-                self, pixel_samples, tile_x=None, tile_y=None, overlap=None, tile_t=None, overlap_t=None
-            ):
-                fsm = self.first_stage_model
-                qf_h = getattr(fsm, "_qf", None)
-                qf_lib = getattr(qf_h, "lib", None) if qf_h is not None else None
-                can_native_enc = (
-                    getattr(fsm, "_qf_is_native_vae", False)
-                    and qfe is not None
-                    and getattr(self.device, "type", None) == "cuda"
-                    and qf_lib is not None
-                    and qfe.has_native_vae_encode_api(qf_lib)
-                )
-                if not can_native_enc:
-                    return super().encode_tiled(
-                        pixel_samples, tile_x=tile_x, tile_y=tile_y, overlap=overlap, tile_t=tile_t, overlap_t=overlap_t
-                    )
-                self.throw_exception_if_invalid()
-                cropped = self.vae_encode_crop_pixels(pixel_samples).movedim(-1, 1)
-                if self.latent_dim == 3 and cropped.ndim < 5:
-                    if not self.not_video:
-                        cropped = cropped.movedim(1, 0).unsqueeze(0)
-                    else:
-                        cropped = cropped.unsqueeze(2)
-                mem_enc_fn = getattr(self, "memory_used_encode", None)
-                memory_used = int(mem_enc_fn(cropped.shape, self.vae_dtype) or 0) if callable(mem_enc_fn) else 0
-                keep_extra = (fsm, getattr(fsm, "_qf", None))
-                ensure_fn = getattr(fsm, "_ensure_native_handle_or_fallback", None)
-                stage_res = qfe.prepare_native_stage_vram(
-                    getattr(self, "patcher", None),
-                    memory_used,
-                    self.device,
-                    ensure_ready_fn=(lambda: ensure_fn(self.device)) if callable(ensure_fn) else None,
-                    keep_patchers=keep_extra,
-                    force_full_load=bool(getattr(self, "disable_offload", False)),
-                    register_on_gpu=True,
-                    is_heavy_stage=False,
-                    cmm=mm,
-                )
-                if not stage_res.ready:
-                    return super().encode_tiled(
-                        pixel_samples, tile_x=tile_x, tile_y=tile_y, overlap=overlap, tile_t=tile_t, overlap_t=overlap_t
-                    )
-
-                import contextlib as _cl  # noqa: PLC0415
-
-                dev_ctx_fn = getattr(mm, "cuda_device_context", None)
-                dev_ctx = dev_ctx_fn(self.device) if callable(dev_ctx_fn) else _cl.nullcontext()
-                owned_args = (
-                    self._owned_tiled_args(tile_x, tile_y, overlap, tile_t, overlap_t)
-                    if callable(getattr(self, "_owned_tiled_args", None))
-                    else {
-                        k: v
-                        for k, v in (
-                            ("tile_x", tile_x),
-                            ("tile_y", tile_y),
-                            ("overlap", overlap),
-                            ("tile_t", tile_t),
-                            ("overlap_t", overlap_t),
-                        )
-                        if v is not None
-                    }
-                )
-                with dev_ctx:
-                    if callable(getattr(self, "_encode_tiled_owned", None)):
-                        samples = self._encode_tiled_owned(cropped, **owned_args)
-                    else:
-                        x_in = self.process_input(cropped).to(dtype=self.vae_dtype)
-                        out = fsm.encode_tiled(x_in.to(self.device), **owned_args)
-                        samples = out.to(device=self.output_device, dtype=self.vae_output_dtype())
-                if self.format_encoded is not None:
-                    samples = self.format_encoded(samples)
-                try:
-                    if __package__:
-                        from ..cond_select import _facade_ns as _qfcs  # noqa: PLC0415
-                    else:
-                        from ..cond_select import _facade_ns as _qfcs  # noqa: PLC0415
-                except Exception:  # noqa: BLE001
-                    _qfcs = None
-                if _qfcs is not None and callable(getattr(_qfcs, "_record_vae_encode_provenance", None)):
-                    _qfcs._record_vae_encode_provenance(self, pixel_samples, samples, tiled=True)
-                return samples
-
             def encode(self, pixel_samples, *, parallel_rank_pin=None):
-                if parallel_rank_pin is not None:
-                    return self.encode_rank_local(pixel_samples, parallel_rank_pin=parallel_rank_pin)
-                fsm = self.first_stage_model
-                qf_h = getattr(fsm, "_qf", None)
-                qf_lib = getattr(qf_h, "lib", None) if qf_h is not None else None
-                can_native_enc = (
-                    getattr(fsm, "_qf_is_native_vae", False)
-                    and qfe is not None
-                    and getattr(self.device, "type", None) == "cuda"
-                    and qf_lib is not None
-                    and qfe.has_native_vae_encode_api(qf_lib)
-                )
-                if not can_native_enc:
+                if parallel_rank_pin is None:
                     return super().encode(pixel_samples)
-                self.throw_exception_if_invalid()
-                cropped = self.vae_encode_crop_pixels(pixel_samples).movedim(-1, 1)
-                if self.latent_dim == 3 and cropped.ndim < 5:
-                    if not self.not_video:
-                        cropped = cropped.movedim(1, 0).unsqueeze(0)
-                    else:
-                        cropped = cropped.unsqueeze(2)
-                mem_enc_fn = getattr(self, "memory_used_encode", None)
-                memory_used = int(mem_enc_fn(cropped.shape, self.vae_dtype) or 0) if callable(mem_enc_fn) else 0
-                keep_extra = (fsm, getattr(fsm, "_qf", None))
-                ensure_fn = getattr(fsm, "_ensure_native_handle_or_fallback", None)
-                stage_res = qfe.prepare_native_stage_vram(
-                    getattr(self, "patcher", None),
-                    memory_used,
-                    self.device,
-                    ensure_ready_fn=(lambda: ensure_fn(self.device)) if callable(ensure_fn) else None,
-                    keep_patchers=keep_extra,
-                    force_full_load=bool(getattr(self, "disable_offload", False)),
-                    register_on_gpu=True,
-                    is_heavy_stage=False,
-                    cmm=mm,
-                )
-                if not stage_res.ready:
-                    return super().encode(pixel_samples)
-
-                import contextlib as _cl  # noqa: PLC0415
-
-                dev_ctx_fn = getattr(mm, "cuda_device_context", None)
-                dev_ctx = dev_ctx_fn(self.device) if callable(dev_ctx_fn) else _cl.nullcontext()
-                do_tile = False
-                samples = None
-                with dev_ctx:
-                    try:
-                        free_fn = getattr(self.patcher, "get_free_memory", None)
-                        free_memory = int(free_fn(self.device)) if callable(free_fn) else 0
-                        batch_number = max(1, int(free_memory / max(1, memory_used))) if free_memory > 0 else 1
-                        for x in range(0, cropped.shape[0], batch_number):
-                            pixels_in = self.process_input(cropped[x : x + batch_number]).to(dtype=self.vae_dtype)
-                            if getattr(fsm, "comfy_has_chunked_io", False):
-                                out = fsm.encode(pixels_in, device=self.device)
-                            else:
-                                out = fsm.encode(pixels_in.to(self.device))
-                            out = out.to(device=self.output_device, dtype=self.vae_output_dtype())
-                            if samples is None:
-                                samples = torch.empty(
-                                    (cropped.shape[0],) + tuple(out.shape[1:]),
-                                    device=self.output_device,
-                                    dtype=self.vae_output_dtype(),
-                                )
-                            samples[x : x + batch_number] = out
-                    except Exception as exc:
-                        if not _h3a._is_oom_error(exc):
-                            raise
-                        _log.warning(
-                            "Warning: Ran out of memory when regular VAE encoding, retrying with tiled VAE encoding."
-                        )
-                        do_tile = True
-                    if do_tile:
-                        mm.soft_empty_cache()
-                        if self.latent_dim == 3:
-                            tile = 256
-                            overlap = tile // 4
-                            if getattr(self, "handles_tiling", False) and callable(
-                                getattr(self, "_encode_tiled_owned", None)
-                            ):
-                                samples = self._encode_tiled_owned(
-                                    cropped, tile_x=tile, tile_y=tile, overlap=overlap
-                                )
-                            else:
-                                samples = self.encode_tiled_3d(
-                                    cropped, tile_x=tile, tile_y=tile, overlap=(1, overlap, overlap)
-                                )
-                        elif self.latent_dim == 1 or getattr(self, "extra_1d_channel", None) is not None:
-                            samples = self.encode_tiled_1d(cropped)
-                        else:
-                            samples = self.encode_tiled_(cropped)
-                if self.format_encoded is not None:
-                    samples = self.format_encoded(samples)
-                try:
-                    if __package__:
-                        from ..cond_select import _facade_ns as _qfcs  # noqa: PLC0415
-                    else:
-                        from ..cond_select import _facade_ns as _qfcs  # noqa: PLC0415
-                except Exception:  # noqa: BLE001
-                    _qfcs = None
-                if _qfcs is not None and callable(getattr(_qfcs, "_record_vae_encode_provenance", None)):
-                    _qfcs._record_vae_encode_provenance(self, pixel_samples, samples, tiled=do_tile)
-                return samples
+                return self.encode_rank_local(pixel_samples, parallel_rank_pin=parallel_rank_pin)
 
         _h3a._COMFY_CLASSES_CACHE = (_QuantFunc36LVideoVAE, _QuantFuncH3ComfyVAE)
         return _h3a._COMFY_CLASSES_CACHE
@@ -1608,12 +1141,10 @@ def _h3_vae_stage_vram_bytes(
     device,
     *,
     vram_budget_bytes=0,
-    is_video_decode=False,
 ):
-    """Compute H3 VAE cross-stage VRAM demand: weights + untiled/balanced working set + reserve, capped at 95%."""
+    """Compute H3 VAE cross-stage VRAM demand: weights + untiled working set + reserve, capped at 85%."""
     weights = max(0, int(vae_weights_bytes or 0))
-    work_mult = _h3a._H3_VAE_VIDEO_DECODE_WORK_MULT if is_video_decode else _h3a._H3_VAE_UNTILED_WORK_MULT
-    work = max(int(base_work_bytes or 0) * work_mult, int(floor_bytes or 0))
+    work = max(int(base_work_bytes or 0) * _h3a._H3_VAE_UNTILED_WORK_MULT, int(floor_bytes or 0))
     total_vram = qfe.cuda_total_vram_bytes(device) if qfe is not None else 0
     if qfe is not None and callable(getattr(qfe, "stage_vram_safety_margin_bytes", None)):
         headroom = int(
@@ -1677,7 +1208,6 @@ def _torch_to_qf_vae_dtype(dt):
         torch.float32: qfe.QF_DTYPE_FP32,
         torch.float16: qfe.QF_DTYPE_FP16,
         torch.bfloat16: qfe.QF_DTYPE_BF16,
-        torch.uint8: qfe.QF_DTYPE_UINT8,
     }.get(dt)
 
 
@@ -1691,8 +1221,6 @@ def _vae_stat_for_cache(path):
         return None
     if not stat.S_ISREG(st.st_mode):
         raise ValueError(f"QuantFuncH3VAE: checkpoint path is not a regular file: {path_s!r}")
-    if int(st.st_ino) == 0:
-        return None
     return st
 
 
@@ -1760,38 +1288,17 @@ def _estimate_vae_vram_cached(lib, weights_path, device_id, create_cfg, *, is_au
         hit = _h3a._VAE_ESTIMATE_CACHE.get(key, lib=lib)
         if hit is not None:
             return hit
-    ov_key, ov_url, ov_cache = (
-        qfe._extract_auth_overrides_from_config(create_cfg)
-        if callable(getattr(qfe, "_extract_auth_overrides_from_config", None))
-        else (None, None, None)
-    )
-    _fatal_types = tuple(
-        c
-        for c in (
-            getattr(qfe, "_AuthRuntimeError", None),
-            getattr(qfe, "QFVaeUnsupportedError", None),
-            RuntimeError,
-            MemoryError,
-        )
-        if isinstance(c, type) and issubclass(c, BaseException)
-    )
     try:
         if is_audio:
             params = qfe.make_audio_vae_create_params(
                 weights_path=weights_path, device_id=device_id, config_json=create_cfg
             )
-            cold = qfe.estimate_audio_vae_vram(
-                lib, params, api_key_override=ov_key, server_url=ov_url, cache_dir=ov_cache
-            )
+            cold = qfe.estimate_audio_vae_vram(lib, params)
         else:
             params = qfe.make_vae_create_params(
                 weights_path=weights_path, device_id=device_id, config_json=create_cfg
             )
-            cold = qfe.estimate_vae_vram(
-                lib, params, api_key_override=ov_key, server_url=ov_url, cache_dir=ov_cache
-            )
-    except _fatal_types:
-        raise
+            cold = qfe.estimate_vae_vram(lib, params)
     except Exception as exc:  # noqa: BLE001
         cold = qfe.ColdNeed(None, str(exc))
     if key is not None and _h3a._VAE_ESTIMATE_CACHE is not None and cold is not None and cold.bytes is not None:
@@ -1813,7 +1320,6 @@ def _peek_vae_handle(lib, weights_path, device_id, create_cfg):
     if ckey is None:
         return None
     with _h3a._VAE_CACHE_LOCK:
-        _wait_if_vae_key_sweeping_locked(ckey)
         eng = _h3a._VAE_CACHE.get(ckey)
         if eng is not None and eng.vae is not None and eng.lib is lib:
             return eng, ckey
@@ -1824,7 +1330,6 @@ def _retire_vae_handle(ckey, requester=None, *, keep_requester_if_foreign=False,
     """Unsubscribe requester (unless keep_requester_if_foreign and a foreign consumer lives); destroy outside lock if last."""
     eng = None
     with _h3a._VAE_CACHE_LOCK:
-        _wait_if_vae_key_sweeping_locked(ckey)
         if expected_real is not None and _h3a._VAE_CACHE.get(ckey) is not expected_real:
             return False
         if ckey in _h3a._VAE_CONSUMERS:
@@ -1875,103 +1380,18 @@ def _dead_vae_handles_bytes():
 
 
 def _sweep_dead_vae_handles(keep_key=None):
-    retain_mru = (
-        keep_key is None
-        and _IN_VRAM_PRESSURE_VAE_SWEEP.get()
-        and not _is_hard_release_all_active()
-    )
-    tid = threading.get_ident()
     with _h3a._VAE_CACHE_LOCK:
         dead_keys = []
-        live_count = 0
         for k in list(_h3a._VAE_CACHE.keys()):
-            if k == keep_key or k in _h3a._VAE_SWEEPING_KEYS:
+            if k == keep_key:
                 continue
             refs = [r for r in _h3a._VAE_CONSUMERS.get(k, ()) if r() is not None]
             if refs:
                 _h3a._VAE_CONSUMERS[k] = refs
-                live_count += 1
             else:
                 dead_keys.append(k)
-        mru_candidate = None
-        if retain_mru and live_count == 0 and dead_keys:
-            cand_k = dead_keys[-1]
-            cand_eng = _h3a._VAE_CACHE.get(cand_k)
-            if (
-                qfe is not None
-                and cand_eng is not None
-                and getattr(cand_eng, "vae", None) is not None
-                and callable(getattr(cand_eng, "unload_vram", None))
-                and callable(getattr(cand_eng, "resident_vram_bytes", None))
-            ):
-                _h3a._VAE_SWEEPING_KEYS[cand_k] = tid
-                mru_candidate = (cand_k, cand_eng)
-                dead_keys = dead_keys[:-1]
-    if mru_candidate is not None:
-        cand_k, cand_eng = mru_candidate
-        keep_mru = False
-        try:
-            res_before = 0
-            freed_reported = False
-            if _is_host_ram_healthy_for_mru_vae():
-                try:
-                    res_before = int(cand_eng.resident_vram_bytes())
-                    if res_before > 0:
-                        if callable(getattr(qfe, "offload_handle_vram_with_oom_fallback", None)):
-                            freed, retired = qfe.offload_handle_vram_with_oom_fallback(
-                                cand_eng, 0, allow_retire=True, non_blocking=True, raise_non_oom=True,
-                            )
-                            freed_reported = bool(retired or int(freed or 0) > 0)
-                        else:
-                            freed = int(cand_eng.unload_vram(0) or 0)
-                            retired = False
-                            if freed > 0 and callable(getattr(qfe, "note_free_memory_native_freed", None)):
-                                qfe.note_free_memory_native_freed(max(1, freed))
-                                freed_reported = True
-                        if not retired:
-                            res_after = int(cand_eng.resident_vram_bytes())
-                            keep_mru = (res_after == 0 and getattr(cand_eng, "vae", None) is not None)
-                    else:
-                        keep_mru = getattr(cand_eng, "vae", None) is not None
-                except Exception:  # noqa: BLE001
-                    keep_mru = False
-            if not keep_mru:
-                if (
-                    _retire_vae_handle(cand_k, requester=None, expected_real=cand_eng)
-                    and not freed_reported
-                    and callable(getattr(qfe, "note_free_memory_native_freed", None))
-                ):
-                    qfe.note_free_memory_native_freed(max(1, res_before))
-        finally:
-            with _h3a._VAE_CACHE_LOCK:
-                if _h3a._VAE_SWEEPING_KEYS.get(cand_k) == tid:
-                    _h3a._VAE_SWEEPING_KEYS.pop(cand_k, None)
-                _h3a._VAE_SWEEP_COND.notify_all()
-    freed_total = 0
     for k in dead_keys:
-        with _h3a._VAE_CACHE_LOCK:
-            vh = _h3a._VAE_CACHE.get(k)
-        before = qfe.safe_resident_vram_bytes(vh, non_blocking=True) if (qfe is not None and vh is not None) else 0
-        if _retire_vae_handle(k, requester=None):
-            freed_total += max(0, before)
-    return freed_total
-
-
-def clear_vae_cache():
-    """Immediately retire and destroy all cached native VAE handles with zero live consumers."""
-    with _h3a._VAE_CACHE_LOCK:
-        dead_keys = []
-        for k in list(_h3a._VAE_CACHE.keys()):
-            refs = [r for r in _h3a._VAE_CONSUMERS.get(k, ()) if r() is not None]
-            if refs:
-                _h3a._VAE_CONSUMERS[k] = refs
-            else:
-                dead_keys.append(k)
-    retired = 0
-    for k in dead_keys:
-        if _retire_vae_handle(k, requester=None):
-            retired += 1
-    return retired
+        _retire_vae_handle(k, requester=None)
 
 
 def _get_or_create_vae_handle(
@@ -1980,7 +1400,6 @@ def _get_or_create_vae_handle(
     handle_cls = qfe.QFAudioVaeEngineHandle if is_audio else qfe.QFVaeEngineHandle
     ckey = _vae_cache_key(lib, weights_path, device_id, create_cfg)
     if ckey is None:
-        _sweep_dead_vae_handles(keep_key=None)
         start_epoch = _h3a._VAE_CACHE_STATE.shutdown_epoch
         if sys.is_finalizing():
             raise RuntimeError("QuantFunc VAE create aborted by shutdown")
@@ -1997,11 +1416,9 @@ def _get_or_create_vae_handle(
         return real, None
 
     with _h3a._VAE_CACHE_LOCK:
-        _wait_if_vae_key_sweeping_locked(ckey)
         eng = _h3a._VAE_CACHE.get(ckey)
         if eng is not None:
             if eng.vae is not None and eng.lib is lib:
-                _h3a._VAE_CACHE.move_to_end(ckey)
                 _register_vae_consumer_locked(ckey, consumer)
                 return eng, ckey
             if eng.vae is None:
@@ -2010,10 +1427,8 @@ def _get_or_create_vae_handle(
 
     with _vae_create_lock_for(ckey):
         with _h3a._VAE_CACHE_LOCK:
-            _wait_if_vae_key_sweeping_locked(ckey)
             eng = _h3a._VAE_CACHE.get(ckey)
             if eng is not None and eng.vae is not None and eng.lib is lib:
-                _h3a._VAE_CACHE.move_to_end(ckey)
                 _register_vae_consumer_locked(ckey, consumer)
                 return eng, ckey
 
@@ -2080,7 +1495,6 @@ def _get_or_create_vae_handle(
                                 evict_engs.append(old_eng)
                     if ckey in _h3a._VAE_CACHE or len(_h3a._VAE_CACHE) < _h3a._VAE_CACHE_MAX_ENTRIES:
                         _h3a._VAE_CACHE[ckey] = real
-                        _h3a._VAE_CACHE.move_to_end(ckey)
                         _register_vae_consumer_locked(ckey, consumer)
                     else:
                         stored_ckey = None
@@ -2129,17 +1543,12 @@ class QFLazyVaeEngine:
         recipe_key=None,
         cold_fallback_bytes=0,
         is_audio=False,
-        explicit_api_key=True,
-        auth_from_defaults=False,
     ):
         self._lib = lib
         self._weights_path = os.fspath(weights_path)
         self._device_id = int(device_id)
         cfg_copy = dict(create_cfg)
-        popped_key = cfg_copy.pop("api_key", None)
-        self._explicit_api_key = bool(explicit_api_key)
-        self._auth_from_defaults = bool(auth_from_defaults)
-        self._secret_api_key = popped_key if self._explicit_api_key else None
+        self._secret_api_key = cfg_copy.pop("api_key", None)
         self._create_cfg = cfg_copy
         self.vram_budget_bytes = int(vram_budget_bytes or 0)
         self._recipe_key = recipe_key
@@ -2148,20 +1557,15 @@ class QFLazyVaeEngine:
         self._lock = threading.RLock()
         self._real = None
         self._ckey = None
-        self._bound_recipe_key = None
         self._destroyed = False
         self.capacity_bytes = 0
         with _h3a._LIVE_LAZY_VAE_ENGINES_LOCK:
             _h3a._LIVE_LAZY_VAE_ENGINES.add(self)
 
-    def _is_live_defaults(self):
-        return bool(getattr(self, "_auth_from_defaults", False) and not getattr(self, "_explicit_api_key", True))
-
     def _drop_dead_real(self):
         if self._real is not None and getattr(self._real, "vae", None) is None:
             self._real = None
             self._ckey = None
-            self._bound_recipe_key = None
             self.capacity_bytes = 0
 
     @property
@@ -2180,42 +1584,12 @@ class QFLazyVaeEngine:
     def vae(self):
         return None if self._real is None else self._real.vae
 
-    def _recipe_key_for_cfg(self, eff_cfg):
-        try:
-            rk = _vae_cache_key(self._lib, self._weights_path, self._device_id, eff_cfg)
-        except ValueError:
-            rk = None
-        if rk is None:
-            # Unique per-instance identity when uncacheable (e.g., st_ino == 0) so
-            # unload_node.py never aliases two distinct one-shot VAE handles.
-            return ("oneshot_vae", id(self))
-        return rk
-
-    def _current_recipe_key(self):
-        if self._is_live_defaults():
-            return self._recipe_key_for_cfg(self._effective_create_cfg())
-        return self._recipe_key
-
     def _engine_identity(self):
         with self._lock:
-            is_live_defaults = self._is_live_defaults()
             if self._real is not None:
                 if getattr(self._real, "vae", None) is None:
                     self._drop_dead_real()
                 else:
-                    if is_live_defaults:
-                        live_rk = self._current_recipe_key()
-                        bound_rk = getattr(self, "_bound_recipe_key", None)
-                        if bound_rk is None:
-                            bound_rk = self._ckey
-                        if bound_rk is not None and live_rk != bound_rk:
-                            return ("stale_vae", bound_rk, live_rk)
-                        return ("recipe", bound_rk if bound_rk is not None else live_rk)
-                    if self._ckey is not None:
-                        return ("recipe", self._ckey)
-                    bound_rk = getattr(self, "_bound_recipe_key", None)
-                    if bound_rk is not None:
-                        return ("recipe", bound_rk)
                     if self._recipe_key is not None:
                         return ("recipe", self._recipe_key)
                     vae_ptr = self._real.vae
@@ -2227,56 +1601,19 @@ class QFLazyVaeEngine:
                     return ("vae", lib_id, int(val))
             if self._destroyed:
                 return None
-            if is_live_defaults:
-                return ("recipe", self._current_recipe_key())
             if self._recipe_key is not None:
                 return ("recipe", self._recipe_key)
             return None
 
     def _effective_create_cfg(self):
         cfg = dict(self._create_cfg)
-        if getattr(self, "_explicit_api_key", True):
-            if getattr(self, "_secret_api_key", None):
-                cfg["api_key"] = self._secret_api_key
-        elif getattr(self, "_auth_from_defaults", False) and qfe is not None:
-            mem_key = None
-            ak_mod = _qf_fac_vae.loaded_submodule("qf_api_key", __package__) or sys.modules.get("qf_api_key")
-            eff_fn = getattr(ak_mod, "effective_api_key", None) if ak_mod is not None else None
-            if callable(eff_fn):
-                mem_key = eff_fn()
-            auth_reader = getattr(qfe, "_read_auth_config_defaults", None)
-            if callable(auth_reader):
-                def_key, def_url, def_cache = auth_reader()
-                eff_key = mem_key if isinstance(mem_key, str) else def_key
-                if isinstance(eff_key, str) and eff_key.strip():
-                    cfg["api_key"] = eff_key.strip()
-                else:
-                    cfg.pop("api_key", None)
-                if isinstance(def_url, str) and def_url.strip():
-                    cfg["server_url"] = def_url.strip()
-                else:
-                    cfg.pop("server_url", None)
-                if isinstance(def_cache, str) and def_cache.strip():
-                    cfg["cache_dir"] = def_cache.strip()
-                else:
-                    cfg.pop("cache_dir", None)
+        if self._secret_api_key:
+            cfg["api_key"] = self._secret_api_key
         return cfg
 
-    def cold_vram_need_bytes(self, *, allow_network_estimate=True):
-        with self._lock:
-            self._drop_dead_real()
-            real = self._real
-            bound_rk = getattr(self, "_bound_recipe_key", None)
-            if bound_rk is None:
-                bound_rk = self._ckey
-            is_live_defaults = self._is_live_defaults()
-        if real is not None:
-            if not is_live_defaults or bound_rk is None or self._current_recipe_key() == bound_rk:
-                return real.cold_vram_need_bytes()
-        if not allow_network_estimate:
-            sealed_fn = getattr(qfe, "is_sealed_safetensors_header_fast", None) if qfe is not None else None
-            if callable(sealed_fn) and sealed_fn(self._weights_path):
-                return qfe.ColdNeed(None, None)
+    def cold_vram_need_bytes(self):
+        if self._real is not None:
+            return self._real.cold_vram_need_bytes()
         return _estimate_vae_vram_cached(
             self._lib, self._weights_path, self._device_id, self._effective_create_cfg(), is_audio=self._is_audio
         )
@@ -2302,36 +1639,6 @@ class QFLazyVaeEngine:
         return int(real.unload_vram(bytes_requested))
 
     def ensure(self):
-        old_real = None
-        old_ckey = None
-        with self._lock:
-            self._drop_dead_real()
-            if self._destroyed:
-                raise RuntimeError("QuantFuncH3VAE: native VAE handle has been destroyed")
-            if self._real is not None:
-                if self._is_live_defaults():
-                    live_rk = self._current_recipe_key()
-                    bound_rk = getattr(self, "_bound_recipe_key", None)
-                    if bound_rk is None:
-                        bound_rk = self._ckey
-                    if bound_rk is not None and live_rk == bound_rk:
-                        return self._real
-                    old_real = self._real
-                    old_ckey = self._ckey
-                    self._real = None
-                    self._ckey = None
-                    self._bound_recipe_key = None
-                    self.capacity_bytes = 0
-                else:
-                    return self._real
-        if old_real is not None:
-            if old_ckey is not None:
-                _retire_vae_handle(old_ckey, requester=self, expected_real=old_real)
-            else:
-                try:
-                    old_real.destroy()
-                except Exception:  # noqa: BLE001
-                    pass
         with self._lock:
             self._drop_dead_real()
             if self._destroyed:
@@ -2339,7 +1646,6 @@ class QFLazyVaeEngine:
             if self._real is not None:
                 return self._real
             eff_cfg = self._effective_create_cfg()
-            pre_create_rk = self._recipe_key_for_cfg(eff_cfg)
             cold = _estimate_vae_vram_cached(
                 self._lib, self._weights_path, self._device_id, eff_cfg, is_audio=self._is_audio
             )
@@ -2354,10 +1660,6 @@ class QFLazyVaeEngine:
             )
             self._real = real
             self._ckey = ckey
-            bound_rk = ckey if ckey is not None else pre_create_rk
-            self._bound_recipe_key = bound_rk
-            if self._is_live_defaults():
-                self._recipe_key = bound_rk
             self.capacity_bytes = int(getattr(real, "capacity_bytes", 0) or 0)
             return self._real
 
@@ -2387,11 +1689,9 @@ class QFLazyVaeEngine:
                 return False
             real = self._real
             ckey = self._ckey
-            bound_rk = getattr(self, "_bound_recipe_key", None)
             cap = self.capacity_bytes
             self._real = None
             self._ckey = None
-            self._bound_recipe_key = None
             self.capacity_bytes = 0
         retired = False
         if ckey is None:
@@ -2415,14 +1715,12 @@ class QFLazyVaeEngine:
                         if self._real is None and not self._destroyed and getattr(real, "vae", None) is not None:
                             self._real = real
                             self._ckey = None
-                            self._bound_recipe_key = bound_rk
                             self.capacity_bytes = cap
                 else:
                     with self._lock:
                         if self._real is real:
                             self._real = None
                             self._ckey = None
-                            self._bound_recipe_key = None
                             self.capacity_bytes = 0
             return retired
         try:
@@ -2435,14 +1733,12 @@ class QFLazyVaeEngine:
                     if self._real is None and not self._destroyed and getattr(real, "vae", None) is not None:
                         self._real = real
                         self._ckey = ckey
-                        self._bound_recipe_key = bound_rk
                         self.capacity_bytes = cap
             else:
                 with self._lock:
                     if self._real is real:
                         self._real = None
                         self._ckey = None
-                        self._bound_recipe_key = None
                         self.capacity_bytes = 0
         return retired
 
@@ -2455,7 +1751,6 @@ class QFLazyVaeEngine:
             ckey = self._ckey
             self._real = None
             self._ckey = None
-            self._bound_recipe_key = None
             self.capacity_bytes = 0
         if ckey is not None:
             _retire_vae_handle(ckey, requester=self)
@@ -2521,7 +1816,7 @@ class _QuantFuncNativeVaeModel(nn.Module):
             self.token_overlap = self.time_shift
         self.tile_size = int(defaults["tile_size"])
         self.tile_overlap_min = int(defaults["tile_overlap_min"])
-        self.noncausal = (spec.arch in ("sol", "crisp"))
+        self.noncausal = (spec.arch == "sol")
         self.still_frame = None
         self.has_encoder = bool(spec.has_encoder)
         self.encoder = None
@@ -2559,10 +1854,7 @@ class _QuantFuncNativeVaeModel(nn.Module):
 
     def memory_required(self, input_shape=None, cond_shapes=None, **_kw):
         if self._qf is not None and callable(getattr(self._qf, "cold_vram_need_bytes", None)):
-            try:
-                cold = self._qf.cold_vram_need_bytes(allow_network_estimate=False)
-            except TypeError:
-                cold = self._qf.cold_vram_need_bytes()
+            cold = self._qf.cold_vram_need_bytes()
             if cold is not None and getattr(cold, "bytes", None) is not None:
                 return int(getattr(cold, "working_set_floor_bytes", 0) or 0)
             return int(getattr(self, "_qf_cold_fallback_bytes", 0) or 0)
@@ -2621,7 +1913,14 @@ class _QuantFuncNativeVaeModel(nn.Module):
             return torch.device("cuda", did)
         return None
 
-    def _stage_vram_needed_bytes(self, shape, cuda_dev, *, is_encode=False, dtype=None):
+    def _reclaim_vram_for_op(
+        self, shape, tensor_device=None, *, is_encode=False, dtype=None, parallel_rank_pin=None
+    ):
+        if qfe is None or not callable(getattr(qfe, "reclaim_comfy_vram_for_stage", None)):
+            return 0
+        cuda_dev = self._resolve_stage_cuda_device(tensor_device, parallel_rank_pin=parallel_rank_pin)
+        if cuda_dev is None:
+            return 0
         eff_dt = self.compute_dtype if dtype is None else dtype
         dt_size = 4 if eff_dt == torch.float32 else 2
         base_est = 0
@@ -2659,48 +1958,17 @@ class _QuantFuncNativeVaeModel(nn.Module):
             cold_fn = getattr(self._qf, "cold_vram_need_bytes", None)
             if callable(cold_fn):
                 try:
-                    try:
-                        cold = cold_fn(allow_network_estimate=False)
-                    except TypeError:
-                        cold = cold_fn()
+                    cold = cold_fn()
                     cold_b = int(getattr(cold, "bytes", 0) or 0) if cold is not None else 0
                 except Exception:  # noqa: BLE001
                     cold_b = 0
             weights = max(cap, res, cold_b, int(getattr(self, "_qf_cold_fallback_bytes", 0) or 0))
         floor = int(self.memory_required(shape) or 0)
         budget = int(getattr(self._qf, "vram_budget_bytes", 0) or 0) if self._qf is not None else 0
-        is_vid_dec = bool(not is_encode and self.vae_ratio_t > 1 and _is_multiframe_latent_shape(shape))
-        return _h3_vae_stage_vram_bytes(
-            weights,
-            base_est,
-            floor,
-            cuda_dev,
-            vram_budget_bytes=budget,
-            is_video_decode=is_vid_dec,
-        )
-
-    def _reclaim_vram_for_op(
-        self, shape, tensor_device=None, *, is_encode=False, dtype=None, parallel_rank_pin=None
-    ):
-        if qfe is None or not callable(getattr(qfe, "reclaim_comfy_vram_for_stage", None)):
-            return 0
-        cuda_dev = self._resolve_stage_cuda_device(tensor_device, parallel_rank_pin=parallel_rank_pin)
-        if cuda_dev is None:
-            return 0
-        needed = self._stage_vram_needed_bytes(shape, cuda_dev, is_encode=is_encode, dtype=dtype)
+        needed = _h3_vae_stage_vram_bytes(weights, base_est, floor, cuda_dev, vram_budget_bytes=budget)
         if needed <= 0:
             return 0
-        keep_objs = self._stage_keep_objects()
-        residual = qfe.compute_stage_residual_vram_needed(needed, keep_objs, cuda_dev)
-        if residual <= 0:
-            return 0
-        is_vid_dec = bool(not is_encode and self.vae_ratio_t > 1 and _is_multiframe_latent_shape(shape))
-        return qfe.reclaim_comfy_vram_for_stage(
-            residual,
-            cuda_dev,
-            keep_patchers=keep_objs,
-            allow_surgical_partial=(not is_vid_dec),
-        )
+        return qfe.reclaim_comfy_vram_for_stage(needed, cuda_dev, keep_patchers=self._stage_keep_objects())
 
     def _ensure_native_handle_or_fallback(self, z_device):
         if not self._qf_is_native_vae or self._qf is None:
@@ -2800,7 +2068,7 @@ class _QuantFuncNativeVaeModel(nn.Module):
         out_5d_shape = tuple(buf_5d.shape)
 
         target_dev_id = self._pin_device_id(parallel_rank_pin)
-        in_qf_dt = None if z_5d.dtype == torch.uint8 else _torch_to_qf_vae_dtype(z_5d.dtype)
+        in_qf_dt = _torch_to_qf_vae_dtype(z_5d.dtype)
         if in_qf_dt is None:
             z_in = z_5d.to(dtype=self.compute_dtype if self.compute_dtype in (torch.float16, torch.bfloat16) else torch.float32)
             if z_in.dtype != z_5d.dtype and not bool(torch.isfinite(z_in).all().item()):
@@ -2864,11 +2132,7 @@ class _QuantFuncNativeVaeModel(nn.Module):
             latent_dtype=int(in_qf_dt),
             out_dtype=int(out_qf_dt),
             out_layout=qfe._QF_VAE_LAYOUT_BTHWC if layout_bthwc else qfe._QF_VAE_LAYOUT_BCTHW,
-            color_space=(
-                qfe._QF_VAE_COLOR_RGB_U8
-                if write_buf.dtype == torch.uint8
-                else qfe._QF_VAE_COLOR_RGB_01
-            ),
+            color_space=qfe._QF_VAE_COLOR_RGB_01,
             temporal_mode=qfe._QF_VAE_TEMPORAL_AUTO,
             flags=flags,
             t_global_offset=0,
@@ -2894,7 +2158,7 @@ class _QuantFuncNativeVaeModel(nn.Module):
         except BaseException as exc:
             try:
                 if self._qf is not None and callable(getattr(self._qf, "unload_vram", None)):
-                    req = qfe.QF_UINT64_MAX if (_is_hard_release_all_active() or qfe.is_oom_exception(exc)) else 0
+                    req = qfe.QF_UINT64_MAX if qfe.is_oom_exception(exc) else 0
                     if req > 0 and callable(getattr(qfe, "offload_handle_vram_with_oom_fallback", None)):
                         qfe.offload_handle_vram_with_oom_fallback(self._qf, req, allow_retire=True)
                     else:
@@ -2905,7 +2169,7 @@ class _QuantFuncNativeVaeModel(nn.Module):
         if not direct_write:
             src_out = (write_buf.squeeze(1) if layout_bthwc else write_buf.squeeze(2)) if is_4d else write_buf
             if src_out.dtype != output_buffer.dtype:
-                src_out = _convert_vae_output_tensor(src_out, src_out.device, output_buffer.dtype)
+                src_out = src_out.to(dtype=output_buffer.dtype)
             output_buffer.copy_(src_out)
         return output_buffer
 
@@ -2934,8 +2198,7 @@ class _QuantFuncNativeVaeModel(nn.Module):
             out = fb.decode(z_fb)
             out_dev = _h3a._intermediate_device() if output_device is None else torch.device(output_device)
             out_dt = torch.float32 if output_dtype is None else output_dtype
-            out_bthwc = out.movedim(1, -1)
-            return _convert_vae_output_tensor(out_bthwc, out_dev, out_dt)
+            return out.movedim(1, -1).to(device=out_dev, dtype=out_dt)
         return self._decode_native(
             z,
             layout_bthwc=True,
@@ -2973,7 +2236,6 @@ class _QuantFuncNativeVaeModel(nn.Module):
         overlap_t=None,
         output_buffer=None,
         *,
-        output_dtype=None,
         parallel_rank_pin=None,
     ):
         self._validate_latent_z(z)
@@ -2995,8 +2257,8 @@ class _QuantFuncNativeVaeModel(nn.Module):
                 overlap_t=overlap_t,
             )
             if output_buffer is None:
-                return _convert_vae_output_tensor(res, res.device, output_dtype) if output_dtype is not None else res
-            output_buffer.copy_(_convert_vae_output_tensor(res, output_buffer.device, output_buffer.dtype))
+                return res
+            output_buffer.copy_(res.to(device=output_buffer.device, dtype=output_buffer.dtype))
             return output_buffer
         if z.ndim == 4:
             _b, _c, h, w = (int(v) for v in z.shape)
@@ -3005,8 +2267,7 @@ class _QuantFuncNativeVaeModel(nn.Module):
             _b, _c, t_lat, h, w = (int(v) for v in z.shape)
         is_still = t_lat == 1
         is_native_rope_capped = (
-            self.arch not in ("sol", "crisp")
-            and self.sealed_arch_hint not in ("minimax_h3_sol", "minimax_h3_crisp")
+            self.arch != "sol" and self.sealed_arch_hint != "minimax_h3_sol"
         )
         max_tile_lat = max(1, int(self.tile_size) // max(1, int(self.vae_ratio)))
         if tile_x is not None or tile_y is not None:
@@ -3038,17 +2299,15 @@ class _QuantFuncNativeVaeModel(nn.Module):
             tt_lat = max(1, min(t_lat, aligned_t))
         else:
             tt_lat = 0
-        dec_kw = {
-            "output_buffer": output_buffer,
-            "tile_h": th_lat,
-            "tile_w": tw_lat,
-            "tile_overlap": ov_lat,
-            "tile_t": tt_lat,
-            "parallel_rank_pin": parallel_rank_pin,
-        }
-        if output_dtype is not None:
-            dec_kw["output_dtype"] = output_dtype
-        return self._decode_native(z, **dec_kw)
+        return self._decode_native(
+            z,
+            output_buffer=output_buffer,
+            tile_h=th_lat,
+            tile_w=tw_lat,
+            tile_overlap=ov_lat,
+            tile_t=tt_lat,
+            parallel_rank_pin=parallel_rank_pin,
+        )
 
     def _resolve_encode_target(self, x, device=None):
         return _h3v._resolve_encode_target(self, x, device=device)
@@ -3095,7 +2354,7 @@ class _QuantFuncNativeVaeModel(nn.Module):
             ov = max(0, ((edge_min - r_s) // r_s) * r_s)
 
         target_dev_id = self._pin_device_id(parallel_rank_pin)
-        in_qf_dt = None if x_5d.dtype == torch.uint8 else _torch_to_qf_vae_dtype(x_5d.dtype)
+        in_qf_dt = _torch_to_qf_vae_dtype(x_5d.dtype)
         if in_qf_dt is None:
             x_in = x_5d.to(dtype=torch.float32)
             if not bool(torch.isfinite(x_in).all().item()):
@@ -3171,7 +2430,7 @@ class _QuantFuncNativeVaeModel(nn.Module):
         except BaseException as exc:
             try:
                 if self._qf is not None and callable(getattr(self._qf, "unload_vram", None)):
-                    req = qfe.QF_UINT64_MAX if (_is_hard_release_all_active() or qfe.is_oom_exception(exc)) else 0
+                    req = qfe.QF_UINT64_MAX if qfe.is_oom_exception(exc) else 0
                     if req > 0 and callable(getattr(qfe, "offload_handle_vram_with_oom_fallback", None)):
                         qfe.offload_handle_vram_with_oom_fallback(self._qf, req, allow_retire=True)
                     else:
@@ -3305,10 +2564,6 @@ def resolve_compute_dtype(dtype_choice, device):
 
 
 def _build_python_vae_model(spec, target_dtype, attention_mode, *, defer_encoder=True):
-    if spec.arch == "crisp":
-        raise RuntimeError(
-            "QuantFuncH3VAE: CrispVAE checkpoints require native CUDA acceleration and cannot fall back to Python"
-        )
     sd = _h3v._load_decoder_tensors_selective(spec)
     try:
         if spec.arch == "sol":
@@ -3419,7 +2674,6 @@ def _try_load_native_vae_model(
 
     vae_arch_map = {
         "sol": "minimax_h3_sol",
-        "crisp": "minimax_h3_crisp",
         "vit2d": "minimax_h3_image",
         "ph3_vit": "minimax_ph3_image",
         "vit3d": "minimax_h3_native",
@@ -3477,6 +2731,15 @@ def _try_load_native_vae_model(
         recipe_key = _vae_cache_key(lib, spec.path, dev_id, create_cfg)
     except ValueError:
         recipe_key = None
+    if recipe_key is None:
+        recipe_key = (
+            _vae_lib_cache_token(lib),
+            os.path.realpath(os.fspath(spec.path)),
+            int(dev_id),
+            json.dumps(
+                _sanitize_vae_cfg_for_key(create_cfg), sort_keys=True, allow_nan=False, separators=(",", ":")
+            ),
+        )
     cache_reused = _is_vae_recipe_cached(lib, recipe_key)
     handle = QFLazyVaeEngine(
         lib=lib,
@@ -3486,13 +2749,7 @@ def _try_load_native_vae_model(
         vram_budget_bytes=int(vram_budget_mb) << 20,
         recipe_key=recipe_key,
         cold_fallback_bytes=file_bytes,
-        explicit_api_key=not bool(is_sealed or is_4bit),
-        auth_from_defaults=bool(is_sealed or is_4bit),
     )
-    if recipe_key is None:
-        # Preserve unique per-instance identity when uncacheable (e.g., st_ino == 0)
-        # for both live-defaults and non-live-defaults VAEs.
-        handle._recipe_key = ("oneshot_vae", id(handle))
     if not lazy:
         try:
             handle.ensure()
@@ -3537,7 +2794,6 @@ def load_h3_vae_model(
     vram_budget_mb=0,
     lazy=True,
     parallel_config=None,
-    pre_detected_spec=None,
 ):
     """Load and validate a MiniMax-H3 VAE checkpoint into its first-stage nn.Module."""
     _h3a.validate_dtype_choice(dtype)
@@ -3549,11 +2805,7 @@ def load_h3_vae_model(
     vram_budget_mb = _h3a.validate_vram_budget_mb(vram_budget_mb)
     lazy = _h3a.validate_lazy(lazy)
 
-    spec = (
-        pre_detected_spec
-        if pre_detected_spec is not None
-        else _h3a.detect_h3_vae_checkpoint(path, validate_scales=True)
-    )
+    spec = _h3a.detect_h3_vae_checkpoint(path, validate_scales=True)
 
     if device is None:
         if parallel_config is not None and _qfmg is not None and torch.cuda.is_available():
@@ -3628,7 +2880,6 @@ def load_h3_comfy_vae(
     vram_budget_mb=0,
     lazy=True,
     parallel_config=None,
-    pre_detected_spec=None,
 ):
     """Load a MiniMax-H3 VAE checkpoint and wrap it in a full comfy.sd.VAE instance."""
     model, target_device, target_dtype, spec = load_h3_vae_model(
@@ -3643,20 +2894,17 @@ def load_h3_comfy_vae(
         vram_budget_mb=vram_budget_mb,
         lazy=lazy,
         parallel_config=parallel_config,
-        pre_detected_spec=pre_detected_spec,
     )
     _cls_36l, cls_comfy = _get_comfy_vae_classes()
     vae = cls_comfy(model, device=target_device, vae_dtype=target_dtype)
     action = "reused" if getattr(model, "_qf_cache_reused", False) else "loaded"
-    native_dt = _describe_native_vae_compute_dtype(model, target_device, target_dtype, dtype)
     _log.info(
-        "[qf_native] QuantFuncH3VAE %s arch=%s backend=%s layers=%d quant=%s native_dtype=%s py_dtype=%s device=%s attention=%s",
+        "[qf_native] QuantFuncH3VAE %s arch=%s backend=%s layers=%d quant=%s dtype=%s device=%s attention=%s",
         action,
         spec.arch,
         "native" if getattr(model, "_qf_is_native_vae", False) else "python",
         spec.num_layers,
         spec.quant,
-        native_dt,
         target_dtype,
         target_device,
         attention_mode,
@@ -3699,16 +2947,13 @@ def _h3_vae_offload_vram(ctx):
         return freed
     active_ids = getattr(ctx, "active_ids", frozenset()) if ctx is not None else frozenset()
     active_idents = getattr(ctx, "active_idents", frozenset()) if ctx is not None else frozenset()
-    ctx_mode = getattr(ctx, "mode", "offload_to_ram") if ctx is not None else "offload_to_ram"
-    u64_max = qfe.QF_UINT64_MAX if qfe is not None else (1 << 64) - 1
-    unload_req = u64_max if (ctx_mode == "release_all" or _is_hard_release_all_active()) else 0
     for vh in entries:
         if _vae_is_active_stage(vh, active_ids, active_idents):
             continue
         unload_fn = getattr(vh, "unload_vram", None)
         if callable(unload_fn):
             try:
-                freed += max(0, int(unload_fn(unload_req) or 0))
+                freed += max(0, int(unload_fn() or 0))
             except Exception:  # noqa: BLE001
                 pass
     return freed
@@ -3730,7 +2975,6 @@ def _h3_vae_release_all(ctx):
     with _h3a._H3_VAE_HEADER_CACHE_LOCK:
         _h3a._H3_VAE_HEADER_CACHE.clear()
         _h3a._H3_VAE_HEADER_CACHE_STATE.cur_bytes = 0
-    _h3a.clear_h3_vae_spec_cache()
     active_ids = getattr(ctx, "active_ids", frozenset()) if ctx is not None else frozenset()
     active_idents = getattr(ctx, "active_idents", frozenset()) if ctx is not None else frozenset()
     with _h3a._VAE_CACHE_LOCK:
@@ -3744,9 +2988,8 @@ def _h3_vae_release_all(ctx):
             if live_refs:
                 _h3a._VAE_CONSUMERS[ckey] = live_refs
                 continue
-        before = qfe.safe_resident_vram_bytes(vh, non_blocking=True) if qfe is not None else 0
         if _retire_vae_handle(ckey, requester=None, expected_real=vh):
-            freed += max(0, before)
+            freed += max(0, int(getattr(vh, "capacity_bytes", 0) or 0))
     return freed
 
 
@@ -3773,7 +3016,6 @@ _qf_cache_reg_v.CACHE_REGISTRY.register_cache(
             "_VAE_ESTIMATE_CACHE",
             "_VAE_CACHE",
             "_H3_VAE_HEADER_CACHE",
-            "_H3_VAE_SPEC_CACHE",
         ),
         owns_handle=_h3_vae_owns_handle,
     )

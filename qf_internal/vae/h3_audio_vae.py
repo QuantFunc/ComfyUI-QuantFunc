@@ -51,9 +51,7 @@ _SPATIAL_OVERLAP_LATENT_DEFAULT = 2
 _MAX_VRAM_BUDGET_MB = _qf_vb.MAX_VRAM_BUDGET_MB
 _VAE_CACHE_MAX_ENTRIES = 4
 _VAE_ESTIMATE_CACHE_MAX_ENTRIES = 64
-_VAE_MRU_MIN_HOST_RAM_HEADROOM_BYTES = 2 << 30
 _H3_VAE_UNTILED_WORK_MULT = 4
-_H3_VAE_VIDEO_DECODE_WORK_MULT = 6
 _FP8_MAX_BLOCK_SIZE = 4096
 _MAX_QUANT_CONFIG_BYTES = 16 * 1024 * 1024
 _MAX_QUANT_CONFIG_DEPTH = 16
@@ -139,18 +137,11 @@ _VAE_CACHE = OrderedDict()
 _VAE_CONSUMERS = {}
 _VAE_CREATE_LOCKS = {}
 _VAE_CACHE_LOCK = threading.RLock()
-_VAE_SWEEP_COND = threading.Condition(_VAE_CACHE_LOCK)
-_VAE_SWEEPING_KEYS = {}
 _LIVE_LAZY_VAE_ENGINES = weakref.WeakSet()
 _LIVE_LAZY_VAE_ENGINES_LOCK = threading.RLock()
 _H3_VAE_HEADER_CACHE = OrderedDict()
 _H3_VAE_HEADER_CACHE_LOCK = threading.Lock()
 _H3_VAE_HEADER_CACHE_STATE = SimpleNamespace(cur_bytes=0)
-_H3_VAE_SPEC_CACHE_MAX_ENTRIES = 16
-_H3_VAE_SPEC_CACHE_MAX_BYTES = 10 << 20
-_H3_VAE_SPEC_CACHE = OrderedDict()
-_H3_VAE_SPEC_CACHE_LOCK = threading.Lock()
-_H3_VAE_SPEC_CACHE_STATE = SimpleNamespace(cur_bytes=0)
 
 
 def _h3_canon_cache_path(path):
@@ -164,34 +155,15 @@ def _h3_stat4(st):
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
-def _h3_spec_cache_key(path):
-    try:
-        p = os.fspath(path)
-        st = os.stat(p)
-    except (OSError, TypeError):
-        return None
-    if not stat.S_ISREG(st.st_mode) or int(st.st_ino) == 0:
-        return None
-    return (_h3_canon_cache_path(p), _h3_stat4(st))
-
-
 def _clone_h3_header_entry(tensors, metadata):
-    return ({k: copy.deepcopy(v) for k, v in tensors.items()}, copy.deepcopy(metadata))
-
-
-def clear_h3_vae_spec_cache():
-    """Clear the bounded ``stat4``-keyed MiniMax-H3 VAE spec LRU."""
-    with _H3_VAE_SPEC_CACHE_LOCK:
-        _H3_VAE_SPEC_CACHE.clear()
-        _H3_VAE_SPEC_CACHE_STATE.cur_bytes = 0
+    return ({k: dict(v) for k, v in tensors.items()}, copy.deepcopy(metadata))
 
 
 def clear_h3_vae_header_cache():
-    """Clear the bounded in-process MiniMax-H3 VAE safetensors header and spec caches."""
+    """Clear the bounded in-process MiniMax-H3 VAE safetensors header cache."""
     with _H3_VAE_HEADER_CACHE_LOCK:
         _H3_VAE_HEADER_CACHE.clear()
         _H3_VAE_HEADER_CACHE_STATE.cur_bytes = 0
-    clear_h3_vae_spec_cache()
 
 
 # -- General helpers ----------------------------------------------------------
@@ -859,8 +831,6 @@ def _parse_safetensors_header_from_fh(fh, file_size, *, path=None):
         if (
             st_pre is not None
             and fst_post is not None
-            and int(st_pre.st_ino) != 0
-            and int(fst_post.st_ino) != 0
             and _h3_stat4(st_pre) == _h3_stat4(fst_pre)
             and _h3_stat4(fst_pre) == _h3_stat4(fst_post)
         ):
@@ -936,188 +906,8 @@ _SEALED_H3_VAE_ARCH_ALIASES = {
     "vit3d": (4, "minimax_h3_native"),
     "minimax_h3_sol": (4, "minimax_h3_sol"),
     "sol": (4, "minimax_h3_sol"),
-    "minimax_h3_crisp": (4, "minimax_h3_crisp"),
-    "crisp": (4, "minimax_h3_crisp"),
     "minimax_h3_dwd": (4, "minimax_h3_dwd"),
 }
-
-
-_CRISP_HEAD_PREFIXES = ("anchor.", "detail.", "tap_gate.", "tap_up.")
-_CRISP_FORBIDDEN_QUANT_SUFFIXES = (
-    ".comfy_quant",
-    ".weight_scale",
-    ".qweight",
-    ".weight_scale_2",
-    ".input_scale",
-)
-
-
-def _build_crisp_expected_tensors():
-    exp = {
-        "anchor.k_proj.weight": (256, 2048),
-        "anchor.query": (4, 64),
-        "anchor.proj.weight": (512, 6144),
-        "anchor.proj.bias": (512,),
-        "detail.detail_in.weight": (3072, 2048),
-        "detail.detail_in.bias": (3072,),
-        "detail.rgb_q_proj.weight": (48, 3, 1, 1),
-        "detail.rgb_q_proj.bias": (48,),
-        "detail.up_h.weight": (96, 48, 1, 1),
-        "detail.up_h.bias": (96,),
-        "detail.rgb_h_proj.weight": (24, 3, 1, 1),
-        "detail.rgb_h_proj.bias": (24,),
-        "detail.up_f.weight": (64, 24, 1, 1),
-        "detail.up_f.bias": (64,),
-        "detail.rgb_f_proj.weight": (16, 3, 1, 1),
-        "detail.rgb_f_proj.bias": (16,),
-        "detail.f_blocks.0.dw.weight": (16, 1, 3, 3),
-        "detail.f_blocks.0.dw.bias": (16,),
-        "detail.f_blocks.0.tdw.w": (3, 16, 1, 1),
-        "detail.f_blocks.0.pw1.weight": (32, 16, 1, 1),
-        "detail.f_blocks.0.pw1.bias": (32,),
-        "detail.f_blocks.0.pw2.weight": (16, 32, 1, 1),
-        "detail.f_blocks.0.pw2.bias": (16,),
-        "detail.out_conv.weight": (3, 16, 3, 3),
-        "detail.out_conv.bias": (3,),
-    }
-    for i in range(3):
-        exp[f"anchor.convs.{i}.weight"] = (512, 512, 3, 3)
-        exp[f"anchor.convs.{i}.bias"] = (512,)
-        exp[f"anchor.norms.{i}.weight"] = (512,)
-        exp[f"anchor.norms.{i}.bias"] = (512,)
-    for i in range(2):
-        exp[f"tap_gate.{i}.weight"] = (512, 2560)
-        exp[f"tap_gate.{i}.bias"] = (512,)
-        exp[f"tap_up.{i}.weight"] = (2048, 512)
-        exp[f"tap_up.{i}.bias"] = (2048,)
-    for i in range(4):
-        exp[f"detail.q_blocks.{i}.conv.weight"] = (48, 48, 3, 3)
-        exp[f"detail.q_blocks.{i}.conv.bias"] = (48,)
-        exp[f"detail.q_blocks.{i}.tconv.mix.weight"] = (48, 144, 1, 1)
-        exp[f"detail.q_blocks.{i}.tconv.mix.bias"] = (48,)
-        exp[f"detail.q_blocks.{i}.norm.weight"] = (48,)
-        exp[f"detail.q_blocks.{i}.norm.bias"] = (48,)
-    for i in range(2):
-        exp[f"detail.h_blocks.{i}.conv.weight"] = (24, 24, 3, 3)
-        exp[f"detail.h_blocks.{i}.conv.bias"] = (24,)
-        exp[f"detail.h_blocks.{i}.tconv.mix.weight"] = (24, 72, 1, 1)
-        exp[f"detail.h_blocks.{i}.tconv.mix.bias"] = (24,)
-        exp[f"detail.h_blocks.{i}.norm.weight"] = (24,)
-        exp[f"detail.h_blocks.{i}.norm.bias"] = (24,)
-    return exp
-
-
-_CRISP_EXPECTED_TENSORS = _build_crisp_expected_tensors()
-
-
-def _parse_strict_pos_ascii_int(raw, name):
-    if not isinstance(raw, str) or not raw or not raw.isascii() or not raw.isdigit():
-        raise ValueError(f"QuantFuncH3VAE: CrispVAE metadata {name!r} must be a positive ASCII integer, got {raw!r}")
-    val = int(raw)
-    if val <= 0:
-        raise ValueError(f"QuantFuncH3VAE: CrispVAE metadata {name!r} must be > 0, got {raw!r}")
-    return val
-
-
-_CRISP_ID_META_KEYS = frozenset({"tela.arch", "tela.model"})
-# Only CrispVAE-unique structural keys (never generic tela.num_layers / tela.has_encoder,
-# which third-party Wan / non-Crisp checkpoints may carry without an identity key).
-_CRISP_SPECIFIC_META_KEYS = frozenset({
-    "tela.tap_at",
-    "tela.q_dil",
-    "tela.f_depth",
-    "tela.use_anchor",
-    "tela.use_detail",
-})
-_CRISP_ID_TOKEN_RE = re.compile(r"(?:^|[^a-z0-9])(h3|crisp|perceiver)(?:$|[^a-z0-9])")
-
-
-def _has_crisp_vae_signature(metadata, tensors):
-    for k in tensors:
-        for pfx in ("", "decoder."):
-            for cp in _CRISP_HEAD_PREFIXES:
-                if k.startswith(pfx + cp):
-                    return True
-    if not isinstance(metadata, dict):
-        return False
-    id_vals = [
-        metadata[k].strip().lower()
-        for k in _CRISP_ID_META_KEYS
-        if k in metadata and isinstance(metadata[k], str)
-    ]
-    if id_vals:
-        return any(_CRISP_ID_TOKEN_RE.search(val) is not None for val in id_vals)
-    return any(isinstance(k, str) and k in _CRISP_SPECIFIC_META_KEYS for k in metadata)
-
-
-def _validate_crisp_vae_checkpoint(
-    metadata,
-    tensors,
-    dec_prefix,
-    raw_arch,
-    num_layers,
-    dim,
-    ffn_dim,
-    latent_channels,
-    out_channels,
-    vae_ratio,
-    vae_ratio_t,
-    pqc_info,
-    has_encoder,
-    qc_prefix,
-):
-    if raw_arch != "sol":
-        raise ValueError(f"QuantFuncH3VAE: CrispVAE requires Sol backbone blocks, got arch={raw_arch!r}")
-    if (dim, ffn_dim, latent_channels, out_channels, vae_ratio, vae_ratio_t) != (2048, 8192, 24, 3, 16, 4):
-        raise ValueError(
-            f"QuantFuncH3VAE: CrispVAE geometry mismatch dim={dim}, ffn={ffn_dim}, "
-            f"z={latent_channels}, out={out_channels}, ratio=({vae_ratio},{vae_ratio_t})"
-        )
-    if pqc_info is None or tuple(pqc_info["shape"]) not in ((24, 24), (24, 24, 1, 1, 1)):
-        raise ValueError("QuantFuncH3VAE: CrispVAE requires 2D [24,24] or 5D [24,24,1,1,1] post_quant_conv.weight")
-    if not isinstance(metadata, dict):
-        raise ValueError("QuantFuncH3VAE: CrispVAE requires metadata dictionary")
-    if metadata.get("tela.arch") != "h3_perceiver_fast_vae":
-        raise ValueError(f"QuantFuncH3VAE: invalid CrispVAE tela.arch={metadata.get('tela.arch')!r}")
-    if "tela.num_layers" in metadata:
-        meta_nl = _parse_strict_pos_ascii_int(metadata["tela.num_layers"], "tela.num_layers")
-        if meta_nl != num_layers:
-            raise ValueError(f"QuantFuncH3VAE: CrispVAE tela.num_layers={meta_nl} != actual blocks {num_layers}")
-    tap_at = _parse_strict_pos_ascii_int(metadata.get("tela.tap_at"), "tela.tap_at")
-    if tap_at != 20 or not (1 <= tap_at < num_layers):
-        raise ValueError(f"QuantFuncH3VAE: unsupported CrispVAE tela.tap_at={tap_at} (num_layers={num_layers})")
-    if metadata.get("tela.q_dil") != "1,1,2,4":
-        raise ValueError(f"QuantFuncH3VAE: unsupported CrispVAE tela.q_dil={metadata.get('tela.q_dil')!r}")
-    if metadata.get("tela.f_depth") != "1":
-        raise ValueError(f"QuantFuncH3VAE: unsupported CrispVAE tela.f_depth={metadata.get('tela.f_depth')!r}")
-    if metadata.get("tela.use_anchor") != "1":
-        raise ValueError(f"QuantFuncH3VAE: CrispVAE requires tela.use_anchor='1', got {metadata.get('tela.use_anchor')!r}")
-    if metadata.get("tela.use_detail") != "1":
-        raise ValueError(f"QuantFuncH3VAE: CrispVAE requires tela.use_detail='1', got {metadata.get('tela.use_detail')!r}")
-    if "tela.has_encoder" in metadata:
-        he_val = metadata["tela.has_encoder"]
-        if he_val not in ("0", "1"):
-            raise ValueError(f"QuantFuncH3VAE: invalid CrispVAE tela.has_encoder={he_val!r}")
-        if he_val == "1" and not has_encoder:
-            raise ValueError("QuantFuncH3VAE: CrispVAE tela.has_encoder='1' but 5D encoder/quant_conv missing")
-
-    crisp_keys = {
-        k
-        for k in tensors
-        if any(k.startswith(p + cp) for p in ("", "decoder.") for cp in _CRISP_HEAD_PREFIXES)
-    }
-    for k in sorted(crisp_keys):
-        if k.endswith(_CRISP_FORBIDDEN_QUANT_SUFFIXES):
-            raise ValueError(f"QuantFuncH3VAE: CrispVAE head tensor {k!r} must not be quantized")
-    expected_full = {f"{dec_prefix}{rk}": sh for rk, sh in _CRISP_EXPECTED_TENSORS.items()}
-    extra = sorted(crisp_keys - expected_full.keys())
-    if extra:
-        raise ValueError(f"QuantFuncH3VAE: unexpected CrispVAE head tensor(s): {extra[:4]!r}")
-    missing = sorted(expected_full.keys() - crisp_keys)
-    if missing:
-        raise ValueError(f"QuantFuncH3VAE: missing required CrispVAE head tensor(s): {missing[:4]!r}")
-    for k, exp_shape in expected_full.items():
-        _require_float_tensor(tensors, k, (exp_shape,))
 _SEALED_H3_INT_STR_RE = re.compile(r"[ ]*[+-]?[0-9]+[ ]*", flags=re.ASCII)
 _SEALED_H3_VALID_RATIOS = (1, 4)
 
@@ -1580,7 +1370,7 @@ class H3VAECheckpointSpec:
 
     @property
     def requires_native(self):
-        return bool(self.is_sealed or self.is_4bit or self.is_fp8 or self.arch == "crisp")
+        return bool(self.is_sealed or self.is_4bit or self.is_fp8)
 
 
 def _validate_latent_stats(mean_vals, std_vals, latent_channels):
@@ -1664,715 +1454,580 @@ def _infer_encoder_config(tensors, source_cfg, defaults, latent_channels, *, vae
     return enc_cfg
 
 
-def _get_cached_h3_vae_spec(ckey, *, require_validated_scales, path_s):
-    with _H3_VAE_SPEC_CACHE_LOCK:
-        entry = _H3_VAE_SPEC_CACHE.get(ckey)
-        if entry is None:
-            return None
-        spec_tpl, cached_validated, _est_bytes = entry
-        if require_validated_scales and not cached_validated:
-            return None
-        _H3_VAE_SPEC_CACHE.move_to_end(ckey)
-        cloned = copy.deepcopy(spec_tpl)
-    cloned.path = path_s
-    return cloned
-
-
-def _put_cached_h3_vae_spec(ckey, spec, *, validated_scales):
-    cloned = copy.deepcopy(spec)
-    est_bytes = qfe.estimate_python_object_bytes(cloned) if qfe is not None else 0
-    if est_bytes <= 0 or est_bytes > _H3_VAE_SPEC_CACHE_MAX_BYTES:
-        return
-    with _H3_VAE_SPEC_CACHE_LOCK:
-        old = _H3_VAE_SPEC_CACHE.pop(ckey, None)
-        if old is not None:
-            _H3_VAE_SPEC_CACHE_STATE.cur_bytes = max(0, _H3_VAE_SPEC_CACHE_STATE.cur_bytes - old[2])
-            if old[1] and not validated_scales:
-                validated_scales = True
-                cloned = old[0]
-                est_bytes = old[2]
-        while _H3_VAE_SPEC_CACHE and (
-            len(_H3_VAE_SPEC_CACHE) >= _H3_VAE_SPEC_CACHE_MAX_ENTRIES
-            or _H3_VAE_SPEC_CACHE_STATE.cur_bytes + est_bytes > _H3_VAE_SPEC_CACHE_MAX_BYTES
-        ):
-            _, evicted = _H3_VAE_SPEC_CACHE.popitem(last=False)
-            _H3_VAE_SPEC_CACHE_STATE.cur_bytes = max(0, _H3_VAE_SPEC_CACHE_STATE.cur_bytes - evicted[2])
-        if _H3_VAE_SPEC_CACHE_STATE.cur_bytes + est_bytes <= _H3_VAE_SPEC_CACHE_MAX_BYTES:
-            _H3_VAE_SPEC_CACHE[ckey] = (cloned, bool(validated_scales), est_bytes)
-            _H3_VAE_SPEC_CACHE_STATE.cur_bytes += est_bytes
-
-
-def detect_h3_vae_checkpoint(path, *, validate_scales=True, _parsed_fd=None):
+def detect_h3_vae_checkpoint(path, *, validate_scales=True):
     """Detect and fail-closed validate a MiniMax-H3 VAE checkpoint (S1-S7) on a single FD."""
-    path_s = os.fspath(path)
-    pre_key = _parsed_fd[4] if (_parsed_fd is not None and len(_parsed_fd) >= 6) else _h3_spec_cache_key(path_s)
-    if pre_key is not None:
-        cached = _get_cached_h3_vae_spec(
-            pre_key, require_validated_scales=bool(validate_scales), path_s=path_s
-        )
-        if cached is not None:
-            return cached
-    if _parsed_fd is not None:
-        fh, data_start, tensors, metadata, parsed_pre_key, fstat_ok = _parsed_fd
-        spec = _detect_h3_vae_from_parsed(
-            path_s,
-            fh=fh,
-            data_start=data_start,
-            tensors=tensors,
-            metadata=metadata,
-            defaults=_minimax_h3_defaults(),
-            validate_scales=bool(validate_scales),
-        )
-        eff_key = parsed_pre_key if parsed_pre_key is not None else pre_key
-        if eff_key is not None and fstat_ok:
-            try:
-                fst_post = os.fstat(fh.fileno())
-                if (
-                    int(fst_post.st_ino) != 0
-                    and _h3_stat4(fst_post) == eff_key[1]
-                    and _h3_spec_cache_key(path_s) == eff_key
-                ):
-                    _put_cached_h3_vae_spec(eff_key, spec, validated_scales=bool(validate_scales))
-            except (AttributeError, OSError, ValueError):
-                pass
-        return copy.deepcopy(spec)
-    spec, fstat_ok = _detect_h3_vae_checkpoint_uncached(
-        path_s, validate_scales=bool(validate_scales), pre_key=pre_key
-    )
-    if pre_key is not None and fstat_ok and _h3_spec_cache_key(path_s) == pre_key:
-        _put_cached_h3_vae_spec(pre_key, spec, validated_scales=bool(validate_scales))
-    return copy.deepcopy(spec)
-
-
-def _detect_h3_vae_checkpoint_uncached(path, *, validate_scales=True, pre_key=None):
     defaults = _minimax_h3_defaults()
 
     with _open_validated_safetensors_fd(path) as (fh, file_size):
-        fstat_ok = False
-        fst_pre = None
-        if pre_key is not None:
-            try:
-                fst_pre = os.fstat(fh.fileno())
-                if int(fst_pre.st_ino) != 0 and _h3_stat4(fst_pre) == pre_key[1]:
-                    fstat_ok = True
-            except (AttributeError, OSError, ValueError):
-                fstat_ok = False
         tensors, metadata, data_start, _file_size = _parse_safetensors_header_from_fh(
             fh, file_size, path=os.fspath(path)
         )
-        spec = _detect_h3_vae_from_parsed(
-            path,
-            fh=fh,
-            data_start=data_start,
-            tensors=tensors,
-            metadata=metadata,
-            defaults=defaults,
-            validate_scales=validate_scales,
-        )
-        if fstat_ok and fst_pre is not None:
+
+        # Explicitly reject known non-MiniMax-H3-video/image architectures.
+        if "pre_block.attn.zero_k_bias" in tensors:
+            raise ValueError(
+                "QuantFuncH3VAE: checkpoint is a MiniMax-H3 Audio VAE, not a video/image VAE"
+            )
+        if any(
+            k.startswith((
+                "decoder.up_blocks.", "up_blocks.",
+                "encoder.down_blocks.", "down_blocks.",
+                "decoder.mid.", "model.diffusion_model.",
+            ))
+            for k in tensors
+        ):
+            raise ValueError(
+                "QuantFuncH3VAE: checkpoint is not a MiniMax-H3 video/image VAE (foreign VAE/DiT keys)"
+            )
+
+        # Sealed 4-bit MiniMax-H3 Video/Image VAE (decoder keys renamed/sealed, 5D encoder plaintext).
+        if _is_sealed_h3_video_vae_header(metadata, tensors):
+            for k in tensors:
+                if k.startswith("encoder."):
+                    _require_float_tensor(tensors, k)
+            conv_out_shape = tensors["encoder.conv_out.weight"]["shape"]
+            latent_channels = int(conv_out_shape[0]) // 2
+            vae_ratio = int(defaults["vae_ratio"])
+            vae_ratio_t, sealed_arch_hint = _resolve_sealed_h3_temporal_ratio(
+                metadata, default_ratio_t=int(defaults["vae_ratio_t"])
+            )
+            out_channels = int(defaults["out_channels"])
             try:
-                fst_post = os.fstat(fh.fileno())
-                fstat_ok = int(fst_post.st_ino) != 0 and _h3_stat4(fst_post) == pre_key[1]
-            except (AttributeError, OSError, ValueError):
-                fstat_ok = False
-        return spec, fstat_ok
-
-
-def _detect_h3_vae_from_parsed(
-    path,
-    *,
-    fh,
-    data_start,
-    tensors,
-    metadata,
-    defaults,
-    validate_scales=True,
-):
-    # Explicitly reject known non-MiniMax-H3-video/image architectures.
-    if "pre_block.attn.zero_k_bias" in tensors:
-        raise ValueError(
-            "QuantFuncH3VAE: checkpoint is a MiniMax-H3 Audio VAE, not a video/image VAE"
-        )
-    if any(
-        k.startswith((
-            "decoder.up_blocks.", "up_blocks.",
-            "encoder.down_blocks.", "down_blocks.",
-            "decoder.mid.", "model.diffusion_model.",
-        ))
-        for k in tensors
-    ):
-        raise ValueError(
-            "QuantFuncH3VAE: checkpoint is not a MiniMax-H3 video/image VAE (foreign VAE/DiT keys)"
-        )
-
-    # Sealed 4-bit MiniMax-H3 Video/Image VAE (decoder keys renamed/sealed, 5D encoder plaintext).
-    # Never let sealed-header detection preempt a Crisp signature (force fail-closed Crisp validation!).
-    if _is_sealed_h3_video_vae_header(metadata, tensors) and not _has_crisp_vae_signature(metadata, tensors):
-        for k in tensors:
-            if k.startswith("encoder."):
-                _require_float_tensor(tensors, k)
-        conv_out_shape = tensors["encoder.conv_out.weight"]["shape"]
-        latent_channels = int(conv_out_shape[0]) // 2
-        vae_ratio = int(defaults["vae_ratio"])
-        vae_ratio_t, sealed_arch_hint = _resolve_sealed_h3_temporal_ratio(
-            metadata, default_ratio_t=int(defaults["vae_ratio_t"])
-        )
-        out_channels = int(defaults["out_channels"])
-        try:
-            encoder_cfg = _infer_encoder_config(
-                tensors,
-                {},
-                defaults,
-                latent_channels,
+                encoder_cfg = _infer_encoder_config(
+                    tensors,
+                    {},
+                    defaults,
+                    latent_channels,
+                    vae_ratio=vae_ratio,
+                    vae_ratio_t=vae_ratio_t,
+                )
+            except ValueError:
+                cin_shape = tensors["encoder.conv_in.weight"]["shape"]
+                encoder_cfg = {
+                    "conv_in_ndim": len(cin_shape),
+                    "in_channels": int(cin_shape[1]),
+                    "z_channels": latent_channels,
+                    "time_down": (
+                        (1,) * len(defaults["ch_mult"])
+                        if vae_ratio_t == 1
+                        else tuple(defaults["time_down"])
+                    ),
+                }
+            if defaults["latents_mean"] is not None and len(defaults["latents_mean"]) == latent_channels:
+                latents_mean, latents_std = _validate_latent_stats(
+                    defaults["latents_mean"], defaults["latents_std"], latent_channels
+                )
+            else:
+                latents_mean = [0.0] * latent_channels
+                latents_std = [1.0] * latent_channels
+            qc_prefix = None
+            for cand in ("", "decoder."):
+                if f"{cand}quant_conv.weight" in tensors:
+                    qc_prefix = cand
+                    break
+            rope_dim_ratio = (
+                0.5
+                if (vae_ratio_t == 1 and sealed_arch_hint != "minimax_ph3_image")
+                else float(defaults["rope_dim_ratio"])
+            )
+            return H3VAECheckpointSpec(
+                path=os.fspath(path),
+                arch="sealed_h3",
+                decoder_prefix="",
+                block_prefix="",
+                num_layers=0,
+                quant="quantfunc_sealed",
+                group_size=0,
+                has_encoder=True,
+                dim=0,
+                ffn_dim=0,
+                heads=0,
+                dim_head=int(defaults["dim_head"]),
+                latent_channels=latent_channels,
+                out_channels=out_channels,
                 vae_ratio=vae_ratio,
                 vae_ratio_t=vae_ratio_t,
+                register_count=0,
+                rope_theta=float(defaults["rope_theta"]),
+                rope_dim_ratio=rope_dim_ratio,
+                eps=float(defaults["eps"]),
+                post_quant_conv_prefix=None,
+                quant_conv_prefix=qc_prefix,
+                layer_quants={},
+                latents_mean=latents_mean,
+                latents_std=latents_std,
+                source_config={},
+                encoder_config=encoder_cfg,
+                is_sealed=True,
+                is_4bit=True,
+                is_fp8=False,
+                sealed_arch_hint=sealed_arch_hint,
             )
-        except ValueError:
-            cin_shape = tensors["encoder.conv_in.weight"]["shape"]
-            encoder_cfg = {
-                "conv_in_ndim": len(cin_shape),
-                "in_channels": int(cin_shape[1]),
-                "z_channels": latent_channels,
-                "time_down": (
-                    (1,) * len(defaults["ch_mult"])
-                    if vae_ratio_t == 1
-                    else tuple(defaults["time_down"])
-                ),
-            }
-        if defaults["latents_mean"] is not None and len(defaults["latents_mean"]) == latent_channels:
+
+        # Identify architecture purely from actual tensor keys (never from metadata num_layers).
+        matches = []
+        for raw_arch, dec_pref, blk_pref, rx in (
+            ("sol", "decoder.", "decoder.blocks.", _SOL_DEC_BLOCK_RE),
+            ("sol", "", "blocks.", _SOL_RAW_BLOCK_RE),
+            ("vit3d", "decoder.", "decoder.transformer_blocks.", _VIT_DEC_BLOCK_RE),
+            ("vit3d", "", "transformer_blocks.", _VIT_RAW_BLOCK_RE),
+        ):
+            idxs = sorted({int(m.group(1)) for k in tensors for m in (rx.match(k),) if m})
+            if idxs:
+                matches.append((raw_arch, dec_pref, blk_pref, idxs))
+
+        if len(matches) != 1:
+            raise ValueError(
+                "QuantFuncH3VAE: checkpoint does not match a supported MiniMax-H3 video/image VAE layout"
+            )
+        raw_arch, dec_prefix, block_prefix, block_indices = matches[0]
+        if block_indices != list(range(len(block_indices))):
+            raise ValueError(
+                f"QuantFuncH3VAE: non-contiguous decoder block indices {block_indices!r} "
+                f"(expected 0..{len(block_indices) - 1})"
+            )
+        num_layers = len(block_indices)
+
+        # Parse optional metadata (strict JSON; never trust num_layers from metadata).
+        meta_cfg = {}
+        if "minimax_h3_video_vae" in metadata:
+            raw_h3_meta = metadata["minimax_h3_video_vae"]
+            if not isinstance(raw_h3_meta, str):
+                raise ValueError("QuantFuncH3VAE: minimax_h3_video_vae metadata must be a JSON string")
+            parsed = _strict_json_loads(raw_h3_meta, context="minimax_h3_video_vae metadata")
+            if not isinstance(parsed, dict):
+                raise ValueError("QuantFuncH3VAE: minimax_h3_video_vae metadata must be a JSON object")
+            meta_cfg = parsed
+
+        if "source_config" in meta_cfg:
+            if not isinstance(meta_cfg["source_config"], dict):
+                raise ValueError("QuantFuncH3VAE: minimax_h3_video_vae.source_config must be a JSON object")
+            source_cfg = meta_cfg["source_config"]
+        else:
+            source_cfg = {}
+
+        if "vit_decoder_kwargs" in source_cfg:
+            if not isinstance(source_cfg["vit_decoder_kwargs"], dict):
+                raise ValueError("QuantFuncH3VAE: source_config.vit_decoder_kwargs must be a JSON object")
+            vit_kw = source_cfg["vit_decoder_kwargs"]
+        else:
+            vit_kw = {}
+
+        # Parse optional v2 _quantization_metadata.
+        v2_layers = {}
+        if "_quantization_metadata" in metadata:
+            raw_qmeta = metadata["_quantization_metadata"]
+            if not isinstance(raw_qmeta, str):
+                raise ValueError("QuantFuncH3VAE: _quantization_metadata must be a JSON string")
+            qmeta = _strict_json_loads(raw_qmeta, context="_quantization_metadata")
+            _check_json_depth(qmeta, _MAX_QUANT_CONFIG_DEPTH, context="_quantization_metadata")
+            if not isinstance(qmeta, dict):
+                raise ValueError("QuantFuncH3VAE: _quantization_metadata must be a JSON object")
+            layers_obj = qmeta.get("layers", {})
+            if not isinstance(layers_obj, dict):
+                raise ValueError("QuantFuncH3VAE: _quantization_metadata.layers must be a JSON object")
+            v2_layers = layers_obj
+
+        # Validate required decoder head/tail keys (both shape AND floating-point dtype).
+        x_emb_info = _require_float_tensor(tensors, f"{dec_prefix}x_embedder.weight")
+        proj_out_info = _require_float_tensor(tensors, f"{dec_prefix}proj_out.weight")
+        if len(x_emb_info["shape"]) != 2 or len(proj_out_info["shape"]) != 2:
+            raise ValueError("QuantFuncH3VAE: x_embedder.weight and proj_out.weight must be 2D")
+        dim, latent_channels = x_emb_info["shape"]
+        out_proj_dim, proj_in = proj_out_info["shape"]
+        if dim <= 0 or latent_channels <= 0 or proj_in != dim:
+            raise ValueError(
+                f"QuantFuncH3VAE: inconsistent decoder dimensions dim={dim}, "
+                f"latent_channels={latent_channels}, proj_in={proj_in}"
+            )
+        _require_float_tensor(tensors, f"{dec_prefix}x_embedder.bias", ((dim,),), optional=True)
+        _require_float_tensor(tensors, f"{dec_prefix}norm_out.weight", ((dim,),))
+        _require_float_tensor(tensors, f"{dec_prefix}norm_out.bias", ((dim,),), optional=True)
+        _require_float_tensor(tensors, f"{dec_prefix}proj_out.bias", ((out_proj_dim,),), optional=True)
+        has_mask_token = f"{dec_prefix}mask_token" in tensors
+        if has_mask_token:
+            _require_float_tensor(tensors, f"{dec_prefix}mask_token")
+
+        w1_key, _w1_suf, w1_entry, w1_packed = _find_h3_linear_weight(tensors, f"{block_prefix}0.ff.w1")
+        if w1_entry is None or len(w1_entry["shape"]) != 2:
+            raise ValueError(f"QuantFuncH3VAE: missing/invalid '{block_prefix}0.ff.w1.weight'")
+        w1_out, w1_cols = w1_entry["shape"]
+        w1_in = w1_cols * 2 if w1_packed else w1_cols
+        if w1_in != dim or w1_out <= 0 or w1_out % 2 != 0:
+            raise ValueError(
+                f"QuantFuncH3VAE: invalid ff.w1 shape {w1_entry['shape']!r} (key={w1_key!r}) for dim={dim}"
+            )
+        ffn_dim = w1_out // 2
+
+        reg_info = _require_float_tensor(tensors, f"{dec_prefix}register_tokens", optional=True)
+        if reg_info is not None:
+            reg_shape = reg_info["shape"]
+            if len(reg_shape) not in (2, 3) or reg_shape[-1] != dim or (len(reg_shape) == 3 and reg_shape[0] != 1):
+                raise ValueError(f"QuantFuncH3VAE: invalid register_tokens shape {reg_shape!r}")
+            register_count = int(reg_shape[-2])
+        else:
+            register_count = 0
+
+        # Derive heads & dim_head with strict type validation.
+        if "dim_head" in vit_kw or "heads" in vit_kw:
+            dh = vit_kw.get("dim_head")
+            hd = vit_kw.get("heads")
+            if type(dh) is not int or type(hd) is not int or dh <= 0 or hd <= 0 or hd * dh != dim:
+                raise ValueError(
+                    f"QuantFuncH3VAE: invalid vit_decoder_kwargs dim_head={dh!r}, heads={hd!r} for dim={dim}"
+                )
+            dim_head, heads = dh, hd
+        else:
+            dim_head = int(defaults["dim_head"])
+            if dim % dim_head != 0:
+                raise ValueError(
+                    f"QuantFuncH3VAE: dim={dim} is not divisible by default dim_head={dim_head}"
+                )
+            heads = dim // dim_head
+
+        vae_ratio = _parse_pos_int(source_cfg, "vae_ratio", defaults["vae_ratio"])
+        out_channels = _parse_pos_int(source_cfg, "out_ch", defaults["out_channels"])
+        if "vae_ratio_t" in source_cfg:
+            vae_ratio_t = _parse_pos_int(source_cfg, "vae_ratio_t", defaults["vae_ratio_t"])
+        elif raw_arch != "sol" and out_proj_dim == out_channels * vae_ratio * vae_ratio:
+            vae_ratio_t = 1
+        else:
+            vae_ratio_t = int(defaults["vae_ratio_t"])
+        expected_out_proj = out_channels * vae_ratio_t * vae_ratio * vae_ratio
+        if out_proj_dim != expected_out_proj:
+            raise ValueError(
+                f"QuantFuncH3VAE: proj_out dim {out_proj_dim} != expected {expected_out_proj}"
+            )
+        if raw_arch == "sol" and vae_ratio_t == 1:
+            raise ValueError("QuantFuncH3VAE: lightweight video VAE does not support vae_ratio_t=1")
+
+        # Dual-prefix post_quant_conv probing (4D allowed ONLY on image variants; video variants stay strictly 5D/2D).
+        is_image_proj = (raw_arch != "sol" and vae_ratio_t == 1)
+        pqc_shapes = (
+            ((latent_channels, latent_channels, 1, 1, 1),
+             (latent_channels, latent_channels, 1, 1),
+             (latent_channels, latent_channels))
+            if is_image_proj
+            else ((latent_channels, latent_channels, 1, 1, 1), (latent_channels, latent_channels))
+        )
+        pqc_prefix = None
+        pqc_info = None
+        for cand in (dec_prefix, ""):
+            k_pqc = f"{cand}post_quant_conv.weight"
+            if k_pqc in tensors:
+                pqc_info = _require_float_tensor(tensors, k_pqc, pqc_shapes)
+                _require_float_tensor(tensors, f"{cand}post_quant_conv.bias", ((latent_channels,),), optional=True)
+                pqc_prefix = cand
+                break
+        if pqc_prefix is None and raw_arch != "sol":
+            raise ValueError("QuantFuncH3VAE: ViT VAE checkpoint is missing post_quant_conv.weight")
+
+        if raw_arch == "sol":
+            arch = "sol"
+        elif vae_ratio_t == 1:
+            pqc_ndim = len(pqc_info["shape"])
+            if pqc_ndim in (4, 2) or has_mask_token or dim == 1024 or num_layers == 24:
+                arch = "vit2d"
+            else:
+                arch = "ph3_vit"
+        else:
+            arch = "vit3d"
+
+        rope_theta = _parse_pos_float(vit_kw, "rope_theta", defaults["rope_theta"])
+        default_rope_ratio = 0.5 if arch == "vit2d" else float(defaults["rope_dim_ratio"])
+        rope_dim_ratio = _parse_pos_float(vit_kw, "rope_dim_ratio", default_rope_ratio)
+        rot_dim = int(round(dim_head * rope_dim_ratio))
+        rope_div = 4 if arch == "vit2d" else 6
+        if rot_dim <= 0 or rot_dim > dim_head or rot_dim % rope_div != 0:
+            raise ValueError(
+                f"QuantFuncH3VAE: invalid rotary config arch={arch!r} theta={rope_theta!r}, "
+                f"ratio={rope_dim_ratio!r}, dim_head={dim_head}"
+            )
+        eps = float(defaults["eps"])
+
+        has_encoder = "encoder.conv_in.weight" in tensors
+        qc_prefix = None
+        if has_encoder:
+            for k in tensors:
+                if k.startswith("encoder."):
+                    _require_float_tensor(tensors, k)
+            conv_in_ndim = len(tensors["encoder.conv_in.weight"]["shape"])
+            if vae_ratio_t > 1:
+                if conv_in_ndim != 5:
+                    raise ValueError(
+                        f"QuantFuncH3VAE: Video VAE requires 5D encoder.conv_in.weight, got {conv_in_ndim}D"
+                    )
+                qc_shapes = (
+                    (2 * latent_channels, 2 * latent_channels, 1, 1, 1),
+                    (2 * latent_channels, 2 * latent_channels),
+                )
+            elif conv_in_ndim == 5:
+                qc_shapes = (
+                    (2 * latent_channels, 2 * latent_channels, 1, 1, 1),
+                    (2 * latent_channels, 2 * latent_channels),
+                )
+            elif conv_in_ndim == 4:
+                qc_shapes = (
+                    (2 * latent_channels, 2 * latent_channels, 1, 1),
+                    (2 * latent_channels, 2 * latent_channels),
+                )
+            else:
+                raise ValueError(
+                    f"QuantFuncH3VAE: unsupported encoder.conv_in.weight rank {conv_in_ndim}D"
+                )
+            for cand in ("", dec_prefix):
+                k_qc = f"{cand}quant_conv.weight"
+                if k_qc in tensors:
+                    _require_float_tensor(tensors, k_qc, qc_shapes)
+                    _require_float_tensor(tensors, f"{cand}quant_conv.bias", ((2 * latent_channels,),), optional=True)
+                    qc_prefix = cand
+                    break
+            if qc_prefix is None:
+                raise ValueError("QuantFuncH3VAE: checkpoint has encoder but is missing quant_conv.weight")
+
+        # Validate every .comfy_quant tensor on the SAME open file handle.
+        comfy_quant_map = {}
+        for k, info in tensors.items():
+            if not k.endswith(".comfy_quant"):
+                continue
+            nbytes = info["data_offsets"][1] - info["data_offsets"][0]
+            if nbytes <= 0 or nbytes > _MAX_COMFY_QUANT_BYTES:
+                raise ValueError(
+                    f"QuantFuncH3VAE: .comfy_quant tensor {k!r} size {nbytes} exceeds "
+                    f"limit 1..{_MAX_COMFY_QUANT_BYTES}"
+                )
+            if info["dtype"] not in ("U8", "I8"):
+                raise ValueError(
+                    f"QuantFuncH3VAE: .comfy_quant tensor {k!r} must be U8/I8, got {info['dtype']!r}"
+                )
+            raw_cq = _read_tensor_bytes(fh, data_start, info)
+            try:
+                cq_text = raw_cq.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError(
+                    f"QuantFuncH3VAE: .comfy_quant tensor {k!r} is not valid UTF-8: {exc}"
+                ) from exc
+            cq_obj = _strict_json_loads(cq_text, context=f".comfy_quant ({k})")
+            _check_json_depth(cq_obj, _MAX_QUANT_CONFIG_DEPTH, context=f".comfy_quant ({k})")
+            layer_base = k[: -len(".comfy_quant")]
+            _wk, _wsuf, w_info, w_packed = _find_h3_linear_weight(tensors, layer_base)
+            in_f = (
+                int(w_info["shape"][1]) * (2 if w_packed else 1)
+                if (w_info is not None and len(w_info["shape"]) == 2)
+                else None
+            )
+            comfy_quant_map[layer_base] = _parse_quant_descriptor(
+                cq_obj, layer_base, in_features=in_f, allow_4bit=True, allow_fp8=True, weight_is_packed=w_packed
+            )
+
+        v2_quant_map = {}
+        for layer_base, desc in v2_layers.items():
+            _wk, _wsuf, w_info, w_packed = _find_h3_linear_weight(tensors, layer_base)
+            in_f = (
+                int(w_info["shape"][1]) * (2 if w_packed else 1)
+                if (w_info is not None and len(w_info["shape"]) == 2)
+                else None
+            )
+            v2_quant_map[layer_base] = _parse_quant_descriptor(
+                desc, layer_base, in_features=in_f, allow_4bit=True, allow_fp8=True, weight_is_packed=w_packed
+            )
+
+        global_fp8_bn, global_fp8_bk = _parse_global_fp8_quant_config(metadata)
+
+        # Validate every block's dense vectors, biases, and linear weights/scales.
+        layer_quants = {}
+        any_int8 = False
+        any_4bit = False
+        any_fp8 = False
+        any_convrot = False
+        detected_gs = 0
+
+        for idx in range(num_layers):
+            bp = f"{block_prefix}{idx}."
+            for vec_name in ("norm1.weight", "norm2.weight", "scale1", "scale2"):
+                _require_float_tensor(tensors, bp + vec_name, ((dim,),))
+            for proj_rel, exp_out, exp_in in (
+                ("attn.to_qkv", 3 * dim, dim),
+                ("attn.to_out", dim, dim),
+                ("ff.w1", 2 * ffn_dim, dim),
+                ("ff.w2", dim, ffn_dim),
+            ):
+                layer_base = bp + proj_rel
+                wk, wsuf, w_info, is_packed_4bit = _find_h3_linear_weight(tensors, layer_base)
+                if w_info is None:
+                    raise ValueError(f"QuantFuncH3VAE: missing weight tensor '{layer_base}.weight'")
+                _require_float_tensor(tensors, f"{layer_base}.bias", ((exp_out,),), optional=True)
+                w_dtype = w_info["dtype"]
+                if is_packed_4bit:
+                    if exp_in % 2 != 0 or w_info["shape"] != (exp_out, exp_in // 2):
+                        raise ValueError(
+                            f"QuantFuncH3VAE: packed 4-bit weight {wk!r} shape {w_info['shape']!r} "
+                            f"!= ({exp_out}, {exp_in // 2})"
+                        )
+                    any_4bit = True
+                    scales = _find_h3_4bit_scales(tensors, layer_base)
+                    if not scales:
+                        raise ValueError(
+                            f"QuantFuncH3VAE: 4-bit weight {wk!r} is missing required scale tensor"
+                        )
+                    for sk, s_info in scales:
+                        if s_info["dtype"] not in _FOURBIT_SCALE_SAFETENSORS_DTYPES:
+                            raise ValueError(
+                                f"QuantFuncH3VAE: 4-bit scale {sk!r} has unsupported dtype {s_info['dtype']!r}"
+                            )
+                        if validate_scales and s_info["dtype"] in _SCALE_SAFETENSORS_DTYPES:
+                            raw_s = _read_tensor_bytes(fh, data_start, s_info)
+                            _decode_scale_tensor_from_bytes(raw_s, s_info["dtype"], s_info["shape"], sk)
+                    qdesc = comfy_quant_map.get(layer_base) or v2_quant_map.get(layer_base)
+                    if qdesc is None:
+                        qdesc = {"format": "quantfunc_4bit", "is_4bit": True, "convrot": False, "convrot_groupsize": 0}
+                    else:
+                        if qdesc.get("is_fp8"):
+                            raise ValueError(
+                                f"QuantFuncH3VAE: packed 4-bit weight {wk!r} cannot use FP8 quantization metadata"
+                            )
+                        qdesc = _parse_quant_descriptor(
+                            qdesc, layer_base, in_features=exp_in, allow_4bit=True, weight_is_packed=True
+                        )
+                        any_convrot = True
+                        if detected_gs == 0:
+                            detected_gs = qdesc["convrot_groupsize"]
+                    layer_quants[layer_base] = qdesc
+                elif w_dtype == "F8_E4M3":
+                    if wsuf != ".weight" or w_info["shape"] != (exp_out, exp_in):
+                        raise ValueError(
+                            f"QuantFuncH3VAE: FP8 weight {wk!r} shape {w_info['shape']!r} != ({exp_out}, {exp_in})"
+                        )
+                    qdesc = comfy_quant_map.get(layer_base) or v2_quant_map.get(layer_base)
+                    if qdesc is not None and not qdesc.get("is_fp8"):
+                        raise ValueError(
+                            f"QuantFuncH3VAE: FP8 weight {wk!r} cannot use non-FP8 quantization metadata "
+                            f"{qdesc.get('format')!r}"
+                        )
+                    bn = int(qdesc.get("block_size_n", 0)) if qdesc is not None else 0
+                    bk = int(qdesc.get("block_size_k", 0)) if qdesc is not None else 0
+                    gs_fp8 = int(qdesc.get("group_size", 0)) if qdesc is not None else 0
+                    if bn == 0 and bk == 0 and global_fp8_bn > 0 and global_fp8_bk > 0:
+                        bn, bk = global_fp8_bn, global_fp8_bk
+                    fp8_scales = _find_h3_fp8_scales(tensors, layer_base)
+                    if not fp8_scales and (bn > 0 or bk > 0 or gs_fp8 > 0):
+                        raise ValueError(
+                            f"QuantFuncH3VAE: FP8 weight {wk!r} specifies block/group size without a scale tensor"
+                        )
+                    for sk, s_info in fp8_scales:
+                        if s_info["dtype"] not in _FP8_SCALE_DTYPES:
+                            raise ValueError(
+                                f"QuantFuncH3VAE: FP8 scale {sk!r} has unsupported dtype {s_info['dtype']!r}"
+                            )
+                        _validate_fp8_scale_shape(
+                            s_info["shape"],
+                            exp_out,
+                            exp_in,
+                            block_size_n=bn,
+                            block_size_k=bk,
+                            group_size=gs_fp8,
+                            key_name=sk,
+                        )
+                        if validate_scales:
+                            raw_s = _read_tensor_bytes(fh, data_start, s_info)
+                            _decode_scale_tensor_from_bytes(raw_s, s_info["dtype"], s_info["shape"], sk)
+                    any_fp8 = True
+                    layer_quants[layer_base] = (
+                        qdesc
+                        if qdesc is not None
+                        else {
+                            "format": "float8_e4m3fn",
+                            "is_fp8": True,
+                            "convrot": False,
+                            "convrot_groupsize": 0,
+                            "block_size_n": bn,
+                            "block_size_k": bk,
+                            "group_size": gs_fp8,
+                        }
+                    )
+                elif w_dtype == "I8":
+                    if w_info["shape"] != (exp_out, exp_in):
+                        raise ValueError(
+                            f"QuantFuncH3VAE: weight {wk!r} shape {w_info['shape']!r} != ({exp_out}, {exp_in})"
+                        )
+                    any_int8 = True
+                    sk = f"{layer_base}.weight_scale"
+                    if sk not in tensors:
+                        raise ValueError(f"QuantFuncH3VAE: I8 weight {wk!r} is missing {sk!r}")
+                    s_info = tensors[sk]
+                    if s_info["dtype"] not in _SCALE_SAFETENSORS_DTYPES:
+                        raise ValueError(
+                            f"QuantFuncH3VAE: weight_scale {sk!r} must be floating-point, got {s_info['dtype']!r}"
+                        )
+                    if s_info["shape"] not in ((), (1,), (exp_out,), (exp_out, 1)):
+                        raise ValueError(
+                            f"QuantFuncH3VAE: invalid weight_scale shape {s_info['shape']!r} for {wk!r}"
+                        )
+                    if validate_scales:
+                        raw_s = _read_tensor_bytes(fh, data_start, s_info)
+                        _decode_scale_tensor_from_bytes(raw_s, s_info["dtype"], s_info["shape"], sk)
+                    qdesc = comfy_quant_map.get(layer_base) or v2_quant_map.get(layer_base)
+                    if qdesc is None:
+                        qdesc = {"format": "int8_tensorwise", "convrot": False, "convrot_groupsize": 0}
+                    else:
+                        if qdesc.get("is_fp8"):
+                            raise ValueError(
+                                f"QuantFuncH3VAE: I8 weight {wk!r} cannot use FP8 quantization metadata"
+                            )
+                        qdesc = _parse_quant_descriptor(
+                            qdesc, layer_base, in_features=exp_in, allow_4bit=True, weight_is_packed=False
+                        )
+                    if qdesc.get("is_4bit"):
+                        any_4bit = True
+                    if qdesc["convrot"]:
+                        any_convrot = True
+                        if detected_gs == 0:
+                            detected_gs = qdesc["convrot_groupsize"]
+                    layer_quants[layer_base] = qdesc
+                elif w_dtype in _DENSE_SAFETENSORS_DTYPES:
+                    if wsuf != ".weight" or w_info["shape"] != (exp_out, exp_in):
+                        raise ValueError(
+                            f"QuantFuncH3VAE: weight {wk!r} shape {w_info['shape']!r} != ({exp_out}, {exp_in})"
+                        )
+                    if layer_base in comfy_quant_map or layer_base in v2_quant_map:
+                        raise ValueError(
+                            f"QuantFuncH3VAE: dense weight {wk!r} ({w_dtype}) unexpectedly has quantization metadata"
+                        )
+                    layer_quants[layer_base] = None
+                else:
+                    raise ValueError(
+                        f"QuantFuncH3VAE: unsupported weight dtype {w_dtype!r} on {wk!r}"
+                    )
+
+        # Resolve latents_mean / latents_std by priority: tensor > metadata > upstream defaults.
+        if ("latents_mean" in tensors) != ("latents_std" in tensors):
+            raise ValueError(
+                "QuantFuncH3VAE: checkpoint must include both latents_mean and latents_std tensors or neither"
+            )
+        if "latents_mean" in tensors and "latents_std" in tensors:
+            m_info = _require_float_tensor(tensors, "latents_mean")
+            s_info = _require_float_tensor(tensors, "latents_std")
+            dt_map = {"F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16}
+            m_t = torch.frombuffer(
+                bytearray(_read_tensor_bytes(fh, data_start, m_info)),
+                dtype=dt_map[m_info["dtype"]],
+            ).reshape(m_info["shape"]).float()
+            s_t = torch.frombuffer(
+                bytearray(_read_tensor_bytes(fh, data_start, s_info)),
+                dtype=dt_map[s_info["dtype"]],
+            ).reshape(s_info["shape"]).float()
+            latents_mean, latents_std = _validate_latent_stats(m_t, s_t, latent_channels)
+        elif "latents_mean" in meta_cfg and "latents_std" in meta_cfg:
+            latents_mean, latents_std = _validate_latent_stats(
+                meta_cfg["latents_mean"], meta_cfg["latents_std"], latent_channels
+            )
+        elif defaults["latents_mean"] is not None and len(defaults["latents_mean"]) == latent_channels:
             latents_mean, latents_std = _validate_latent_stats(
                 defaults["latents_mean"], defaults["latents_std"], latent_channels
             )
         else:
             latents_mean = [0.0] * latent_channels
             latents_std = [1.0] * latent_channels
-        qc_prefix = None
-        for cand in ("", "decoder."):
-            if f"{cand}quant_conv.weight" in tensors:
-                qc_prefix = cand
-                break
-        rope_dim_ratio = (
-            0.5
-            if (vae_ratio_t == 1 and sealed_arch_hint != "minimax_ph3_image")
-            else float(defaults["rope_dim_ratio"])
-        )
-        return H3VAECheckpointSpec(
-            path=os.fspath(path),
-            arch="sealed_h3",
-            decoder_prefix="",
-            block_prefix="",
-            num_layers=0,
-            quant="quantfunc_sealed",
-            group_size=0,
-            has_encoder=True,
-            dim=0,
-            ffn_dim=0,
-            heads=0,
-            dim_head=int(defaults["dim_head"]),
-            latent_channels=latent_channels,
-            out_channels=out_channels,
-            vae_ratio=vae_ratio,
-            vae_ratio_t=vae_ratio_t,
-            register_count=0,
-            rope_theta=float(defaults["rope_theta"]),
-            rope_dim_ratio=rope_dim_ratio,
-            eps=float(defaults["eps"]),
-            post_quant_conv_prefix=None,
-            quant_conv_prefix=qc_prefix,
-            layer_quants={},
-            latents_mean=latents_mean,
-            latents_std=latents_std,
-            source_config={},
-            encoder_config=encoder_cfg,
-            is_sealed=True,
-            is_4bit=True,
-            is_fp8=False,
-            sealed_arch_hint=sealed_arch_hint,
-        )
-
-    # Identify architecture purely from actual tensor keys (never from metadata num_layers).
-    matches = []
-    for raw_arch, dec_pref, blk_pref, rx in (
-        ("sol", "decoder.", "decoder.blocks.", _SOL_DEC_BLOCK_RE),
-        ("sol", "", "blocks.", _SOL_RAW_BLOCK_RE),
-        ("vit3d", "decoder.", "decoder.transformer_blocks.", _VIT_DEC_BLOCK_RE),
-        ("vit3d", "", "transformer_blocks.", _VIT_RAW_BLOCK_RE),
-    ):
-        idxs = sorted({int(m.group(1)) for k in tensors for m in (rx.match(k),) if m})
-        if idxs:
-            matches.append((raw_arch, dec_pref, blk_pref, idxs))
-
-    if len(matches) != 1:
-        raise ValueError(
-            "QuantFuncH3VAE: checkpoint does not match a supported MiniMax-H3 video/image VAE layout"
-        )
-    raw_arch, dec_prefix, block_prefix, block_indices = matches[0]
-    if block_indices != list(range(len(block_indices))):
-        raise ValueError(
-            f"QuantFuncH3VAE: non-contiguous decoder block indices {block_indices!r} "
-            f"(expected 0..{len(block_indices) - 1})"
-        )
-    num_layers = len(block_indices)
-
-    # Parse optional metadata (strict JSON; never trust num_layers from metadata).
-    meta_cfg = {}
-    if "minimax_h3_video_vae" in metadata:
-        raw_h3_meta = metadata["minimax_h3_video_vae"]
-        if not isinstance(raw_h3_meta, str):
-            raise ValueError("QuantFuncH3VAE: minimax_h3_video_vae metadata must be a JSON string")
-        parsed = _strict_json_loads(raw_h3_meta, context="minimax_h3_video_vae metadata")
-        if not isinstance(parsed, dict):
-            raise ValueError("QuantFuncH3VAE: minimax_h3_video_vae metadata must be a JSON object")
-        meta_cfg = parsed
-
-    if "source_config" in meta_cfg:
-        if not isinstance(meta_cfg["source_config"], dict):
-            raise ValueError("QuantFuncH3VAE: minimax_h3_video_vae.source_config must be a JSON object")
-        source_cfg = meta_cfg["source_config"]
-    else:
-        source_cfg = {}
-
-    if "vit_decoder_kwargs" in source_cfg:
-        if not isinstance(source_cfg["vit_decoder_kwargs"], dict):
-            raise ValueError("QuantFuncH3VAE: source_config.vit_decoder_kwargs must be a JSON object")
-        vit_kw = source_cfg["vit_decoder_kwargs"]
-    else:
-        vit_kw = {}
-
-    # Parse optional v2 _quantization_metadata.
-    v2_layers = {}
-    if "_quantization_metadata" in metadata:
-        raw_qmeta = metadata["_quantization_metadata"]
-        if not isinstance(raw_qmeta, str):
-            raise ValueError("QuantFuncH3VAE: _quantization_metadata must be a JSON string")
-        qmeta = _strict_json_loads(raw_qmeta, context="_quantization_metadata")
-        _check_json_depth(qmeta, _MAX_QUANT_CONFIG_DEPTH, context="_quantization_metadata")
-        if not isinstance(qmeta, dict):
-            raise ValueError("QuantFuncH3VAE: _quantization_metadata must be a JSON object")
-        layers_obj = qmeta.get("layers", {})
-        if not isinstance(layers_obj, dict):
-            raise ValueError("QuantFuncH3VAE: _quantization_metadata.layers must be a JSON object")
-        v2_layers = layers_obj
-
-    # Validate required decoder head/tail keys (both shape AND floating-point dtype).
-    x_emb_info = _require_float_tensor(tensors, f"{dec_prefix}x_embedder.weight")
-    proj_out_info = _require_float_tensor(tensors, f"{dec_prefix}proj_out.weight")
-    if len(x_emb_info["shape"]) != 2 or len(proj_out_info["shape"]) != 2:
-        raise ValueError("QuantFuncH3VAE: x_embedder.weight and proj_out.weight must be 2D")
-    dim, latent_channels = x_emb_info["shape"]
-    out_proj_dim, proj_in = proj_out_info["shape"]
-    if dim <= 0 or latent_channels <= 0 or proj_in != dim:
-        raise ValueError(
-            f"QuantFuncH3VAE: inconsistent decoder dimensions dim={dim}, "
-            f"latent_channels={latent_channels}, proj_in={proj_in}"
-        )
-    _require_float_tensor(tensors, f"{dec_prefix}x_embedder.bias", ((dim,),), optional=True)
-    _require_float_tensor(tensors, f"{dec_prefix}norm_out.weight", ((dim,),))
-    _require_float_tensor(tensors, f"{dec_prefix}norm_out.bias", ((dim,),), optional=True)
-    _require_float_tensor(tensors, f"{dec_prefix}proj_out.bias", ((out_proj_dim,),), optional=True)
-    has_mask_token = f"{dec_prefix}mask_token" in tensors
-    if has_mask_token:
-        _require_float_tensor(tensors, f"{dec_prefix}mask_token")
-
-    w1_key, _w1_suf, w1_entry, w1_packed = _find_h3_linear_weight(tensors, f"{block_prefix}0.ff.w1")
-    if w1_entry is None or len(w1_entry["shape"]) != 2:
-        raise ValueError(f"QuantFuncH3VAE: missing/invalid '{block_prefix}0.ff.w1.weight'")
-    w1_out, w1_cols = w1_entry["shape"]
-    w1_in = w1_cols * 2 if w1_packed else w1_cols
-    if w1_in != dim or w1_out <= 0 or w1_out % 2 != 0:
-        raise ValueError(
-            f"QuantFuncH3VAE: invalid ff.w1 shape {w1_entry['shape']!r} (key={w1_key!r}) for dim={dim}"
-        )
-    ffn_dim = w1_out // 2
-
-    reg_info = _require_float_tensor(tensors, f"{dec_prefix}register_tokens", optional=True)
-    if reg_info is not None:
-        reg_shape = reg_info["shape"]
-        if len(reg_shape) not in (2, 3) or reg_shape[-1] != dim or (len(reg_shape) == 3 and reg_shape[0] != 1):
-            raise ValueError(f"QuantFuncH3VAE: invalid register_tokens shape {reg_shape!r}")
-        register_count = int(reg_shape[-2])
-    else:
-        register_count = 0
-
-    # Derive heads & dim_head with strict type validation.
-    if "dim_head" in vit_kw or "heads" in vit_kw:
-        dh = vit_kw.get("dim_head")
-        hd = vit_kw.get("heads")
-        if type(dh) is not int or type(hd) is not int or dh <= 0 or hd <= 0 or hd * dh != dim:
-            raise ValueError(
-                f"QuantFuncH3VAE: invalid vit_decoder_kwargs dim_head={dh!r}, heads={hd!r} for dim={dim}"
-            )
-        dim_head, heads = dh, hd
-    else:
-        dim_head = int(defaults["dim_head"])
-        if dim % dim_head != 0:
-            raise ValueError(
-                f"QuantFuncH3VAE: dim={dim} is not divisible by default dim_head={dim_head}"
-            )
-        heads = dim // dim_head
-
-    vae_ratio = _parse_pos_int(source_cfg, "vae_ratio", defaults["vae_ratio"])
-    out_channels = _parse_pos_int(source_cfg, "out_ch", defaults["out_channels"])
-    if "vae_ratio_t" in source_cfg:
-        vae_ratio_t = _parse_pos_int(source_cfg, "vae_ratio_t", defaults["vae_ratio_t"])
-    elif raw_arch != "sol" and out_proj_dim == out_channels * vae_ratio * vae_ratio:
-        vae_ratio_t = 1
-    else:
-        vae_ratio_t = int(defaults["vae_ratio_t"])
-    expected_out_proj = out_channels * vae_ratio_t * vae_ratio * vae_ratio
-    if out_proj_dim != expected_out_proj:
-        raise ValueError(
-            f"QuantFuncH3VAE: proj_out dim {out_proj_dim} != expected {expected_out_proj}"
-        )
-    if raw_arch == "sol" and vae_ratio_t == 1:
-        raise ValueError("QuantFuncH3VAE: lightweight video VAE does not support vae_ratio_t=1")
-
-    # Dual-prefix post_quant_conv probing (4D allowed ONLY on image variants; video variants stay strictly 5D/2D).
-    is_image_proj = (raw_arch != "sol" and vae_ratio_t == 1)
-    pqc_shapes = (
-        ((latent_channels, latent_channels, 1, 1, 1),
-         (latent_channels, latent_channels, 1, 1),
-         (latent_channels, latent_channels))
-        if is_image_proj
-        else ((latent_channels, latent_channels, 1, 1, 1), (latent_channels, latent_channels))
-    )
-    pqc_prefix = None
-    pqc_info = None
-    for cand in (dec_prefix, ""):
-        k_pqc = f"{cand}post_quant_conv.weight"
-        if k_pqc in tensors:
-            pqc_info = _require_float_tensor(tensors, k_pqc, pqc_shapes)
-            _require_float_tensor(tensors, f"{cand}post_quant_conv.bias", ((latent_channels,),), optional=True)
-            pqc_prefix = cand
-            break
-    if pqc_prefix is None and raw_arch != "sol":
-        raise ValueError("QuantFuncH3VAE: ViT VAE checkpoint is missing post_quant_conv.weight")
-
-    if raw_arch == "sol":
-        arch = "sol"
-    elif vae_ratio_t == 1:
-        pqc_ndim = len(pqc_info["shape"])
-        if pqc_ndim in (4, 2) or has_mask_token or dim == 1024 or num_layers == 24:
-            arch = "vit2d"
-        else:
-            arch = "ph3_vit"
-    else:
-        arch = "vit3d"
-
-    rope_theta = _parse_pos_float(vit_kw, "rope_theta", defaults["rope_theta"])
-    default_rope_ratio = 0.5 if arch == "vit2d" else float(defaults["rope_dim_ratio"])
-    rope_dim_ratio = _parse_pos_float(vit_kw, "rope_dim_ratio", default_rope_ratio)
-    rot_dim = int(round(dim_head * rope_dim_ratio))
-    rope_div = 4 if arch == "vit2d" else 6
-    if rot_dim <= 0 or rot_dim > dim_head or rot_dim % rope_div != 0:
-        raise ValueError(
-            f"QuantFuncH3VAE: invalid rotary config arch={arch!r} theta={rope_theta!r}, "
-            f"ratio={rope_dim_ratio!r}, dim_head={dim_head}"
-        )
-    eps = float(defaults["eps"])
-
-    has_encoder = "encoder.conv_in.weight" in tensors
-    qc_prefix = None
-    if has_encoder:
-        for k in tensors:
-            if k.startswith("encoder."):
-                _require_float_tensor(tensors, k)
-        conv_in_ndim = len(tensors["encoder.conv_in.weight"]["shape"])
-        if vae_ratio_t > 1:
-            if conv_in_ndim != 5:
-                raise ValueError(
-                    f"QuantFuncH3VAE: Video VAE requires 5D encoder.conv_in.weight, got {conv_in_ndim}D"
-                )
-            qc_shapes = (
-                (2 * latent_channels, 2 * latent_channels, 1, 1, 1),
-                (2 * latent_channels, 2 * latent_channels),
-            )
-        elif conv_in_ndim == 5:
-            qc_shapes = (
-                (2 * latent_channels, 2 * latent_channels, 1, 1, 1),
-                (2 * latent_channels, 2 * latent_channels),
-            )
-        elif conv_in_ndim == 4:
-            qc_shapes = (
-                (2 * latent_channels, 2 * latent_channels, 1, 1),
-                (2 * latent_channels, 2 * latent_channels),
-            )
-        else:
-            raise ValueError(
-                f"QuantFuncH3VAE: unsupported encoder.conv_in.weight rank {conv_in_ndim}D"
-            )
-        for cand in ("", dec_prefix):
-            k_qc = f"{cand}quant_conv.weight"
-            if k_qc in tensors:
-                _require_float_tensor(tensors, k_qc, qc_shapes)
-                _require_float_tensor(tensors, f"{cand}quant_conv.bias", ((2 * latent_channels,),), optional=True)
-                qc_prefix = cand
-                break
-        if qc_prefix is None:
-            raise ValueError("QuantFuncH3VAE: checkpoint has encoder but is missing quant_conv.weight")
-
-    if _has_crisp_vae_signature(metadata, tensors):
-        _validate_crisp_vae_checkpoint(
-            metadata,
-            tensors,
-            dec_prefix,
-            raw_arch,
-            num_layers,
-            dim,
-            ffn_dim,
-            latent_channels,
-            out_channels,
-            vae_ratio,
-            vae_ratio_t,
-            pqc_info,
-            has_encoder,
-            qc_prefix,
-        )
-        arch = "crisp"
-
-    # Validate every .comfy_quant tensor on the SAME open file handle.
-    comfy_quant_map = {}
-    for k, info in tensors.items():
-        if not k.endswith(".comfy_quant"):
-            continue
-        nbytes = info["data_offsets"][1] - info["data_offsets"][0]
-        if nbytes <= 0 or nbytes > _MAX_COMFY_QUANT_BYTES:
-            raise ValueError(
-                f"QuantFuncH3VAE: .comfy_quant tensor {k!r} size {nbytes} exceeds "
-                f"limit 1..{_MAX_COMFY_QUANT_BYTES}"
-            )
-        if info["dtype"] not in ("U8", "I8"):
-            raise ValueError(
-                f"QuantFuncH3VAE: .comfy_quant tensor {k!r} must be U8/I8, got {info['dtype']!r}"
-            )
-        raw_cq = _read_tensor_bytes(fh, data_start, info)
-        try:
-            cq_text = raw_cq.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise ValueError(
-                f"QuantFuncH3VAE: .comfy_quant tensor {k!r} is not valid UTF-8: {exc}"
-            ) from exc
-        cq_obj = _strict_json_loads(cq_text, context=f".comfy_quant ({k})")
-        _check_json_depth(cq_obj, _MAX_QUANT_CONFIG_DEPTH, context=f".comfy_quant ({k})")
-        layer_base = k[: -len(".comfy_quant")]
-        _wk, _wsuf, w_info, w_packed = _find_h3_linear_weight(tensors, layer_base)
-        in_f = (
-            int(w_info["shape"][1]) * (2 if w_packed else 1)
-            if (w_info is not None and len(w_info["shape"]) == 2)
-            else None
-        )
-        comfy_quant_map[layer_base] = _parse_quant_descriptor(
-            cq_obj, layer_base, in_features=in_f, allow_4bit=True, allow_fp8=True, weight_is_packed=w_packed
-        )
-
-    v2_quant_map = {}
-    for layer_base, desc in v2_layers.items():
-        _wk, _wsuf, w_info, w_packed = _find_h3_linear_weight(tensors, layer_base)
-        in_f = (
-            int(w_info["shape"][1]) * (2 if w_packed else 1)
-            if (w_info is not None and len(w_info["shape"]) == 2)
-            else None
-        )
-        v2_quant_map[layer_base] = _parse_quant_descriptor(
-            desc, layer_base, in_features=in_f, allow_4bit=True, allow_fp8=True, weight_is_packed=w_packed
-        )
-
-    global_fp8_bn, global_fp8_bk = _parse_global_fp8_quant_config(metadata)
-
-    # Validate every block's dense vectors, biases, and linear weights/scales.
-    layer_quants = {}
-    any_int8 = False
-    any_4bit = False
-    any_fp8 = False
-    any_convrot = False
-    detected_gs = 0
-
-    for idx in range(num_layers):
-        bp = f"{block_prefix}{idx}."
-        for vec_name in ("norm1.weight", "norm2.weight", "scale1", "scale2"):
-            _require_float_tensor(tensors, bp + vec_name, ((dim,),))
-        for proj_rel, exp_out, exp_in in (
-            ("attn.to_qkv", 3 * dim, dim),
-            ("attn.to_out", dim, dim),
-            ("ff.w1", 2 * ffn_dim, dim),
-            ("ff.w2", dim, ffn_dim),
-        ):
-            layer_base = bp + proj_rel
-            wk, wsuf, w_info, is_packed_4bit = _find_h3_linear_weight(tensors, layer_base)
-            if w_info is None:
-                raise ValueError(f"QuantFuncH3VAE: missing weight tensor '{layer_base}.weight'")
-            _require_float_tensor(tensors, f"{layer_base}.bias", ((exp_out,),), optional=True)
-            w_dtype = w_info["dtype"]
-            if is_packed_4bit:
-                if exp_in % 2 != 0 or w_info["shape"] != (exp_out, exp_in // 2):
-                    raise ValueError(
-                        f"QuantFuncH3VAE: packed 4-bit weight {wk!r} shape {w_info['shape']!r} "
-                        f"!= ({exp_out}, {exp_in // 2})"
-                    )
-                any_4bit = True
-                scales = _find_h3_4bit_scales(tensors, layer_base)
-                if not scales:
-                    raise ValueError(
-                        f"QuantFuncH3VAE: 4-bit weight {wk!r} is missing required scale tensor"
-                    )
-                for sk, s_info in scales:
-                    if s_info["dtype"] not in _FOURBIT_SCALE_SAFETENSORS_DTYPES:
-                        raise ValueError(
-                            f"QuantFuncH3VAE: 4-bit scale {sk!r} has unsupported dtype {s_info['dtype']!r}"
-                        )
-                    if validate_scales and s_info["dtype"] in _SCALE_SAFETENSORS_DTYPES:
-                        raw_s = _read_tensor_bytes(fh, data_start, s_info)
-                        _decode_scale_tensor_from_bytes(raw_s, s_info["dtype"], s_info["shape"], sk)
-                qdesc = comfy_quant_map.get(layer_base) or v2_quant_map.get(layer_base)
-                if qdesc is None:
-                    qdesc = {"format": "quantfunc_4bit", "is_4bit": True, "convrot": False, "convrot_groupsize": 0}
-                else:
-                    if qdesc.get("is_fp8"):
-                        raise ValueError(
-                            f"QuantFuncH3VAE: packed 4-bit weight {wk!r} cannot use FP8 quantization metadata"
-                        )
-                    qdesc = _parse_quant_descriptor(
-                        qdesc, layer_base, in_features=exp_in, allow_4bit=True, weight_is_packed=True
-                    )
-                    any_convrot = True
-                    if detected_gs == 0:
-                        detected_gs = qdesc["convrot_groupsize"]
-                layer_quants[layer_base] = qdesc
-            elif w_dtype == "F8_E4M3":
-                if wsuf != ".weight" or w_info["shape"] != (exp_out, exp_in):
-                    raise ValueError(
-                        f"QuantFuncH3VAE: FP8 weight {wk!r} shape {w_info['shape']!r} != ({exp_out}, {exp_in})"
-                    )
-                qdesc = comfy_quant_map.get(layer_base) or v2_quant_map.get(layer_base)
-                if qdesc is not None and not qdesc.get("is_fp8"):
-                    raise ValueError(
-                        f"QuantFuncH3VAE: FP8 weight {wk!r} cannot use non-FP8 quantization metadata "
-                        f"{qdesc.get('format')!r}"
-                    )
-                bn = int(qdesc.get("block_size_n", 0)) if qdesc is not None else 0
-                bk = int(qdesc.get("block_size_k", 0)) if qdesc is not None else 0
-                gs_fp8 = int(qdesc.get("group_size", 0)) if qdesc is not None else 0
-                if bn == 0 and bk == 0 and global_fp8_bn > 0 and global_fp8_bk > 0:
-                    bn, bk = global_fp8_bn, global_fp8_bk
-                fp8_scales = _find_h3_fp8_scales(tensors, layer_base)
-                if not fp8_scales and (bn > 0 or bk > 0 or gs_fp8 > 0):
-                    raise ValueError(
-                        f"QuantFuncH3VAE: FP8 weight {wk!r} specifies block/group size without a scale tensor"
-                    )
-                for sk, s_info in fp8_scales:
-                    if s_info["dtype"] not in _FP8_SCALE_DTYPES:
-                        raise ValueError(
-                            f"QuantFuncH3VAE: FP8 scale {sk!r} has unsupported dtype {s_info['dtype']!r}"
-                        )
-                    _validate_fp8_scale_shape(
-                        s_info["shape"],
-                        exp_out,
-                        exp_in,
-                        block_size_n=bn,
-                        block_size_k=bk,
-                        group_size=gs_fp8,
-                        key_name=sk,
-                    )
-                    if validate_scales:
-                        raw_s = _read_tensor_bytes(fh, data_start, s_info)
-                        _decode_scale_tensor_from_bytes(raw_s, s_info["dtype"], s_info["shape"], sk)
-                any_fp8 = True
-                layer_quants[layer_base] = (
-                    qdesc
-                    if qdesc is not None
-                    else {
-                        "format": "float8_e4m3fn",
-                        "is_fp8": True,
-                        "convrot": False,
-                        "convrot_groupsize": 0,
-                        "block_size_n": bn,
-                        "block_size_k": bk,
-                        "group_size": gs_fp8,
-                    }
-                )
-            elif w_dtype == "I8":
-                if w_info["shape"] != (exp_out, exp_in):
-                    raise ValueError(
-                        f"QuantFuncH3VAE: weight {wk!r} shape {w_info['shape']!r} != ({exp_out}, {exp_in})"
-                    )
-                any_int8 = True
-                sk = f"{layer_base}.weight_scale"
-                if sk not in tensors:
-                    raise ValueError(f"QuantFuncH3VAE: I8 weight {wk!r} is missing {sk!r}")
-                s_info = tensors[sk]
-                if s_info["dtype"] not in _SCALE_SAFETENSORS_DTYPES:
-                    raise ValueError(
-                        f"QuantFuncH3VAE: weight_scale {sk!r} must be floating-point, got {s_info['dtype']!r}"
-                    )
-                if s_info["shape"] not in ((), (1,), (exp_out,), (exp_out, 1)):
-                    raise ValueError(
-                        f"QuantFuncH3VAE: invalid weight_scale shape {s_info['shape']!r} for {wk!r}"
-                    )
-                if validate_scales:
-                    raw_s = _read_tensor_bytes(fh, data_start, s_info)
-                    _decode_scale_tensor_from_bytes(raw_s, s_info["dtype"], s_info["shape"], sk)
-                qdesc = comfy_quant_map.get(layer_base) or v2_quant_map.get(layer_base)
-                if qdesc is None:
-                    qdesc = {"format": "int8_tensorwise", "convrot": False, "convrot_groupsize": 0}
-                else:
-                    if qdesc.get("is_fp8"):
-                        raise ValueError(
-                            f"QuantFuncH3VAE: I8 weight {wk!r} cannot use FP8 quantization metadata"
-                        )
-                    qdesc = _parse_quant_descriptor(
-                        qdesc, layer_base, in_features=exp_in, allow_4bit=True, weight_is_packed=False
-                    )
-                if qdesc.get("is_4bit"):
-                    any_4bit = True
-                if qdesc["convrot"]:
-                    any_convrot = True
-                    if detected_gs == 0:
-                        detected_gs = qdesc["convrot_groupsize"]
-                layer_quants[layer_base] = qdesc
-            elif w_dtype in _DENSE_SAFETENSORS_DTYPES:
-                if wsuf != ".weight" or w_info["shape"] != (exp_out, exp_in):
-                    raise ValueError(
-                        f"QuantFuncH3VAE: weight {wk!r} shape {w_info['shape']!r} != ({exp_out}, {exp_in})"
-                    )
-                if layer_base in comfy_quant_map or layer_base in v2_quant_map:
-                    raise ValueError(
-                        f"QuantFuncH3VAE: dense weight {wk!r} ({w_dtype}) unexpectedly has quantization metadata"
-                    )
-                layer_quants[layer_base] = None
-            else:
-                raise ValueError(
-                    f"QuantFuncH3VAE: unsupported weight dtype {w_dtype!r} on {wk!r}"
-                )
-
-    # Resolve latents_mean / latents_std by priority: tensor > metadata > upstream defaults.
-    if ("latents_mean" in tensors) != ("latents_std" in tensors):
-        raise ValueError(
-            "QuantFuncH3VAE: checkpoint must include both latents_mean and latents_std tensors or neither"
-        )
-    if "latents_mean" in tensors and "latents_std" in tensors:
-        m_info = _require_float_tensor(tensors, "latents_mean")
-        s_info = _require_float_tensor(tensors, "latents_std")
-        dt_map = {"F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16}
-        m_t = torch.frombuffer(
-            bytearray(_read_tensor_bytes(fh, data_start, m_info)),
-            dtype=dt_map[m_info["dtype"]],
-        ).reshape(m_info["shape"]).float()
-        s_t = torch.frombuffer(
-            bytearray(_read_tensor_bytes(fh, data_start, s_info)),
-            dtype=dt_map[s_info["dtype"]],
-        ).reshape(s_info["shape"]).float()
-        latents_mean, latents_std = _validate_latent_stats(m_t, s_t, latent_channels)
-    elif "latents_mean" in meta_cfg and "latents_std" in meta_cfg:
-        latents_mean, latents_std = _validate_latent_stats(
-            meta_cfg["latents_mean"], meta_cfg["latents_std"], latent_channels
-        )
-    elif defaults["latents_mean"] is not None and len(defaults["latents_mean"]) == latent_channels:
-        latents_mean, latents_std = _validate_latent_stats(
-            defaults["latents_mean"], defaults["latents_std"], latent_channels
-        )
-    else:
-        latents_mean = [0.0] * latent_channels
-        latents_std = [1.0] * latent_channels
 
     if any_4bit:
         quant = "quantfunc_4bit"

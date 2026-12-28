@@ -43,26 +43,3 @@ _INTROSPECTION_INIT_CAP = 16384
 _INTROSPECTION_MAX_CAP = 1 << 20
 _INTROSPECTION_CACHE_TTL_SEC = 30.0
 _INTROSPECTION_CACHE_MAX_ENTRIES = 128
-
-# Independent v0.0.31 #97 telemetry binding group (kept separate from #95/#96 so
-# 96-symbol v0.0.30 engines preserve #95/#96 introspection intact).
-_OPTIONAL_VRAM_TELEMETRY_CAPI_SIGNATURES = (
-    (
-        "qf_get_vram_telemetry_json",
-        ctypes.c_int,
-        [
-            ctypes.c_int32,
-            ctypes.c_char_p,
-            ctypes.c_size_t,
-            ctypes.POINTER(ctypes.c_size_t),
-        ],
-    ),
-)
-
-_VRAM_TELEMETRY_INIT_CAP = 32768
-_VRAM_TELEMETRY_RETRY_HEADROOM = 4096
-_VRAM_TELEMETRY_MAX_CAP = _INTROSPECTION_MAX_CAP
-_VRAM_TELEMETRY_MAX_RETRIES = 4
-_VRAM_TELEMETRY_MAX_COMPONENTS = 256
-_VRAM_TELEMETRY_VALID_FORMATS = ("json", "summary")
-_VRAM_TELEMETRY_INT32_MAX = 0x7FFFFFFF

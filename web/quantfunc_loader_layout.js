@@ -35,7 +35,6 @@ const LAYOUT_7 = {
   QuantFuncFlux3Loader: LAYOUT_7_REFS,
   QuantFuncQwenImageLoader: LAYOUT_7_REFS,
   QuantFuncWan22Loader: LAYOUT_7_BASE,
-  QuantFuncScail2Loader: LAYOUT_7_BASE,
   QuantFuncIdeogram46Loader: LAYOUT_7_REFS,
   QuantFuncZImageLoader: LAYOUT_7_REFS,
   QuantFuncFibo2Loader: LAYOUT_7_REFS,
@@ -167,7 +166,6 @@ const EARLIER = {
      V("quality_enhance", "boolean"), V("refs_speedup", "boolean"), V("pinned_memory", "boolean")],
   ],
   QuantFuncWan22Loader: [],
-  QuantFuncScail2Loader: [],
   QuantFuncIdeogram46Loader: [
     [V("transformer"), V("model_config"), V("attention_backend"), V("sparse_attn", "string"),
      V("quality_enhance", "boolean"), V("refs_speedup", "boolean"), V("pinned_memory", "boolean")],

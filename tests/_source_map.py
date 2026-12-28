@@ -43,13 +43,11 @@ LEGACY_TO_SUBMODULES: dict[str, tuple[str, ...]] = {
         "qf_internal/installer/manifest_updater.py",
         "qf_internal/installer/dll_loader.py",
         "qf_internal/introspection/engine_query.py",
-        "qf_internal/introspection/telemetry.py",
         "qf_internal/runtime_policy/allowlists.py",
         "qf_internal/runtime_policy/cache_registry.py",
         "qf_internal/runtime_policy/refine_wire.py",
         "qf_internal/runtime_policy/auth_ui.py",
         "qf_internal/runtime_policy/handle.py",
-        "qf_internal/runtime_policy/cuda_warmup.py",
     ),
     "qf_file_hints.py": (
         "qf_file_hints.py",
@@ -108,7 +106,6 @@ LEGACY_TO_SUBMODULES: dict[str, tuple[str, ...]] = {
     "qf_fibo2_modelpatcher.py": ("qf_fibo2_modelpatcher.py", "qf_internal/model_patchers/families/fibo2.py"),
     "qf_ideogram46_modelpatcher.py": ("qf_ideogram46_modelpatcher.py", "qf_internal/model_patchers/families/ideogram46.py"),
     "qf_wan_modelpatcher.py": ("qf_wan_modelpatcher.py", "qf_internal/model_patchers/families/wan.py"),
-    "qf_scail2_modelpatcher.py": ("qf_scail2_modelpatcher.py", "qf_internal/model_patchers/families/scail2.py"),
     "qf_krea2_modelpatcher.py": ("qf_krea2_modelpatcher.py", "qf_internal/model_patchers/families/krea2.py"),
     "qf_zimage_modelpatcher.py": ("qf_zimage_modelpatcher.py", "qf_internal/model_patchers/families/zimage.py"),
     "qf_vsr_common.py": (
@@ -161,7 +158,6 @@ _MIN_EXPECTED_LOC: dict[str, int] = {
     "qf_fibo2_modelpatcher.py": 600,
     "qf_ideogram46_modelpatcher.py": 600,
     "qf_wan_modelpatcher.py": 550,
-    "qf_scail2_modelpatcher.py": 450,
     "qf_krea2_modelpatcher.py": 80,
     "qf_zimage_modelpatcher.py": 250,
     "qf_vsr_common.py": 3500,
@@ -382,15 +378,6 @@ def _build_comfy_stub_modules() -> dict[str, types.ModuleType]:
 
         def clone(self):
             return _ModelPatcher(self.model, self.load_device, self.offload_device, self.size)
-
-        def add_wrapper_with_key(self, wrapper_type, key, fn):
-            self.wrappers.setdefault(wrapper_type, {})[key] = fn
-
-        def add_callback_with_key(self, callback_type, key, fn):
-            self.callbacks.setdefault(callback_type, {})[key] = fn
-
-        def model_size(self):
-            return int(self.size or 0)
 
         def loaded_size(self):
             return 0

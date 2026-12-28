@@ -266,8 +266,8 @@ class PluginPromoCodeTests(unittest.TestCase):
             self.assertEqual(ctypes.sizeof(qfe.QFAuthConfig), 56)
 
         # Target engine version & UA sync
-        self.assertEqual(qfe._TARGET_ENGINE_VERSION, "0.0.31")
-        self.assertEqual(qfe._ENGINE_HTTP_USER_AGENT, "QuantFunc-ComfyUI/0.0.31")
+        self.assertEqual(qfe._TARGET_ENGINE_VERSION, "0.0.30")
+        self.assertEqual(qfe._ENGINE_HTTP_USER_AGENT, "QuantFunc-ComfyUI/0.0.30")
 
         # __init__.py must remain untouched (no set_plugin_code / get_plugin_code exports)
         init_tree = ast.parse(read_logical_source(_PLUGIN_ROOT, "__init__.py"))

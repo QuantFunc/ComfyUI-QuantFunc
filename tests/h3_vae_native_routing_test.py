@@ -261,7 +261,7 @@ class _MockEngineLibrary:
         st = self.handles.get(hid)
         if st is None:
             return self.qfe.QF_ERR_INVALID_ARG
-        freed = st["resident_bytes"] if req == 0 else min(st["resident_bytes"], req)
+        freed = min(st["resident_bytes"], req)
         st["resident_bytes"] -= freed
         _extract_ptr(freed_out_ptr).value = freed
         return self.qfe.QF_OK
@@ -1825,18 +1825,12 @@ class TestDecodeOutputBufferAndComfyIntegration(unittest.TestCase):
             self.assertEqual(tuple(out_fb.shape), (1, 5, 32, 32, 3))
             self.assertEqual(proc_fb, [(1, 3, 5, 32, 32)])
 
-            # 5) Single-source prepare_native_stage_vram runs once per normal decode() with 0 inner double-reclaim
-            stage_prep_calls = [0]
-            inner_reclaim_calls = [0]
-            orig_prep = self.qfe.prepare_native_stage_vram
+            # 5) Reclaim probe runs exactly once per normal decode() (not 4x)
+            reclaim_calls = [0]
             orig_reclaim = vae_vid.first_stage_model._reclaim_vram_for_op
 
-            def _spy_prep(*a, **kw):
-                stage_prep_calls[0] += 1
-                return orig_prep(*a, **kw)
-
             def _spy_reclaim(*a, **kw):
-                inner_reclaim_calls[0] += 1
+                reclaim_calls[0] += 1
                 return orig_reclaim(*a, **kw)
 
             with (
@@ -1844,12 +1838,10 @@ class TestDecodeOutputBufferAndComfyIntegration(unittest.TestCase):
                 mock.patch.object(vae_vid.patcher, "load_device", torch.device("cpu")),
                 mock.patch.object(vae_vid.patcher, "partially_load", return_value=0),
                 mock.patch.object(vae_vid.first_stage_model, "to", return_value=vae_vid.first_stage_model),
-                mock.patch.object(self.qfe, "prepare_native_stage_vram", side_effect=_spy_prep),
                 mock.patch.object(vae_vid.first_stage_model, "_reclaim_vram_for_op", side_effect=_spy_reclaim),
             ):
                 vae_vid.decode(torch.zeros((1, 24, 2, 2, 2), dtype=torch.float32))
-            self.assertEqual(stage_prep_calls[0], 1)
-            self.assertEqual(inner_reclaim_calls[0], 0)
+            self.assertEqual(reclaim_calls[0], 1)
 
             # 6) CUDA float32 OOM retry routes output_device to CPU and sp_scale=16 with 32x32 latent halves tile to 16
             seen_calls = []
@@ -1897,7 +1889,7 @@ class TestDecodeOutputBufferAndComfyIntegration(unittest.TestCase):
             ns_proc = {}
             exec(
                 compile(proc_src.replace(proc_target, "return out", 1), "<mut_proc_out>", "exec"),
-                {**getattr(inspect.unwrap(cls_comfy._decode_impl), "__globals__", self.qfh3.__dict__), "mm": self.env["mm"]},
+                {**getattr(cls_comfy._decode_impl, "__globals__", self.qfh3.__dict__), "mm": self.env["mm"]},
                 ns_proc,
             )  # noqa: S102
             with mock.patch.object(cls_comfy, "_decode_impl", ns_proc["_decode_impl"]):
@@ -2044,8 +2036,7 @@ class TestNativeVaePatcherLifecycle(unittest.TestCase):
 
             freed_inf = patcher.partially_unload(patcher.offload_device, math.inf)
             self.assertGreaterEqual(freed_inf, 300 * 1024 * 1024)
-            # Soft full-evict uses 0ULL sentinel (preserving HostWeightBackupSlab); hard /free uses QF_UINT64_MAX.
-            self.assertEqual(lib37.unload_requests[-1], 0)
+            self.assertEqual(lib37.unload_requests[-1], self.qfe.QF_UINT64_MAX)
             self.assertEqual(vae.first_stage_model._qf.resident_vram_bytes(), 0)
 
             hid = int(vae.first_stage_model._qf.vae.value)
@@ -2058,17 +2049,9 @@ class TestNativeVaePatcherLifecycle(unittest.TestCase):
             patcher.detach(unpatch_all=False)
             self.assertEqual(lib37.unload_requests, [])
 
-            # Under hard ReleaseAll scope (POST /free), detach(unpatch_all=True) sends QF_UINT64_MAX.
-            lib37.unload_rc = self.qfe.QF_OK
-            lib37.unload_requests.clear()
-            with mock.patch.object(self.qfh3, "_is_hard_release_all_active", return_value=True):
-                patcher.detach(unpatch_all=True)
-            self.assertEqual(lib37.unload_requests, [self.qfe.QF_UINT64_MAX])
-
             lib37.unload_rc = self.qfe.QF_ERR_OOM
-            lib37.unload_requests.clear()
             patcher.detach(unpatch_all=True)
-            self.assertEqual(lib37.unload_requests, [0])
+            self.assertEqual(lib37.unload_requests, [self.qfe.QF_UINT64_MAX])
 
             with mock.patch.object(sys, "is_finalizing", return_value=True):
                 res = patcher.detach(unpatch_all=False)
@@ -3532,33 +3515,33 @@ class TestH3ImageFastVaeV030(unittest.TestCase):
         )
         # M-C1(c): reverting vae_ratio_t to defaults["vae_ratio_t"] breaks sealed image detection
         m_c = self._compile_mutated_qfh3(
-            '        vae_ratio_t, sealed_arch_hint = _resolve_sealed_h3_temporal_ratio(\n'
-            '            metadata, default_ratio_t=int(defaults["vae_ratio_t"])\n'
-            '        )',
-            '        vae_ratio_t, sealed_arch_hint = int(defaults["vae_ratio_t"]), None',
+            '            vae_ratio_t, sealed_arch_hint = _resolve_sealed_h3_temporal_ratio(\n'
+            '                metadata, default_ratio_t=int(defaults["vae_ratio_t"])\n'
+            '            )',
+            '            vae_ratio_t, sealed_arch_hint = int(defaults["vae_ratio_t"]), None',
             "qf_h3_vae_mut_c1c",
         )
         self.assertEqual(m_c.detect_h3_vae_checkpoint(p_ratio1).vae_ratio_t, 4)
 
         # M-C1(d): reverting rope_dim_ratio to 0.75 breaks vae_ratio_t="1" alone
         m_d = self._compile_mutated_qfh3(
-            '        rope_dim_ratio = (\n'
-            '            0.5\n'
-            '            if (vae_ratio_t == 1 and sealed_arch_hint != "minimax_ph3_image")\n'
-            '            else float(defaults["rope_dim_ratio"])\n'
-            '        )',
-            '        rope_dim_ratio = float(defaults["rope_dim_ratio"])',
+            '            rope_dim_ratio = (\n'
+            '                0.5\n'
+            '                if (vae_ratio_t == 1 and sealed_arch_hint != "minimax_ph3_image")\n'
+            '                else float(defaults["rope_dim_ratio"])\n'
+            '            )',
+            '            rope_dim_ratio = float(defaults["rope_dim_ratio"])',
             "qf_h3_vae_mut_c1d",
         )
         self.assertAlmostEqual(m_d.detect_h3_vae_checkpoint(p_ratio1).rope_dim_ratio, 0.75, places=6)
 
         # M-C1(f): dropping "time_down" from except ValueError fallback breaks minimal stub
         m_f = self._compile_mutated_qfh3(
-            '                "time_down": (\n'
-            '                    (1,) * len(defaults["ch_mult"])\n'
-            '                    if vae_ratio_t == 1\n'
-            '                    else tuple(defaults["time_down"])\n'
-            '                ),\n',
+            '                    "time_down": (\n'
+            '                        (1,) * len(defaults["ch_mult"])\n'
+            '                        if vae_ratio_t == 1\n'
+            '                        else tuple(defaults["time_down"])\n'
+            '                    ),\n',
             "",
             "qf_h3_vae_mut_c1f",
         )

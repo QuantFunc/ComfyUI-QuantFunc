@@ -26,7 +26,6 @@ from pathlib import Path
 from typing import Any
 
 VALID_RELEASE_TAG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-VALID_ENGINE_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 VALID_ASSET_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 EXPECTED_WINDOWS_ORG = "MYNDEER LLC"
@@ -182,17 +181,6 @@ def validate_manifest(manifest: dict[str, Any], *, require_hashes: bool = False)
     if not isinstance(release_tag, str) or not VALID_RELEASE_TAG_RE.fullmatch(release_tag) or ".." in release_tag:
         errors.append(f"invalid release_tag: {release_tag!r}")
 
-    engine_version = manifest.get("engine_version")
-    valid_eng_ver = isinstance(engine_version, str) and bool(VALID_ENGINE_VERSION_RE.fullmatch(engine_version))
-    if not valid_eng_ver:
-        errors.append(f"invalid engine_version: {engine_version!r}")
-    elif isinstance(release_tag, str) and release_tag.startswith("engine-"):
-        expected_tag = f"engine-{engine_version}"
-        if release_tag != expected_tag:
-            errors.append(
-                f"manifest engine_version/release_tag mismatch: engine_version={engine_version!r} vs release_tag={release_tag!r}"
-            )
-
     raw_text = json.dumps(manifest).lower()
     if _FORBIDDEN_GH_API_HOST in raw_text:
         errors.append("manifest must not reference GitHub REST API endpoint")
@@ -287,13 +275,6 @@ def validate_manifest(manifest: dict[str, Any], *, require_hashes: bool = False)
                     or ".." in rel_path.lstrip("/").split("/")
                 ):
                     errors.append(f"invalid rel_path in {plat_name}.{major}.{label}: {rel_path!r}")
-                elif valid_eng_ver:
-                    rel_head = rel_path.lstrip("/").split("/", 1)[0]
-                    if VALID_ENGINE_VERSION_RE.fullmatch(rel_head) and rel_head != engine_version:
-                        errors.append(
-                            f"rel_path version mismatch in {plat_name}.{major}.{label}: "
-                            f"{rel_path!r} vs engine_version={engine_version!r}"
-                        )
                 sha = entry.get("sha256")
                 if require_hashes:
                     if not isinstance(sha, str) or not SHA256_RE.fullmatch(sha):

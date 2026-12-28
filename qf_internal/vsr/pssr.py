@@ -159,19 +159,13 @@ def has_pssr_capi(lib: Any) -> bool:
     return bind_pssr_capi(lib)
 
 
-def _resolve_pssr_lib(lib: Any = None, *, device_id: int | None = None) -> Any | None:
+def _resolve_pssr_lib(lib: Any = None) -> Any | None:
     """Return supplied ctypes library or try loading native runtime via qf_engine."""
     if lib is not None:
         bind_pssr_capi(lib)
         return lib
     try:
-        if device_id is not None:
-            try:
-                loaded = _qfe.load_lib(device_id=int(device_id))
-            except TypeError:
-                loaded = _qfe.load_lib()
-        else:
-            loaded = _qfe.load_lib()
+        loaded = _qfe.load_lib()
         bind_pssr_capi(loaded)
         return loaded
     except Exception:  # noqa: BLE001
@@ -471,21 +465,58 @@ def plan_pssr_temporal_windows(
     temporal_scale: int | None = None,
 ) -> list[dict[str, int]]:
     """Compute PSSR temporal windows implementing P8b skip_leading=1 semantics."""
+    lim = _pssr_limits()
     pssr_cfg = load_pssr_manifest()["pssr_config"]
     t_scale = int(temporal_scale if temporal_scale is not None else pssr_cfg["temporal_scale"])
     if t_scale < 1:
         raise ValueError(f"PSSR temporal_scale must be >= 1, got {t_scale!r}")
-    return _qf_vsr.plan_temporal_windows(
-        total_frames,
-        window_frames,
-        window_overlap,
-        min_window_frames=int(pssr_cfg["min_window_frames"]),
-        max_window_frames=int(pssr_cfg["max_window_frames"]),
-        window_stride=int(pssr_cfg["window_stride"]),
-        max_overlap=int(window_frames) if isinstance(window_frames, int) and not isinstance(window_frames, bool) else None,
-        overlap_stride=1,
-        family_label="PSSR",
-    )
+    min_w = int(pssr_cfg["min_window_frames"])
+    max_w = int(pssr_cfg["max_window_frames"])
+    stride_w = int(pssr_cfg["window_stride"])
+
+    if total_frames < 1 or total_frames > lim.max_frames:
+        raise ValueError(f"total_frames must be in [1, {lim.max_frames}], got {total_frames!r}")
+    if (
+        isinstance(window_frames, bool)
+        or not isinstance(window_frames, int)
+        or window_frames < min_w
+        or window_frames > max_w
+        or (window_frames - 1) % stride_w != 0
+    ):
+        raise ValueError(
+            f"PSSR window_frames must satisfy 4k+1 in [{min_w}, {max_w}], got {window_frames!r}"
+        )
+    if isinstance(window_overlap, bool) or not isinstance(window_overlap, int):
+        raise ValueError(f"PSSR window_overlap must be an integer, got {window_overlap!r}")
+    if window_overlap < 0 or window_overlap >= window_frames:
+        raise ValueError(
+            f"PSSR window_overlap must satisfy 0 <= window_overlap < window_frames ({window_frames}), "
+            f"got {window_overlap!r}"
+        )
+
+    if total_frames <= window_frames:
+        return [{"start": 0, "count": int(total_frames), "overlap_prev": 0, "skip_leading": 0}]
+
+    eff_step = max(1, window_frames - window_overlap)
+    starts = list(range(0, max(1, total_frames - window_frames + 1), eff_step))
+    tail = total_frames - window_frames
+    if starts[-1] != tail:
+        starts.append(tail)
+
+    windows: list[dict[str, int]] = []
+    for idx, pos in enumerate(starts):
+        prev_end = (windows[-1]["start"] + windows[-1]["count"]) if idx > 0 else 0
+        overlap_prev = max(0, prev_end - pos) if idx > 0 else 0
+        skip_leading = 1 if (idx > 0 and overlap_prev >= (1 + 1)) else 0
+        windows.append(
+            {
+                "start": int(pos),
+                "count": int(window_frames),
+                "overlap_prev": int(overlap_prev),
+                "skip_leading": int(skip_leading),
+            }
+        )
+    return windows
 
 
 def pssr_flow_sigma(raw_t: float, flow_shift: float = 5.0) -> float:
@@ -652,13 +683,8 @@ def _decode_pssr_latent(
     step_device: Any,
     torch_mod: Any,
     is_low_vram: bool = False,
-    vae_ctx: Any = None,
 ) -> Any:
     """Decode PSSR 5D latent ``[1, c_lat, t_lat, h_lat, w_lat]`` to ``[1, f_pad, H, W, 3]``."""
-    live_vae = _qf_vsr.ensure_vsr_handle(vae_ctx) if vae_ctx is not None else None
-    eff_vae_ptr = getattr(live_vae, "vae", vae_ptr) if live_vae is not None else vae_ptr
-    if eff_vae_ptr is None:
-        raise RuntimeError("PSSR native VAE decode requires a live vae_ctx")
     if is_low_vram:
         alloc_empty = getattr(torch_mod, "empty", torch_mod.zeros)
         out_bthwc = alloc_empty(
@@ -687,16 +713,9 @@ def _decode_pssr_latent(
     dp.flags = d_flags
     if hasattr(dp, "producer_stream"):
         dp.producer_stream = _qf_vsr._cuda_stream_ptr(step_device, torch_mod)  # noqa: SLF001
-    vae_tgt, vae_guarded = _qf_vsr._begin_handle_native_call(  # noqa: SLF001
-        live_vae,
-        missing_msg="PSSR native VAE decode requires a live vae_ctx",
-    )
-    try:
-        st_dec = int(lib.qf_vae_decode(eff_vae_ptr, _cabi.byref(dp)))
-        if st_dec != _qf_capi.QF_OK:
-            raise RuntimeError(_qf_vsr._format_capi_error(lib, "qf_vae_decode in PSSR", st_dec))  # noqa: SLF001
-    finally:
-        _qf_vsr._end_handle_native_call(vae_tgt, vae_guarded)  # noqa: SLF001
+    st_dec = int(lib.qf_vae_decode(vae_ptr, _cabi.byref(dp)))
+    if st_dec != _qf_capi.QF_OK:
+        raise RuntimeError(_qf_vsr._format_capi_error(lib, "qf_vae_decode in PSSR", st_dec))  # noqa: SLF001
     return out_bthwc
 
 
@@ -718,9 +737,6 @@ def _execute_native_pssr_window_tile(
     torch_mod: Any,
     tile_index: int = 0,
     mid_vram_mode: bool | None = None,
-    xfm_ctx: Any = None,
-    vae_ctx: Any = None,
-    vram_budget_mb: int = 0,
 ) -> Any:
     """Execute real native PSSR pipeline for one window tile: Lanczos -> VAE encode -> DiT -> Stabilize -> Decode."""
     for req_fn in ("qf_xfm_session_begin", "qf_xfm_step", "qf_xfm_session_end", "qf_vae_encode", "qf_vae_decode"):
@@ -855,23 +871,12 @@ def _execute_native_pssr_window_tile(
     stream_ptr = _qf_vsr._cuda_stream_ptr(step_device, torch_mod)  # noqa: SLF001
     if hasattr(ep, "producer_stream"):
         ep.producer_stream = stream_ptr
-    live_enc_vae = _qf_vsr.ensure_vsr_handle(vae_ctx) if vae_ctx is not None else None
-    eff_enc_vae_ptr = getattr(live_enc_vae, "vae", vae_ptr) if live_enc_vae is not None else vae_ptr
-    if eff_enc_vae_ptr is None:
-        raise RuntimeError("PSSR native VAE encode requires a live vae_ctx")
-    enc_vae_tgt, enc_vae_guarded = _qf_vsr._begin_handle_native_call(  # noqa: SLF001
-        live_enc_vae,
-        missing_msg="PSSR native VAE encode requires a live vae_ctx",
-    )
-    try:
-        st_enc = int(lib.qf_vae_encode(eff_enc_vae_ptr, _cabi.byref(ep)))
-        if st_enc != _qf_capi.QF_OK:
-            raise RuntimeError(_qf_vsr._format_capi_error(lib, "qf_vae_encode in PSSR", st_enc))  # noqa: SLF001
-    finally:
-        _qf_vsr._end_handle_native_call(enc_vae_tgt, enc_vae_guarded)  # noqa: SLF001
+    st_enc = int(lib.qf_vae_encode(vae_ptr, _cabi.byref(ep)))
+    if st_enc != _qf_capi.QF_OK:
+        raise RuntimeError(_qf_vsr._format_capi_error(lib, "qf_vae_encode in PSSR", st_enc))  # noqa: SLF001
     del up_enc
     if is_low_vram or is_mid_vram:
-        _release_vae_vram_best_effort(lib, eff_enc_vae_ptr)
+        _release_vae_vram_best_effort(lib, vae_ptr)
         _qf_vsr._cuda_empty_cache_best_effort(torch_mod, step_device)  # noqa: SLF001
 
     flow_shift = float(pssr_cfg["flow_shift"])
@@ -928,15 +933,6 @@ def _execute_native_pssr_window_tile(
     want_base_branch = float(detail_restore) > 0.0 and len(nominal_times) > 1
     base_x0 = None
 
-    # Re-resolve xfm handle AFTER qf_vae_encode so a concurrent unload during VAE encode
-    # transparently reopens xfm_ctx instead of reusing a stale pre-encode xfm_ptr.
-    live_xfm = _qf_vsr.ensure_vsr_handle(xfm_ctx) if xfm_ctx is not None else None
-    if live_xfm is not None:
-        xfm_ptr = getattr(live_xfm, "xfm", xfm_ptr)
-    if xfm_ptr is None:
-        raise RuntimeError("PSSR native DiT step requires a live xfm_ctx")
-    eff_xfm_ctx = live_xfm if live_xfm is not None else xfm_ctx
-
     allow_hoist = not (is_low_vram or is_mid_vram)
     reuse_key = (
         id(lib),
@@ -947,42 +943,12 @@ def _execute_native_pssr_window_tile(
         ctx_dims_tuple,
         sess_bytes,
     )
-    will_reuse_session = (
-        scope is not None
-        and allow_hoist
-        and scope.active_sess_ptr is not None
-        and scope.active_key == reuse_key
-    )
-    if not will_reuse_session:
-        dit_handle = eff_xfm_ctx if eff_xfm_ctx is not None else xfm_ptr
-        vae_handle = vae_ctx if vae_ctx is not None else vae_ptr
-        dit_ws_b = max(
-            0,
-            int(getattr(dit_handle, "capacity_bytes", 0) or 0),
-            int(getattr(dit_handle, "host_weight_bytes", 0) or 0),
-        )
-        dit_vb_b = max(0, int(getattr(dit_handle, "vram_budget_bytes", 0) or 0))
-        min_dit_b = int(lat_state.numel()) * int(lat_state.element_size()) * 2
-        _qf_vsr.ensure_stage_cuda_headroom(
-            lib,
-            peer_ctx=vae_handle,
-            peer_kind="vae",
-            device=step_device,
-            min_bytes=min_dit_b,
-            torch_mod=torch_mod,
-            dit_ctx=dit_handle,
-            dit_ws_bytes=dit_ws_b,
-            vram_budget_mb=max(0, int(vram_budget_mb or 0)),
-            vram_budget_bytes=dit_vb_b,
-            empty_cache_fn=_qf_vsr._cuda_empty_cache_best_effort,  # noqa: SLF001
-        )
     sess_ptr_val, owns_session = _qf_vsr._acquire_or_reuse_vsr_session(  # noqa: SLF001
         lib,
         xfm_ptr=xfm_ptr,
         bp=bp,
         reuse_key=reuse_key,
         allow_hoist=allow_hoist,
-        xfm_ctx=eff_xfm_ctx,
     )
     step_ok = False
     step_exc: BaseException | None = None
@@ -1025,18 +991,15 @@ def _execute_native_pssr_window_tile(
         raise
     finally:
         if owns_session:
-            try:
-                if step_ok:
-                    st_end = int(lib.qf_xfm_session_end(sess_ptr_val))
-                    if st_end != _qf_capi.QF_OK:
-                        raise RuntimeError(_qf_vsr._format_capi_error(lib, "qf_xfm_session_end in PSSR", st_end))  # noqa: SLF001
-                else:
-                    try:
-                        lib.qf_xfm_session_end(sess_ptr_val)
-                    except Exception:  # noqa: BLE001
-                        pass
-            finally:
-                _qf_vsr._release_standalone_vsr_session_guard(eff_xfm_ctx)  # noqa: SLF001
+            if step_ok:
+                st_end = int(lib.qf_xfm_session_end(sess_ptr_val))
+                if st_end != _qf_capi.QF_OK:
+                    raise RuntimeError(_qf_vsr._format_capi_error(lib, "qf_xfm_session_end in PSSR", st_end))  # noqa: SLF001
+            else:
+                try:
+                    lib.qf_xfm_session_end(sess_ptr_val)
+                except Exception:  # noqa: BLE001
+                    pass
         if not step_ok:
             try:
                 if _qfe.is_oom_exception(step_exc):
@@ -1084,7 +1047,6 @@ def _execute_native_pssr_window_tile(
         step_device=step_device,
         torch_mod=torch_mod,
         is_low_vram=is_low_vram,
-        vae_ctx=vae_ctx,
     )
     draft_fhwc = out_bthwc[0, :f_win]
 
@@ -1115,7 +1077,6 @@ def _execute_native_pssr_window_tile(
             step_device=step_device,
             torch_mod=torch_mod,
             is_low_vram=is_low_vram,
-            vae_ctx=vae_ctx,
         )
         if is_low_vram:
             _release_vae_vram_best_effort(lib, vae_ptr)
@@ -1244,10 +1205,8 @@ def _execute_native_pssr_pipeline(
     torch_mod: Any,
 ) -> Any:
     """Execute full native PSSR upscaling across temporal windows & planned spatial tiles."""
-    xfm_wrapper = pssr_pipe.get("_xfm_ctx")
-    vae_wrapper = pssr_pipe.get("_vae_ctx")
-    xfm_ctx = _qf_vsr.ensure_vsr_handle(xfm_wrapper)
-    vae_ctx = _qf_vsr.ensure_vsr_handle(vae_wrapper)
+    xfm_ctx = pssr_pipe.get("_xfm_ctx")
+    vae_ctx = pssr_pipe.get("_vae_ctx")
     xfm_ptr = getattr(xfm_ctx, "xfm", xfm_ctx)
     vae_ptr = getattr(vae_ctx, "vae", vae_ctx)
     if xfm_ptr is None or vae_ptr is None:
@@ -1321,9 +1280,6 @@ def _execute_native_pssr_pipeline(
                     torch_mod=torch_mod,
                     tile_index=int(_rect["tile_index"]),
                     mid_vram_mode=mid_vram_mode,
-                    xfm_ctx=xfm_wrapper if xfm_wrapper is not None else xfm_ctx,
-                    vae_ctx=vae_wrapper if vae_wrapper is not None else vae_ctx,
-                    vram_budget_mb=budget_mb,
                 )
 
             win_pred = _qf_vsr.run_tiled_upscale(
@@ -1377,12 +1333,10 @@ def _execute_native_pssr_pipeline(
                     .contiguous()
                 )
                 blended_ov_bcthw = torch_mod.zeros_like(prev_ov_bcthw)
-                live_post_xfm = _qf_vsr.ensure_vsr_handle(xfm_wrapper) if xfm_wrapper is not None else xfm_ctx
-                post_xfm_ptr = getattr(live_post_xfm, "xfm", xfm_ptr)
                 _run_pssr_postprocess_op(
                     lib,
                     op_mode=_qf_capi.QF_VSR_POST_OP_TEMPORAL_BLEND_AFFINE,
-                    xfm_ptr=post_xfm_ptr,
+                    xfm_ptr=xfm_ptr,
                     src_a=prev_ov_bcthw,
                     src_b=cur_ov_bcthw,
                     dst=blended_ov_bcthw,
@@ -1603,10 +1557,7 @@ class QuantFuncPSSRLoader:
         if isinstance(vae_parallel_payload, dict) and vae_parallel_payload.get("devices"):
             vae_dev = int(vae_parallel_payload["devices"][0])
 
-        try:
-            resolved_lib = _resolve_pssr_lib(_lib, device_id=int(primary_dev))
-        except TypeError:
-            resolved_lib = _resolve_pssr_lib(_lib)
+        resolved_lib = _resolve_pssr_lib(_lib)
         if _runner is None and resolved_lib is None:
             raise RuntimeError(
                 "QuantFunc PC Engine (>= 0.0.28) with ABI v17 PSSR exports is required to load PSSR; "
@@ -1657,10 +1608,25 @@ class QuantFuncPSSRLoader:
             "_runner": _runner,
         }
         if _runner is None and resolved_lib is not None:
-            try:
-                base_sz = int(os.path.getsize(base_path)) if base_path else 0
-            except OSError:
-                base_sz = 0
+            holder = bundle.get("_api_key_holder")
+            explicit_key = (
+                holder.get()
+                if isinstance(holder, _qf_vsr.SecretTokenHolder) and holder.is_present
+                else None
+            )
+            _qfe._sync_native_auth_config(  # noqa: SLF001
+                resolved_lib,
+                api_key_override=explicit_key,
+                device_id=int(primary_dev),
+            )
+            auth_cfg = _qf_vsr.build_create_config_with_auth(bundle)
+            xfm_ctx = _qfe.QFEngineHandle.create(
+                resolved_lib,
+                weights_path=base_path,
+                device_id=int(primary_dev),
+                config_json=auth_cfg,
+            )
+            xfm_ctx.device_id = int(primary_dev)
             vae_cfg: dict[str, Any] = {
                 "vae_arch": str(pssr_cfg["vae_arch"]),
                 "offload_mode": offload_mode,
@@ -1671,76 +1637,19 @@ class QuantFuncPSSRLoader:
             if vae_parallel_payload is not None:
                 vae_cfg["parallel"] = vae_parallel_payload
             vae_cfg = _qf_vsr.validate_vae_create_config(vae_cfg)
-
-            create_cfg_snapshot = dict(bundle.get("create_config") or {})
-            api_key_holder = bundle.get("_api_key_holder")
-
-            def _make_pssr_xfm() -> Any:
-                explicit_key = (
-                    api_key_holder.get()
-                    if isinstance(api_key_holder, _qf_vsr.SecretTokenHolder) and api_key_holder.is_present
-                    else None
-                )
-                _qfe._sync_native_auth_config(  # noqa: SLF001
-                    resolved_lib,
-                    api_key_override=explicit_key,
-                    device_id=int(primary_dev),
-                )
-                auth_cfg = dict(_qfe.validate_create_config(create_cfg_snapshot) or {})
-                if explicit_key:
-                    auth_cfg["api_key"] = explicit_key
-                yield_fn = getattr(_qfe, "surgical_yield_native_vram", None)
-                if callable(yield_fn):
-                    yield_fn(max(base_sz + (1 << 30), 2 << 30), int(primary_dev), target_patchers=None, keep_patchers=())
-                ctx = _qfe.QFEngineHandle.create(
-                    resolved_lib,
-                    weights_path=base_path,
-                    device_id=int(primary_dev),
-                    config_json=auth_cfg,
-                    capacity_bytes=base_sz,
-                )
-                ctx.device_id = int(primary_dev)
-                ctx.host_weight_bytes = base_sz
-                ctx.vram_budget_bytes = max(0, int(vram_budget_mb)) << 20
-                return ctx
-
-            def _make_pssr_vae() -> Any:
-                explicit_key = (
-                    api_key_holder.get()
-                    if isinstance(api_key_holder, _qf_vsr.SecretTokenHolder) and api_key_holder.is_present
-                    else None
-                )
-                return _qf_vsr._create_vsr_vae_handle(
+            try:
+                vae_ctx = _qf_vsr._create_vsr_vae_handle(
                     resolved_lib,
                     vae_path=vae_path,
                     device_id=int(vae_dev),
                     vae_cfg=vae_cfg,
                     api_key_override=explicit_key,
                 )
-
-            xfm_real = _make_pssr_xfm()
-            try:
-                vae_real = _make_pssr_vae()
             except BaseException:
-                _qf_vsr._cleanup_xfm_handle_on_error(resolved_lib, xfm_real)
+                _qf_vsr._cleanup_xfm_handle_on_error(resolved_lib, xfm_ctx)
                 raise
-            bundle["_xfm_ctx"] = _qf_vsr.QFLazyVsrXfmHandle(
-                xfm_real,
-                factory=_make_pssr_xfm,
-                lib=resolved_lib,
-                device_id=int(primary_dev),
-                host_weight_bytes=base_sz,
-                vram_budget_bytes=max(0, int(vram_budget_mb)) << 20,
-                arch=_FAMILY,
-            )
-            bundle["_vae_ctx"] = _qf_vsr.QFLazyVsrVaeHandle(
-                vae_real,
-                factory=_make_pssr_vae,
-                lib=resolved_lib,
-                device_id=int(vae_dev),
-                vram_budget_bytes=max(0, int(vram_budget_mb)) << 20,
-                arch=str(pssr_cfg["vae_arch"]),
-            )
+            bundle["_xfm_ctx"] = xfm_ctx
+            bundle["_vae_ctx"] = vae_ctx
         return (bundle,)
 
 
@@ -1947,21 +1856,13 @@ class QuantFuncPSSRUpscale:
         )
         effective_runner = _runner if _runner is not None else pssr_pipe.get("_runner")
         effective_lib = _lib if _lib is not None else pssr_pipe.get("_lib")
-        def _resolve_lib_for_dev(dev: Any) -> Any:
-            if dev is not None:
-                try:
-                    return _resolve_pssr_lib(None, device_id=dev)
-                except TypeError:
-                    return _resolve_pssr_lib(None)
-            return _resolve_pssr_lib(None)
-
         active_primary_dev, active_parallel = _qf_vsr.reconcile_execution_parallel_config(
             pssr_pipe,
             parallel_config,
             loader_hint="QuantFuncPSSRLoader",
             lib=effective_lib,
             runner=effective_runner,
-            lib_resolver=lambda: _resolve_lib_for_dev(pssr_pipe.get("primary_device")),
+            lib_resolver=lambda: _resolve_pssr_lib(None),
             forbidden_strategies=tuple(_PSSR_FORBIDDEN_PARALLEL_STRATEGIES),
             forbidden_strategy_message=(
                 "PSSR does not support non-'auto' parallel strategy; use 'auto'."
@@ -2013,7 +1914,7 @@ class QuantFuncPSSRUpscale:
                 )
         else:
             if effective_lib is None:
-                effective_lib = _resolve_lib_for_dev(active_primary_dev)
+                effective_lib = _resolve_pssr_lib(None)
             if effective_lib is None:
                 raise RuntimeError(
                     "QuantFunc Engine (>= 0.0.28) with loaded PSSR handles is required for native PSSR inference."

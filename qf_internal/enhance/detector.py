@@ -159,11 +159,13 @@ def _offload_face_detector_cuda_cache(_ctx=None):
 
 def _release_face_detector_caches(_ctx=None):
     with _DETECTOR_CACHE_LOCK:
+        n = len(_DETECTOR_CACHE)
         _DETECTOR_CACHE.clear()
     with _ANCHOR_CACHE_LOCK:
+        n += len(_SCRFD_ANCHOR_CACHE) + len(_YUNET_ANCHOR_CACHE)
         _SCRFD_ANCHOR_CACHE.clear()
         _YUNET_ANCHOR_CACHE.clear()
-    return 0
+    return n
 
 
 try:

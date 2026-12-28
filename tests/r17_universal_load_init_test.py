@@ -1234,7 +1234,7 @@ class TestP1HeaderCache(unittest.TestCase):
             sym = Path(td) / "alias_link.safetensors"
             os.symlink(p, sym)
             k_base = qfup._upscaler_cache_key(fake_lib, str(p), 2, b"{}")
-            self.assertEqual(len(k_base), 8)
+            self.assertEqual(len(k_base), 6)
             self.assertEqual(k_base[4], 2)
             self.assertEqual(qfup._upscaler_cache_key(fake_lib, str(sym), 2, b"{}"), k_base)
 
@@ -1919,14 +1919,12 @@ class TestP1VramHeadroomGate(unittest.TestCase):
         self.qfe = self.b.qfe
 
     def test_headroom_gate_session_partially_load_budget_and_multigpu(self):
-        """C-18: exact continuous-proportional matrix across _open_native_session & QFModelPatcher.partially_load (zero 9G cliff)."""
+        """C-18: exact matrix across _open_native_session & QFModelPatcher.partially_load with budget/tight/multigpu/evicted."""
         gib = 1 << 30
-        mib = 1 << 20
         dev0 = self.qfmp.torch.device("cuda", 0)
         dev1 = self.qfmp.torch.device("cuda", 1)
 
-        def _check(free_map, total_map, needed, *, evicted=False, budget=0, resident=0, alloc=0, reserved=None, devs=0):
-            eff_res = alloc if reserved is None else reserved
+        def _check(free_map, total_map, needed, *, evicted=False, budget=0, resident=0, alloc=0, devs=0):
             with (
                 mock.patch.object(self.qfmp.torch.cuda, "is_available", return_value=True),
                 mock.patch.object(
@@ -1935,7 +1933,6 @@ class TestP1VramHeadroomGate(unittest.TestCase):
                     side_effect=lambda _t, d: (free_map[d.index if hasattr(d, "index") and d.index is not None else d], total_map[d.index if hasattr(d, "index") and d.index is not None else d]),
                 ),
                 mock.patch.object(self.qfmp.torch.cuda, "memory_allocated", return_value=alloc),
-                mock.patch.object(self.qfmp.torch.cuda, "memory_reserved", return_value=eff_res),
             ):
                 return self.qfmp._has_ample_vram_headroom_to_skip_soft_empty(
                     devs, needed, evicted_since_last=evicted, vram_budget_bytes=budget, resident_bytes=resident
@@ -1943,20 +1940,14 @@ class TestP1VramHeadroomGate(unittest.TestCase):
 
         # Ample 24G -> skip
         self.assertTrue(_check({0: 10 * gib}, {0: 24 * gib}, 4 * gib))
-        # Exact continuous boundary on 24G: extra = max(1G, 24G//12=2G) = 2G -> required = max(4G + 2G, 2G) = 6G
-        self.assertTrue(_check({0: 6 * gib}, {0: 24 * gib}, 4 * gib))
-        self.assertFalse(_check({0: 6 * gib - 1}, {0: 24 * gib}, 4 * gib))
-        # Excess Torch cache (>= 256 MiB) forces soft_empty_cache even on ample 24G!
-        self.assertFalse(_check({0: 10 * gib}, {0: 24 * gib}, 4 * gib, alloc=100 * mib, reserved=356 * mib))
-        self.assertTrue(_check({0: 10 * gib}, {0: 24 * gib}, 4 * gib, alloc=100 * mib, reserved=355 * mib))
-        # Zero 9G cliff: 8G/9G/9G+1 continuous when headroom ample & excess_cache < 256 MiB
-        self.assertTrue(_check({0: 7 * gib}, {0: 8 * gib}, 1 * gib))
-        self.assertTrue(_check({0: 5 * gib}, {0: 6 * gib}, 1 * gib))
-        self.assertTrue(_check({0: 3 * gib}, {0: 9 * gib - 1}, 1 * gib))
-        self.assertTrue(_check({0: 3 * gib}, {0: 9 * gib}, 1 * gib))
-        self.assertTrue(_check({0: 3 * gib}, {0: 9 * gib + 1}, 1 * gib))
-        # 24G with tight 8G budget and high resident -> eff_free < required -> trigger
-        self.assertFalse(_check({0: 20 * gib}, {0: 24 * gib}, 2 * gib, budget=8 * gib, resident=6 * gib))
+        # Exact boundary: required = max(4G + 1G, 2G) = 5G
+        self.assertTrue(_check({0: 5 * gib}, {0: 24 * gib}, 4 * gib))
+        self.assertFalse(_check({0: 5 * gib - 1}, {0: 24 * gib}, 4 * gib))
+        # 24G with tight 8G budget -> NEVER skip
+        self.assertFalse(_check({0: 20 * gib}, {0: 24 * gib}, 2 * gib, budget=8 * gib))
+        # Physical 8G and 6G tight cards -> NEVER skip
+        self.assertFalse(_check({0: 7 * gib}, {0: 8 * gib}, 1 * gib))
+        self.assertFalse(_check({0: 5 * gib}, {0: 6 * gib}, 1 * gib))
         # 16G budget with high resident -> eff_free < required -> trigger
         self.assertFalse(_check({0: 12 * gib}, {0: 24 * gib}, 2 * gib, budget=16 * gib, resident=14 * gib))
         # Missing / zero estimate / evicted / invalid budget / mem_get_info failure -> NEVER skip
@@ -1969,7 +1960,7 @@ class TestP1VramHeadroomGate(unittest.TestCase):
         ):
             self.assertFalse(self.qfmp._has_ample_vram_headroom_to_skip_soft_empty(0, 2 * gib))
 
-        # _open_native_session skips on ample 24G, triggers when 8G budget lacks headroom for 4G stage need
+        # _open_native_session skips on ample 24G, triggers on 8G budget
         order = []
 
         class _BeginLib:
@@ -2027,16 +2018,13 @@ class TestP1VramHeadroomGate(unittest.TestCase):
         with (
             mock.patch.object(self.qfmp.torch.cuda, "is_available", return_value=True),
             mock.patch.object(self.qfe, "_cuda_mem_get_info", return_value=(12 * gib, 24 * gib)),
-            mock.patch.object(self.qfmp.torch.cuda, "memory_allocated", return_value=0),
-            mock.patch.object(self.qfmp.torch.cuda, "memory_reserved", return_value=0),
             mock.patch.object(self.qfe, "reclaim_comfy_vram_for_stage", lambda *_a, **_k: 0),
             mock.patch.object(self.qfmp, "_maybe_soft_empty_torch_cache", side_effect=lambda *_a: soft_calls.__setitem__(0, soft_calls[0] + 1)),
             mock.patch.object(self.qfmp, "_resolve_producer_stream_ptr", return_value=0),
         ):
             m_ok._open_native_session("H3", (1, 16, 8), 0, 512, 512, {}, skip_end_if_open=True)
             self.assertEqual(soft_calls[0], 0)
-            # Tight 4.5G budget < required_free (4G + 1G = 5G) -> triggers soft_empty_cache
-            m_ok._qf.vram_budget_bytes = int(4.5 * gib)
+            m_ok._qf.vram_budget_bytes = 8 * gib
             m_ok._open_native_session("H3", (1, 16, 8), 0, 512, 512, {}, skip_end_if_open=True)
             self.assertEqual(soft_calls[0], 1)
 
@@ -2071,8 +2059,6 @@ class TestP1VramHeadroomGate(unittest.TestCase):
                 "_cuda_mem_get_info",
                 side_effect=lambda _t, d: (20 * gib, 24 * gib) if d.index == 0 else (gpu1_free[0], 24 * gib),
             ),
-            mock.patch.object(self.qfmp.torch.cuda, "memory_allocated", return_value=0),
-            mock.patch.object(self.qfmp.torch.cuda, "memory_reserved", return_value=0),
             mock.patch.object(self.qfe, "cuda_total_vram_bytes", return_value=24 * gib),
             mock.patch.object(self.qfe, "stage_vram_safety_margin_bytes", return_value=gib),
             mock.patch.object(self.qfe, "compute_stage_vram_target_bytes", return_value=4 * gib),
@@ -2222,10 +2208,9 @@ class TestMutations(unittest.TestCase):
                         case.test_auth_dedup_none_aba_region_refine_and_weakref()
 
     def test_mut_vram_gate_budget_tight_and_model_ownership(self):
-        """M-C6: dropping excess-cache guard, proportional headroom, needed<=0 fail-safe, or reading self._qf_evicted turns C-18 RED."""
+        """M-C6: dropping 9 GiB cap, needed<=0 fail-safe, or reading self._qf_evicted turns C-18 RED."""
         for label, fn in (
-            ("drop_excess_cache_guard", lambda s: s.replace("if excess_cache >= _TORCH_CACHE_SOFT_EMPTY_MIN_BYTES:", "if False:", 1)),
-            ("drop_proportional_headroom", lambda s: s.replace("eff_total // _SOFT_EMPTY_SKIP_HEADROOM_DIVISOR", "0", 1)),
+            ("drop_9g_budget_cap", lambda s: s.replace("if 0 < budget <= _SOFT_EMPTY_TIGHT_GPU_TOTAL_BYTES:", "if False:", 1).replace("if eff_total <= _SOFT_EMPTY_TIGHT_GPU_TOTAL_BYTES:", "if False:", 1)),
             ("drop_needed_zero_failsafe", lambda s: s.replace("if needed <= 0:\n        return False", "if needed < 0:\n        return False", 1)),
             ("wrong_self_evicted_owner", lambda s: s.replace('getattr(_mdl, "_qf_evicted_since_last_session", False)', 'getattr(self, "_qf_evicted_since_last_session", False)', 1)),
         ):
@@ -2332,51 +2317,43 @@ class TestMutations(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 case.test_entries_nested_metadata_deepcopy_and_upscaler_cache_key()
 
-        pool_path = PLUGIN / "qf_internal" / "vsr" / "_upscaler_pool.py"
-        pool_src_base = pool_path.read_text(encoding="utf-8")
         for label, anchor, replacement in (
             (
                 "drop_normcase",
-                "canon_path = _qfh._canon_cache_path(raw_path)  # noqa: SLF001",
+                "canon_path = _qfh._canon_cache_path(raw_path)",
                 "canon_path = os.path.realpath(raw_path)",
             ),
             (
                 "drop_st_dev",
-                "return (upscaler_lib_identity(lib), canon_path, sig[:2], sig[2:])",
-                "return (upscaler_lib_identity(lib), canon_path, (0, sig[1]), sig[2:])",
+                "return (_upscaler_lib_identity(lib), canon_path, sig[:2], sig[2:], int(dev_id), bytes(cfg_bytes))",
+                "return (_upscaler_lib_identity(lib), canon_path, (0, sig[1]), sig[2:], int(dev_id), bytes(cfg_bytes))",
             ),
             (
                 "drop_st_ino",
-                "return (upscaler_lib_identity(lib), canon_path, sig[:2], sig[2:])",
-                "return (upscaler_lib_identity(lib), canon_path, (sig[0], 0), sig[2:])",
+                "return (_upscaler_lib_identity(lib), canon_path, sig[:2], sig[2:], int(dev_id), bytes(cfg_bytes))",
+                "return (_upscaler_lib_identity(lib), canon_path, (sig[0], 0), sig[2:], int(dev_id), bytes(cfg_bytes))",
             ),
         ):
             with self.subTest(mutation=label):
                 base_bundle = _load_core_bundle()
                 base_bundle.qfh.clear_safetensors_header_cache()
-                if anchor not in pool_src_base:
-                    raise RuntimeError(f"missing anchor in _upscaler_pool.py: {anchor}")
-                mut_pool_src = pool_src_base.replace(anchor, replacement, 1)
+
+                def _mut_up(s, _a=anchor, _r=replacement):
+                    if _a not in s:
+                        raise RuntimeError(f"missing anchor: {_a}")
+                    return s.replace(_a, _r, 1)
+
                 mut_up = _load_plugin_module(
                     "qf_h3_latent_upscaler.py",
                     "qf_h3_latent_upscaler",
                     extra_mods=base_bundle.extra,
+                    mutator=_mut_up,
                 )
-                pool_mod = mut_up._up_pool
-                mut_pool_ns = dict(pool_mod.__dict__)
-                with mock.patch.dict(sys.modules, base_bundle.extra), mock.patch("atexit.register", lambda *_a, **_kw: None):
-                    exec(compile(mut_pool_src, str(pool_path), "exec"), mut_pool_ns)
-                mut_pool_ns["_qfh"] = base_bundle.qfh
-                mut_pool_ns["_qfe"] = base_bundle.qfe
-                mut_pool_stub = types.SimpleNamespace(**mut_pool_ns)
                 case = TestP1HeaderCache("test_entries_nested_metadata_deepcopy_and_upscaler_cache_key")
                 case.b = base_bundle
                 case.qfh = base_bundle.qfh
                 case.qfmp = base_bundle.qfmp
-                with (
-                    mock.patch.object(mut_up, "_up_pool", mut_pool_stub),
-                    mock.patch.object(sys.modules[__name__], "_load_plugin_module", return_value=mut_up),
-                ):
+                with mock.patch.object(sys.modules[__name__], "_load_plugin_module", return_value=mut_up):
                     with self.assertRaises(AssertionError):
                         case.test_entries_nested_metadata_deepcopy_and_upscaler_cache_key()
 
