@@ -236,28 +236,37 @@ class TestImageCASCore(unittest.TestCase):
     def test_chunked_finiteness_validation_bounds_batch_size(self):
         img7 = torch.rand(7, 8, 8, 3, dtype=torch.float16)
         orig_isfinite = torch.isfinite
+        orig_aminmax = torch.aminmax
         for s in (0.25, 0.0):
             seen_b = []
 
             def spy_isfinite(t, *args, **kwargs):
-                seen_b.append(int(t.shape[0]))
+                if t.ndim >= 4:
+                    seen_b.append(int(t.shape[0]))
                 return orig_isfinite(t, *args, **kwargs)
 
+            def spy_aminmax(t, *args, **kwargs):
+                seen_b.append(int(t.shape[0]))
+                return orig_aminmax(t, *args, **kwargs)
+
             with self.subTest(strength=s):
-                with mock.patch.object(torch, "isfinite", new=spy_isfinite):
+                with (
+                    mock.patch.object(torch, "isfinite", new=spy_isfinite),
+                    mock.patch.object(torch, "aminmax", new=spy_aminmax),
+                ):
                     out = cas_mod.apply_image_cas(img7, strength=s, chunk_frames=2)
                 self.assertEqual(tuple(out.shape), (7, 8, 8, 3))
-                self.assertTrue(seen_b, "torch.isfinite was never called")
-                self.assertLessEqual(max(seen_b), 2, f"isfinite saw batch > chunk_frames: {seen_b}")
-                self.assertEqual(sum(seen_b), 7, f"isfinite did not check all frames: {seen_b}")
+                self.assertTrue(seen_b, "finiteness scan was never called")
+                self.assertLessEqual(max(seen_b), 2, f"finiteness scan saw batch > chunk_frames: {seen_b}")
+                self.assertEqual(sum(seen_b), 7, f"finiteness scan did not check all frames: {seen_b}")
 
         seen_direct = []
 
-        def spy_isfinite_direct(t, *args, **kwargs):
+        def spy_aminmax_direct(t, *args, **kwargs):
             seen_direct.append(int(t.shape[0]))
-            return orig_isfinite(t, *args, **kwargs)
+            return orig_aminmax(t, *args, **kwargs)
 
-        with mock.patch.object(torch, "isfinite", new=spy_isfinite_direct):
+        with mock.patch.object(torch, "aminmax", new=spy_aminmax_direct):
             cas_mod.validate_cas_images(img7, chunk_frames=3)
         self.assertEqual(seen_direct, [3, 3, 1])
 
@@ -797,14 +806,16 @@ class TestImageCASGpuOffloadAndOOM(unittest.TestCase):
         orig_item = torch.Tensor.item
 
         # 1. CPU input with chunk_frames=None & strength=0.0: 0 calls to get_free_memory even when Comfy compute device is CUDA
+        #    and uses single-pass torch.aminmax (0 full-tensor bool mask allocation, ~22x faster on 4.5 GB video).
         fake_cuda = types.SimpleNamespace(type="cuda")
-        seen_cpu = []
+        seen_cpu_aminmax = []
         cpu_free_queries = []
         cpu_items = []
+        orig_aminmax = torch.aminmax
 
-        def spy_isfinite(t, *args, **kwargs):
-            seen_cpu.append(int(t.shape[0]))
-            return orig_isfinite(t, *args, **kwargs)
+        def spy_aminmax(t, *args, **kwargs):
+            seen_cpu_aminmax.append(int(t.shape[0]))
+            return orig_aminmax(t, *args, **kwargs)
 
         def spy_item_cpu(self_t):
             cpu_items.append(1)
@@ -813,7 +824,7 @@ class TestImageCASGpuOffloadAndOOM(unittest.TestCase):
         with (
             mock.patch.object(mm, "get_torch_device", return_value=fake_cuda),
             mock.patch.object(mm, "get_free_memory", side_effect=lambda d: (cpu_free_queries.append(d), 1 << 30)[1]),
-            mock.patch.object(torch, "isfinite", new=spy_isfinite),
+            mock.patch.object(torch, "aminmax", new=spy_aminmax),
             mock.patch.object(torch.Tensor, "item", spy_item_cpu),
         ):
             cas_mod.validate_cas_images(img5, chunk_frames=None)
@@ -821,7 +832,14 @@ class TestImageCASGpuOffloadAndOOM(unittest.TestCase):
         self.assertEqual(cpu_free_queries, [], "CPU validate_cas_images must not query GPU free memory")
         self.assertEqual(cpu_items, [], "CPU validate_cas_images must not take CUDA .item() deferred sync path")
         self.assertIs(out0, img5)
-        self.assertEqual(seen_cpu, [2, 2, 1, 2, 2, 1])
+        self.assertEqual(seen_cpu_aminmax, [5, 5])
+        # Verify NaN/+Inf/-Inf detection on CPU aminmax path across fp32/fp16/bf16
+        for dt in (torch.float32, torch.float16, torch.bfloat16):
+            for bad_val in (float("nan"), float("inf"), float("-inf")):
+                bad_cpu = torch.zeros((2, 4, 4, 3), dtype=dt)
+                bad_cpu[1, 2, 3, 1] = bad_val
+                with self.assertRaisesRegex(ValueError, "NaN or Inf"):
+                    cas_mod.validate_cas_images(bad_cpu, chunk_frames=None)
 
         # 2. CUDA input with chunk_frames=None & strength=0.0: adaptive chunking + strictly 1 .item() sync + NaN guard
         per_frame_w2 = 8 * 8 * (2 * 4 + 3 * img5.element_size() * 2)
@@ -887,8 +905,14 @@ class TestImageCASGpuOffloadAndOOM(unittest.TestCase):
         self.assertEqual(cap_cuda_480p, 124)
 
         with mock.patch.object(mm, "get_free_memory", return_value=12 * (1 << 30)):
-            self.assertEqual(cas_mod._plan_cas_chunk_frames(cpu_768p, fake_cuda), 2)
-            self.assertEqual(cas_mod._plan_cas_chunk_frames(cpu_1080p, fake_cuda), 1)
+            self.assertEqual(
+                cas_mod._plan_cas_chunk_frames(cpu_768p, fake_cuda),
+                max(1, cas_mod._CAS_CPU_STAGE_MAX_BYTES // (768 * 1280 * 3 * 4)),
+            )
+            self.assertEqual(
+                cas_mod._plan_cas_chunk_frames(cpu_1080p, fake_cuda),
+                max(1, cas_mod._CAS_CPU_STAGE_MAX_BYTES // (1080 * 1920 * 3 * 4)),
+            )
             self.assertEqual(cas_mod._plan_cas_chunk_frames(cpu_4k, fake_cuda), 1)
 
         # Positive 2: in_place=True on planar non-contiguous CPU video with simulated GPU compute
@@ -1434,8 +1458,8 @@ class TestImageCASMutations(unittest.TestCase):
             ),
             (
                 "unchunked_isfinite",
-                '        else:\n            for start in range(0, b, eff_chunk):\n                end = min(b, start + eff_chunk)\n                if not bool(torch.isfinite(images[start:end]).all()):\n                    raise ValueError("qf_image_cas: images tensor contains NaN or Inf values")',
-                '        else:\n            if not bool(torch.isfinite(images).all()):\n                raise ValueError("qf_image_cas: images tensor contains NaN or Inf values")',
+                '                for start in range(0, b, cpu_chunk):\n                    end = min(b, start + cpu_chunk)\n                    lo, hi = aminmax_fn(images[start:end])\n                    if not (bool(torch.isfinite(lo)) and bool(torch.isfinite(hi))):\n                        raise ValueError("qf_image_cas: images tensor contains NaN or Inf values")',
+                '                lo, hi = aminmax_fn(images)\n                if not (bool(torch.isfinite(lo)) and bool(torch.isfinite(hi))):\n                    raise ValueError("qf_image_cas: images tensor contains NaN or Inf values")',
                 TestImageCASCore,
                 "test_chunked_finiteness_validation_bounds_batch_size",
                 AssertionError,

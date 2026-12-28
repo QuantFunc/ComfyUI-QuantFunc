@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+import contextlib
 import inspect
 import math
 import os
@@ -17,67 +18,154 @@ from . import probe_config as _pc
 from . import holder as _hl
 from ..runtime_policy import _engine_facade as _qfe
 from ..introspection import safetensors_header as _qfh
+from ..introspection import telemetry as _qf_tel
 from .. import _facade as _qf_fac_c
 _qf_capi = _qf_fac_c.import_root_module('qf_capi', __name__)
 
-def _read_single_st_tensor(
+_AUX_COALESCE_MAX_GAP_BYTES = 4 * 1024 * 1024
+_AUX_COALESCE_MAX_SPAN_BYTES = 64 * 1024 * 1024
+_SPAN_ALIGN_BYTES = 16
+_SPAN_ALIGN_MASK = ~(_SPAN_ALIGN_BYTES - 1)
+_AUX_ZERO_COPY_MIN_UTIL = 0.90
+_VISION_H2D_CHUNK_BYTES = 64 * 1024 * 1024
+_VISION_H2D_RING_SLOTS = 2
+_BG_VISION_PREFETCH_ENV = "QF_CLIP_BG_VISION_PREFETCH"
+_KEEP_VISION_RESIDENT_ENV = "QF_KEEP_VISION_RESIDENT"
+_BG_VISION_JOIN_TIMEOUT_SEC = 5.0
+_BG_VISION_RAM_SAFETY_MULT = 4
+_EMBED_COALESCE_MAX_GAP_BYTES = 64 * 1024
+_EMBED_COALESCE_MAX_SPAN_BYTES = 4 * 1024 * 1024
+
+
+def _coalesce_st_spans(
+    items: list[tuple[str, int, int]],
+    *,
+    max_gap: int = _AUX_COALESCE_MAX_GAP_BYTES,
+    max_span: int = _AUX_COALESCE_MAX_SPAN_BYTES,
+) -> list[tuple[int, int, list[tuple[str, int, int]]]]:
+    """Sort tensor byte ranges by offset, down-align span starts to 16 B, and coalesce nearby spans."""
+    if not items:
+        return []
+    ordered = sorted(items, key=lambda rec: (rec[1], rec[2], rec[0]))
+    spans: list[tuple[int, int, list[tuple[str, int, int]]]] = []
+    cur_lo, cur_hi = ordered[0][1], ordered[0][2]
+    aligned_lo = cur_lo & _SPAN_ALIGN_MASK
+    cur_group: list[tuple[str, int, int]] = [ordered[0]]
+    for rec in ordered[1:]:
+        _key, lo, hi = rec
+        new_hi = hi if hi > cur_hi else cur_hi
+        if (lo - cur_hi) <= max_gap and (new_hi - aligned_lo) <= max_span:
+            cur_hi = new_hi
+            cur_group.append(rec)
+        else:
+            spans.append((aligned_lo, cur_hi, cur_group))
+            cur_lo, cur_hi = lo, hi
+            aligned_lo = cur_lo & _SPAN_ALIGN_MASK
+            cur_group = [rec]
+    spans.append((aligned_lo, cur_hi, cur_group))
+    return spans
+
+
+def _merged_interval_bytes(group: list[tuple[str, int, int]]) -> int:
+    """Return total unique covered bytes across [lo, hi) intervals in group."""
+    total = 0
+    prev_hi = -1
+    for _key, lo, hi in sorted(group, key=lambda rec: (rec[1], rec[2])):
+        if hi <= lo:
+            continue
+        start = lo if lo > prev_hi else prev_hi
+        if hi > start:
+            total += hi - start
+            prev_hi = hi
+    return total
+
+
+def _read_exact_into(fh: Any, buf: bytearray, key_hint: str) -> None:
+    """Read exactly len(buf) bytes from fh at current offset into owned bytearray."""
+    total = len(buf)
+    if total == 0:
+        return
+    if hasattr(fh, "readinto"):
+        pos = 0
+        mv = memoryview(buf)
+        try:
+            while pos < total:
+                got = fh.readinto(mv[pos:])
+                if got is None or int(got) <= 0:
+                    raise RuntimeError(f"QuantFuncFastCLIP: truncated auxiliary tensor {key_hint!r}")
+                pos += int(got)
+        finally:
+            mv.release()
+        return
+    raw = fh.read(total)
+    if raw is None or len(raw) != total:
+        raise RuntimeError(f"QuantFuncFastCLIP: truncated auxiliary tensor {key_hint!r}")
+    buf[:] = raw
+
+
+def _read_coalesced_st_spans(
     fh: Any,
     data_start: int,
+    spans: list[tuple[int, int, list[tuple[str, int, int]]]],
+    file_size: int,
+) -> dict[str, tuple[bytearray, int, int]]:
+    """Read each coalesced span into its OWN independent bytearray (zero cross-span aliasing)."""
+    out: dict[str, tuple[bytearray, int, int]] = {}
+    for span_lo, span_hi, group in spans:
+        first_key = group[0][0]
+        if span_lo < 0 or span_hi < span_lo or int(data_start) + span_hi > int(file_size):
+            raise RuntimeError(f"QuantFuncFastCLIP: truncated auxiliary tensor {first_key!r}")
+        span_len = span_hi - span_lo
+        # Each span MUST own its own buffer so zero-copy torch.frombuffer views are never overwritten.
+        span_buf = bytearray(span_len)
+        if span_len > 0:
+            fh.seek(int(data_start) + span_lo)
+            _read_exact_into(fh, span_buf, first_key)
+        for key, lo, hi in group:
+            out[key] = (span_buf, lo - span_lo, hi - lo)
+    return out
+
+
+def _tensor_from_owned_span(
+    span_entry: tuple[bytearray, int, int],
     info: Mapping[str, Any],
     key: str,
     torch_mod: Any,
     *,
-    mm: Any = None,
-    file_size: int | None = None,
+    allow_shared_span_view: bool = False,
 ) -> Any:
-    lo, hi = info["data_offsets"]
-    nbytes = int(hi) - int(lo)
-    if nbytes < 0:
-        raise RuntimeError(f"QuantFuncFastCLIP: truncated auxiliary tensor {key!r}")
-    start = int(data_start) + int(lo)
-    end = start + nbytes
-    if file_size is not None and (int(lo) < 0 or end > int(file_size)):
-        raise RuntimeError(f"QuantFuncFastCLIP: truncated auxiliary tensor {key!r}")
+    """Create a tensor view directly over an owned span buffer with dtype alignment validation."""
+    span_buf, rel_off, nbytes = span_entry
     dt = _pc._safetensors_dtype_to_torch(info["dtype"], torch_mod)
     shape = tuple(info["shape"])
+    if rel_off < 0 or nbytes < 0 or (rel_off + nbytes) > len(span_buf):
+        raise RuntimeError(
+            f"QuantFuncFastCLIP: truncated auxiliary tensor {key!r} "
+            f"(offset={rel_off}, nbytes={nbytes}, span={len(span_buf)})"
+        )
     if nbytes == 0:
         return torch_mod.empty(shape, dtype=dt)
-    if hasattr(torch_mod, "uint8") and hasattr(torch_mod, "empty"):
-        raw_u8 = torch_mod.empty((nbytes,), dtype=torch_mod.uint8)
-        if hasattr(raw_u8, "numpy"):
-            if mm is not None:
-                mm_mv = memoryview(mm)
-                src_mv = None
-                dst_mv = None
-                try:
-                    src_mv = mm_mv[start:end]
-                    if len(src_mv) != nbytes:
-                        raise RuntimeError(f"QuantFuncFastCLIP: truncated auxiliary tensor {key!r}")
-                    dst_mv = memoryview(raw_u8.numpy())
-                    dst_mv[:] = src_mv
-                finally:
-                    if dst_mv is not None:
-                        dst_mv.release()
-                    if src_mv is not None:
-                        src_mv.release()
-                    mm_mv.release()
-                return raw_u8.view(dt).reshape(shape)
-            if hasattr(fh, "readinto"):
-                fh.seek(start)
-                dst_mv = memoryview(raw_u8.numpy())
-                try:
-                    got = fh.readinto(dst_mv)
-                finally:
-                    dst_mv.release()
-                if got is None or int(got) != nbytes:
-                    raise RuntimeError(f"QuantFuncFastCLIP: truncated auxiliary tensor {key!r}")
-                return raw_u8.view(dt).reshape(shape)
-    fh.seek(start)
-    raw = fh.read(nbytes)
-    if len(raw) != nbytes:
-        raise RuntimeError(f"QuantFuncFastCLIP: truncated auxiliary tensor {key!r}")
-    buf = bytearray(raw)
-    return torch_mod.frombuffer(buf, dtype=dt).clone().reshape(shape)
+    itemsize = int(getattr(dt, "itemsize", 0) or 0)
+    if itemsize <= 0 and hasattr(torch_mod, "empty"):
+        itemsize = int(torch_mod.empty((), dtype=dt).element_size())
+    if itemsize <= 0 or (nbytes % itemsize) != 0:
+        raise RuntimeError(
+            f"QuantFuncFastCLIP: misaligned auxiliary tensor {key!r} "
+            f"(offset={rel_off}, {nbytes} bytes for {dt})"
+        )
+    count = nbytes // itemsize
+    # If the safetensors tensor offset is not a multiple of itemsize (e.g. unpadded a8w4 checkpoints
+    # emitted by qf_clip_convert.py with 82-byte .comfy_quant entries), NEVER expose an unaligned
+    # zero-copy view; copy into a freshly aligned independent bytearray instead.
+    if (rel_off % itemsize) != 0:
+        aligned_buf = bytearray(span_buf[rel_off : rel_off + nbytes])
+        return torch_mod.frombuffer(aligned_buf, dtype=dt, count=count, offset=0).reshape(shape)
+    view = torch_mod.frombuffer(span_buf, dtype=dt, count=count, offset=rel_off).reshape(shape)
+    # Clone whenever span_buf holds multiple tensors or gap slack (unless caller opted into
+    # dense shared-span zero-copy view) so a tiny surviving tensor never pins a multi-MiB buffer.
+    if not allow_shared_span_view and (len(span_buf) != nbytes or rel_off != 0):
+        return view.clone()
+    return view
 
 
 def _resolve_aux_target_dtype(
@@ -487,46 +575,114 @@ def _read_small_aux_tensors(
     if not to_read:
         return tokenizer_data, aux_sd
 
-    def _read_opt_companion(fh_in: Any, mm_in: Any, file_sz: int, ckey: str | None) -> Any | None:
-        if ckey is None:
-            return None
-        cinfo = tensors[ckey]
-        clo, chi = cinfo["data_offsets"]
-        cbytes = int(chi) - int(clo)
-        if cbytes < 0 or cbytes > lim.max_aux_tensor_bytes:
+    def _validated_span_item(key: str, info: Mapping[str, Any], file_sz: int, *, is_companion: bool) -> tuple[str, int, int]:
+        lo, hi = info["data_offsets"]
+        lo_i = int(lo)
+        hi_i = int(hi)
+        nbytes = hi_i - lo_i
+        if nbytes < 0 or lo_i < 0 or int(data_start) + hi_i > int(file_sz):
+            raise RuntimeError(f"QuantFuncFastCLIP: truncated auxiliary tensor {key!r}")
+        if is_companion and nbytes > lim.max_aux_tensor_bytes:
             raise RuntimeError(
-                f"QuantFuncFastCLIP: auxiliary companion tensor {ckey!r} size {cbytes} "
+                f"QuantFuncFastCLIP: auxiliary companion tensor {key!r} size {nbytes} "
                 f"exceeds limit {lim.max_aux_tensor_bytes}"
             )
-        return _read_single_st_tensor(fh_in, data_start, cinfo, ckey, torch_mod, mm=mm_in, file_size=file_sz)
+        return (key, lo_i, hi_i)
 
     fh, file_size = _pc._open_regular_ro(real_path)
-    mm = _pc._open_mmap_ro(fh, file_size)
     try:
+        needed_items: list[tuple[str, int, int]] = []
+        seen_keys: set[str] = set()
+        for k, info, is_tok in to_read:
+            if k not in seen_keys:
+                needed_items.append(_validated_span_item(k, info, file_size, is_companion=False))
+                seen_keys.add(k)
+            if not is_tok:
+                plan = aux_quant_plan.get(k)
+                comp_keys: tuple[str | None, ...] = ()
+                if plan is not None and plan["kind"] == "int8":
+                    comp_keys = (plan["scale_key"],)
+                elif plan is not None and plan["kind"] == "nvfp4":
+                    comp_keys = (plan["ws_key"], plan["ws2_key"], plan["pqs_key"])
+                elif info["dtype"] in _pc._FP8_ST_DTYPES:
+                    comp_keys = (fp8_aux_scales.get(k),)
+                for ck in comp_keys:
+                    if ck is not None and ck not in seen_keys:
+                        needed_items.append(_validated_span_item(ck, tensors[ck], file_size, is_companion=True))
+                        seen_keys.add(ck)
+
+        spans = _coalesce_st_spans(
+            needed_items,
+            max_gap=_AUX_COALESCE_MAX_GAP_BYTES,
+            max_span=_AUX_COALESCE_MAX_SPAN_BYTES,
+        )
+        span_map = _read_coalesced_st_spans(fh, data_start, spans, file_size)
+        span_dense_flags: dict[str, bool] = {}
+        if include_vision and not include_text:
+            to_read_aux = {k: info for k, info, is_tok in to_read if not is_tok}
+            for span_lo, span_hi, group in spans:
+                span_len = span_hi - span_lo
+                surviving_group: list[tuple[str, int, int]] = []
+                for key_g, lo_g, hi_g in group:
+                    info_g = to_read_aux.get(key_g)
+                    if info_g is None:
+                        continue
+                    if key_g in aux_quant_plan or info_g["dtype"] in _pc._FP8_ST_DTYPES:
+                        continue
+                    if info_g["dtype"] == "BF16" and eff_dtype != torch_mod.bfloat16:
+                        continue
+                    dt_g = _pc._safetensors_dtype_to_torch(info_g["dtype"], torch_mod)
+                    itemsize_g = int(getattr(dt_g, "itemsize", 0) or 0)
+                    if itemsize_g <= 0 and hasattr(torch_mod, "empty"):
+                        itemsize_g = int(torch_mod.empty((), dtype=dt_g).element_size())
+                    if itemsize_g <= 0 or ((lo_g - span_lo) % itemsize_g) != 0:
+                        continue
+                    surviving_group.append((key_g, lo_g, hi_g))
+                surviving_b = _merged_interval_bytes(surviving_group)
+                is_dense = span_len > 0 and (surviving_b / span_len) >= _AUX_ZERO_COPY_MIN_UTIL
+                if is_dense:
+                    for key_g, _lo_g, _hi_g in surviving_group:
+                        span_dense_flags[key_g] = True
+
+        def _get_opt_companion(ckey: str | None) -> Any | None:
+            if ckey is None:
+                return None
+            return _tensor_from_owned_span(
+                span_map[ckey],
+                tensors[ckey],
+                ckey,
+                torch_mod,
+                allow_shared_span_view=span_dense_flags.get(ckey, False),
+            )
+
         with _pc._non_inference_ctx(torch_mod):
             for k, info, is_tok in to_read:
-                t = _read_single_st_tensor(fh, data_start, info, k, torch_mod, mm=mm, file_size=file_size)
+                t = _tensor_from_owned_span(
+                    span_map[k],
+                    info,
+                    k,
+                    torch_mod,
+                    allow_shared_span_view=span_dense_flags.get(k, False),
+                )
                 if is_tok:
                     tokenizer_data[k] = t
                 else:
                     plan = aux_quant_plan.get(k)
                     if plan is not None and plan["kind"] == "int8":
-                        sc_t = _read_opt_companion(fh, mm, file_size, plan["scale_key"])
+                        sc_t = _get_opt_companion(plan["scale_key"])
                         t = _dequant_int8_aux_to_dtype(t, sc_t, plan["cq"], torch_mod, eff_dtype, k)
                     elif plan is not None and plan["kind"] == "nvfp4":
-                        ws_t = _read_opt_companion(fh, mm, file_size, plan["ws_key"])
-                        ws2_t = _read_opt_companion(fh, mm, file_size, plan["ws2_key"])
-                        pqs_t = _read_opt_companion(fh, mm, file_size, plan["pqs_key"])
+                        ws_t = _get_opt_companion(plan["ws_key"])
+                        ws2_t = _get_opt_companion(plan["ws2_key"])
+                        pqs_t = _get_opt_companion(plan["pqs_key"])
                         t = _dequant_nvfp4_aux_to_dtype(t, ws_t, ws2_t, pqs_t, plan["cq"], torch_mod, eff_dtype, k)
                     elif info["dtype"] in _pc._FP8_ST_DTYPES:
-                        sc_t = _read_opt_companion(fh, mm, file_size, fp8_aux_scales.get(k))
+                        sc_t = _get_opt_companion(fp8_aux_scales.get(k))
                         t = _dequant_fp8_aux_to_dtype(t, sc_t, torch_mod, eff_dtype)
                     elif t.dtype == torch_mod.bfloat16 and eff_dtype != torch_mod.bfloat16:
                         t = _cast_float_aux_to_dtype(t, eff_dtype, torch_mod, float(lim.fp16_finite_max))
                     aux_sd[k] = t
     finally:
-        if mm is not None:
-            mm.close()
         fh.close()
     return tokenizer_data, aux_sd
 
@@ -593,6 +749,68 @@ def _apply_regular_diamond_h256_f32(x: Any, torch_mod: Any) -> Any:
         )
         stride *= 4
     return (y * inv_16).reshape(orig_shape)
+
+
+def _read_coalesced_rows(
+    fh: Any,
+    base_abs_off: int,
+    row_bytes: int,
+    tids: list[int],
+    dst_u8: Any,
+    torch_mod: Any,
+    *,
+    kind_label: str,
+) -> int:
+    """Read unique rows sorted by offset, coalescing spans within gap/span limits; return IO read count."""
+    if not tids or row_bytes <= 0:
+        return 0
+    pairs = sorted(((int(tid), idx) for idx, tid in enumerate(tids)), key=lambda p: p[0])
+    spans: list[list[tuple[int, int]]] = [[pairs[0]]]
+    span_start_tid = pairs[0][0]
+    prev_tid = pairs[0][0]
+    for pair in pairs[1:]:
+        tid = pair[0]
+        gap = (tid - prev_tid - 1) * row_bytes
+        span_len = (tid - span_start_tid + 1) * row_bytes
+        if gap <= _EMBED_COALESCE_MAX_GAP_BYTES and span_len <= _EMBED_COALESCE_MAX_SPAN_BYTES:
+            spans[-1].append(pair)
+        else:
+            spans.append([pair])
+            span_start_tid = tid
+        prev_tid = tid
+
+    use_readinto = hasattr(dst_u8, "numpy") and hasattr(fh, "readinto")
+    io_reads = 0
+    for group in spans:
+        first_tid = group[0][0]
+        last_tid = group[-1][0]
+        span_off = base_abs_off + first_tid * row_bytes
+        fh.seek(span_off)
+        io_reads += 1
+        if len(group) == 1:
+            _tid, orig_idx = group[0]
+            if use_readinto:
+                mv = memoryview(dst_u8[orig_idx].numpy())
+                try:
+                    got = fh.readinto(mv)
+                finally:
+                    mv.release()
+                if got is None or int(got) != row_bytes:
+                    raise RuntimeError(f"QuantFuncFastCLIP: truncated {kind_label} tid={first_tid}")
+            else:
+                chunk = fh.read(row_bytes)
+                if chunk is None or len(chunk) != row_bytes:
+                    raise RuntimeError(f"QuantFuncFastCLIP: truncated {kind_label} tid={first_tid}")
+                dst_u8[orig_idx].copy_(torch_mod.frombuffer(bytearray(chunk), dtype=torch_mod.uint8))
+        else:
+            span_len = (last_tid - first_tid + 1) * row_bytes
+            span_buf = bytearray(span_len)
+            _read_exact_into(fh, span_buf, f"{kind_label} tid={first_tid}")
+            span_view = torch_mod.frombuffer(span_buf, dtype=torch_mod.uint8)
+            for tid, orig_idx in group:
+                rel = (tid - first_tid) * row_bytes
+                dst_u8[orig_idx].copy_(span_view[rel : rel + row_bytes])
+    return io_reads
 
 
 @_qfe.console_safe_methods
@@ -739,6 +957,10 @@ class _HostEmbedRowReader:
         self._cache_max_rows = int(lim.embed_cache_max_rows)
         self._cache: OrderedDict[tuple[Any, int], Any] = OrderedDict()
         self._lock = threading.Lock()
+        self.last_lookup_row_reads: int = 0
+        self.last_lookup_io_reads: int = 0
+        self.last_lookup_weight_io_reads: int = 0
+        self.last_lookup_scale_io_reads: int = 0
 
     @classmethod
     def try_create(
@@ -781,44 +1003,35 @@ class _HostEmbedRowReader:
         )
         fh, _file_size = _pc._open_regular_ro(self._real_path)
         try:
-            use_readinto = hasattr(raw_u8, "numpy") and hasattr(fh, "readinto")
-            for i, tid in enumerate(tids):
-                off = self._weight_abs_offset + tid * self._weight_row_bytes
-                fh.seek(off)
-                if use_readinto:
-                    mv = memoryview(raw_u8[i].numpy())
-                    try:
-                        got = fh.readinto(mv)
-                    finally:
-                        mv.release()
-                    if got is None or int(got) != self._weight_row_bytes:
-                        raise RuntimeError(f"QuantFuncFastCLIP: truncated embedding row tid={tid}")
-                else:
-                    chunk = fh.read(self._weight_row_bytes)
-                    if len(chunk) != self._weight_row_bytes:
-                        raise RuntimeError(f"QuantFuncFastCLIP: truncated embedding row tid={tid}")
-                    raw_u8[i].copy_(torch_mod.frombuffer(bytearray(chunk), dtype=torch_mod.uint8))
-
-            if sc_u8 is not None:
-                use_sc_readinto = hasattr(sc_u8, "numpy") and hasattr(fh, "readinto")
-                for i, tid in enumerate(tids):
-                    sc_off = self._scale_abs_offset + tid * self._scale_elem_bytes
-                    fh.seek(sc_off)
-                    if use_sc_readinto:
-                        mv = memoryview(sc_u8[i].numpy())
-                        try:
-                            got = fh.readinto(mv)
-                        finally:
-                            mv.release()
-                        if got is None or int(got) != self._scale_elem_bytes:
-                            raise RuntimeError(f"QuantFuncFastCLIP: truncated embedding scale row tid={tid}")
-                    else:
-                        chunk = fh.read(self._scale_elem_bytes)
-                        if len(chunk) != self._scale_elem_bytes:
-                            raise RuntimeError(f"QuantFuncFastCLIP: truncated embedding scale row tid={tid}")
-                        sc_u8[i].copy_(torch_mod.frombuffer(bytearray(chunk), dtype=torch_mod.uint8))
+            w_reads = _read_coalesced_rows(
+                fh,
+                self._weight_abs_offset,
+                self._weight_row_bytes,
+                tids,
+                raw_u8,
+                torch_mod,
+                kind_label="embedding row",
+            )
+            sc_reads = (
+                _read_coalesced_rows(
+                    fh,
+                    self._scale_abs_offset,
+                    self._scale_elem_bytes,
+                    tids,
+                    sc_u8,
+                    torch_mod,
+                    kind_label="embedding scale row",
+                )
+                if sc_u8 is not None
+                else 0
+            )
         finally:
             fh.close()
+        with self._lock:
+            self.last_lookup_row_reads = n
+            self.last_lookup_weight_io_reads = w_reads
+            self.last_lookup_scale_io_reads = sc_reads
+            self.last_lookup_io_reads = w_reads
 
         raw_rows = raw_u8.view(self._weight_torch_dt).reshape(n, self.hidden_size)
         if (
@@ -866,6 +1079,11 @@ class _HostEmbedRowReader:
                 raise ValueError(f"QuantFuncFastCLIP: embedding lookup expects 2D input_ids, got {tuple(ids_cpu.shape)}")
             bsz, seq_len = int(ids_cpu.shape[0]), int(ids_cpu.shape[1])
             if bsz == 0 or seq_len == 0:
+                with self._lock:
+                    self.last_lookup_row_reads = 0
+                    self.last_lookup_io_reads = 0
+                    self.last_lookup_weight_io_reads = 0
+                    self.last_lookup_scale_io_reads = 0
                 return torch_mod.empty((bsz, seq_len, self.hidden_size), dtype=out_dtype, device=device)
             flat_ids = ids_cpu.reshape(-1)
             min_id = int(flat_ids.min().item())
@@ -901,6 +1119,12 @@ class _HostEmbedRowReader:
                         self._cache.move_to_end(key)
                     while len(self._cache) > self._cache_max_rows:
                         self._cache.popitem(last=False)
+            else:
+                with self._lock:
+                    self.last_lookup_row_reads = 0
+                    self.last_lookup_io_reads = 0
+                    self.last_lookup_weight_io_reads = 0
+                    self.last_lookup_scale_io_reads = 0
 
             table_u = torch_mod.stack(resolved_rows, dim=0)
             out_cpu = table_u.index_select(0, inv_idx.to(dtype=torch_mod.long)).reshape(bsz, seq_len, self.hidden_size)
@@ -1088,6 +1312,443 @@ def _release_holder_for_aux_vram(holder_ref: Any, patcher_ref: Any, torch_mod: A
         except Exception:  # noqa: BLE001
             pass
     _flush_comfy_cuda_cache(torch_mod)
+
+
+def _clone_out_of_inference_mode(obj: Any, torch_mod: Any) -> Any:
+    """Recursively clone tensors created under torch.inference_mode() into normal tensors."""
+    tensor_cls = getattr(torch_mod, "Tensor", None)
+    if tensor_cls is not None and isinstance(obj, tensor_cls):
+        is_inf = getattr(obj, "is_inference", None)
+        if callable(is_inf) and bool(is_inf()):
+            return obj.clone()
+        return obj
+    if isinstance(obj, tuple):
+        if hasattr(obj, "_fields"):
+            return type(obj)(*(_clone_out_of_inference_mode(v, torch_mod) for v in obj))
+        return tuple(_clone_out_of_inference_mode(v, torch_mod) for v in obj)
+    if isinstance(obj, list):
+        return [_clone_out_of_inference_mode(v, torch_mod) for v in obj]
+    if isinstance(obj, dict):
+        return {k: _clone_out_of_inference_mode(v, torch_mod) for k, v in obj.items()}
+    return obj
+
+
+def _align_up(val: int, align: int = _SPAN_ALIGN_BYTES) -> int:
+    mask = align - 1
+    return (val + mask) & ~mask
+
+
+def _move_vision_root_to_device_fast(
+    v_root: Any,
+    target_dev: Any,
+    torch_mod: Any,
+    *,
+    holder: Any = None,
+) -> None:
+    """Move module parameters & buffers to CUDA deduplicated by underlying storage via a 2x64 MiB pinned H2D ring."""
+    if holder is not None and getattr(target_dev, "type", None) == "cuda":
+        try:
+            holder._qf_post_unload_idle_ran = False  # noqa: SLF001
+        except Exception:  # noqa: BLE001
+            pass
+    tensors_to_move: list[Any] = []
+    seen_tids: set[int] = set()
+    for getter in ("parameters", "buffers"):
+        fn = getattr(v_root, getter, None)
+        if not callable(fn):
+            continue
+        for t in fn():
+            if t is None or id(t) in seen_tids:
+                continue
+            tdev = getattr(t, "device", None)
+            if tdev is None or tdev == target_dev or getattr(tdev, "type", None) == "meta":
+                continue
+            seen_tids.add(id(t))
+            tensors_to_move.append(t)
+    if not tensors_to_move:
+        return
+
+    cuda_mod = getattr(torch_mod, "cuda", None)
+    event_cls = getattr(cuda_mod, "Event", None) if cuda_mod is not None else None
+    strided_layout = getattr(torch_mod, "strided", None)
+    def _is_fast_movable_cpu_tensor(t: Any) -> bool:
+        if getattr(getattr(t, "device", None), "type", None) != "cpu":
+            return False
+        if bool(getattr(t, "is_sparse", False)) or bool(getattr(t, "is_quantized", False)):
+            return False
+        is_conj = getattr(t, "is_conj", None)
+        if callable(is_conj) and bool(is_conj()):
+            return False
+        is_neg = getattr(t, "is_neg", None)
+        if callable(is_neg) and bool(is_neg()):
+            return False
+        if strided_layout is not None and getattr(t, "layout", strided_layout) != strided_layout:
+            return False
+        return callable(getattr(t, "untyped_storage", None))
+
+    can_fast = (
+        getattr(target_dev, "type", None) == "cuda"
+        and callable(event_cls)
+        and all(_is_fast_movable_cpu_tensor(t) for t in tensors_to_move)
+    )
+    if not can_fast:
+        v_root.to(target_dev)
+        return
+
+    unique_storages: list[tuple[Any, int, int]] = []
+    storage_offset_map: dict[tuple[int, int], int] = {}
+    empty_tensors: list[Any] = []
+    non_empty_tensors: list[tuple[Any, tuple[int, int]]] = []
+    cursor = 0
+    for t in tensors_to_move:
+        st = t.untyped_storage()
+        st_nbytes = int(st.nbytes())
+        if st_nbytes == 0:
+            empty_tensors.append(t)
+            continue
+        st_key = (int(st.data_ptr()), st_nbytes)
+        if st_key not in storage_offset_map:
+            aligned_off = _align_up(cursor, _SPAN_ALIGN_BYTES)
+            storage_offset_map[st_key] = aligned_off
+            unique_storages.append((st, aligned_off, st_nbytes))
+            cursor = aligned_off + st_nbytes
+        non_empty_tensors.append((t, st_key))
+
+    total_arena_bytes = cursor
+    if total_arena_bytes > 0:
+        dev_ctx = (
+            cuda_mod.device(target_dev)
+            if getattr(target_dev, "index", None) is not None and callable(getattr(cuda_mod, "device", None))
+            else contextlib.nullcontext()
+        )
+        with dev_ctx:
+            arena_u8 = torch_mod.empty((total_arena_bytes,), dtype=torch_mod.uint8, device=target_dev)
+            chunk_cap = min(_VISION_H2D_CHUNK_BYTES, total_arena_bytes)
+            ring_bufs: list[Any] = []
+            ring_events: list[Any] = []
+            ring_pending: list[bool] = []
+            try:
+                for _ in range(_VISION_H2D_RING_SLOTS):
+                    ring_bufs.append(torch_mod.empty((chunk_cap,), dtype=torch_mod.uint8, pin_memory=True))
+                    ring_events.append(event_cls())
+                    ring_pending.append(False)
+            except Exception:  # noqa: BLE001
+                ring_bufs.clear()
+                ring_events.clear()
+                ring_pending.clear()
+                del arena_u8
+                v_root.to(target_dev)
+                return
+
+            exc_in_flight = False
+            dma_untracked = False
+            try:
+                chunk_idx = 0
+                for st, base_off, st_nbytes in unique_storages:
+                    src_u8 = torch_mod.empty((0,), dtype=torch_mod.uint8).set_(st, 0, (st_nbytes,), (1,))
+                    pos = 0
+                    while pos < st_nbytes:
+                        take = min(chunk_cap, st_nbytes - pos)
+                        slot = chunk_idx & (_VISION_H2D_RING_SLOTS - 1)
+                        if ring_pending[slot]:
+                            ring_events[slot].synchronize()
+                            ring_pending[slot] = False
+                        stage = ring_bufs[slot][:take]
+                        stage.copy_(src_u8[pos : pos + take])
+                        dma_untracked = True
+                        arena_u8[base_off + pos : base_off + pos + take].copy_(stage, non_blocking=True)
+                        ring_events[slot].record()
+                        dma_untracked = False
+                        ring_pending[slot] = True
+                        pos += take
+                        chunk_idx += 1
+            except BaseException:
+                exc_in_flight = True
+                raise
+            finally:
+                first_err: BaseException | None = None
+                if dma_untracked:
+                    sync_fn = getattr(cuda_mod, "synchronize", None)
+                    if callable(sync_fn):
+                        try:
+                            sync_fn(target_dev)
+                        except BaseException as exc:  # noqa: BLE001
+                            if first_err is None:
+                                first_err = exc
+                for slot in range(len(ring_pending)):
+                    if ring_pending[slot]:
+                        try:
+                            ring_events[slot].synchronize()
+                        except BaseException as exc:  # noqa: BLE001
+                            if first_err is None:
+                                first_err = exc
+                        finally:
+                            ring_pending[slot] = False
+                ring_bufs.clear()
+                ring_events.clear()
+                if first_err is not None and not exc_in_flight:
+                    raise first_err
+
+            arena_storage = arena_u8.untyped_storage()
+            for t, st_key in non_empty_tensors:
+                base_off = storage_offset_map[st_key]
+                itemsize = int(t.element_size())
+                rebuilt = torch_mod.empty((0,), dtype=t.dtype, device=target_dev)
+                rebuilt.set_(
+                    arena_storage,
+                    (base_off // itemsize) + int(t.storage_offset()),
+                    tuple(t.size()),
+                    tuple(t.stride()),
+                )
+                t.data = rebuilt
+
+    for t in empty_tensors:
+        t.data = t.data.to(target_dev)
+
+
+def _estimate_vision_aux_bytes(vision_roots_or_refs: Any) -> int:
+    total = 0
+    seen_storages: set[int] = set()
+    for item in (vision_roots_or_refs or ()):
+        root = item() if isinstance(item, weakref.ref) else item
+        if root is None:
+            continue
+        for t in (*root.parameters(), *root.buffers()):
+            if getattr(t, "is_meta", False):
+                total += int(t.numel()) * int(t.element_size())
+                continue
+            try:
+                st_ptr = int(t.untyped_storage().data_ptr())
+                st_sz = int(t.untyped_storage().nbytes())
+            except Exception:  # noqa: BLE001
+                st_ptr = 0
+                st_sz = int(t.numel()) * int(t.element_size())
+            if st_ptr and st_ptr in seen_storages:
+                continue
+            if st_ptr:
+                seen_storages.add(st_ptr)
+            total += st_sz
+    return total
+
+
+def _bg_vision_prefetch_enabled(est_vis_bytes: int = 0) -> bool:
+    raw = os.environ.get(_BG_VISION_PREFETCH_ENV)
+    if raw is not None:
+        norm = raw.strip().lower()
+        if norm not in ("", "auto"):
+            if norm in _hl._TRUTHY_ENV_VALUES:
+                return True
+            return False
+    vis_est = max(1, int(est_vis_bytes or 0))
+    check_ram = getattr(_qfe, "check_host_ram_headroom", None)
+    if callable(check_ram):
+        return bool(check_ram(vis_est, min_ram_mult=_BG_VISION_RAM_SAFETY_MULT))
+    return False
+
+
+def _should_offload_vision_after_preprocess(
+    holder: Any,
+    target_dev: Any,
+    vision_root_refs: Any,
+    torch_mod: Any,
+) -> bool:
+    """Return True if Vision ViT should offload back to CPU right after preprocess_embed."""
+    raw_keep = os.environ.get(_KEEP_VISION_RESIDENT_ENV)
+    if raw_keep is not None:
+        norm_keep = raw_keep.strip().lower()
+        if norm_keep not in ("", "auto", "1", "true", "yes", "on"):
+            return True
+    if holder is None or bool(getattr(holder, "unload_after_encode", False)):
+        return True
+    if getattr(target_dev, "type", None) != "cuda":
+        return True
+    dev_idx = getattr(target_dev, "index", None)
+    if dev_idx is None:
+        cur_fn = getattr(getattr(torch_mod, "cuda", None), "current_device", None)
+        try:
+            dev_idx = int(cur_fn()) if callable(cur_fn) else 0
+        except Exception:  # noqa: BLE001
+            dev_idx = 0
+    holder_budget_mb = int(getattr(holder, "_vram_budget_mb", 0) or 0)
+    vis_bytes = _estimate_vision_aux_bytes(vision_root_refs)
+    info = getattr(holder, "info", None)
+    llm_est_raw = max(0, int(getattr(info, "estimated_weight_bytes", 0) or 0))
+    llm_res = max(0, int(_qfe.safe_resident_vram_bytes(holder, non_blocking=True) or 0))
+    if llm_est_raw > 0:
+        unknown_next = False
+        next_need: int | None = max(0, llm_est_raw - llm_res)
+        cand_vis_bytes = max(1, vis_bytes)
+    else:
+        unknown_next = True
+        next_need = None
+        if vis_bytes <= 0:
+            return True
+        cand_vis_bytes = vis_bytes
+    admitted = bool(
+        _qfe.can_admit_co_residency(
+            int(dev_idx),
+            candidate_bytes=cand_vis_bytes,
+            next_stage_need_bytes=next_need,
+            unknown_next_stage=unknown_next,
+            candidate_already_resident=True,
+            vram_budget_mb=holder_budget_mb,
+            torch_mod=torch_mod,
+        )
+    )
+    return not admitted
+
+
+class _BgVisionPrefetcher:
+    """Optional background reader for deferred `visual.*` tensors with cancel/join and zero late publish."""
+
+    def __init__(
+        self,
+        *,
+        real_path: str,
+        hdr_info: dict[str, Any],
+        torch_mod: Any,
+        aux_dtype: Any,
+        join_timeout_s: float = _BG_VISION_JOIN_TIMEOUT_SEC,
+    ) -> None:
+        self._real_path = real_path
+        self._hdr_info = hdr_info
+        self._torch_mod = torch_mod
+        self._aux_dtype = aux_dtype
+        self._join_timeout_s = float(join_timeout_s)
+        self._lock = threading.Lock()
+        self._cancel_ev = threading.Event()
+        self._gen = 0
+        self._thread: threading.Thread | None = None
+        self._prefetched_sd: dict[str, Any] | None = None
+        self._error: BaseException | None = None
+
+    def start(self) -> bool:
+        with self._lock:
+            if self._cancel_ev.is_set():
+                return False
+            if (self._thread is not None and self._thread.is_alive()) or self._prefetched_sd is not None:
+                return True
+            self._gen += 1
+            gen = self._gen
+            self._error = None
+
+            def _worker(my_gen: int) -> None:
+                sd: dict[str, Any] | None = None
+                err: BaseException | None = None
+                try:
+                    if self._cancel_ev.is_set():
+                        return
+                    with _pc._non_inference_ctx(self._torch_mod):
+                        _tok_unused, sd = _read_small_aux_tensors(
+                            self._real_path,
+                            self._hdr_info,
+                            self._torch_mod,
+                            include_text=False,
+                            include_vision=True,
+                            target_dtype=self._aux_dtype,
+                        )
+                except BaseException as exc:  # noqa: BLE001
+                    err = exc
+                with self._lock:
+                    if self._cancel_ev.is_set() or self._gen != my_gen:
+                        sd = None
+                        return
+                    if err is not None:
+                        self._error = err
+                        self._prefetched_sd = None
+                    else:
+                        self._prefetched_sd = sd if sd is not None else {}
+
+            th = threading.Thread(
+                target=_worker,
+                args=(gen,),
+                name="qf-bg-vision-prefetch",
+                daemon=True,
+            )
+            self._thread = th
+            try:
+                th.start()
+            except BaseException:
+                self._thread = None
+                self._gen += 1
+                return False
+            return True
+
+    def cancel_nonblocking(self) -> None:
+        """Non-blocking cancel for GC/__del__/destroy_nonblocking (zero join, zero wait)."""
+        self._cancel_ev.set()
+        if self._lock.acquire(blocking=False):
+            try:
+                self._gen += 1
+                self._prefetched_sd = None
+                self._error = None
+            finally:
+                self._lock.release()
+
+    def cancel_and_discard(self) -> None:
+        """Invalidate generation and discard idle prefetched vision tensors without blocking join."""
+        with self._lock:
+            self._cancel_ev.set()
+            self._gen += 1
+            self._prefetched_sd = None
+            self._error = None
+
+    def cancel_and_join(self, timeout_s: float | None = None) -> bool:
+        """Signal cancel, invalidate generation against late publish, drop buffer, and bounded-join."""
+        wait_s = self._join_timeout_s if timeout_s is None else max(0.0, float(timeout_s))
+        with self._lock:
+            self._cancel_ev.set()
+            self._gen += 1
+            self._prefetched_sd = None
+            self._error = None
+            th = self._thread
+        if th is not None and th is not threading.current_thread():
+            th.join(timeout=wait_s)
+            still_alive = th.is_alive()
+            with self._lock:
+                if not still_alive and self._thread is th:
+                    self._thread = None
+                self._prefetched_sd = None
+            return not still_alive
+        with self._lock:
+            if th is None:
+                self._thread = None
+            self._prefetched_sd = None
+        return True
+
+    def consume(self, timeout_s: float | None = None) -> tuple[bool, dict[str, Any] | None]:
+        """Return (True, vis_sd) if prefetch completed cleanly; (False, None) to fall back synchronously."""
+        wait_s = self._join_timeout_s if timeout_s is None else max(0.0, float(timeout_s))
+        with self._lock:
+            th = self._thread
+            my_gen = self._gen
+            if self._cancel_ev.is_set():
+                self._prefetched_sd = None
+                return False, None
+            if self._prefetched_sd is not None:
+                sd = self._prefetched_sd
+                self._prefetched_sd = None
+                return True, sd
+        if th is not None and th is not threading.current_thread():
+            th.join(timeout=wait_s)
+            if th.is_alive():
+                with self._lock:
+                    if self._gen == my_gen:
+                        self._cancel_ev.set()
+                        self._gen += 1
+                        self._prefetched_sd = None
+                return False, None
+        with self._lock:
+            if self._thread is th:
+                self._thread = None
+            if self._cancel_ev.is_set() or self._gen != my_gen:
+                self._prefetched_sd = None
+                return False, None
+            if self._prefetched_sd is not None:
+                sd = self._prefetched_sd
+                self._prefetched_sd = None
+                return True, sd
+            return False, None
 
 
 def _offload_single_aux_module(mod: Any, offload_dev: Any, torch_mod: Any) -> bool:
@@ -1482,6 +2143,451 @@ def install_aux_vram_guard(
     return guarded
 
 
+_FLAT_TEXT_PATCH_ATTRS = (
+    "patches",
+    "weight_wrapper_patches",
+)
+_FLAT_STRUCTURAL_PATCH_ATTRS = (
+    "object_patches",
+    "object_patches_backup",
+    "forced_hooks",
+    "hook_patches",
+    "current_hooks",
+    "hook_backup",
+)
+_NESTED_TEXT_PATCH_ATTRS = ("callbacks",)
+_NESTED_STRUCTURAL_PATCH_ATTRS = ("wrappers", "injections")
+
+
+def _has_nonempty_nested(val: Any) -> bool:
+    """Return True if a nested container holds any non-empty leaf (handles empty CallbacksMP/WrappersMP dicts)."""
+    if val is None:
+        return False
+    if isinstance(val, Mapping):
+        return any(_has_nonempty_nested(v) for v in val.values())
+    if isinstance(val, (list, tuple, set, frozenset)):
+        return any(_has_nonempty_nested(v) for v in val)
+    if isinstance(val, (bool, int, float, str, bytes)):
+        return bool(val)
+    return True
+
+
+def _inspect_clip_patch_state(holder: Any, cond_stage_model: Any) -> tuple[bool, bool]:
+    """Inspect all live attached patchers and model UUID; return (any_patch_active, structural_patch_active)."""
+    attached = getattr(holder, "_attached_patchers", None)
+    live_patchers = list(attached) if attached is not None else []
+    if not live_patchers:
+        return True, True
+    any_active = False
+    structural_active = False
+    clean_weight_uuids: set[Any] = set()
+    for p in live_patchers:
+        p_struct = False
+        p_weight = False
+        p_any = False
+        for attr in _FLAT_STRUCTURAL_PATCH_ATTRS:
+            if bool(getattr(p, attr, None)):
+                p_struct = True
+                p_any = True
+        for attr in _NESTED_STRUCTURAL_PATCH_ATTRS:
+            if _has_nonempty_nested(getattr(p, attr, None)):
+                p_struct = True
+                p_any = True
+        for attr in _FLAT_TEXT_PATCH_ATTRS:
+            if bool(getattr(p, attr, None)):
+                p_any = True
+                p_weight = True
+        for attr in _NESTED_TEXT_PATCH_ATTRS:
+            if _has_nonempty_nested(getattr(p, attr, None)):
+                p_any = True
+        if p_any:
+            any_active = True
+        if p_struct:
+            structural_active = True
+        if not p_struct and not p_weight:
+            p_uuid = getattr(p, "patches_uuid", None)
+            if p_uuid is not None:
+                clean_weight_uuids.add(p_uuid)
+    cur_uuid = getattr(cond_stage_model, "current_weight_patches_uuid", None) if cond_stage_model is not None else None
+    if cur_uuid is not None and cur_uuid not in clean_weight_uuids:
+        return True, True
+    return any_active, structural_active
+
+
+def _norm_device_key(dev: Any) -> str | None:
+    return str(dev) if dev is not None else None
+
+
+def _sub_cache_meta_tuple(s_live: Any, tag: int) -> tuple[Any, ...]:
+    return (
+        tag,
+        type(s_live).__module__,
+        type(s_live).__qualname__,
+        _norm_device_key(getattr(s_live, "execution_device", None)),
+        str(getattr(s_live, "dtype", None)),
+        getattr(s_live, "layer", None),
+        getattr(s_live, "layer_idx", None),
+        getattr(s_live, "layer_norm_hidden_state", None),
+        getattr(s_live, "enable_attention_masks", None),
+        getattr(s_live, "return_attention_masks", None),
+        getattr(s_live, "zero_out_masked", None),
+        getattr(s_live, "return_projected_pooled", None),
+        getattr(s_live, "special_tokens", None),
+        getattr(s_live, "min_length", None),
+        getattr(s_live, "max_length", None),
+        getattr(s_live, "pad_left", None),
+        getattr(s_live, "padding_side", None),
+        getattr(s_live, "template_end", None),
+    )
+
+
+def _install_cond_stage_etw_cache(
+    cond_stage_model: Any,
+    holder: Any,
+    subs: list[Any],
+    torch_mod: Any,
+) -> None:
+    """Install idempotent post-connector cache on cond_stage_model.encode_token_weights (weakref-only, 0 refcycles)."""
+    orig_etw = getattr(cond_stage_model, "encode_token_weights", None)
+    if not callable(orig_etw) or getattr(cond_stage_model, "_qf_etw_cache_installed", False):
+        return
+    etw_is_bound = isinstance(orig_etw, types.MethodType) and orig_etw.__self__ is cond_stage_model
+    etw_fn = orig_etw.__func__ if etw_is_bound else orig_etw
+    cs_ref = weakref.ref(cond_stage_model)
+    hld_ref = weakref.ref(holder)
+    sub_refs = tuple(weakref.ref(s) for s in subs)
+
+    def _cached_encode_token_weights(
+        *args: Any,
+        _cs_ref: Any = cs_ref,
+        _h_ref: Any = hld_ref,
+        _sub_refs: tuple[Any, ...] = sub_refs,
+        _fn: Any = etw_fn,
+        _bound: bool = etw_is_bound,
+        _t_mod: Any = torch_mod,
+        **kwargs: Any,
+    ) -> Any:
+        cs_live = _cs_ref()
+        if cs_live is None:
+            raise RuntimeError("QuantFuncFastCLIP: clip cond_stage_model has been collected")
+        h_live = _h_ref()
+        if h_live is not None:
+            any_patch, struct_patch = _inspect_clip_patch_state(h_live, cs_live)
+            if any_patch:
+                with contextlib.ExitStack() as _es:
+                    _es.enter_context(h_live.cond_stage_cache_scope())
+                    if struct_patch:
+                        _es.enter_context(h_live.vision_cache_bypass_scope())
+                    return _fn(cs_live, *args, **kwargs) if _bound else _fn(*args, **kwargs)
+        live_subs: list[Any] | None = None
+        if h_live is not None and h_live._caches_enabled() and not h_live._in_cond_stage_cache():
+            resolved = [r() for r in _sub_refs]
+            if all(s is not None for s in resolved):
+                live_subs = resolved
+        etw_digest: bytes | None = None
+        if h_live is not None and live_subs is not None:
+            meta = (
+                "cond_etw",
+                type(cs_live).__module__,
+                type(cs_live).__qualname__,
+                _norm_device_key(getattr(cs_live, "execution_device", None)),
+                str(getattr(cs_live, "dtype", None)),
+                getattr(cs_live, "layer", None),
+                getattr(cs_live, "layer_idx", None),
+                getattr(cs_live, "text_projection_type", None),
+                getattr(cs_live, "compat_mode", None),
+                getattr(cs_live, "clip_name", None),
+                getattr(cs_live, "text_encoder_key", None),
+                getattr(cs_live, "template_end", None),
+                bool(getattr(h_live, "unload_after_encode", False)),
+                tuple(_sub_cache_meta_tuple(s, idx) for idx, s in enumerate(live_subs)),
+                args,
+                kwargs,
+            )
+            etw_digest = h_live.compute_sub_forward_cache_key(meta, _t_mod)
+            if etw_digest is not None:
+                hit, cached_payload = h_live.lookup_sub_forward_cache(
+                    etw_digest, _t_mod, namespace="cond_etw"
+                )
+                if hit:
+                    cached_out, tags_per_sub = cached_payload
+                    for sub_i, has_tags, tags_val in tags_per_sub:
+                        if has_tags and 0 <= sub_i < len(live_subs):
+                            xfm_live = getattr(live_subs[sub_i], "transformer", None)
+                            if xfm_live is not None:
+                                xfm_live.last_token_tags = tags_val
+                    return cached_out
+        if etw_digest is not None and h_live is not None and live_subs is not None:
+            cache_epoch = h_live.cache_epoch()
+            with h_live.cond_stage_cache_scope():
+                out_val = _fn(cs_live, *args, **kwargs) if _bound else _fn(*args, **kwargs)
+            tags_per_sub: list[tuple[int, bool, Any]] = []
+            for sub_i, s_live in enumerate(live_subs):
+                xfm_live = getattr(s_live, "transformer", None)
+                has_tags = xfm_live is not None and hasattr(xfm_live, "last_token_tags")
+                tags_val = getattr(xfm_live, "last_token_tags", None) if has_tags else None
+                tags_per_sub.append((sub_i, has_tags, tags_val))
+            h_live.store_sub_forward_cache(
+                etw_digest,
+                (out_val, tuple(tags_per_sub)),
+                _t_mod,
+                namespace="cond_etw",
+                expected_epoch=cache_epoch,
+            )
+            return out_val
+        return _fn(cs_live, *args, **kwargs) if _bound else _fn(*args, **kwargs)
+
+    cond_stage_model.encode_token_weights = _cached_encode_token_weights
+    cond_stage_model._qf_etw_cache_installed = True  # noqa: SLF001
+
+
+def _resolve_vision_image_norm(
+    wrapped: Any,
+    v_mod: Any,
+    *,
+    arch: int | None = None,
+    has_deepstack: bool = False,
+) -> tuple[list[float], list[float]]:
+    """Resolve per-channel `(image_mean, image_std)` without hardcoding Qwen3-VL [-1,1] onto Qwen2.5-VL."""
+    for obj in (v_mod, wrapped):
+        if obj is None:
+            continue
+        m = getattr(obj, "image_mean", None)
+        s = getattr(obj, "image_std", None)
+        if (
+            isinstance(m, (list, tuple))
+            and isinstance(s, (list, tuple))
+            and len(m) == 3
+            and len(s) == 3
+        ):
+            return [float(x) for x in m], [float(x) for x in s]
+
+    clip_mean = [0.48145466, 0.4578275, 0.40821073]
+    clip_std = [0.26862954, 0.26130258, 0.27577711]
+    qwen3_mean = [0.5, 0.5, 0.5]
+    qwen3_std = [0.5, 0.5, 0.5]
+
+    if arch == _qf_capi.QF_CLIP_ARCH_QWEN25_VL:
+        return clip_mean, clip_std
+    if arch == _qf_capi.QF_CLIP_ARCH_QWEN3 or has_deepstack:
+        return qwen3_mean, qwen3_std
+
+    w_name = type(wrapped).__name__.lower() if wrapped is not None else ""
+    v_name = type(v_mod).__name__.lower() if v_mod is not None else ""
+    m_type = str(getattr(wrapped, "model_type", "") or "").lower()
+    if "qwen25" in w_name or "qwen2vl" in v_name or "qwen2_vl" in m_type or "qwen25" in m_type:
+        return clip_mean, clip_std
+    if "qwen3" in w_name or "qwen3" in v_name or "qwen3" in m_type or "minimax" in m_type:
+        return qwen3_mean, qwen3_std
+    # Default to OpenAI CLIP mean/std when arch is unknown and no DeepStack merger is present
+    # (matching comfy.text_encoders.qwen_vl.process_qwen2vl_images default for Qwen2.5-VL / Qwen3.5).
+    return clip_mean, clip_std
+
+
+def _patchify_qwen3_vl_cpu(
+    frames: Any,
+    torch_mod: Any,
+    *,
+    patch_size: int = 16,
+    temporal_patch_size: int = 2,
+    merge_size: int = 2,
+    is_video_block: bool = False,
+    image_mean: Sequence[float] = (0.5, 0.5, 0.5),
+    image_std: Sequence[float] = (0.5, 0.5, 0.5),
+) -> tuple[Any, Any]:
+    """Pure-CPU Qwen2.5-VL / Qwen3-VL / MiniMax-H3 resize, channel norm, and patchify (0 PyTorch CUDA ops)."""
+    x = frames.detach().to(device="cpu", dtype=torch_mod.float32)
+    if x.ndim == 3:
+        x = x.unsqueeze(0)
+    t_in, height, width, _ch = (int(d) for d in x.shape)
+    imgs = x.permute(0, 3, 1, 2)
+    factor = int(patch_size) * int(merge_size)
+    min_pixels = 3136
+    max_pixels = 12845056
+    h_bar = max(factor, round(height / factor) * factor)
+    w_bar = max(factor, round(width / factor) * factor)
+    if h_bar * w_bar > max_pixels:
+        beta = math.sqrt((height * width) / max_pixels)
+        h_bar = max(factor, math.floor(height / beta / factor) * factor)
+        w_bar = max(factor, math.floor(width / beta / factor) * factor)
+    elif h_bar * w_bar < min_pixels:
+        beta = math.sqrt(min_pixels / max(1, height * width))
+        h_bar = math.ceil(height / beta / factor) * factor
+        w_bar = math.ceil(width / beta / factor) * factor
+    nn_f = torch_mod.nn.functional
+    imgs = nn_f.interpolate(imgs, size=(h_bar, w_bar), mode="bilinear", align_corners=False)
+    mean_t = torch_mod.tensor(list(image_mean), dtype=torch_mod.float32, device="cpu").view(1, 3, 1, 1)
+    std_t = torch_mod.tensor(list(image_std), dtype=torch_mod.float32, device="cpu").view(1, 3, 1, 1)
+    imgs = (imgs - mean_t) / std_t
+    grid_h = h_bar // int(patch_size)
+    grid_w = w_bar // int(patch_size)
+    if is_video_block:
+        if t_in < temporal_patch_size:
+            pad_n = temporal_patch_size - t_in
+            imgs = torch_mod.cat([imgs, imgs[-1:].repeat(pad_n, 1, 1, 1)], dim=0)
+        grid_t = imgs.shape[0] // temporal_patch_size
+        imgs = imgs[: grid_t * temporal_patch_size]
+        patches = imgs.reshape(
+            grid_t,
+            temporal_patch_size,
+            3,
+            grid_h // merge_size,
+            merge_size,
+            patch_size,
+            grid_w // merge_size,
+            merge_size,
+            patch_size,
+        )
+        patches = patches.permute(0, 3, 6, 4, 7, 2, 1, 5, 8)
+        flatten = patches.reshape(
+            grid_t * grid_h * grid_w,
+            3 * temporal_patch_size * patch_size * patch_size,
+        ).contiguous()
+        grid = torch_mod.tensor([[grid_t, grid_h, grid_w]], dtype=torch_mod.long, device="cpu")
+        return flatten, grid
+    out_patches: list[Any] = []
+    out_grids: list[list[int]] = []
+    for idx in range(t_in):
+        img_rep = imgs[idx : idx + 1].repeat(temporal_patch_size, 1, 1, 1)
+        p = img_rep.reshape(
+            1,
+            temporal_patch_size,
+            3,
+            grid_h // merge_size,
+            merge_size,
+            patch_size,
+            grid_w // merge_size,
+            merge_size,
+            patch_size,
+        )
+        p = p.permute(0, 3, 6, 4, 7, 2, 1, 5, 8)
+        out_patches.append(
+            p.reshape(grid_h * grid_w, 3 * temporal_patch_size * patch_size * patch_size).contiguous()
+        )
+        out_grids.append([1, grid_h, grid_w])
+    flatten = torch_mod.cat(out_patches, dim=0).contiguous() if len(out_patches) > 1 else out_patches[0]
+    grid = torch_mod.tensor(out_grids, dtype=torch_mod.long, device="cpu")
+    return flatten, grid
+
+
+def _prepare_native_vision_patches_and_grid(
+    wrapped: Any,
+    embed: Any,
+    torch_mod: Any,
+    *,
+    arch: int | None = None,
+    holder: Any = None,
+) -> tuple[Any, Any, Any, bool, int, int] | None:
+    """Prepare pure-CPU (patches, grid_orig, grid_i32, has_deepstack, k_req, merge_size) for native ViT encode."""
+    if not isinstance(embed, Mapping) or embed.get("type") != "image":
+        return None
+    if hasattr(wrapped, "multi_modal_projector"):
+        return None
+    v_mod = getattr(wrapped, "visual", None)
+    if v_mod is None or not (hasattr(v_mod, "patch_size") and hasattr(v_mod, "spatial_merge_size")):
+        return None
+    data = embed.get("data")
+    if data is None or not hasattr(data, "shape") or getattr(data, "ndim", 0) != 4:
+        return None
+    if int(data.shape[-1]) != 3:
+        return None
+
+    patch_size = int(getattr(v_mod, "patch_size", 16) or 16)
+    merge_size = int(getattr(v_mod, "spatial_merge_size", 2) or 2)
+    temporal_patch_size = int(getattr(v_mod, "temporal_patch_size", 2) or 2)
+    ds_list = getattr(v_mod, "deepstack_merger_list", None)
+    has_deepstack = ds_list is not None
+    cfg_snap = getattr(holder, "_cfg_snapshot", None) if holder is not None else None
+    cfg_ds_idxs = (
+        _pc._normalize_deepstack_indexes(cfg_snap["vision_config"].get("deepstack_visual_indexes"))
+        if (isinstance(cfg_snap, Mapping) and isinstance(cfg_snap.get("vision_config"), Mapping))
+        else None
+    )
+    ds_idxs = cfg_ds_idxs if cfg_ds_idxs is not None else _pc._normalize_deepstack_indexes(
+        getattr(v_mod, "deepstack_visual_indexes", None)
+    )
+    if has_deepstack:
+        k_req = len(ds_idxs) if ds_idxs is not None else len(ds_list)
+    else:
+        k_req = 0
+
+    eff_arch = arch
+    if eff_arch is None and holder is not None:
+        raw_arch = getattr(getattr(holder, "info", None), "arch", None)
+        if isinstance(raw_arch, int) and not isinstance(raw_arch, bool) and raw_arch != _qf_capi.QF_CLIP_ARCH_UNKNOWN:
+            eff_arch = int(raw_arch)
+    image_mean, image_std = _resolve_vision_image_norm(
+        wrapped,
+        v_mod,
+        arch=eff_arch,
+        has_deepstack=has_deepstack,
+    )
+
+    data_cpu = data.detach().to(device="cpu")
+    is_vid = bool(embed.get("minimax_video_block", False))
+    patches_cpu = None
+    grid_orig = None
+    if is_vid:
+        try:
+            from comfy.text_encoders.minimax import process_video_block  # noqa: PLC0415
+
+            patches_cpu, grid_orig = process_video_block(
+                data_cpu,
+                patch_size=patch_size,
+                temporal_patch_size=temporal_patch_size,
+                merge_size=merge_size,
+            )
+        except Exception:  # noqa: BLE001
+            patches_cpu, grid_orig = _patchify_qwen3_vl_cpu(
+                data_cpu,
+                torch_mod,
+                patch_size=patch_size,
+                temporal_patch_size=temporal_patch_size,
+                merge_size=merge_size,
+                is_video_block=True,
+                image_mean=image_mean,
+                image_std=image_std,
+            )
+    else:
+        try:
+            from comfy.text_encoders.qwen_vl import process_qwen2vl_images  # noqa: PLC0415
+
+            patches_cpu, grid_orig = process_qwen2vl_images(
+                data_cpu,
+                patch_size=patch_size,
+                image_mean=image_mean,
+                image_std=image_std,
+            )
+        except Exception:  # noqa: BLE001
+            patches_cpu, grid_orig = _patchify_qwen3_vl_cpu(
+                data_cpu,
+                torch_mod,
+                patch_size=patch_size,
+                temporal_patch_size=temporal_patch_size,
+                merge_size=merge_size,
+                is_video_block=False,
+                image_mean=image_mean,
+                image_std=image_std,
+            )
+    patches_cpu = patches_cpu.detach().to(device="cpu", dtype=torch_mod.float32).contiguous()
+    grid_i32 = grid_orig.detach().to(device="cpu", dtype=torch_mod.int32).contiguous()
+    return patches_cpu, grid_orig, grid_i32, has_deepstack, int(k_req), int(merge_size)
+
+
+def _extract_wrapped_deepstack_indexes(vision_roots: Sequence[Any], orig_trs: Sequence[Any]) -> tuple[int, ...] | None:
+    for root in (*vision_roots, *(getattr(tr, "visual", None) for tr in orig_trs)):
+        if root is None:
+            continue
+        for cand in (
+            getattr(root, "deepstack_visual_indexes", None),
+            getattr(getattr(root, "config", None), "deepstack_visual_indexes", None),
+        ):
+            norm = _pc._normalize_deepstack_indexes(cand)
+            if norm is not None:
+                return norm
+    return None
+
+
 def _attach_fast_clip_adapters(
     clip: Any,
     holder: _hl._FastClipHandleHolder,
@@ -1523,7 +2629,76 @@ def _attach_fast_clip_adapters(
     vision_root_refs = [weakref.ref(v) for v in vision_roots]
     proxy_refs: list[Any] = []
     guarded_aux_refs: list[Any] = []
-    patcher_ref_box: list[Any] = []
+
+    # Tier-3 deepstack_visual_indexes extraction from wrapped.visual BEFORE lazy handle open.
+    wrapped_ds_idxs = _extract_wrapped_deepstack_indexes(vision_roots, orig_trs)
+    cfg_snap = getattr(holder, "_cfg_snapshot", None)
+    allow_vision_cfg = _pc._engine_supports_clip_vision_config(getattr(holder, "lib", None))
+    if (
+        allow_vision_cfg
+        and wrapped_ds_idxs is not None
+        and isinstance(cfg_snap, dict)
+        and cfg_snap.get("deepstack_source") in (None, "", "default_qwen3_vl")
+        and callable(getattr(holder, "update_vision_config", None))
+    ):
+        upd_vc = {"deepstack_visual_indexes": list(wrapped_ds_idxs)}
+        upd_cfg_bytes = (
+            _pc._build_clip_config_json(
+                str(cfg_snap.get("resolved_type") or (hdr_info or {}).get("resolved_type") or ""),
+                (hdr_info or {}).get("tensors", {}),
+                int(cfg_snap.get("arch_hint", _qf_capi.QF_CLIP_ARCH_UNKNOWN) or 0),
+                metadata=(hdr_info or {}).get("metadata"),
+                real_path=real_path,
+                wrapped_indexes=wrapped_ds_idxs,
+                vision_config=upd_vc,
+                include_vision_config=True,
+            )
+            if isinstance(hdr_info, Mapping)
+            else None
+        )
+        holder.update_vision_config(upd_vc, deepstack_source="wrapped_visual", config_json_bytes=upd_cfg_bytes)
+
+    has_caller_deepstack = bool(
+        isinstance(cfg_snap, Mapping)
+        and isinstance(cfg_snap.get("vision_config"), Mapping)
+        and cfg_snap["vision_config"].get("deepstack_visual_indexes")
+    )
+    vis_cap: dict[str, Any] = {}
+    if has_deferred_vision and callable(getattr(holder, "probe_vision_capability", None)):
+        try:
+            vis_cap = holder.probe_vision_capability()
+        except Exception:  # noqa: BLE001
+            vis_cap = {}
+    classify_wu = getattr(_qfe, "classify_torch_vision_warmup_action", None)
+    if has_deferred_vision and callable(classify_wu):
+        warmup_action = classify_wu(vis_cap, has_caller_deepstack_indexes=has_caller_deepstack)
+    elif has_deferred_vision:
+        warmup_action = "defer"
+    else:
+        warmup_action = "skip"
+    native_vision_state: dict[str, bool] = {
+        "disabled": (warmup_action == "run"),
+        "lazy_warmup_done": (warmup_action == "run"),
+    }
+
+    bg_prefetcher: _BgVisionPrefetcher | None = None
+    est_vis_bytes = _estimate_vision_aux_bytes(vision_roots) if has_deferred_vision else 0
+    explicit_bg_prefetch = os.environ.get(_BG_VISION_PREFETCH_ENV, "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+    if (
+        has_deferred_vision
+        and (warmup_action == "run" or (warmup_action == "defer" and explicit_bg_prefetch))
+        and real_path
+        and isinstance(hdr_info, dict)
+        and _bg_vision_prefetch_enabled(est_vis_bytes)
+    ):
+        bg_prefetcher = _BgVisionPrefetcher(
+            real_path=real_path,
+            hdr_info=hdr_info,
+            torch_mod=torch_mod,
+            aux_dtype=aux_dtype,
+        )
 
     def _load_deferred_vision() -> None:
         if vision_state["loaded"]:
@@ -1538,14 +2713,20 @@ def _attach_fast_clip_adapters(
             live_roots = [v for ref in vision_root_refs if (v := ref()) is not None]
             with _pc._non_inference_ctx(torch_mod):
                 if real_path and isinstance(hdr_info, dict):
-                    _tok_unused, vis_sd = _read_small_aux_tensors(
-                        real_path,
-                        hdr_info,
-                        torch_mod,
-                        include_text=False,
-                        include_vision=True,
-                        target_dtype=aux_dtype,
-                    )
+                    vis_sd: dict[str, Any] | None = None
+                    if bg_prefetcher is not None:
+                        got_pf, pf_sd = bg_prefetcher.consume()
+                        if got_pf:
+                            vis_sd = pf_sd
+                    if vis_sd is None:
+                        _tok_unused, vis_sd = _read_small_aux_tensors(
+                            real_path,
+                            hdr_info,
+                            torch_mod,
+                            include_text=False,
+                            include_vision=True,
+                            target_dtype=aux_dtype,
+                        )
                     if vis_sd:
                         _assign_aux_state_dicts(live_trs, cond_stage_obj, vis_sd, torch_mod)
                 for v_root in live_roots:
@@ -1704,6 +2885,7 @@ def _attach_fast_clip_adapters(
                             _s_ref: Any = shim_ref,
                             _h_ref: Any = hld_ref,
                             _w_ref: Any = wrapped_ref,
+                            _cs_ref: Any = cond_stage_ref,
                             _vr_refs: tuple[Any, ...] = tuple(vision_root_refs),
                             _ld: Any = _load_deferred_vision,
                             _vs: Any = vision_state,
@@ -1712,46 +2894,134 @@ def _attach_fast_clip_adapters(
                             def _guarded(*args: Any, **kwargs: Any) -> Any:
                                 try:
                                     if attr_name == "preprocess_embed":
-                                        target_dev = kwargs.get("device")
-                                        if target_dev is None and len(args) >= 2:
-                                            target_dev = args[1]
-                                        if isinstance(target_dev, str):
-                                            target_dev = torch_mod.device(target_dev)
-                                        if (
-                                            getattr(target_dev, "type", None) == "cuda"
-                                            and getattr(target_dev, "index", None) is None
-                                            and hasattr(torch_mod, "cuda")
-                                            and callable(getattr(torch_mod.cuda, "current_device", None))
-                                        ):
-                                            target_dev = torch_mod.device("cuda", int(torch_mod.cuda.current_device()))
-                                        h_live = _h_ref()
-                                        w_live = _w_ref()
-                                        vis_key_pair = None
-                                        if h_live is not None and w_live is not None:
-                                            vis_key_pair = h_live.compute_vision_cache_key(
-                                                w_live, _tag, args, kwargs, torch_mod
-                                            )
-                                        if vis_key_pair is not None and h_live is not None:
-                                            vis_key, _vis_digest = vis_key_pair
-                                            hit, cached_out = h_live.lookup_vision_cache(vis_key, target_dev, torch_mod)
-                                            if hit:
-                                                return cached_out
-                                        _ld()
-                                        if getattr(target_dev, "type", None) == "cuda":
+                                        exc_in_pre = False
+                                        target_dev = None
+                                        h_live = None
+                                        try:
+                                            target_dev = kwargs.get("device")
+                                            if target_dev is None and len(args) >= 2:
+                                                target_dev = args[1]
+                                            if isinstance(target_dev, str):
+                                                target_dev = torch_mod.device(target_dev)
+                                            if (
+                                                getattr(target_dev, "type", None) == "cuda"
+                                                and getattr(target_dev, "index", None) is None
+                                                and hasattr(torch_mod, "cuda")
+                                                and callable(getattr(torch_mod.cuda, "current_device", None))
+                                            ):
+                                                target_dev = torch_mod.device("cuda", int(torch_mod.cuda.current_device()))
+                                            h_live = _h_ref()
+                                            w_live = _w_ref()
+                                            cs_live = _cs_ref()
+                                            vis_cache_allowed = h_live is not None and not h_live._in_vision_cache_bypass()
+                                            if vis_cache_allowed:
+                                                _any_p, struct_p = _inspect_clip_patch_state(h_live, cs_live)
+                                                if struct_p:
+                                                    vis_cache_allowed = False
+                                            vis_key_pair = None
+                                            if vis_cache_allowed and w_live is not None:
+                                                vis_key_pair = h_live.compute_vision_cache_key(
+                                                    w_live, _tag, args, kwargs, torch_mod
+                                                )
+                                            vis_epoch: int | None = None
+                                            if vis_key_pair is not None and h_live is not None:
+                                                vis_key, _vis_digest = vis_key_pair
+                                                hit, cached_out = h_live.lookup_vision_cache(vis_key, target_dev, torch_mod)
+                                                if hit:
+                                                    return cached_out
+                                                vis_epoch = h_live.cache_epoch()
+
+                                            # Prefer native Engine C++ Vision Tower (0 PyTorch CUDA ops, 0 libcublasLt JIT).
+                                            if (
+                                                not native_vision_state["disabled"]
+                                                and h_live is not None
+                                                and w_live is not None
+                                                and callable(getattr(h_live, "encode_vision", None))
+                                                and not _hl._native_vision_tower_env_disabled()
+                                                and _pc._engine_supports_clip_vision_config(getattr(h_live, "lib", None))
+                                            ):
+                                                embed_arg = args[0] if args else kwargs.get("embed")
+                                                prep = _prepare_native_vision_patches_and_grid(
+                                                    w_live, embed_arg, torch_mod, holder=h_live
+                                                )
+                                                if prep is not None:
+                                                    patches_cpu, grid_orig, grid_i32, has_ds, k_req, m_sz = prep
+                                                    try:
+                                                        merged_nat, ds_nat = h_live.encode_vision(
+                                                            vision_patches=patches_cpu,
+                                                            grid_thw=grid_i32,
+                                                            num_deepstack=k_req,
+                                                            spatial_merge_size=m_sz,
+                                                            execution_device=target_dev,
+                                                            torch_mod=torch_mod,
+                                                        )
+                                                        raw_nat_out = (
+                                                            (merged_nat, {"grid": grid_orig, "deepstack": ds_nat})
+                                                            if has_ds
+                                                            else (merged_nat, grid_orig)
+                                                        )
+                                                        with _pc._non_inference_ctx(torch_mod):
+                                                            out_val = _clone_out_of_inference_mode(raw_nat_out, torch_mod)
+                                                        if vis_key_pair is not None:
+                                                            vis_key, _vis_digest = vis_key_pair
+                                                            h_live.store_vision_cache(
+                                                                vis_key,
+                                                                out_val,
+                                                                torch_mod,
+                                                                expected_epoch=vis_epoch,
+                                                            )
+                                                        return out_val
+                                                    except _hl.QFFastClipUnsupportedError:
+                                                        native_vision_state["disabled"] = True
+                                                        if not native_vision_state["lazy_warmup_done"]:
+                                                            native_vision_state["lazy_warmup_done"] = True
+                                                            try:
+                                                                _qfe.schedule_async_torch_cuda_warmup(
+                                                                    int(getattr(h_live, "device_id", 0) or 0),
+                                                                    torch_mod,
+                                                                    vram_budget_mb=int(getattr(h_live, "_vram_budget_mb", 0) or 0),
+                                                                )
+                                                            except Exception:  # noqa: BLE001
+                                                                pass
+
+                                            _ld()
+                                            if getattr(target_dev, "type", None) == "cuda":
+                                                if h_live is not None:
+                                                    try:
+                                                        h_live._qf_post_unload_idle_ran = False  # noqa: SLF001
+                                                    except Exception:  # noqa: BLE001
+                                                        pass
+                                                with _pc._non_inference_ctx(torch_mod):
+                                                    for vr_ref in _vr_refs:
+                                                        v_root = vr_ref()
+                                                        if v_root is None:
+                                                            continue
+                                                        _move_vision_root_to_device_fast(
+                                                            v_root, target_dev, torch_mod, holder=h_live
+                                                        )
+                                            inf_fn = getattr(torch_mod, "inference_mode", None)
+                                            inf_ctx = inf_fn() if callable(inf_fn) else contextlib.nullcontext()
+                                            with inf_ctx:
+                                                raw_out_val = fn(*args, **kwargs)
                                             with _pc._non_inference_ctx(torch_mod):
-                                                for vr_ref in _vr_refs:
-                                                    v_root = vr_ref()
-                                                    if v_root is None:
-                                                        continue
-                                                    first_vp = next(v_root.parameters(), None)
-                                                    if first_vp is not None and getattr(first_vp, "device", None) != target_dev:
-                                                        v_root.to(target_dev)
-                                        with _pc._non_inference_ctx(torch_mod):
-                                            out_val = fn(*args, **kwargs)
-                                        if vis_key_pair is not None and h_live is not None:
-                                            vis_key, _vis_digest = vis_key_pair
-                                            h_live.store_vision_cache(vis_key, out_val, torch_mod)
-                                        return out_val
+                                                out_val = _clone_out_of_inference_mode(raw_out_val, torch_mod)
+                                            if vis_key_pair is not None and h_live is not None:
+                                                vis_key, _vis_digest = vis_key_pair
+                                                h_live.store_vision_cache(
+                                                    vis_key,
+                                                    out_val,
+                                                    torch_mod,
+                                                    expected_epoch=vis_epoch,
+                                                )
+                                            return out_val
+                                        except BaseException:
+                                            exc_in_pre = True
+                                            raise
+                                        finally:
+                                            if exc_in_pre or _should_offload_vision_after_preprocess(
+                                                h_live, target_dev, _vr_refs, torch_mod
+                                            ):
+                                                _offload_aux_modules()
                                     try:
                                         return fn(*args, **kwargs)
                                     except Exception:
@@ -2086,6 +3356,8 @@ def _attach_fast_clip_adapters(
                     finally:
                         if self._holder.unload_after_encode:
                             _offload_aux_modules()
+                if no_mm_inject and not vision_state["loaded"] and bg_prefetcher is not None:
+                    bg_prefetcher.cancel_and_discard()
                 if pooled_h is not None:
                     return out_h, inter_h, pooled_h
                 return out_h, inter_h
@@ -2105,7 +3377,7 @@ def _attach_fast_clip_adapters(
                 *args: Any,
                 _s_ref: Any = sub_ref,
                 _h_ref: Any = hld_ref,
-                _p_box: Any = patcher_ref_box,
+                _cs_ref: Any = cond_stage_ref,
                 _fn: Any = sub_fwd_fn,
                 _bound: bool = sub_is_bound,
                 _tag: int = sub_idx,
@@ -2116,33 +3388,24 @@ def _attach_fast_clip_adapters(
                 if s_live is None:
                     raise RuntimeError("QuantFuncFastCLIP: clip submodule has been collected")
                 h_live = _h_ref()
-                p_live = _p_box[0]() if _p_box else None
+                cs_live = _cs_ref()
+                if h_live is not None:
+                    any_patch, struct_patch = _inspect_clip_patch_state(h_live, cs_live)
+                    if any_patch:
+                        with contextlib.ExitStack() as _es:
+                            _es.enter_context(h_live.cond_stage_cache_scope())
+                            if struct_patch:
+                                _es.enter_context(h_live.vision_cache_bypass_scope())
+                            return _fn(s_live, *args, **kwargs) if _bound else _fn(*args, **kwargs)
                 sub_digest: bytes | None = None
                 if (
                     h_live is not None
                     and h_live._caches_enabled()
-                    and not bool(getattr(p_live, "patches", None))
-                    and not bool(getattr(p_live, "object_patches", None))
+                    and not h_live._in_cond_stage_cache()
                 ):
                     meta = (
                         "sd1_sub_fwd",
-                        _tag,
-                        type(s_live).__module__,
-                        type(s_live).__qualname__,
-                        str(getattr(s_live, "execution_device", None)),
-                        str(getattr(s_live, "dtype", None)),
-                        getattr(s_live, "layer", None),
-                        getattr(s_live, "layer_idx", None),
-                        getattr(s_live, "layer_norm_hidden_state", None),
-                        getattr(s_live, "enable_attention_masks", None),
-                        getattr(s_live, "return_attention_masks", None),
-                        getattr(s_live, "zero_out_masked", None),
-                        getattr(s_live, "return_projected_pooled", None),
-                        getattr(s_live, "special_tokens", None),
-                        getattr(s_live, "min_length", None),
-                        getattr(s_live, "max_length", None),
-                        getattr(s_live, "pad_left", None),
-                        getattr(s_live, "padding_side", None),
+                        *_sub_cache_meta_tuple(s_live, _tag),
                         bool(getattr(h_live, "unload_after_encode", False)),
                         args,
                         kwargs,
@@ -2157,12 +3420,18 @@ def _attach_fast_clip_adapters(
                                 xfm_live.last_token_tags = tags_val
                             return cached_out
                 if sub_digest is not None and h_live is not None:
+                    cache_epoch = h_live.cache_epoch()
                     with h_live.sub_forward_cache_scope():
                         out_val = _fn(s_live, *args, **kwargs) if _bound else _fn(*args, **kwargs)
                     xfm_live = getattr(s_live, "transformer", None)
                     has_tags = xfm_live is not None and hasattr(xfm_live, "last_token_tags")
                     tags_val = getattr(xfm_live, "last_token_tags", None) if has_tags else None
-                    h_live.store_sub_forward_cache(sub_digest, (out_val, has_tags, tags_val), _t_mod)
+                    h_live.store_sub_forward_cache(
+                        sub_digest,
+                        (out_val, has_tags, tags_val),
+                        _t_mod,
+                        expected_epoch=cache_epoch,
+                    )
                     return out_val
                 return _fn(s_live, *args, **kwargs) if _bound else _fn(*args, **kwargs)
 
@@ -2175,6 +3444,14 @@ def _attach_fast_clip_adapters(
         torch_mod,
         skip_mod_ids=deferred_vision_mod_ids if deferred_vision_mod_ids else None,
     )
+
+    try:
+        _mp_init_params = inspect.signature(mp.ModelPatcher.__init__).parameters
+        _mp_accepts_fast_disk = "fast_disk" in _mp_init_params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in _mp_init_params.values()
+        )
+    except (TypeError, ValueError):
+        _mp_accepts_fast_disk = False
 
     @_qfe.console_safe_methods
     class _FastClipPatcher(mp.ModelPatcher):
@@ -2189,14 +3466,15 @@ def _attach_fast_clip_adapters(
             *,
             fast_holder: _hl._FastClipHandleHolder | None = None,
         ) -> None:
-            super().__init__(
-                model,
-                load_device=load_device,
-                offload_device=offload_device,
-                size=size,
-                weight_inplace_update=weight_inplace_update,
-                fast_disk=fast_disk,
-            )
+            init_kwargs: dict[str, Any] = {
+                "load_device": load_device,
+                "offload_device": offload_device,
+                "size": size,
+                "weight_inplace_update": weight_inplace_update,
+            }
+            if _mp_accepts_fast_disk:
+                init_kwargs["fast_disk"] = fast_disk
+            super().__init__(model, **init_kwargs)
             self._qf_clip_holder = fast_holder
             self._accounting_register_in_flight = False
             initial_resident = self._native_vram_bytes()
@@ -2223,12 +3501,32 @@ def _attach_fast_clip_adapters(
             self.model.device = self.load_device if res > 0 else self.offload_device
             return res
 
+        def _streaming_working_set_bytes(self) -> int | None:
+            hld = getattr(self, "_qf_clip_holder", None)
+            fn = getattr(hld, "streaming_working_set_vram_bytes", None) if hld is not None else None
+            if not callable(fn):
+                return None
+            try:
+                ws = fn(
+                    torch_mod=torch_mod,
+                    mm_mod=sys.modules.get("comfy.model_management"),
+                    exclude_patcher=self,
+                )
+            except (RuntimeError, OSError, ValueError):
+                return None
+            if ws is None:
+                return None
+            return min(int(self._initial_vram_bytes), int(ws)) if int(self._initial_vram_bytes) > 0 else int(ws)
+
         def model_size(self) -> int:
             if getattr(self, "_accounting_register_in_flight", False):
                 return 0
             res = self._native_vram_bytes()
             if res > 0:
                 return res
+            stream_ws = self._streaming_working_set_bytes()
+            if stream_ws is not None:
+                return max(int(super().model_size()), int(stream_ws))
             return max(int(super().model_size()), int(self._initial_vram_bytes))
 
         def loaded_size(self) -> int:
@@ -2309,7 +3607,7 @@ def _attach_fast_clip_adapters(
                 try:
                     if not _qfe.in_unload_all_models() and _hl.should_retire_holder_on_idle_unload(hld):
                         before = _qfe.safe_resident_vram_bytes(hld)
-                        retired = _hl.call_retire_preserve_caches(hld, non_blocking=False)
+                        retired = _hl.call_retire_preserve_caches(hld, non_blocking=False, run_bg_cancel=False)
                         if retired:
                             freed = max(0, before)
                     else:
@@ -2321,6 +3619,8 @@ def _attach_fast_clip_adapters(
                     return 0
             if freed > 0 or retired:
                 _qfe.note_free_memory_native_freed(max(1, freed))
+            if bg_prefetcher is not None:
+                bg_prefetcher.cancel_and_join()
             _offload_aux_modules(device_to if device_to is not None else self.offload_device)
             self._sync_native_accounting()
             return freed
@@ -2348,12 +3648,26 @@ def _attach_fast_clip_adapters(
                     if unpatch_all and hld is not None and _qfe.in_unload_all_models():
                         retire_fn = getattr(hld, "retire_for_full_unload", None)
                         if callable(retire_fn):
+                            preserve = bool(
+                                _hl is not None
+                                and _hl._supports_kwarg(retire_fn, "preserve_caches")
+                                and _hl.holder_can_soft_keep_global(hld)
+                            )
                             try:
-                                retired = _qfe._call_retire_for_full_unload(retire_fn, non_blocking=False)  # noqa: SLF001
+                                if preserve:
+                                    retired = _hl.call_retire_preserve_caches(hld, non_blocking=False, run_bg_cancel=False)
+                                else:
+                                    retired = _qfe._call_retire_for_full_unload_no_bg(retire_fn, non_blocking=False)  # noqa: SLF001
                             except Exception as exc:  # noqa: BLE001
                                 if _log_ref is not None:
                                     _log_ref.warning("QuantFuncFastCLIP: retire during detach fell back: %s", exc)
                                 retired = False
+                            if not retired and getattr(hld, "clip_handle", None) is not None:
+                                mark_fn = getattr(hld, "mark_deferred_soft_retire", None)
+                                if callable(mark_fn):
+                                    retired = bool(mark_fn(preserve_caches=preserve, run_post_unload_cb=False))
+                                elif callable(getattr(hld, "request_deferred_retire", None)):
+                                    hld.request_deferred_retire(preserve_caches=preserve)
                     elif (
                         hld is not None
                         and _hl is not None
@@ -2362,10 +3676,22 @@ def _attach_fast_clip_adapters(
                     ):
                         tried_idle_retire = True
                         before = _qfe.safe_resident_vram_bytes(hld)
+                        preserve_idle = _hl.holder_can_soft_keep_global(hld)
                         try:
-                            retired = _hl.call_retire_preserve_caches(hld, non_blocking=False)
+                            if preserve_idle:
+                                retired = _hl.call_retire_preserve_caches(hld, non_blocking=False, run_bg_cancel=False)
+                            else:
+                                retired = _qfe._call_retire_for_full_unload_no_bg(hld.retire_for_full_unload, non_blocking=False)  # noqa: SLF001
                             if retired:
                                 freed = max(0, before)
+                            elif getattr(hld, "clip_handle", None) is not None:
+                                mark_fn = getattr(hld, "mark_deferred_soft_retire", None)
+                                if callable(mark_fn):
+                                    if mark_fn(preserve_caches=preserve_idle, run_post_unload_cb=False):
+                                        retired = True
+                                        freed = max(0, before)
+                                elif callable(getattr(hld, "request_deferred_retire", None)):
+                                    hld.request_deferred_retire(preserve_caches=preserve_idle)
                         except Exception as exc:  # noqa: BLE001
                             if _log_ref is not None:
                                 _log_ref.warning("QuantFuncFastCLIP: idle retire during detach failed: %s", exc)
@@ -2380,6 +3706,8 @@ def _attach_fast_clip_adapters(
                                 _log_ref.warning("QuantFuncFastCLIP: unload_vram during detach failed: %s", exc)
                     if freed > 0 or retired:
                         _qfe.note_free_memory_native_freed(max(1, freed))
+                    if bg_prefetcher is not None:
+                        bg_prefetcher.cancel_and_join()
                     _offload_aux_modules(self.offload_device)
                 if unpatch_all:
                     self.unpatch_model(self.offload_device, unpatch_weights=True)
@@ -2398,6 +3726,11 @@ def _attach_fast_clip_adapters(
             cloned._qf_clip_holder = self._qf_clip_holder
             cloned._initial_vram_bytes = self._initial_vram_bytes
             cloned._accounting_register_in_flight = False
+            hld = self._qf_clip_holder
+            if hld is not None:
+                attached = getattr(hld, "_attached_patchers", None)
+                if attached is not None:
+                    attached.add(cloned)
             cloned._sync_native_accounting()
             return cloned
 
@@ -2411,21 +3744,75 @@ def _attach_fast_clip_adapters(
     patcher.hook_mode = getattr(base_p, "hook_mode", patcher.hook_mode)
     clip.patcher = patcher
     offload_dev = patcher.offload_device
-    holder._post_unload_cb = lambda _dev=offload_dev: _offload_aux_modules(_dev)  # noqa: SLF001
-    patcher_ref = weakref.ref(patcher)
-    patcher_ref_box.append(patcher_ref)
-    for proxy_mod in proxies:
-        proxy_mod._patcher_ref = patcher_ref  # noqa: SLF001
-    guarded_mods = install_aux_vram_guard(
-        clip.cond_stage_model,
-        holder,
-        torch_mod,
-        patcher=patcher,
-        skip_modules=(*proxies, *orig_trs),
-    )
-    for aux_mod in guarded_mods:
-        guarded_aux_refs.append(weakref.ref(aux_mod))
-    _install_prompt_text_recorder(clip)
+    orig_post_unload_cb = getattr(holder, "_post_unload_cb", None)
+
+    def _cancel_bg_vision(_pf: _BgVisionPrefetcher | None = bg_prefetcher) -> None:
+        if _pf is not None:
+            _pf.cancel_and_join()
+
+    def _cancel_bg_vision_nonblocking(_pf: _BgVisionPrefetcher | None = bg_prefetcher) -> None:
+        if _pf is not None:
+            _pf.cancel_nonblocking()
+
+    def _composed_post_unload_cb(
+        _dev: Any = offload_dev,
+        _orig: Any = orig_post_unload_cb,
+        _cancel: Any = _cancel_bg_vision,
+    ) -> None:
+        try:
+            _cancel()
+        finally:
+            try:
+                _offload_aux_modules(_dev)
+            finally:
+                if callable(_orig):
+                    _orig()
+
+    _composed_post_unload_cb._qf_bg_cancel = _cancel_bg_vision  # type: ignore[attr-defined]
+    _composed_post_unload_cb._qf_bg_cancel_nonblocking = _cancel_bg_vision_nonblocking  # type: ignore[attr-defined]
+    holder._post_unload_cb = _composed_post_unload_cb  # noqa: SLF001
+    if bg_prefetcher is not None:
+        bg_prefetcher.start()
+    if has_deferred_vision and warmup_action == "run":
+        try:
+            _qfe.schedule_async_torch_cuda_warmup(
+                int(getattr(holder, "device_id", 0) or 0),
+                torch_mod,
+                vram_budget_mb=int(getattr(holder, "_vram_budget_mb", 0) or 0),
+                vision_cap=vis_cap,
+                has_caller_deepstack_indexes=has_caller_deepstack,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        patcher_ref = weakref.ref(patcher)
+        holder._patcher_ref = patcher_ref  # noqa: SLF001
+        attached_patchers = getattr(holder, "_attached_patchers", None)
+        if attached_patchers is None:
+            attached_patchers = weakref.WeakSet()
+            try:
+                holder._attached_patchers = attached_patchers  # noqa: SLF001
+            except Exception:  # noqa: BLE001
+                attached_patchers = None
+        if attached_patchers is not None:
+            attached_patchers.add(patcher)
+        for proxy_mod in proxies:
+            proxy_mod._patcher_ref = patcher_ref  # noqa: SLF001
+        guarded_mods = install_aux_vram_guard(
+            clip.cond_stage_model,
+            holder,
+            torch_mod,
+            patcher=patcher,
+            skip_modules=(*proxies, *orig_trs),
+        )
+        for aux_mod in guarded_mods:
+            guarded_aux_refs.append(weakref.ref(aux_mod))
+        _install_cond_stage_etw_cache(clip.cond_stage_model, holder, subs, torch_mod)
+        _install_prompt_text_recorder(clip)
+    except BaseException:
+        if bg_prefetcher is not None:
+            bg_prefetcher.cancel_and_join()
+        raise
     return clip
 
 
@@ -2647,7 +4034,7 @@ def _build_native_fast_clip(
         )
     clip._qf_fast_clip_holder = holder
     clip._qf_clip_type = resolved_type
-    if not holder.unload_after_encode:
+    if getattr(holder, "clip_handle", None) is not None and not holder.unload_after_encode:
         patcher = clip.patcher
         patcher._accounting_register_in_flight = True  # noqa: SLF001
         try:

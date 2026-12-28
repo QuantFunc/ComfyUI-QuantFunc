@@ -153,10 +153,21 @@ class QwenImage21RefsContract(unittest.TestCase):
             self.assertIn("ref_latents", out2)
             self.assertIn("image_slots", out2)
 
+            with mock.patch.object(
+                model, "_is_noop_all_ones_text_mask", wraps=model._is_noop_all_ones_text_mask
+            ) as mask_chk:
+                out_noop_mask = model.extra_conds(
+                    cross_attn=ctx, attention_mask=torch.ones((1, 8), dtype=torch.int64)
+                )
+            self.assertEqual(mask_chk.call_count, 1)
+            self.assertIn("c_crossattn", out_noop_mask)
+            self.assertNotIn("attention_mask", out_noop_mask)
+
             for bad_key in qi21.QFQwenImage21Model._ENGINE_IGNORED_COND_KEYS:
+                bad_val = torch.tensor([[1, 0]], dtype=torch.int64) if bad_key == "attention_mask" else torch.ones((1, 1))
                 with self.subTest(ignored=bad_key):
                     with self.assertRaisesRegex(RuntimeError, bad_key):
-                        model.extra_conds(cross_attn=ctx, **{bad_key: torch.ones((1, 1))})
+                        model.extra_conds(cross_attn=ctx, **{bad_key: bad_val})
 
     def test_check_conds_requires_qf_xfm_step_refs_when_refs_wired(self):
         model_no, lib_no, _ = _make_model(with_step_refs=False)

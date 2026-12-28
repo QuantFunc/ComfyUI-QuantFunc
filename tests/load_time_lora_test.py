@@ -121,11 +121,14 @@ def make_actual_fixture(testcase):
     class ActualLazy:
         pass
 
+    epoch_env = dict(qfe=qfe)
+    install([function(Q / "qf_modelpatcher.py", "_session_key_epoch")], epoch_env)
     cls_node = next(n for n in ast.walk(ast.parse(_read_src(Q / "qf_modelpatcher.py")))
                     if isinstance(n, ast.ClassDef) and n.name == "QFLazyEngine")
     for name in ("__init__", "_adopt_real", "_drop_dead_real", "ensure", "_apply_runtime_lora", "lora_set", "_lora_sig"):
         method = next(c for c in cls_node.body if isinstance(c, ast.FunctionDef) and c.name == name)
         env = dict(qfe=qfe, _engine_cache_acquisition=acquiring, json=json,
+                   _session_key_epoch=epoch_env["_session_key_epoch"],
                    _LIVE_LAZY_ENGINES=weakref.WeakSet(),
                    _LIVE_LAZY_ENGINES_LOCK=threading.RLock(),
                    _LORA_DRAIN_RETRY_S=0.0, warn_lora_not_loaded=lambda: None,

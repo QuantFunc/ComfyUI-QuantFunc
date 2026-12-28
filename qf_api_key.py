@@ -27,6 +27,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 from urllib.parse import urlsplit
 
 
@@ -69,6 +70,60 @@ _REF_HEX = 32          # 128 bits of an HMAC-SHA256: unguessable
 _MAX_FIELD = 1024      # longer than any key: the route refuses it, which also bounds what one request can store
 _SECRET = os.urandom(32)   # per process, so a reference found in an image names nothing another process holds
 _KEYS = {}                 # reference -> the text the field POSTed
+_SESSION_KEY_EPOCH = 0
+_SESSION_KEY_OVERRIDE = None  # str (in-memory key or "" when disk persist failed), else None
+_SESSION_KEY_EPOCH_LOCK = threading.Lock()
+
+
+def session_key_epoch():
+    """Return the monotonic process epoch incremented whenever the API key is saved or cleared."""
+    with _SESSION_KEY_EPOCH_LOCK:
+        return _SESSION_KEY_EPOCH
+
+
+def effective_api_key():
+    """Return the in-memory session key override (str, incl. '') if disk persist failed, else None."""
+    with _SESSION_KEY_EPOCH_LOCK:
+        return _SESSION_KEY_OVERRIDE
+
+
+def set_session_key_override(value):
+    """Set or clear (None) the in-memory session key override."""
+    global _SESSION_KEY_OVERRIDE
+    with _SESSION_KEY_EPOCH_LOCK:
+        _SESSION_KEY_OVERRIDE = value if isinstance(value, str) else None
+
+
+def bump_session_key_epoch():
+    """Advance and return the process API key epoch."""
+    global _SESSION_KEY_EPOCH
+    with _SESSION_KEY_EPOCH_LOCK:
+        _SESSION_KEY_EPOCH += 1
+        return _SESSION_KEY_EPOCH
+
+
+def _notify_auth_key_changed(*, api_key=None, clear=False):
+    """Invalidate cached config/auth state and refresh loaded native libraries after key save/clear."""
+    bump_session_key_epoch()
+    pkg = __package__
+    mod_name = f"{pkg}.qf_internal.runtime_policy.auth_ui" if pkg else "qf_internal.runtime_policy.auth_ui"
+    auth_ui = sys.modules.get(mod_name) or sys.modules.get("qf_internal.runtime_policy.auth_ui")
+    if auth_ui is None:
+        return 0
+    refresh_fn = getattr(auth_ui, "refresh_loaded_native_auth", None)
+    if callable(refresh_fn):
+        try:
+            return refresh_fn(api_key=api_key, clear=clear)
+        except Exception:  # noqa: BLE001
+            pass
+    for fn_name in ("clear_config_json_cache", "clear_auth_sync_cache"):
+        fn = getattr(auth_ui, fn_name, None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:  # noqa: BLE001
+                pass
+    return 0
 # The plugin ships its defaults (server_url, a starter key) as config.default.json and never ships config.json, the
 # user's file: ComfyUI-Manager's update stashes a modified tracked file and never restores it, which would drop a saved
 # key at every update.
@@ -245,15 +300,32 @@ def register_route(routes, keyfile, device_id_getter=None):
             return web.json_response({"error": "clear cannot be combined with a non-empty key"}, status=400)
         saved = False
         if clear_flag:
+            kf = keyfile()
+            exists_before = False
+            persist_failed = False
             try:
-                saved = clear_key(keyfile())
+                try:
+                    os.stat(kf)
+                    exists_before = True
+                except FileNotFoundError:
+                    exists_before = False
+                saved = clear_key(kf)
+                if exists_before and not saved:
+                    persist_failed = True
             except OSError:
-                pass
+                persist_failed = True
+            set_session_key_override("" if persist_failed else None)
+            _notify_auth_key_changed(clear=True)
         elif KEY_FORMAT.fullmatch(key):
+            persist_failed = False
             try:
                 saved = save_key(keyfile(), key)
+                if not saved:
+                    persist_failed = True
             except OSError:
-                pass            # the field still carries the key for this session; config.json keeps its old one
+                persist_failed = True            # keep in-memory key for this session even if disk write failed
+            set_session_key_override(key if persist_failed else None)
+            _notify_auth_key_changed(api_key=key)
         return web.json_response({"ref": remember(key) if key else "", "saved": saved,
                                   "shown": shortened(saved_key(keyfile()))})
 
@@ -359,6 +431,41 @@ _GUIDANCE_CODE_DEFAULTS = {
         "http_status": 400,
         "requires_api_key": False,
         "action": "use_nvfp4",
+        "upgrade_url": _DEFAULT_INSTALL_URL,
+        "account_url": _DEFAULT_ACCOUNT_URL,
+    },
+    "TRIAL_ACCOUNT_LOGIN_REQUIRED": {
+        "http_status": 403,
+        "requires_api_key": True,
+        "action": "sign_in_and_set_api_key",
+        "upgrade_url": _DEFAULT_UPGRADE_URL,
+        "account_url": _DEFAULT_ACCOUNT_URL,
+    },
+    "EMAIL_VERIFICATION_REQUIRED": {
+        "http_status": 403,
+        "requires_api_key": False,
+        "action": "verify_email",
+        "upgrade_url": _DEFAULT_UPGRADE_URL,
+        "account_url": _DEFAULT_ACCOUNT_URL,
+    },
+    "DISPOSABLE_EMAIL_NOT_ALLOWED": {
+        "http_status": 403,
+        "requires_api_key": False,
+        "action": "use_standard_email",
+        "upgrade_url": _DEFAULT_UPGRADE_URL,
+        "account_url": _DEFAULT_ACCOUNT_URL,
+    },
+    "LICENSE_USER_MISMATCH": {
+        "http_status": 403,
+        "requires_api_key": True,
+        "action": "check_api_key",
+        "upgrade_url": _DEFAULT_UPGRADE_URL,
+        "account_url": _DEFAULT_ACCOUNT_URL,
+    },
+    "LIC_FILE_SECURITY": {
+        "http_status": 403,
+        "requires_api_key": False,
+        "action": "fix_license_file_permissions",
         "upgrade_url": _DEFAULT_INSTALL_URL,
         "account_url": _DEFAULT_ACCOUNT_URL,
     },
@@ -556,6 +663,14 @@ def format_license_auth_error(detail, *, keyfile_hint="bin/linux/config.json", e
     clean_dev = sanitize_device_id(device_id)
     parsed = parse_auth_guidance(detail)
     if parsed is not None:
+        if parsed["error_code"] == "INVALID_API_KEY":
+            base_msg = str(parsed.get("message") or "").strip()
+            if "purchase a valid license" not in base_msg.lower():
+                inv_lead = (
+                    f"Your QuantFunc API key is invalid or expired. Please sign in at {_DEFAULT_ACCOUNT_URL} "
+                    "to purchase a valid license, or update your API key."
+                )
+                parsed["message"] = f"{inv_lead} ({base_msg})" if base_msg else inv_lead
         out = (
             f"[QF_GUIDANCE:{parsed['error_code']}] {parsed['message']} "
             f"(pricing: {parsed['upgrade_url']} | account: {parsed['account_url']})"
@@ -650,47 +765,51 @@ def format_license_auth_error(detail, *, keyfile_hint="bin/linux/config.json", e
             emit_auth_guidance(ev)
         _log_auth_guidance(out, clean_dev)
         return out
-    if "LIC_" in msg or "license" in low or "QF_ERR_AUTH" in msg:
-        out = (
-            f"QuantFunc license check failed: manage your subscription at {_DEFAULT_ACCOUNT_URL}, "
-            f"or enter an API key (qf_...) in the loader's api_key field / QUANTFUNC_API_KEY / {keyfile_hint}. "
-            f"Official formats and community-standard 4-bit weights stay free and offline on single-GPU ({msg})."
-        )
+    def _emit_and_log(code, text):
         if emit_event:
-            meta = _GUIDANCE_CODE_DEFAULTS["API_KEY_REQUIRED"]
+            meta = _GUIDANCE_CODE_DEFAULTS[code]
             ev = {
-                "error_code": "API_KEY_REQUIRED",
+                "error_code": code,
                 "known_code": True,
                 "http_status": meta["http_status"],
                 "requires_api_key": meta["requires_api_key"],
                 "action": meta["action"],
-                "message": out,
+                "message": text,
                 "upgrade_url": meta["upgrade_url"],
                 "account_url": meta["account_url"],
             }
             if clean_dev:
                 ev["device_id"] = clean_dev
             emit_auth_guidance(ev)
-        _log_auth_guidance(out, clean_dev)
-        return out
-    out = (
-        f"QuantFunc API key or subscription check failed: enter a valid key (qf_...) in the loader's api_key "
-        f"field, set QUANTFUNC_API_KEY, update {keyfile_hint}, or manage your account at {_DEFAULT_ACCOUNT_URL} ({msg})."
+        _log_auth_guidance(text, clean_dev)
+        return text
+
+    if "LIC_FILE_SECURITY" in msg:
+        return _emit_and_log(
+            "LIC_FILE_SECURITY",
+            f"QuantFunc local file security check failed: verify ownership and permissions on your QuantFunc "
+            f"config directory (see {_DEFAULT_INSTALL_URL} or {_DEFAULT_ACCOUNT_URL}) ({msg}).",
+        )
+    if "API_KEY_REQUIRED" in msg or "KM_NEED_KEY" in msg:
+        return _emit_and_log(
+            "API_KEY_REQUIRED",
+            f"QuantFunc API key required: sign in at {_DEFAULT_ACCOUNT_URL} to get an API key "
+            f"({_DEFAULT_UPGRADE_URL}), and enter it (qf_...) in the loader's api_key field, "
+            f"set QUANTFUNC_API_KEY, or update {keyfile_hint} ({msg}).",
+        )
+    lead = (
+        f"Your QuantFunc API key is invalid or expired. Please sign in at {_DEFAULT_ACCOUNT_URL} to purchase "
+        f"a valid license ({_DEFAULT_UPGRADE_URL})"
     )
-    if emit_event:
-        meta = _GUIDANCE_CODE_DEFAULTS["API_KEY_REQUIRED"]
-        ev = {
-            "error_code": "API_KEY_REQUIRED",
-            "known_code": True,
-            "http_status": meta["http_status"],
-            "requires_api_key": meta["requires_api_key"],
-            "action": meta["action"],
-            "message": out,
-            "upgrade_url": meta["upgrade_url"],
-            "account_url": meta["account_url"],
-        }
-        if clean_dev:
-            ev["device_id"] = clean_dev
-        emit_auth_guidance(ev)
-    _log_auth_guidance(out, clean_dev)
-    return out
+    if "LIC_" in msg or "license" in low or "QF_ERR_AUTH" in msg:
+        return _emit_and_log(
+            "INVALID_API_KEY",
+            f"{lead}, or enter a valid API key (qf_...) in the loader's api_key "
+            f"field / QUANTFUNC_API_KEY / {keyfile_hint}. "
+            f"Official formats and community-standard 4-bit weights stay free and offline on single-GPU ({msg}).",
+        )
+    return _emit_and_log(
+        "INVALID_API_KEY",
+        f"{lead}, or enter a valid API key (qf_...) in the loader's api_key "
+        f"field, set QUANTFUNC_API_KEY, or update {keyfile_hint} ({msg}).",
+    )

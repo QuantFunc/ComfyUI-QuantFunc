@@ -815,5 +815,76 @@ def test_preflight_accepts_v3_packed_and_managed_kv_and_rejects_spoofed_dense(tm
         q_fibo2._require_fibo2_checkpoint(str(p_spoof), latent_channels=128)
 
 
+def test_attention_mask_noop_all_ones_and_fail_closed_mutations():
+    import inspect
+    import textwrap
+
+    model, _ = _make_fibo2_model()
+    ctx = torch.randn(1, 32, 46080, dtype=torch.bfloat16)
+    noise = torch.randn(1, 128, 4, 4, dtype=torch.float32)
+
+    assert "attention_mask" in q_fibo2.QFFibo2Model._ENGINE_IGNORED_COND_KEYS
+
+    # Positive: 1D and 2D all-ones attention_mask across int64, bool, float32, bfloat16 pass as no-ops
+    for dtype in (torch.int64, torch.bool, torch.float32, torch.bfloat16):
+        for shape in ((32,), (1, 32), (2, 32)):
+            mask = torch.ones(shape, dtype=dtype)
+            out = model.extra_conds(cross_attn=ctx, noise=noise, attention_mask=mask)
+            assert "c_crossattn" in out
+            assert "attention_mask" not in out
+
+    # Negative & boundary: non-all-1, sum==numel trick, NaN/-inf, empty, complex, 0D, 3D/4D, non-Tensor all fail closed
+    bad_masks = (
+        torch.tensor([[1, 1, 0]], dtype=torch.int64),
+        torch.tensor([2, 0], dtype=torch.int64),
+        torch.tensor([[1.0, float("nan")]], dtype=torch.float32),
+        torch.tensor([[1.0, float("-inf")]], dtype=torch.float32),
+        torch.ones(1, 0, dtype=torch.float32),
+        torch.ones(0, dtype=torch.int64),
+        torch.ones(1, 4, dtype=torch.complex64),
+        torch.tensor(1, dtype=torch.int64),
+        torch.ones(1, 4, 4, dtype=torch.float32),
+        torch.ones(1, 1, 4, 4, dtype=torch.float32),
+        "x",
+    )
+    for bad_mask in bad_masks:
+        with pytest.raises(RuntimeError, match="attention_mask"):
+            model.extra_conds(cross_attn=ctx, noise=noise, attention_mask=bad_mask)
+
+    # Scoping negative: other ignored keys with all-ones 2D tensor still fail closed
+    with pytest.raises(RuntimeError, match="pooled_output"):
+        model.extra_conds(cross_attn=ctx, noise=noise, pooled_output=torch.ones(1, 4, dtype=torch.float32))
+
+    # Mutation arms on _is_noop_all_ones_text_mask
+    fn = model._is_noop_all_ones_text_mask
+    src = textwrap.dedent(inspect.getsource(fn)).replace("@staticmethod\n", "", 1)
+
+    def _compile_mut(mut_src, label):
+        ns = {"torch": torch}
+        exec(compile(mut_src, f"<mut:{label}>", "exec"), ns)
+        return ns["_is_noop_all_ones_text_mask"]
+
+    # M-A: sum() == numel() allows [2, 0] -> negative assertion must turn RED
+    assert "torch.all(val == 1).item()" in src
+    mut_sum = _compile_mut(
+        src.replace("torch.all(val == 1).item()", "val.sum().item() == val.numel()", 1),
+        "sum_eq_numel",
+    )
+    with pytest.raises(AssertionError):
+        assert not mut_sum(torch.tensor([2, 0], dtype=torch.int64))
+
+    # M-B: dropping ndim check allows 3D spatial mask -> negative assertion must turn RED
+    assert " or val.ndim not in (1, 2)" in src
+    mut_ndim = _compile_mut(src.replace(" or val.ndim not in (1, 2)", "", 1), "no_ndim")
+    with pytest.raises(AssertionError):
+        assert not mut_ndim(torch.ones(1, 4, 4, dtype=torch.float32))
+
+    # M-C: dropping is_complex() allows complex 1+0j mask -> negative assertion must turn RED
+    assert " or val.is_complex()" in src
+    mut_cplx = _compile_mut(src.replace(" or val.is_complex()", "", 1), "no_complex")
+    with pytest.raises(AssertionError):
+        assert not mut_cplx(torch.ones(1, 4, dtype=torch.complex64))
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main(["-p", "no:cacheprovider", __file__]))

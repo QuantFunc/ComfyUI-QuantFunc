@@ -67,16 +67,16 @@ const CODE_META = {
     en: {
       title: "Invalid or Revoked API Key",
       summary:
-        "The configured QuantFunc API key was rejected or has been revoked. Please check your key in your QuantFunc account and update the loader api_key field, QUANTFUNC_API_KEY, or config.json.",
-      upgradeLabel: "View Plans",
-      accountLabel: "Check API Key in Account",
+        `Your QuantFunc API key is invalid or expired. Please sign in at ${DEFAULT_ACCOUNT_URL} to purchase a valid license (${DEFAULT_UPGRADE_URL}), or update the loader api_key field, QUANTFUNC_API_KEY, or config.json.`,
+      upgradeLabel: "View Plans & Purchase",
+      accountLabel: "Sign In & Manage Account",
     },
     zh: {
       title: "API Key 无效或已失效",
       summary:
-        "当前配置的 QuantFunc API Key 无效或已被停用。请前往账户核对有效密钥，并在加载器 api_key 栏、QUANTFUNC_API_KEY 或 config.json 中重新填写。",
-      upgradeLabel: "查看套餐",
-      accountLabel: "前往账户核对 Key",
+        `您的 QuantFunc API Key 无效或已失效。请登录官网（${DEFAULT_ACCOUNT_URL}）购买有效授权（${DEFAULT_UPGRADE_URL}），或在加载器 api_key 栏、QUANTFUNC_API_KEY 或 config.json 中更新有效密钥。`,
+      upgradeLabel: "查看套餐并购买",
+      accountLabel: "登录官网账户",
     },
   },
   SUBSCRIPTION_REQUIRED: {
@@ -236,6 +236,106 @@ const CODE_META = {
       summary:
         "检测到本机为 RTX 50 系列或 RTX PRO 6000（Blackwell SM120）显卡，该模型请使用 *_nvfp4.safetensors 权重文件替代 INT4 权重后重新加载。",
       upgradeLabel: "查看 NVFP4 权重下载",
+      accountLabel: "管理我的账户",
+    },
+  },
+  TRIAL_ACCOUNT_LOGIN_REQUIRED: {
+    requiresApiKey: true,
+    action: "sign_in_and_set_api_key",
+    upgradeUrl: DEFAULT_UPGRADE_URL,
+    accountUrl: DEFAULT_ACCOUNT_URL,
+    en: {
+      title: "QuantFunc Account Sign-In Required for Trial",
+      summary:
+        "Please sign in to your QuantFunc account to activate the 7-day GPU trial, then set your API key (qf_...) in the loader api_key field, QUANTFUNC_API_KEY, or config.json.",
+      upgradeLabel: "View Plans",
+      accountLabel: "Sign In & Get API Key",
+    },
+    zh: {
+      title: "需要登录 QuantFunc 账号以启用试用",
+      summary:
+        "请先登录 QuantFunc 账号以激活 7 天试用，并在加载器 api_key 栏、QUANTFUNC_API_KEY 或 config.json 中填写您的 API Key（qf_...）。",
+      upgradeLabel: "查看套餐",
+      accountLabel: "登录并获取 API Key",
+    },
+  },
+  EMAIL_VERIFICATION_REQUIRED: {
+    requiresApiKey: false,
+    action: "verify_email",
+    upgradeUrl: DEFAULT_UPGRADE_URL,
+    accountUrl: DEFAULT_ACCOUNT_URL,
+    en: {
+      title: "Email Verification Required",
+      summary:
+        "Please verify your email address in your QuantFunc account before starting a trial or accessing commercial features.",
+      upgradeLabel: "View Plans",
+      accountLabel: "Verify Email in Account",
+    },
+    zh: {
+      title: "需要完成邮箱验证",
+      summary:
+        "请先在 QuantFunc 账户中心完成邮箱验证，验证后即可开始试用或使用商用加速功能。",
+      upgradeLabel: "查看套餐",
+      accountLabel: "前往账户验证邮箱",
+    },
+  },
+  DISPOSABLE_EMAIL_NOT_ALLOWED: {
+    requiresApiKey: false,
+    action: "use_standard_email",
+    upgradeUrl: DEFAULT_UPGRADE_URL,
+    accountUrl: DEFAULT_ACCOUNT_URL,
+    en: {
+      title: "Standard Email Address Required",
+      summary:
+        "Disposable or temporary email addresses cannot be used to activate a QuantFunc trial. Please register with a standard email address in your account portal.",
+      upgradeLabel: "View Plans",
+      accountLabel: "Open Account Portal",
+    },
+    zh: {
+      title: "请使用常规邮箱地址",
+      summary:
+        "不支持使用临时或一次性邮箱激活 QuantFunc 试用，请更换为常规邮箱地址后重试。",
+      upgradeLabel: "查看套餐",
+      accountLabel: "前往账户中心",
+    },
+  },
+  LICENSE_USER_MISMATCH: {
+    requiresApiKey: true,
+    action: "check_api_key",
+    upgradeUrl: DEFAULT_UPGRADE_URL,
+    accountUrl: DEFAULT_ACCOUNT_URL,
+    en: {
+      title: "License Does Not Match Active API Key",
+      summary:
+        "The cached offline license belongs to a different QuantFunc account than the active API key. Verify your API key in the loader api_key field, QUANTFUNC_API_KEY, or config.json.",
+      upgradeLabel: "View Plans",
+      accountLabel: "Check API Key in Account",
+    },
+    zh: {
+      title: "本地授权与当前 API Key 账号不匹配",
+      summary:
+        "本机缓存的离线授权文件与当前配置的 API Key 属于不同账号。请核对加载器 api_key 栏、QUANTFUNC_API_KEY 或 config.json 中的密钥。",
+      upgradeLabel: "查看套餐",
+      accountLabel: "前往账户核对 Key",
+    },
+  },
+  LIC_FILE_SECURITY: {
+    requiresApiKey: false,
+    action: "fix_license_file_permissions",
+    upgradeUrl: DEFAULT_INSTALL_URL,
+    accountUrl: DEFAULT_ACCOUNT_URL,
+    en: {
+      title: "License File Permission Check Failed",
+      summary:
+        "The local QuantFunc license file failed security checks (for example, overly broad file permissions or an unsafe link). Follow the install guide to fix permissions or remove and re-issue the file.",
+      upgradeLabel: "Install & Permission Guide",
+      accountLabel: "Manage Account",
+    },
+    zh: {
+      title: "本地授权文件安全权限校验未通过",
+      summary:
+        "本机 QuantFunc 授权文件未通过安全校验（例如权限过宽或存在不安全链接）。请参考安装指引修复文件权限，或重新签发授权文件。",
+      upgradeLabel: "安装与权限修复指引",
       accountLabel: "管理我的账户",
     },
   },

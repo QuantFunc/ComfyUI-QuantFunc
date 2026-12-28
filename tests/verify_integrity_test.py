@@ -202,9 +202,9 @@ class VerifyIntegrityTests(unittest.TestCase):
         cn_urls = self.mod.build_download_urls(manifest, asset, mirror="cn")
         self.assertEqual([s for s, _ in global_urls], ["r2"])
         self.assertEqual([s for s, _ in cn_urls], ["r2"])
-        self.assertEqual(global_urls[0][1], "https://releases.quantfunc.com/engine/0.0.30/linux/libquantfunc.so")
+        self.assertEqual(global_urls[0][1], "https://releases.quantfunc.com/engine/0.0.31/linux/libquantfunc.so")
         win_urls = self.mod.build_download_urls(manifest, win_asset, mirror="global")
-        self.assertEqual(win_urls, [("r2", "https://releases.quantfunc.com/engine/0.0.30/windows/quantfunc.dll")])
+        self.assertEqual(win_urls, [("r2", "https://releases.quantfunc.com/engine/0.0.31/windows/quantfunc.dll")])
         for _src, url in global_urls + win_urls:
             self.assertNotIn("api." + "github.com", url.lower())
             self.assertNotIn(".r2.dev", url.lower())
@@ -840,7 +840,7 @@ class VerifyIntegrityTests(unittest.TestCase):
         self.assertIn("subprocess", imported)
 
     def test_mutation_m_c14_phase_a_manifest_and_url_builder(self) -> None:
-        """M-C14: mutating build_download_urls or manifest engine_version breaks Phase-A 0.0.30 contract."""
+        """M-C14: mutating build_download_urls or manifest engine_version breaks Phase-A 0.0.31 contract."""
         import types as _types  # noqa: PLC0415
 
         src = _SCRIPT_PATH.read_text(encoding="utf-8")
@@ -859,11 +859,26 @@ class VerifyIntegrityTests(unittest.TestCase):
                 self.test_manifest_schema_and_mirror_order()
 
         manifest = json.loads(_MANIFEST_PATH.read_text(encoding="utf-8"))
-        self.assertEqual(manifest.get("engine_version"), "0.0.30")
+        self.assertEqual(manifest.get("engine_version"), "0.0.31")
         self.assertEqual(manifest.get("status"), "RELEASED")
-        mut_mf = copy.deepcopy(manifest)
-        mut_mf["engine_version"] = "0.0.31"
-        self.assertNotEqual(mut_mf.get("engine_version"), "0.0.30")
+        self.assertEqual(self.mod.validate_manifest(manifest, require_hashes=True), [])
+
+        # Feed mutated engine_version / release_tag / rel_path through REAL validate_manifest (must reject!)
+        mut_ver = copy.deepcopy(manifest)
+        mut_ver["engine_version"] = "0.0.30"
+        errs_ver = self.mod.validate_manifest(mut_ver, require_hashes=False)
+        self.assertTrue(errs_ver, "validate_manifest must reject engine_version/release_tag mismatch")
+        self.assertTrue(any("mismatch" in e for e in errs_ver), errs_ver)
+
+        mut_tag = copy.deepcopy(manifest)
+        mut_tag["release_tag"] = "engine-0.0.30"
+        errs_tag = self.mod.validate_manifest(mut_tag, require_hashes=False)
+        self.assertTrue(errs_tag, "validate_manifest must reject release_tag/engine_version mismatch")
+
+        mut_rel = copy.deepcopy(manifest)
+        mut_rel["platforms"]["linux"]["cuda_majors"]["13"]["host"]["rel_path"] = "0.0.30/linux/libquantfunc.so"
+        errs_rel = self.mod.validate_manifest(mut_rel, require_hashes=False)
+        self.assertTrue(errs_rel, "validate_manifest must reject rel_path version mismatch")
 
 
 if __name__ == "__main__":

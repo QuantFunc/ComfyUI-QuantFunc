@@ -518,9 +518,12 @@ class TestC_P0_1(unittest.TestCase):
             self.assertEqual(lib.unload_vram_calls, 0)
             self.assertEqual(lib.destroy_calls, 1)
             self.assertGreaterEqual(aux_hits[0], 1)
-            self.assertEqual(holder.cache_ram_bytes(), 0)
+            self.assertGreater(holder.cache_ram_bytes(), 0)
             self.assertTrue(holder._retired_for_reopen)
             self.assertFalse(holder._closed)
+            # Evict CPU cache explicitly before testing transient reopen create failure
+            holder.clear_caches()
+            self.assertEqual(holder.cache_ram_bytes(), 0)
 
             # (b) Transient create failure keeps _retired_for_reopen=True, _closed=False (retryable!)
             with self.assertRaises(RuntimeError):
@@ -863,8 +866,8 @@ class TestC_P0_4(unittest.TestCase):
         )
         mut_drop_shield = _compile_mutated_fn(
             _util._install_vram_lifecycle_hooks,
-            "with qfe.active_stage_patchers(*all_dedup):\n                    return orig_load_models_gpu(models_list, *args, **kwargs)",
-            "return orig_load_models_gpu(models_list, *args, **kwargs)",
+            "with qfe.active_stage_patchers(*all_dedup):",
+            "if True:",
         )
         with _patch_comfy(model_management=mm_a):
             mut_drop_shield()
@@ -946,8 +949,10 @@ class TestC_P0_5(unittest.TestCase):
                  mock.patch("qf_internal.runtime_policy._engine_facade.say", side_effect=lambda msg: logs.append(str(msg))):
                 (c1,) = loader.load_clip(p1.name, type="qwen_image", _folder_paths=fp, _lib=lib)
                 self.assertEqual(lib.probe_calls, 1)
-                self.assertEqual(lib.create_calls, 1)
+                self.assertEqual(lib.create_calls, 0)
                 self.assertTrue(any("loaded" in s for s in logs))
+                c1._qf_fast_clip_holder._ensure_handle_open()
+                self.assertEqual(lib.create_calls, 1)
                 logs.clear()
                 # Cache hit: 0 probe/create, logs 'reused'
                 (c1_hit,) = loader.load_clip(p1.name, type="qwen_image", _folder_paths=fp, _lib=lib)
@@ -1059,7 +1064,7 @@ class TestC_P0_5(unittest.TestCase):
                 p.write_bytes(p.read_bytes() + b"\x00")
                 (c_after_stat,) = loader.load_clip(p.name, type="qwen_image", _folder_paths=fp, _lib=lib)
                 self.assertIsNot(c_after_stat, c_after_close)
-                # POST /free (unload_all_models) clears _CLIP_CACHE
+                # POST /free (unload_all_models) retires native handles while soft-keeping <= 256 MiB CPU caches
                 mm_stub = SimpleNamespace(
                     current_loaded_models=[],
                     unload_all_models=lambda: None,
@@ -1070,15 +1075,29 @@ class TestC_P0_5(unittest.TestCase):
                 with _patch_comfy(model_management=mm_stub):
                     _util._install_vram_lifecycle_hooks()
                     mm_stub.unload_all_models()
-                self.assertEqual(len(_cn._CLIP_CACHE), 0)
-                # low-RAM extra_ram_release clears _CLIP_CACHE
+                self.assertEqual(len(_cn._CLIP_CACHE), 2)
+                for _ck, _c_obj in _cn._CLIP_CACHE.items():
+                    self.assertIsNone(_c_obj._qf_fast_clip_holder.clip_handle)
+                # low-RAM extra_ram_release retires native handle and soft-keeps <= 256 MiB cache
                 (c_ram,) = loader.load_clip(p.name, type="qwen_image", _folder_paths=fp, _lib=lib)
                 c_ram._qf_fast_clip_holder.encode(input_ids_host=torch.tensor([[3, 4]], dtype=torch.int32), torch_mod=torch)
-                self.assertEqual(len(_cn._CLIP_CACHE), 1)
+                self.assertIsNotNone(c_ram._qf_fast_clip_holder.clip_handle)
                 cmm_stub = SimpleNamespace(extra_ram_release=lambda _t, *_a, **_kw: 0)
                 with _patch_comfy(model_management=mm_stub, memory_management=cmm_stub):
                     _util._install_host_ram_release()
                     cmm_stub.extra_ram_release(1024 << 20)
+                self.assertIsNone(c_ram._qf_fast_clip_holder.clip_handle)
+                self.assertGreater(c_ram._qf_fast_clip_holder.cache_ram_bytes(), 0)
+                # Explicit release_all (default preserve_small_cpu_caches=False) clears _CLIP_CACHE completely
+                _creg.CACHE_REGISTRY.release_pool(
+                    "qf_fast_clip.clip_caches",
+                    _creg.UnloadContext(
+                        mode="release_all",
+                        device_id=None,
+                        active_ids=frozenset(),
+                        active_idents=frozenset(),
+                    ),
+                )
                 self.assertEqual(len(_cn._CLIP_CACHE), 0)
 
     def test_cond_cache_full_matrix_inference_mode_mt_and_zero_d2h(self):
@@ -2313,8 +2332,8 @@ class TestC_P0_3_And_P1(unittest.TestCase):
         self.assertLess(seq_real.index("release_pool"), seq_real.index("offload_all_vram"))
         mut_hooks = _compile_mutated_fn(
             _util._install_vram_lifecycle_hooks,
-            '                try:\n                    qfe._qf_cache_reg.CACHE_REGISTRY.release_pool("qf_fast_clip.clip_caches", unload_ctx)\n                except Exception as exc:  # noqa: BLE001\n                    _log.warning("[qf_native] post-detach FastCLIP cache release skipped: %s", ascii(exc))',
-            '                try:\n                    qfe._qf_cache_reg.CACHE_REGISTRY.offload_all_vram(unload_ctx)\n                except Exception:\n                    pass\n                qfe._qf_cache_reg.CACHE_REGISTRY.release_pool("qf_fast_clip.clip_caches", unload_ctx)',
+            '                try:\n                    hard_freed += max(\n                        0,\n                        int(qfe._qf_cache_reg.CACHE_REGISTRY.release_pool("qf_fast_clip.clip_caches", unload_ctx) or 0),\n                    )\n                except Exception as exc:  # noqa: BLE001\n                    _log.warning("[qf_native] post-detach FastCLIP cache release skipped: %s", ascii(exc))',
+            '                try:\n                    qfe._qf_cache_reg.CACHE_REGISTRY.offload_all_vram(unload_ctx)\n                except Exception:\n                    pass\n                hard_freed += max(\n                    0,\n                    int(qfe._qf_cache_reg.CACHE_REGISTRY.release_pool("qf_fast_clip.clip_caches", unload_ctx) or 0),\n                )',
         )
         mm_m6_mut = SimpleNamespace(
             current_loaded_models=[],
@@ -2369,7 +2388,8 @@ class TestC_P2(unittest.TestCase):
                         _lib=lib_k,
                         _native_builder=lambda **_kw: (_ for _ in ()).throw(KeyboardInterrupt()),
                     )
-            self.assertEqual(lib_k.destroy_calls, 1)
+            self.assertEqual(lib_k.create_calls, 0)
+            self.assertEqual(lib_k.destroy_calls, 0)
 
         # (3) qwenimage21.current_patcher uses weakref.ref
         qm = _q21.QFQwenImage21Model.__new__(_q21.QFQwenImage21Model)

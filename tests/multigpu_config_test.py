@@ -1562,7 +1562,9 @@ def test_cfg_context_pairs_allowlist_and_auto_b2():
         qfe = env.qfe
         qfmp = env.mods["qf_modelpatcher"]
         assert "cfg_context_pairs" in qfe.SESSION_OPTIONS_ALLOWLIST
-        assert len(qfe.SESSION_OPTIONS_ALLOWLIST) == 48
+        assert "ref_mask_flag" in qfe.SESSION_OPTIONS_ALLOWLIST
+        assert "step_cache_diff_beta" in qfe.SESSION_OPTIONS_ALLOWLIST
+        assert len(qfe.SESSION_OPTIONS_ALLOWLIST) == 50
 
         lib30 = env.FakeSessionLib(version_bytes=b"0.0.30")
         lib29 = env.FakeSessionLib(version_bytes=b"0.0.29")
@@ -3568,12 +3570,13 @@ def test_all_17_loaders_expose_gpu_devices_and_pos_validate_inputs():
             "QuantFuncLTXLoader", "QuantFuncKrea2Loader", "QuantFuncQwenImage21Loader",
             "QuantFuncH3Loader", "QuantFuncH3ImageLoader", "QuantFuncMOSSImageLoader",
             "QuantFuncFlux2Loader", "QuantFuncFlux3Loader", "QuantFuncQwenImageLoader",
-            "QuantFuncWan22Loader", "QuantFuncIdeogram46Loader", "QuantFuncZImageLoader",
-            "QuantFuncFibo2Loader",
+            "QuantFuncWan22Loader", "QuantFuncScail2Loader", "QuantFuncIdeogram46Loader",
+            "QuantFuncZImageLoader", "QuantFuncFibo2Loader",
         )
         vsr_loaders = (
             "QuantFuncPSSRLoader", "QuantFuncSeedVR2Loader",
             "QuantFuncRelayVSRLoader", "QuantFuncFlashVSRLoader",
+            "QuantFuncKandinskyImageSRLoader", "QuantFuncKandinskyVideoSRLoader",
         )
         for name in dit_loaders + vsr_loaders:
             cls = mappings[name]

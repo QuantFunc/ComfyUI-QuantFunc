@@ -329,6 +329,11 @@ class AuthGuidancePython(unittest.TestCase):
             ("GPU_COUNT_LIMIT_EXCEEDED", False, "upgrade", 403),
             ("BINDING_OFFLINE_LOCKED", False, "manage_devices", 409),
             ("K_SM120_USE_NVFP4", False, "use_nvfp4", 400),
+            ("TRIAL_ACCOUNT_LOGIN_REQUIRED", True, "sign_in_and_set_api_key", 403),
+            ("EMAIL_VERIFICATION_REQUIRED", False, "verify_email", 403),
+            ("DISPOSABLE_EMAIL_NOT_ALLOWED", False, "use_standard_email", 403),
+            ("LICENSE_USER_MISMATCH", True, "check_api_key", 403),
+            ("LIC_FILE_SECURITY", False, "fix_license_file_permissions", 403),
         ]
         self.assertEqual({c for c, *_ in cases}, set(ak._GUIDANCE_CODE_DEFAULTS.keys()))
         for code, req_key, action, status in cases:
@@ -879,6 +884,9 @@ class AuthGuidancePython(unittest.TestCase):
                         fc_calls.append("create")
                         return qfc.QF_ERR_AUTH
 
+                    def qf_clip_destroy(self, _h):
+                        return None
+
                 fp_clip = types.SimpleNamespace(
                     get_full_path_or_raise=lambda _f, _n: st_path,
                     get_folder_paths=lambda _f: [tmp],
@@ -896,6 +904,8 @@ class AuthGuidancePython(unittest.TestCase):
                                 "is_standard_fp_or_fp8": True,
                                 "quant_formats": (),
                                 "tensors": {},
+                                "data_start": 8 + len(hb),
+                                "metadata": {},
                             },
                         ),
                         mock.patch.object(qfe, "has_native_clip_api", return_value=True),
@@ -904,11 +914,27 @@ class AuthGuidancePython(unittest.TestCase):
                         ),
                     ):
                         with self.assertRaises(RuntimeError) as ctx:
-                            qf_fc.QuantFuncFastCLIP().load_clip(
-                                "clip.safetensors", type="sd3", _folder_paths=fp_clip, _lib=_FastClipAuthLib()
-                            )
+                            if fail_stage == "probe":
+                                qf_fc.QuantFuncFastCLIP().load_clip(
+                                    "clip.safetensors", type="sd3", _folder_paths=fp_clip, _lib=_FastClipAuthLib()
+                                )
+                            else:
+                                (clip_obj,) = qf_fc.QuantFuncFastCLIP().load_clip(
+                                    "clip.safetensors",
+                                    type="sd3",
+                                    _folder_paths=fp_clip,
+                                    _lib=_FastClipAuthLib(),
+                                    _native_builder=lambda **kw: types.SimpleNamespace(
+                                        _qf_fast_clip_holder=kw["holder"]
+                                    ),
+                                )
+                                try:
+                                    clip_obj._qf_fast_clip_holder._ensure_handle_open()
+                                finally:
+                                    clip_obj._qf_fast_clip_holder.close()
                     self.assertTrue(str(ctx.exception).startswith("[QF_GUIDANCE:TRIAL_EXPIRED_SUBSCRIBE_REQUIRED]"))
                     self.assertEqual(fc_calls[0], "auth")
+                    self.assertIn(fail_stage, fc_calls)
                     self.assertEqual(len(emitted), 1)
 
                 # 7. qf_h3_latent_upscaler: require_native=False still fails closed on QF_ERR_AUTH and passes clean JSON
@@ -1348,12 +1374,22 @@ class AuthGuidancePython(unittest.TestCase):
                 try:
                     e1 = qf_regen._acquire_upscaler_entry(hit_lib, st_path, 0, api_key_override=KEY)
                     self.assertEqual(hit_calls, [("auth", KEY), ("create",)])
+                    # Same-key hit reuses e1 and re-syncs auth
+                    e1_hit = qf_regen._acquire_upscaler_entry(hit_lib, st_path, 0, api_key_override=KEY)
+                    self.assertIs(e1_hit, e1)
+                    self.assertEqual(hit_calls, [("auth", KEY), ("create",), ("auth", KEY)])
+                    # Different key (KEY2) MUST isolate (zero cross-credential reuse!)
                     e2 = qf_regen._acquire_upscaler_entry(hit_lib, st_path, 0, api_key_override=KEY2)
-                    self.assertIs(e2, e1)
-                    self.assertEqual(hit_calls, [("auth", KEY), ("create",), ("auth", KEY2)])
+                    self.assertIsNot(e2, e1)
+                    self.assertEqual(hit_calls, [("auth", KEY), ("create",), ("auth", KEY), ("auth", KEY2), ("create",)])
+                    # Unset override (empty default key) MUST isolate from both KEY and KEY2
                     e3 = qf_regen._acquire_upscaler_entry(hit_lib, st_path, 0, api_key_override=None)
-                    self.assertIs(e3, e1)
-                    self.assertEqual(hit_calls, [("auth", KEY), ("create",), ("auth", KEY2)])
+                    self.assertIsNot(e3, e1)
+                    self.assertIsNot(e3, e2)
+                    self.assertEqual(
+                        hit_calls,
+                        [("auth", KEY), ("create",), ("auth", KEY), ("auth", KEY2), ("create",), ("auth", ""), ("create",)],
+                    )
                 finally:
                     with qf_regen._UPSCALER_CACHE_LOCK:
                         qf_regen._UPSCALER_CACHE.clear()
@@ -1617,6 +1653,7 @@ class Route(unittest.TestCase):
             skip(self, "aiohttp is not installed")
         self.dir = tempfile.mkdtemp(prefix="qf_apikey_cfg_")
         self.addCleanup(shutil.rmtree, self.dir, True)
+        self.addCleanup(ak.set_session_key_override, None)
         self.keyfile = os.path.join(self.dir, "config.json")
         routes = web.RouteTableDef()
         ak.register_route(routes, lambda: self.keyfile)
@@ -1821,6 +1858,214 @@ class Route(unittest.TestCase):
             self.assertEqual(emitted[idx][1].get("device_id"), g1_uuid, idx)
         self.assertNotIn("device_id", emitted[6][1])
 
+    def test_format_license_auth_error_invalid_key_and_purchase_wording(self):
+        expected_lead = (
+            "Your QuantFunc API key is invalid or expired. Please sign in at "
+            "https://www.quantfunc.com/account to purchase a valid license "
+            "(https://www.quantfunc.com/#pricing)"
+        )
+        emitted = []
+        fake_server = types.SimpleNamespace(
+            PromptServer=types.SimpleNamespace(
+                instance=types.SimpleNamespace(send_sync=lambda ev, payload: emitted.append((ev, payload)))
+            )
+        )
+        cases = (
+            (f"QF:KM_ENV_HTTP rejected {KEY}", False),
+            (f"QF_ERR_AUTH LIC_EXPIRED {KEY}", True),
+        )
+        with mock.patch.dict(sys.modules, {"server": fake_server}):
+            for detail, expect_single_gpu in cases:
+                msg = ak.format_license_auth_error(detail, emit_event=True)
+                self.assertTrue(msg.startswith(expected_lead), msg)
+                self.assertIn("https://www.quantfunc.com/account", msg)
+                self.assertIn("https://www.quantfunc.com/#pricing", msg)
+                self.assertIn("QUANTFUNC_API_KEY", msg)
+                self.assertNotIn(KEY, msg)
+                self.assertIn("qf_***", msg)
+                self.assertNotIn(".qf_license", msg.lower())
+                self.assertNotIn("qf_license_path", msg.lower())
+                if expect_single_gpu:
+                    self.assertIn("single-GPU", msg)
+        self.assertEqual(len(emitted), 2)
+        for idx, (ev_name, payload) in enumerate(emitted):
+            self.assertEqual(ev_name, "quantfunc.auth_guidance", idx)
+            self.assertEqual(payload.get("error_code"), "INVALID_API_KEY", idx)
+            self.assertEqual(payload.get("action"), "check_api_key", idx)
+            self.assertTrue(payload.get("message", "").startswith(expected_lead), (idx, payload))
+            self.assertNotIn(KEY, payload.get("message", ""), idx)
+            self.assertIn("qf_***", payload.get("message", ""), idx)
+
+    def test_format_license_auth_error_enhances_server_invalid_api_key_guidance_only(self):
+        emitted = []
+        fake_server = types.SimpleNamespace(
+            PromptServer=types.SimpleNamespace(
+                instance=types.SimpleNamespace(send_sync=lambda ev, payload: emitted.append((ev, payload)))
+            )
+        )
+        raw_srv = (
+            "[QF_GUIDANCE:INVALID_API_KEY] The configured API key is invalid or revoked. "
+            "Please check or regenerate your API key in your QuantFunc account. "
+            "(pricing: https://www.quantfunc.com/#pricing | account: https://www.quantfunc.com/account)"
+        )
+        with mock.patch.dict(sys.modules, {"server": fake_server}):
+            out = ak.format_license_auth_error(raw_srv, emit_event=True)
+            out_twice = ak.format_license_auth_error(out, emit_event=True)
+            other_trial = ak.format_license_auth_error(
+                "[QF_GUIDANCE:TRIAL_EXPIRED_SUBSCRIBE_REQUIRED] Trial ended. "
+                "(pricing: https://www.quantfunc.com/#pricing | account: https://www.quantfunc.com/account)",
+                emit_event=True,
+            )
+            other_rate = ak.format_license_auth_error(
+                "[QF_GUIDANCE:RATE_LIMITED] Too many requests. "
+                "(pricing: https://www.quantfunc.com/#pricing | account: https://www.quantfunc.com/account)",
+                emit_event=True,
+            )
+        self.assertTrue(out.startswith("[QF_GUIDANCE:INVALID_API_KEY] "), out)
+        self.assertIn("Your QuantFunc API key is invalid or expired", out)
+        self.assertIn("purchase a valid license", out)
+        self.assertIn("https://www.quantfunc.com/account", out)
+        self.assertIn("The configured API key is invalid or revoked.", out)
+        self.assertEqual(out_twice, out)
+        self.assertEqual(out.lower().count("purchase a valid license"), 1)
+        self.assertEqual(emitted[0][1]["error_code"], "INVALID_API_KEY")
+        self.assertIn("purchase a valid license", emitted[0][1]["message"])
+        self.assertIn("The configured API key is invalid or revoked.", emitted[0][1]["message"])
+
+        # Negative: other QF_GUIDANCE error codes must NOT be rewritten
+        for untouched in (other_trial, other_rate):
+            self.assertNotIn("purchase a valid license", untouched.lower())
+            self.assertNotIn("Your QuantFunc API key is invalid or expired", untouched)
+        self.assertNotIn("purchase a valid license", emitted[2][1]["message"].lower())
+        self.assertNotIn("purchase a valid license", emitted[3][1]["message"].lower())
+
+        # Mutation: removing the INVALID_API_KEY guidance enhancement turns the assertion RED
+        ak_src = (PLUGIN / "qf_api_key.py").read_text(encoding="utf-8")
+        anchor = '        if parsed["error_code"] == "INVALID_API_KEY":\n'
+        self.assertIn(anchor, ak_src)
+        mut_ns = {"__name__": "_mut_qf_api_key", "__file__": str(PLUGIN / "qf_api_key.py")}
+        exec(compile(ak_src.replace(anchor, "        if False:\n", 1), "<mut:no_inv_enhance>", "exec"), mut_ns)  # noqa: S102
+        mut_out = mut_ns["format_license_auth_error"](raw_srv, emit_event=False)
+        with self.assertRaises(AssertionError):
+            self.assertIn("purchase a valid license", mut_out)
+
+    def test_format_license_auth_error_unstructured_code_classification(self):
+        emitted = []
+        fake_server = types.SimpleNamespace(
+            PromptServer=types.SimpleNamespace(
+                instance=types.SimpleNamespace(send_sync=lambda ev, payload: emitted.append((ev, payload)))
+            )
+        )
+        with mock.patch.dict(sys.modules, {"server": fake_server}):
+            out_need = ak.format_license_auth_error("QF:KM_NEED_KEY missing key", emit_event=True)
+            out_req = ak.format_license_auth_error("HTTP 401 API_KEY_REQUIRED", emit_event=True)
+            out_sec = ak.format_license_auth_error("QF:LIC_FILE_SECURITY bad perms", emit_event=True)
+            out_http = ak.format_license_auth_error(f"QF:KM_ENV_HTTP rejected {KEY}", emit_event=True)
+
+        for msg, idx in ((out_need, 0), (out_req, 1)):
+            self.assertIn("QuantFunc API key required", msg)
+            self.assertIn("https://www.quantfunc.com/account", msg)
+            self.assertIn("https://www.quantfunc.com/#pricing", msg)
+            self.assertNotIn("invalid or expired", msg.lower())
+            self.assertEqual(emitted[idx][1]["error_code"], "API_KEY_REQUIRED")
+            self.assertEqual(emitted[idx][1]["action"], "set_api_key")
+
+        self.assertIn("local file security check failed", out_sec)
+        self.assertIn("https://www.quantfunc.com/install", out_sec)
+        self.assertNotIn("invalid or expired", out_sec.lower())
+        self.assertNotIn(".qf_license", out_sec.lower())
+        self.assertNotIn("qf_license_path", out_sec.lower())
+        self.assertEqual(emitted[2][1]["error_code"], "LIC_FILE_SECURITY")
+        self.assertEqual(emitted[2][1]["action"], "fix_license_file_permissions")
+        self.assertFalse(emitted[2][1]["requires_api_key"])
+
+        self.assertIn("Your QuantFunc API key is invalid or expired", out_http)
+        self.assertIn("purchase a valid license", out_http)
+        self.assertNotIn(KEY, out_http)
+        self.assertEqual(emitted[3][1]["error_code"], "INVALID_API_KEY")
+        self.assertEqual(emitted[3][1]["action"], "check_api_key")
+
+        # Mutation: removing KM_NEED_KEY / API_KEY_REQUIRED and LIC_FILE_SECURITY branches misclassifies both
+        ak_src = (PLUGIN / "qf_api_key.py").read_text(encoding="utf-8")
+        for anchor, sample, expected_code in (
+            ('    if "LIC_FILE_SECURITY" in msg:\n', "QF:LIC_FILE_SECURITY bad perms", "LIC_FILE_SECURITY"),
+            ('    if "API_KEY_REQUIRED" in msg or "KM_NEED_KEY" in msg:\n', "QF:KM_NEED_KEY missing key", "API_KEY_REQUIRED"),
+        ):
+            self.assertIn(anchor, ak_src)
+            mut_emitted = []
+            mut_srv = types.SimpleNamespace(
+                PromptServer=types.SimpleNamespace(
+                    instance=types.SimpleNamespace(send_sync=lambda ev, payload: mut_emitted.append((ev, payload)))
+                )
+            )
+            mut_ns = {"__name__": "_mut_qf_api_key_cls", "__file__": str(PLUGIN / "qf_api_key.py")}
+            exec(compile(ak_src.replace(anchor, "    if False:\n", 1), "<mut:cls>", "exec"), mut_ns)  # noqa: S102
+            with mock.patch.dict(sys.modules, {"server": mut_srv}):
+                mut_ns["format_license_auth_error"](sample, emit_event=True)
+            with self.assertRaises(AssertionError):
+                self.assertEqual(mut_emitted[0][1]["error_code"], expected_code)
+
+    def test_fallback_formatters_wording_and_redaction(self):
+        import ctypes as _ct
+
+        from qf_internal.enhance import crop_stitch
+        from qf_internal.runtime_policy import auth_ui
+
+        expected_lead = (
+            "Your QuantFunc API key is invalid or expired. Please sign in at "
+            "https://www.quantfunc.com/account to purchase a valid license "
+            "(https://www.quantfunc.com/#pricing)"
+        )
+        non_hex_tok = "qf_TestToken_123456"
+        raw_detail = f"\x1b[31mrejected {KEY} and {non_hex_tok}\n\tboom\x00"
+
+        with mock.patch.object(auth_ui, "_qf_api_key", None):
+            out = auth_ui._format_license_auth_error(raw_detail, "bin/linux/config.json")
+        self.assertTrue(out.startswith(expected_lead), out)
+        self.assertIn("QUANTFUNC_API_KEY", out)
+        self.assertIn("qf_***", out)
+        for bad in (KEY, non_hex_tok, "\x1b", "\n", "\t", "\x00"):
+            self.assertNotIn(bad, out)
+
+        class _FakeParams(_ct.Structure):
+            _fields_ = [
+                ("struct_size", _ct.c_uint32),
+                ("full_height", _ct.c_int32),
+                ("full_width", _ct.c_int32),
+                ("num_frames", _ct.c_int32),
+                ("scale_factor", _ct.c_int32),
+                ("align_multiple", _ct.c_int32),
+                ("rank", _ct.c_int32),
+                ("world_size", _ct.c_int32),
+                ("flags", _ct.c_uint32),
+                ("out_tiles", _ct.c_void_p),
+                ("out_tiles_cap", _ct.c_int32),
+                ("out_num_tiles", _ct.POINTER(_ct.c_int32)),
+            ]
+
+        fake_qfc = types.SimpleNamespace(
+            QF_OK=0,
+            QF_ERR_AUTH=2,
+            QF_UPSCALE_TILE_FLAG_ENABLE_RANK_SHARD=1,
+            QFUpscaleTilePlanParams=_FakeParams,
+        )
+        fake_native = types.SimpleNamespace(
+            qf_upscale_plan_tiles=lambda _p: fake_qfc.QF_ERR_AUTH,
+            qf_last_error=lambda: raw_detail.encode("utf-8"),
+        )
+        with (
+            mock.patch.object(crop_stitch._vlm, "_import_qf_modules", return_value=(fake_qfc, None, None)),
+            mock.patch.object(crop_stitch, "_sibling_import", return_value=None),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                crop_stitch._enforce_multigpu_entitlement_direct(fake_native, world_size=2)
+        err_msg = str(ctx.exception)
+        self.assertTrue(err_msg.startswith(expected_lead), err_msg)
+        self.assertIn("QUANTFUNC_API_KEY", err_msg)
+        self.assertIn("qf_***", err_msg)
+        for bad in (KEY, non_hex_tok, "\x1b", "\n", "\t", "\x00"):
+            self.assertNotIn(bad, err_msg)
+
 
 class Retrofit(unittest.TestCase):
     """A7: add_api_key_input on a loader class this plugin has never seen (a loader added later)."""
@@ -1960,7 +2205,9 @@ if _COMFY and (Path(_COMFY) / "comfy/model_management.py").is_file():
                 self.assertEqual(plugin._read_auth(None), (DEFAULT_KEY, "https://from-config.invalid"))
                 self.assertEqual(plugin._read_auth(), (DEFAULT_KEY, "https://from-config.invalid"))
             with clean_env(QUANTFUNC_API_KEY=KEY2, **{qfe._ENV_KEYFILE_OVERRIDE: good}):
-                self.assertEqual(plugin._read_auth(None), (KEY2, DEFAULT_URL))
+                self.assertEqual(plugin._read_auth(None), (KEY2, "https://from-config.invalid"))
+            with clean_env(QUANTFUNC_API_KEY=KEY2, QF_SERVER_URL="https://env-url.invalid", **{qfe._ENV_KEYFILE_OVERRIDE: good}):
+                self.assertEqual(plugin._read_auth(None), (KEY2, "https://env-url.invalid"))
 
         def test_cleared_config_json_falls_back_to_shipped_defaults(self):
             d = tempfile.mkdtemp(prefix="qf_apikey_")
@@ -2002,11 +2249,27 @@ if _COMFY and (Path(_COMFY) / "comfy/model_management.py").is_file():
                 with open(default_file, "w", encoding="utf-8") as fh:
                     json.dump({"api_key": DEFAULT_KEY, "server_url": "https://defaults.invalid"}, fh)
             with clean_env(QUANTFUNC_API_KEY=KEY2, **{qfe._ENV_KEYFILE_OVERRIDE: keyfile}):
-                self.assertEqual(plugin._read_auth(), (KEY2, DEFAULT_URL))
+                self.assertEqual(plugin._read_auth(), (KEY2, "https://defaults.invalid"))
             with clean_env(**{qfe._ENV_KEYFILE_OVERRIDE: keyfile}):
-                self.assertEqual(plugin._read_auth(KEY), (KEY, DEFAULT_URL))
+                self.assertEqual(plugin._read_auth(KEY), (KEY, "https://defaults.invalid"))
+                # Custom user config.json server_url is preserved across ui_key, QUANTFUNC_API_KEY, and multi-GPU auth_ui
+                with open(keyfile, "w", encoding="utf-8") as fh:
+                    json.dump({"api_key": "", "server_url": "https://user-custom.invalid"}, fh)
+                self.assertEqual(plugin._read_auth(KEY), (KEY, "https://user-custom.invalid"))
+                with clean_env(QUANTFUNC_API_KEY=KEY2, **{qfe._ENV_KEYFILE_OVERRIDE: keyfile}):
+                    single_key, single_url = plugin._read_auth()
+                    au_key, au_url, _au_cache = qfe._read_auth_config_defaults()
+                    self.assertEqual((single_key, single_url), (KEY2, "https://user-custom.invalid"))
+                    self.assertEqual((au_key, au_url), (KEY2, "https://user-custom.invalid"))
+                with clean_env(QF_SERVER_URL="https://env-wins.invalid", **{qfe._ENV_KEYFILE_OVERRIDE: keyfile}):
+                    self.assertEqual(plugin._read_auth(KEY), (KEY, "https://env-wins.invalid"))
                 with open(keyfile, "w", encoding="utf-8") as fh:
                     fh.write("{ bad")
+                # Corrupt config.json falls back cleanly to config.default.json server_url for ui_key & QUANTFUNC_API_KEY,
+                # while no-key read still fails closed with RuntimeError.
+                self.assertEqual(plugin._read_auth(KEY), (KEY, "https://defaults.invalid"))
+                with clean_env(QUANTFUNC_API_KEY=KEY2, **{qfe._ENV_KEYFILE_OVERRIDE: keyfile}):
+                    self.assertEqual(plugin._read_auth(), (KEY2, "https://defaults.invalid"))
                 with self.assertRaises(RuntimeError):
                     plugin._read_auth()
 
@@ -2067,6 +2330,8 @@ if _COMFY and (Path(_COMFY) / "comfy/model_management.py").is_file():
                 "QuantFuncSeedVR2Loader": {"dit_name": "seedvr2_ema_3b.safetensors", "vae_name": "vae.safetensors"},
                 "QuantFuncRelayVSRLoader": {"dit_name": "relayvsr_x4.safetensors", "vae_name": "vae.safetensors"},
                 "QuantFuncFlashVSRLoader": {"dit_name": "flashvsr_1_3b.safetensors", "vae_or_tcdecoder_name": "vae.safetensors"},
+                "QuantFuncKandinskyImageSRLoader": {"dit_name": "kandinsky_imagesr_2_base_4b.safetensors", "vae_name": "flux1_vae.safetensors"},
+                "QuantFuncKandinskyVideoSRLoader": {"dit_name": "kandinsky_6_vsr_2_distilled.safetensors", "vae_name": "kvae_3d_2_0.safetensors"},
             }[name]
             with mock.patch.object(vsr_common, "resolve_model_file", side_effect=_capture_pssr):
                 try:
@@ -3289,6 +3554,11 @@ const codes7 = [
   "GPU_COUNT_LIMIT_EXCEEDED",
   "BINDING_OFFLINE_LOCKED",
   "K_SM120_USE_NVFP4",
+  "TRIAL_ACCOUNT_LOGIN_REQUIRED",
+  "EMAIL_VERIFICATION_REQUIRED",
+  "DISPOSABLE_EMAIL_NOT_ALLOWED",
+  "LICENSE_USER_MISMATCH",
+  "LIC_FILE_SECURITY",
   "FUTURE_UNKNOWN_V9",
 ];
 
@@ -3304,6 +3574,9 @@ for (const code of codes7) {
     slots_limit: code === "MACHINE_LIMIT_REACHED" ? 2 : undefined,
   };
   api.emit("quantfunc.auth_guidance", payload);
+  const parsedDef = guidanceMod.parseAuthGuidance(
+    `[QF_GUIDANCE:${code}] Detail for ${code} (pricing: https://invalid.example/ | account: https://invalid.example/)`
+  );
   const enNotice = guidanceMod.buildGuidanceNotice({ ...payload, lang: "en" });
   const zhNotice = guidanceMod.buildGuidanceNotice({ ...payload, lang: "zh" });
   out.all7.push({
@@ -3313,9 +3586,15 @@ for (const code of codes7) {
     warnCount: warns.length,
     warnText: warns[0] ?? "",
     requiresApiKey: Boolean(enNotice?.requires_api_key),
+    parsedRequiresApiKey: Boolean(parsedDef?.requires_api_key),
+    parsedAction: parsedDef?.action ?? "",
+    parsedUpgradeUrl: parsedDef?.upgrade_url ?? "",
+    parsedAccountUrl: parsedDef?.account_url ?? "",
+    parsedKnown: Boolean(parsedDef?.known_code),
     quotaText: enNotice?.quotaText ?? "",
     titleEn: enNotice?.title ?? "",
     summaryEn: enNotice?.summary ?? "",
+    summaryZh: zhNotice?.summary ?? "",
   });
   guidanceMod.closeActiveModal(true);
   clearWarns();
@@ -3494,15 +3773,33 @@ class AuthGuidanceJs(unittest.TestCase):
             "GPU_COUNT_LIMIT_EXCEEDED",
             "BINDING_OFFLINE_LOCKED",
             "K_SM120_USE_NVFP4",
+            "TRIAL_ACCOUNT_LOGIN_REQUIRED",
+            "EMAIL_VERIFICATION_REQUIRED",
+            "DISPOSABLE_EMAIL_NOT_ALLOWED",
+            "LICENSE_USER_MISMATCH",
+            "LIC_FILE_SECURITY",
         }
+        self.assertEqual(expected_known, set(ak._GUIDANCE_CODE_DEFAULTS.keys()))
         self.assertEqual(set(by_code.keys()), expected_known | {"FUTURE_UNKNOWN_V9"})
         for kcode in expected_known:
             self.assertIn(kcode, self.js_src)
             self.assertNotEqual(by_code[kcode]["titleEn"], "QuantFunc Authorization Notice", kcode)
+            py_meta = ak._GUIDANCE_CODE_DEFAULTS[kcode]
+            self.assertTrue(by_code[kcode]["parsedKnown"], kcode)
+            self.assertEqual(by_code[kcode]["parsedRequiresApiKey"], py_meta["requires_api_key"], kcode)
+            self.assertEqual(by_code[kcode]["parsedAction"], py_meta["action"], kcode)
+            self.assertEqual(by_code[kcode]["parsedUpgradeUrl"], py_meta["upgrade_url"], kcode)
+            self.assertEqual(by_code[kcode]["parsedAccountUrl"], py_meta["account_url"], kcode)
         self.assertNotIn("device slots", self.js_src.lower())
         self.assertNotIn("设备名额", self.js_src)
         self.assertNotIn("已绑定设备", self.js_src)
-        for code in ("TRIAL_EXPIRED_SUBSCRIBE_REQUIRED", "API_KEY_REQUIRED", "INVALID_API_KEY"):
+        for code in (
+            "TRIAL_EXPIRED_SUBSCRIBE_REQUIRED",
+            "API_KEY_REQUIRED",
+            "INVALID_API_KEY",
+            "TRIAL_ACCOUNT_LOGIN_REQUIRED",
+            "LICENSE_USER_MISMATCH",
+        ):
             self.assertEqual(by_code[code]["modals"], 0, code)
             self.assertEqual(by_code[code]["bodyChildren"], 0, code)
             self.assertEqual(by_code[code]["warnCount"], 1, code)
@@ -3517,6 +3814,9 @@ class AuthGuidanceJs(unittest.TestCase):
             "GPU_COUNT_LIMIT_EXCEEDED",
             "BINDING_OFFLINE_LOCKED",
             "K_SM120_USE_NVFP4",
+            "EMAIL_VERIFICATION_REQUIRED",
+            "DISPOSABLE_EMAIL_NOT_ALLOWED",
+            "LIC_FILE_SECURITY",
             "FUTURE_UNKNOWN_V9",
         ):
             self.assertEqual(by_code[code]["modals"], 0, code)
@@ -3532,6 +3832,33 @@ class AuthGuidanceJs(unittest.TestCase):
         self.assertIn("NVFP4", by_code["K_SM120_USE_NVFP4"]["titleEn"])
         self.assertIn("nvfp4.safetensors", by_code["K_SM120_USE_NVFP4"]["summaryEn"].lower())
         self.assertIn("NVFP4", self.out["zhTitles"]["K_SM120_USE_NVFP4"])
+        expected_invalid_en = (
+            "Your QuantFunc API key is invalid or expired. Please sign in at "
+            "https://www.quantfunc.com/account to purchase a valid license "
+            "(https://www.quantfunc.com/#pricing)"
+        )
+        expected_invalid_zh = (
+            "您的 QuantFunc API Key 无效或已失效。请登录官网"
+            "（https://www.quantfunc.com/account）购买有效授权"
+        )
+        inv_en = by_code["INVALID_API_KEY"]["summaryEn"]
+        inv_zh = by_code["INVALID_API_KEY"]["summaryZh"]
+        self.assertTrue(inv_en.startswith(expected_invalid_en), inv_en)
+        self.assertIn("QUANTFUNC_API_KEY", inv_en)
+        self.assertTrue(inv_zh.startswith(expected_invalid_zh), inv_zh)
+        self.assertIn("https://www.quantfunc.com/#pricing", inv_zh)
+        self.assertIn("QUANTFUNC_API_KEY", inv_zh)
+        self.assertIn("View Plans & Purchase:", by_code["INVALID_API_KEY"]["warnText"])
+        self.assertIn("Sign In & Manage Account:", by_code["INVALID_API_KEY"]["warnText"])
+        self.assertIn("查看套餐并购买:", self.out["zhWarns"]["INVALID_API_KEY"])
+        self.assertIn("登录官网账户:", self.out["zhWarns"]["INVALID_API_KEY"])
+        for inv_txt in (inv_en, inv_zh):
+            self.assertNotIn(".qf_license", inv_txt.lower())
+            self.assertNotIn("qf_license_path", inv_txt.lower())
+        self.assertNotIn("View Plans:", by_code["LIC_FILE_SECURITY"]["warnText"])
+        self.assertIn("Install & Permission Guide:", by_code["LIC_FILE_SECURITY"]["warnText"])
+        self.assertIn("安装与权限修复指引:", self.out["zhWarns"]["LIC_FILE_SECURITY"])
+        self.assertFalse(by_code["FUTURE_UNKNOWN_V9"]["parsedKnown"])
         self.assertEqual(by_code["FUTURE_UNKNOWN_V9"]["titleEn"], "QuantFunc Authorization Notice")
         self.assertEqual(self.out["zhTitles"]["FUTURE_UNKNOWN_V9"], "QuantFunc \u6388\u6743\u63d0\u793a")
         self.assertEqual(self.out["zhTitles"]["TRIAL_EXPIRED_SUBSCRIBE_REQUIRED"], "QuantFunc 7 \u5929\u514d\u8d39\u8bd5\u7528\u5df2\u7ed3\u675f")
@@ -3803,7 +4130,15 @@ class ClientAuthMutations(unittest.TestCase):
         def mut_eng_vae_sync(src):
             anchor = "    @classmethod\n    def create(\n"
             self.assertIn(anchor, src)
-            target = "        _au._sync_native_auth_config(lib, api_key_override=api_key_override, cache_dir=ov_cache, device_id=max(0, int(device_id)))"
+            target = (
+                "        _au._sync_native_auth_config(\n"
+                "            lib,\n"
+                "            api_key_override=eff_key,\n"
+                "            server_url=ov_url,\n"
+                "            cache_dir=ov_cache,\n"
+                "            device_id=max(0, int(device_id)),\n"
+                "        )"
+            )
             self.assertIn(target, src)
             return src.replace(target, "        pass", 1)
 
@@ -3818,19 +4153,26 @@ class ClientAuthMutations(unittest.TestCase):
             return src.replace(target, '    "upscale_factor",\n    "cache_dir",\n})', 1)
 
         def mut_pssr_drop_override(src):
-            target = "                api_key_override=explicit_key,\n                device_id=int(primary_dev),"
+            target = "                    api_key_override=explicit_key,\n                    device_id=int(primary_dev),"
             self.assertIn(target, src)
-            return src.replace(target, "                api_key_override=None,\n                device_id=int(primary_dev),", 1)
+            return src.replace(target, "                    api_key_override=None,\n                    device_id=int(primary_dev),", 1)
 
         def mut_regen_drop_cache_resync(src):
-            target = "            if api_key_override is not None:\n"
+            target = "    return (path_key, int(dev_id), max(0, int(vram_budget_mb)), str(auth_digest), int(auth_epoch))\n"
             self.assertIn(target, src)
-            return src.replace(target, "            if False:\n", 1)
+            return src.replace(
+                target,
+                "    return (path_key, int(dev_id), max(0, int(vram_budget_mb)), '', 0)\n",
+                1,
+            )
 
         def mut_regen_drop_forward(src):
+            snap_target = "        auth_snap = _up_pool.resolve_auth_snapshot(explicit_api_key)"
+            self.assertIn(snap_target, src)
             target = "            api_key_override=explicit_api_key,"
             self.assertIn(target, src)
-            return src.replace(target, "            api_key_override=None,", 1)
+            out = src.replace(snap_target, "        auth_snap = _up_pool.resolve_auth_snapshot(None)", 1)
+            return out.replace(target, "            api_key_override=None,", 1)
 
         with tempfile.TemporaryDirectory() as tmp:
             keyfile = os.path.join(tmp, "config.json")
@@ -4100,12 +4442,17 @@ class ClientAuthMutations(unittest.TestCase):
                     with mut_regen_hit._UPSCALER_CACHE_LOCK:
                         mut_regen_hit._UPSCALER_CACHE.clear()
                     try:
-                        mut_regen_hit._acquire_upscaler_entry(lb5a, st_path, 0, api_key_override=KEY)
-                        mut_regen_hit._acquire_upscaler_entry(lb5a, st_path, 0, api_key_override=KEY2)
+                        e_a = mut_regen_hit._acquire_upscaler_entry(lb5a, st_path, 0, api_key_override=KEY)
+                        e_b = mut_regen_hit._acquire_upscaler_entry(lb5a, st_path, 0, api_key_override=KEY2)
+                        self.assertIs(e_b, e_a, "M-C2 caught: dropping auth isolation allowed cross-key reuse")
                     finally:
                         with mut_regen_hit._UPSCALER_CACHE_LOCK:
                             mut_regen_hit._UPSCALER_CACHE.clear()
-                    self.assertEqual(lb5a.calls, [("auth", KEY), ("upscaler_create",)], "M-C2 caught: cache-hit resync dropped")
+                    self.assertEqual(
+                        lb5a.calls,
+                        [("auth", KEY), ("upscaler_create",), ("auth", KEY2)],
+                        "M-C2 caught: dropping auth isolation skipped isolated create for KEY2",
+                    )
                 finally:
                     sys.modules.pop("qf_regen_mut_hit_mc2", None)
 
@@ -4197,10 +4544,14 @@ class ClientAuthMutations(unittest.TestCase):
                     encoding="utf-8",
                 )
                 eng_src = (PLUGIN / "qf_internal" / "runtime_policy" / "auth_ui.py").read_text(encoding="utf-8")
-                eng_anchor = 'f"https://www.quantfunc.com/account ({detail})."'
+                eng_anchor = 'f"in the loader\'s api_key field, set QUANTFUNC_API_KEY, or update {keyfile_hint} ({safe_detail})."'
                 self.assertIn(eng_anchor, eng_src)
                 (root / "qf_engine.py").write_text(
-                    eng_src.replace(eng_anchor, f'f"https://www.quantfunc.com/account {canary} ({{detail}})."', 1),
+                    eng_src.replace(
+                        eng_anchor,
+                        f'f"in the loader\'s api_key field, set QUANTFUNC_API_KEY, or update {{keyfile_hint}} {canary} ({{safe_detail}})."',
+                        1,
+                    ),
                     encoding="utf-8",
                 )
                 errs = opsec_mod.check_auth_opsec(root)

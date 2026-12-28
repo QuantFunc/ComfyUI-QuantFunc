@@ -89,6 +89,9 @@ _CANONICAL_FAMILY_MAP: dict[str, str] = {
     "wan22": "wan",
     "wan2.2": "wan",
     "wan2_2": "wan",
+    "scail2": "scail2",
+    "scail-2": "scail2",
+    "scail_2": "scail2",
     "krea2": "krea2",
     "krea-2": "krea2",
     "krea2-turbo-int4": "krea2",
@@ -579,6 +582,66 @@ _LEGACY_KEY_PREFIXES = (
     "output_blocks.",
 )
 _WAN22_DIMS_CACHE = None
+_SCAIL2_SPEC_CACHE = None
+_SCAIL2_FORBIDDEN_EXT_HINTS = (
+    "vace_",
+    "control_adapter.",
+    "casual_audio_encoder.",
+    "audio_proj.",
+    "face_adapter.",
+    "patch_embedding_global.",
+    "lq_proj_in.",
+    "ref_conv.",
+    "condition_embedder.image_embedder.",
+    ".attn2.add_k_proj.",
+    ".attn2.add_v_proj.",
+    ".attn2.norm_added_k.",
+    "double_blocks.",
+    "single_blocks.",
+    "input_blocks.",
+    "middle_block.",
+    "output_blocks.",
+)
+_SCAIL2_REQUIRED_ANCHORS = (
+    "patch_embedding_mask.weight",
+    "patch_embedding_pose.weight",
+    "patch_embedding.weight",
+    "head.modulation",
+    "img_emb.proj.1.weight",
+)
+_SCAIL2_BLOCK_IDX_RE = re.compile(r"^blocks\.(\d+)\.")
+_PLAIN_FLOAT_SCALE_DTYPES = frozenset({"F16", "BF16", "F32"})
+_PACKED_8BIT_DTYPES = frozenset({"I8", "U8"})
+_PACKED_32BIT_DTYPES = frozenset({"I32", "U32"})
+
+
+def valid_packed_linear_in_dims(key, expected_dim, dtype=""):
+    """Return allowed dim-1 input sizes for a 2-D linear weight (accounting for 4-bit packing)."""
+    dim = int(expected_dim)
+    dt = str(dtype or "").upper()
+    if str(key).endswith(".weight"):
+        return (dim,) if (dt and dt != "U8") else (dim, dim // 2)
+    if dt in _PACKED_8BIT_DTYPES:
+        return (dim, dim // 2)
+    if not dt or dt in _PACKED_32BIT_DTYPES:
+        return (dim, dim // 2, dim // 8)
+    return (dim,)
+
+
+def _scail2_allowed_geometry():
+    global _SCAIL2_SPEC_CACHE
+    if _SCAIL2_SPEC_CACHE is not None:
+        return _SCAIL2_SPEC_CACHE
+    mf_path = os.path.join(_PLUGIN_ROOT, "configs", "scail2", "qf_native.json")
+    try:
+        with open(mf_path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        allowed = doc.get("allowed_geometries") or ()
+        spec = dict(allowed[0]) if allowed and isinstance(allowed[0], dict) else {}
+    except (OSError, ValueError, TypeError, KeyError):
+        spec = {}
+    _SCAIL2_SPEC_CACHE = spec
+    return spec
 
 
 def _wan22_allowed_dims():
@@ -875,7 +938,7 @@ def _validate_quant_entry(obj, source):
     validate_quant_entry(obj, source)
 
 
-def detect_family_from_keys(stripped_keys, *, tensor_shapes=None):
+def detect_family_from_keys(stripped_keys, *, tensor_shapes=None, tensor_dtypes=None):
     """Identify target QuantFunc transformer family from stripped tensor keys, or None if foreign/unknown."""
     keys = set(stripped_keys)
     if not keys:
@@ -898,6 +961,94 @@ def detect_family_from_keys(stripped_keys, *, tensor_shapes=None):
     # Stage 0: Unconditional hard rejections (Legacy UNet, Wan 2.1 CLIP/VACE, Ideogram 4.0, Lumina-2.0, FLUX.1)
     if any(has_prefix(p) for p in _UNCONDITIONAL_LEGACY_PREFIXES):
         raise ValueError("legacy or non-QuantFunc model architecture detected")
+
+    # SCAIL-2 (6-anchor conjunction) MUST run strictly BEFORE the generic Wan 2.1/extension
+    # rejection below so SCAIL-2 checkpoints carrying patch_embedding_pose/mask are recognized
+    # instead of being refused as generic Wan 2.1. Legacy SCAIL-Preview (missing
+    # patch_embedding_mask.weight) and mixed extension checkpoints still fall through and fail closed.
+    if (
+        all(has_exact(k) for k in _SCAIL2_REQUIRED_ANCHORS)
+        and has_any_linear_weight(keys, ("blocks.0.cross_attn.k_img",))
+        and not any(has_substr(h) for h in _SCAIL2_FORBIDDEN_EXT_HINTS)
+    ):
+        if isinstance(tensor_shapes, dict):
+            spec = _scail2_allowed_geometry()
+            if spec:
+                exp_dim = int(spec["dim"])
+                exp_in = int(spec["in_dim"])
+                exp_mask = int(spec["mask_dim"])
+                exp_out = int(spec["out_dim"])
+                exp_patch = [int(v) for v in spec["patch_size"]]
+                patch_area = 1
+                for pv in exp_patch:
+                    patch_area *= pv
+                for pkey, exp_c in (
+                    ("patch_embedding.weight", exp_in),
+                    ("patch_embedding_pose.weight", exp_in),
+                    ("patch_embedding_mask.weight", exp_mask),
+                ):
+                    pshape = tensor_shapes.get(pkey)
+                    if isinstance(pshape, (list, tuple)) and pshape:
+                        if (
+                            len(pshape) != 5
+                            or int(pshape[0]) != exp_dim
+                            or int(pshape[1]) != exp_c
+                            or [int(v) for v in pshape[2:]] != exp_patch
+                        ):
+                            raise ValueError(
+                                f"unsupported SCAIL-2 geometry on {pkey!r}: shape={list(pshape)}"
+                            )
+                hshape = tensor_shapes.get("head.head.weight")
+                if isinstance(hshape, (list, tuple)) and hshape:
+                    if (
+                        len(hshape) != 2
+                        or int(hshape[0]) != exp_out * patch_area
+                        or int(hshape[1]) != exp_dim
+                    ):
+                        raise ValueError(
+                            f"unsupported SCAIL-2 geometry on 'head.head.weight': shape={list(hshape)}"
+                        )
+                exp_layers = int(spec["num_layers"]) if "num_layers" in spec else None
+                if exp_layers is not None:
+                    blk_indices = {
+                        int(m.group(1))
+                        for k in keys
+                        if (m := _SCAIL2_BLOCK_IDX_RE.match(k)) is not None
+                    }
+                    if blk_indices != set(range(exp_layers)):
+                        raise ValueError(
+                            f"unsupported SCAIL-2 geometry: block indices must be contiguous 0..{exp_layers - 1} "
+                            f"(found {len(blk_indices)} blocks)"
+                        )
+                exp_ffn = int(spec["ffn_dim"]) if "ffn_dim" in spec else None
+                if exp_ffn is not None:
+                    ffn_layers = range(exp_layers) if exp_layers is not None else (0,)
+                    for blk_i in ffn_layers:
+                        ffn_key = next(
+                            (
+                                f"blocks.{blk_i}.ffn.0{suf}"
+                                for suf in LINEAR_WEIGHT_SUFFIXES
+                                if f"blocks.{blk_i}.ffn.0{suf}" in tensor_shapes
+                            ),
+                            None,
+                        )
+                        if ffn_key is None:
+                            raise ValueError(
+                                f"unsupported SCAIL-2 geometry: missing 'blocks.{blk_i}.ffn.0' linear weight"
+                            )
+                        fshape = tensor_shapes.get(ffn_key)
+                        fdtype = str((tensor_dtypes or {}).get(ffn_key) or "")
+                        valid_ffn_in = valid_packed_linear_in_dims(ffn_key, exp_dim, fdtype)
+                        if (
+                            not isinstance(fshape, (list, tuple))
+                            or len(fshape) != 2
+                            or int(fshape[0]) != exp_ffn
+                            or int(fshape[1]) not in valid_ffn_in
+                        ):
+                            raise ValueError(
+                                f"unsupported SCAIL-2 geometry on {ffn_key!r}: shape={list(fshape) if isinstance(fshape, (list, tuple)) else fshape}"
+                            )
+        return "scail2"
 
     if any(has_substr(h) for h in _WAN21_EXCLUDED_HINTS):
         raise ValueError("legacy or unsupported Wan 2.1 / extension checkpoint architecture detected")
@@ -1114,11 +1265,81 @@ def detect_family_from_keys(stripped_keys, *, tensor_shapes=None):
     return None
 
 
-def _check_canonical_weight_format(fh, hdr, data_start, file_size, tensors):
+def _is_valid_scail2_plaintext_format(meta, tensors):
+    """Allow standard plaintext FP16/BF16 and scalar-scaled FP8 (E4M3) for verified SCAIL-2 headers only."""
+    if isinstance(meta, dict) and (
+        "quantfunc_metadata_kv" in meta
+        or "qf_sealed" in meta
+        or "_quantization_metadata" in meta
+        or "qf_key_schema" in meta
+    ):
+        return False
+    if any(
+        k.endswith(".comfy_quant")
+        or k.endswith(_PACKED_4BIT_WEIGHT_SUFFIXES)
+        or k.endswith(_GPTQ_AWQ_FORBIDDEN_SUFFIXES)
+        for k in tensors
+    ):
+        return False
+    # Block-scaled / non-scalar weight_scale tensors (e.g. U8 MXFP8 or 2D F32 [40, 40]) are not plaintext.
+    for k, info in tensors.items():
+        if not k.endswith(".weight_scale"):
+            continue
+        if not isinstance(info, dict) or info.get("dtype") not in _PLAIN_FLOAT_SCALE_DTYPES:
+            return False
+        ws_shape = info.get("shape")
+        if not isinstance(ws_shape, list) or len(ws_shape) >= 1:
+            return False
+
+    weight_items = [
+        (k, info)
+        for k, info in tensors.items()
+        if k.endswith(".weight") and isinstance(info, dict) and info.get("dtype")
+    ]
+    if not weight_items:
+        return False
+
+    scale_keys = {k for k in tensors if k.endswith(".scale_weight")}
+    dtypes = {str(info["dtype"]) for _k, info in weight_items}
+    if dtypes.issubset(_PLAIN_FLOAT_SCALE_DTYPES):
+        return not scale_keys
+
+    if "F8_E4M3" not in dtypes:
+        return False
+    if any(k.endswith(".weight_scale") for k in tensors):
+        return False
+    if not dtypes.issubset(_PLAIN_FLOAT_SCALE_DTYPES | {"F8_E4M3"}):
+        return False
+    expected_scale_keys = set()
+    for wkey, info in weight_items:
+        if info["dtype"] != "F8_E4M3":
+            continue
+        scale_key = f"{wkey[:-len('.weight')]}.scale_weight"
+        expected_scale_keys.add(scale_key)
+        scale_info = tensors.get(scale_key)
+        scale_shape = scale_info.get("shape") if isinstance(scale_info, dict) else None
+        is_scalar = isinstance(scale_shape, list) and (
+            scale_shape == []
+            or (len(scale_shape) == 1 and type(scale_shape[0]) is int and scale_shape[0] == 1)
+        )
+        if (
+            not isinstance(scale_info, dict)
+            or scale_info.get("dtype") not in _PLAIN_FLOAT_SCALE_DTYPES
+            or not is_scalar
+        ):
+            return False
+    return scale_keys == expected_scale_keys
+
+
+def _check_canonical_weight_format(fh, hdr, data_start, file_size, tensors, *, expect_family=None):
     """Fail-closed validation of canonical quantization metadata/tensors using open file handle `fh`."""
     meta = hdr.get("__metadata__")
     if meta is not None and not isinstance(meta, dict):
         raise ValueError("safetensors __metadata__ must be a JSON object")
+
+    allow_scail2_plaintext = canonical_family(expect_family) == "scail2"
+    if allow_scail2_plaintext and _is_valid_scail2_plaintext_format(meta, tensors):
+        return
 
     fp8_weights = sorted({
         str(info.get("dtype"))
@@ -1252,7 +1473,12 @@ def _detect_family_from_tensors_dict(tensors):
         for k, v in tensors.items()
         if isinstance(v, dict) and isinstance(v.get("shape"), list)
     }
-    return detect_family_from_keys(stripped, tensor_shapes=tensor_shapes)
+    tensor_dtypes = {
+        _strip_ckpt_prefix(k): v.get("dtype")
+        for k, v in tensors.items()
+        if isinstance(v, dict) and isinstance(v.get("dtype"), str)
+    }
+    return detect_family_from_keys(stripped, tensor_shapes=tensor_shapes, tensor_dtypes=tensor_dtypes)
 
 
 def verify_checkpoint_header_for_family(
@@ -1319,7 +1545,9 @@ def verify_checkpoint_header_for_family(
                 raise ValueError(
                     f"checkpoint architecture is '{detected}', expected '{expect_family}'"
                 )
-            _check_canonical_weight_format(fh, hdr, data_start, file_size, tensors)
+            _check_canonical_weight_format(
+                fh, hdr, data_start, file_size, tensors, expect_family=detected
+            )
     except (OSError, ValueError) as exc:
         raise RuntimeError(
             f"qf_native: transformer1={label!r} does not look like a '{model_config}' "

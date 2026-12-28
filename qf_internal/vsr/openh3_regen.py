@@ -7,6 +7,7 @@ ABI/security bounds live in factory helpers so tests/no_hardcoded_values_test.py
 from __future__ import annotations
 
 from .. import _facade as _qf_fac_vsr
+from . import _upscaler_pool as _up_pool
 
 import atexit
 from collections import OrderedDict
@@ -91,6 +92,8 @@ class _RegenSpecs(NamedTuple):
     auto_tile_mid_vram_bytes: int
     auto_tile_high_size: int
     auto_tile_mid_size: int
+    upscaler_surgical_weight_bytes_bf16: int
+    upscaler_surgical_workspace_bytes: int
 
 
 def _regen_specs() -> _RegenSpecs:
@@ -137,6 +140,8 @@ def _regen_specs() -> _RegenSpecs:
         auto_tile_mid_vram_bytes=12 * 1024 * 1024 * 1024,
         auto_tile_high_size=160,
         auto_tile_mid_size=112,
+        upscaler_surgical_weight_bytes_bf16=730_144_440,
+        upscaler_surgical_workspace_bytes=3 * 512 * 1024 * 1024,
     )
 
 
@@ -713,8 +718,24 @@ class _UpscalerCacheEntry:
         self.retired = False
 
 
-_UPSCALER_CACHE_LOCK = threading.Lock()
-_UPSCALER_CACHE: OrderedDict[tuple[Any, ...], _UpscalerCacheEntry] = OrderedDict()
+def _upscaler_pool_max_entries() -> int:
+    return max(1, int(_regen_specs().upscaler_cache_max_entries))
+
+
+def _upscaler_key_dev_id(key: tuple[Any, ...]) -> int:
+    return int(key[1])
+
+
+_UPSCALER_POOL = _up_pool.NativeUpscalerPool(
+    name="qf_internal.vsr.openh3_regen._UPSCALER_POOL",
+    isolate_by_auth=True,
+    max_entries=_upscaler_pool_max_entries,
+    device_id_from_key=_upscaler_key_dev_id,
+    refcount_attr="refcount",
+    has_poisoned=False,
+)
+_UPSCALER_CACHE_LOCK = _UPSCALER_POOL.lock
+_UPSCALER_CACHE: OrderedDict[tuple[Any, ...], _UpscalerCacheEntry] = _UPSCALER_POOL.entries
 
 
 def _upscaler_cache_key(
@@ -722,24 +743,19 @@ def _upscaler_cache_key(
     upscale_path: str,
     dev_id: int,
     vram_budget_mb: int = 0,
+    *,
+    api_key_override: str | None = None,
+    auth_digest: str | None = None,
+    auth_epoch: int | None = None,
 ) -> tuple[Any, ...]:
-    real_path = os.path.realpath(upscale_path)
-    try:
-        st = os.stat(real_path)
-        sig = (int(st.st_size), int(st.st_mtime_ns))
-    except OSError:
-        sig = (0, 0)
-    return (id(lib), real_path, int(dev_id), sig[0], sig[1], max(0, int(vram_budget_mb)))
+    path_key = _up_pool.upscaler_path_key(lib, upscale_path)
+    if auth_digest is None or auth_epoch is None:
+        _rk, auth_digest, auth_epoch = _up_pool.resolve_auth_snapshot(api_key_override)
+    return (path_key, int(dev_id), max(0, int(vram_budget_mb)), str(auth_digest), int(auth_epoch))
 
 
 def _destroy_upscaler_entry(entry: _UpscalerCacheEntry) -> None:
-    handle = entry.handle
-    if not handle:
-        return
-    entry.handle = None
-    destroy_fn = getattr(entry.lib, "qf_upscaler_destroy", None)
-    if callable(destroy_fn):
-        destroy_fn(handle)
+    _UPSCALER_POOL.destroy_entry(entry)
 
 
 def _acquire_upscaler_entry(
@@ -749,6 +765,7 @@ def _acquire_upscaler_entry(
     *,
     api_key_override: str | None = None,
     vram_budget_mb: int | None = None,
+    auth_snapshot: tuple[str, str, int] | None = None,
 ) -> _UpscalerCacheEntry:
     eff_budget_mb = max(0, int(vram_budget_mb)) if vram_budget_mb is not None else 0
     if eff_budget_mb <= 0:
@@ -758,24 +775,38 @@ def _acquire_upscaler_entry(
                 eff_budget_mb = max(0, int(float(raw_env_mb.strip())))
             except (ValueError, OverflowError):
                 eff_budget_mb = 0
-    key = _upscaler_cache_key(lib, upscale_path, dev_id, eff_budget_mb)
-    with _UPSCALER_CACHE_LOCK:
-        cached = _UPSCALER_CACHE.get(key)
-        if cached is not None:
-            _UPSCALER_CACHE.move_to_end(key)
-            cached.refcount += 1
-            if api_key_override is not None:
-                _qfe._sync_native_auth_config(  # noqa: SLF001
-                    lib,
-                    device_id=max(0, int(dev_id)),
-                    api_key_override=api_key_override,
-                )
-            return cached
+    if auth_snapshot is not None:
+        resolved_key, auth_digest, auth_epoch = auth_snapshot
+    else:
+        resolved_key, auth_digest, auth_epoch = _up_pool.resolve_auth_snapshot(api_key_override)
+    key = _upscaler_cache_key(
+        lib,
+        upscale_path,
+        dev_id,
+        eff_budget_mb,
+        auth_digest=auth_digest,
+        auth_epoch=auth_epoch,
+    )
+    cacheable = _up_pool.upscaler_path_key_is_cacheable(key[0])
+    cached = _UPSCALER_POOL.borrow_existing(key) if cacheable else None
+    if cached is not None:
+        try:
+            _up_pool._sync_auth_with_resolved_key(
+                lib,
+                device_id=max(0, int(dev_id)),
+                api_key_override=api_key_override,
+                resolved_key=resolved_key,
+            )
+        except BaseException:
+            _UPSCALER_POOL.release(cached, invalidate=False, key=key)
+            raise
+        return cached
 
-    _qfe._sync_native_auth_config(  # noqa: SLF001
+    _up_pool._sync_auth_with_resolved_key(
         lib,
         device_id=max(0, int(dev_id)),
         api_key_override=api_key_override,
+        resolved_key=resolved_key,
     )
     up_create = lib.qf_default_upscaler_create_params()
     up_create.struct_size = _cabi.sizeof(QFUpscalerCreateParams)
@@ -800,115 +831,33 @@ def _acquire_upscaler_entry(
         raise RuntimeError(_qf_vsr._format_capi_error(lib, "qf_upscaler_create", st_uc))  # noqa: SLF001
 
     new_entry = _UpscalerCacheEntry(up_handle.value, lib)
-    to_destroy: list[_UpscalerCacheEntry] = []
-    max_entries = max(1, int(_regen_specs().upscaler_cache_max_entries))
-
-    with _UPSCALER_CACHE_LOCK:
-        existing = _UPSCALER_CACHE.get(key)
-        if existing is not None:
-            _UPSCALER_CACHE.move_to_end(key)
-            existing.refcount += 1
-            to_destroy.append(new_entry)
-            chosen = existing
-        else:
-            new_entry.refcount = 1
-            _UPSCALER_CACHE[key] = new_entry
-            _UPSCALER_CACHE.move_to_end(key)
-            while len(_UPSCALER_CACHE) > max_entries:
-                _, victim = _UPSCALER_CACHE.popitem(last=False)
-                victim.retired = True
-                if victim.refcount == 0:
-                    to_destroy.append(victim)
-            chosen = new_entry
-
+    if not cacheable:
+        new_entry.retired = True
+        new_entry.refcount = 1
+        return new_entry
+    chosen, to_destroy = _UPSCALER_POOL.insert_and_borrow(key, new_entry, reuse_if_present=True)
     for victim in to_destroy:
         _destroy_upscaler_entry(victim)
     return chosen
 
 
 def _release_upscaler_entry(entry: _UpscalerCacheEntry) -> None:
-    should_destroy = False
-    with _UPSCALER_CACHE_LOCK:
-        entry.refcount -= 1
-        if entry.retired and entry.refcount == 0:
-            should_destroy = True
-    if should_destroy:
-        _destroy_upscaler_entry(entry)
+    _UPSCALER_POOL.release(entry, invalidate=False)
 
 
 def clear_upscaler_cache() -> None:
     """Evict all cached upscaler handles; in-use handles are deferred-destroyed upon release."""
-    to_destroy: list[_UpscalerCacheEntry] = []
-    with _UPSCALER_CACHE_LOCK:
-        entries = list(_UPSCALER_CACHE.values())
-        _UPSCALER_CACHE.clear()
-        for entry in entries:
-            entry.retired = True
-            if entry.refcount == 0:
-                to_destroy.append(entry)
-    for entry in to_destroy:
-        _destroy_upscaler_entry(entry)
+    _UPSCALER_POOL.clear()
 
 
 def active_upscaler_cuda_device_indices() -> set[int]:
     """Return CUDA device indices currently held by cached Open-H3-Regenerate upscalers."""
-    indices: set[int] = set()
-    with _UPSCALER_CACHE_LOCK:
-        for key, entry in _UPSCALER_CACHE.items():
-            if not entry.retired and entry.handle:
-                try:
-                    did = int(key[2])
-                    if did >= 0:
-                        indices.add(did)
-                except (IndexError, TypeError, ValueError):
-                    pass
-    return indices
+    return _UPSCALER_POOL.active_cuda_device_indices()
 
 
 def unload_upscaler_cache_vram(device_id: int | None = None) -> int:
     """Soft-offload VRAM of idle cached Open-H3-Regenerate upscalers (lock-safe, non-blocking)."""
-    borrowed: list[tuple[tuple[Any, ...], _UpscalerCacheEntry]] = []
-    with _UPSCALER_CACHE_LOCK:
-        for key, entry in list(_UPSCALER_CACHE.items()):
-            if entry.refcount != 0 or entry.retired or not entry.handle:
-                continue
-            if device_id is not None:
-                try:
-                    if int(key[2]) != int(device_id):
-                        continue
-                except (IndexError, TypeError, ValueError):
-                    continue
-            entry.refcount += 1
-            borrowed.append((key, entry))
-
-    total_freed = 0
-    u64_max = int(getattr(_qf_capi, "QF_UINT64_MAX", (1 << 64) - 1))
-    oom_code = int(getattr(_qf_capi, "QF_ERR_OOM", 3))
-    ok_code = int(getattr(_qf_capi, "QF_OK", 0))
-    for key, entry in borrowed:
-        if not entry.lock.acquire(blocking=False):
-            _release_upscaler_entry(entry)
-            continue
-        try:
-            if not entry.retired and entry.handle:
-                ul_fn = getattr(entry.lib, "qf_upscaler_unload_vram", None)
-                if callable(ul_fn):
-                    freed = _cabi.c_uint64(0)
-                    handle_arg = entry.handle if isinstance(entry.handle, _cabi.c_void_p) else _cabi.c_void_p(entry.handle)
-                    st = int(ul_fn(handle_arg, _cabi.c_uint64(u64_max), _cabi.byref(freed)))
-                    if st == ok_code:
-                        total_freed += int(freed.value)
-                    elif st == oom_code:
-                        with _UPSCALER_CACHE_LOCK:
-                            entry.retired = True
-                            if _UPSCALER_CACHE.get(key) is entry:
-                                _UPSCALER_CACHE.pop(key, None)
-        except Exception:  # noqa: BLE001
-            pass
-        finally:
-            entry.lock.release()
-            _release_upscaler_entry(entry)
-    return total_freed
+    return _UPSCALER_POOL.unload_vram(device_id=device_id)
 
 
 def _atexit_clear_upscaler_cache() -> None:
@@ -1106,12 +1055,48 @@ def _execute_native_openh3_regenerate(
             if isinstance(raw_api_key, str) and raw_api_key.strip():
                 explicit_api_key = raw_api_key.strip()
         up_budget_mb = max(1, int(eff_vram_bytes >> 20)) if (eff_vram_bytes is not None and eff_vram_bytes > 0) else None
+        auth_snap = _up_pool.resolve_auth_snapshot(explicit_api_key)
+        if (not low_vram_unload) and model is not None and getattr(step_device, "type", "cpu") == "cuda":
+            yield_fn = getattr(_qfe, "surgical_yield_native_vram", None)
+            if callable(yield_fn):
+                key_budget_mb = max(0, int(up_budget_mb)) if up_budget_mb is not None else 0
+                if key_budget_mb <= 0:
+                    raw_env_mb = os.environ.get("QF_VRAM_BUDGET_MB")
+                    if raw_env_mb:
+                        try:
+                            key_budget_mb = max(0, int(float(raw_env_mb.strip())))
+                        except (ValueError, OverflowError):
+                            key_budget_mb = 0
+                up_key = _upscaler_cache_key(
+                    lib,
+                    upscale_path,
+                    eff_dev_id,
+                    key_budget_mb,
+                    api_key_override=explicit_api_key,
+                    auth_digest=auth_snap[1],
+                    auth_epoch=auth_snap[2],
+                )
+                with _UPSCALER_CACHE_LOCK:
+                    cached_hit = up_key in _UPSCALER_CACHE
+                if cached_hit:
+                    est_up_need = specs.upscaler_surgical_workspace_bytes
+                else:
+                    try:
+                        up_sz = int(os.path.getsize(upscale_path)) if upscale_path else 0
+                    except OSError:
+                        up_sz = 0
+                    est_up_need = (
+                        max(up_sz, specs.upscaler_surgical_weight_bytes_bf16)
+                        + specs.upscaler_surgical_workspace_bytes
+                    )
+                yield_fn(est_up_need, step_device, target_patchers=(model,), torch_mod=torch_mod)
         entry = _acquire_upscaler_entry(
             lib,
             upscale_path,
             eff_dev_id,
             api_key_override=explicit_api_key,
             vram_budget_mb=up_budget_mb,
+            auth_snapshot=auth_snap,
         )
         try:
             with entry.lock:
@@ -1293,12 +1278,6 @@ def _execute_native_openh3_regenerate(
     bp.options_json = sess_bytes
 
     sess_ptr = _cabi.c_void_p()
-    st_begin = int(lib.qf_xfm_session_begin(xfm_ptr, _cabi.byref(bp), _cabi.byref(sess_ptr)))
-    if st_begin != _qf_capi.QF_OK or not sess_ptr.value:
-        raise RuntimeError(
-            _qf_vsr._format_capi_error(lib, "qf_xfm_session_begin in Open-H3-Regenerate", st_begin)  # noqa: SLF001
-        )
-
     default_sp_fn = getattr(lib, "qf_default_step_params", None)
     u64_bytes = _cabi.sizeof(_cabi.c_uint64)
     ctx_base_digest = hashlib.sha256(b"openh3_no_ctx").digest()
@@ -1355,8 +1334,25 @@ def _execute_native_openh3_regenerate(
                 f"Open-H3-Regenerate step {s_idx} (tile {tile_idx}) produced non-finite velocity output"
             )
 
+    xfm_handle = (
+        getattr(getattr(model, "model", model), "_qf", None) or getattr(model, "_qf", None)
+        if model is not None
+        else None
+    )
+    xfm_tgt, xfm_guarded = _qf_vsr._begin_handle_native_call(  # noqa: SLF001
+        xfm_handle,
+        missing_msg="Open-H3-Regenerate requires a live native transformer handle",
+    )
+    sess_opened = False
     step_ok = False
     try:
+        st_begin = int(lib.qf_xfm_session_begin(xfm_ptr, _cabi.byref(bp), _cabi.byref(sess_ptr)))
+        if st_begin != _qf_capi.QF_OK or not sess_ptr.value:
+            raise RuntimeError(
+                _qf_vsr._format_capi_error(lib, "qf_xfm_session_begin in Open-H3-Regenerate", st_begin)  # noqa: SLF001
+            )
+        sess_opened = True
+        _qf_vsr._set_handle_session(xfm_tgt, sess_ptr.value)  # noqa: SLF001
         if len(patch_tiles) == 1:
             set_roi_fn(None)
             vel_lat = torch_mod.zeros_like(canvas_lat)
@@ -1391,11 +1387,16 @@ def _execute_native_openh3_regenerate(
                 canvas_lat = (accum / weights.clamp(min=min_w_eps)).to(dtype=work_lat.dtype).contiguous()
         step_ok = True
     finally:
-        st_end = int(lib.qf_xfm_session_end(sess_ptr.value))
-        if st_end != _qf_capi.QF_OK and step_ok:
-            raise RuntimeError(
-                _qf_vsr._format_capi_error(lib, "qf_xfm_session_end in Open-H3-Regenerate", st_end)  # noqa: SLF001
-            )
+        if sess_opened:
+            try:
+                st_end = int(lib.qf_xfm_session_end(sess_ptr.value))
+                if st_end != _qf_capi.QF_OK and step_ok:
+                    raise RuntimeError(
+                        _qf_vsr._format_capi_error(lib, "qf_xfm_session_end in Open-H3-Regenerate", st_end)  # noqa: SLF001
+                    )
+            finally:
+                _qf_vsr._set_handle_session(xfm_tgt, None)  # noqa: SLF001
+        _qf_vsr._end_handle_native_call(xfm_tgt, xfm_guarded)  # noqa: SLF001
 
     return canvas_lat[:, :, :, :lat_h, :lat_w].to(device=vid_lat.device).contiguous()
 
@@ -1656,7 +1657,8 @@ class QuantFuncOpenH3Regenerate:
         out_w_px, out_h_px = _resolve_target_px(target_resolution, target_width, target_height)
         geom = compute_latent_padding_4k(out_w_px, out_h_px)
 
-        vid_lat, aud_lat, _ = _extract_video_and_audio_latents(samples)
+        vid_lat, aud_lat, was_nested = _extract_video_and_audio_latents(samples)
+        raw_samples_in = samples["samples"]
         if vid_lat.ndim != len(("", "", "", "", "")):
             raise ValueError(f"Expected 5D H3 video latent [B, C, T, H, W], got shape {tuple(vid_lat.shape)}")
 
@@ -1717,8 +1719,28 @@ class QuantFuncOpenH3Regenerate:
         def _resolve_h3_lib_only() -> Any | None:
             _x, resolved = _resolve_openh3_xfm_and_lib(model, _lib, allow_ensure=False)
             if resolved is None:
+                hint_dev = None
+                inner_m = getattr(model, "model", model) if model is not None else None
+                qf_h = getattr(inner_m, "_qf", None) if inner_m is not None else None
+                for cand in (getattr(qf_h, "_real", None), qf_h, inner_m, model):
+                    did = getattr(cand, "device_id", None)
+                    if isinstance(did, int) and not isinstance(did, bool) and did >= 0:
+                        hint_dev = int(did)
+                        break
+                if hint_dev is None and isinstance(parallel_config, Mapping):
+                    devs = parallel_config.get("devices")
+                    if isinstance(devs, (list, tuple)) and devs:
+                        d0 = devs[0]
+                        if isinstance(d0, int) and not isinstance(d0, bool) and d0 >= 0:
+                            hint_dev = int(d0)
                 try:
-                    resolved = _qfe.load_lib()
+                    if hint_dev is not None:
+                        try:
+                            resolved = _qfe.load_lib(device_id=hint_dev)
+                        except TypeError:
+                            resolved = _qfe.load_lib()
+                    else:
+                        resolved = _qfe.load_lib()
                 except Exception:  # noqa: BLE001
                     resolved = None
             return resolved
@@ -1844,7 +1866,21 @@ class QuantFuncOpenH3Regenerate:
         if out_img is None:
             if decode_output and vae is not None and callable(getattr(vae, "decode", None)):
                 if low_vram_stage_unload:
-                    if eff_lib is not None and xfm_ptr is not None:
+                    yielded_managed = 0
+                    yield_fn = getattr(_qfe, "surgical_yield_native_vram", None)
+                    sync_fn = getattr(_qfe, "_sync_model_after_native_unload", None)
+                    if callable(yield_fn) and model is not None:
+                        yielded_managed = int(
+                            yield_fn(
+                                _qf_capi.QF_UINT64_MAX,
+                                int(primary_dev),
+                                target_patchers=(model,),
+                                full_evict=True,
+                                torch_mod=torch,
+                            )
+                            or 0
+                        )
+                    if yielded_managed == 0 and eff_lib is not None and xfm_ptr is not None:
                         unload_fn = getattr(eff_lib, "qf_xfm_unload_vram", None)
                         if callable(unload_fn):
                             try:
@@ -1857,6 +1893,11 @@ class QuantFuncOpenH3Regenerate:
                                     ]
                                 freed_u64 = _cabi.c_uint64(0)
                                 unload_fn(xfm_ptr, _cabi.c_uint64(_qf_capi.QF_UINT64_MAX), _cabi.byref(freed_u64))
+                                if int(freed_u64.value) > 0:
+                                    if callable(sync_fn):
+                                        sync_fn(model, int(freed_u64.value), surgical_partial=False)
+                                    elif callable(getattr(_qfe, "set_qf_eviction_state", None)):
+                                        _qfe.set_qf_eviction_state(model, "evicted")
                             except Exception:  # noqa: BLE001
                                 pass
                     _qf_vsr._cuda_empty_cache_best_effort(torch)  # noqa: SLF001
@@ -1889,8 +1930,24 @@ class QuantFuncOpenH3Regenerate:
                         target_free = max(target_free, est_native)
                     free_before = _query_free_vram_bytes(int(primary_dev), torch, eff_lib)
                     if free_before is not None and free_before < target_free:
+                        yield_fn = getattr(_qfe, "surgical_yield_native_vram", None)
+                        sync_fn = getattr(_qfe, "_sync_model_after_native_unload", None)
+                        yielded_managed = 0
+                        if callable(yield_fn) and model is not None:
+                            yielded_managed = int(
+                                yield_fn(
+                                    target_free,
+                                    int(primary_dev),
+                                    target_patchers=(model,),
+                                    max_yield_bytes=max(0, target_free - free_before),
+                                    resident_frac=None,
+                                    escalate_to_full=True,
+                                    torch_mod=torch,
+                                )
+                                or 0
+                            )
                         unload_fn = getattr(eff_lib, "qf_xfm_unload_vram", None)
-                        if callable(unload_fn):
+                        if yielded_managed == 0 and callable(unload_fn):
                             try:
                                 if isinstance(unload_fn, _cabi._CFuncPtr) and not unload_fn.argtypes:  # noqa: SLF001
                                     unload_fn.restype = _cabi.c_int
@@ -1910,6 +1967,11 @@ class QuantFuncOpenH3Regenerate:
                                 try:
                                     freed_u64 = _cabi.c_uint64(0)
                                     unload_fn(xfm_ptr, _cabi.c_uint64(shortfall), _cabi.byref(freed_u64))
+                                    if int(freed_u64.value) > 0:
+                                        if callable(sync_fn):
+                                            sync_fn(model, int(freed_u64.value), surgical_partial=True)
+                                        elif callable(getattr(_qfe, "set_qf_eviction_state", None)):
+                                            _qfe.set_qf_eviction_state(model, "surgical_partial")
                                 except Exception:  # noqa: BLE001
                                     pass
                                 _qf_vsr._cuda_empty_cache_best_effort(torch)  # noqa: SLF001
@@ -1920,7 +1982,22 @@ class QuantFuncOpenH3Regenerate:
             else:
                 out_img = torch.zeros((1, out_h_px, out_w_px, 3), dtype=torch.float32)
 
-        return ({"samples": out_vid_lat, "audio_samples": aud_lat, "regen_meta": run_meta}, out_img)
+        out_samples: Any = out_vid_lat
+        if was_nested and aud_lat is not None:
+            if getattr(raw_samples_in, "is_nested", False):
+                out_samples = type(raw_samples_in)((out_vid_lat, aud_lat))
+            else:
+                try:
+                    from comfy.nested_tensor import NestedTensor  # noqa: PLC0415
+
+                    out_samples = NestedTensor((out_vid_lat, aud_lat))
+                except Exception:  # noqa: BLE001
+                    out_samples = (out_vid_lat, aud_lat)
+
+        if out_img is not None and torch.is_tensor(out_img) and out_img.ndim == len(("b", "t", "h", "w", "c")):
+            out_img = out_img.reshape(-1, out_img.shape[-3], out_img.shape[-2], out_img.shape[-1])
+
+        return ({"samples": out_samples, "audio_samples": aud_lat, "regen_meta": run_meta}, out_img)
 
 
 NODE_CLASS_MAPPINGS = {
@@ -1938,8 +2015,8 @@ def _offload_openh3_upscaler_vram(ctx=None) -> int:
 
 
 def _release_openh3_upscaler_cache(_ctx=None) -> int:
-    clear_upscaler_cache()
-    return 0
+    dev_id = getattr(_ctx, "device_id", None) if _ctx is not None else None
+    return _UPSCALER_POOL.clear_and_measure_freed_bytes(device_id=dev_id)
 
 
 from ..runtime_policy import cache_registry as _qf_cache_reg_u
@@ -1948,5 +2025,5 @@ _qf_cache_reg_u.CACHE_REGISTRY.register_cache(
     offload_vram=_offload_openh3_upscaler_vram,
     release_all=_release_openh3_upscaler_cache,
     holds_gpu_resources=True,
-    symbols=("_UPSCALER_CACHE",),
+    symbols=("_UPSCALER_CACHE", "_UPSCALER_POOL"),
 )

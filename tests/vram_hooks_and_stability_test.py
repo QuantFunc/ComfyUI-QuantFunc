@@ -173,6 +173,10 @@ class _MockLazyEngine:
         self.calls: list[tuple] = []
         self.retired = False
 
+    @property
+    def materialized(self):
+        return not self.retired
+
     def _engine_identity(self):
         return self._ident
 
@@ -196,6 +200,10 @@ class _MockLazyEngine:
         self.calls.append(("unload_vram", int(req)))
         if self.unload_exc is not None:
             raise self.unload_exc
+        if int(req) == 0:
+            freed = self._resident
+            self._resident = 0
+            return freed
         freed = min(self._resident, int(req))
         self._resident = max(0, self._resident - freed)
         return freed
@@ -340,7 +348,7 @@ class TestTrackE1DetachContextVarAndTightGpu(unittest.TestCase):
         self.assertEqual(eng_dit.resident_vram_bytes(), 0)
         self.assertEqual(mdl_dit._scratch_cleared, 1)
 
-        # 2) _QuantFuncFastVaePatcher
+        # 2) _QuantFuncFastVaePatcher (soft free_memory -> 0 FullEvict keeps Host backup warm; hard unload_all -> QF_UINT64_MAX ReleaseAll)
         fv_patcher_cls, _ = qffv._get_fast_comfy_vae_classes()
         eng_fv = _MockLazyEngine(resident=1 * GIB)
         mdl_fv = _DummyPatcherModel(eng_fv)
@@ -352,10 +360,21 @@ class TestTrackE1DetachContextVarAndTightGpu(unittest.TestCase):
             p_fv.detach(unpatch_all=False)
         finally:
             qfe._exit_free_memory(tok)
-        self.assertEqual(eng_fv.calls, [("unload_vram", qfe.QF_UINT64_MAX)])
+        self.assertEqual(eng_fv.calls, [("unload_vram", 0)])
         self.assertEqual(eng_fv.resident_vram_bytes(), 0)
 
-        # 3) _QuantFuncH3VaePatcher
+        eng_fv_hard = _MockLazyEngine(resident=1 * GIB, retire_ok=False)
+        mdl_fv_hard = _DummyPatcherModel(eng_fv_hard)
+        p_fv_hard = fv_patcher_cls(mdl_fv_hard, load_device=torch.device("cpu"), offload_device=torch.device("cpu"))
+        tok_fv_u = qfe._enter_unload_all_models()
+        try:
+            p_fv_hard.detach(unpatch_all=True)
+        finally:
+            qfe._exit_unload_all_models(tok_fv_u)
+        self.assertIn(("unload_vram", qfe.QF_UINT64_MAX), eng_fv_hard.calls)
+        self.assertEqual(eng_fv_hard.resident_vram_bytes(), 0)
+
+        # 3) _QuantFuncH3VaePatcher (soft free_memory -> 0 FullEvict keeps Host backup warm; hard unload_all -> QF_UINT64_MAX ReleaseAll)
         eng_h3v = _MockLazyEngine(resident=1 * GIB)
         _vae_h3, p_h3v = _make_h3_vae_patcher(eng_h3v)
         p_h3v.detach(unpatch_all=False)
@@ -365,8 +384,18 @@ class TestTrackE1DetachContextVarAndTightGpu(unittest.TestCase):
             p_h3v.detach(unpatch_all=False)
         finally:
             qfe._exit_free_memory(tok)
-        self.assertEqual(eng_h3v.calls, [("unload_vram", qfe.QF_UINT64_MAX)])
+        self.assertEqual(eng_h3v.calls, [("unload_vram", 0)])
         self.assertEqual(eng_h3v.resident_vram_bytes(), 0)
+
+        eng_h3v_hard = _MockLazyEngine(resident=1 * GIB, retire_ok=False)
+        _vae_h3_hard, p_h3v_hard = _make_h3_vae_patcher(eng_h3v_hard)
+        tok_u = qfe._enter_unload_all_models()
+        try:
+            p_h3v_hard.detach(unpatch_all=True)
+        finally:
+            qfe._exit_unload_all_models(tok_u)
+        self.assertIn(("unload_vram", qfe.QF_UINT64_MAX), eng_h3v_hard.calls)
+        self.assertEqual(eng_h3v_hard.resident_vram_bytes(), 0)
 
         # 4) _FastClipPatcher
         lib_fc = _MockFastClipLib(resident=768 * MIB)
@@ -486,8 +515,42 @@ class TestTrackE1DetachContextVarAndTightGpu(unittest.TestCase):
             self.assertEqual(eng_sib.calls, [])
 
     def test_e1_tight_gpu_free_memory_partial_escalates_and_flushes_cache(self):
-        """U7: 15 GiB T4 with 13.49 GiB DiT & want=1.8 GiB (<25%) escalates to QF_UINT64_MAX and flushes empty_cache."""
+        """U7: Continuous 75% escalation in free_memory: <75% stays surgical_partial, >=75% escalates to QF_UINT64_MAX & flushes empty_cache."""
         cuda0 = torch.device("cuda", 0)
+        # (a) Small request (<75%): stays bounded surgical partial unload and still flushes torch empty_cache
+        eng_part = _MockLazyEngine(resident=int(13.49 * GIB), device_id=0)
+        mdl_part = _DummyPatcherModel(eng_part)
+        mdl_part._qf_pending_warm_bytes = 512 * MIB
+        p_part = qfm.QFModelPatcher(mdl_part, load_device=cuda0, offload_device=torch.device("cpu"))
+        empty_calls_part = [0]
+
+        def _fake_orig_free_part(mem_req, dev, *a, **kw):
+            p_part.partially_unload(torch.device("cpu"), int(1.8 * GIB))
+
+        orig_hook = mm.free_memory
+        try:
+            with (
+                mock.patch.object(qfe, "cuda_total_vram_bytes", return_value=15 * GIB),
+                mock.patch.object(mm, "get_free_memory", side_effect=[1 * GIB, 3 * GIB]),
+                mock.patch.object(torch.cuda, "is_available", return_value=True),
+                mock.patch.object(torch.cuda, "device", lambda _d: contextlib.nullcontext()),
+                mock.patch.object(torch.cuda, "empty_cache", side_effect=lambda: empty_calls_part.__setitem__(0, empty_calls_part[0] + 1)),
+            ):
+                mm.free_memory = _fake_orig_free_part
+                plugin._install_vram_lifecycle_hooks()
+                mm.free_memory(int(2.8 * GIB), cuda0)
+        finally:
+            mm.free_memory = orig_hook
+
+        self.assertEqual(
+            [c for c in eng_part.calls if c[0] == "unload_vram"],
+            [("unload_vram", int(1.8 * GIB))],
+        )
+        self.assertEqual(getattr(mdl_part, "_qf_eviction_state", None), "surgical_partial")
+        self.assertTrue(mdl_part._qf_evicted_since_last_session)
+        self.assertGreaterEqual(empty_calls_part[0], 1)
+
+        # (b) Large request (>=75%): escalates cleanly to QF_UINT64_MAX, clears pending bytes & flushes empty_cache
         eng = _MockLazyEngine(resident=int(13.49 * GIB), device_id=0)
         mdl = _DummyPatcherModel(eng)
         mdl._qf_pending_warm_bytes = 512 * MIB
@@ -495,9 +558,8 @@ class TestTrackE1DetachContextVarAndTightGpu(unittest.TestCase):
         empty_calls = [0]
 
         def _fake_orig_free(mem_req, dev, *a, **kw):
-            p.partially_unload(torch.device("cpu"), int(1.8 * GIB))
+            p.partially_unload(torch.device("cpu"), int(10.5 * GIB))
 
-        orig_hook = mm.free_memory
         try:
             with (
                 mock.patch.object(qfe, "cuda_total_vram_bytes", return_value=15 * GIB),
@@ -508,43 +570,45 @@ class TestTrackE1DetachContextVarAndTightGpu(unittest.TestCase):
             ):
                 mm.free_memory = _fake_orig_free
                 plugin._install_vram_lifecycle_hooks()
-                mm.free_memory(int(2.8 * GIB), cuda0)
+                mm.free_memory(int(10.5 * GIB), cuda0)
         finally:
             mm.free_memory = orig_hook
 
         self.assertIn(("unload_vram", qfe.QF_UINT64_MAX), eng.calls)
         self.assertEqual(mdl._qf_pending_warm_bytes, 0)
+        self.assertEqual(getattr(mdl, "_qf_eviction_state", None), "evicted")
         self.assertTrue(mdl._qf_evicted_since_last_session)
         self.assertGreaterEqual(empty_calls[0], 1)
 
     def test_e1_tight_gpu_evict_full_vram_tier_matrix(self):
-        """U7b: Verify exact tight_gpu_evict polarity & threshold boundaries (20 GiB cap, 8 GiB headroom, budget > total)."""
+        """U7b: Verify zero 20G/8G cliffs across all VRAM tiers (6G..96G); escalation follows continuous 4*want>=3*resident."""
         cuda0 = torch.device("cuda", 0)
         cases = (
-            # (label, total_vram, budget, resident, want, expect_full)
-            ("48G_L40S_H3", 48 * GIB, 0, int(13.49 * GIB), int(0.8 * GIB), False),
-            ("48G_L40S_26G", 48 * GIB, 0, 26 * GIB, 1 * GIB, False),
-            ("24G_4090_H3_FastCLIP", 24 * GIB, 0, int(13.49 * GIB), int(0.8 * GIB), False),
-            ("20G_exact_cap_no_escalate", 20 * GIB, 0, int(14.0 * GIB), int(1.0 * GIB), False),
-            ("19.99G_below_cap_escalates", 20 * GIB - 1, 0, int(14.0 * GIB), int(1.0 * GIB), True),
-            ("headroom_8.00G_exact_no_escalate", 16 * GIB, 0, 9 * GIB, 1 * GIB, False),
-            ("headroom_7.99G_below_escalates", 16 * GIB, 0, 9 * GIB + 1, 1 * GIB, True),
-            ("16G_5060Ti_Krea2", 16 * GIB, 0, int(6.5 * GIB), int(0.8 * GIB), False),
-            ("16G_5060Ti_H3_full", 16 * GIB, 0, int(13.49 * GIB), int(1.8 * GIB), True),
-            ("16G_5060Ti_H3_chunk", 16 * GIB, 0, int(11.0 * GIB), int(1.8 * GIB), True),
-            ("15G_T4_H3", 15 * GIB, 0, int(13.49 * GIB), int(1.8 * GIB), True),
-            ("budget_gt_total_uses_min", 15 * GIB, 24 * GIB, int(13.49 * GIB), int(1.8 * GIB), True),
-            ("12G_H3", 12 * GIB, 0, int(8.0 * GIB), int(1.0 * GIB), True),
-            ("6G_budget_5600M", 16 * GIB, 5600 * MIB, int(2.4 * GIB), int(0.55 * GIB), True),
+            # (label, total_vram, budget, resident, want, surgical_partial, expect_full)
+            ("96G_small_req_partial", 96 * GIB, 0, int(13.49 * GIB), int(1.8 * GIB), False, False),
+            ("48G_L40S_H3_partial", 48 * GIB, 0, int(13.49 * GIB), int(0.8 * GIB), False, False),
+            ("24G_4090_H3_partial", 24 * GIB, 0, int(13.49 * GIB), int(1.8 * GIB), False, False),
+            ("20G_exact_no_cliff_partial", 20 * GIB, 0, int(14.0 * GIB), int(1.0 * GIB), False, False),
+            ("19.99G_no_cliff_partial", 20 * GIB - 1, 0, int(14.0 * GIB), int(1.0 * GIB), False, False),
+            ("16G_no_8g_cliff_partial", 16 * GIB, 0, int(13.49 * GIB), int(1.8 * GIB), False, False),
+            ("15G_T4_H3_partial", 15 * GIB, 0, int(13.49 * GIB), int(1.8 * GIB), False, False),
+            ("12G_H3_partial", 12 * GIB, 0, int(8.0 * GIB), int(1.8 * GIB), False, False),
+            ("8G_H3_image_vae_partial", 8 * GIB, 0, int(6.71 * GIB), int(1.8 * GIB), False, False),
+            ("6G_budget_5600M_partial", 16 * GIB, 5600 * MIB, int(4.0 * GIB), int(1.0 * GIB), False, False),
+            ("8G_exact_75pct_minus_1_partial", 8 * GIB, 0, 6 * GIB, int(4.5 * GIB) - 1, False, False),
+            ("8G_exact_75pct_escalates", 8 * GIB, 0, 6 * GIB, int(4.5 * GIB), False, True),
+            ("48G_exact_75pct_escalates", 48 * GIB, 0, 16 * GIB, 12 * GIB, False, True),
+            ("6G_small_candidate_75pct_escalates", 6 * GIB, 0, 2 * GIB, int(1.5 * GIB), False, True),
+            ("surgical_partial_true_blocks_escalation", 8 * GIB, 0, 6 * GIB, int(5.0 * GIB), True, False),
         )
-        for label, tot, bud, res, want, expect_full in cases:
+        for label, tot, bud, res, want, surgical, expect_full in cases:
             eng = _MockLazyEngine(resident=res, device_id=0, vram_budget_bytes=bud)
             mdl = _DummyPatcherModel(eng)
             p = qfm.QFModelPatcher(mdl, load_device=cuda0, offload_device=torch.device("cpu"))
             tok = qfe._enter_free_memory()
             try:
                 with mock.patch.object(qfe, "cuda_total_vram_bytes", return_value=tot):
-                    p.partially_unload(torch.device("cpu"), want)
+                    p.partially_unload(torch.device("cpu"), want, surgical_partial=surgical)
             finally:
                 qfe._exit_free_memory(tok)
             unload_args = [c[1] for c in eng.calls if c[0] == "unload_vram"]
@@ -847,7 +911,7 @@ class TestTrackE2OomStatusAndTwoTier(unittest.TestCase):
             qf_upscaler_unload_vram=lambda _h, _r, _f: qfc.QF_ERR_OOM,
             qf_upscaler_destroy=lambda h: regen_destroyed.append(h),
         )
-        regen_key = (id(regen_lib), "/tmp/reg_oom.st", 0, 1, 1, 0)
+        regen_key = ((("id", id(regen_lib)), "/tmp/reg_oom.st", (1, 1), (1, 1)), 0, 0, "auth", 0)
         regen_entry = qfreg._UpscalerCacheEntry(0x8822, regen_lib)
         with qfreg._UPSCALER_CACHE_LOCK:
             qfreg._UPSCALER_CACHE[regen_key] = regen_entry
@@ -871,8 +935,8 @@ class TestTrackE2OomStatusAndTwoTier(unittest.TestCase):
         mut_is_oom = _compile_mutated_fn(
             qfe.is_oom_exception,
             qfe.is_oom_exception.__globals__,
-            "if isinstance(st, int) and not isinstance(st, bool) and st == _cs.QF_ERR_OOM:\n        return True",
-            "if False:\n        return True",
+            "if isinstance(st, int) and not isinstance(st, bool):\n        return st == _cs.QF_ERR_OOM",
+            "if False:\n        return False",
             "m12_qf_status",
         )
         eng_mut = _MockLazyEngine(resident=2 * GIB, unload_exc=stripped_oom)
@@ -982,7 +1046,7 @@ class TestTrackE3ComponentHooksConcurrencyAndClipBounds(unittest.TestCase):
             qf_upscaler_unload_vram=lambda _h, _r, freed_p: (setattr(freed_p._obj, "value", 256 * MIB) or qfc.QF_OK),
             qf_upscaler_destroy=lambda h: regen_destroyed.append(h),
         )
-        regen_key = (id(regen_lib), "/tmp/reg.st", 0, 1, 1, 0)
+        regen_key = ((("id", id(regen_lib)), "/tmp/reg.st", (1, 1), (1, 1)), 0, 0, "auth", 0)
         with qfreg._UPSCALER_CACHE_LOCK:
             qfreg._UPSCALER_CACHE[regen_key] = qfreg._UpscalerCacheEntry(0x9901, regen_lib)
 
@@ -1028,7 +1092,7 @@ class TestTrackE3ComponentHooksConcurrencyAndClipBounds(unittest.TestCase):
             ):
                 freed_deep = qfu.reclaim_untracked_native_vram(cuda0, 4 * GIB)
             self.assertEqual(lib_fc.calls, [])
-            self.assertIn(("unload_vram", qfe.QF_UINT64_MAX), live_vae.calls)
+            self.assertIn(("unload_vram", 0), live_vae.calls)
             self.assertIn(("unload_vram", qfe.QF_UINT64_MAX), live_xfm.calls)
             self.assertGreaterEqual(freed_deep, 384 * MIB + 1 * GIB)
 
@@ -1045,7 +1109,7 @@ class TestTrackE3ComponentHooksConcurrencyAndClipBounds(unittest.TestCase):
         """U14b & U14d (compiled M13): _active_cuda_device_indices covers all 6 registries; compiled M13 fails oracle."""
         lib_fc0 = _MockFastClipLib(resident=256 * MIB)
         _c0, _p0, hld0 = _make_fast_clip_patcher(lib_fc0, device_id=0)
-        regen_key1 = (1, "/tmp/reg1.st", 1, 1, 1, 0)
+        regen_key1 = ((("id", 1), "/tmp/reg1.st", (1, 1), (1, 1)), 1, 0, "auth", 0)
         with qfreg._UPSCALER_CACHE_LOCK:
             qfreg._UPSCALER_CACHE[regen_key1] = qfreg._UpscalerCacheEntry(
                 0x9902, types.SimpleNamespace(qf_upscaler_destroy=lambda _h: None)
@@ -1208,7 +1272,7 @@ class TestTrackE3ComponentHooksConcurrencyAndClipBounds(unittest.TestCase):
             qf_upscaler_unload_vram=_slow_reg_unload,
             qf_upscaler_destroy=lambda h: reg_destroyed.append(h),
         )
-        reg_key = (id(reg_lib), "/tmp/reg_conc.st", 0, 1, 1, 0)
+        reg_key = ((("id", id(reg_lib)), "/tmp/reg_conc.st", (1, 1), (1, 1)), 0, 0, "auth", 0)
         reg_entry = qfreg._UpscalerCacheEntry(0xBB01, reg_lib)
         with qfreg._UPSCALER_CACHE_LOCK:
             qfreg._UPSCALER_CACHE[reg_key] = reg_entry
@@ -1268,27 +1332,38 @@ class TestTrackE3ComponentHooksConcurrencyAndClipBounds(unittest.TestCase):
         finally:
             hld_fc.close()
 
-        # 6) sweep_untracked_native_for_unload_all skips active session & active_stage_patchers()
+        # 6) sweep_untracked_native_for_unload_all retires lazy wrappers via CACHE_REGISTRY.list_lazy_wrapper_providers()
+        #    (skipping active session & active_stage_patchers()) and offloads remaining untracked raw handles via QF_UINT64_MAX.
         active_xfm = _MockLazyEngine(resident=2 * GIB, has_open_session=True)
         staged_xfm = _MockLazyEngine(resident=2 * GIB, has_open_session=False)
         idle_xfm = _MockLazyEngine(resident=2 * GIB, has_open_session=False)
         idle_vae = _MockLazyEngine(resident=512 * MIB, has_open_session=False)
+        lazy_provs = [
+            qfe._qf_cache_reg.LiveHandleProviderEntry(
+                name="test.lazy_vae", list_handles=lambda: [idle_vae], kind="vae",
+            ),
+            qfe._qf_cache_reg.LiveHandleProviderEntry(
+                name="test.lazy_xfm", list_handles=lambda: [active_xfm, staged_xfm, idle_xfm], kind="xfm",
+            ),
+        ]
         with (
-            mock.patch.object(qfe, "live_xfm_handles", return_value=[active_xfm, staged_xfm, idle_xfm]),
-            mock.patch.object(qfe, "live_vae_handles", return_value=[idle_vae]),
+            mock.patch.object(qfe._qf_cache_reg.CACHE_REGISTRY, "list_lazy_wrapper_providers", return_value=lazy_provs),
+            mock.patch.object(qfe, "live_xfm_handles", return_value=[]),
+            mock.patch.object(qfe, "live_vae_handles", return_value=[]),
             mock.patch.object(qffc, "live_clip_holders", return_value=[]),
             qfe.active_stage_patchers(staged_xfm),
         ):
             qfu.sweep_untracked_native_for_unload_all()
         self.assertEqual(active_xfm.calls, [])
         self.assertEqual(staged_xfm.calls, [])
-        self.assertEqual(idle_xfm.calls, [("retire",)])
-        self.assertEqual(idle_vae.calls, [("retire",)])
+        self.assertEqual(idle_xfm.calls, [("end_session", False), ("retire",)])
+        self.assertEqual(idle_vae.calls, [("end_session", False), ("retire",)])
 
-        # Fallback when retire_for_full_unload is unavailable: unloads VRAM with QF_UINT64_MAX
+        # Raw native handles without a lazy wrapper fall back to VRAM offload with QF_UINT64_MAX
         fb_xfm = _MockLazyEngine(resident=2 * GIB, has_open_session=False)
         fb_xfm.retire_for_full_unload = None
         with (
+            mock.patch.object(qfe._qf_cache_reg.CACHE_REGISTRY, "list_lazy_wrapper_providers", return_value=[]),
             mock.patch.object(qfe, "live_xfm_handles", return_value=[fb_xfm]),
             mock.patch.object(qfe, "live_vae_handles", return_value=[]),
             mock.patch.object(qffc, "live_clip_holders", return_value=[]),
@@ -1390,7 +1465,7 @@ class TestTrackE4UnloadVramNode(unittest.TestCase):
             self.assertFalse(eng_all_dit.retired)
             self.assertTrue(mdl_all_dit._qf_evicted_since_last_session)
             self.assertFalse(lm_all.currently_used)
-            self.assertIn(("unload_vram", qfe.QF_UINT64_MAX), vae_all.calls)
+            self.assertIn(("unload_vram", 0), vae_all.calls)
             self.assertIn(("unload_vram", qfe.QF_UINT64_MAX), xfm_untracked.calls)
             self.assertEqual(lib_fc_all.calls, [("unload", qfc.QF_OK)])
             self.assertFalse(hld_fc_all._closed)
@@ -1415,7 +1490,7 @@ class TestTrackE4UnloadVramNode(unittest.TestCase):
 
         # Compiled M6: connected_only falling through into target="all" evicts unconnected p_b2
         mut_unload_m6 = _compile_mutated_fn(
-            qfu.unload_quantfunc_vram,
+            qfu._unload_quantfunc_vram_under_barrier,
             qfu.__dict__,
             'if target == "connected_only":',
             "if False:",
@@ -1428,7 +1503,8 @@ class TestTrackE4UnloadVramNode(unittest.TestCase):
         orig_loaded2 = list(mm.current_loaded_models)
         mm.current_loaded_models = [types.SimpleNamespace(model=p_b2, currently_used=True)]
         try:
-            mut_unload_m6(mode="offload_to_ram", target="connected_only", model=p_a2)
+            with mock.patch.object(qfu, "_unload_quantfunc_vram_under_barrier", mut_unload_m6):
+                qfu.unload_quantfunc_vram(mode="offload_to_ram", target="connected_only", model=p_a2)
             with self.assertRaises(AssertionError):
                 self.assertEqual(eng_b2.calls, [])
         finally:
@@ -2537,6 +2613,579 @@ class TestTrackE6Krea2GeometryLoraAndSlots(unittest.TestCase):
         self.assertTrue(vh._retire_on_oom())
         self.assertEqual(len(destroyed_ptrs), 1)
         self.assertFalse(vh._retire_on_oom())
+
+    def test_track10e_f_idle_retire_env_direct_oneshot_and_post_unload_cb(self):
+        """Track 10E-F U10/M09: QF_FASTCLIP_IDLE_RETIRE all 8 values > Auto DirectOneShot exempt > busy/missing fallback + cb lifecycle."""
+        _hl = importlib.import_module(f"{PKG_NAME}.qf_internal.clip.holder")
+
+        class _StatsClipLib:
+            def __init__(self, payload, *, status=qfc.QF_OK):
+                self.payload = payload
+                self.status = status
+
+            def qf_last_error(self):
+                return b""
+
+            def qf_clip_destroy(self, _h):
+                pass
+
+            def qf_clip_get_stats(self, _h, buf, buf_cap, out_len_ptr):
+                if self.status != qfc.QF_OK:
+                    return self.status
+                raw = self.payload if isinstance(self.payload, bytes) else json.dumps(self.payload).encode("utf-8")
+                cap = int(buf_cap.value if hasattr(buf_cap, "value") else buf_cap)
+                n = min(len(raw) + 1, cap)
+                ctypes.memmove(buf, raw[: max(0, n - 1)] + b"\x00", n)
+                out_len_ptr._obj.value = n
+                return qfc.QF_OK
+
+        def _make_holder(lib_obj, tmp_path, stat4):
+            info = qfc.QFClipInfo()
+            info.struct_size = ctypes.sizeof(qfc.QFClipInfo)
+            info.arch = qfc.QF_CLIP_ARCH_QWEN3
+            info.hidden_size = 16
+            info.num_layers = 1
+            info.act_dtype = qfc.QF_DTYPE_FP16
+            info.estimated_weight_bytes = 13 * GIB
+            return _hl._FastClipHandleHolder(  # noqa: SLF001
+                lib=lib_obj,
+                clip_handle=0xA101,
+                info=info,
+                device_id=0,
+                unload_after_encode=False,
+                real_path=tmp_path,
+                cfg_snapshot={"attn_backend": "auto"},
+                ckpt_stat4=stat4,
+            )
+
+        with tempfile.NamedTemporaryFile(suffix=".safetensors") as tmp:
+            st = os.stat(tmp.name)
+            stat4 = (st.st_size, st.st_mtime_ns, st.st_ino, st.st_dev)
+            h_direct = _make_holder(_StatsClipLib({"direct_streaming": True, "host_weight_backup_bytes": 0}), tmp.name, stat4)
+            h_preload = _make_holder(_StatsClipLib({"direct_streaming": False, "host_weight_backup_bytes": 0}), tmp.name, stat4)
+            h_backup = _make_holder(_StatsClipLib({"direct_streaming": True, "host_weight_backup_bytes": 4096}), tmp.name, stat4)
+            h_missing_bk = _make_holder(_StatsClipLib({"direct_streaming": True}), tmp.name, stat4)
+            h_empty = _make_holder(_StatsClipLib({}), tmp.name, stat4)
+            h_int_flag = _make_holder(_StatsClipLib({"direct_streaming": 1, "host_weight_backup_bytes": 0}), tmp.name, stat4)
+            h_bool_bk = _make_holder(_StatsClipLib({"direct_streaming": True, "host_weight_backup_bytes": False}), tmp.name, stat4)
+            h_bad_json = _make_holder(_StatsClipLib(b"{bad"), tmp.name, stat4)
+            h_err_st = _make_holder(_StatsClipLib({}, status=5), tmp.name, stat4)
+            h_no_fn = _make_holder(types.SimpleNamespace(qf_last_error=lambda: b"", qf_clip_destroy=lambda _h: None), tmp.name, stat4)
+            all_h = (h_direct, h_preload, h_backup, h_missing_bk, h_empty, h_int_flag, h_bool_bk, h_bad_json, h_err_st, h_no_fn)
+            try:
+                with (
+                    mock.patch.object(_hl, "_query_host_ram_bytes", return_value=(32 * GIB, 11 * GIB)),
+                    mock.patch("os.path.getsize", return_value=13 * GIB),
+                ):
+                    # All 8 truthy/falsy values strictly override stats!
+                    for falsy in ("0", "off", "false", "no", " NO "):
+                        with mock.patch.dict(os.environ, {"QF_FASTCLIP_IDLE_RETIRE": falsy}):
+                            self.assertFalse(h_preload.should_retire_on_idle_unload())
+                            self.assertFalse(h_direct.should_retire_on_idle_unload())
+                    for truthy in ("1", "on", "true", "yes", " YES "):
+                        with mock.patch.dict(os.environ, {"QF_FASTCLIP_IDLE_RETIRE": truthy}):
+                            self.assertTrue(h_direct.should_retire_on_idle_unload())
+                            self.assertTrue(h_preload.should_retire_on_idle_unload())
+
+                    # Auto (unset and "auto")
+                    for env_map in ({}, {"QF_FASTCLIP_IDLE_RETIRE": "auto"}):
+                        with mock.patch.dict(os.environ, env_map, clear=False):
+                            if not env_map:
+                                os.environ.pop("QF_FASTCLIP_IDLE_RETIRE", None)
+                            self.assertFalse(h_direct.should_retire_on_idle_unload())
+                            for h_retire in (h_preload, h_backup, h_missing_bk, h_empty, h_int_flag, h_bool_bk, h_bad_json, h_err_st, h_no_fn):
+                                with self.subTest(env=env_map, payload=getattr(h_retire.lib, "payload", None)):
+                                    self.assertTrue(h_retire.should_retire_on_idle_unload())
+
+                    # Busy _encoding_depth > 0 or locked by another thread -> zero crash, fallback True on tight 32G RAM
+                    h_direct._encoding_depth = 1
+                    try:
+                        with mock.patch.dict(os.environ, {"QF_FASTCLIP_IDLE_RETIRE": "auto"}):
+                            self.assertTrue(h_direct.should_retire_on_idle_unload())
+                    finally:
+                        h_direct._encoding_depth = 0
+
+                    locked = threading.Event()
+                    rel = threading.Event()
+
+                    def _hold():
+                        with h_direct._lock:
+                            locked.set()
+                            rel.wait(timeout=2.0)
+
+                    th = threading.Thread(target=_hold)
+                    th.start()
+                    self.assertTrue(locked.wait(timeout=1.0))
+                    try:
+                        with mock.patch.dict(os.environ, {"QF_FASTCLIP_IDLE_RETIRE": "auto"}):
+                            self.assertTrue(h_direct.should_retire_on_idle_unload())
+                    finally:
+                        rel.set()
+                        th.join(timeout=2.0)
+
+                    # Invalid env strings fall back to Auto
+                    for bad_env in ("maybe", "2"):
+                        with mock.patch.dict(os.environ, {"QF_FASTCLIP_IDLE_RETIRE": bad_env}):
+                            self.assertFalse(h_direct.should_retire_on_idle_unload())
+                            self.assertTrue(h_preload.should_retire_on_idle_unload())
+
+                    # float 0.0 / str "0" backup bytes rejected -> fail-safe fallback True on tight 32G RAM
+                    for bad_bk in (0.0, "0"):
+                        h_bad_bk = _make_holder(_StatsClipLib({"direct_streaming": True, "host_weight_backup_bytes": bad_bk}), tmp.name, stat4)
+                        try:
+                            with mock.patch.dict(os.environ, {"QF_FASTCLIP_IDLE_RETIRE": "auto"}):
+                                self.assertTrue(h_bad_bk.should_retire_on_idle_unload())
+                        finally:
+                            h_bad_bk.close()
+
+                    # _can_reopen() == False returns False even with QF_FASTCLIP_IDLE_RETIRE=yes
+                    h_no_reopen = _hl._FastClipHandleHolder(  # noqa: SLF001
+                        lib=_StatsClipLib({"direct_streaming": False, "host_weight_backup_bytes": 0}),
+                        clip_handle=0xA109,
+                        info=h_direct.info,
+                        device_id=0,
+                        unload_after_encode=False,
+                        real_path=None,
+                        cfg_snapshot=None,
+                        ckpt_stat4=None,
+                    )
+                    try:
+                        with mock.patch.dict(os.environ, {"QF_FASTCLIP_IDLE_RETIRE": "yes"}):
+                            self.assertFalse(h_no_reopen.should_retire_on_idle_unload())
+                    finally:
+                        h_no_reopen.close()
+
+                    # M09 compiled mutations on should_retire_on_idle_unload
+                    mut_ignore_yes = _compile_mutated_fn(
+                        _hl._FastClipHandleHolder.should_retire_on_idle_unload,  # noqa: SLF001
+                        _hl.__dict__,
+                        "        if mode in _TRUTHY_ENV_VALUES:\n            return True",
+                        "        if mode in _TRUTHY_ENV_VALUES:\n            pass",
+                        "m09_ignore_yes",
+                    )
+                    with mock.patch.dict(os.environ, {"QF_FASTCLIP_IDLE_RETIRE": "yes"}):
+                        self.assertFalse(mut_ignore_yes(h_direct))
+
+                    mut_drop_exempt = _compile_mutated_fn(
+                        _hl._FastClipHandleHolder.should_retire_on_idle_unload,  # noqa: SLF001
+                        _hl.__dict__,
+                        "            return False\n    est_weight_bytes",
+                        "            pass\n    est_weight_bytes",
+                        "m09_drop_exempt",
+                    )
+                    with mock.patch.dict(os.environ, {"QF_FASTCLIP_IDLE_RETIRE": "auto"}):
+                        self.assertTrue(mut_drop_exempt(h_direct))
+
+                    mut_allow_bool_bk = _compile_mutated_fn(
+                        _hl._FastClipHandleHolder.should_retire_on_idle_unload,  # noqa: SLF001
+                        _hl.__dict__,
+                        "            and not isinstance(backup_bytes, bool)",
+                        "            and True",
+                        "m09_allow_bool_bk",
+                    )
+                    with mock.patch.dict(os.environ, {"QF_FASTCLIP_IDLE_RETIRE": "auto"}):
+                        self.assertFalse(mut_allow_bool_bk(h_bool_bk))
+
+                # Direct close() and close_if_idle() invoke _post_unload_cb exactly once
+                cb_close = []
+                h_c = _make_holder(_StatsClipLib({}), tmp.name, stat4)
+                h_c._post_unload_cb = lambda: cb_close.append("close")  # noqa: SLF001
+                h_c.close()
+                self.assertEqual(cb_close, ["close"])
+
+                cb_idle = []
+                h_i = _make_holder(_StatsClipLib({}), tmp.name, stat4)
+                h_i._post_unload_cb = lambda: cb_idle.append("idle")  # noqa: SLF001
+                self.assertTrue(h_i.close_if_idle(non_blocking=True))
+                self.assertEqual(cb_idle, ["idle"])
+            finally:
+                for h_obj in all_h:
+                    h_obj.close()
+
+
+class TestP0PostFreeZeroD2HAndExactFreedBytes(unittest.TestCase):
+    """Real raw QFEngineHandle/QFVaeEngineHandle + QFLazyEngine + QFLazyVsr* 0-D2H POST /free & freed_bytes tests."""
+
+    def _make_real_handle_lib(self, xfm_vram: int, vae_vram: int):
+        events: list[tuple[str, int]] = []
+        state = {"xfm_res": xfm_vram, "vae_res": vae_vram, "next_ptr": 0x7100}
+
+        class _RealNativeLib:
+            def qf_xfm_resident_vram_bytes(self, h, out_ptr):
+                ctypes.cast(out_ptr, ctypes.POINTER(ctypes.c_uint64)).contents.value = state["xfm_res"]
+                return qfc.QF_OK
+
+            def qf_xfm_unload_vram(self, h, req, freed_ptr):
+                events.append(("xfm_unload_vram", int(req)))
+                freed = state["xfm_res"]
+                state["xfm_res"] = 0
+                ctypes.cast(freed_ptr, ctypes.POINTER(ctypes.c_uint64)).contents.value = freed
+                return qfc.QF_OK
+
+            def qf_xfm_destroy(self, h):
+                events.append(("xfm_destroy", int(getattr(h, "value", h) or 0)))
+                state["xfm_res"] = 0
+
+            def qf_vae_resident_vram_bytes(self, h, out_ptr):
+                ctypes.cast(out_ptr, ctypes.POINTER(ctypes.c_uint64)).contents.value = state["vae_res"]
+                return qfc.QF_OK
+
+            def qf_vae_unload_vram(self, h, req, freed_ptr):
+                events.append(("vae_unload_vram", int(req)))
+                freed = state["vae_res"]
+                state["vae_res"] = 0
+                ctypes.cast(freed_ptr, ctypes.POINTER(ctypes.c_uint64)).contents.value = freed
+                return qfc.QF_OK
+
+            def qf_vae_destroy(self, h):
+                events.append(("vae_destroy", int(getattr(h, "value", h) or 0)))
+                state["vae_res"] = 0
+
+        return _RealNativeLib(), events, state
+
+    def test_post_free_retires_detached_dit_and_vsr_with_zero_d2h_on_real_handles(self):
+        """Real QFEngineHandle / QFVaeEngineHandle behind lazy wrappers undergo 0-D2H retire on POST /free."""
+        le = importlib.import_module(f"{plugin.__name__}.qf_internal.model_patchers.lazy_engine")
+        vsr_exec = importlib.import_module(f"{plugin.__name__}.qf_internal.vsr.execute_step")
+
+        dit_bytes = 3 * GIB
+        vsr_xfm_bytes = 2 * GIB
+        vsr_vae_bytes = 512 * MIB
+        dit_lib, dit_events, _dit_st = self._make_real_handle_lib(dit_bytes, 0)
+        vsr_lib, vsr_events, _vsr_st = self._make_real_handle_lib(vsr_xfm_bytes, vsr_vae_bytes)
+
+        # Real raw handles (neither has retire_for_full_unload!)
+        raw_dit = qfe.QFEngineHandle(dit_lib, ctypes.c_void_p(0xD101))
+        raw_dit.device_id = 0
+        raw_vsr_xfm = qfe.QFEngineHandle(vsr_lib, ctypes.c_void_p(0xD201))
+        raw_vsr_xfm.device_id = 0
+        raw_vsr_vae = qfe.QFVaeEngineHandle(vsr_lib, ctypes.c_void_p(0xD301), device_id=0)
+        self.assertFalse(hasattr(raw_dit, "retire_for_full_unload"))
+        self.assertFalse(hasattr(raw_vsr_xfm, "retire_for_full_unload"))
+        self.assertFalse(hasattr(raw_vsr_vae, "retire_for_full_unload"))
+
+        def _retire_dit(_ck, real_h, _req):
+            real_h.destroy()
+            return True
+
+        lazy_dit = le.QFLazyEngine(lambda: (raw_dit, "dit_ck"), retire=_retire_dit)
+        lazy_dit._real = raw_dit
+        lazy_dit._ckey = "dit_ck"
+
+        def _mk_xfm2():
+            h = qfe.QFEngineHandle(vsr_lib, ctypes.c_void_p(0xD202))
+            h.device_id = 0
+            return h
+
+        lazy_vsr_xfm = vsr_exec.QFLazyVsrXfmHandle(
+            raw_vsr_xfm,
+            factory=_mk_xfm2,
+            lib=vsr_lib,
+            device_id=0,
+        )
+        lazy_vsr_vae = vsr_exec.QFLazyVsrVaeHandle(
+            raw_vsr_vae,
+            factory=lambda: qfe.QFVaeEngineHandle(vsr_lib, ctypes.c_void_p(0xD302), device_id=0),
+            lib=vsr_lib,
+            device_id=0,
+        )
+
+        try:
+            with (
+                mock.patch.object(qfe, "live_xfm_handles", return_value=[raw_dit, raw_vsr_xfm]),
+                mock.patch.object(qfe, "live_vae_handles", return_value=[raw_vsr_vae]),
+                mock.patch.object(qffc, "live_clip_holders", return_value=[]),
+            ):
+                freed = qfu.sweep_untracked_native_for_unload_all()
+
+            self.assertEqual(freed, dit_bytes + vsr_xfm_bytes + vsr_vae_bytes)
+            # Zero FullEvict D2H calls; direct native destroy on all 3!
+            self.assertEqual([e[0] for e in dit_events], ["xfm_destroy"])
+            self.assertEqual(sorted(e[0] for e in vsr_events), ["vae_destroy", "xfm_destroy"])
+            self.assertFalse(lazy_dit.materialized)
+            self.assertFalse(lazy_vsr_xfm.materialized)
+            self.assertFalse(lazy_vsr_vae.materialized)
+        finally:
+            raw_dit.xfm = None
+            raw_vsr_xfm.xfm = None
+            raw_vsr_vae.vae = None
+
+    def test_release_all_freed_bytes_exact_excludes_cpu_cache_entry_counts_and_mutation(self):
+        """release_all/all sums exact VRAM bytes across hooked mm.unload_all_models & never adds CPU entry counts."""
+        st_hdr = importlib.import_module(f"{plugin.__name__}.qf_internal.introspection.safetensors_header")
+        le = importlib.import_module(f"{plugin.__name__}.qf_internal.model_patchers.lazy_engine")
+        unodes = importlib.import_module(f"{plugin.__name__}.qf_internal.nodes.utility_nodes")
+        vsr_exec = importlib.import_module(f"{plugin.__name__}.qf_internal.vsr.execute_step")
+
+        loaded_bytes = 4 * GIB
+        detached_bytes = 2 * GIB
+        vsr_bytes = 1 * GIB
+        lib_loaded, ev_loaded, _ = self._make_real_handle_lib(loaded_bytes, 0)
+        lib_det, ev_det, _ = self._make_real_handle_lib(detached_bytes, 0)
+        lib_vsr, ev_vsr, _ = self._make_real_handle_lib(vsr_bytes, 0)
+
+        raw_loaded = qfe.QFEngineHandle(lib_loaded, ctypes.c_void_p(0xE101))
+        raw_loaded.device_id = 0
+        raw_det = qfe.QFEngineHandle(lib_det, ctypes.c_void_p(0xE201))
+        raw_det.device_id = 0
+        raw_vsr = qfe.QFEngineHandle(lib_vsr, ctypes.c_void_p(0xE301))
+        raw_vsr.device_id = 0
+
+        lazy_loaded = le.QFLazyEngine(lambda: (raw_loaded, "ld_ck"), retire=lambda _ck, r, _q: (r.destroy() or True))
+        lazy_loaded._real = raw_loaded
+        lazy_loaded._ckey = "ld_ck"
+        lazy_det = le.QFLazyEngine(lambda: (raw_det, "dt_ck"), retire=lambda _ck, r, _q: (r.destroy() or True))
+        lazy_det._real = raw_det
+        lazy_det._ckey = "dt_ck"
+
+        def _mk_vsr2():
+            h = qfe.QFEngineHandle(lib_vsr, ctypes.c_void_p(0xE302))
+            h.device_id = 0
+            return h
+
+        lazy_vsr = vsr_exec.QFLazyVsrXfmHandle(
+            raw_vsr,
+            factory=_mk_vsr2,
+            lib=lib_vsr,
+            device_id=0,
+        )
+
+        # Populate 3 CPU-only cache entries (safetensors header cache) that MUST NOT add "+3" to freed_bytes!
+        with st_hdr._ST_HEADER_CACHE_LOCK:
+            for idx in range(3):
+                st_hdr._ST_HEADER_CACHE[f"__p0_test_cpu_{idx}"] = ({"k": idx}, 64)
+
+        mdl_loaded = _DummyPatcherModel(lazy_loaded)
+        patcher_loaded = qfm.QFModelPatcher(
+            mdl_loaded, load_device=torch.device("cpu"), offload_device=torch.device("cpu")
+        )
+        fake_lm = types.SimpleNamespace(model=patcher_loaded, currently_used=True)
+
+        fake_mm = types.SimpleNamespace(
+            current_loaded_models=[fake_lm],
+            soft_empty_cache=lambda: None,
+            cleanup_models=lambda: None,
+            free_memory=lambda *a, **kw: None,
+        )
+
+        def _orig_unload_all():
+            # Simulates ComfyUI unloading models currently in current_loaded_models
+            lazy_loaded.retire_for_full_unload()
+            fake_mm.current_loaded_models.clear()
+
+        fake_mm.unload_all_models = _orig_unload_all
+        fake_comfy = types.ModuleType("comfy")
+        fake_comfy.model_management = fake_mm
+
+        try:
+            with (
+                mock.patch.dict(sys.modules, {"comfy": fake_comfy, "comfy.model_management": fake_mm}),
+                mock.patch.object(unodes, "comfy", fake_comfy, create=True),
+                mock.patch.object(qfe, "live_xfm_handles", return_value=[]),
+                mock.patch.object(qfe, "live_vae_handles", return_value=[]),
+                mock.patch.object(qffc, "live_clip_holders", return_value=[]),
+            ):
+                unodes._install_vram_lifecycle_hooks()
+                freed = qfu.unload_quantfunc_vram(mode="release_all", target="all")
+
+            # Exact sum: 4 GiB (loaded) + 2 GiB (detached) + 1 GiB (VSR) = 7 GiB — NOT 0, NOT 3, NOT 7 GiB + 3!
+            self.assertEqual(freed, loaded_bytes + detached_bytes + vsr_bytes)
+            self.assertEqual([e[0] for e in ev_loaded], ["xfm_destroy"])
+            self.assertEqual([e[0] for e in ev_det], ["xfm_destroy"])
+            self.assertEqual([e[0] for e in ev_vsr], ["xfm_destroy"])
+            # CPU caches were still cleared even though their entry count was not added to freed_bytes!
+            with st_hdr._ST_HEADER_CACHE_LOCK:
+                for idx in range(3):
+                    self.assertNotIn(f"__p0_test_cpu_{idx}", st_hdr._ST_HEADER_CACHE)
+
+            # Mutation arm: CPU-only pool returning entry count (3) MUST yield 0 from release_all_caches()
+            reg = qfe._qf_cache_reg.VramCacheRegistry()
+            reg.register_cache(
+                "cpu_meta_pool",
+                offload_vram=None,
+                release_all=lambda _ctx: 3,
+                holds_gpu_resources=False,
+            )
+            reg.register_cache(
+                "gpu_pool",
+                offload_vram=lambda _ctx: 0,
+                release_all=lambda _ctx: 4096,
+                holds_gpu_resources=True,
+            )
+            ctx_m = qfe._qf_cache_reg.UnloadContext(
+                mode="release_all", device_id=None, active_ids=frozenset(), active_idents=frozenset(),
+            )
+            self.assertEqual(reg.release_all_caches(ctx_m), 4096)
+        finally:
+            raw_loaded.xfm = None
+            raw_det.xfm = None
+            raw_vsr.xfm = None
+            with st_hdr._ST_HEADER_CACHE_LOCK:
+                for idx in range(3):
+                    st_hdr._ST_HEADER_CACHE.pop(f"__p0_test_cpu_{idx}", None)
+
+    def test_r2_p1_freed_bytes_dead_consumer_loaded_model_and_upscaler_pools(self):
+        """R2 P1: pre-unload dead-consumer sweep, LoadedModel.model_loaded_memory(), and borrowed vs idle upscaler pools."""
+        import types
+
+        unodes = importlib.import_module(f"{PKG_NAME}.qf_internal.nodes.utility_nodes")
+        ksr = importlib.import_module(f"{PKG_NAME}.qf_internal.vsr.kandinsky_sr")
+        up_pool_mod = importlib.import_module(f"{PKG_NAME}.qf_internal.vsr._upscaler_pool")
+
+        dead_pipe_bytes = 1 * GIB
+        dead_vae_bytes = 512 * MIB
+        lm_total_bytes = 3 * GIB
+        lm_weight_only_bytes = 2 * GIB
+        lm_fallback_bytes = 1 * GIB
+
+        # 1) Pre-unload dead-consumer sweeps + ComfyUI LoadedModel.model_loaded_memory() preference
+        lm_full = types.SimpleNamespace(
+            model=types.SimpleNamespace(),
+            model_loaded_memory=lambda: lm_total_bytes,
+            model_loaded_weight_memory=lambda: lm_weight_only_bytes,
+        )
+        lm_weight_only = types.SimpleNamespace(
+            model=types.SimpleNamespace(),
+            model_loaded_weight_memory=lambda: lm_fallback_bytes,
+        )
+        fake_mm = types.SimpleNamespace(
+            current_loaded_models=[lm_full, lm_weight_only],
+            soft_empty_cache=lambda: None,
+            cleanup_models=lambda: None,
+            free_memory=lambda *a, **kw: None,
+        )
+        fake_mm.unload_all_models = lambda: fake_mm.current_loaded_models.clear()
+        fake_comfy = types.ModuleType("comfy")
+        fake_comfy.model_management = fake_mm
+
+        pipe_sweep_calls = [0]
+        vae_sweep_calls = [0]
+
+        def _fake_dead_pipes(*_a, **_kw):
+            pipe_sweep_calls[0] += 1
+            return dead_pipe_bytes if pipe_sweep_calls[0] == 1 else 0
+
+        def _fake_dead_vaes(*_a, **_kw):
+            vae_sweep_calls[0] += 1
+            return dead_vae_bytes if vae_sweep_calls[0] == 1 else 0
+
+        with (
+            mock.patch.dict(sys.modules, {"comfy": fake_comfy, "comfy.model_management": fake_mm}),
+            mock.patch.object(unodes, "comfy", fake_comfy, create=True),
+            mock.patch.object(unodes, "_sweep_dead_pipelines", side_effect=_fake_dead_pipes),
+            mock.patch.object(unodes, "_sweep_dead_vae_safe", side_effect=_fake_dead_vaes),
+            mock.patch.object(unodes, "_clear_upscaler_cache_safe", return_value=0),
+            mock.patch.object(qfe._qf_cache_reg.CACHE_REGISTRY, "list_lazy_wrapper_providers", return_value=[]),
+            mock.patch.object(qfe, "live_xfm_handles", return_value=[]),
+            mock.patch.object(qfe, "live_vae_handles", return_value=[]),
+            mock.patch.object(qffc, "live_clip_holders", return_value=[]),
+        ):
+            unodes._install_vram_lifecycle_hooks()
+            freed = qfu.unload_quantfunc_vram(mode="release_all", target="all")
+
+        # Must include pre-unload dead pipe + dead VAE + lm_full.model_loaded_memory (3 GiB, not 2 GiB) + lm_weight_only (1 GiB)
+        self.assertEqual(freed, dead_pipe_bytes + dead_vae_bytes + lm_total_bytes + lm_fallback_bytes)
+
+        # 2) All 3 upscaler pools: borrowed entry returns 0 bytes (deferred), idle entry returns exact resident bytes
+        for pool_name, pool_obj, release_fn in (
+            ("h3_upscaler", qfup._NATIVE_UPSCALER_POOL, qfup._release_h3_upscaler_caches),
+            ("openh3_regen", qfreg._UPSCALER_POOL, qfreg._release_openh3_upscaler_cache),
+            ("kandinsky_sr", ksr._KANDINSKY_UPSCALER_POOL, ksr._release_kandinsky_upscaler_cache),
+        ):
+            destroyed_handles: list[int] = []
+            vram_by_handle = {0xAA01: 512 * MIB, 0xAA02: 256 * MIB}
+
+            class _PoolStubLib:
+                def qf_upscaler_resident_vram_bytes(self, h, out_u64):
+                    tok = int(getattr(h, "value", h) or 0)
+                    out_u64._obj.value = vram_by_handle.get(tok, 0)
+                    return 0
+
+                def qf_upscaler_destroy(self, h):
+                    tok = int(getattr(h, "value", h) or 0)
+                    destroyed_handles.append(tok)
+
+            stub_lib = _PoolStubLib()
+            pool_obj.clear()
+            e_borrowed = up_pool_mod.NativeUpscalerEntry(("p", 0, "borrowed"), stub_lib, ctypes.c_void_p(0xAA01))
+            e_idle = up_pool_mod.NativeUpscalerEntry(("p", 0, "idle"), stub_lib, ctypes.c_void_p(0xAA02))
+            e_borrowed.in_use = 1
+            e_idle.in_use = 0
+            with pool_obj.lock:
+                pool_obj.entries[("p", 0, "borrowed")] = e_borrowed
+                pool_obj.entries[("p", 0, "idle")] = e_idle
+            try:
+                freed_pool = release_fn(None)
+                # Only the idle 256 MiB handle was destroyed immediately; borrowed 512 MiB is deferred -> 0!
+                self.assertEqual(freed_pool, 256 * MIB, f"{pool_name} prematurely counted borrowed entry")
+                self.assertEqual(destroyed_handles, [0xAA02], f"{pool_name} destroyed borrowed entry early")
+                self.assertTrue(e_borrowed.retired)
+                self.assertIsNotNone(e_borrowed.handle)
+                # Releasing the borrowed entry now destroys it
+                pool_obj.release(e_borrowed, key=("p", 0, "borrowed"))
+                self.assertEqual(destroyed_handles, [0xAA02, 0xAA01])
+            finally:
+                pool_obj.clear()
+
+    def test_r3_upscaler_pool_concurrent_query_destroy_failure_and_loaded_model_fallback(self):
+        """R3 P1/P2: resident_vram_bytes borrows entry against concurrent clear, destroy error yields 0, LoadedModel fallback."""
+        import types
+
+        up_pool_mod = importlib.import_module(f"{PKG_NAME}.qf_internal.vsr._upscaler_pool")
+        pool = up_pool_mod.NativeUpscalerPool(
+            name="test.r3.pool",
+            max_entries=4,
+            device_id_from_key=lambda k: int(k[1]),
+        )
+
+        # 1) Concurrent clear_and_measure_freed_bytes() during resident_vram_bytes() MUST NOT destroy entry mid-query
+        destroyed: list[int] = []
+        clear_result: list[int] = []
+
+        class _QueryRaceLib:
+            def qf_upscaler_resident_vram_bytes(self, h, out_u64):
+                tok = int(getattr(h, "value", h) or 0)
+                clear_result.append(pool.clear_and_measure_freed_bytes())
+                self.assert_not_destroyed(tok)
+                out_u64._obj.value = 256 * MIB
+                return 0
+
+            def assert_not_destroyed(self, tok):
+                assert tok not in destroyed, f"entry {tok:#x} destroyed mid-query!"
+
+            def qf_upscaler_destroy(self, h):
+                destroyed.append(int(getattr(h, "value", h) or 0))
+
+        e1 = up_pool_mod.NativeUpscalerEntry(("p", 0, "q"), _QueryRaceLib(), ctypes.c_void_p(0xBB01))
+        with pool.lock:
+            pool.entries[("p", 0, "q")] = e1
+
+        res_bytes = pool.resident_vram_bytes(device_id=0)
+        self.assertEqual(res_bytes, 256 * MIB)
+        self.assertEqual(clear_result, [0], "clear during active resident query must defer & report 0 bytes")
+        self.assertEqual(destroyed, [0xBB01], "deferred retired entry destroys cleanly after query releases borrow")
+
+        # 2) Failed qf_upscaler_destroy (raises) returns False and clear_and_measure_freed_bytes() reports 0 bytes
+        class _FailDestroyLib:
+            def qf_upscaler_resident_vram_bytes(self, _h, out_u64):
+                out_u64._obj.value = 256 * MIB
+                return 0
+
+            def qf_upscaler_destroy(self, _h):
+                raise RuntimeError("native destroy boom")
+
+        e2 = up_pool_mod.NativeUpscalerEntry(("p", 0, "fail"), _FailDestroyLib(), ctypes.c_void_p(0xBB02))
+        with pool.lock:
+            pool.entries[("p", 0, "fail")] = e2
+        self.assertEqual(pool.clear_and_measure_freed_bytes(), 0)
+        self.assertIsNone(e2.handle)
+
+        # 3) _loaded_model_mem_bytes() falls back to model_loaded_weight_memory() when model_loaded_memory() raises
+        lm_raising = types.SimpleNamespace(
+            model_loaded_memory=lambda: (_ for _ in ()).throw(RuntimeError("mem query boom")),
+            model_loaded_weight_memory=lambda: 1 * GIB,
+        )
+        self.assertEqual(qfu._loaded_model_mem_bytes(lm_raising), 1 * GIB)
 
 
 if __name__ == "__main__":

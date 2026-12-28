@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from ..capi import abi_helpers as _cabi
 import os
+import stat
 import threading
 from typing import Any
 
@@ -16,16 +17,97 @@ from .. import _facade as _qf_fac_c
 _qf_capi = _qf_fac_c.import_root_module('qf_capi', __name__)
 
 _CLIP_CACHE_MAX_ENTRIES = 2
+_CLIP_CPU_CACHE_SOFT_KEEP_MAX_BYTES = _hl._CLIP_CPU_CACHE_SOFT_KEEP_MAX_BYTES
+soft_unload_all_preserve_scope = _hl.soft_unload_all_preserve_scope
+is_soft_unload_all_preserve_active = _hl.is_soft_unload_all_preserve_active
 _CLIP_CACHE: OrderedDict[Any, Any] = OrderedDict()
 _CLIP_CACHE_LOCK = threading.RLock()
 
 
 def _ckpt_stat4(real_path: str) -> tuple[int, int, int, int] | None:
+    return _pc._clip_stat4_regular(real_path)  # noqa: SLF001
+
+
+def _sibling_config_stat4(real_path: str) -> tuple[int, int, int, int] | None:
+    """Return (size, mtime_ns, ino, dev) for sibling config.json next to checkpoint, or None if absent."""
+    if not real_path:
+        return None
+    cfg_path = os.path.join(os.path.dirname(real_path), "config.json")
     try:
-        st = os.stat(real_path)
-        return (int(st.st_size), int(st.st_mtime_ns), int(st.st_ino), int(st.st_dev))
+        st = os.stat(cfg_path)
     except OSError:
         return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return (int(st.st_size), int(st.st_mtime_ns), int(st.st_ino), int(st.st_dev))
+
+
+def _build_clip_cache_key(
+    lib: Any,
+    real_path: str,
+    stat4: tuple[int, int, int, int] | None,
+    resolved_type: str,
+    *,
+    attention_backend: str,
+    sparse_attn: str,
+    dev_id: int,
+    vram_budget_mb: int,
+    enable_cuda_graph: str,
+    unload_after_encode: bool,
+    emb_dir: str | None,
+    sibling_cfg_stat4: tuple[int, int, int, int] | None | object = _cabi,
+) -> tuple[Any, ...] | None:
+    if stat4 is None:
+        return None
+    sib_stat = _sibling_config_stat4(real_path) if sibling_cfg_stat4 is _cabi else sibling_cfg_stat4
+    return (
+        id(lib),
+        real_path,
+        stat4,
+        sib_stat,
+        resolved_type,
+        str(attention_backend),
+        str(sparse_attn),
+        int(dev_id),
+        int(vram_budget_mb),
+        str(enable_cuda_graph),
+        bool(unload_after_encode),
+        str(emb_dir or ""),
+    )
+
+
+def _try_reuse_clip_cache(
+    clip_cache_key: tuple[Any, ...] | None,
+    lib: Any,
+    *,
+    real_path: str,
+    resolved_type: str,
+    attention_backend: str,
+    sparse_attn: str,
+    dev_id: int,
+) -> Any | None:
+    if clip_cache_key is None:
+        return None
+    with _CLIP_CACHE_LOCK:
+        cached_clip = _CLIP_CACHE.get(clip_cache_key)
+        if cached_clip is None:
+            return None
+        c_hld = getattr(cached_clip, "_qf_fast_clip_holder", None)
+        if (
+            c_hld is not None
+            and not getattr(c_hld, "_closed", True)
+            and not getattr(c_hld, "_retire_when_idle", False)
+            and getattr(c_hld, "lib", None) is lib
+        ):
+            _CLIP_CACHE.move_to_end(clip_cache_key)
+            _qfe.say(
+                f"[qf_native] QuantFuncFastCLIP reused (native, "
+                f"file={os.path.basename(real_path)}, type={resolved_type}, "
+                f"attn={attention_backend}, sparse={sparse_attn}, device=cuda:{dev_id})"
+            )
+            return cached_clip
+        _CLIP_CACHE.pop(clip_cache_key, None)
+    return None
 
 
 def _clip_cache_ram_stats() -> tuple[int, int]:
@@ -79,28 +161,83 @@ def _clip_cache_owns_handle(handle: Any) -> bool:
     return False
 
 
+def _is_holder_idle_nonblocking(hld: Any) -> bool:
+    """Return True iff holder is definitely idle (not encoding, no active native call, lock uncontended)."""
+    if hld is None:
+        return False
+    if int(getattr(hld, "_encoding_depth", 0) or 0) > 0 or int(getattr(hld, "_active_native_calls", 0) or 0) > 0:
+        return False
+    h_lock = getattr(hld, "_lock", None)
+    if h_lock is not None and callable(getattr(h_lock, "acquire", None)):
+        if not h_lock.acquire(blocking=False):
+            return False
+        h_lock.release()
+    return True
+
+
 def _offload_clip_caches(ctx: Any) -> int:
     freed = 0
     with _CLIP_CACHE_LOCK:
         clips = list(_CLIP_CACHE.values())
     in_unload_all = _qfe.in_unload_all_models()
+    seen_holders: set[int] = set()
+    keep_ids = (
+        _hl.select_soft_keep_holder_ids(
+            [getattr(c, "_qf_fast_clip_holder", None) for c in clips] + list(_pc.live_clip_holders())
+        )
+        if in_unload_all
+        else set()
+    )
     for clip_obj in clips:
         hld = getattr(clip_obj, "_qf_fast_clip_holder", None)
-        if hld is None or _is_holder_active(hld, ctx) or not _matches_ctx_device(hld, ctx):
+        if hld is None or id(hld) in seen_holders or _is_holder_active(hld, ctx) or not _matches_ctx_device(hld, ctx):
             continue
+        seen_holders.add(id(hld))
         did_unload = False
-        if in_unload_all:
+        had_clip_handle = getattr(hld, "clip_handle", None) is not None
+        if not had_clip_handle:
+            # Idle holder with clip_handle already None (including _retired_for_reopen=True) may still
+            # own GPU-resident aux/Vision modules; use _qf_post_unload_idle_ran as an idempotence latch
+            # that resets on every encode or Vision GPU reload.
+            if (
+                not getattr(hld, "_qf_post_unload_idle_ran", False)
+                and _is_holder_idle_nonblocking(hld)
+            ):
+                did_unload = True
+        elif in_unload_all:
             retire_fn = getattr(hld, "retire_for_full_unload", None)
             if callable(retire_fn):
+                preserve_this = id(hld) in keep_ids and _hl._supports_kwarg(retire_fn, "preserve_caches")
                 before = _qfe.safe_resident_vram_bytes(hld, non_blocking=True)
-                if _qfe._call_retire_for_full_unload(retire_fn, non_blocking=True):  # noqa: SLF001
+                retired = (
+                    _hl.call_retire_preserve_caches(hld, non_blocking=True, run_bg_cancel=False)
+                    if preserve_this
+                    else _qfe._call_retire_for_full_unload_no_bg(retire_fn, non_blocking=True)  # noqa: SLF001
+                )
+                if retired:
                     freed += max(0, before)
                     did_unload = True
+                elif getattr(hld, "clip_handle", None) is not None:
+                    mark_fn = getattr(hld, "mark_deferred_soft_retire", None)
+                    if callable(mark_fn):
+                        if mark_fn(preserve_caches=preserve_this, run_post_unload_cb=False):
+                            freed += max(0, before)
+                            did_unload = True
+                    elif callable(getattr(hld, "request_deferred_retire", None)):
+                        hld.request_deferred_retire(preserve_caches=preserve_this)
         elif _hl.should_retire_holder_on_idle_unload(hld):
             before = _qfe.safe_resident_vram_bytes(hld, non_blocking=True)
-            if _hl.call_retire_preserve_caches(hld, non_blocking=True):
+            if _hl.call_retire_preserve_caches(hld, non_blocking=True, run_bg_cancel=False):
                 freed += max(0, before)
                 did_unload = True
+            elif getattr(hld, "clip_handle", None) is not None:
+                mark_fn = getattr(hld, "mark_deferred_soft_retire", None)
+                if callable(mark_fn):
+                    if mark_fn(preserve_caches=True, run_post_unload_cb=False):
+                        freed += max(0, before)
+                        did_unload = True
+                elif callable(getattr(hld, "request_deferred_retire", None)):
+                    hld.request_deferred_retire(preserve_caches=True)
         else:
             if _qfe.safe_resident_vram_bytes(hld, non_blocking=True) > 0:
                 f_b, ret = _qfe.offload_handle_vram_with_oom_fallback(
@@ -109,6 +246,12 @@ def _offload_clip_caches(ctx: Any) -> int:
                 f_int = max(0, int(f_b or 0))
                 freed += f_int
                 did_unload = bool(ret or f_int > 0)
+            elif (
+                getattr(hld, "clip_handle", None) is None
+                and not getattr(hld, "_qf_post_unload_idle_ran", False)
+                and _is_holder_idle_nonblocking(hld)
+            ):
+                did_unload = True
         if did_unload:
             _qfe._run_holder_post_unload_cb(hld, log_obj=_pc._LOG)  # noqa: SLF001
     return freed
@@ -118,26 +261,59 @@ def _release_clip_caches(ctx: Any) -> int:
     freed = 0
     with _CLIP_CACHE_LOCK:
         snapshot = list(_CLIP_CACHE.items())
+    preserve_small = bool(getattr(ctx, "preserve_small_cpu_caches", False))
+    live_snapshot = list(_pc.live_clip_holders())
+    keep_ids = (
+        _hl.select_soft_keep_holder_ids(
+            live_snapshot + [getattr(c, "_qf_fast_clip_holder", None) for _ck, c in snapshot]
+        )
+        if preserve_small
+        else set()
+    )
     seen_holders: set[int] = set()
     busy_holders: set[int] = set()
     for ck, clip_obj in snapshot:
         hld = getattr(clip_obj, "_qf_fast_clip_holder", None)
-        if hld is not None and (_is_holder_active(hld, ctx) or not _matches_ctx_device(hld, ctx)):
+        if hld is not None and (
+            id(hld) in seen_holders or _is_holder_active(hld, ctx) or not _matches_ctx_device(hld, ctx)
+        ):
             continue
+        preserve_this = False
+        had_handle = False
         if hld is not None:
             retire_fn = getattr(hld, "retire_for_full_unload", None)
+            preserve_this = (
+                preserve_small
+                and id(hld) in keep_ids
+                and _hl._supports_kwarg(retire_fn, "preserve_caches")
+            )
             retired = False
             before = _qfe.safe_resident_vram_bytes(hld, non_blocking=True)
-            if getattr(hld, "clip_handle", None) is None:
-                retired = True
+            had_handle = getattr(hld, "clip_handle", None) is not None
+            if not had_handle:
+                retired = _is_holder_idle_nonblocking(hld)
             elif callable(retire_fn):
-                retired = _qfe._call_retire_for_full_unload(retire_fn, non_blocking=True)  # noqa: SLF001
+                retired = (
+                    _hl.call_retire_preserve_caches(hld, non_blocking=True, run_bg_cancel=False)
+                    if preserve_this
+                    else _qfe._call_retire_for_full_unload_no_bg(retire_fn, non_blocking=True)  # noqa: SLF001
+                )
+                if not retired:
+                    mark_fn = getattr(hld, "mark_deferred_soft_retire", None)
+                    if callable(mark_fn):
+                        retired = bool(mark_fn(preserve_caches=preserve_this, run_post_unload_cb=False))
+                    elif callable(getattr(hld, "request_deferred_retire", None)):
+                        hld.request_deferred_retire(preserve_caches=preserve_this)
             if not retired:
                 # Holder is busy (e.g. locked by another thread): keep entry in _CLIP_CACHE and do not move aux or wipe caches.
                 busy_holders.add(id(hld))
                 continue
             freed += max(0, before)
             seen_holders.add(id(hld))
+        if preserve_this:
+            if hld is not None:
+                _qfe._run_holder_post_unload_cb(hld, log_obj=_pc._LOG)  # noqa: SLF001
+            continue
         with _CLIP_CACHE_LOCK:
             if _CLIP_CACHE.get(ck) is clip_obj:
                 _CLIP_CACHE.pop(ck, None)
@@ -149,10 +325,52 @@ def _release_clip_caches(ctx: Any) -> int:
                 except Exception:  # noqa: BLE001
                     pass
             _qfe._run_holder_post_unload_cb(hld, log_obj=_pc._LOG)  # noqa: SLF001
-    for hld in _pc.live_clip_holders():
+    for hld in live_snapshot:
         if id(hld) in seen_holders or id(hld) in busy_holders or _is_holder_active(hld, ctx) or not _matches_ctx_device(hld, ctx):
             continue
+        seen_holders.add(id(hld))
+        retire_fn = getattr(hld, "retire_for_full_unload", None)
+        preserve_this = (
+            preserve_small
+            and id(hld) in keep_ids
+            and _hl._supports_kwarg(retire_fn, "preserve_caches")
+        )
         if int(getattr(hld, "_encoding_depth", 0) or 0) > 0 or int(getattr(hld, "_active_native_calls", 0) or 0) > 0:
+            if getattr(hld, "clip_handle", None) is not None:
+                before = _qfe.safe_resident_vram_bytes(hld, non_blocking=True)
+                mark_fn = getattr(hld, "mark_deferred_soft_retire", None)
+                if callable(mark_fn):
+                    if mark_fn(preserve_caches=preserve_this, run_post_unload_cb=True):
+                        freed += max(0, before)
+                elif callable(getattr(hld, "request_deferred_retire", None)):
+                    hld.request_deferred_retire(preserve_caches=preserve_this)
+            continue
+        if getattr(hld, "clip_handle", None) is not None and callable(retire_fn):
+            before = _qfe.safe_resident_vram_bytes(hld, non_blocking=True)
+            retired_during_probe = getattr(hld, "clip_handle", None) is None
+            retired = (
+                _hl.call_retire_preserve_caches(hld, non_blocking=True, run_bg_cancel=False)
+                if preserve_this
+                else _qfe._call_retire_for_full_unload_no_bg(retire_fn, non_blocking=True)  # noqa: SLF001
+            )
+            if retired:
+                freed += max(0, before)
+                _qfe._run_holder_post_unload_cb(hld, log_obj=_pc._LOG)  # noqa: SLF001
+            elif retired_during_probe:
+                freed += max(0, before)
+            else:
+                mark_fn = getattr(hld, "mark_deferred_soft_retire", None)
+                if callable(mark_fn):
+                    if mark_fn(preserve_caches=preserve_this, run_post_unload_cb=False):
+                        freed += max(0, before)
+                        _qfe._run_holder_post_unload_cb(hld, log_obj=_pc._LOG)  # noqa: SLF001
+                elif callable(getattr(hld, "request_deferred_retire", None)):
+                    hld.request_deferred_retire(preserve_caches=preserve_this)
+            continue
+        # Idle holder with clip_handle already None (e.g., outside _CLIP_CACHE on st_ino==0) may still hold GPU Vision ViT.
+        if _is_holder_idle_nonblocking(hld):
+            _qfe._run_holder_post_unload_cb(hld, log_obj=_pc._LOG)  # noqa: SLF001
+        if preserve_this:
             continue
         h_lock = getattr(hld, "_lock", None)
         acquired = False
@@ -277,6 +495,61 @@ class QuantFuncFastCLIP:
             raise ValueError(f"QuantFuncFastCLIP: invalid device {device!r}")
 
         clip_path = _folder_paths.get_full_path_or_raise("text_encoders", clip_name)
+        emb_dirs = _folder_paths.get_folder_paths("embeddings")
+        emb_dir = emb_dirs[0] if emb_dirs else None
+
+        dev_id = 0
+        try:
+            import comfy.model_management as cmm  # noqa: PLC0415
+
+            tdev = cmm.text_encoder_device()
+            if getattr(tdev, "type", None) == "cuda" and getattr(tdev, "index", None) is not None:
+                dev_id = int(tdev.index)
+        except Exception:  # noqa: BLE001
+            dev_id = 0
+
+        # Zero-open direct shortcut: when inspect cache already knows resolved_type and stat4 matches,
+        # hit _CLIP_CACHE directly without opening or reading the checkpoint file.
+        if device != "cpu" and _native_builder is None:
+            try:
+                fast_real_path = _pc._resolve_regular_clip_path(clip_path)
+            except Exception:  # noqa: BLE001
+                fast_real_path = ""
+            if fast_real_path:
+                fast_stat4 = _ckpt_stat4(fast_real_path)
+                fast_type = (
+                    _pc.peek_cached_clip_resolved_type(fast_real_path, type, stat4=fast_stat4)
+                    if fast_stat4 is not None
+                    else None
+                )
+                if fast_stat4 is not None and fast_type is not None:
+                    fast_lib = _pc._try_resolve_clip_lib(_lib)
+                    if fast_lib is not None and _qfe.has_native_clip_api(fast_lib):
+                        fast_key = _build_clip_cache_key(
+                            fast_lib,
+                            fast_real_path,
+                            fast_stat4,
+                            fast_type,
+                            attention_backend=attention_backend,
+                            sparse_attn=sparse_attn,
+                            dev_id=dev_id,
+                            vram_budget_mb=vram_budget_mb,
+                            enable_cuda_graph=enable_cuda_graph,
+                            unload_after_encode=unload_after_encode,
+                            emb_dir=emb_dir,
+                        )
+                        reused_fast = _try_reuse_clip_cache(
+                            fast_key,
+                            fast_lib,
+                            real_path=fast_real_path,
+                            resolved_type=fast_type,
+                            attention_backend=attention_backend,
+                            sparse_attn=sparse_attn,
+                            dev_id=dev_id,
+                        )
+                        if reused_fast is not None:
+                            return (reused_fast,)
+
         hdr_info = _pc.inspect_clip_checkpoint(clip_path, type_name=type)
         real_path = str(hdr_info["real_path"])
         fallback_path = (
@@ -286,9 +559,6 @@ class QuantFuncFastCLIP:
         )
         resolved_type = str(hdr_info["resolved_type"])
         is_std = bool(hdr_info["is_standard_fp_or_fp8"])
-
-        emb_dirs = _folder_paths.get_folder_paths("embeddings")
-        emb_dir = emb_dirs[0] if emb_dirs else None
 
         if device == "cpu":
             if not is_std:
@@ -329,53 +599,56 @@ class QuantFuncFastCLIP:
                 "QuantFunc PC Engine (>= 0.0.28) with native text-encoder support (run 'python update.py --engine-only')."
             )
 
-        dev_id = 0
-        try:
-            import comfy.model_management as cmm  # noqa: PLC0415
-
-            tdev = cmm.text_encoder_device()
-            if getattr(tdev, "type", None) == "cuda" and getattr(tdev, "index", None) is not None:
-                dev_id = int(tdev.index)
-        except Exception:  # noqa: BLE001
-            dev_id = 0
-
         stat4 = _ckpt_stat4(real_path)
         clip_cache_key: Any = None
-        if _native_builder is None and stat4 is not None:
-            clip_cache_key = (
-                id(lib),
+        if _native_builder is None:
+            clip_cache_key = _build_clip_cache_key(
+                lib,
                 real_path,
                 stat4,
                 resolved_type,
-                str(attention_backend),
-                str(sparse_attn),
-                int(dev_id),
-                int(vram_budget_mb),
-                str(enable_cuda_graph),
-                bool(unload_after_encode),
-                str(emb_dir or ""),
+                attention_backend=attention_backend,
+                sparse_attn=sparse_attn,
+                dev_id=dev_id,
+                vram_budget_mb=vram_budget_mb,
+                enable_cuda_graph=enable_cuda_graph,
+                unload_after_encode=unload_after_encode,
+                emb_dir=emb_dir,
             )
-            with _CLIP_CACHE_LOCK:
-                cached_clip = _CLIP_CACHE.get(clip_cache_key)
-                if cached_clip is not None:
-                    c_hld = getattr(cached_clip, "_qf_fast_clip_holder", None)
-                    if (
-                        c_hld is not None
-                        and not getattr(c_hld, "_closed", True)
-                        and not getattr(c_hld, "_retire_when_idle", False)
-                        and getattr(c_hld, "lib", None) is lib
-                    ):
-                        _CLIP_CACHE.move_to_end(clip_cache_key)
-                        _qfe.say(
-                            f"[qf_native] QuantFuncFastCLIP reused (native, "
-                            f"file={os.path.basename(real_path)}, type={resolved_type}, "
-                            f"attn={attention_backend}, sparse={sparse_attn}, device=cuda:{dev_id})"
-                        )
-                        return (cached_clip,)
-                    _CLIP_CACHE.pop(clip_cache_key, None)
+            reused_slow = _try_reuse_clip_cache(
+                clip_cache_key,
+                lib,
+                real_path=real_path,
+                resolved_type=resolved_type,
+                attention_backend=attention_backend,
+                sparse_attn=sparse_attn,
+                dev_id=dev_id,
+            )
+            if reused_slow is not None:
+                return (reused_slow,)
 
         arch_hint = _pc._resolve_clip_arch_hint(resolved_type, hdr_info["tensors"])
-        config_json_bytes = _pc._build_clip_config_json(resolved_type, hdr_info["tensors"], arch_hint)
+        allow_vision_cfg = _pc._engine_supports_clip_vision_config(lib)
+        ds_indexes, ds_source = (
+            _pc._resolve_deepstack_visual_indexes(
+                metadata=hdr_info.get("metadata"),
+                real_path=real_path,
+                tensors=hdr_info["tensors"],
+                arch_hint=arch_hint,
+            )
+            if allow_vision_cfg
+            else (None, "")
+        )
+        vision_config = {"deepstack_visual_indexes": list(ds_indexes)} if ds_indexes is not None else None
+        config_json_bytes = _pc._build_clip_config_json(
+            resolved_type,
+            hdr_info["tensors"],
+            arch_hint,
+            metadata=hdr_info.get("metadata"),
+            real_path=real_path,
+            vision_config=vision_config,
+            include_vision_config=allow_vision_cfg,
+        )
         effective_attn_backend = _pc._resolve_effective_clip_attn_backend(
             attention_backend,
             resolved_type,
@@ -477,24 +750,6 @@ class QuantFuncFastCLIP:
                 "Quantized checkpoint is incompatible with this device or runtime whitelist."
             )
 
-        try:
-            import comfy.model_management as cmm  # noqa: PLC0415
-            import torch  # noqa: PLC0415
-
-            if torch.cuda.is_available():
-                lim = _pc._clip_limits()
-                load_dev = torch.device("cuda", int(dev_id))
-                est_bytes = max(0, int(info.estimated_weight_bytes))
-                if int(vram_budget_mb) > 0:
-                    budget_bytes = int(vram_budget_mb) * int(lim.mib_bytes)
-                    target_bytes = min(est_bytes, budget_bytes) if est_bytes > 0 else budget_bytes
-                else:
-                    target_bytes = est_bytes
-                if target_bytes > 0:
-                    cmm.free_memory(target_bytes, load_dev)
-        except Exception as exc:  # noqa: BLE001
-            _pc._LOG.debug("QuantFuncFastCLIP: pre-create free_memory skipped: %s", exc)
-
         if effective_attn_backend == "int8":
             post_attn = _pc._resolve_effective_clip_attn_backend(
                 effective_attn_backend,
@@ -509,60 +764,21 @@ class QuantFuncFastCLIP:
                 effective_attn_backend = post_attn
                 cfg.attn_mode = _pc._attn_backend_to_enum(effective_attn_backend)
 
-        _qfe._sync_native_auth_config(lib, device_id=max(0, int(dev_id)))  # noqa: SLF001
-        clip_handle = _cabi.c_void_p()
-        st_crt = int(lib.qf_clip_create(real_path.encode("utf-8"), _cabi.byref(cfg), _cabi.byref(clip_handle)))
-        diag_crt = ""
-        if st_crt != _qf_capi.QF_OK and st_crt != _qf_capi.QF_ERR_AUTH:
-            diag_crt = _pc._format_diag(lib, "QuantFuncFastCLIP: qf_clip_create failed", st_crt)
-            if effective_attn_backend == "int8" and _pc._is_unsupported_int8_attn_diag(st_crt, diag_crt):
-                _pc._LOG.info(
-                    "[qf_native] QuantFuncFastCLIP: qf_clip_create rejected 'int8' (%s); retrying once with 'auto'.",
-                    diag_crt,
-                )
-                effective_attn_backend = "auto"
-                cfg.attn_mode = _qf_capi.QF_CLIP_ATTN_AUTO
-                clip_handle = _cabi.c_void_p()
-                st_crt = int(
-                    lib.qf_clip_create(real_path.encode("utf-8"), _cabi.byref(cfg), _cabi.byref(clip_handle))
-                )
-                diag_crt = (
-                    _pc._format_diag(lib, "QuantFuncFastCLIP: qf_clip_create failed", st_crt)
-                    if st_crt != _qf_capi.QF_OK and st_crt != _qf_capi.QF_ERR_AUTH
-                    else ""
-                )
         cfg_snapshot = {
             "attn_backend": effective_attn_backend,
             "sparse_attn": sparse_attn,
             "enable_cuda_graph": enable_cuda_graph,
             "arch_hint": arch_hint,
             "config_json_bytes": config_json_bytes,
+            "vision_config": vision_config,
+            "deepstack_source": ds_source,
+            "resolved_type": resolved_type,
         }
         del config_json_bytes
-        if st_crt == _qf_capi.QF_ERR_AUTH:
-            raise RuntimeError(
-                _qfe._format_license_auth_error(  # noqa: SLF001
-                    _qfe.last_err(lib),
-                    f"bin/{_qfe._BIN_SUBDIR}/{_qfe._KEYFILE_BASENAME}",  # noqa: SLF001
-                    emit_event=True,
-                )
-            )
-        if st_crt == _qf_capi.QF_ERR_UNSUPPORTED:
-            raw_crt_err = _qfe.last_err(lib)
-            if "K_SM120_USE_NVFP4" in diag_crt or "K_SM120_USE_NVFP4" in str(raw_crt_err or ""):
-                raise RuntimeError(
-                    _qfe._format_license_auth_error(  # noqa: SLF001
-                        raw_crt_err or diag_crt,
-                        f"bin/{_qfe._BIN_SUBDIR}/{_qfe._KEYFILE_BASENAME}",  # noqa: SLF001
-                        emit_event=True,
-                    )
-                )
-        if st_crt != _qf_capi.QF_OK or not clip_handle.value:
-            raise RuntimeError(diag_crt or _pc._format_diag(lib, "QuantFuncFastCLIP: qf_clip_create failed", st_crt))
 
         holder = _hl._FastClipHandleHolder(
             lib=lib,
-            clip_handle=clip_handle.value,
+            clip_handle=None,
             info=info,
             device_id=dev_id,
             unload_after_encode=unload_after_encode,
@@ -573,6 +789,7 @@ class QuantFuncFastCLIP:
             real_path=real_path,
             cfg_snapshot=cfg_snapshot,
             ckpt_stat4=stat4,
+            lazy_open=True,
         )
         try:
             builder = _native_builder if callable(_native_builder) else _ca._build_native_fast_clip

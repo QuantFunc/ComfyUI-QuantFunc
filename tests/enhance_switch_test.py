@@ -71,11 +71,11 @@ _loader_names = (
     "QuantFuncLTXLoader", "QuantFuncKrea2Loader", "QuantFuncQwenImage21Loader",
     "QuantFuncH3Loader", "QuantFuncH3ImageLoader", "QuantFuncMOSSImageLoader",
     "QuantFuncFlux2Loader", "QuantFuncFlux3Loader", "QuantFuncQwenImageLoader",
-    "QuantFuncWan22Loader", "QuantFuncIdeogram46Loader", "QuantFuncZImageLoader",
-    "QuantFuncFibo2Loader",
+    "QuantFuncWan22Loader", "QuantFuncScail2Loader", "QuantFuncIdeogram46Loader",
+    "QuantFuncZImageLoader", "QuantFuncFibo2Loader",
 )
 _loader_classes = {c.name: c for c in ast.walk(_init_tree) if isinstance(c, ast.ClassDef) and c.name in _loader_names}
-_loader_bases_ok = (len(_loader_classes) == 13 and all(
+_loader_bases_ok = (len(_loader_classes) == 14 and all(
     any(isinstance(b, ast.Name) and b.id == "_QuantFuncLoaderBase" for b in c.bases)
     for c in _loader_classes.values()))
 _load_common_calls = [
@@ -98,9 +98,9 @@ _base_dials_calls = (_base_common_fn and [
 _sets = [c for c in ast.walk(_init_tree)
          if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
          and c.func.attr == "set_video_enhance"]
-check(_loader_bases_ok and len(_load_common_calls) == 13 and len(_common_calls) == 1
+check(_loader_bases_ok and len(_load_common_calls) == 14 and len(_common_calls) == 1
       and len(_base_dials_calls) == 1 and len(_sets) == 1,
-      f"arm1: all 13 loaders inherit _QuantFuncLoaderBase -> _load_common (x{len(_load_common_calls)}) -> "
+      f"arm1: all 14 loaders inherit _QuantFuncLoaderBase -> _load_common (x{len(_load_common_calls)}) -> "
       f"_apply_common_loader_dials (x{len(_common_calls)}) wiring set_video_enhance (x{len(_sets)})")
 
 # ---- arm 1b: user-visible text ----
@@ -149,8 +149,8 @@ for _w, _t in _notes + [(w, p) for w, p in _doc_qe if p]:
     _bad += [(_w, m.group(0)) for m in [_PLAIN.search(_t)] if m]
 for _w, _t in _all_wf_notes + [(w, p) for w, p in _doc_qe if p]:
     _bad += [(_w, x) for x in bt.term_hits(_t) + bt.mode_id_hits(_t) + bt.desc_hits(_t, set(), bt.NOTE_PARTS, set())]
-check(len(_notes) == 5 and len(_all_wf_notes) == 44 and not _bad,
-      "arm1b: all 44 workflow notes, README and USER_GUIDE describe quality_enhance cleanly and carry no banned term, "
+check(len(_notes) == 5 and len(_all_wf_notes) == 49 and not _bad,
+      "arm1b: all 49 workflow notes, README and USER_GUIDE describe quality_enhance cleanly and carry no banned term, "
       "NOTE_PARTS hit, number or earlier option name (%s)" % (_bad or "clean"))
 
 # ---- arm 1c (C03 / M9d): _PLAIN allows exact default "0.0" while rejecting non-zero ratios ----

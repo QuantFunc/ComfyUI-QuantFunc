@@ -5,6 +5,32 @@ All notable changes to `ComfyUI-QuantFunc` are documented in this file.
 
 ---
 
+## [0.0.26] - 2026-12-28 (Engine 0.0.31)
+
+### English
+- **Cold-Start, Warm Inference & Native Multimodal `QuantFuncFastCLIP` Speedups:** Added native CUDA multimodal vision encoding and asynchronous preloading/warmup in `QuantFuncFastCLIP`, cutting MiniMax-H3 `1344×768` 362-frame audio-video cold start by **`14.0 s`** (`66.9 s → 52.9 s`) with **`38.9 s`** warm end-to-end generation on RTX PRO 6000, repeated-prompt encoding `< 0.2 s` (`0.03 s` on Windows RTX 3080 Ti), and `+3.5%` faster Windows MiniMax-H3 DiT inference over Engine `0.0.30`.
+- **Adaptive Multi-Tier VRAM & Host-RAM Residency (`6 GB – 96 GB`, Linux & Windows WDDM):** Unified low-VRAM streaming, WDDM shared-memory spill protection, and host-RAM headroom guards (`96.5%–97.8%` active VRAM utilization on Windows WDDM `6G/8G/12G`, `95.4%–95.9%` on Linux `12G`, `0` OOM, `0.0 MiB` WDDM shared spill, and `0.0 MiB` VRAM drift on multi-model `POST /free` cycles).
+- **Kandinsky ImageSR 2.0 (4B / Flash 2B) & Kandinsky 6.0 Video SR 2.0 Support:** Added `QuantFuncKandinskyImageSRLoader`, `QuantFuncKandinskyImageSRUpscale`, `QuantFuncKandinskyVideoSRLoader`, `QuantFuncKandinskyVideoSRUpscale`, shared per-family `NativeUpscalerPool` with auth/epoch isolation, strict wavelet color alignment, rational FPS & sample-exact audio trimming, model manifests, and 3 example workflows (`QuantFunc-Kandinsky-ImageSR-2.0.json`, `QuantFunc-Kandinsky-ImageSR-2.0-Flash.json`, `QuantFunc-Kandinsky-6.0-VSR-2.0.json`) targeting Engine `>= 0.0.31`.
+- **SCAIL-2 (14B) Native Support & Workflows:** Added `QuantFuncScail2Loader`, model preset metadata, automatic checkpoint detection, LoRA family recognition, and 2 example workflows (`QuantFunc-SCAIL2-CharacterReplacement.json` and `QuantFunc-SCAIL2-Animation.json`) targeting Engine `>= 0.0.31`.
+- **Signed-Manifest-Only Remote Engine Updates:** Retired the legacy unauthenticated remote manifest endpoint in the updater and Windows end-to-end installer helper; remote engine installs and updates strictly require a cryptographically signed manifest (`latest_manifest.json` / `<ver>/signed_manifest.json`), while explicit local or bundled `configs/engine_manifest.json` manifests remain supported for offline/pinned setups.
+- **Key-Switch Auth & Session Refresh:** Ensured switching API keys refreshes active sessions and VAE auth state cleanly.
+- **Streaming Video Export (`QuantFuncSaveVideo`), `QuantFuncH3LatentUpscale` Auto-Dtype Default & Local Read-Only Telemetry (`GET /quantfunc/telemetry`):** Added `QuantFuncSaveVideo` for bounded-chunk MP4 export (accepting `VIDEO` or direct `IMAGE` + `AUDIO` + `fps`, auto-probing `h264_nvenc` with `libx264` / PyAV fallback); switched `QuantFuncH3LatentUpscale` / `QuantFuncH3ProgressiveSampler` neural latent upscaling to `auto` dtype by default (BF16 on RTX 30-series and newer GPUs, FP32 on older GPUs/CPU; override via `QF_UPSCALER_DTYPE=fp32`); and added a local-only read-only `GET /quantfunc/telemetry` ComfyUI route (`device_id`, `format=json|summary`, `Cache-Control: no-store`, zero outbound network traffic).
+- **Additive Engine `0.0.31` Session Options:** Added validated `ref_mask_flag` and `step_cache_diff_beta` session options with fail-closed version gating on older engines (`< 0.0.31`).
+- **Engine Compatibility:** Targets Engine `0.0.31` (ABI v17 across `SM75` / `SM86` / `SM89` / `SM120`, Linux & Windows, CUDA 12/13; `configs/engine_manifest.json` synced with the signed Engine `0.0.31` release).
+
+### 简体中文
+- **冷启动、稳态推理与原生多模态 `QuantFuncFastCLIP` 全面提速：** 在 `QuantFuncFastCLIP` 中新增原生 CUDA 多模态视觉编码与异步预加载/预热机制，RTX PRO 6000 上 MiniMax-H3 `1344×768` 362 帧音视频冷启动直降 **`14.0 秒`**（`66.9 s → 52.9 s`）、稳态端到端达 **`38.9 秒`**；同提示词重复编码 `< 0.2 秒`（Windows RTX 3080 Ti `0.03 秒`）；Windows MiniMax-H3 DiT 较 Engine `0.0.30` 提速 **`+3.5%`**。
+- **全显存档位（`6 GB – 96 GB`）自适应驻留与零泄漏稳定性（Linux & Windows WDDM）：** 统一低显存流式调度、Windows WDDM 共享内存零溢出保护与主机内存安全护栏（Windows WDDM `6G/8G/12G` 步中活跃显存利用率 `96.5%–97.8%`、Linux `12G` `95.4%–95.9%`、`0` OOM、`0.0 MiB` WDDM 共享溢出、多模型 `POST /free` 卸载漂移 `0.0 MiB`）。
+- **新增 Kandinsky ImageSR 2.0（4B / Flash 2B）与 Kandinsky 6.0 Video SR 2.0 原生支持：** 新增 4 个超分加载/执行节点（`QuantFuncKandinskyImageSR*`、`QuantFuncKandinskyVideoSR*`）、共享多家族隔离 `NativeUpscalerPool`、精确小波色彩对齐、有理数帧率降采与样本级音轨同步裁剪、配置清单及 3 份示例工作流（`QuantFunc-Kandinsky-ImageSR-2.0.json`、`QuantFunc-Kandinsky-ImageSR-2.0-Flash.json`、`QuantFunc-Kandinsky-6.0-VSR-2.0.json`），要求 Engine `>= 0.0.31`。
+- **新增 SCAIL-2（14B）原生支持与示例工作流：** 新增 `QuantFuncScail2Loader`、模型配置元数据、权重自动识别、LoRA 系列匹配及 2 份示例工作流（`QuantFunc-SCAIL2-CharacterReplacement.json` 与 `QuantFunc-SCAIL2-Animation.json`），要求 Engine `>= 0.0.31`。
+- **远端引擎更新仅限签名清单：** 更新器与 Windows 端到端安装脚本下线旧版未签名远端清单端点，远端引擎安装与更新均要求经过加密验签的发布清单（`latest_manifest.json` / `<ver>/signed_manifest.json`），同时保留显式本地清单与随包 `configs/engine_manifest.json` 用于离线/固定清单场景。
+- **切换密钥即时刷新：** 切换 API Key 时自动刷新活跃会话与 VAE 鉴权状态。
+- **流式视频导出（`QuantFuncSaveVideo`）、`QuantFuncH3LatentUpscale` 默认自动精度与本地只读显存查询（`GET /quantfunc/telemetry`）：** 新增有界分块 MP4 导出节点 `QuantFuncSaveVideo`（兼容 `VIDEO` 或直接 `IMAGE` + `AUDIO` + `fps` 输入，自动探测 `h264_nvenc` 并回退 `libx264` / PyAV）；将 `QuantFuncH3LatentUpscale` / `QuantFuncH3ProgressiveSampler` 神经潜空间超分切换为默认自动精度（RTX 30 系列及以上显卡使用 BF16，较旧显卡与 CPU 使用 FP32，可用 `QF_UPSCALER_DTYPE=fp32` 覆盖）；新增仅在 ComfyUI 本地服务暴露的只读显存诊断端点 `GET /quantfunc/telemetry`（支持 `device_id`、`format=json|summary`，响应头含 `Cache-Control: no-store`，零外发网络请求）。
+- **Engine `0.0.31` 增量会话选项：** 新增经校验的 `ref_mask_flag` 与 `step_cache_diff_beta` 会话选项，并在旧版引擎（`< 0.0.31`）上严格拒绝不兼容配置。
+- **引擎兼容性：** 对应 Engine `0.0.31`（ABI v17，覆盖 `SM75` / `SM86` / `SM89` / `SM120`，Linux & Windows，CUDA 12/13；`configs/engine_manifest.json` 已随 Engine `0.0.31` 签名发布同步更新）。
+
+---
+
 ## [0.0.25] - 2026-12-24 (Engine 0.0.30)
 
 ### English

@@ -41,8 +41,8 @@ LOADERS = (
     "QuantFuncLTXLoader", "QuantFuncH3Loader", "QuantFuncH3ImageLoader",
     "QuantFuncMOSSImageLoader", "QuantFuncKrea2Loader", "QuantFuncQwenImage21Loader",
     "QuantFuncFlux2Loader", "QuantFuncFlux3Loader", "QuantFuncQwenImageLoader",
-    "QuantFuncWan22Loader", "QuantFuncIdeogram46Loader", "QuantFuncZImageLoader",
-    "QuantFuncFibo2Loader",
+    "QuantFuncWan22Loader", "QuantFuncScail2Loader", "QuantFuncIdeogram46Loader",
+    "QuantFuncZImageLoader", "QuantFuncFibo2Loader",
 )
 _LEGACY_SOL_LOADERS = set(LOADERS)
 _REFS_SPEEDUP_LOADERS = {
@@ -779,6 +779,9 @@ class LoaderLayout(unittest.TestCase):
                 "QuantFunc-Upscale-SeedVR2-4K.json",
                 "QuantFunc-Upscale-RelayVSR-4K.json",
                 "QuantFunc-Upscale-FlashVSR-4K.json",
+                "QuantFunc-Kandinsky-ImageSR-2.0.json",
+                "QuantFunc-Kandinsky-ImageSR-2.0-Flash.json",
+                "QuantFunc-Kandinsky-6.0-VSR-2.0.json",
             }
             for wf in sorted((PLUGIN / "example_workflows").glob("*.json")):
                 doc = json.loads(wf.read_text(encoding="utf-8"))
@@ -1043,7 +1046,7 @@ class LoaderLayout(unittest.TestCase):
 
     def test_l6_all_shipped_example_workflows_migrate_cleanly(self):
         workflows = self.out["workflows"]
-        self.assertEqual(len(workflows), 40)
+        self.assertEqual(len(workflows), 42)
         shifted_files = {
             "QuantFunc-LTX25-t2v.json",
         }
@@ -1111,7 +1114,7 @@ class LoaderLayout(unittest.TestCase):
 
     def test_l7_all_shipped_example_workflows_use_expected_samplers(self):
         wf_files = sorted((PLUGIN / "example_workflows").glob("*.json"))
-        self.assertEqual(len(wf_files), 44)
+        self.assertEqual(len(wf_files), 49)
         standalone_face_refine_wfs = {
             "QuantFunc-FaceRefine-Video.json",
             "QuantFunc-FaceRefine-Image.json",
@@ -1121,6 +1124,9 @@ class LoaderLayout(unittest.TestCase):
             "QuantFunc-Upscale-SeedVR2-4K.json",
             "QuantFunc-Upscale-RelayVSR-4K.json",
             "QuantFunc-Upscale-FlashVSR-4K.json",
+            "QuantFunc-Kandinsky-ImageSR-2.0.json",
+            "QuantFunc-Kandinsky-ImageSR-2.0-Flash.json",
+            "QuantFunc-Kandinsky-6.0-VSR-2.0.json",
         }
         lcm_wfs = {
             "QuantFunc-MiniMaxH3-fl2va-4step.json",

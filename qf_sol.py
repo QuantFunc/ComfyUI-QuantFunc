@@ -1,6 +1,7 @@
 """Sol settings and legacy migration. Stdlib only; no engine/Comfy imports."""
 from dataclasses import dataclass
 import math
+import struct
 from typing import Optional
 
 _PROFILES = ("off", "balanced", "quality", "fast")
@@ -14,6 +15,40 @@ def _number(value, default, name):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise ValueError(f"Sol {name} must be a finite number")
     return float(value)
+
+
+def _f32(value: float) -> float:
+    return float(struct.unpack("<f", struct.pack("<f", float(value)))[0])
+
+
+def _require_non_neg_int(value, name):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"Sol {name} must be a non-negative integer")
+    return int(value)
+
+
+def compute_effective_dense_steps(first_steps_dense=0, first_steps_dense_frac=0.0, total_steps=0):
+    """Compute effective dense leading steps with FP32-rounded fraction ceiling."""
+    fsd = 0 if first_steps_dense is None else _require_non_neg_int(first_steps_dense, "first_steps_dense")
+    if first_steps_dense_frac is None:
+        fsf = 0.0
+    else:
+        fsf = _number(first_steps_dense_frac, 0.0, "first_steps_dense_frac")
+        if fsf < 0.0 or fsf > 1.0:
+            raise ValueError("Sol first_steps_dense_frac must be in [0, 1]")
+    ts = 0 if total_steps is None else _require_non_neg_int(total_steps, "total_steps")
+    if fsd > 0:
+        return fsd
+    if fsf > 0.0 and ts > 0:
+        return int(math.ceil(_f32(fsf) * float(ts)))
+    return 0
+
+
+def split_stage_dense_steps(first_steps_dense=0, first_steps_dense_frac=0.0, total_steps=0, split_step=0):
+    """Split global dense prefix steps across Stage-1 and Stage-2 using exact engine FP32 rounding."""
+    split = _require_non_neg_int(split_step, "split_step")
+    eff = compute_effective_dense_steps(first_steps_dense, first_steps_dense_frac, total_steps)
+    return min(eff, split), max(0, eff - split)
 
 
 def _boolean(value, default, name):
@@ -34,14 +69,16 @@ class Options:
     def enabled(self) -> bool:
         return self.profile != "off"
 
-    def native(self, sampling=None, *, total_steps=None):
+    def native(self, sampling=None, *, total_steps=None, step_offset=0):
         if total_steps is not None and (isinstance(total_steps, bool) or not isinstance(total_steps, int)):
             raise ValueError("Sol total_steps must be an integer")
+        offset = _require_non_neg_int(step_offset, "step_offset")
         if not self.enabled:
             return None
-        first_steps_dense = 1
-        last_steps_dense = 0 if self.profile == "fast" else 1
         steps = total_steps if (total_steps is not None and total_steps > 0) else None
+        global_first_dense = compute_effective_dense_steps(1, 0.0, steps or 0)
+        first_steps_dense = max(0, global_first_dense - offset)
+        last_steps_dense = 0 if self.profile == "fast" else 1
         if steps is not None and last_steps_dense > 0:
             if steps in (3, 4, 5):
                 avail = max(0, steps - first_steps_dense - 1)
@@ -56,6 +93,10 @@ class Options:
             "window": None,
             "min_tokens": self.min_tokens,
         }
+        if first_steps_dense == 0:
+            out["first_steps_dense_frac"] = 0.0
+        if self.profile == "fast" and offset > 0 and first_steps_dense == 0:
+            out["first_layers_dense"] = 0
         if steps is not None and steps <= _SHORT_SCHEDULE_MAX_STEPS:
             out["plan_interval"] = 1
             out["budget_edge_steps"] = 0

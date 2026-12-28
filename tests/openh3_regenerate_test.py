@@ -2929,6 +2929,192 @@ def test_openh3_regen_refine_passthrough_and_default() -> None:
     assert "refine_steps" not in mut_opts and "refine_step_pct" not in mut_opts
 
 
+def test_nested_av_latent_roundtrip_and_mutations():
+    class _FakeNestedTensor:
+        is_nested = True
+
+        def __init__(self, tensors):
+            self._tensors = tuple(tensors)
+
+        def unbind(self):
+            return self._tensors
+
+    def _run_regen(mod_obj, samples_in):
+        pos_in = [[torch.zeros((1, 4, 4096), dtype=torch.float32), {}]]
+        lib = SimpleNamespace(qf_version=lambda: b"0.0.31", qf_last_error=lambda: b"")
+        mp = SimpleNamespace(
+            model=SimpleNamespace(_qf=SimpleNamespace(lib=lib, xfm=0xE010, device_id=0, ensure=lambda: None))
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_safetensors_raw(
+                root / "silence_audio_124f.safetensors",
+                {"audio_latent": ("F32", [1, 124, 64], torch.zeros((1, 124, 64), dtype=torch.float32).numpy().tobytes())},
+            )
+            fp = _stub_folder_paths(root)
+            with (
+                _mock.patch.dict(
+                    mod_obj.QuantFuncOpenH3Regenerate.regenerate.__globals__,
+                    {"_execute_native_openh3_regenerate": lambda *_a, **_kw: out_vid_24},
+                ),
+                _mock.patch.object(torch.cuda, "is_available", return_value=False),
+            ):
+                out_dict, _ = mod_obj.QuantFuncOpenH3Regenerate().regenerate(
+                    mp,
+                    None,
+                    pos_in,
+                    samples_in,
+                    variant="regenerate_2k",
+                    target_resolution="custom",
+                    target_width=64,
+                    target_height=64,
+                    upscale_model="none",
+                    refine_steps=3,
+                    tile_mode="full",
+                    decode_output=False,
+                    silence_audio_file="auto",
+                    _folder_paths=fp,
+                )
+        return out_dict
+
+    import importlib.util
+
+    vid_24 = torch.zeros((1, 24, 2, 4, 4), dtype=torch.float32)
+    out_vid_24 = torch.full_like(vid_24, 7.0)
+    aud_32 = torch.ones((1, 32, 16), dtype=torch.float32)
+
+    # Positive 1: NestedTensor-like input preserves container class, refined 24ch video, 32ch audio, and audio_samples
+    out_nested = _run_regen(qhr, {"samples": _FakeNestedTensor((vid_24, aud_32))})
+    s_nested = out_nested["samples"]
+    assert getattr(s_nested, "is_nested", False) is True
+    assert type(s_nested) is _FakeNestedTensor
+    assert s_nested.unbind()[0].shape[1] == 24
+    assert torch.equal(s_nested.unbind()[0], out_vid_24)
+    aud_for_vae = s_nested.unbind()[-1] if getattr(s_nested, "is_nested", False) else s_nested
+    assert aud_for_vae.shape[1] == 32
+    assert torch.equal(aud_for_vae, aud_32)
+    assert torch.equal(out_nested["audio_samples"], aud_32)
+
+    # Positive 2: tuple nested input wraps as NestedTensor when comfy.nested_tensor is importable, else tuple
+    has_comfy_nested = (
+        importlib.util.find_spec("comfy") is not None
+        and importlib.util.find_spec("comfy.nested_tensor") is not None
+    )
+    out_tuple = _run_regen(qhr, {"samples": (vid_24, aud_32)})
+    s_tuple = out_tuple["samples"]
+    if has_comfy_nested:
+        assert getattr(s_tuple, "is_nested", False) is True
+        assert s_tuple.unbind()[0].shape[1] == 24
+        assert torch.equal(s_tuple.unbind()[0], out_vid_24)
+        assert s_tuple.unbind()[-1].shape[1] == 32
+        assert torch.equal(s_tuple.unbind()[-1], aud_32)
+    else:
+        assert isinstance(s_tuple, tuple)
+        assert s_tuple[0].shape[1] == 24
+        assert torch.equal(s_tuple[0], out_vid_24)
+        assert s_tuple[-1].shape[1] == 32
+        assert torch.equal(s_tuple[-1], aud_32)
+
+    # Negative / boundary: plain non-nested tensor stays non-nested (with and without audio_samples)
+    for plain_in in (
+        {"samples": vid_24},
+        {"samples": vid_24, "audio_samples": aud_32},
+    ):
+        out_plain = _run_regen(qhr, plain_in)
+        s_plain = out_plain["samples"]
+        assert torch.is_tensor(s_plain)
+        assert not getattr(s_plain, "is_nested", False)
+        assert s_plain.shape[1] == 24
+        assert torch.equal(s_plain, out_vid_24)
+
+    # Mutation: disabling was_nested repacking breaks simulated VAEDecodeAudio (gets 24ch instead of 32ch)
+    qhr_path = PLUGIN_ROOT / "qf_internal" / "vsr" / "openh3_regen.py"
+    qhr_src = qhr_path.read_text(encoding="utf-8")
+    anchor = "        if was_nested and aud_lat is not None:\n"
+    assert anchor in qhr_src
+    mut_ns: dict[str, Any] = {
+        "__file__": str(qhr_path),
+        "__name__": "_mut_qhr_drop_nested",
+        "__package__": "qf_internal.vsr",
+    }
+    exec(compile(qhr_src.replace(anchor, "        if False:\n", 1), str(qhr_path), "exec"), mut_ns)  # noqa: S102
+    mut_mod = SimpleNamespace(**mut_ns)
+    mut_out = _run_regen(mut_mod, {"samples": _FakeNestedTensor((vid_24, aud_32))})
+    mut_s = mut_out["samples"]
+    mut_aud = mut_s.unbind()[-1] if getattr(mut_s, "is_nested", False) else mut_s
+    _assert_raises(AssertionError, lambda: (_ for _ in ()).throw(AssertionError()) if mut_aud.shape[1] != 32 else None)
+    assert mut_aud.shape[1] == 24
+
+
+def test_decoded_5d_video_flattened_to_4d_image_and_mutation():
+    vid_24 = torch.zeros((1, 24, 2, 4, 4), dtype=torch.float32)
+    aud_32 = torch.ones((1, 32, 16), dtype=torch.float32)
+    pos_in = [[torch.zeros((1, 4, 4096), dtype=torch.float32), {}]]
+
+    def _run_decode(mod_obj, fake_decoded, *, decode_output=True):
+        lib = SimpleNamespace(qf_version=lambda: b"0.0.31", qf_last_error=lambda: b"")
+        mp = SimpleNamespace(
+            model=SimpleNamespace(_qf=SimpleNamespace(lib=lib, xfm=0xE020, device_id=0, ensure=lambda: None))
+        )
+        fake_vae = SimpleNamespace(decode=lambda _lat: fake_decoded)
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = _stub_folder_paths(Path(tmp))
+            with (
+                _mock.patch.dict(
+                    mod_obj.QuantFuncOpenH3Regenerate.regenerate.__globals__,
+                    {"_execute_native_openh3_regenerate": lambda *_a, **_kw: vid_24},
+                ),
+                _mock.patch.object(torch.cuda, "is_available", return_value=False),
+            ):
+                _lat, img = mod_obj.QuantFuncOpenH3Regenerate().regenerate(
+                    mp,
+                    fake_vae,
+                    pos_in,
+                    {"samples": vid_24, "audio_samples": aud_32},
+                    variant="regenerate_2k",
+                    target_resolution="custom",
+                    target_width=64,
+                    target_height=64,
+                    upscale_model="none",
+                    refine_steps=3,
+                    tile_mode="full",
+                    decode_output=decode_output,
+                    silence_audio_file="auto",
+                    _folder_paths=fp,
+                )
+        return img
+
+    # Positive: 5D [B, T, H, W, C] outputs (B=1 and B=2) are flattened to 4D [B*T, H, W, C]
+    for b, t in ((1, 12), (2, 6)):
+        img_5d = torch.arange(b * t * 64 * 64 * 3, dtype=torch.float32).reshape(b, t, 64, 64, 3)
+        out_img = _run_decode(qhr, img_5d)
+        assert out_img.ndim == 4
+        assert tuple(out_img.shape) == (b * t, 64, 64, 3)
+        assert torch.equal(out_img, img_5d.reshape(b * t, 64, 64, 3))
+
+    # Negative / boundary: already-4D decode and decode_output=False stay 4D unchanged
+    img_4d = torch.ones((12, 64, 64, 3), dtype=torch.float32)
+    out_4d = _run_decode(qhr, img_4d)
+    assert out_4d.ndim == 4 and tuple(out_4d.shape) == (12, 64, 64, 3)
+    out_nodecode = _run_decode(qhr, img_4d, decode_output=False)
+    assert out_nodecode.ndim == 4 and tuple(out_nodecode.shape) == (1, 64, 64, 3)
+
+    # Mutation: removing the 5D->4D flatten leaves a 5D tensor that breaks 4D IMAGE contract
+    qhr_path = PLUGIN_ROOT / "qf_internal" / "vsr" / "openh3_regen.py"
+    qhr_src = qhr_path.read_text(encoding="utf-8")
+    anchor = '        if out_img is not None and torch.is_tensor(out_img) and out_img.ndim == len(("b", "t", "h", "w", "c")):\n'
+    assert anchor in qhr_src
+    mut_ns: dict[str, Any] = {
+        "__file__": str(qhr_path),
+        "__name__": "_mut_qhr_no_5d_flatten",
+        "__package__": "qf_internal.vsr",
+    }
+    exec(compile(qhr_src.replace(anchor, "        if False:\n", 1), str(qhr_path), "exec"), mut_ns)  # noqa: S102
+    mut_img = _run_decode(SimpleNamespace(**mut_ns), torch.zeros((1, 12, 64, 64, 3), dtype=torch.float32))
+    _assert_raises(AssertionError, lambda: (_ for _ in ()).throw(AssertionError()) if mut_img.ndim != 4 else None)
+    assert mut_img.ndim == 5
+
+
 if __name__ == "__main__":
     test_fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     failures = 0

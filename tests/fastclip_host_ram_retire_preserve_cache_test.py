@@ -676,7 +676,14 @@ class TestFastClipHostRamRetirePreserveCache(unittest.TestCase):
                         self.assertIsNone(holder.clip_handle)
                         self.assertEqual(lib.unload_vram_calls, 0)
                         self.assertEqual(lib.destroy_calls, 1)
-                        self.assertEqual(holder.cache_ram_bytes(), 0, "POST /free and release_all must clear ALL caches")
+                        if site in ("detach_unload_all", "offload_unload_all", "detach_unload_all_after_idle_retire"):
+                            self.assertGreater(
+                                holder.cache_ram_bytes(),
+                                0,
+                                "POST /free (unload_all_models) must soft-keep <= 256 MiB CPU caches while retiring handle",
+                            )
+                        else:
+                            self.assertEqual(holder.cache_ram_bytes(), 0, "explicit release_all must clear ALL caches")
                     finally:
                         _cn._CLIP_CACHE.clear()
                         holder.close()

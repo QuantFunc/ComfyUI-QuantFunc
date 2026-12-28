@@ -12,9 +12,11 @@ from ..installer import dll_loader as _dl
 from ..installer import manifest_updater as _mu
 from ..installer import pe_elf_verify as _pe
 from ..introspection import engine_query as _eq
+from ..introspection import telemetry as _vt
 from . import allowlists as _al
 from . import auth_ui as _au
 from . import handle as _hd
+from . import cuda_warmup as _cw
 from . import refine_wire as _rw
 
 _ENGINE_OWNERS = (
@@ -32,6 +34,7 @@ _ENGINE_OWNERS = (
     _rw,
     _au,
     _hd,
+    _cw,
 )
 
 _EXPLICIT_ROUTES = {
@@ -44,12 +47,25 @@ _EXPLICIT_ROUTES = {
     "has_introspection_capi": _hd,
     "probe_checkpoint_capabilities_json": _hd,
     "query_model_runtime_policy_json": _hd,
+    "bind_optional_vram_telemetry": _vt,
+    "has_vram_telemetry_capi": _vt,
+    "call_vram_telemetry_json": _vt,
+    "get_vram_telemetry": _vt,
+    "format_vram_telemetry_summary": _vt,
+    "register_telemetry_route": _vt,
+    "record_last_unload_telemetry": _vt,
+    "get_last_unload_telemetry": _vt,
+    "live_xfm_handles_readonly": _hd,
+    "live_vae_handles_readonly": _hd,
     "pe_pair_id": _pe,
     "_pe_imports": _pe,
     "_discover_windows_kernel_dlls": _pe,
     "_register_windows_dll_dirs": _pe,
     "_install_lock": _mu,
     "ctypes": _dl,
+    "os": _hd,
+    "sys": _hd,
+    "threading": _hd,
 }
 
 _qf_fac.install_facade(
