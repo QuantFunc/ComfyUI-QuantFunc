@@ -619,7 +619,7 @@ class QuantFuncSeedVR2Upscale:
         noise_scale: float = 1.0,
         color_correction: str = "lab",
         fidelity_blend: float = 0.85,
-        tile_size: int = 1024,
+        tile_size: int = 960,
         tile_overlap: int = 64,
         audio: Any = None,
         parallel_config: Mapping[str, Any] | None = None,
@@ -645,7 +645,9 @@ class QuantFuncSeedVR2Upscale:
             loader_hint="QuantFuncSeedVR2Loader",
             lib=lib,
             runner=runner,
-            lib_resolver=lambda: qf_vsr_common.try_resolve_native_lib(None),
+            lib_resolver=lambda: qf_vsr_common.try_resolve_native_lib(
+                None, device_id=seedvr2_pipe.get("primary_device_id")
+            ),
             forbidden_strategies=("ulysses_sp", "stage_split"),
             sm_probe=_sm_probe,
             device_count_probe=_device_count_probe,
@@ -686,7 +688,7 @@ class QuantFuncSeedVR2Upscale:
             )
 
         if runner is None and lib is None:
-            lib = qf_vsr_common.try_resolve_native_lib(lib)
+            lib = qf_vsr_common.try_resolve_native_lib(lib, device_id=primary_dev_id)
         xfm_ctx = seedvr2_pipe.get("_xfm_ctx")
         vae_ctx = seedvr2_pipe.get("_vae_ctx")
 
@@ -793,6 +795,8 @@ class QuantFuncSeedVR2Upscale:
                     device_id=primary_dev_id,
                     torch_mod=torch,
                     pipe_bundle=seedvr2_pipe,
+                    blend_curve="raised_cosine",
+                    actual_overlap_feather=True,
                 )
                 chunk_outputs.append(chunk_up[:chunk_len])
 

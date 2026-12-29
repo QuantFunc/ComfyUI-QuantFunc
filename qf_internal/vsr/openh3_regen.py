@@ -7,6 +7,7 @@ ABI/security bounds live in factory helpers so tests/no_hardcoded_values_test.py
 from __future__ import annotations
 
 from .. import _facade as _qf_fac_vsr
+from . import _upscaler_pool as _up_pool
 
 import atexit
 from collections import OrderedDict
@@ -91,6 +92,8 @@ class _RegenSpecs(NamedTuple):
     auto_tile_mid_vram_bytes: int
     auto_tile_high_size: int
     auto_tile_mid_size: int
+    upscaler_surgical_weight_bytes_bf16: int
+    upscaler_surgical_workspace_bytes: int
 
 
 def _regen_specs() -> _RegenSpecs:
@@ -137,6 +140,8 @@ def _regen_specs() -> _RegenSpecs:
         auto_tile_mid_vram_bytes=12 * 1024 * 1024 * 1024,
         auto_tile_high_size=160,
         auto_tile_mid_size=112,
+        upscaler_surgical_weight_bytes_bf16=730_144_440,
+        upscaler_surgical_workspace_bytes=3 * 512 * 1024 * 1024,
     )
 
 
@@ -346,7 +351,7 @@ def _read_safetensors_single_tensor(path: str, torch_mod: Any) -> tuple[str, Any
     if not entries:
         raise ValueError(f"Silence audio asset {path!r} contains zero tensors")
     key, meta = entries[0]
-    for pref in ("audio_latent", "silence_audio", "latents", "audio"):
+    for pref in ("audio_latents", "audio_latent", "silence_audio", "latents", "audio"):
         for cand_k, cand_v in entries:
             if cand_k == pref:
                 key, meta = cand_k, cand_v
@@ -389,7 +394,7 @@ def load_and_frame_silence_audio(
     *,
     torch_mod: Any,
 ) -> Any:
-    """Load silence_audio_124f.safetensors and crop/edge-pad along the temporal axis to ``target_frames``."""
+    """Load silence audio, normalize to canonical ``[1, 32, 2, Ta]``, then crop/edge-pad along ``Ta``."""
     if path is None:
         raise FileNotFoundError(
             f"Missing {_SILENCE_AUDIO_FILENAME!r}: download it into ComfyUI/models/upscale_models "
@@ -398,31 +403,114 @@ def load_and_frame_silence_audio(
     if isinstance(target_frames, bool) or not isinstance(target_frames, int) or target_frames < 1:
         raise ValueError(f"target_frames must be a positive integer, got {target_frames!r}")
     _, tensor = _read_safetensors_single_tensor(path, torch_mod)
-    if tensor.ndim == 2:
-        tensor = tensor.unsqueeze(0)
-    elif tensor.ndim != 3:
-        raise ValueError(f"Silence audio tensor must be 2D or 3D, got shape {tuple(tensor.shape)}")
-    specs = _regen_specs()
-    # Canonical H3 audio latent layout is [B, T_aud, C_aud] where T_aud is axis 1 (typically 124)
-    # unless axis -1 matches default_silence_frames and axis 1 does not.
-    if int(tensor.shape[1]) == specs.default_silence_frames or int(tensor.shape[2]) != specs.default_silence_frames:
-        t_axis = 1
-    else:
-        t_axis = 2
-    cur_t = int(tensor.shape[t_axis])
+    aud_4d = _normalize_h3_audio_latent_4d(tensor, torch_mod)
+    cur_t = int(aud_4d.shape[3])
     if cur_t == target_frames:
-        return tensor
+        return aud_4d
     if cur_t > target_frames:
-        slices = [slice(None)] * tensor.ndim
-        slices[t_axis] = slice(0, target_frames)
-        return tensor[tuple(slices)].contiguous()
+        return aud_4d[:, :, :, :target_frames].contiguous()
     pad_count = target_frames - cur_t
-    last_idx = [slice(None)] * tensor.ndim
-    last_idx[t_axis] = slice(cur_t - 1, cur_t)
-    repeat_shape = [1] * tensor.ndim
-    repeat_shape[t_axis] = pad_count
-    tail = tensor[tuple(last_idx)].repeat(*repeat_shape)
-    return torch_mod.cat([tensor, tail], dim=t_axis).contiguous()
+    tail = aud_4d[:, :, :, -1:].repeat(1, 1, 1, pad_count)
+    return torch_mod.cat([aud_4d, tail], dim=3).contiguous()
+
+
+def _normalize_h3_audio_latent_4d(aud_lat: Any, torch_mod: Any) -> Any:
+    """Normalize H3 audio latent to canonical 4D ``[1, 32, 2, Ta]`` or fail closed."""
+    shape = tuple(int(d) for d in getattr(aud_lat, "shape", ()))
+    if len(shape) == 4:
+        if shape[0] == 1 and shape[1] == 32 and shape[2] == 2 and shape[3] > 0:
+            out = aud_lat.contiguous()
+        elif shape[0] == 1 and shape[1] == 2 and shape[2] == 32 and shape[3] > 0:
+            out = aud_lat.permute(0, 2, 1, 3).contiguous()
+        else:
+            raise ValueError(
+                f"OPENH3_AUD_SHAPE: expected 4D H3 audio latent [1, 32, 2, Ta] or [1, 2, 32, Ta] "
+                f"with Ta > 0, got shape {shape}"
+            )
+    elif len(shape) == 3 and shape[0] == 2 and shape[1] == 32 and shape[2] > 0:
+        out = aud_lat.permute(1, 0, 2).unsqueeze(0).contiguous()
+    elif len(shape) == 3 and shape[0] == 1 and shape[2] == 64 and shape[1] > 0:
+        out = aud_lat.reshape(1, shape[1], 2, 32).permute(0, 3, 2, 1).contiguous()
+    elif len(shape) == 3 and shape[0] == 1 and shape[2] == 32 and shape[1] > 0 and (shape[1] % 2) == 0:
+        out = aud_lat.reshape(1, 2, shape[1] // 2, 32).permute(0, 3, 1, 2).contiguous()
+    elif len(shape) == 2 and shape[1] == 64 and shape[0] > 0:
+        out = aud_lat.reshape(shape[0], 2, 32).permute(2, 1, 0).unsqueeze(0).contiguous()
+    elif len(shape) == 2 and shape[0] == 64 and shape[1] > 0:
+        out = aud_lat.reshape(2, 32, shape[1]).permute(1, 0, 2).unsqueeze(0).contiguous()
+    else:
+        raise ValueError(
+            f"OPENH3_AUD_SHAPE: expected H3 audio latent [1, 32, 2, Ta] (or [2, 32, Ta] / [1, 2, 32, Ta] / "
+            f"[1, Ta, 64] / [1, 2*Ta, 32] / [64, Ta] / [Ta, 64]), got shape {shape}"
+        )
+    if not callable(getattr(out, "is_floating_point", None)) or not bool(out.is_floating_point()):
+        raise ValueError(
+            f"OPENH3_AUD_SHAPE: H3 audio latent must have floating-point dtype, got {getattr(out, 'dtype', None)!r}"
+        )
+    if out.dtype != torch_mod.float32:
+        out = out.float().contiguous()
+    if not bool(torch_mod.isfinite(out).all()):
+        raise ValueError("OPENH3_AUD_SHAPE: H3 audio latent contains non-finite values")
+    return out
+
+
+def _pack_h3_audio_3d(aud_4d: Any) -> Any:
+    """Pack canonical 4D ``[1, C, 2, Ta]`` audio latent to channel-major ``[1, 2*Ta, C]``."""
+    _b, c, ch, ta = (int(d) for d in aud_4d.shape)
+    return aud_4d[0].permute(1, 2, 0).reshape(1, ch * ta, c).contiguous()
+
+
+def _unpack_h3_audio_4d(rows_3d: Any, *, ch: int = 2) -> Any:
+    """Unpack channel-major ``[1, ch*Ta, C]`` audio rows back to 4D ``[1, C, ch, Ta]``."""
+    _b, n_rows, c = (int(d) for d in rows_3d.shape)
+    ta = n_rows // ch
+    return rows_3d[0].reshape(ch, ta, c).permute(2, 0, 1).unsqueeze(0).contiguous()
+
+
+def _resolve_openh3_model_sampling(inner_model: Any, model: Any) -> tuple[float, float, float]:
+    """Read video shift, audio shift, and audio_scale matching ModelSamplingAV semantics."""
+    ms = getattr(inner_model, "model_sampling", None)
+    if ms is None:
+        ms = getattr(model, "model_sampling", None)
+
+    def _pos_finite(raw: Any, label: str) -> float:
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise ValueError(f"Open-H3 {label} must be a finite positive number, got {raw!r}")
+        val = float(raw)
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(f"Open-H3 {label} must be finite and > 0, got {raw!r}")
+        return val
+
+    if ms is None:
+        return 12.0, 3.0, 1.0
+    shift_v = _pos_finite(getattr(ms, "shift", 12.0), "model_sampling.shift")
+    audio_shift_raw = getattr(ms, "audio_shift", None)
+    shift_a = shift_v if audio_shift_raw is None else _pos_finite(audio_shift_raw, "model_sampling.audio_shift")
+    audio_scale_raw = getattr(ms, "audio_scale", None)
+    audio_scale = 1.0 if audio_scale_raw is None else _pos_finite(audio_scale_raw, "model_sampling.audio_scale")
+    c_val = float(_cabi.c_float(audio_scale).value)
+    if not math.isfinite(c_val) or c_val <= 0.0:
+        raise ValueError(
+            f"Open-H3 model_sampling.audio_scale overflows/underflows float32 ({audio_scale!r} -> {c_val!r})"
+        )
+    return shift_v, shift_a, c_val
+
+
+def _compute_ref_patch_rect(
+    py0: int,
+    py1: int,
+    px0: int,
+    px1: int,
+    full_ph: int,
+    full_pw: int,
+    ref_ph: int,
+    ref_pw: int,
+) -> tuple[int, int, int, int]:
+    """Map a target patch tile ``[py0, py1) x [px0, px1)`` onto valid reference patch bounds."""
+    ry0 = min(ref_ph - 1, (py0 * ref_ph) // full_ph)
+    ry1 = min(ref_ph, max(ry0 + 1, (py1 * ref_ph + full_ph - 1) // full_ph))
+    rx0 = min(ref_pw - 1, (px0 * ref_pw) // full_pw)
+    rx1 = min(ref_pw, max(rx0 + 1, (px1 * ref_pw + full_pw - 1) // full_pw))
+    return int(ry0), int(rx0), int(ry1 - ry0), int(rx1 - rx0)
 
 
 def build_openh3_regen_sigmas(variant: str, refine_steps: int) -> tuple[float, ...]:
@@ -573,19 +661,16 @@ def _plan_patch_tiles(full_h: int, full_w: int, win_h: int, win_w: int, ov_h: in
 
 def _raised_cosine_1d_weights(length: int, ov_start: int, ov_end: int, *, device: Any, torch_mod: Any) -> Any:
     """Build 1D RaisedCosine (Hann) blend profile keeping outer canvas borders at 1.0."""
-    min_w = 1e-4
-    w = torch_mod.ones(length, device=device, dtype=torch_mod.float32)
-    if ov_start > 0:
-        n = min(ov_start, length)
-        t = (torch_mod.arange(n, device=device, dtype=torch_mod.float32) + 0.5) / float(n)
-        ramp = (0.5 * (1.0 - torch_mod.cos(math.pi * t))).clamp(min=min_w)
-        w[:n] = torch_mod.minimum(w[:n], ramp)
-    if ov_end > 0:
-        n = min(ov_end, length)
-        t = (torch_mod.arange(n, device=device, dtype=torch_mod.float32) + 0.5) / float(n)
-        ramp = (0.5 * (1.0 - torch_mod.cos(math.pi * (1.0 - t)))).clamp(min=min_w)
-        w[length - n :] = torch_mod.minimum(w[length - n :], ramp)
-    return w
+    return _qf_vsr.make_axis_blend_weights_1d(
+        length,
+        ov_start,
+        ov_end,
+        blend_curve="raised_cosine",
+        min_weight=1e-4,
+        device=device,
+        dtype=torch_mod.float32,
+        torch_mod=torch_mod,
+    )
 
 
 def _build_openh3_multidiffusion_tiles(
@@ -598,6 +683,7 @@ def _build_openh3_multidiffusion_tiles(
     patch: int,
     device: Any,
     torch_mod: Any,
+    ref_grid: tuple[int, int] | None = None,
 ) -> list[tuple[int, int, int, int, QFStepRoi, Any]]:
     """Build tile coordinates, step RoI descriptors, and 2D RaisedCosine masks for MultiDiffusion."""
     min_w = 1e-4
@@ -615,16 +701,22 @@ def _build_openh3_multidiffusion_tiles(
             ov_right = max(0, (px1 - x_intervals[xi + 1][0]) * patch) if xi + 1 < len(x_intervals) else 0
             wx = _raised_cosine_1d_weights(x1 - x0, ov_left, ov_right, device=device, torch_mod=torch_mod)
             mask_2d = (wy.view(1, 1, 1, y1 - y0, 1) * wx.view(1, 1, 1, 1, x1 - x0)).clamp(min=min_w)
+            if ref_grid is not None:
+                ref_y0, ref_x0, ref_h_p, ref_w_p = _compute_ref_patch_rect(
+                    py0, py1, px0, px1, full_ph, full_pw, ref_grid[0], ref_grid[1]
+                )
+            else:
+                ref_y0, ref_x0, ref_h_p, ref_w_p = -1, -1, 0, 0
             roi = QFStepRoi(
                 struct_size=_cabi.sizeof(QFStepRoi),
                 target_patch_y0=int(py0),
                 target_patch_x0=int(px0),
                 target_full_ph=int(full_ph),
                 target_full_pw=int(full_pw),
-                ref_patch_y0=-1,
-                ref_patch_x0=-1,
-                ref_patch_h=0,
-                ref_patch_w=0,
+                ref_patch_y0=ref_y0,
+                ref_patch_x0=ref_x0,
+                ref_patch_h=ref_h_p,
+                ref_patch_w=ref_w_p,
             )
             plans.append((y0, y1, x0, x1, roi, mask_2d))
     return plans
@@ -713,8 +805,24 @@ class _UpscalerCacheEntry:
         self.retired = False
 
 
-_UPSCALER_CACHE_LOCK = threading.Lock()
-_UPSCALER_CACHE: OrderedDict[tuple[Any, ...], _UpscalerCacheEntry] = OrderedDict()
+def _upscaler_pool_max_entries() -> int:
+    return max(1, int(_regen_specs().upscaler_cache_max_entries))
+
+
+def _upscaler_key_dev_id(key: tuple[Any, ...]) -> int:
+    return int(key[1])
+
+
+_UPSCALER_POOL = _up_pool.NativeUpscalerPool(
+    name="qf_internal.vsr.openh3_regen._UPSCALER_POOL",
+    isolate_by_auth=True,
+    max_entries=_upscaler_pool_max_entries,
+    device_id_from_key=_upscaler_key_dev_id,
+    refcount_attr="refcount",
+    has_poisoned=False,
+)
+_UPSCALER_CACHE_LOCK = _UPSCALER_POOL.lock
+_UPSCALER_CACHE: OrderedDict[tuple[Any, ...], _UpscalerCacheEntry] = _UPSCALER_POOL.entries
 
 
 def _upscaler_cache_key(
@@ -722,24 +830,19 @@ def _upscaler_cache_key(
     upscale_path: str,
     dev_id: int,
     vram_budget_mb: int = 0,
+    *,
+    api_key_override: str | None = None,
+    auth_digest: str | None = None,
+    auth_epoch: int | None = None,
 ) -> tuple[Any, ...]:
-    real_path = os.path.realpath(upscale_path)
-    try:
-        st = os.stat(real_path)
-        sig = (int(st.st_size), int(st.st_mtime_ns))
-    except OSError:
-        sig = (0, 0)
-    return (id(lib), real_path, int(dev_id), sig[0], sig[1], max(0, int(vram_budget_mb)))
+    path_key = _up_pool.upscaler_path_key(lib, upscale_path)
+    if auth_digest is None or auth_epoch is None:
+        _rk, auth_digest, auth_epoch = _up_pool.resolve_auth_snapshot(api_key_override)
+    return (path_key, int(dev_id), max(0, int(vram_budget_mb)), str(auth_digest), int(auth_epoch))
 
 
 def _destroy_upscaler_entry(entry: _UpscalerCacheEntry) -> None:
-    handle = entry.handle
-    if not handle:
-        return
-    entry.handle = None
-    destroy_fn = getattr(entry.lib, "qf_upscaler_destroy", None)
-    if callable(destroy_fn):
-        destroy_fn(handle)
+    _UPSCALER_POOL.destroy_entry(entry)
 
 
 def _acquire_upscaler_entry(
@@ -749,6 +852,7 @@ def _acquire_upscaler_entry(
     *,
     api_key_override: str | None = None,
     vram_budget_mb: int | None = None,
+    auth_snapshot: tuple[str, str, int] | None = None,
 ) -> _UpscalerCacheEntry:
     eff_budget_mb = max(0, int(vram_budget_mb)) if vram_budget_mb is not None else 0
     if eff_budget_mb <= 0:
@@ -758,24 +862,38 @@ def _acquire_upscaler_entry(
                 eff_budget_mb = max(0, int(float(raw_env_mb.strip())))
             except (ValueError, OverflowError):
                 eff_budget_mb = 0
-    key = _upscaler_cache_key(lib, upscale_path, dev_id, eff_budget_mb)
-    with _UPSCALER_CACHE_LOCK:
-        cached = _UPSCALER_CACHE.get(key)
-        if cached is not None:
-            _UPSCALER_CACHE.move_to_end(key)
-            cached.refcount += 1
-            if api_key_override is not None:
-                _qfe._sync_native_auth_config(  # noqa: SLF001
-                    lib,
-                    device_id=max(0, int(dev_id)),
-                    api_key_override=api_key_override,
-                )
-            return cached
+    if auth_snapshot is not None:
+        resolved_key, auth_digest, auth_epoch = auth_snapshot
+    else:
+        resolved_key, auth_digest, auth_epoch = _up_pool.resolve_auth_snapshot(api_key_override)
+    key = _upscaler_cache_key(
+        lib,
+        upscale_path,
+        dev_id,
+        eff_budget_mb,
+        auth_digest=auth_digest,
+        auth_epoch=auth_epoch,
+    )
+    cacheable = _up_pool.upscaler_path_key_is_cacheable(key[0])
+    cached = _UPSCALER_POOL.borrow_existing(key) if cacheable else None
+    if cached is not None:
+        try:
+            _up_pool._sync_auth_with_resolved_key(
+                lib,
+                device_id=max(0, int(dev_id)),
+                api_key_override=api_key_override,
+                resolved_key=resolved_key,
+            )
+        except BaseException:
+            _UPSCALER_POOL.release(cached, invalidate=False, key=key)
+            raise
+        return cached
 
-    _qfe._sync_native_auth_config(  # noqa: SLF001
+    _up_pool._sync_auth_with_resolved_key(
         lib,
         device_id=max(0, int(dev_id)),
         api_key_override=api_key_override,
+        resolved_key=resolved_key,
     )
     up_create = lib.qf_default_upscaler_create_params()
     up_create.struct_size = _cabi.sizeof(QFUpscalerCreateParams)
@@ -800,115 +918,33 @@ def _acquire_upscaler_entry(
         raise RuntimeError(_qf_vsr._format_capi_error(lib, "qf_upscaler_create", st_uc))  # noqa: SLF001
 
     new_entry = _UpscalerCacheEntry(up_handle.value, lib)
-    to_destroy: list[_UpscalerCacheEntry] = []
-    max_entries = max(1, int(_regen_specs().upscaler_cache_max_entries))
-
-    with _UPSCALER_CACHE_LOCK:
-        existing = _UPSCALER_CACHE.get(key)
-        if existing is not None:
-            _UPSCALER_CACHE.move_to_end(key)
-            existing.refcount += 1
-            to_destroy.append(new_entry)
-            chosen = existing
-        else:
-            new_entry.refcount = 1
-            _UPSCALER_CACHE[key] = new_entry
-            _UPSCALER_CACHE.move_to_end(key)
-            while len(_UPSCALER_CACHE) > max_entries:
-                _, victim = _UPSCALER_CACHE.popitem(last=False)
-                victim.retired = True
-                if victim.refcount == 0:
-                    to_destroy.append(victim)
-            chosen = new_entry
-
+    if not cacheable:
+        new_entry.retired = True
+        new_entry.refcount = 1
+        return new_entry
+    chosen, to_destroy = _UPSCALER_POOL.insert_and_borrow(key, new_entry, reuse_if_present=True)
     for victim in to_destroy:
         _destroy_upscaler_entry(victim)
     return chosen
 
 
 def _release_upscaler_entry(entry: _UpscalerCacheEntry) -> None:
-    should_destroy = False
-    with _UPSCALER_CACHE_LOCK:
-        entry.refcount -= 1
-        if entry.retired and entry.refcount == 0:
-            should_destroy = True
-    if should_destroy:
-        _destroy_upscaler_entry(entry)
+    _UPSCALER_POOL.release(entry, invalidate=False)
 
 
 def clear_upscaler_cache() -> None:
     """Evict all cached upscaler handles; in-use handles are deferred-destroyed upon release."""
-    to_destroy: list[_UpscalerCacheEntry] = []
-    with _UPSCALER_CACHE_LOCK:
-        entries = list(_UPSCALER_CACHE.values())
-        _UPSCALER_CACHE.clear()
-        for entry in entries:
-            entry.retired = True
-            if entry.refcount == 0:
-                to_destroy.append(entry)
-    for entry in to_destroy:
-        _destroy_upscaler_entry(entry)
+    _UPSCALER_POOL.clear()
 
 
 def active_upscaler_cuda_device_indices() -> set[int]:
     """Return CUDA device indices currently held by cached Open-H3-Regenerate upscalers."""
-    indices: set[int] = set()
-    with _UPSCALER_CACHE_LOCK:
-        for key, entry in _UPSCALER_CACHE.items():
-            if not entry.retired and entry.handle:
-                try:
-                    did = int(key[2])
-                    if did >= 0:
-                        indices.add(did)
-                except (IndexError, TypeError, ValueError):
-                    pass
-    return indices
+    return _UPSCALER_POOL.active_cuda_device_indices()
 
 
 def unload_upscaler_cache_vram(device_id: int | None = None) -> int:
     """Soft-offload VRAM of idle cached Open-H3-Regenerate upscalers (lock-safe, non-blocking)."""
-    borrowed: list[tuple[tuple[Any, ...], _UpscalerCacheEntry]] = []
-    with _UPSCALER_CACHE_LOCK:
-        for key, entry in list(_UPSCALER_CACHE.items()):
-            if entry.refcount != 0 or entry.retired or not entry.handle:
-                continue
-            if device_id is not None:
-                try:
-                    if int(key[2]) != int(device_id):
-                        continue
-                except (IndexError, TypeError, ValueError):
-                    continue
-            entry.refcount += 1
-            borrowed.append((key, entry))
-
-    total_freed = 0
-    u64_max = int(getattr(_qf_capi, "QF_UINT64_MAX", (1 << 64) - 1))
-    oom_code = int(getattr(_qf_capi, "QF_ERR_OOM", 3))
-    ok_code = int(getattr(_qf_capi, "QF_OK", 0))
-    for key, entry in borrowed:
-        if not entry.lock.acquire(blocking=False):
-            _release_upscaler_entry(entry)
-            continue
-        try:
-            if not entry.retired and entry.handle:
-                ul_fn = getattr(entry.lib, "qf_upscaler_unload_vram", None)
-                if callable(ul_fn):
-                    freed = _cabi.c_uint64(0)
-                    handle_arg = entry.handle if isinstance(entry.handle, _cabi.c_void_p) else _cabi.c_void_p(entry.handle)
-                    st = int(ul_fn(handle_arg, _cabi.c_uint64(u64_max), _cabi.byref(freed)))
-                    if st == ok_code:
-                        total_freed += int(freed.value)
-                    elif st == oom_code:
-                        with _UPSCALER_CACHE_LOCK:
-                            entry.retired = True
-                            if _UPSCALER_CACHE.get(key) is entry:
-                                _UPSCALER_CACHE.pop(key, None)
-        except Exception:  # noqa: BLE001
-            pass
-        finally:
-            entry.lock.release()
-            _release_upscaler_entry(entry)
-    return total_freed
+    return _UPSCALER_POOL.unload_vram(device_id=device_id)
 
 
 def _atexit_clear_upscaler_cache() -> None:
@@ -1042,6 +1078,8 @@ def _execute_native_openh3_regenerate(
     primary_device: int,
     set_roi_fn: Callable[[QFStepRoi | None], None],
     torch_mod: Any,
+    variant: str = _VARIANT_2K,
+    _audio_out: dict[str, Any] | None = None,
 ) -> Any:
     """Run real ABI v17 Open-H3-Regenerate (#64..#73 + session step) when _runner is None."""
     specs = _regen_specs()
@@ -1055,13 +1093,68 @@ def _execute_native_openh3_regenerate(
         if not callable(getattr(lib, req, None)):
             raise RuntimeError(f"QuantFunc Engine library is missing required symbol {req}")
 
-    if sharp_path is not None or curve_path is not None:
-        sp_bytes = sharp_path.encode("utf-8") if sharp_path else None
-        cp_bytes = curve_path.encode("utf-8") if curve_path else None
-        st_sharp = int(lib.qf_xfm_set_sharp_branches(xfm_ptr, sp_bytes, cp_bytes, _cabi.c_float(sharp_strength)))
-        if st_sharp != _qf_capi.QF_OK:
-            raise RuntimeError(_qf_vsr._format_capi_error(lib, "qf_xfm_set_sharp_branches", st_sharp))  # noqa: SLF001
+    return _execute_native_openh3_body(
+        lib,
+        xfm_ptr=xfm_ptr,
+        model=model,
+        vid_lat=vid_lat,
+        aud_lat=aud_lat,
+        positive=positive,
+        vae=vae,
+        geom=geom,
+        sigmas=sigmas,
+        seed=seed,
+        upscale_path=upscale_path,
+        upscale_method=upscale_method,
+        sharpness=sharpness,
+        sharp_path=sharp_path,
+        curve_path=curve_path,
+        sharp_strength=sharp_strength,
+        tile_mode=tile_mode,
+        latent_tile_size=latent_tile_size,
+        latent_tile_overlap=latent_tile_overlap,
+        video_cond_noise_aug=video_cond_noise_aug,
+        hyperflow_endpoint_mode=hyperflow_endpoint_mode,
+        freeze_clean_audio=freeze_clean_audio,
+        primary_device=primary_device,
+        set_roi_fn=set_roi_fn,
+        torch_mod=torch_mod,
+        variant=variant,
+        _audio_out=_audio_out,
+    )
 
+
+def _execute_native_openh3_body(
+    lib: Any,
+    *,
+    xfm_ptr: Any,
+    model: Any = None,
+    vid_lat: Any,
+    aud_lat: Any | None,
+    positive: Any,
+    vae: Any = None,
+    geom: Mapping[str, int],
+    sigmas: Sequence[float],
+    seed: int = 0,
+    upscale_path: str | None,
+    upscale_method: str,
+    sharpness: int,
+    sharp_path: str | None = None,
+    curve_path: str | None = None,
+    sharp_strength: float,
+    tile_mode: str,
+    latent_tile_size: int,
+    latent_tile_overlap: int,
+    video_cond_noise_aug: float,
+    hyperflow_endpoint_mode: str,
+    freeze_clean_audio: bool,
+    primary_device: int,
+    set_roi_fn: Callable[[QFStepRoi | None], None],
+    torch_mod: Any,
+    variant: str = _VARIANT_2K,
+    _audio_out: dict[str, Any] | None = None,
+) -> Any:
+    specs = _regen_specs()
     step_device = _qf_vsr._resolve_vsr_step_device(
         lib, SimpleNamespace(device_id=int(primary_device)), vid_lat.device, torch_mod
     )
@@ -1106,12 +1199,48 @@ def _execute_native_openh3_regenerate(
             if isinstance(raw_api_key, str) and raw_api_key.strip():
                 explicit_api_key = raw_api_key.strip()
         up_budget_mb = max(1, int(eff_vram_bytes >> 20)) if (eff_vram_bytes is not None and eff_vram_bytes > 0) else None
+        auth_snap = _up_pool.resolve_auth_snapshot(explicit_api_key)
+        if (not low_vram_unload) and model is not None and getattr(step_device, "type", "cpu") == "cuda":
+            yield_fn = getattr(_qfe, "surgical_yield_native_vram", None)
+            if callable(yield_fn):
+                key_budget_mb = max(0, int(up_budget_mb)) if up_budget_mb is not None else 0
+                if key_budget_mb <= 0:
+                    raw_env_mb = os.environ.get("QF_VRAM_BUDGET_MB")
+                    if raw_env_mb:
+                        try:
+                            key_budget_mb = max(0, int(float(raw_env_mb.strip())))
+                        except (ValueError, OverflowError):
+                            key_budget_mb = 0
+                up_key = _upscaler_cache_key(
+                    lib,
+                    upscale_path,
+                    eff_dev_id,
+                    key_budget_mb,
+                    api_key_override=explicit_api_key,
+                    auth_digest=auth_snap[1],
+                    auth_epoch=auth_snap[2],
+                )
+                with _UPSCALER_CACHE_LOCK:
+                    cached_hit = up_key in _UPSCALER_CACHE
+                if cached_hit:
+                    est_up_need = specs.upscaler_surgical_workspace_bytes
+                else:
+                    try:
+                        up_sz = int(os.path.getsize(upscale_path)) if upscale_path else 0
+                    except OSError:
+                        up_sz = 0
+                    est_up_need = (
+                        max(up_sz, specs.upscaler_surgical_weight_bytes_bf16)
+                        + specs.upscaler_surgical_workspace_bytes
+                    )
+                yield_fn(est_up_need, step_device, target_patchers=(model,), torch_mod=torch_mod)
         entry = _acquire_upscaler_entry(
             lib,
             upscale_path,
             eff_dev_id,
             api_key_override=explicit_api_key,
             vram_budget_mb=up_budget_mb,
+            auth_snapshot=auth_snap,
         )
         try:
             with entry.lock:
@@ -1207,6 +1336,20 @@ def _execute_native_openh3_regenerate(
     ov_p = min(max(0, int(latent_tile_overlap) // patch), max(0, min(win_ph, win_pw) // 2))
     patch_tiles = _plan_patch_tiles(full_ph, full_pw, win_ph, win_pw, ov_p, ov_p)
 
+    num_steps = max(1, len(sigmas) - 1)
+    has_step_av = callable(getattr(lib, "qf_xfm_step_av", None))
+    aud_work: Any | None = None
+    if aud_lat is not None:
+        aud_work = _normalize_h3_audio_latent_4d(aud_lat, torch_mod)
+    if aud_work is not None and not freeze_clean_audio and not has_step_av:
+        raise RuntimeError(
+            "QuantFunc Engine library is missing qf_xfm_step_av required to update audio latent "
+            "when freeze_clean_audio=False"
+        )
+    use_av_step = (aud_work is not None) and has_step_av
+    if use_av_step:
+        aud_work = aud_work.to(device=step_device, dtype=torch_mod.float32).contiguous()
+
     raw_sess_opts: dict[str, Any] = {
         "sample_sigmas": [float(s) for s in sigmas],
         "sharp_strength": float(sharp_strength),
@@ -1231,6 +1374,38 @@ def _execute_native_openh3_regenerate(
             sp = dial.get("sparse")
             if sp is not None:
                 raw_sess_opts["sparse"] = sp
+    if num_steps <= 4:
+        raw_sess_opts["sparse"] = {"enabled": False}
+    audio_scale = 1.0
+    if use_av_step and aud_work is not None:
+        shift_v, shift_a, audio_scale = _resolve_openh3_model_sampling(inner_model, model)
+        raw_sess_opts["audio_dims"] = [int(d) for d in aud_work.shape]
+        raw_sess_opts["av_sigma_shift_video"] = shift_v
+        raw_sess_opts["av_sigma_shift_audio"] = shift_a
+    ref_vid_keep: list[Any] = []
+    ref_grid: tuple[int, int] | None = None
+    if variant == _VARIANT_2K_IC:
+        ref_shape = tuple(int(d) for d in getattr(vid_lat, "shape", ()))
+        if len(ref_shape) != len(("", "", "", "", "")) or ref_shape[0] != 1 or ref_shape[1] != c_lat or any(d <= 0 for d in ref_shape):
+            raise ValueError(
+                f"Open-H3 2K-IC reference latent must be 5D [1, {c_lat}, T, H, W] with positive dims, got {ref_shape}"
+            )
+        ref_vid_lat = vid_lat.to(device=step_device, dtype=work_lat.dtype).contiguous()
+        if not bool(torch_mod.isfinite(ref_vid_lat).all()):
+            raise ValueError("Open-H3 2K-IC reference latent contains non-finite values")
+        ref_vid_keep.append(ref_vid_lat)
+        ref_grid = (
+            (int(ref_vid_lat.shape[3]) + patch - 1) // patch,
+            (int(ref_vid_lat.shape[4]) + patch - 1) // patch,
+        )
+        raw_sess_opts["av_conds"] = [
+            {
+                "kind": "video",
+                "latent_ptr": hex(int(ref_vid_lat.data_ptr())),
+                "latent_dims": [int(d) for d in ref_vid_lat.shape],
+                "latent_dtype": int(qf_dtype),
+            }
+        ]
     eff_ref_fn = getattr(inner_model, "_effective_refine_opts", None)
     if not callable(eff_ref_fn):
         eff_ref_fn = getattr(model, "_effective_refine_opts", None)
@@ -1293,13 +1468,8 @@ def _execute_native_openh3_regenerate(
     bp.options_json = sess_bytes
 
     sess_ptr = _cabi.c_void_p()
-    st_begin = int(lib.qf_xfm_session_begin(xfm_ptr, _cabi.byref(bp), _cabi.byref(sess_ptr)))
-    if st_begin != _qf_capi.QF_OK or not sess_ptr.value:
-        raise RuntimeError(
-            _qf_vsr._format_capi_error(lib, "qf_xfm_session_begin in Open-H3-Regenerate", st_begin)  # noqa: SLF001
-        )
-
     default_sp_fn = getattr(lib, "qf_default_step_params", None)
+    default_av_fn = getattr(lib, "qf_default_step_av_params", None)
     u64_bytes = _cabi.sizeof(_cabi.c_uint64)
     ctx_base_digest = hashlib.sha256(b"openh3_no_ctx").digest()
     if ctx_tensor is not None:
@@ -1326,7 +1496,7 @@ def _execute_native_openh3_regenerate(
         ).digest()
         return int.from_bytes(raw[:u64_bytes], "little", signed=False) or 1
 
-    def _step_one(lat_in: Any, vel_out: Any, s_idx: int, *, tile_idx: int = 0) -> None:
+    def _build_sp(lat_in: Any, vel_out: Any, s_idx: int, *, tile_idx: int = 0) -> Any:
         sp = default_sp_fn() if callable(default_sp_fn) else _qf_capi.QFStepParams()
         sp.struct_size = _cabi.sizeof(_qf_capi.QFStepParams)
         sp.latent_in = int(lat_in.data_ptr())
@@ -1345,6 +1515,10 @@ def _execute_native_openh3_regenerate(
         if ctx_tensor is not None:
             sp.context = int(ctx_tensor.data_ptr())
             sp.context_dims = _DIM3(1, int(ctx_tensor.shape[1]), int(ctx_tensor.shape[2]))
+        return sp
+
+    def _step_one(lat_in: Any, vel_out: Any, s_idx: int, *, tile_idx: int = 0) -> None:
+        sp = _build_sp(lat_in, vel_out, s_idx, tile_idx=tile_idx)
         st_step = int(lib.qf_xfm_step(sess_ptr.value, _cabi.byref(sp)))
         if st_step != _qf_capi.QF_OK:
             raise RuntimeError(
@@ -1355,14 +1529,93 @@ def _execute_native_openh3_regenerate(
                 f"Open-H3-Regenerate step {s_idx} (tile {tile_idx}) produced non-finite velocity output"
             )
 
+    def _step_one_av(
+        lat_in: Any,
+        vel_out: Any,
+        aud_in_3d: Any,
+        aud_vel_3d: Any,
+        s_idx: int,
+        *,
+        tile_idx: int = 0,
+    ) -> None:
+        sp = _build_sp(lat_in, vel_out, s_idx, tile_idx=tile_idx)
+        avp = default_av_fn() if callable(default_av_fn) else _qf_capi.QFStepAvParams()
+        avp.struct_size = _cabi.sizeof(_qf_capi.QFStepAvParams)
+        avp.base = sp
+        avp.audio_latent_in = int(aud_in_3d.data_ptr())
+        avp.audio_velocity_out = int(aud_vel_3d.data_ptr())
+        avp.audio_velocity_out_capacity = int(aud_vel_3d.numel()) * int(aud_vel_3d.element_size())
+        a_dims = (int(aud_in_3d.shape[0]), int(aud_in_3d.shape[1]), int(aud_in_3d.shape[2]), 0)
+        avp.audio_dims = (_cabi.c_int32 * len(a_dims))(*a_dims)
+        avp.audio_dtype = _qf_capi.QF_DTYPE_FP32
+        avp.audio_scale = float(audio_scale)
+        avp.audio_reference_active = 0
+        st_step = int(lib.qf_xfm_step_av(sess_ptr.value, _cabi.byref(avp)))
+        if st_step != _qf_capi.QF_OK:
+            raise RuntimeError(
+                _qf_vsr._format_capi_error(lib, f"qf_xfm_step_av in Open-H3-Regenerate step {s_idx}", st_step)  # noqa: SLF001
+            )
+        if not bool(torch_mod.isfinite(vel_out).all()):
+            raise RuntimeError(
+                f"Open-H3-Regenerate step {s_idx} (tile {tile_idx}) produced non-finite video velocity output"
+            )
+        if not bool(torch_mod.isfinite(aud_vel_3d).all()):
+            raise RuntimeError(
+                f"Open-H3-Regenerate step {s_idx} (tile {tile_idx}) produced non-finite audio velocity output"
+            )
+
+    xfm_handle = (
+        getattr(getattr(model, "model", model), "_qf", None) or getattr(model, "_qf", None)
+        if model is not None
+        else None
+    )
+    xfm_tgt, xfm_guarded = _qf_vsr._begin_handle_native_call(  # noqa: SLF001
+        xfm_handle,
+        missing_msg="Open-H3-Regenerate requires a live native transformer handle",
+    )
+    set_sharp_fn = getattr(lib, "qf_xfm_set_sharp_branches", None)
+    sharp_applied = sharp_path is not None or curve_path is not None
+    sess_opened = False
     step_ok = False
+    end_ok = False
+    roi_dirty = False
+    sharp_reset_failed = False
     try:
+        if sharp_applied:
+            sp_bytes = sharp_path.encode("utf-8") if sharp_path else None
+            cp_bytes = curve_path.encode("utf-8") if curve_path else None
+            st_sharp = int(lib.qf_xfm_set_sharp_branches(xfm_ptr, sp_bytes, cp_bytes, _cabi.c_float(sharp_strength)))
+            if st_sharp != _qf_capi.QF_OK:
+                raise RuntimeError(_qf_vsr._format_capi_error(lib, "qf_xfm_set_sharp_branches", st_sharp))  # noqa: SLF001
+        elif callable(set_sharp_fn):
+            st_sharp = int(set_sharp_fn(xfm_ptr, None, None, _cabi.c_float(0.0)))
+            if st_sharp != _qf_capi.QF_OK:
+                raise RuntimeError(_qf_vsr._format_capi_error(lib, "qf_xfm_set_sharp_branches reset", st_sharp))  # noqa: SLF001
+
+        st_begin = int(lib.qf_xfm_session_begin(xfm_ptr, _cabi.byref(bp), _cabi.byref(sess_ptr)))
+        if st_begin != _qf_capi.QF_OK or not sess_ptr.value:
+            raise RuntimeError(
+                _qf_vsr._format_capi_error(lib, "qf_xfm_session_begin in Open-H3-Regenerate", st_begin)  # noqa: SLF001
+            )
+        sess_opened = True
+        _qf_vsr._set_handle_session(xfm_tgt, sess_ptr.value)  # noqa: SLF001
         if len(patch_tiles) == 1:
             set_roi_fn(None)
             vel_lat = torch_mod.zeros_like(canvas_lat)
             for s_idx in range(num_steps):
-                _step_one(canvas_lat, vel_lat, s_idx)
                 dt = float(sigmas[s_idx] - sigmas[s_idx + 1]) if s_idx + 1 < len(sigmas) else 1.0
+                if use_av_step and aud_work is not None:
+                    aud_in_3d = _pack_h3_audio_3d(aud_work)
+                    aud_vel_3d = torch_mod.zeros_like(aud_in_3d, dtype=torch_mod.float32)
+                    _step_one_av(canvas_lat, vel_lat, aud_in_3d, aud_vel_3d, s_idx)
+                    if not freeze_clean_audio:
+                        aud_work = (aud_work - _unpack_h3_audio_4d(aud_vel_3d) * dt).contiguous()
+                        if not bool(torch_mod.isfinite(aud_work).all()):
+                            raise RuntimeError(
+                                f"Open-H3-Regenerate step {s_idx} produced non-finite updated audio latent"
+                            )
+                else:
+                    _step_one(canvas_lat, vel_lat, s_idx)
                 canvas_lat = (canvas_lat.float() - vel_lat.float() * dt).to(dtype=work_lat.dtype).contiguous()
         else:
             tile_plans = _build_openh3_multidiffusion_tiles(
@@ -1374,28 +1627,110 @@ def _execute_native_openh3_regenerate(
                 patch=patch,
                 device=canvas_lat.device,
                 torch_mod=torch_mod,
+                ref_grid=ref_grid,
             )
             min_w_eps = 1e-4
             for s_idx in range(num_steps):
                 accum = torch_mod.zeros_like(canvas_lat, dtype=torch_mod.float32)
                 weights = torch_mod.zeros((1, 1, 1, canvas_h, canvas_w), dtype=torch_mod.float32, device=canvas_lat.device)
+                aud_vel_accum: Any | None = None
                 dt = float(sigmas[s_idx] - sigmas[s_idx + 1]) if s_idx + 1 < len(sigmas) else 1.0
+                aud_in_3d_step = _pack_h3_audio_3d(aud_work) if (use_av_step and aud_work is not None) else None
                 for t_idx, (y0, y1, x0, x1, roi, mask_2d) in enumerate(tile_plans):
+                    roi_dirty = True
                     set_roi_fn(roi)
                     tile_lat = canvas_lat[:, :, :, y0:y1, x0:x1].contiguous()
                     vel_lat = torch_mod.zeros_like(tile_lat)
-                    _step_one(tile_lat, vel_lat, s_idx, tile_idx=t_idx)
+                    if use_av_step and aud_in_3d_step is not None:
+                        aud_vel_3d = torch_mod.zeros_like(aud_in_3d_step, dtype=torch_mod.float32)
+                        _step_one_av(tile_lat, vel_lat, aud_in_3d_step, aud_vel_3d, s_idx, tile_idx=t_idx)
+                        if not freeze_clean_audio:
+                            aud_v4 = _unpack_h3_audio_4d(aud_vel_3d)
+                            aud_vel_accum = aud_v4 if aud_vel_accum is None else (aud_vel_accum + aud_v4)
+                    else:
+                        _step_one(tile_lat, vel_lat, s_idx, tile_idx=t_idx)
                     tile_next = tile_lat.float() - vel_lat.float() * dt
                     accum[:, :, :, y0:y1, x0:x1] += tile_next * mask_2d
                     weights[:, :, :, y0:y1, x0:x1] += mask_2d
                 canvas_lat = (accum / weights.clamp(min=min_w_eps)).to(dtype=work_lat.dtype).contiguous()
+                if use_av_step and aud_work is not None and not freeze_clean_audio and aud_vel_accum is not None:
+                    aud_work = (aud_work - (aud_vel_accum / float(len(tile_plans))) * dt).contiguous()
+                    if not bool(torch_mod.isfinite(aud_work).all()):
+                        raise RuntimeError(
+                            f"Open-H3-Regenerate step {s_idx} produced non-finite updated audio latent"
+                        )
+        if use_av_step and aud_work is not None and not freeze_clean_audio and _audio_out is not None:
+            _audio_out["audio_latent"] = aud_work.to(device=aud_lat.device, dtype=torch_mod.float32).contiguous()
         step_ok = True
     finally:
-        st_end = int(lib.qf_xfm_session_end(sess_ptr.value))
-        if st_end != _qf_capi.QF_OK and step_ok:
-            raise RuntimeError(
-                _qf_vsr._format_capi_error(lib, "qf_xfm_session_end in Open-H3-Regenerate", st_end)  # noqa: SLF001
-            )
+        try:
+            try:
+                try:
+                    if sess_opened:
+                        try:
+                            st_end = int(lib.qf_xfm_session_end(sess_ptr.value))
+                            if st_end != _qf_capi.QF_OK:
+                                if step_ok:
+                                    raise RuntimeError(
+                                        _qf_vsr._format_capi_error(lib, "qf_xfm_session_end in Open-H3-Regenerate", st_end)  # noqa: SLF001
+                                    )
+                            else:
+                                end_ok = True
+                        except Exception:
+                            if step_ok:
+                                raise
+                        finally:
+                            _qf_vsr._set_handle_session(xfm_tgt, None)  # noqa: SLF001
+                    else:
+                        end_ok = True
+                finally:
+                    roi_exc: BaseException | None = None
+                    if roi_dirty:
+                        try:
+                            set_roi_fn(None)
+                        except Exception as exc:
+                            roi_exc = exc
+                        finally:
+                            roi_dirty = False
+                    try:
+                        if sharp_applied and callable(set_sharp_fn):
+                            try:
+                                st_reset = int(set_sharp_fn(xfm_ptr, None, None, _cabi.c_float(0.0)))
+                                if st_reset != _qf_capi.QF_OK:
+                                    sharp_reset_failed = True
+                                    if step_ok and end_ok:
+                                        raise RuntimeError(
+                                            _qf_vsr._format_capi_error(  # noqa: SLF001
+                                                lib, "qf_xfm_set_sharp_branches reset in Open-H3-Regenerate", st_reset
+                                            )
+                                        )
+                            except Exception as rst_exc:
+                                sharp_reset_failed = True
+                                if step_ok and end_ok:
+                                    if isinstance(rst_exc, RuntimeError):
+                                        raise
+                                    raise RuntimeError(
+                                        f"qf_xfm_set_sharp_branches reset in Open-H3-Regenerate failed: {rst_exc}"
+                                    ) from rst_exc
+                    finally:
+                        if sharp_reset_failed and xfm_tgt is not None:
+                            try:
+                                setattr(xfm_tgt, "_qf_sharp_dirty", True)
+                            except Exception:  # noqa: BLE001
+                                pass
+                    if roi_exc is not None and step_ok and end_ok:
+                        raise roi_exc
+            finally:
+                _qf_vsr._end_handle_native_call(xfm_tgt, xfm_guarded)  # noqa: SLF001
+                if sharp_reset_failed and xfm_tgt is not None:
+                    destroy_fn = getattr(xfm_tgt, "destroy_nonblocking", None)
+                    if callable(destroy_fn):
+                        try:
+                            destroy_fn()
+                        except Exception:  # noqa: BLE001
+                            pass
+        finally:
+            ref_vid_keep.clear()
 
     return canvas_lat[:, :, :, :lat_h, :lat_w].to(device=vid_lat.device).contiguous()
 
@@ -1656,7 +1991,8 @@ class QuantFuncOpenH3Regenerate:
         out_w_px, out_h_px = _resolve_target_px(target_resolution, target_width, target_height)
         geom = compute_latent_padding_4k(out_w_px, out_h_px)
 
-        vid_lat, aud_lat, _ = _extract_video_and_audio_latents(samples)
+        vid_lat, aud_lat, was_nested = _extract_video_and_audio_latents(samples)
+        raw_samples_in = samples["samples"]
         if vid_lat.ndim != len(("", "", "", "", "")):
             raise ValueError(f"Expected 5D H3 video latent [B, C, T, H, W], got shape {tuple(vid_lat.shape)}")
 
@@ -1708,17 +2044,38 @@ class QuantFuncOpenH3Regenerate:
                     ("upscale_models", "vae", "audio", "loras"),
                     folder_paths_mod=_folder_paths,
                 )
+            target_audio_t = max(1, round((_latent_t_to_h3_num_frames(int(vid_lat.shape[2])) / 24.0) * 40.0))
             aud_lat = load_and_frame_silence_audio(
                 sil_path,
-                specs.default_silence_frames,
+                target_audio_t,
                 torch_mod=torch,
             )
 
         def _resolve_h3_lib_only() -> Any | None:
             _x, resolved = _resolve_openh3_xfm_and_lib(model, _lib, allow_ensure=False)
             if resolved is None:
+                hint_dev = None
+                inner_m = getattr(model, "model", model) if model is not None else None
+                qf_h = getattr(inner_m, "_qf", None) if inner_m is not None else None
+                for cand in (getattr(qf_h, "_real", None), qf_h, inner_m, model):
+                    did = getattr(cand, "device_id", None)
+                    if isinstance(did, int) and not isinstance(did, bool) and did >= 0:
+                        hint_dev = int(did)
+                        break
+                if hint_dev is None and isinstance(parallel_config, Mapping):
+                    devs = parallel_config.get("devices")
+                    if isinstance(devs, (list, tuple)) and devs:
+                        d0 = devs[0]
+                        if isinstance(d0, int) and not isinstance(d0, bool) and d0 >= 0:
+                            hint_dev = int(d0)
                 try:
-                    resolved = _qfe.load_lib()
+                    if hint_dev is not None:
+                        try:
+                            resolved = _qfe.load_lib(device_id=hint_dev)
+                        except TypeError:
+                            resolved = _qfe.load_lib()
+                    else:
+                        resolved = _qfe.load_lib()
                 except Exception:  # noqa: BLE001
                     resolved = None
             return resolved
@@ -1791,6 +2148,7 @@ class QuantFuncOpenH3Regenerate:
         if low_vram_stage_unload and vae is not None:
             _unload_vae_vram_best_effort(vae, torch)
 
+        native_roi_guarded = False
         try:
             if _runner is not None:
                 result = _runner(
@@ -1809,6 +2167,8 @@ class QuantFuncOpenH3Regenerate:
                     raise RuntimeError(
                         "QuantFunc Engine (>= 0.0.28) with loaded Open-H3-Regenerate handles is required."
                     )
+                aud_box: dict[str, Any] = {}
+                native_roi_guarded = True
                 out_vid_lat = _execute_native_openh3_regenerate(
                     eff_lib,
                     xfm_ptr=xfm_ptr,
@@ -1835,16 +2195,34 @@ class QuantFuncOpenH3Regenerate:
                     primary_device=int(primary_dev),
                     set_roi_fn=_set_roi,
                     torch_mod=torch,
+                    variant=variant,
+                    _audio_out=aud_box,
                 )
+                if not freeze_clean_audio and "audio_latent" in aud_box:
+                    aud_lat = aud_box["audio_latent"]
                 out_img = None
         finally:
-            if roi_active or not roi_reset_events:
+            if not native_roi_guarded and (roi_active or not roi_reset_events):
                 _set_roi(None)
 
         if out_img is None:
             if decode_output and vae is not None and callable(getattr(vae, "decode", None)):
                 if low_vram_stage_unload:
-                    if eff_lib is not None and xfm_ptr is not None:
+                    yielded_managed = 0
+                    yield_fn = getattr(_qfe, "surgical_yield_native_vram", None)
+                    sync_fn = getattr(_qfe, "_sync_model_after_native_unload", None)
+                    if callable(yield_fn) and model is not None:
+                        yielded_managed = int(
+                            yield_fn(
+                                _qf_capi.QF_UINT64_MAX,
+                                int(primary_dev),
+                                target_patchers=(model,),
+                                full_evict=True,
+                                torch_mod=torch,
+                            )
+                            or 0
+                        )
+                    if yielded_managed == 0 and eff_lib is not None and xfm_ptr is not None:
                         unload_fn = getattr(eff_lib, "qf_xfm_unload_vram", None)
                         if callable(unload_fn):
                             try:
@@ -1857,6 +2235,11 @@ class QuantFuncOpenH3Regenerate:
                                     ]
                                 freed_u64 = _cabi.c_uint64(0)
                                 unload_fn(xfm_ptr, _cabi.c_uint64(_qf_capi.QF_UINT64_MAX), _cabi.byref(freed_u64))
+                                if int(freed_u64.value) > 0:
+                                    if callable(sync_fn):
+                                        sync_fn(model, int(freed_u64.value), surgical_partial=False)
+                                    elif callable(getattr(_qfe, "set_qf_eviction_state", None)):
+                                        _qfe.set_qf_eviction_state(model, "evicted")
                             except Exception:  # noqa: BLE001
                                 pass
                     _qf_vsr._cuda_empty_cache_best_effort(torch)  # noqa: SLF001
@@ -1889,8 +2272,24 @@ class QuantFuncOpenH3Regenerate:
                         target_free = max(target_free, est_native)
                     free_before = _query_free_vram_bytes(int(primary_dev), torch, eff_lib)
                     if free_before is not None and free_before < target_free:
+                        yield_fn = getattr(_qfe, "surgical_yield_native_vram", None)
+                        sync_fn = getattr(_qfe, "_sync_model_after_native_unload", None)
+                        yielded_managed = 0
+                        if callable(yield_fn) and model is not None:
+                            yielded_managed = int(
+                                yield_fn(
+                                    target_free,
+                                    int(primary_dev),
+                                    target_patchers=(model,),
+                                    max_yield_bytes=max(0, target_free - free_before),
+                                    resident_frac=None,
+                                    escalate_to_full=True,
+                                    torch_mod=torch,
+                                )
+                                or 0
+                            )
                         unload_fn = getattr(eff_lib, "qf_xfm_unload_vram", None)
-                        if callable(unload_fn):
+                        if yielded_managed == 0 and callable(unload_fn):
                             try:
                                 if isinstance(unload_fn, _cabi._CFuncPtr) and not unload_fn.argtypes:  # noqa: SLF001
                                     unload_fn.restype = _cabi.c_int
@@ -1910,6 +2309,11 @@ class QuantFuncOpenH3Regenerate:
                                 try:
                                     freed_u64 = _cabi.c_uint64(0)
                                     unload_fn(xfm_ptr, _cabi.c_uint64(shortfall), _cabi.byref(freed_u64))
+                                    if int(freed_u64.value) > 0:
+                                        if callable(sync_fn):
+                                            sync_fn(model, int(freed_u64.value), surgical_partial=True)
+                                        elif callable(getattr(_qfe, "set_qf_eviction_state", None)):
+                                            _qfe.set_qf_eviction_state(model, "surgical_partial")
                                 except Exception:  # noqa: BLE001
                                     pass
                                 _qf_vsr._cuda_empty_cache_best_effort(torch)  # noqa: SLF001
@@ -1920,7 +2324,22 @@ class QuantFuncOpenH3Regenerate:
             else:
                 out_img = torch.zeros((1, out_h_px, out_w_px, 3), dtype=torch.float32)
 
-        return ({"samples": out_vid_lat, "audio_samples": aud_lat, "regen_meta": run_meta}, out_img)
+        out_samples: Any = out_vid_lat
+        if was_nested and aud_lat is not None:
+            if getattr(raw_samples_in, "is_nested", False):
+                out_samples = type(raw_samples_in)((out_vid_lat, aud_lat))
+            else:
+                try:
+                    from comfy.nested_tensor import NestedTensor  # noqa: PLC0415
+
+                    out_samples = NestedTensor((out_vid_lat, aud_lat))
+                except Exception:  # noqa: BLE001
+                    out_samples = (out_vid_lat, aud_lat)
+
+        if out_img is not None and torch.is_tensor(out_img) and out_img.ndim == len(("b", "t", "h", "w", "c")):
+            out_img = out_img.reshape(-1, out_img.shape[-3], out_img.shape[-2], out_img.shape[-1])
+
+        return ({"samples": out_samples, "audio_samples": aud_lat, "regen_meta": run_meta}, out_img)
 
 
 NODE_CLASS_MAPPINGS = {
@@ -1938,8 +2357,8 @@ def _offload_openh3_upscaler_vram(ctx=None) -> int:
 
 
 def _release_openh3_upscaler_cache(_ctx=None) -> int:
-    clear_upscaler_cache()
-    return 0
+    dev_id = getattr(_ctx, "device_id", None) if _ctx is not None else None
+    return _UPSCALER_POOL.clear_and_measure_freed_bytes(device_id=dev_id)
 
 
 from ..runtime_policy import cache_registry as _qf_cache_reg_u
@@ -1948,5 +2367,5 @@ _qf_cache_reg_u.CACHE_REGISTRY.register_cache(
     offload_vram=_offload_openh3_upscaler_vram,
     release_all=_release_openh3_upscaler_cache,
     holds_gpu_resources=True,
-    symbols=("_UPSCALER_CACHE",),
+    symbols=("_UPSCALER_CACHE", "_UPSCALER_POOL"),
 )

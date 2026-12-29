@@ -466,6 +466,7 @@ class QFFibo2Model(qfmp.QFImageSessionModel, _FIBO2_BASE):
 
     _TAG = "fibo2"
     _SUPPORTS_COND_SELECT = True
+    _ALLOW_FLOAT_NOOP_TEXT_MASK = True
     _NON_BF16_STEP_DTYPE = torch.float16
     _NO_COND_HINT = "wire TextEncodeFibo2"
     _REFUSED_HINT = (

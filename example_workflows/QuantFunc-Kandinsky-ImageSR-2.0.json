@@ -1,0 +1,252 @@
+{
+  "id": "qf-kandinsky-imagesr-2-0-v1",
+  "revision": 0,
+  "last_node_id": 5,
+  "last_link_id": 3,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [
+        40,
+        40
+      ],
+      "size": [
+        480,
+        660
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {},
+      "widgets_values": [
+        "### QuantFunc Kandinsky ImageSR 2.0 (Base 4B)\n\n#### Usage (English)\n1. Select a Kandinsky ImageSR 2.0 Base 4B checkpoint (`dit_name`) and a FLUX.1 2D VAE (`vae_name`) in **QuantFunc Kandinsky ImageSR 2.0 Loader**.\n2. Connect any RGB or RGBA image (or image batch) from `LoadImage` into **QuantFunc Kandinsky ImageSR 2.0 Upscale**.\n3. Choose `scale` (`x1`, `x2` default, or `x4`) and `creativity` (`0` = most faithful, `2` = natural default, `8` = strongest synthesized detail).\n4. Adjust `tile_size` / `tile_overlap` for very large canvases (`tile_overlap = 0` uses flat seam weights); leave `color_correction` on `auto` (`none` for Base 4B, or select `wavelet`/`lab`/`oklab`/`adain`).\n5. Optionally wire **QuantFunc Multi-GPU Config** into `parallel_config` or pick GPUs via `gpu_devices`.\n\n---\n\n#### 用法说明（中文）\n1. 在 **QuantFunc Kandinsky ImageSR 2.0 Loader** 中选择 Kandinsky ImageSR 2.0 Base 4B 权重（`dit_name`）与配套 FLUX.1 2D VAE（`vae_name`）。\n2. 通过 `LoadImage` 接入任意 RGB 或 RGBA 图像（支持批量输入）至 **QuantFunc Kandinsky ImageSR 2.0 Upscale**，透明通道将自动无损放大保留。\n3. 选择目标倍率 `scale`（`x1` 原分辨率增强、`x2` 默认推荐或 `x4`）与细节生成强度 `creativity`（`0` 最保真、`2` 自然默认、`8` 细节最强）。\n4. 超大图可调节 `tile_size` 与 `tile_overlap`（设为 `0` 时自动启用平权无缝拼合）；`color_correction` 默认 `auto`（Base 4B 默认 `none`，也可按需切换 `wavelet` / `lab` / `oklab` / `adain`）。\n5. 多卡环境可选接入 **QuantFunc Multi-GPU Config** 或直接通过 `gpu_devices` 下拉框选择显卡。"
+      ],
+      "widgets_values_named": {
+        "text": "### QuantFunc Kandinsky ImageSR 2.0 (Base 4B)\n\n#### Usage (English)\n1. Select a Kandinsky ImageSR 2.0 Base 4B checkpoint (`dit_name`) and a FLUX.1 2D VAE (`vae_name`) in **QuantFunc Kandinsky ImageSR 2.0 Loader**.\n2. Connect any RGB or RGBA image (or image batch) from `LoadImage` into **QuantFunc Kandinsky ImageSR 2.0 Upscale**.\n3. Choose `scale` (`x1`, `x2` default, or `x4`) and `creativity` (`0` = most faithful, `2` = natural default, `8` = strongest synthesized detail).\n4. Adjust `tile_size` / `tile_overlap` for very large canvases (`tile_overlap = 0` uses flat seam weights); leave `color_correction` on `auto` (`none` for Base 4B, or select `wavelet`/`lab`/`oklab`/`adain`).\n5. Optionally wire **QuantFunc Multi-GPU Config** into `parallel_config` or pick GPUs via `gpu_devices`.\n\n---\n\n#### 用法说明（中文）\n1. 在 **QuantFunc Kandinsky ImageSR 2.0 Loader** 中选择 Kandinsky ImageSR 2.0 Base 4B 权重（`dit_name`）与配套 FLUX.1 2D VAE（`vae_name`）。\n2. 通过 `LoadImage` 接入任意 RGB 或 RGBA 图像（支持批量输入）至 **QuantFunc Kandinsky ImageSR 2.0 Upscale**，透明通道将自动无损放大保留。\n3. 选择目标倍率 `scale`（`x1` 原分辨率增强、`x2` 默认推荐或 `x4`）与细节生成强度 `creativity`（`0` 最保真、`2` 自然默认、`8` 细节最强）。\n4. 超大图可调节 `tile_size` 与 `tile_overlap`（设为 `0` 时自动启用平权无缝拼合）；`color_correction` 默认 `auto`（Base 4B 默认 `none`，也可按需切换 `wavelet` / `lab` / `oklab` / `adain`）。\n5. 多卡环境可选接入 **QuantFunc Multi-GPU Config** 或直接通过 `gpu_devices` 下拉框选择显卡。"
+      }
+    },
+    {
+      "id": 2,
+      "type": "LoadImage",
+      "pos": [
+        560,
+        40
+      ],
+      "size": [
+        340,
+        320
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            1
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": [],
+          "slot_index": 1
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage"
+      },
+      "widgets_values": [
+        "reference_subject.png",
+        "image"
+      ]
+    },
+    {
+      "id": 3,
+      "type": "QuantFuncKandinskyImageSRLoader",
+      "pos": [
+        560,
+        400
+      ],
+      "size": [
+        420,
+        260
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "parallel_config",
+          "shape": 7,
+          "type": "QF_PARALLEL_CONFIG",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "imagesr_pipe",
+          "type": "QF_KANDINSKY_IMAGESR_PIPE",
+          "links": [
+            2
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "QuantFuncKandinskyImageSRLoader"
+      },
+      "widgets_values": [
+        "kandinsky_imagesr_2_base_4b.safetensors",
+        "flux1_vae.safetensors",
+        "base_4b",
+        "auto",
+        "auto",
+        0,
+        "auto"
+      ],
+      "widgets_values_named": {
+        "dit_name": "kandinsky_imagesr_2_base_4b.safetensors",
+        "vae_name": "flux1_vae.safetensors",
+        "variant": "base_4b",
+        "attention_backend": "auto",
+        "offload_mode": "auto",
+        "vram_budget_mb": 0,
+        "gpu_devices": "auto"
+      }
+    },
+    {
+      "id": 4,
+      "type": "QuantFuncKandinskyImageSRUpscale",
+      "pos": [
+        1040,
+        200
+      ],
+      "size": [
+        400,
+        260
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "imagesr_pipe",
+          "type": "QF_KANDINSKY_IMAGESR_PIPE",
+          "link": 2
+        },
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 1
+        },
+        {
+          "name": "parallel_config",
+          "shape": 7,
+          "type": "QF_PARALLEL_CONFIG",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "links": [
+            3
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "QuantFuncKandinskyImageSRUpscale"
+      },
+      "widgets_values": [
+        "x2",
+        2,
+        1024,
+        256,
+        "auto"
+      ],
+      "widgets_values_named": {
+        "scale": "x2",
+        "creativity": 2,
+        "tile_size": 1024,
+        "tile_overlap": 256,
+        "color_correction": "auto"
+      }
+    },
+    {
+      "id": 5,
+      "type": "SaveImage",
+      "pos": [
+        1500,
+        200
+      ],
+      "size": [
+        360,
+        360
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 3
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveImage"
+      },
+      "widgets_values": [
+        "QuantFunc_Kandinsky_ImageSR_2_0"
+      ]
+    }
+  ],
+  "links": [
+    [
+      1,
+      2,
+      0,
+      4,
+      1,
+      "IMAGE"
+    ],
+    [
+      2,
+      3,
+      0,
+      4,
+      0,
+      "QF_KANDINSKY_IMAGESR_PIPE"
+    ],
+    [
+      3,
+      4,
+      0,
+      5,
+      0,
+      "IMAGE"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.9,
+      "offset": [
+        0,
+        0
+      ]
+    }
+  },
+  "version": 0.4
+}

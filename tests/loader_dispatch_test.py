@@ -223,11 +223,26 @@ def main():
         ("layers.0.attention.qkv.weight", "I8", [1, 1], b"\0"),
         ("layers.0.attention.qkv.comfy_quant", "U8", [len(_cq_i8)], _cq_i8),
     ])
+    _scail2_entries = [
+        ("patch_embedding.weight", "F32", [5120, 20, 1, 2, 2], b"\0" * 4),
+        ("patch_embedding_pose.weight", "F32", [5120, 20, 1, 2, 2], b"\0" * 4),
+        ("patch_embedding_mask.weight", "F32", [5120, 28, 1, 2, 2], b"\0" * 4),
+        ("head.modulation", "F16", [1, 2, 5120], b"\0" * 2),
+        ("head.head.weight", "F16", [64, 5120], b"\0" * 2),
+        ("img_emb.proj.1.weight", "F16", [1280, 1280], b"\0" * 2),
+        ("blocks.0.cross_attn.k_img.weight", "I8", [5120, 5120], b"\0"),
+        ("blocks.0.cross_attn.k_img.comfy_quant", "U8", [len(_cq_i8)], _cq_i8),
+    ] + [
+        (f"blocks.{b}.self_attn.q.weight", "I8", [5120, 5120], b"\0") for b in range(40)
+    ] + [
+        (f"blocks.{b}.ffn.0.weight", "I8", [13824, 5120], b"\0") for b in range(40)
+    ]
+    _mini_st_typed(os.path.join(dm, "fx-scail2-convrot.safetensors"), _scail2_entries)
 
     cfgroot = os.path.join(tmp, "configs")
     for preset in ("ltx2-2.5-22b", "minimax-h3-fl2va", "minimax-h3-image", "moss-image",
                    "krea2-turbo-int4", "qwen-image-2.1-int4",
-                   "flux2", "flux3", "qwen-image", "wan-2.2", "ideogram-4.6-dev", "z-image", "fibo2"):
+                   "flux2", "flux3", "qwen-image", "wan-2.2", "scail2", "ideogram-4.6-dev", "z-image", "fibo2"):
         shutil.copytree(os.path.join(_PLUGIN, "configs", preset), os.path.join(cfgroot, preset))
     for name, mf in (("fx-ltx", {"family": "ltx2"}), ("fx-h3", {"family": "minimax-h3"}),
                      ("fx-alien", {"family": "no-such-family"})):
@@ -330,6 +345,7 @@ def main():
     Flux3L = qfn.NODE_CLASS_MAPPINGS["QuantFuncFlux3Loader"]()
     QwenImgL = qfn.NODE_CLASS_MAPPINGS["QuantFuncQwenImageLoader"]()
     Wan22L = qfn.NODE_CLASS_MAPPINGS["QuantFuncWan22Loader"]()
+    Scail2L = qfn.NODE_CLASS_MAPPINGS["QuantFuncScail2Loader"]()
     Ideo46L = qfn.NODE_CLASS_MAPPINGS["QuantFuncIdeogram46Loader"]()
     ZImgL = qfn.NODE_CLASS_MAPPINGS["QuantFuncZImageLoader"]()
     Fibo2L = qfn.NODE_CLASS_MAPPINGS["QuantFuncFibo2Loader"]()
@@ -337,11 +353,11 @@ def main():
         "QuantFuncLTXLoader", "QuantFuncH3Loader", "QuantFuncH3ImageLoader",
         "QuantFuncMOSSImageLoader", "QuantFuncKrea2Loader", "QuantFuncQwenImage21Loader",
         "QuantFuncFlux2Loader", "QuantFuncFlux3Loader", "QuantFuncQwenImageLoader",
-        "QuantFuncWan22Loader", "QuantFuncIdeogram46Loader", "QuantFuncZImageLoader",
-        "QuantFuncFibo2Loader",
+        "QuantFuncWan22Loader", "QuantFuncScail2Loader", "QuantFuncIdeogram46Loader",
+        "QuantFuncZImageLoader", "QuantFuncFibo2Loader",
     )
 
-    # ── 1) UI surface: 13 loaders, hidden log_level & api_key, attention_backend, widget order ──
+    # ── 1) UI surface: 14 loaders, hidden log_level & api_key, attention_backend, widget order ──
     _nodes = sorted(qfn.NODE_CLASS_MAPPINGS)
     check("full node surface: 13 loaders + FastVAE + H3VAE + Ideogram46Scheduler + LoRA + H3 upscale, no CloudTE",
           not any("CloudTE" in k for k in _nodes)
@@ -576,6 +592,7 @@ def main():
             "flux3": (Flux3L, "fx-flux3-convrot.safetensors", "flux3", "flux3"),
             "qwen-image": (QwenImgL, "fx-qwen-image-2512-convrot.safetensors", "qwen-image", "qwen_image"),
             "wan": (Wan22L, "fx-wan2.2-t2v-convrot.safetensors", "wan-2.2", "wan"),
+            "scail2": (Scail2L, "fx-scail2-convrot.safetensors", "scail2", "scail2"),
             "ideogram46": (Ideo46L, "fx-ideogram-4.6-convrot.safetensors", "ideogram-4.6-dev", "ideogram46"),
             "zimage": (ZImgL, "fx-z-image-convrot.safetensors", "z-image", "zimage"),
             "fibo2": (Fibo2L, "fx-fibo2-convrot.safetensors", "fibo2", "fibo2"),
@@ -592,7 +609,7 @@ def main():
             _ = p_off.model._qf.lib
             c_off = json.loads(p_off.model._qf._ckey[-1])
             _fam_cfgs[fam] = (arch, p_def.model._qf._ckey[0], c_def, c_on, c_off)
-    check("all 13 families load link-free with model_arch + config_path + pinned_memory (never denoise_only/use_pinned_memory)",
+    check("all 14 families load link-free with model_arch + config_path + pinned_memory (never denoise_only/use_pinned_memory)",
           not _link_calls and all(
               c_def.get("model_arch") == arch and os.path.isfile(c_def.get("config_path", ""))
               and "denoise_only" not in c_def and "use_pinned_memory" not in c_def
@@ -811,6 +828,7 @@ def main():
         (Flux3L, "fx-flux3-convrot.safetensors", "flux3"),
         (QwenImgL, "fx-qwen-image-2512-convrot.safetensors", "qwen-image"),
         (Wan22L, "fx-wan2.2-t2v-convrot.safetensors", "wan-2.2"),
+        (Scail2L, "fx-scail2-convrot.safetensors", "scail2"),
         (Ideo46L, "fx-ideogram-4.6-convrot.safetensors", "ideogram-4.6-dev"),
         (ZImgL, "fx-z-image-convrot.safetensors", "z-image"),
         (Fibo2L, "fx-fibo2-convrot.safetensors", "fibo2"),
@@ -850,6 +868,7 @@ def main():
             ("QuantFuncFlux3Loader", "fx-flux3-convrot.safetensors"),
             ("QuantFuncQwenImageLoader", "fx-qwen-image-2512-convrot.safetensors"),
             ("QuantFuncWan22Loader", "fx-wan2.2-t2v-convrot.safetensors"),
+            ("QuantFuncScail2Loader", "fx-scail2-convrot.safetensors"),
             ("QuantFuncIdeogram46Loader", "fx-ideogram-4.6-convrot.safetensors"),
             ("QuantFuncZImageLoader", "fx-z-image-convrot.safetensors"),
             ("QuantFuncFibo2Loader", "fx-fibo2-convrot.safetensors"),
@@ -900,6 +919,7 @@ def main():
         (Flux3L, "fx-flux3-convrot.safetensors", "flux3"),
         (QwenImgL, "fx-qwen-image-2512-convrot.safetensors", "qwen-image"),
         (Wan22L, "fx-wan2.2-t2v-convrot.safetensors", "wan-2.2"),
+        (Scail2L, "fx-scail2-convrot.safetensors", "scail2"),
         (ZImgL, "fx-z-image-convrot.safetensors", "z-image"),
         (Fibo2L, "fx-fibo2-convrot.safetensors", "fibo2"),
     ):
@@ -1073,8 +1093,8 @@ def main():
     # ── 8) Shipped presets file_hints completeness + H3 latent upscale ──
     real_cfg = os.path.join(_PLUGIN, "configs")
     presets = [d for d in sorted(os.listdir(real_cfg)) if os.path.isfile(os.path.join(real_cfg, d, "qf_native.json"))]
-    check("exactly 17 shipped model presets with valid file_hints",
-          len(presets) == 17 and {"pssr", "seedvr2", "relayvsr", "flashvsr"} < set(presets) and all(
+    check("exactly 20 shipped model presets with valid file_hints",
+          len(presets) == 20 and {"pssr", "seedvr2", "relayvsr", "flashvsr", "scail2", "kandinsky_imagesr", "kandinsky_vsr"} < set(presets) and all(
               isinstance(json.load(open(os.path.join(real_cfg, d, "qf_native.json"), encoding="utf-8")).get("file_hints"), dict)
               for d in presets), f"-> {presets}")
     for d in presets:

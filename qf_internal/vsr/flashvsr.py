@@ -22,7 +22,7 @@ class QuantFuncFlashVSRLoader:
 
     CATEGORY = "QuantFunc/VSR"
     DESCRIPTION = (
-        "Load a QuantFunc FlashVSR / FlashVSR+ 1.3B streaming video upscaler with causal or buffer "
+        "Load a QuantFunc FlashVSR / FlashVSR+ 1.3B streaming video upscaler with buffer or causal "
         "LQ projection, TCDecoder/VAE selection, and positive prompt conditioning."
     )
     RETURN_TYPES = ("QF_FLASHVSR_PIPE",)
@@ -68,7 +68,7 @@ class QuantFuncFlashVSRLoader:
                 ),
                 "lq_proj_mode": (
                     list(vcfg["lq_proj_modes"]),
-                    {"default": str(vcfg["default_lq_proj_mode"]), "tooltip": "LQ projection mode: causal (v1) or buffer (v1.1/FlashVSR+)."},
+                    {"default": str(vcfg["default_lq_proj_mode"]), "tooltip": "LQ projection mode: buffer (FlashVSR v1.0) or causal (FlashVSR v1.1)."},
                 ),
                 "mode": (
                     list(vcfg["modes"]),
@@ -120,7 +120,7 @@ class QuantFuncFlashVSRLoader:
         lq_proj_name: str = "embedded",
         vae_or_tcdecoder_name: str = "",
         prompt_emb_name: str = "embedded",
-        lq_proj_mode: str = "causal",
+        lq_proj_mode: str = "buffer",
         mode: str = "tiny_long",
         upscale_factor: int | str = "4",
         attention_backend: str = "auto",
@@ -451,7 +451,9 @@ class QuantFuncFlashVSRUpscale:
             loader_hint="QuantFuncFlashVSRLoader",
             lib=lib,
             runner=runner,
-            lib_resolver=lambda: qf_vsr_common.try_resolve_native_lib(None),
+            lib_resolver=lambda: qf_vsr_common.try_resolve_native_lib(
+                None, device_id=flashvsr_pipe.get("primary_device_id")
+            ),
             forbidden_strategies=("ulysses_sp", "stage_split"),
             sm_probe=_sm_probe,
             device_count_probe=_device_count_probe,
@@ -520,7 +522,7 @@ class QuantFuncFlashVSRUpscale:
         work_out_w = (in_w + pad_in_w) * scale
 
         if runner is None and lib is None:
-            lib = qf_vsr_common.try_resolve_native_lib(lib)
+            lib = qf_vsr_common.try_resolve_native_lib(lib, device_id=primary_dev_id)
         xfm_ctx = flashvsr_pipe.get("_xfm_ctx")
         vae_ctx = flashvsr_pipe.get("_vae_ctx")
 
@@ -546,7 +548,7 @@ class QuantFuncFlashVSRUpscale:
                     rect=rect,
                     scale_factor=scale,
                     mode=flashvsr_pipe.get("mode", "tiny_long"),
-                    lq_proj_mode=flashvsr_pipe.get("lq_proj_mode", "causal"),
+                    lq_proj_mode=flashvsr_pipe.get("lq_proj_mode", "buffer"),
                     topk_ratio=topk_val,
                     kv_ratio=kv_val,
                     local_range=local_range,

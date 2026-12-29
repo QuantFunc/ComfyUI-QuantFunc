@@ -89,20 +89,8 @@ _SOFT_EMPTY_SKIP_EXTRA_HEADROOM_BYTES = 1 << 30
 # Absolute free-VRAM floor required to skip proactive soft_empty_cache().
 _SOFT_EMPTY_SKIP_MIN_FREE_BYTES = 2 << 30
 
-# Effective total-VRAM ceiling at or below which tight GPUs/budgets never skip soft_empty_cache().
-_SOFT_EMPTY_TIGHT_GPU_TOTAL_BYTES = 9 << 30
-
-# Minimum resident native VRAM before a large partial-unload request escalates to clean full eviction.
-_PARTIAL_UNLOAD_FULL_EVICT_MIN_BYTES = 64 << 20
-
-# Fraction of resident native VRAM requested in partially_unload above which an idle model unloads cleanly in full.
-_PARTIAL_UNLOAD_FULL_EVICT_FRAC = 0.25
-
-# Tight-GPU total-VRAM cap below which partially_unload inside free_memory escalates to clean full offload.
-_PARTIAL_UNLOAD_TIGHT_GPU_CAP_BYTES = 20 << 30
-
-# Minimum post-eviction non-self GPU VRAM headroom below which an idle native model cleanly offloads in full.
-_PARTIAL_UNLOAD_TIGHT_HEADROOM_BYTES = 8 << 30
+# Continuous proportional headroom divisor (eff_total // 12) for skipping proactive soft_empty_cache().
+_SOFT_EMPTY_SKIP_HEADROOM_DIVISOR = 12
 
 # Upper bound on safetensors JSON header read at trust boundary.
 _ST_HEADER_MAX_BYTES = 64 * 1024 * 1024
@@ -313,12 +301,24 @@ QF_LORA_REBUILD_ATTR = "_qf_rebuild"
 _PREPARE_SAMPLING_WRAPPER_KEY = "quantfunc.prepare_sampling_evict"
 
 
+class _BgPreloadCancelled(Exception):
+    """Internal control-flow signal when a background DiT preload is cancelled prior to cache publication."""
+
+
 class _EngineCacheAcquisition:
     """Atomic cache lookup/publication transaction for one lazy consumer."""
 
-    def __init__(self, consumer):
+    cancelled_exc = _BgPreloadCancelled
+
+    def __init__(self, consumer, *, abort_check=None, publish_guard=None):
         self.consumer = consumer
+        self.abort_check = abort_check
+        self.publish_guard = publish_guard
         self._pin_rollbacks = []
+
+    def is_aborted(self):
+        fn = self.abort_check
+        return bool(callable(fn) and fn())
 
     def register_pin(self, rollback):
         self._pin_rollbacks.append(rollback)
@@ -340,14 +340,16 @@ def _current_engine_cache_acquisition():
 
 
 @contextmanager
-def _engine_cache_acquisition(consumer):
+def _engine_cache_acquisition(consumer, *, abort_check=None, publish_guard=None):
     current = _QF_ENGINE_CACHE_ACQUISITION.get()
     if current is not None:
         if current.consumer is not consumer:
             raise RuntimeError("nested QuantFunc cache acquisition changed consumer identity")
         yield current
         return
-    acquisition = _EngineCacheAcquisition(consumer)
+    acquisition = _EngineCacheAcquisition(
+        consumer, abort_check=abort_check, publish_guard=publish_guard
+    )
     token = _QF_ENGINE_CACHE_ACQUISITION.set(acquisition)
     try:
         yield acquisition
@@ -434,8 +436,6 @@ def _has_ample_vram_headroom_to_skip_soft_empty(
             budget = max(0, int(vram_budget_bytes))
         except (TypeError, ValueError):
             return False
-    if 0 < budget <= _SOFT_EMPTY_TIGHT_GPU_TOTAL_BYTES:
-        return False
     if resident_bytes is None or isinstance(resident_bytes, bool):
         resident = 0
     else:
@@ -454,7 +454,6 @@ def _has_ample_vram_headroom_to_skip_soft_empty(
             norm_devs.append(nd)
     if not norm_devs:
         return False
-    required_free = max(needed + _SOFT_EMPTY_SKIP_EXTRA_HEADROOM_BYTES, _SOFT_EMPTY_SKIP_MIN_FREE_BYTES)
     mem_fn = getattr(qfe, "_cuda_mem_get_info", None)
     if not callable(mem_fn):
         return False
@@ -466,13 +465,22 @@ def _has_ample_vram_headroom_to_skip_soft_empty(
         if phys_free is None or phys_total is None or phys_total <= 0:
             return False
         eff_total = min(phys_total, budget) if budget > 0 else phys_total
-        if eff_total <= _SOFT_EMPTY_TIGHT_GPU_TOTAL_BYTES:
+        if eff_total <= 0:
             return False
+        try:
+            reserved_d = int(_torch.cuda.memory_reserved(d))
+            alloc_d = int(_torch.cuda.memory_allocated(d))
+        except Exception:  # noqa: BLE001
+            return False
+        excess_cache = max(0, reserved_d - alloc_d)
+        if excess_cache >= _TORCH_CACHE_SOFT_EMPTY_MIN_BYTES:
+            return False
+        extra_headroom = max(
+            _SOFT_EMPTY_SKIP_EXTRA_HEADROOM_BYTES,
+            eff_total // _SOFT_EMPTY_SKIP_HEADROOM_DIVISOR,
+        )
+        required_free = max(needed + extra_headroom, _SOFT_EMPTY_SKIP_MIN_FREE_BYTES)
         if budget > 0:
-            try:
-                alloc_d = int(_torch.cuda.memory_allocated(d))
-            except Exception:  # noqa: BLE001
-                return False
             used_est = max(resident, alloc_d)
             eff_free = min(phys_free, max(0, budget - used_est))
         else:
@@ -547,6 +555,16 @@ def make_engine_factory(get_engine_fn, bind_pipeline_model):
 
     def factory():
         eng, ckey = get_engine_fn()
+        cur_acq_fn = globals().get("_current_engine_cache_acquisition")
+        acq = cur_acq_fn() if callable(cur_acq_fn) else None
+        if acq is not None and callable(getattr(acq, "is_aborted", None)):
+            p_guard = getattr(acq, "publish_guard", None)
+            if callable(p_guard):
+                with p_guard():
+                    if acq.is_aborted():
+                        return eng, ckey
+            elif acq.is_aborted():
+                return eng, ckey
         bind_models(ckey)
         return eng, ckey
 

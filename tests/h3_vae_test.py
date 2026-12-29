@@ -2906,22 +2906,22 @@ class TestImageVAEMutations(unittest.TestCase):
             (AssertionError, RuntimeError, ValueError),
         )
         self._assert_mutation_red(
-            "            elif conv_in_ndim == 5:\n"
-            "                qc_shapes = (\n"
-            "                    (2 * latent_channels, 2 * latent_channels, 1, 1, 1),\n"
-            "                    (2 * latent_channels, 2 * latent_channels),\n"
-            "                )\n"
-            "            elif conv_in_ndim == 4:\n"
-            "                qc_shapes = (\n"
-            "                    (2 * latent_channels, 2 * latent_channels, 1, 1),\n"
-            "                    (2 * latent_channels, 2 * latent_channels),\n"
-            "                )",
-            "            elif conv_in_ndim in (4, 5):\n"
-            "                qc_shapes = (\n"
-            "                    (2 * latent_channels, 2 * latent_channels, 1, 1, 1),\n"
-            "                    (2 * latent_channels, 2 * latent_channels, 1, 1),\n"
-            "                    (2 * latent_channels, 2 * latent_channels),\n"
-            "                )",
+            "        elif conv_in_ndim == 5:\n"
+            "            qc_shapes = (\n"
+            "                (2 * latent_channels, 2 * latent_channels, 1, 1, 1),\n"
+            "                (2 * latent_channels, 2 * latent_channels),\n"
+            "            )\n"
+            "        elif conv_in_ndim == 4:\n"
+            "            qc_shapes = (\n"
+            "                (2 * latent_channels, 2 * latent_channels, 1, 1),\n"
+            "                (2 * latent_channels, 2 * latent_channels),\n"
+            "            )",
+            "        elif conv_in_ndim in (4, 5):\n"
+            "            qc_shapes = (\n"
+            "                (2 * latent_channels, 2 * latent_channels, 1, 1, 1),\n"
+            "                (2 * latent_channels, 2 * latent_channels, 1, 1),\n"
+            "                (2 * latent_channels, 2 * latent_channels),\n"
+            "            )",
             TestImageVAEVariants,
             "test_detect_vit2d_ph3_vit_metadata_defaults_and_pqc_ranks",
         )
@@ -3557,7 +3557,7 @@ class TestFp8H3VaeDetectionAndParity(unittest.TestCase):
         """T25 (O1-M1): removing self.is_fp8 from H3VAECheckpointSpec.requires_native breaks backend='python' gate end-to-end."""
         import importlib  # noqa: PLC0415
 
-        target = "return bool(self.is_sealed or self.is_4bit or self.is_fp8)"
+        target = 'return bool(self.is_sealed or self.is_4bit or self.is_fp8 or self.arch == "crisp")'
         chosen_rel = next(
             (c for c in LEGACY_TO_SUBMODULES["qf_h3_vae.py"] if target in (PLUGIN_ROOT / c).read_text(encoding="utf-8")),
             None,
@@ -3566,7 +3566,7 @@ class TestFp8H3VaeDetectionAndParity(unittest.TestCase):
         owner_path = PLUGIN_ROOT / chosen_rel
         orig_src = owner_path.read_text(encoding="utf-8")
         self.assertEqual(orig_src.count(target), 1)
-        mut_src = orig_src.replace(target, "return bool(self.is_sealed or self.is_4bit)", 1)
+        mut_src = orig_src.replace(target, 'return bool(self.is_sealed or self.is_4bit or self.arch == "crisp")', 1)
         dotted = ".".join(Path(chosen_rel).with_suffix("").parts)
         real_owner = importlib.import_module(dotted)
         with tempfile.TemporaryDirectory() as td:
@@ -3671,6 +3671,530 @@ class TestFp8H3VaeDetectionAndParity(unittest.TestCase):
         self.assertEqual(rec_calls[0], 1)
         self.assertIsNotNone(qfcs_mod.lookup_latent_provenance(out_py))
         qfcs_mod._clear_latent_provenance()
+
+
+class TestCrispVaeRoutingAndRopePrecision(unittest.TestCase):
+    """Track 11C U17 + M11 + M12: 4-variant CrispVAE routing, fail-closed rejection, decode_tiled & inv_freq."""
+
+    @staticmethod
+    def _write_header_safetensors(path: Path, entries: dict, metadata: dict | None = None):
+        """Write a valid safetensors file whose header declares arbitrary shapes without gigabyte payloads."""
+        import json  # noqa: PLC0415
+        import struct  # noqa: PLC0415
+
+        dtype_sizes = {"F32": 4, "F16": 2, "BF16": 2, "I8": 1, "U8": 1}
+        header = {}
+        if metadata is not None:
+            header["__metadata__"] = dict(metadata)
+        # Keep file compact: point huge weight tensors at a shared zero payload region and give real bytes to small tensors.
+        payload_chunks = []
+        offset = 0
+        # Pre-allocate a small zero slab of 16 KiB for any tensor whose data is not read during header-only probe,
+        # and store exact bytes for .comfy_quant / weight_scale / latents_mean / latents_std.
+        real_read_suffixes = (".comfy_quant", ".weight_scale")
+        real_read_names = ("latents_mean", "latents_std")
+        for k, spec in entries.items():
+            dt, shape = spec[0], list(spec[1])
+            raw_override = spec[2] if len(spec) > 2 else None
+            if raw_override is not None:
+                raw = raw_override
+                header[k] = {"dtype": dt, "shape": shape, "data_offsets": [offset, offset + len(raw)]}
+                payload_chunks.append(raw)
+                offset += len(raw)
+            else:
+                n = 1
+                for d in shape:
+                    n *= int(d)
+                nbytes = n * dtype_sizes[dt]
+                if k.endswith(real_read_suffixes) or k in real_read_names:
+                    if dt == "F32":
+                        raw = struct.pack("<" + "f" * n, *([1.0] * n))
+                    elif dt == "U8":
+                        raw = b"\x00" * nbytes
+                    else:
+                        raw = b"\x00" * nbytes
+                    header[k] = {"dtype": dt, "shape": shape, "data_offsets": [offset, offset + len(raw)]}
+                    payload_chunks.append(raw)
+                    offset += len(raw)
+                else:
+                    # Synthetic header-only span (zero-copy sparse file via truncate)
+                    header[k] = {"dtype": dt, "shape": shape, "data_offsets": [offset, offset + nbytes]}
+                    payload_chunks.append(nbytes)
+                    offset += nbytes
+        hbytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+        with open(path, "wb") as fh:
+            fh.write(struct.pack("<Q", len(hbytes)))
+            fh.write(hbytes)
+            base_off = 8 + len(hbytes)
+            cur = 0
+            for ch in payload_chunks:
+                if isinstance(ch, (bytes, bytearray)):
+                    fh.seek(base_off + cur)
+                    fh.write(ch)
+                    cur += len(ch)
+                else:
+                    cur += int(ch)
+            fh.truncate(base_off + cur)
+        return path
+
+    @staticmethod
+    def _build_crisp_entries(
+        *,
+        dec_prefix: str = "",
+        with_encoder: bool = False,
+        int8_convrot: bool = False,
+        pqc_shape=None,
+    ):
+        import json  # noqa: PLC0415
+
+        entries = {}
+        entries[f"{dec_prefix}x_embedder.weight"] = ("BF16", (2048, 24))
+        entries[f"{dec_prefix}x_embedder.bias"] = ("BF16", (2048,))
+        entries[f"{dec_prefix}norm_out.weight"] = ("F32", (2048,))
+        entries[f"{dec_prefix}norm_out.bias"] = ("F32", (2048,))
+        entries[f"{dec_prefix}proj_out.weight"] = ("BF16", (3072, 2048))
+        entries[f"{dec_prefix}proj_out.bias"] = ("BF16", (3072,))
+        eff_pqc_shape = pqc_shape if pqc_shape is not None else ((24, 24, 1, 1, 1) if with_encoder else (24, 24))
+        entries[f"{dec_prefix}post_quant_conv.weight"] = ("BF16", eff_pqc_shape)
+        entries[f"{dec_prefix}post_quant_conv.bias"] = ("BF16", (24,))
+
+        cq_bytes = json.dumps(
+            {"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 256}
+        ).encode("utf-8")
+        for i in range(24):
+            bp = f"{dec_prefix}blocks.{i}."
+            for v in ("norm1.weight", "norm2.weight", "scale1", "scale2"):
+                entries[bp + v] = ("F32", (2048,))
+            for rel, eo, ei in (
+                ("attn.to_qkv", 6144, 2048),
+                ("attn.to_out", 2048, 2048),
+                ("ff.w1", 16384, 2048),
+                ("ff.w2", 2048, 8192),
+            ):
+                base = bp + rel
+                entries[f"{base}.bias"] = ("BF16", (eo,))
+                if int8_convrot:
+                    entries[f"{base}.weight"] = ("I8", (eo, ei))
+                    entries[f"{base}.weight_scale"] = ("F32", (eo, 1))
+                    entries[f"{base}.comfy_quant"] = ("U8", (len(cq_bytes),), cq_bytes)
+                else:
+                    entries[f"{base}.weight"] = ("BF16", (eo, ei))
+
+        fixed_crisp_heads = {
+            "anchor.k_proj.weight": (256, 2048),
+            "anchor.query": (4, 64),
+            "anchor.proj.weight": (512, 6144),
+            "anchor.proj.bias": (512,),
+            "detail.detail_in.weight": (3072, 2048),
+            "detail.detail_in.bias": (3072,),
+            "detail.rgb_q_proj.weight": (48, 3, 1, 1),
+            "detail.rgb_q_proj.bias": (48,),
+            "detail.up_h.weight": (96, 48, 1, 1),
+            "detail.up_h.bias": (96,),
+            "detail.rgb_h_proj.weight": (24, 3, 1, 1),
+            "detail.rgb_h_proj.bias": (24,),
+            "detail.up_f.weight": (64, 24, 1, 1),
+            "detail.up_f.bias": (64,),
+            "detail.rgb_f_proj.weight": (16, 3, 1, 1),
+            "detail.rgb_f_proj.bias": (16,),
+            "detail.f_blocks.0.dw.weight": (16, 1, 3, 3),
+            "detail.f_blocks.0.dw.bias": (16,),
+            "detail.f_blocks.0.tdw.w": (3, 16, 1, 1),
+            "detail.f_blocks.0.pw1.weight": (32, 16, 1, 1),
+            "detail.f_blocks.0.pw1.bias": (32,),
+            "detail.f_blocks.0.pw2.weight": (16, 32, 1, 1),
+            "detail.f_blocks.0.pw2.bias": (16,),
+            "detail.out_conv.weight": (3, 16, 3, 3),
+            "detail.out_conv.bias": (3,),
+            "anchor.convs.0.weight": (512, 512, 3, 3),
+            "anchor.convs.0.bias": (512,),
+            "anchor.norms.0.weight": (512,),
+            "anchor.norms.0.bias": (512,),
+            "anchor.convs.1.weight": (512, 512, 3, 3),
+            "anchor.convs.1.bias": (512,),
+            "anchor.norms.1.weight": (512,),
+            "anchor.norms.1.bias": (512,),
+            "anchor.convs.2.weight": (512, 512, 3, 3),
+            "anchor.convs.2.bias": (512,),
+            "anchor.norms.2.weight": (512,),
+            "anchor.norms.2.bias": (512,),
+            "tap_gate.0.weight": (512, 2560),
+            "tap_gate.0.bias": (512,),
+            "tap_up.0.weight": (2048, 512),
+            "tap_up.0.bias": (2048,),
+            "tap_gate.1.weight": (512, 2560),
+            "tap_gate.1.bias": (512,),
+            "tap_up.1.weight": (2048, 512),
+            "tap_up.1.bias": (2048,),
+            "detail.q_blocks.0.conv.weight": (48, 48, 3, 3),
+            "detail.q_blocks.0.conv.bias": (48,),
+            "detail.q_blocks.0.tconv.mix.weight": (48, 144, 1, 1),
+            "detail.q_blocks.0.tconv.mix.bias": (48,),
+            "detail.q_blocks.0.norm.weight": (48,),
+            "detail.q_blocks.0.norm.bias": (48,),
+            "detail.q_blocks.1.conv.weight": (48, 48, 3, 3),
+            "detail.q_blocks.1.conv.bias": (48,),
+            "detail.q_blocks.1.tconv.mix.weight": (48, 144, 1, 1),
+            "detail.q_blocks.1.tconv.mix.bias": (48,),
+            "detail.q_blocks.1.norm.weight": (48,),
+            "detail.q_blocks.1.norm.bias": (48,),
+            "detail.q_blocks.2.conv.weight": (48, 48, 3, 3),
+            "detail.q_blocks.2.conv.bias": (48,),
+            "detail.q_blocks.2.tconv.mix.weight": (48, 144, 1, 1),
+            "detail.q_blocks.2.tconv.mix.bias": (48,),
+            "detail.q_blocks.2.norm.weight": (48,),
+            "detail.q_blocks.2.norm.bias": (48,),
+            "detail.q_blocks.3.conv.weight": (48, 48, 3, 3),
+            "detail.q_blocks.3.conv.bias": (48,),
+            "detail.q_blocks.3.tconv.mix.weight": (48, 144, 1, 1),
+            "detail.q_blocks.3.tconv.mix.bias": (48,),
+            "detail.q_blocks.3.norm.weight": (48,),
+            "detail.q_blocks.3.norm.bias": (48,),
+            "detail.h_blocks.0.conv.weight": (24, 24, 3, 3),
+            "detail.h_blocks.0.conv.bias": (24,),
+            "detail.h_blocks.0.tconv.mix.weight": (24, 72, 1, 1),
+            "detail.h_blocks.0.tconv.mix.bias": (24,),
+            "detail.h_blocks.0.norm.weight": (24,),
+            "detail.h_blocks.0.norm.bias": (24,),
+            "detail.h_blocks.1.conv.weight": (24, 24, 3, 3),
+            "detail.h_blocks.1.conv.bias": (24,),
+            "detail.h_blocks.1.tconv.mix.weight": (24, 72, 1, 1),
+            "detail.h_blocks.1.tconv.mix.bias": (24,),
+            "detail.h_blocks.1.norm.weight": (24,),
+            "detail.h_blocks.1.norm.bias": (24,),
+        }
+        for rk, sh in fixed_crisp_heads.items():
+            dt = "F32" if (rk.endswith(".norm.weight") or rk.endswith(".norm.bias") or ".norms." in rk or rk in ("anchor.query", "detail.f_blocks.0.tdw.w")) else "BF16"
+            entries[f"{dec_prefix}{rk}"] = (dt, sh)
+
+        meta = {
+            "tela.arch": "h3_perceiver_fast_vae",
+            "tela.num_layers": "24",
+            "tela.tap_at": "20",
+            "tela.q_dil": "1,1,2,4",
+            "tela.f_depth": "1",
+            "tela.use_anchor": "1",
+            "tela.use_detail": "1",
+        }
+        if with_encoder:
+            meta["tela.has_encoder"] = "1"
+            entries["encoder.conv_in.weight"] = ("F32", (128, 3, 3, 3, 3))
+            entries["quant_conv.weight"] = ("F32", (48, 48, 1, 1, 1))
+            entries["quant_conv.bias"] = ("F32", (48,))
+            entries["latents_mean"] = ("F32", (24,))
+            entries["latents_std"] = ("F32", (24,))
+        return entries, meta
+
+    def test_four_crisp_variants_and_decoder_prefix_route_to_minimax_h3_crisp(self):
+        from qf_internal.vae import fast_vae_core as fvc  # noqa: PLC0415
+
+        cases = [
+            ("bf16", "", False, False),
+            ("int8_convrot", "", False, True),
+            ("enc_bf16", "", True, False),
+            ("enc_int8_convrot", "", True, True),
+            ("dec_pref_bf16", "decoder.", False, False),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            for name, pfx, with_enc, is_i8 in cases:
+                entries, meta = self._build_crisp_entries(
+                    dec_prefix=pfx, with_encoder=with_enc, int8_convrot=is_i8
+                )
+                p = self._write_header_safetensors(Path(td) / f"crisp_{name}.safetensors", entries, meta)
+                spec = hv.detect_h3_vae_checkpoint(p, validate_scales=True)
+                self.assertEqual(spec.arch, "crisp", name)
+                self.assertTrue(spec.requires_native, name)
+                self.assertEqual(spec.has_encoder, with_enc, name)
+                self.assertEqual(spec.quant, "int8_convrot" if is_i8 else "dense", name)
+                fspec = fvc.detect_fast_vae_checkpoint(p)
+                self.assertEqual(fspec.vae_arch, "minimax_h3_crisp", name)
+                self.assertEqual(fspec.has_encoder, with_enc, name)
+
+                # Native routing passes minimax_h3_crisp and never requires commercial auth
+                auth_reads = [0]
+                fake_lib = types.SimpleNamespace(qf_version=lambda: b"0.0.31")
+                with (
+                    mock.patch.object(hv.qfe, "has_ready_so", return_value=True),
+                    mock.patch.object(hv.qfe, "load_lib", return_value=fake_lib),
+                    mock.patch.object(hv.qfe, "has_native_vae_api", return_value=True),
+                    mock.patch.object(hv.qfe, "is_real_or_versioned_engine_lib", return_value=False),
+                    mock.patch.object(
+                        hv.qfe,
+                        "_read_auth_config_defaults",
+                        side_effect=lambda: (auth_reads.__setitem__(0, auth_reads[0] + 1) or ("k", "u", "c")),
+                    ),
+                ):
+                    m = hv._try_load_native_vae_model(
+                        spec, torch.device("cuda", 0), torch.bfloat16,
+                        dtype="bf16", attention_mode="auto", lazy=True,
+                    )
+                self.assertIsNotNone(m)
+                self.assertEqual(m._qf._create_cfg.get("vae_arch"), "minimax_h3_crisp")
+                self.assertEqual(auth_reads[0], 0)
+                self.assertTrue(m.noncausal)
+                # backend='python' & CPU strictly refused (zero fallback to Sol Python decoder)
+                with self.assertRaises(RuntimeError):
+                    hv.load_h3_vae_model(p, device="cpu", dtype="fp32", backend="python")
+                with self.assertRaises(RuntimeError):
+                    hv._build_python_vae_model(spec, torch.bfloat16, "auto")
+
+    def test_crisp_fail_closed_rejection_matrix(self):
+        with tempfile.TemporaryDirectory() as td:
+            bad_cases = []
+            # 1) Missing required head tensor
+            e, m = self._build_crisp_entries()
+            del e["anchor.query"]
+            bad_cases.append(("missing_anchor_query", e, m))
+            # 2) Extra unknown Crisp key
+            e, m = self._build_crisp_entries()
+            e["detail.unknown.weight"] = ("BF16", (16, 16))
+            bad_cases.append(("extra_crisp_key", e, m))
+            # 3) Quantized Crisp head tensor (.comfy_quant / .weight_scale / .qweight / .weight_scale_2 / .input_scale)
+            e, m = self._build_crisp_entries()
+            e["anchor.proj.comfy_quant"] = ("U8", (2,), b"{}")
+            bad_cases.append(("quant_on_head_cq", e, m))
+            e, m = self._build_crisp_entries()
+            e["detail.detail_in.weight_scale"] = ("F32", (3072, 1))
+            bad_cases.append(("quant_on_head_scale", e, m))
+            e, m = self._build_crisp_entries()
+            e["anchor.proj.qweight"] = ("I8", (2048, 512))
+            bad_cases.append(("quant_on_head_qweight", e, m))
+            e, m = self._build_crisp_entries()
+            e["detail.up_h.weight_scale_2"] = ("F32", (1,))
+            bad_cases.append(("quant_on_head_scale2", e, m))
+            e, m = self._build_crisp_entries()
+            e["tap_gate.0.input_scale"] = ("F32", (1,))
+            bad_cases.append(("quant_on_head_input_scale", e, m))
+            # 3b) Non-float Crisp head tensor dtype (keep exact legal shape [512, 6144] so dtype guard is isolated!)
+            e, m = self._build_crisp_entries()
+            e["anchor.proj.weight"] = ("I8", (512, 6144))
+            bad_cases.append(("head_non_float_dtype", e, m))
+            # 4) 4D post_quant_conv.weight [24,24,1,1] & 4D quant_conv.weight [48,48,1,1] strictly rejected!
+            e, m = self._build_crisp_entries(pqc_shape=(24, 24, 1, 1))
+            bad_cases.append(("pqc_4d", e, m))
+            e, m = self._build_crisp_entries(with_encoder=True)
+            e["quant_conv.weight"] = ("F32", (48, 48, 1, 1))
+            bad_cases.append(("qc_4d", e, m))
+            # 5) Missing post_quant_conv.weight strictly rejected!
+            e, m = self._build_crisp_entries()
+            del e["post_quant_conv.weight"]
+            bad_cases.append(("pqc_missing", e, m))
+            # 5b) Missing tela.arch while other tela.* metadata present
+            e, m = self._build_crisp_entries()
+            del m["tela.arch"]
+            bad_cases.append(("missing_tela_arch", e, m))
+            # 5c) True Mixed Sealed + Crisp headers (no plaintext blocks.*, satisfies _is_sealed_h3_video_vae_header == True):
+            # MUST NOT be preempted as arch='sealed_h3'; MUST fail closed with ValueError!
+            sealed_base_entries = {
+                "encoder.conv_in.weight": ("F32", (128, 3, 3, 3, 3)),
+                "encoder.down.0.block.0.conv1.weight": ("F32", (128, 128, 3, 3, 3)),
+                "encoder.conv_out.weight": ("F32", (48, 1024, 3, 3, 3)),
+            }
+            sealed_base_meta = {
+                "quantfunc_metadata_kv": "sealed_v2_stub_blob",
+                "quantfunc_model_id": "minimax_h3_vae_test",
+            }
+            # (i) Sealed header + tela.* Crisp metadata signature
+            e_mix_meta = dict(sealed_base_entries)
+            m_mix_meta = {**sealed_base_meta, "tela.arch": "h3_perceiver_fast_vae"}
+            hdr_mix_meta = {k: {"dtype": v[0], "shape": list(v[1])} for k, v in e_mix_meta.items()}
+            self.assertTrue(hv._h3a._is_sealed_h3_video_vae_header(m_mix_meta, hdr_mix_meta))
+            self.assertTrue(hv._h3a._has_crisp_vae_signature(m_mix_meta, hdr_mix_meta))
+            bad_cases.append(("mixed_sealed_and_crisp_meta", e_mix_meta, m_mix_meta))
+            # (ii) Sealed header + anchor.* Crisp tensor signature (no tela.* metadata)
+            e_mix_ten = {**sealed_base_entries, "anchor.query": ("F32", (4, 64))}
+            m_mix_ten = dict(sealed_base_meta)
+            hdr_mix_ten = {k: {"dtype": v[0], "shape": list(v[1])} for k, v in e_mix_ten.items()}
+            self.assertTrue(hv._h3a._is_sealed_h3_video_vae_header(m_mix_ten, hdr_mix_ten))
+            self.assertTrue(hv._h3a._has_crisp_vae_signature(m_mix_ten, hdr_mix_ten))
+            bad_cases.append(("mixed_sealed_and_crisp_tensor", e_mix_ten, m_mix_ten))
+            # (iii) Sealed header + single Crisp-specific structural key (tela.tap_at) without tela.arch/tela.model
+            e_mix_struct = dict(sealed_base_entries)
+            m_mix_struct = {**sealed_base_meta, "tela.tap_at": "20"}
+            hdr_mix_struct = {k: {"dtype": v[0], "shape": list(v[1])} for k, v in e_mix_struct.items()}
+            self.assertTrue(hv._h3a._is_sealed_h3_video_vae_header(m_mix_struct, hdr_mix_struct))
+            self.assertTrue(hv._h3a._has_crisp_vae_signature(m_mix_struct, hdr_mix_struct))
+            bad_cases.append(("mixed_sealed_and_crisp_struct_tap_at", e_mix_struct, m_mix_struct))
+            # 6) Metadata mismatches
+            for tag, key, val in (
+                ("bad_arch", "tela.arch", "other_vae"),
+                ("bad_tap_at_val", "tela.tap_at", "19"),
+                ("bad_tap_at_non_int", "tela.tap_at", "abc"),
+                ("bad_q_dil", "tela.q_dil", "1,2,4"),
+                ("bad_f_depth", "tela.f_depth", "2"),
+                ("bad_use_anchor", "tela.use_anchor", "0"),
+                ("bad_use_detail", "tela.use_detail", "0"),
+                ("bad_num_layers", "tela.num_layers", "25"),
+                ("has_encoder_1_missing_enc", "tela.has_encoder", "1"),
+                ("has_encoder_invalid", "tela.has_encoder", "2"),
+            ):
+                e, m = self._build_crisp_entries()
+                m[key] = val
+                bad_cases.append((tag, e, m))
+
+            for tag, entries, meta in bad_cases:
+                p = self._write_header_safetensors(Path(td) / f"bad_{tag}.safetensors", entries, meta)
+                with self.assertRaises(ValueError, msg=f"Crisp fail-closed must reject {tag}"):
+                    hv.detect_h3_vae_checkpoint(p, validate_scales=True)
+
+            # 7) Benign non-architecture tela.* metadata on non-Crisp unknown/Wan VAE must NOT trigger Crisp guard
+            from qf_internal.vae import fast_vae_core as fvc  # noqa: PLC0415
+
+            benign_entries = {
+                "decoder.conv1.weight": ("BF16", (16, 16, 3, 3, 3)),
+                "decoder.head.2.weight": ("BF16", (3, 16, 3, 3, 3)),
+            }
+            benign_hdr = {k: {"dtype": v[0], "shape": list(v[1])} for k, v in benign_entries.items()}
+            for benign_tag, benign_meta in (
+                ("comment", {"tela.comment": "exported by community tool", "tela.author": "tester"}),
+                ("wan_arch", {"tela.arch": "wan"}),
+                ("wan_model", {"tela.model": "wan_2_2"}),
+                ("wan_patch32_substring_h3", {"tela.model": "wan_patch32"}),
+                ("wan_with_layers", {"tela.arch": "wan", "tela.num_layers": "12"}),
+                ("bare_num_layers_no_id", {"tela.num_layers": "12"}),
+                ("bare_has_encoder_no_id", {"tela.has_encoder": "0"}),
+            ):
+                self.assertFalse(hv._h3a._has_crisp_vae_signature(benign_meta, benign_hdr), benign_tag)
+                p_benign = self._write_header_safetensors(
+                    Path(td) / f"benign_tela_{benign_tag}.safetensors", benign_entries, benign_meta
+                )
+                fspec_benign = fvc.detect_fast_vae_checkpoint(p_benign, raise_on_unsupported=False)
+                self.assertEqual(fspec_benign.family, "unsupported", benign_tag)
+
+            # Native Wan checkpoint with benign/generic tela.* metadata MUST STILL route to wan_causal_3d (never hijacked!)
+            wan_entries = {
+                "decoder.middle.0.residual.0.gamma": ("BF16", (16,)),
+                "decoder.conv1.weight": ("BF16", (16, 16, 3, 3, 3)),
+                "decoder.head.2.weight": ("BF16", (3, 16, 3, 3, 3)),
+            }
+            for w_tag, w_meta in (
+                ("wan_num_layers", {"tela.num_layers": "12"}),
+                ("wan_has_encoder", {"tela.has_encoder": "0"}),
+                ("wan_patch32", {"tela.model": "wan_patch32"}),
+            ):
+                p_wan = self._write_header_safetensors(Path(td) / f"wan_ok_{w_tag}.safetensors", wan_entries, w_meta)
+                fspec_wan = fvc.detect_fast_vae_checkpoint(p_wan, raise_on_unsupported=False)
+                self.assertEqual(fspec_wan.family, "wan_causal_3d", w_tag)
+
+            # 8) Positive single-key `tela.model` Crisp signature test (deleting 'tela.model' from whitelist turns RED!)
+            self.assertTrue(
+                hv._h3a._has_crisp_vae_signature({"tela.model": "h3_perceiver_fast_vae"}, benign_hdr)
+            )
+            p_model_only = self._write_header_safetensors(
+                Path(td) / "crisp_model_key_only.safetensors", benign_entries, {"tela.model": "h3_perceiver_fast_vae"}
+            )
+            with self.assertRaises(ValueError):
+                hv.detect_h3_vae_checkpoint(p_model_only, validate_scales=True)
+
+    def test_crisp_decode_tiled_does_not_apply_36l_rope_cap(self):
+        # Verify arch='crisp' passes tile_x=24/tile_y=24 uncapped to _decode_native, whereas the standard video arch caps to 16.
+        for arch, sealed_hint, expected_tile in (
+            ("crisp", None, 24),
+            ("sealed_h3", "minimax_h3_crisp", 24),
+            ("vit3d", None, 16),
+        ):
+            m = hv._QuantFuncNativeVaeModel.__new__(hv._QuantFuncNativeVaeModel)
+            torch.nn.Module.__init__(m)
+            m.arch = arch
+            m.sealed_arch_hint = sealed_hint
+            m.latent_channels = 24
+            m.out_channels = 3
+            m.vae_ratio = 16
+            m.vae_ratio_t = 4
+            m.tile_size = 256
+            m.time_block = 5
+            m.noncausal = (arch in ("sol", "crisp"))
+            m._target_device = torch.device("cuda", 0)
+            m._target_dtype = torch.bfloat16
+            m._qf = object()
+            m._qf_is_native_vae = True
+            m._ensure_native_handle_or_fallback = lambda *_a, **_kw: True
+            m._reclaim_vram_for_op = lambda *_a, **_kw: None
+            seen = {}
+
+            def _fake_decode_native(z_in, *, tile_h=0, tile_w=0, overlap=0, tile_t=0, **_kw):
+                seen.update({"tile_h": tile_h, "tile_w": tile_w, "overlap": overlap, "tile_t": tile_t})
+                return torch.zeros((1, 3, 1, 64, 64))
+
+            m._decode_native = _fake_decode_native
+            m._get_python_fallback = lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("no fallback"))
+            z = torch.zeros((1, 24, 1, 32, 32))
+            m.decode_tiled(z, tile_x=24, tile_y=24, overlap=2)
+            self.assertEqual(seen["tile_h"], expected_tile, arch)
+            self.assertEqual(seen["tile_w"], expected_tile, arch)
+
+    def test_36l_decoder_inv_freq_immune_to_parent_bf16_cast_and_layered_rope(self):
+        # U17 + M12: real _QuantFunc36LDecoder.__init__ under parent wrapper.to(torch.bfloat16) must leave
+        # inv_freq at exact FP64, fp32_mid within < 1e-6 of fp64_ref, and target_dtype bit-exact.
+        dummy_spec = types.SimpleNamespace(
+            arch="vit3d",
+            dim=64,
+            ffn_dim=128,
+            heads=1,
+            dim_head=64,
+            vae_ratio=16,
+            vae_ratio_t=4,
+            out_channels=3,
+            register_count=0,
+            rope_theta=100.0,
+            rope_dim_ratio=0.75,
+            eps=1e-5,
+        )
+        dummy_core = (
+            torch.nn.Linear(24, 64),
+            None,
+            torch.nn.ModuleList(),
+            torch.nn.LayerNorm(64),
+            torch.nn.Linear(64, 3072),
+            False,
+        )
+        with mock.patch.object(hv._h3v, "_build_and_load_decoder_core", return_value=dummy_core):
+            dec = hv._h3v._QuantFunc36LDecoder(dummy_spec, torch.float32, "auto", {})
+
+        class _ParentWrapper(torch.nn.Module):
+            def __init__(self, child):
+                super().__init__()
+                self.decoder = child
+
+        wrapper = _ParentWrapper(dec)
+        wrapper.to(torch.bfloat16)
+
+        freq_dim = dec.rot_dim // 6
+        expected_inv_fp64 = 1.0 / (100.0 ** (torch.arange(freq_dim, dtype=torch.float64) / float(freq_dim)))
+        self.assertEqual(dec.inv_freq.dtype, torch.float64)
+        self.assertNotIn("inv_freq", dec._buffers)
+        self.assertLess(float((dec.inv_freq - expected_inv_fp64).abs().max()), 1e-7)
+
+        # Independent FP64 RoPE reference
+        t, h, w, num_suffix = 2, 4, 4, 1
+        coords_64 = [
+            (torch.arange(0.5, dim_sz, dtype=torch.float64) / float(dim_sz)) * 2.0 - 1.0
+            for dim_sz in (t, h, w)
+        ]
+        img_ids_64 = torch.stack(torch.meshgrid(*coords_64, indexing="ij"), dim=-1).reshape(1, -1, 3)
+        all_ids_64 = torch.cat([img_ids_64, torch.zeros((1, num_suffix, 3), dtype=torch.float64)], dim=1)
+        ang_64 = (2.0 * math.pi) * all_ids_64[:, :, :, None] * expected_inv_fp64[None, None, None, :]
+        ang_64 = ang_64.flatten(2, 3)
+        c64, s64 = torch.cos(ang_64), torch.sin(ang_64)
+        fp64_ref = torch.stack([c64, -s64, s64, c64], dim=-1).reshape(1, all_ids_64.shape[1], 1, ang_64.shape[-1], 2, 2)
+
+        fp32_mid = dec._build_rope(t, h, w, num_suffix, torch.device("cpu"), torch.float32)
+        self.assertLess(float((fp32_mid.to(torch.float64) - fp64_ref).abs().max()), 1e-6)
+        for tgt_dt in (torch.bfloat16, torch.float16):
+            got = dec._build_rope(t, h, w, num_suffix, torch.device("cpu"), tgt_dt)
+            self.assertTrue(torch.equal(got, fp32_mid.to(tgt_dt)), f"bit-exact mismatch vs fp32_mid for {tgt_dt}")
+            self.assertLess(
+                float((got.to(torch.float64) - fp64_ref.to(tgt_dt).to(torch.float64)).abs().max()),
+                1e-5,
+                f"exceeded FP64-target tolerance for {tgt_dt}",
+            )
+
+        # M12 mutation contrast: registered buffer inv_freq gets silently truncated to BF16 (> 1e-4 error!)
+        mut_dec = torch.nn.Module()
+        mut_dec.register_buffer("inv_freq", expected_inv_fp64.to(torch.float32), persistent=False)
+        _ParentWrapper(mut_dec).to(torch.bfloat16)
+        self.assertEqual(mut_dec.inv_freq.dtype, torch.bfloat16)
+        self.assertGreater(float((mut_dec.inv_freq.to(torch.float64) - expected_inv_fp64).abs().max()), 1e-4)
 
 
 def tearDownModule():

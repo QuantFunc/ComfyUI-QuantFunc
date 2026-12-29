@@ -1,4 +1,5 @@
 """L2 model_patchers submodule `lazy_engine`."""
+import contextlib
 import inspect
 import json
 import math
@@ -40,12 +41,93 @@ _qf_cache_reg.CACHE_REGISTRY.register_lazy_wrapper_provider(
     kind="xfm",
 )
 
+def _session_key_epoch():
+    fn = getattr(qfe, "session_key_epoch", None)
+    if callable(fn):
+        try:
+            return int(fn())
+        except Exception:  # noqa: BLE001
+            return 0
+    return 0
+
+
+_BG_PRELOAD_COORD_LOCK = threading.Lock()
+_BG_PRELOAD_ACTIVE_UNLOADS = 0
+_BG_PRELOAD_UNLOAD_EPOCH = 0
+_INFLIGHT_PRELOAD_BY_CKEY = {}
+_INFLIGHT_PRELOAD_RESERVED_BYTES = {}
+
+
+def _get_inflight_preload_reserved_bytes(device_id):
+    """Return total in-flight background DiT preload bytes currently reserved on `device_id`."""
+    with _BG_PRELOAD_COORD_LOCK:
+        return max(0, int(_INFLIGHT_PRELOAD_RESERVED_BYTES.get(int(device_id), 0) or 0))
+
+
+@contextlib.contextmanager
+def bg_preload_unload_barrier():
+    """Process-wide cross-thread barrier preventing bg DiT preloads during unload/free."""
+    global _BG_PRELOAD_ACTIVE_UNLOADS, _BG_PRELOAD_UNLOAD_EPOCH
+    with _BG_PRELOAD_COORD_LOCK:
+        _BG_PRELOAD_ACTIVE_UNLOADS += 1
+        _BG_PRELOAD_UNLOAD_EPOCH += 1
+    try:
+        yield
+    finally:
+        with _BG_PRELOAD_COORD_LOCK:
+            _BG_PRELOAD_ACTIVE_UNLOADS = max(0, _BG_PRELOAD_ACTIVE_UNLOADS - 1)
+
+
+def cancel_all_bg_preloads(*, wait=True, timeout_s=None, include_torch_warmup=True):
+    """Cancel all active background DiT preloads across live QFLazyEngine proxies."""
+    with _LIVE_LAZY_ENGINES_LOCK:
+        engines = list(_LIVE_LAZY_ENGINES)
+    all_stopped = True
+    for eng in engines:
+        fn = getattr(eng, "cancel_bg_preload", None)
+        if callable(fn):
+            if not fn(wait=wait, timeout_s=timeout_s):
+                all_stopped = False
+    if include_torch_warmup:
+        cancel_wu = getattr(qfe, "cancel_torch_cuda_warmup", None)
+        if callable(cancel_wu):
+            wu_kw = {"wait": wait, "clear_done": False}
+            if timeout_s is not None:
+                wu_kw["timeout_s"] = timeout_s
+            if not cancel_wu(**wu_kw):
+                all_stopped = False
+    return all_stopped
+
+
+def _settle_bg_flight_locked(flight):
+    """Idempotently release flight tracking & VRAM reservation (caller holds _BG_PRELOAD_COORD_LOCK)."""
+    if flight.get("settled"):
+        return
+    flight["settled"] = True
+    fkey = flight.get("fkey")
+    if fkey is not None and _INFLIGHT_PRELOAD_BY_CKEY.get(fkey) is flight:
+        _INFLIGHT_PRELOAD_BY_CKEY.pop(fkey, None)
+    dev_id = flight.get("dev_id")
+    res_b = int(flight.get("reserved_bytes") or 0)
+    if dev_id is not None and res_b > 0:
+        cur = int(_INFLIGHT_PRELOAD_RESERVED_BYTES.get(dev_id, 0) or 0)
+        rem = max(0, cur - res_b)
+        if rem > 0:
+            _INFLIGHT_PRELOAD_RESERVED_BYTES[dev_id] = rem
+        else:
+            _INFLIGHT_PRELOAD_RESERVED_BYTES.pop(dev_id, None)
+
+
+def _bg_preload_env_disabled():
+    return bool(qfe.bg_preload_env_disabled(component="dit"))
+
+
 class QFLazyEngine:
     """Deferred QFEngineHandle proxy: materializes on first real use and applies API key + LoRAs in place."""
 
     def __init__(self, factory, api_key=None, read_auth=None, peek_cached=None, estimate_cold=None,
                  vram_budget_bytes=0, recipe_key=None, retire=None, bind_cached=None,
-                 weight_bit_mode="auto"):
+                 weight_bit_mode="auto", device_id=0, is_multi_gpu=False, weights_path=None):
         self._factory = factory
         self._peek_cached = peek_cached
         self._estimate_cold = estimate_cold
@@ -58,6 +140,14 @@ class QFLazyEngine:
         self._lora = []
         self._api_key = api_key
         self._read_auth = read_auth
+        self._device_id = int(device_id or 0)
+        self._is_multi_gpu = bool(is_multi_gpu)
+        self._weights_path = weights_path
+        import threading as _th  # noqa: PLC0415
+        self._ensure_lock = _th.Lock()
+        self._preload_lock = _th.Lock()
+        self._preload_flight = None
+        self._local_cancel_epoch = 0
         _norm_wbm = getattr(qfe, "normalize_weight_bit_mode", None)
         self.weight_bit_mode = (
             _norm_wbm(weight_bit_mode) if callable(_norm_wbm) else str(weight_bit_mode or "auto").strip().lower()
@@ -67,10 +157,422 @@ class QFLazyEngine:
         self.vram_budget_bytes = int(vram_budget_bytes or 0)
         self.step_count = 0
         self.sampler_step_count = 0
-        with _LIVE_LAZY_ENGINES_LOCK:
-            _LIVE_LAZY_ENGINES.add(self)
+        if "_LIVE_LAZY_ENGINES_LOCK" in globals():
+            with _LIVE_LAZY_ENGINES_LOCK:
+                _LIVE_LAZY_ENGINES.add(self)
 
-    def _adopt_real(self, real, ckey):
+    @property
+    def device_id(self):
+        return self._device_id if self._real is None else int(getattr(self._real, "device_id", self._device_id))
+
+    @device_id.setter
+    def device_id(self, value):
+        self._device_id = int(value or 0)
+        if self._real is not None:
+            self._real.device_id = self._device_id
+
+    def peek_lib(self):
+        """Return loaded engine library without triggering weight materialization."""
+        if self._real is not None and getattr(self._real, "xfm", None) is not None:
+            return self._real.lib
+        return getattr(qfe, "_LIB", None)
+
+    def _preload_flight_key(self):
+        if self._recipe_key is None:
+            return None
+        return (self._recipe_key, self._device_id)
+
+    def _can_start_bg_preload(self, *, enc_reserve_bytes=0):
+        if sys is None or sys.is_finalizing() or _bg_preload_env_disabled():
+            return False, 0
+        if self._is_multi_gpu or self._destroyed or self._real is not None:
+            return False, 0
+        if qfe is None or not callable(getattr(qfe, "can_admit_bg_dit_preload", None)):
+            return False, 0
+        fast_est_fn = getattr(qfe, "fast_estimate_cold_bytes_from_weights_path", None)
+        if not callable(fast_est_fn):
+            return False, 0
+        raw_fast = fast_est_fn(self._weights_path)
+        if raw_fast is None or isinstance(raw_fast, bool):
+            return False, 0
+        fast_est = int(raw_fast)
+        if fast_est <= 0:
+            return False, 0
+        with _BG_PRELOAD_COORD_LOCK:
+            if _BG_PRELOAD_ACTIVE_UNLOADS > 0:
+                return False, 0
+            reserved = int(_INFLIGHT_PRELOAD_RESERVED_BYTES.get(self._device_id, 0) or 0)
+        ok = bool(
+            qfe.can_admit_bg_dit_preload(
+                self._device_id,
+                vram_budget_bytes=self.vram_budget_bytes,
+                cold_bytes=fast_est,
+                reserved_bytes=reserved,
+                enc_reserve_bytes=enc_reserve_bytes,
+                torch_mod=torch,
+            )
+        )
+        return ok, fast_est
+
+    def _schedule_universal_torch_warmup(self):
+        """Schedule one-shot universal background PyTorch cuDNN warmup (no vision_cap gate) when safe."""
+        pending_res = 0
+        if "_BG_PRELOAD_COORD_LOCK" in globals():
+            with _BG_PRELOAD_COORD_LOCK:
+                if _BG_PRELOAD_ACTIVE_UNLOADS > 0:
+                    return False
+                pending_res = int(_INFLIGHT_PRELOAD_RESERVED_BYTES.get(self._device_id, 0) or 0)
+        in_unload_fn = getattr(qfe, "in_unload_all_models", None)
+        if callable(in_unload_fn) and in_unload_fn():
+            return False
+        sched_fn = getattr(qfe, "schedule_async_torch_cuda_warmup", None)
+        if not callable(sched_fn):
+            return False
+        try:
+            b2mb = getattr(qfe, "bytes_to_mb", None)
+            budget_mb = int(b2mb(self.vram_budget_bytes)) if callable(b2mb) else 0
+            return bool(
+                sched_fn(
+                    self._device_id,
+                    torch,
+                    vram_budget_mb=budget_mb,
+                    pending_inflight_reserve_bytes=pending_res,
+                )
+            )
+        except Exception:  # noqa: BLE001
+            return False
+
+    def start_bg_preload(self, *, enc_reserve_bytes=0):
+        """Start asynchronous DiT weight preloading on large-VRAM GPUs when safe."""
+        if self._real is not None:
+            return False
+        with _BG_PRELOAD_COORD_LOCK:
+            if _BG_PRELOAD_ACTIVE_UNLOADS > 0:
+                return False
+            start_unload_epoch = _BG_PRELOAD_UNLOAD_EPOCH
+            local_ep = int(getattr(self, "_local_cancel_epoch", 0))
+        if callable(self._peek_cached):
+            try:
+                if self._peek_cached() is not None:
+                    return False
+            except Exception:  # noqa: BLE001
+                pass
+        ok, fast_est = self._can_start_bg_preload(enc_reserve_bytes=enc_reserve_bytes)
+        if not ok:
+            return False
+        fkey = self._preload_flight_key()
+        cancel_ev = threading.Event()
+        done_ev = threading.Event()
+        start_done = threading.Event()
+        key_hash_fn = getattr(qfe, "api_key_isolation_hash", None)
+        api_key_hash = key_hash_fn(self._api_key) if callable(key_hash_fn) else ""
+        flight = {
+            "fkey": fkey,
+            "dev_id": self._device_id,
+            "reserved_bytes": max(0, int(fast_est)),
+            "api_key_hash": api_key_hash,
+            "cancel_ev": cancel_ev,
+            "done_ev": done_ev,
+            "start_done": start_done,
+            "started": False,
+            "thread": None,
+            "result": None,
+            "adopted": False,
+            "owner": weakref.ref(self),
+            "error": None,
+            "error_epoch": None,
+            "settled": False,
+            "unload_epoch": start_unload_epoch,
+        }
+
+        def _is_aborted_locked():
+            return bool(
+                cancel_ev.is_set()
+                or _BG_PRELOAD_ACTIVE_UNLOADS > 0
+                or _BG_PRELOAD_UNLOAD_EPOCH != flight["unload_epoch"]
+                or int(getattr(self, "_local_cancel_epoch", 0)) != local_ep
+                or sys is None
+                or sys.is_finalizing()
+            )
+
+        def _worker():
+            real_out = None
+            ckey_out = None
+            err_out = None
+            epoch_before = _session_key_epoch()
+            try:
+                with _BG_PRELOAD_COORD_LOCK:
+                    if _is_aborted_locked():
+                        return
+                non_inf_fn = getattr(qfe, "_non_inference_ctx_l1", None)
+                ctx_mgr = non_inf_fn(torch) if callable(non_inf_fn) else contextlib.nullcontext()
+                with ctx_mgr:
+                    if callable(self._estimate_cold):
+                        try:
+                            cn = self._estimate_cold()
+                            exact_cold = getattr(cn, "bytes", None)
+                        except Exception:  # noqa: BLE001
+                            exact_cold = None
+                        reconcile_fn = getattr(qfe, "reconcile_bg_preload_reservation_locked", None)
+                        if callable(reconcile_fn):
+                            with _BG_PRELOAD_COORD_LOCK:
+                                if _is_aborted_locked():
+                                    return
+                                if not reconcile_fn(
+                                    _INFLIGHT_PRELOAD_RESERVED_BYTES,
+                                    flight,
+                                    exact_cold_bytes=exact_cold,
+                                    dev_id=self._device_id,
+                                    vram_budget_bytes=self.vram_budget_bytes,
+                                    enc_reserve_bytes=enc_reserve_bytes,
+                                    torch_mod=torch,
+                                ):
+                                    return
+                    with _cp._engine_cache_acquisition(
+                        self,
+                        abort_check=_is_aborted_locked,
+                        publish_guard=lambda: _BG_PRELOAD_COORD_LOCK,
+                    ):
+                        with _BG_PRELOAD_COORD_LOCK:
+                            if _is_aborted_locked():
+                                return
+                        real_out, ckey_out = self._factory()
+            except _cp._BgPreloadCancelled:
+                real_out = None
+                ckey_out = None
+                err_out = None
+            except BaseException as exc:  # noqa: BLE001
+                err_out = exc
+            finally:
+                discard_real = False
+                with _BG_PRELOAD_COORD_LOCK:
+                    aborted = _is_aborted_locked()
+                    already_adopted = bool(
+                        flight.get("adopted")
+                        or (
+                            real_out is not None
+                            and self._real is not None
+                            and real_out is self._real
+                            and getattr(self._real, "xfm", None) is not None
+                        )
+                    )
+                    if already_adopted:
+                        flight["adopted"] = True
+                        flight["result"] = None
+                    elif aborted and real_out is not None:
+                        discard_real = True
+                        flight["result"] = None
+                    elif not aborted:
+                        flight["result"] = (real_out, ckey_out, epoch_before) if real_out is not None else None
+                        flight["error"] = err_out
+                        flight["error_epoch"] = epoch_before if err_out is not None else None
+                    if not discard_real:
+                        _settle_bg_flight_locked(flight)
+                        done_ev.set()
+                if discard_real:
+                    try:
+                        if real_out is not None:
+                            self._retire_bg_result(ckey_out, real_out, requester=self)
+                    finally:
+                        with _BG_PRELOAD_COORD_LOCK:
+                            _settle_bg_flight_locked(flight)
+                            done_ev.set()
+
+        th = threading.Thread(target=_worker, name="qf-bg-dit-preload", daemon=True)
+        # Assign thread BEFORE publishing flight so concurrent cancel_bg_preload(wait=True)
+        # never observes thread is None while startup is in progress.
+        flight["thread"] = th
+        joined_existing = False
+        with _BG_PRELOAD_COORD_LOCK:
+            if (
+                _BG_PRELOAD_ACTIVE_UNLOADS > 0
+                or _BG_PRELOAD_UNLOAD_EPOCH != start_unload_epoch
+                or int(getattr(self, "_local_cancel_epoch", 0)) != local_ep
+            ):
+                return False
+            if fkey is not None:
+                existing = _INFLIGHT_PRELOAD_BY_CKEY.get(fkey)
+                if existing is not None and not existing["done_ev"].is_set() and not existing["cancel_ev"].is_set():
+                    with self._preload_lock:
+                        self._preload_flight = existing
+                    joined_existing = True
+            if not joined_existing:
+                cur_res = int(_INFLIGHT_PRELOAD_RESERVED_BYTES.get(self._device_id, 0) or 0)
+                if not qfe.can_admit_bg_dit_preload(
+                    self._device_id,
+                    vram_budget_bytes=self.vram_budget_bytes,
+                    cold_bytes=fast_est,
+                    reserved_bytes=cur_res,
+                    enc_reserve_bytes=enc_reserve_bytes,
+                    torch_mod=torch,
+                ):
+                    return False
+                flight["unload_epoch"] = start_unload_epoch
+                if fkey is not None:
+                    _INFLIGHT_PRELOAD_BY_CKEY[fkey] = flight
+                if flight["reserved_bytes"] > 0:
+                    _INFLIGHT_PRELOAD_RESERVED_BYTES[self._device_id] = cur_res + flight["reserved_bytes"]
+                with self._preload_lock:
+                    self._preload_flight = flight
+
+        if joined_existing:
+            self._schedule_universal_torch_warmup()
+            return True
+
+        try:
+            with _BG_PRELOAD_COORD_LOCK:
+                pre_start_aborted = (
+                    cancel_ev.is_set()
+                    or _BG_PRELOAD_ACTIVE_UNLOADS > 0
+                    or _BG_PRELOAD_UNLOAD_EPOCH != start_unload_epoch
+                    or int(getattr(self, "_local_cancel_epoch", 0)) != local_ep
+                )
+                if pre_start_aborted:
+                    cancel_ev.set()
+                    _settle_bg_flight_locked(flight)
+                    done_ev.set()
+            if pre_start_aborted:
+                with self._preload_lock:
+                    if self._preload_flight is flight:
+                        self._preload_flight = None
+                return False
+            th.start()
+            flight["started"] = True
+        except BaseException:
+            with _BG_PRELOAD_COORD_LOCK:
+                cancel_ev.set()
+                _settle_bg_flight_locked(flight)
+                done_ev.set()
+            with self._preload_lock:
+                if self._preload_flight is flight:
+                    self._preload_flight = None
+            return False
+        finally:
+            start_done.set()
+        self._schedule_universal_torch_warmup()
+        return True
+
+    def _detach_cached_visibility(self, ckey_out, real_out, *, requester=None):
+        """Revoke cache visibility for `ckey_out`/`real_out` without destroying the native handle.
+
+        Returns ``("detached", True)`` if revoked (caller must destroy `real_out` outside locks),
+        ``("detached", False)`` if already gone or held by a foreign consumer (caller must NOT
+        destroy `real_out`), or ``("unsupported", False)`` if the retire callback lacks `destroy=`.
+        """
+        if real_out is None or ckey_out is None:
+            return ("unsupported", False)
+        req = requester if requester is not None else self
+        retire_fn = getattr(req, "_retire", None) or getattr(self, "_retire", None)
+        if not callable(retire_fn):
+            return ("unsupported", False)
+        try:
+            ok = bool(retire_fn(ckey_out, real_out, req, destroy=False))
+            return ("detached", ok)
+        except TypeError:
+            return ("unsupported", False)
+        except Exception:  # noqa: BLE001
+            return ("detached", False)
+
+    def _retire_bg_result(self, ckey_out, real_out, *, requester=None):
+        """Retire or destroy an unadopted background preload handle outside all preload locks."""
+        if real_out is None:
+            return False
+        req = requester if requester is not None else self
+        retire_fn = getattr(req, "_retire", None) or getattr(self, "_retire", None)
+        if ckey_out is not None and callable(retire_fn):
+            # Never fall back to real_out.destroy() when _retire returns False:
+            # False means another live consumer adopted the shared cache entry.
+            try:
+                return bool(retire_fn(ckey_out, real_out, req))
+            except Exception:  # noqa: BLE001
+                return False
+        dfn = getattr(real_out, "destroy", None)
+        if callable(dfn):
+            try:
+                dfn()
+                return True
+            except Exception:  # noqa: BLE001
+                return False
+        return False
+
+    def _cancel_bg_preload_with_retired(self, *, wait=True, timeout_s=None):
+        """Cancel bg preload and retire any completed-but-unadopted result; returns (stopped, retired_bg)."""
+        plock = getattr(self, "_preload_lock", None)
+        with _BG_PRELOAD_COORD_LOCK:
+            self._local_cancel_epoch = int(getattr(self, "_local_cancel_epoch", 0)) + 1
+        if plock is None:
+            return True, False
+        with plock:
+            flight = getattr(self, "_preload_flight", None)
+        if flight is None:
+            fkey = self._preload_flight_key()
+            if fkey is not None:
+                with _BG_PRELOAD_COORD_LOCK:
+                    flight = _INFLIGHT_PRELOAD_BY_CKEY.get(fkey)
+        if flight is None:
+            return True, False
+        flight["cancel_ev"].set()
+        eff_to = (
+            float(timeout_s)
+            if timeout_s is not None
+            else float(
+                getattr(qfe, "_BG_DIT_PRELOAD_DEFAULT_JOIN_TIMEOUT_SEC", 0.0)
+                or getattr(qfe, "_TORCH_WARMUP_DEFAULT_JOIN_TIMEOUT_SEC", 0.0)
+            )
+        )
+        start_done = flight.get("start_done")
+        if start_done is not None and not start_done.is_set():
+            if not wait:
+                return True, False
+            if not start_done.wait(timeout=max(0.0, eff_to)):
+                return False, False
+        th = flight.get("thread")
+        if th is None or (start_done is not None and not flight.get("started", True)):
+            with _BG_PRELOAD_COORD_LOCK:
+                _settle_bg_flight_locked(flight)
+                flight["done_ev"].set()
+            with plock:
+                if getattr(self, "_preload_flight", None) is flight:
+                    self._preload_flight = None
+            return True, False
+        if wait and th is not threading.current_thread():
+            th.join(timeout=max(0.0, eff_to))
+            if th.is_alive():
+                return False, False
+        if not th.is_alive():
+            unadopted = None
+            with _BG_PRELOAD_COORD_LOCK:
+                cand_res = flight.get("result")
+                if not flight.get("adopted") and cand_res is not None:
+                    if (
+                        self._real is not None
+                        and cand_res[0] is self._real
+                        and getattr(self._real, "xfm", None) is not None
+                    ):
+                        flight["adopted"] = True
+                        flight["result"] = None
+                    else:
+                        unadopted = cand_res
+                        flight["result"] = None
+                _settle_bg_flight_locked(flight)
+            with plock:
+                if getattr(self, "_preload_flight", None) is flight:
+                    self._preload_flight = None
+            retired_bg = False
+            if unadopted is not None:
+                real_u, ckey_u, _ep_u = unadopted
+                owner_ref = flight.get("owner")
+                owner = owner_ref() if callable(owner_ref) else None
+                retired_bg = self._retire_bg_result(ckey_u, real_u, requester=(owner or self))
+            return True, retired_bg
+        return (not wait), False
+
+    def cancel_bg_preload(self, *, wait=True, timeout_s=None):
+        """Cancel any active background DiT preload on this engine proxy; zero early release on timeout."""
+        stopped, _retired_bg = self._cancel_bg_preload_with_retired(wait=wait, timeout_s=timeout_s)
+        return stopped
+
+    def _adopt_real(self, real, ckey, *, default_key_epoch=None):
         if not isinstance(real, qfe.QFEngineHandle) or real.xfm is None:
             raise RuntimeError("QuantFunc factory did not materialize a live transformer handle")
         self._real, self._ckey = real, ckey
@@ -82,6 +584,10 @@ class QFLazyEngine:
             self.host_weight_bytes = hwb
         self._real.step_count = self.step_count
         self._real.sampler_step_count = self.sampler_step_count
+        if getattr(self._real, "applied_api_key_epoch", None) is None:
+            self._real.applied_api_key_epoch = (
+                _session_key_epoch() if default_key_epoch is None else int(default_key_epoch)
+            )
         return self._real
 
     def _drop_dead_real(self):
@@ -111,29 +617,253 @@ class QFLazyEngine:
         return None
 
     def ensure(self):
-        self._drop_dead_real()
-        if self._real is None:
-            with _cp._engine_cache_acquisition(self):
-                real, ckey = self._factory()
-                self._adopt_real(real, ckey)
-        self._apply_runtime_api_key()
-        self._apply_runtime_lora()
-        return self._real
+        import contextlib as _cl  # noqa: PLC0415
+        import threading as _th  # noqa: PLC0415
+        elock = getattr(self, "_ensure_lock", None)
+        plock = getattr(self, "_preload_lock", None)
+        for _attempt in range(2):
+            rejected_to_retire = None
+            rejected_detach_state = None
+            abort_after_retire = False
+            ready_real = None
+            was_unmaterialized = False
+            with elock if elock is not None else _cl.nullcontext():
+                self._drop_dead_real()
+                was_unmaterialized = self._real is None
+                flight = None
+                waited_on_live_flight = False
+                f_unload_ep = None
+                ensure_wait_unload_ep = None
+                ensure_wait_unload_active = False
+                if self._real is None:
+                    if plock is not None:
+                        with plock:
+                            flight = getattr(self, "_preload_flight", None)
+                    if flight is None and "_BG_PRELOAD_COORD_LOCK" in globals():
+                        fkey = self._preload_flight_key()
+                        if fkey is not None:
+                            with _BG_PRELOAD_COORD_LOCK:
+                                cand = _INFLIGHT_PRELOAD_BY_CKEY.get(fkey)
+                                if cand is not None and not cand["cancel_ev"].is_set():
+                                    flight = cand
+                    was_cancelled = False
+                    if flight is not None:
+                        f_unload_ep = flight.get("unload_epoch")
+                        if "_BG_PRELOAD_COORD_LOCK" in globals():
+                            with _BG_PRELOAD_COORD_LOCK:
+                                waited_on_live_flight = not flight["done_ev"].is_set()
+                                ensure_wait_unload_ep = _BG_PRELOAD_UNLOAD_EPOCH
+                                ensure_wait_unload_active = _BG_PRELOAD_ACTIVE_UNLOADS > 0
+                        else:
+                            waited_on_live_flight = not flight["done_ev"].is_set()
+                        th = flight.get("thread")
+                        if th is not None and th is not _th.current_thread():
+                            flight["done_ev"].wait()
+                        res = None
+                        err = flight.get("error")
+                        err_epoch = flight.get("error_epoch")
+                        was_cancelled = bool(flight["cancel_ev"].is_set())
+                        if plock is not None:
+                            with plock:
+                                if getattr(self, "_preload_flight", None) is flight:
+                                    self._preload_flight = None
+                        can_adopt_bg = False
+                        rejected_bg = None
+                        if "_BG_PRELOAD_COORD_LOCK" in globals():
+                            with _BG_PRELOAD_COORD_LOCK:
+                                cand_res = flight.get("result")
+                                was_cancelled = bool(flight["cancel_ev"].is_set())
+                                can_adopt_bg = (
+                                    cand_res is not None
+                                    and not was_cancelled
+                                    and _BG_PRELOAD_ACTIVE_UNLOADS == 0
+                                    and (f_unload_ep is None or _BG_PRELOAD_UNLOAD_EPOCH == f_unload_ep)
+                                )
+                                if can_adopt_bg:
+                                    res = cand_res
+                                    flight["adopted"] = True
+                                    flight["result"] = None
+                                elif cand_res is not None and not flight.get("adopted"):
+                                    rejected_bg = cand_res
+                                    flight["result"] = None
+                        else:
+                            cand_res = flight.get("result")
+                            if cand_res is not None and not was_cancelled:
+                                can_adopt_bg = True
+                                res = cand_res
+                                flight["adopted"] = True
+                                flight["result"] = None
+                            elif cand_res is not None and not flight.get("adopted"):
+                                rejected_bg = cand_res
+                                flight["result"] = None
+                        if rejected_bg is not None:
+                            real_rej, ckey_rej, _ep_rej = rejected_bg
+                            owner_ref = flight.get("owner")
+                            owner = owner_ref() if callable(owner_ref) else None
+                            rejected_to_retire = (ckey_rej, real_rej, owner or self)
+                            active_unloads = False
+                            unload_interrupted = False
+                            if "_BG_PRELOAD_COORD_LOCK" in globals():
+                                with _BG_PRELOAD_COORD_LOCK:
+                                    active_unloads = _BG_PRELOAD_ACTIVE_UNLOADS > 0
+                                    if waited_on_live_flight:
+                                        unload_interrupted = bool(
+                                            ensure_wait_unload_active
+                                            or (
+                                                ensure_wait_unload_ep is not None
+                                                and _BG_PRELOAD_UNLOAD_EPOCH != ensure_wait_unload_ep
+                                            )
+                                        )
+                            in_unload_fn = getattr(qfe, "in_unload_all_models", None)
+                            abort_after_retire = bool(
+                                active_unloads or unload_interrupted or (callable(in_unload_fn) and in_unload_fn())
+                            )
+                        elif can_adopt_bg and res is not None:
+                            real_bg, ckey_bg, ep_bg = res
+                            if real_bg is not None and getattr(real_bg, "xfm", None) is not None:
+                                if callable(self._bind_cached) and ckey_bg is not None:
+                                    try:
+                                        self._bind_cached(ckey_bg)
+                                    except Exception:  # noqa: BLE001
+                                        pass
+                                self._adopt_real(real_bg, ckey_bg, default_key_epoch=ep_bg)
+                        elif self._real is None and err is not None and not was_cancelled:
+                            is_oom_fn = getattr(qfe, "is_oom_exception", None)
+                            is_oom = bool(callable(is_oom_fn) and is_oom_fn(err))
+                            cur_epoch = _session_key_epoch()
+                            re_raise_fn = getattr(qfe, "bg_preload_should_re_raise_error", None)
+                            if callable(re_raise_fn):
+                                should_re_raise = bool(
+                                    re_raise_fn(
+                                        flight,
+                                        consumer_api_key=self._api_key,
+                                        current_session_epoch=cur_epoch,
+                                    )
+                                )
+                            else:
+                                should_re_raise = not (err_epoch is not None and int(err_epoch) != cur_epoch)
+                            if not is_oom and should_re_raise:
+                                raise err
+                if rejected_to_retire is None:
+                    if self._real is None:
+                        active_unloads = False
+                        unload_interrupted = False
+                        sync_unload_epoch = None
+                        if "_BG_PRELOAD_COORD_LOCK" in globals():
+                            with _BG_PRELOAD_COORD_LOCK:
+                                active_unloads = _BG_PRELOAD_ACTIVE_UNLOADS > 0
+                                sync_unload_epoch = _BG_PRELOAD_UNLOAD_EPOCH
+                                if waited_on_live_flight and flight is not None:
+                                    unload_interrupted = bool(
+                                        ensure_wait_unload_active
+                                        or (
+                                            ensure_wait_unload_ep is not None
+                                            and _BG_PRELOAD_UNLOAD_EPOCH != ensure_wait_unload_ep
+                                        )
+                                    )
+                        in_unload_fn = getattr(qfe, "in_unload_all_models", None)
+                        if active_unloads or unload_interrupted or (callable(in_unload_fn) and in_unload_fn()):
+                            raise RuntimeError(
+                                "QuantFunc: deferred model materialization aborted while VRAM unload is active"
+                            )
 
-    def _apply_runtime_api_key(self):
+                        def _sync_unload_aborted_locked():
+                            in_ul = getattr(qfe, "in_unload_all_models", None)
+                            if callable(in_ul) and in_ul():
+                                return True
+                            if sync_unload_epoch is not None:
+                                return bool(
+                                    _BG_PRELOAD_ACTIVE_UNLOADS > 0
+                                    or _BG_PRELOAD_UNLOAD_EPOCH != sync_unload_epoch
+                                )
+                            return False
+
+                        acq_kw = {}
+                        if "_BG_PRELOAD_COORD_LOCK" in globals():
+                            acq_kw["abort_check"] = _sync_unload_aborted_locked
+                            acq_kw["publish_guard"] = lambda: _BG_PRELOAD_COORD_LOCK
+                        _bg_cancel_cls = getattr(_cp, "_BgPreloadCancelled", None)
+                        _bg_cancel_exc = (_bg_cancel_cls,) if isinstance(_bg_cancel_cls, type) else ()
+                        try:
+                            with _cp._engine_cache_acquisition(self, **acq_kw):
+                                epoch_before = _session_key_epoch()
+                                real, ckey = self._factory()
+                                aborted_after_factory = False
+                                if "_BG_PRELOAD_COORD_LOCK" in globals():
+                                    with _BG_PRELOAD_COORD_LOCK:
+                                        aborted_after_factory = _sync_unload_aborted_locked()
+                                else:
+                                    aborted_after_factory = _sync_unload_aborted_locked()
+                                if aborted_after_factory:
+                                    rejected_to_retire = (ckey, real, self)
+                                    abort_after_retire = True
+                                else:
+                                    self._adopt_real(real, ckey, default_key_epoch=epoch_before)
+                        except _bg_cancel_exc:
+                            raise RuntimeError(
+                                "QuantFunc: deferred model materialization aborted while VRAM unload is active"
+                            ) from None
+                    if rejected_to_retire is None:
+                        self._apply_runtime_api_key()
+                        self._apply_runtime_lora()
+                        ready_real = self._real
+                if rejected_to_retire is not None:
+                    # Revoke cache entry visibility BEFORE releasing _ensure_lock so a racing
+                    # second ensure() cannot adopt the doomed handle, while keeping native
+                    # handle .destroy() strictly OUTSIDE _ensure_lock (§8.2).
+                    ckey_rej, real_rej, req_rej = rejected_to_retire
+                    rejected_detach_state = self._detach_cached_visibility(
+                        ckey_rej, real_rej, requester=req_rej
+                    )
+            if ready_real is not None:
+                return ready_real
+            # Destroy/retire rejected handle completely OUTSIDE _ensure_lock (§8.2).
+            ckey_rej, real_rej, req_rej = rejected_to_retire
+            if rejected_detach_state is not None and rejected_detach_state[0] == "detached":
+                if rejected_detach_state[1]:
+                    dfn = getattr(real_rej, "destroy", None)
+                    if callable(dfn):
+                        try:
+                            dfn()
+                        except Exception:  # noqa: BLE001
+                            pass
+            else:
+                self._retire_bg_result(ckey_rej, real_rej, requester=req_rej)
+            if abort_after_retire:
+                raise RuntimeError(
+                    "QuantFunc: deferred model materialization aborted while VRAM unload is active"
+                )
+        raise RuntimeError("QuantFunc: deferred model materialization failed after retiring rejected preload")
+
+    def _apply_runtime_api_key(self, *, force=False):
         real, want = self._real, self._api_key
-        if getattr(real, "applied_api_key", None) == want:
+        if real is None:
             return False
-        key = want if want is not None else self._read_auth()[0]
-        if not key:
-            raise RuntimeError(
-                "qf_native: this model is signed in with the key from a loader's API key field. This loader's "
-                "field is empty and there is no key in config.json or QUANTFUNC_API_KEY to switch to: enter a "
-                "key in this loader's API key field, or restore the key in config.json.")
+        cur_epoch = _session_key_epoch()
+        applied_mode = getattr(real, "applied_api_key", None)
+        applied_epoch = getattr(real, "applied_api_key_epoch", 0)
+        if not force and applied_mode == want and applied_epoch != -1:
+            if want is not None:
+                return False
+            if applied_epoch == cur_epoch:
+                return False
+        if want is not None:
+            key = want
+        else:
+            key = (self._read_auth()[0] if callable(self._read_auth) else "") or ""
+            if not key:
+                if applied_mode is not None and not force:
+                    raise RuntimeError(
+                        "qf_native: this model is signed in with the key from a loader's API key field. This loader's "
+                        "field is empty and there is no key in config.json or QUANTFUNC_API_KEY to switch to: enter a "
+                        "key in this loader's API key field, or restore the key in config.json.")
+                key = ""
         real.set_api_key(key)
         real.applied_api_key = want
+        real.applied_api_key_epoch = cur_epoch
         qfe.info("[qf_native] API key switched in place (no reload): now "
-                 + ("this loader's field key" if want is not None else "the key of QUANTFUNC_API_KEY / config.json"),
+                 + ("this loader's field key" if want is not None
+                    else ("cleared (no API key)" if not key else "the key of QUANTFUNC_API_KEY / config.json")),
                  flush=True)
         return True
 
@@ -166,6 +896,42 @@ class QFLazyEngine:
     def materialized(self):
         return self._real is not None and self._real.xfm is not None
 
+    def _mark_bg_flight_adopted(self, eng):
+        """Mark any completed bg-preload flight carrying `eng` as adopted (lock-order safe, zero nesting)."""
+        plock = getattr(self, "_preload_lock", None)
+        flight = None
+        if plock is not None:
+            with plock:
+                flight = getattr(self, "_preload_flight", None)
+        fkey = self._preload_flight_key()
+        adopted_flights = []
+        if "_BG_PRELOAD_COORD_LOCK" in globals():
+            with _BG_PRELOAD_COORD_LOCK:
+                cands = []
+                if flight is not None:
+                    cands.append(flight)
+                if fkey is not None:
+                    cand2 = _INFLIGHT_PRELOAD_BY_CKEY.get(fkey)
+                    if cand2 is not None and cand2 is not flight:
+                        cands.append(cand2)
+                for fl in cands:
+                    res = fl.get("result")
+                    if res is not None and res[0] is eng:
+                        fl["adopted"] = True
+                        fl["result"] = None
+                        adopted_flights.append(fl)
+        elif flight is not None:
+            res = flight.get("result")
+            if res is not None and res[0] is eng:
+                flight["adopted"] = True
+                flight["result"] = None
+                adopted_flights.append(flight)
+        if adopted_flights and plock is not None:
+            with plock:
+                cur_fl = getattr(self, "_preload_flight", None)
+                if any(cur_fl is fl for fl in adopted_flights):
+                    self._preload_flight = None
+
     def ensure_if_cached(self):
         """Return an already-cached QFEngineHandle without ever creating one."""
         if self._real is not None and self._real.xfm is not None:
@@ -180,6 +946,7 @@ class QFLazyEngine:
                         if callable(self._bind_cached):
                             self._bind_cached(ckey)
                         self._adopt_real(eng, ckey)
+                        self._mark_bg_flight_adopted(eng)
                         return self._real
                 acquisition.rollback()
         return None
@@ -214,24 +981,38 @@ class QFLazyEngine:
             self.ensure().retain_reference_audio(owner)
 
     def unload_sync(self):
+        cancel_fn = getattr(self, "cancel_bg_preload", None)
+        if callable(cancel_fn):
+            cancel_fn(wait=True)
         if self._real is None:
             return qfe.QF_OK
         return self._real.unload_sync()
 
     def unload_vram(self, bytes_requested=qfe.QF_UINT64_MAX):
+        cancel_fn = getattr(self, "cancel_bg_preload", None)
+        if callable(cancel_fn):
+            cancel_fn(wait=True)
         entry = self._real if self.materialized else self.ensure_if_cached()
         return 0 if entry is None else entry.unload_vram(bytes_requested)
 
     def retire_for_full_unload(self):
         """Retire the cached native handle directly (zero D2H) during unload_all_models if unshared."""
+        retired_bg = False
+        cancel_ret_fn = getattr(self, "_cancel_bg_preload_with_retired", None)
+        if callable(cancel_ret_fn):
+            _stopped, retired_bg = cancel_ret_fn(wait=True)
+        else:
+            cancel_fn = getattr(self, "cancel_bg_preload", None)
+            if callable(cancel_fn):
+                cancel_fn(wait=True)
         real = self._real
         ckey = self._ckey
         if real is None or getattr(real, "xfm", None) is None:
-            return False
+            return bool(retired_bg)
         if ckey is None or not callable(self._retire):
-            return False
+            return bool(retired_bg)
         if not self._retire(ckey, real, self):
-            return False
+            return bool(retired_bg)
         self._real = None
         self._ckey = None
         self.capacity_bytes = None
@@ -296,7 +1077,7 @@ def tag_lora_rebuild(patcher, lora_entries, rebuild):
 
 def family_build(deps, weights_path, create_extra, supported_model, unet_config, make_model, label,
                  pinned_memory=False, parallel_config=None, weight_bit_mode="auto"):
-    """Shared builder for all 13 model families: single transformer handle per weight recipe, unified in-place LoRA."""
+    """Shared builder for all 14 model families: single transformer handle per weight recipe, unified in-place LoRA."""
     get_engine = deps["get_engine"]
     bind_pipeline_model = deps["bind_pipeline_model"]
     read_auth = deps["read_auth"]
@@ -353,11 +1134,16 @@ def family_build(deps, weights_path, create_extra, supported_model, unet_config,
                     if "json" in globals()
                     else repr(sorted((create_cfg or {}).items())),
                     par_frag))
+        _mb_to_b = getattr(qfe, "mb_to_bytes", None)
+        _budget_bytes = _mb_to_b(budget_mb) if callable(_mb_to_b) else (max(0, int(budget_mb or 0)) << 20)
         engine = QFLazyEngine(factory, api_key=api_key, read_auth=read_auth,
                               peek_cached=peek_fn, estimate_cold=est_fn,
-                              vram_budget_bytes=max(0, budget_mb) << 20,
+                              vram_budget_bytes=_budget_bytes,
                               recipe_key=rk, retire=retire_engine,
-                              weight_bit_mode=raw_wbm)
+                              weight_bit_mode=raw_wbm,
+                              device_id=device_id,
+                              is_multi_gpu=(eff_par is not None),
+                              weights_path=weights_path)
         model = make_model(model_config, engine, device)
         model._qf_loader_sig = loader_sig
         set_par_fn = getattr(model, "set_parallel_config", None)
@@ -494,9 +1280,22 @@ def has_materialized_peer_on_device(self_engine, device_id=None):
     return False
 
 
+def _set_eviction_state(target, state: str) -> str:
+    """Delegate to qfe.set_qf_eviction_state when available; safe fallback for minimal test stubs."""
+    if qfe is not None and callable(getattr(qfe, "set_qf_eviction_state", None)):
+        return qfe.set_qf_eviction_state(target, state)
+    mdl = getattr(target, "model", target) if target is not None else None
+    if mdl is not None:
+        mdl._qf_eviction_state = state
+        mdl._qf_evicted_since_last_session = state != "clean"
+    return state
+
+
 @qfe.console_safe_methods
 class QFModelPatcher(comfy.model_patcher.ModelPatcher):
     """ComfyUI ModelPatcher with direct PC Engine VRAM coexistence (no ABI-2 resource broker)."""
+
+    _qf_supports_surgical_partial_unload = True
 
     def __init__(self, *args, weight_bit_mode="auto", **kwargs):
         super().__init__(*args, **kwargs)
@@ -512,7 +1311,7 @@ class QFModelPatcher(comfy.model_patcher.ModelPatcher):
             if not hasattr(self.model, "_qf_pending_warm_bytes"):
                 self.model._qf_pending_warm_bytes = 0
             if not hasattr(self.model, "_qf_evicted_since_last_session"):
-                self.model._qf_evicted_since_last_session = False
+                _set_eviction_state(self.model, "clean")
         with _LIVE_PATCHERS_LOCK:
             _LIVE_PATCHERS.add(self)
         self.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE,
@@ -624,25 +1423,14 @@ class QFModelPatcher(comfy.model_patcher.ModelPatcher):
                     keep_list.append(obj)
 
         total_vram = qfe.cuda_total_vram_bytes(cuda_dev)
-        load_mem_req = 0
-        for m in target_models:
-            if not qfe._same_cuda_device(getattr(m, "load_device", None), cuda_dev):
-                continue
-            try:
-                cur_dev_fn = getattr(m, "current_loaded_device", None)
-                cur_dev = cur_dev_fn() if callable(cur_dev_fn) else None
-                m_size = int(m.model_size() or 0)
-                if qfe._same_cuda_device(cur_dev, cuda_dev):
-                    m_loaded = int(m.loaded_size() or 0)
-                    load_mem_req += max(0, m_size - m_loaded)
-                else:
-                    load_mem_req += max(0, m_size)
-            except Exception:  # noqa: BLE001
-                pass
-
         est_mem = 0
         if force_offload:
-            est_mem = total_vram if total_vram > 0 else load_mem_req
+            if total_vram > 0:
+                est_mem = total_vram
+            else:
+                est_mem = qfe.compute_comfy_load_models_gpu_free_target(
+                    target_models, cuda_dev, memory_required=0, cmm=cmm
+                )
         elif sh is not None and noise_shape is not None and isinstance(conds, dict):
             est_fn = getattr(sh, "estimate_memory", None)
             if callable(est_fn):
@@ -652,25 +1440,12 @@ class QFModelPatcher(comfy.model_patcher.ModelPatcher):
                 except Exception:  # noqa: BLE001
                     est_mem = 0
 
-        min_inf = 0
-        min_inf_fn = getattr(cmm, "minimum_inference_memory", None)
-        if callable(min_inf_fn):
-            try:
-                min_inf = int(min_inf_fn() or 0)
-            except Exception:  # noqa: BLE001
-                min_inf = 0
-        extra_res = 0
-        extra_res_fn = getattr(cmm, "extra_reserved_memory", None)
-        if callable(extra_res_fn):
-            try:
-                extra_res = int(extra_res_fn() or 0)
-            except Exception:  # noqa: BLE001
-                extra_res = 0
-        extra_mem = max(min_inf, est_mem + inference_memory + extra_res)
-
-        # Match ComfyUI load_models_gpu() 1.1x model-load headroom so free_memory() never
-        # enters partially_unload on idle non-kept models.
-        comfy_free_target = int(load_mem_req * 1.1) + extra_mem
+        comfy_free_target = qfe.compute_comfy_load_models_gpu_free_target(
+            target_models,
+            cuda_dev,
+            memory_required=est_mem + inference_memory,
+            cmm=cmm,
+        )
 
         stage_need = 0
         stage_need_fn = getattr(inner, "_stage_needed_free_bytes", None) if inner is not None else None
@@ -692,6 +1467,7 @@ class QFModelPatcher(comfy.model_patcher.ModelPatcher):
                 cuda_dev,
                 keep_patchers=tuple(keep_list),
                 force_full_evict_idle_non_kept=True,
+                allow_surgical_partial=False,
             )
         if len(par_devs) > 1:
             prim_idx = getattr(cuda_dev, "index", None)
@@ -709,6 +1485,7 @@ class QFModelPatcher(comfy.model_patcher.ModelPatcher):
                             sec_dev,
                             keep_patchers=tuple(keep_list),
                             force_full_evict_idle_non_kept=True,
+                            allow_surgical_partial=False,
                         )
                 except Exception:  # noqa: BLE001
                     pass
@@ -955,14 +1732,14 @@ class QFModelPatcher(comfy.model_patcher.ModelPatcher):
                 self.offload_device,
                 -extra_memory,
                 force_patch_weights=force_patch_weights,
-                _allow_full_evict=False,
+                surgical_partial=True,
             )
             return 0
         eng = self._engine()
         was_materialized = _is_engine_materialized(eng)
         before_native = int(eng.resident_vram_bytes()) if eng is not None else 0
         if was_materialized and before_native == 0 and getattr(self, "model", None) is not None:
-            self.model._qf_evicted_since_last_session = True
+            _set_eviction_state(self.model, "evicted")
         if eng is not None and callable(getattr(eng, "ensure", None)):
             _keep_objs = (self, getattr(self, "model", None), eng)
             with qfe.active_stage_patchers(*_keep_objs):
@@ -1048,7 +1825,7 @@ class QFModelPatcher(comfy.model_patcher.ModelPatcher):
                 return max(0, (after_torch - before_torch) + planned_delta)
         return max(0, (after_torch - before_torch) + (after_native - before_native))
 
-    def partially_unload(self, device_to, memory_to_free=0, force_patch_weights=False, *, _allow_full_evict=True):
+    def partially_unload(self, device_to, memory_to_free=0, force_patch_weights=False, *, surgical_partial=False):
         freed_native = 0
         if isinstance(memory_to_free, float) and math.isinf(memory_to_free):
             want = qfe.QF_UINT64_MAX if memory_to_free > 0 else 0
@@ -1067,7 +1844,7 @@ class QFModelPatcher(comfy.model_patcher.ModelPatcher):
                     closed = False
                     _cp._log.warning("[qf_native] session close before partial unload returned error: %s", exc)
             unload_target = want
-            if _allow_full_evict and closed and unload_target < qfe.QF_UINT64_MAX:
+            if (not surgical_partial) and closed and unload_target < qfe.QF_UINT64_MAX:
                 res_fn = getattr(eng, "resident_vram_bytes", None)
                 resident = 0
                 if callable(res_fn):
@@ -1075,23 +1852,7 @@ class QFModelPatcher(comfy.model_patcher.ModelPatcher):
                         resident = int(res_fn())
                     except Exception:  # noqa: BLE001
                         resident = 0
-                tight_gpu_evict = False
-                if qfe.in_free_memory() and getattr(getattr(self, "load_device", None), "type", None) == "cuda":
-                    total_vram = qfe.cuda_total_vram_bytes(self.load_device)
-                    budget = int(getattr(eng, "vram_budget_bytes", 0) or 0)
-                    effective_total = (
-                        min(total_vram, budget) if (total_vram > 0 and budget > 0)
-                        else (budget if budget > 0 else total_vram)
-                    )
-                    if 0 < effective_total < _cp._PARTIAL_UNLOAD_TIGHT_GPU_CAP_BYTES:
-                        rem_resident = max(0, resident - want)
-                        remaining_non_self = max(0, effective_total - rem_resident)
-                        if remaining_non_self < _cp._PARTIAL_UNLOAD_TIGHT_HEADROOM_BYTES:
-                            tight_gpu_evict = True
-                if (
-                    resident >= _cp._PARTIAL_UNLOAD_FULL_EVICT_MIN_BYTES
-                    and (want >= int(resident * _cp._PARTIAL_UNLOAD_FULL_EVICT_FRAC) or tight_gpu_evict)
-                ):
+                if qfe.should_escalate_partial_unload_to_full(want, resident):
                     unload_target = qfe.QF_UINT64_MAX
             unload_failed = False
             retired = False
@@ -1105,20 +1866,37 @@ class QFModelPatcher(comfy.model_patcher.ModelPatcher):
             if not unload_failed and getattr(self, "model", None) is not None:
                 old_pending = int(getattr(self.model, "_qf_pending_warm_bytes", 0) or 0)
                 if retired:
-                    self.model._qf_evicted_since_last_session = False
+                    _set_eviction_state(self.model, "clean")
                     self.model._qf_pending_warm_bytes = 0
                 elif freed_native > 0:
-                    self.model._qf_evicted_since_last_session = True
+                    res_after = 0
+                    res_fn = getattr(eng, "resident_vram_bytes", None)
+                    if callable(res_fn):
+                        try:
+                            res_after = int(res_fn())
+                        except Exception:  # noqa: BLE001
+                            res_after = 0
+                    is_surgical = (
+                        unload_target < qfe.QF_UINT64_MAX
+                        and res_after > 0
+                        and (bool(surgical_partial) or qfe.in_free_memory())
+                    )
+                    _set_eviction_state(
+                        self.model,
+                        "surgical_partial" if is_surgical else "evicted",
+                    )
                     self.model._qf_pending_warm_bytes = max(0, old_pending - freed_native)
                 elif old_pending > 0:
                     actual_native = int(eng.resident_vram_bytes())
-                    if actual_native == 0:
+                    if actual_native == 0 and qfe.can_credit_pending_warm_as_freed(
+                        surgical_partial=surgical_partial
+                    ):
                         released_pending = min(want, old_pending)
                         self.model._qf_pending_warm_bytes = old_pending - released_pending
                         freed_native = released_pending
                 if unload_target == qfe.QF_UINT64_MAX or retired:
                     self.model._qf_pending_warm_bytes = 0
-                    self.model._qf_evicted_since_last_session = not retired
+                    _set_eviction_state(self.model, "clean" if retired else "evicted")
                     rel = getattr(self.model, "_release_scratch_buffers", None)
                     if callable(rel):
                         rel()
@@ -1131,6 +1909,20 @@ class QFModelPatcher(comfy.model_patcher.ModelPatcher):
             if getattr(self, "model", None) is not None:
                 self.model.model_loaded_weight_memory = 0
                 self.model.model_lowvram = False
+            return freed_native
+        non_sampling_fn = getattr(qfe, "_patcher_non_sampling_torch_weight_bytes", None)
+        if callable(non_sampling_fn) and non_sampling_fn(self) == 0:
+            if getattr(self, "model", None) is not None:
+                self.model.model_lowvram = False
+                if not surgical_partial:
+                    res_now = 0
+                    if eng is not None and callable(getattr(eng, "resident_vram_bytes", None)):
+                        try:
+                            res_now = int(eng.resident_vram_bytes())
+                        except Exception:  # noqa: BLE001
+                            res_now = 0
+                    if res_now == 0:
+                        self.model.model_loaded_weight_memory = 0
             return freed_native
         return freed_native + super().partially_unload(device_to, memory_to_free,
                                                        force_patch_weights=force_patch_weights)
@@ -1156,6 +1948,13 @@ class QFModelPatcher(comfy.model_patcher.ModelPatcher):
         ):
             do_free_mem_soft_offload = False
         if unpatch_all or do_free_mem_soft_offload:
+            retired_bg = False
+            if eng is not None:
+                cancel_ret_fn = getattr(eng, "_cancel_bg_preload_with_retired", None)
+                if callable(cancel_ret_fn):
+                    _stopped, retired_bg = cancel_ret_fn(wait=True)
+                elif callable(getattr(eng, "cancel_bg_preload", None)):
+                    eng.cancel_bg_preload(wait=True)
             closed = True
             if eng is not None and callable(getattr(eng, "end_session_if_open", None)):
                 try:
@@ -1167,9 +1966,9 @@ class QFModelPatcher(comfy.model_patcher.ModelPatcher):
                     closed = False
                     if _log is not None:
                         _log.warning("[qf_native] session close during detach returned error: %s", exc)
-            retired = False
+            retired = bool(retired_bg)
             freed_native = 0
-            if unpatch_all and eng is not None and qfe.in_unload_all_models() and closed:
+            if not retired and unpatch_all and eng is not None and qfe.in_unload_all_models() and closed:
                 ref_pending_fn = getattr(eng, "reference_audio_pending", None)
                 ref_pending = False
                 if callable(ref_pending_fn):
@@ -1207,7 +2006,7 @@ class QFModelPatcher(comfy.model_patcher.ModelPatcher):
             _model_ref = getattr(self, "model", None)
             if _model_ref is not None:
                 _model_ref._qf_pending_warm_bytes = 0
-                _model_ref._qf_evicted_since_last_session = not retired
+                _set_eviction_state(_model_ref, "clean" if retired else "evicted")
                 rel = getattr(_model_ref, "_release_scratch_buffers", None)
                 if callable(rel):
                     rel()

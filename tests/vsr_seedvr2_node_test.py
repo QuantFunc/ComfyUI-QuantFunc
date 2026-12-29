@@ -1989,13 +1989,31 @@ def test_6gb_stage_unload_vram_zero_and_no_vae_unload() -> None:
             o = other._t if isinstance(other, _BlendTensor) else other
             return _BlendTensor(self._t + o, self.device)
 
+        def __sub__(self, other: Any) -> "_BlendTensor":
+            o = other._t if isinstance(other, _BlendTensor) else other
+            return _BlendTensor(self._t - o, self.device)
+
+        def __rsub__(self, other: Any) -> "_BlendTensor":
+            o = other._t if isinstance(other, _BlendTensor) else other
+            return _BlendTensor(o - self._t, self.device)
+
         def __mul__(self, other: Any) -> "_BlendTensor":
             o = other._t if isinstance(other, _BlendTensor) else other
             return _BlendTensor(self._t * o, self.device)
 
+        def __rmul__(self, other: Any) -> "_BlendTensor":
+            o = other._t if isinstance(other, _BlendTensor) else other
+            return _BlendTensor(o * self._t, self.device)
+
         def __truediv__(self, other: Any) -> "_BlendTensor":
             o = other._t if isinstance(other, _BlendTensor) else other
             return _BlendTensor(self._t / o, self.device)
+
+        def abs(self) -> "_BlendTensor":
+            return _BlendTensor(self._t.abs(), self.device)
+
+        def __abs__(self) -> "_BlendTensor":
+            return self.abs()
 
         def float(self) -> "_BlendTensor":
             return _BlendTensor(self._t.float(), self.device)
@@ -2032,6 +2050,10 @@ def test_6gb_stage_unload_vram_zero_and_no_vae_unload() -> None:
         @staticmethod
         def arange(*a: Any, device: Any = None, dtype: Any = None) -> _BlendTensor:
             return _BlendTensor(torch.arange(*a, dtype=dtype or torch.float32), device or SimpleNamespace(type="cpu", index=None))
+
+        @staticmethod
+        def cos(x: _BlendTensor) -> _BlendTensor:
+            return _BlendTensor(torch.cos(x._t), x.device)
 
         @staticmethod
         def minimum(a: _BlendTensor, b: _BlendTensor) -> _BlendTensor:
@@ -2097,6 +2119,36 @@ def test_6gb_stage_unload_vram_zero_and_no_vae_unload() -> None:
     )
     assert tuple(out_hi.shape) == (2, 64, 128, 3)
     assert alloc_devs == ["cuda", "cuda"], f"High-VRAM tier should blend on GPU, got {alloc_devs}"
+
+    # Verify _BlendTorchShim / _BlendTensor supports raised_cosine + actual_overlap_feather cleanly (no torch.minimum!)
+    alloc_devs.clear()
+    out_rc_shim = qf_vsr_common.run_tiled_upscale(
+        rgb_cpu,
+        64,
+        128,
+        scale_factor=2,
+        align_multiple=16,
+        tile_size=64,
+        tile_overlap=16,
+        vram_budget_bytes=24 * 1024 * 1024 * 1024,
+        bytes_per_out_px=128,
+        tile_fn=_cuda_tile_fn,
+        torch_mod=_BlendTorchShim,
+        blend_curve="raised_cosine",
+        actual_overlap_feather=True,
+    )
+    assert tuple(out_rc_shim.shape) == (2, 64, 128, 3)
+    assert torch.allclose(out_rc_shim._t, torch.full((2, 64, 128, 3), 0.5, dtype=torch.float32), atol=1e-6)
+    assert alloc_devs == ["cuda", "cuda"], f"High-VRAM raised_cosine should blend on GPU, got {alloc_devs}"
+
+    # Also exercise _BlendTorchShim on overlapping ramps (n_s + n_e > length -> __sub__ / abs path)
+    w_ov_shim = qf_vsr_common.make_axis_blend_weights_1d(
+        64, 48, 48, blend_curve="raised_cosine", device=cpu_dev, torch_mod=_BlendTorchShim
+    )
+    w_ov_ref = qf_vsr_common.make_axis_blend_weights_1d(
+        64, 48, 48, blend_curve="raised_cosine", device=torch.device("cpu"), torch_mod=torch
+    )
+    assert torch.allclose(w_ov_shim._t, w_ov_ref, atol=1e-6)
 
 
 def test_seedvr2_heterog_multigpu_gpu1_24gb_and_budget_clamp_mutation() -> None:
@@ -2606,10 +2658,25 @@ def test_lab_luminance_weight_and_t_lat_session_frames() -> None:
     std_mix = float(out_mix.std(unbiased=False).item())
     assert abs(std_keep - std_wav) < 1e-4, f"luminance_weight=1.0 must preserve post-wavelet luma std {std_wav}, got {std_keep}"
     assert abs(std_match - std_ref) < 1e-4, f"luminance_weight=0.0 must match ref luma std {std_ref}, got {std_match}"
-    expected_mix = 0.8 * out_keep + 0.2 * out_match
-    assert torch.allclose(out_mix, expected_mix, atol=1e-4), "luminance_weight=0.8 must equal 0.8*keep + 0.2*match"
-    assert abs(std_mix - (0.8 * std_keep + 0.2 * std_match)) < 1e-4 and std_mix > 0.20, (
-        f"luminance_weight=0.8 inverted? std_mix={std_mix}, keep={std_keep}, match={std_match}"
+
+    def _cie_l_star(rgb: torch.Tensor) -> torch.Tensor:
+        c01 = rgb.clamp(0.0, 1.0)
+        lin = torch.where(c01 <= 0.04045, c01 / 12.92, ((c01 + 0.055) / 1.055).clamp_min(1e-8).pow(2.4))
+        y = 0.2126729 * lin[..., 0:1] + 0.7151522 * lin[..., 1:2] + 0.0721750 * lin[..., 2:3]
+        d3 = (6.0 / 29.0) ** 3
+        k = 1.0 / (3.0 * (6.0 / 29.0) ** 2)
+        fy = torch.where(y > d3, y.clamp_min(1e-8).pow(1.0 / 3.0), y * k + (4.0 / 29.0))
+        return 116.0 * fy - 16.0
+
+    expected_l_mix = 0.8 * _cie_l_star(out_keep) + 0.2 * _cie_l_star(out_match)
+    assert torch.allclose(_cie_l_star(out_mix), expected_l_mix, atol=1e-4), (
+        "luminance_weight=0.8 must linearly blend CIE L* as 0.8*L_keep + 0.2*L_match"
+    )
+    assert std_match < std_mix < std_keep and std_mix > 0.20, (
+        f"luminance_weight=0.8 monotonicity failed: std_mix={std_mix}, keep={std_keep}, match={std_match}"
+    )
+    assert abs(std_mix - (0.8 * std_keep + 0.2 * std_match)) < 5e-3, (
+        f"luminance_weight=0.8 std_mix drifted from sRGB blend estimate: std_mix={std_mix}, keep={std_keep}, match={std_match}"
     )
 
 
@@ -3156,6 +3223,218 @@ def test_r161_seedvr2_missing_pos_emb_fail_closed_and_discovery() -> None:
             )
 
 
+def test_seedvr2_960_raised_cosine_tail_overlap_and_linear_isolation() -> None:
+    """Verify SeedVR2 960 default, raised_cosine math, 768px fallback tail overlap, and linear isolation for other VSRs."""
+    import inspect
+    from pathlib import Path
+
+    root = Path(REPO_ROOT)
+
+    # 1) Defaults unified at 960 across manifest, node schema, signature, and workflow JSON
+    cfg_path = root / "configs" / "seedvr2" / "qf_native.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert cfg["vsr_config"]["default_tile_h"] == 960 and cfg["vsr_config"]["default_tile_w"] == 960
+    assert qf_vsr_seedvr2.QuantFuncSeedVR2Upscale.INPUT_TYPES()["required"]["tile_size"][1]["default"] == 960
+    assert inspect.signature(qf_vsr_seedvr2.QuantFuncSeedVR2Upscale.upscale).parameters["tile_size"].default == 960
+    wf_doc = json.loads((root / "example_workflows" / "QuantFunc-Upscale-SeedVR2-4K.json").read_text(encoding="utf-8"))
+    n5 = next(n for n in wf_doc["nodes"] if n["type"] == "QuantFuncSeedVR2Upscale")
+    assert n5["widgets_values"][7] == 960 and n5["widgets_values_named"]["tile_size"] == 960
+
+    # 2) Fallback tail overlap: 4K 3840x2160 with tile_size=960, overlap=64
+    _, _, rects_sv = qf_vsr_common.plan_vsr_tiles(
+        2160, 3840, num_frames=1, scale_factor=1, align_multiple=16,
+        tile_h=960, tile_w=960, overlap_h=64, overlap_w=64, actual_overlap_feather=True,
+    )
+    row0_sv = [r for r in rects_sv if r["out_y0"] == 0]
+    assert len(row0_sv) == 5
+    assert row0_sv[3]["feather_left"] == 64 and row0_sv[3]["feather_right"] == 768
+    assert row0_sv[4]["feather_left"] == 768 and row0_sv[4]["feather_right"] == 0
+    col0_sv = [r for r in rects_sv if r["out_x0"] == 0]
+    assert len(col0_sv) == 3
+    assert col0_sv[1]["feather_bottom"] == 656 and col0_sv[2]["feather_top"] == 656
+
+    # FlashVSR/RelayVSR/PSSR default (actual_overlap_feather=False) keeps exact legacy behavior
+    _, _, rects_leg = qf_vsr_common.plan_vsr_tiles(
+        2160, 3840, num_frames=1, scale_factor=1, align_multiple=16,
+        tile_h=960, tile_w=960, overlap_h=64, overlap_w=64,
+    )
+    row0_leg = [r for r in rects_leg if r["out_y0"] == 0]
+    assert row0_leg[3]["feather_right"] == 64 and row0_leg[4]["feather_left"] == 64
+    col0_leg = [r for r in rects_leg if r["out_x0"] == 0]
+    assert col0_leg[2]["feather_top"] == 64
+
+    # 2b) Native C-API path: even if native qf_upscale_plan_tiles emits nominal 64px feather,
+    #     actual_overlap_feather=True recomputes 768px/656px from actual adjacent tile coordinates!
+    class _NominalFeatherPlanLib:
+        def qf_version(self) -> bytes:
+            return b"0.0.31"
+
+        def qf_last_error(self) -> bytes:
+            return b""
+
+        def qf_default_upscale_tile_plan_params(self) -> qf_vsr_common.QFUpscaleTilePlanParams:
+            return qf_vsr_common.QFUpscaleTilePlanParams(struct_size=ctypes.sizeof(qf_vsr_common.QFUpscaleTilePlanParams))
+
+        def qf_upscale_plan_tiles(self, p_ptr: Any) -> int:
+            p = p_ptr._obj
+            ys = [(0, 960), (896, 1856), (1200, 2160)]
+            xs = [(0, 960), (896, 1856), (1792, 2752), (2688, 3648), (2880, 3840)]
+            total = len(ys) * len(xs)
+            p.out_num_tiles[0] = total
+            p.out_eff_tile_h[0] = 960
+            p.out_eff_tile_w[0] = 960
+            if p.out_tiles:
+                idx = 0
+                for yi, (oy0, oy1) in enumerate(ys):
+                    for xi, (ox0, ox1) in enumerate(xs):
+                        r = p.out_tiles[idx]
+                        r.in_x0, r.in_y0, r.in_x1, r.in_y1 = ox0, oy0, ox1, oy1
+                        r.out_x0, r.out_y0, r.out_x1, r.out_y1 = ox0, oy0, ox1, oy1
+                        r.feather_left = 64 if xi > 0 else 0
+                        r.feather_right = 64 if xi + 1 < len(xs) else 0
+                        r.feather_top = 64 if yi > 0 else 0
+                        r.feather_bottom = 64 if yi + 1 < len(ys) else 0
+                        r.tile_index = idx
+                        idx += 1
+            return qf_capi.QF_OK
+
+    mock_native = _NominalFeatherPlanLib()
+    with mock.patch.object(qf_vsr_common._vabi, "has_vsr_capi", return_value=True):
+        _, _, nat_sv = qf_vsr_common.plan_vsr_tiles(
+            2160, 3840, num_frames=1, scale_factor=1, align_multiple=16,
+            tile_h=960, tile_w=960, overlap_h=64, overlap_w=64, lib=mock_native, actual_overlap_feather=True,
+        )
+        _, _, nat_leg = qf_vsr_common.plan_vsr_tiles(
+            2160, 3840, num_frames=1, scale_factor=1, align_multiple=16,
+            tile_h=960, tile_w=960, overlap_h=64, overlap_w=64, lib=mock_native, actual_overlap_feather=False,
+        )
+    assert nat_sv[-1]["feather_left"] == 768 and nat_sv[-1]["feather_top"] == 656
+    assert nat_sv[0]["feather_left"] == 0 and nat_sv[0]["feather_top"] == 0
+    assert nat_sv[3]["feather_right"] == 768 and nat_sv[5]["feather_bottom"] == 656
+    assert nat_leg[-1]["feather_left"] == 64 and nat_leg[-1]["feather_top"] == 64
+
+    # 3) RaisedCosine 2-tile complementary sum == 1.0, overlapping ramps without torch.minimum, invalid curve rejected
+    dev = torch.device("cpu")
+    wa = qf_vsr_common.make_axis_blend_weights_1d(960, 0, 768, blend_curve="raised_cosine", device=dev, torch_mod=torch)
+    wb = qf_vsr_common.make_axis_blend_weights_1d(960, 768, 0, blend_curve="raised_cosine", device=dev, torch_mod=torch)
+    assert float(wa[0]) == 1.0 and float(wb[-1]) == 1.0
+    assert float((wa[960 - 768 :] + wb[:768] - 1.0).abs().max()) <= 1e-6
+    # 3-tile & clamped/overlapping ramps (ov_start + ov_end > length) match exact min(ramp_s, ramp_e)
+    import math as _math
+    w_ov = qf_vsr_common.make_axis_blend_weights_1d(64, 48, 48, blend_curve="raised_cosine", device=dev, torch_mod=torch)
+    ramp_s_exp = torch.ones(64, dtype=torch.float32)
+    t48 = (torch.arange(48, dtype=torch.float32) + 0.5) / 48.0
+    ramp_s_exp[:48] = ((1.0 - torch.cos(t48 * _math.pi)) * 0.5).clamp(min=1e-6)
+    ramp_e_exp = torch.ones(64, dtype=torch.float32)
+    ramp_e_exp[16:] = ((1.0 - torch.cos((1.0 - t48) * _math.pi)) * 0.5).clamp(min=1e-6)
+    assert torch.allclose(w_ov, torch.minimum(ramp_s_exp, ramp_e_exp), atol=1e-6)
+    assert float(w_ov.min()) >= 1e-6 and float(w_ov.max()) <= 1.0
+    assert torch.allclose(w_ov, w_ov.flip(0), atol=1e-6)
+    _assert_raises(
+        ValueError, qf_vsr_common.make_axis_blend_weights_1d, 64, 16, 16,
+        blend_curve="invalid_curve", device=dev, torch_mod=torch,
+    )
+
+    # 4) Verify default linear curve stays byte-for-byte identical to legacy linear ramp
+    w_lin = qf_vsr_common.make_axis_blend_weights_1d(32, 8, 8, device=dev, torch_mod=torch)
+    exp_head = torch.arange(1, 9, dtype=torch.float32) / 9.0
+    assert torch.equal(w_lin[:8], exp_head)
+    assert torch.equal(w_lin[24:], exp_head.flip(0))
+    assert not torch.allclose(w_lin[:8], qf_vsr_common.make_axis_blend_weights_1d(32, 8, 8, blend_curve="raised_cosine", device=dev, torch_mod=torch)[:8])
+
+    # 5) 3-tile raised_cosine normalized blend through run_tiled_upscale reconstructs constant 0.5 exactly
+    out_rc = qf_vsr_common.run_tiled_upscale(
+        torch.zeros((1, 64, 192, 3), dtype=torch.float32), 64, 192,
+        scale_factor=1, align_multiple=16, tile_size=96, tile_overlap=32,
+        vram_budget_bytes=24 * 1024 * 1024 * 1024, bytes_per_out_px=128,
+        tile_fn=lambda _t, th, tw, _r: torch.full((1, th, tw, 3), 0.5, dtype=torch.float32),
+        torch_mod=torch, blend_curve="raised_cosine", actual_overlap_feather=True,
+    )
+    assert torch.allclose(out_rc, torch.full_like(out_rc, 0.5), atol=1e-6)
+
+    # 6) Runtime spy verifying proportional_map=True forwards actual_overlap_feather=True
+    from qf_internal.vsr import execute_step as _vsr_exec_step
+    seen_plan_flags: list[bool] = []
+    real_plan = _vsr_exec_step._vtp.plan_vsr_tiles
+
+    def _spy_plan(*args: Any, **kwargs: Any) -> Any:
+        seen_plan_flags.append(bool(kwargs.get("actual_overlap_feather", False)))
+        return real_plan(*args, **kwargs)
+
+    with mock.patch.object(_vsr_exec_step._vtp, "plan_vsr_tiles", side_effect=_spy_plan):
+        out_prop = qf_vsr_common.run_tiled_upscale(
+            torch.zeros((1, 64, 128, 3), dtype=torch.float32), 100, 200,
+            scale_factor=None, align_multiple=16, tile_size=80, tile_overlap=16,
+            vram_budget_bytes=24 * 1024 * 1024 * 1024, bytes_per_out_px=128,
+            tile_fn=lambda _t, th, tw, _r: torch.full((1, th, tw, 3), 0.25, dtype=torch.float32),
+            torch_mod=torch, blend_curve="raised_cosine", actual_overlap_feather=True,
+        )
+    assert seen_plan_flags == [True]
+    assert torch.allclose(out_prop, torch.full_like(out_prop, 0.25), atol=1e-6)
+
+    # 6b) Runtime call spy proving SeedVR2 upscale() passes blend_curve="raised_cosine" + actual_overlap_feather=True
+    seen_sv_kwargs: list[dict[str, Any]] = []
+    real_run_tiled = qf_vsr_common.run_tiled_upscale
+
+    def _spy_run_tiled(*args: Any, **kwargs: Any) -> Any:
+        seen_sv_kwargs.append({"blend_curve": kwargs.get("blend_curve"), "actual_overlap_feather": kwargs.get("actual_overlap_feather")})
+        return real_run_tiled(*args, **kwargs)
+
+    fake_pipe_sv = {
+        "family": "seedvr2",
+        "primary_device_id": 0,
+        "vram_budget_mb": 0,
+        "_context_emb_resolved": True,
+        "_runner": lambda **_kw: torch.full((int(_kw["frames"].shape[0]), _kw["out_h"], _kw["out_w"], 3), 0.5, dtype=torch.float32),
+    }
+    with mock.patch.object(qf_vsr_common, "run_tiled_upscale", side_effect=_spy_run_tiled):
+        qf_vsr_seedvr2.QuantFuncSeedVR2Upscale().upscale(
+            fake_pipe_sv,
+            torch.zeros((1, 64, 64, 3), dtype=torch.float32),
+            target_resolution=128,
+            batch_size=1,
+            color_correction="none",
+            tile_size=80,
+            tile_overlap=16,
+        )
+    assert seen_sv_kwargs == [{"blend_curve": "raised_cosine", "actual_overlap_feather": True}]
+    for other in ("flashvsr.py", "relayvsr.py", "pssr.py"):
+        src_o = (root / "qf_internal" / "vsr" / other).read_text(encoding="utf-8")
+        assert "raised_cosine" not in src_o and "actual_overlap_feather" not in src_o, other
+
+    # 7) Executable mutation: disabling native _apply_actual_overlap_feathers leaves nominal 64px,
+    #    and mutating the Python fallback inline overlap formula hardcodes tail feather back to 64.
+    tsp_path = root / "qf_internal" / "vsr" / "tile_stream_planner.py"
+    tsp_src = tsp_path.read_text(encoding="utf-8")
+    anchor = '"feather_left": ov_left if actual_overlap_feather else (eff_ov_w if xi > 0 else 0),'
+    post_nat = "        if actual_overlap_feather:\n            _apply_actual_overlap_feathers(rects)"
+    assert anchor in tsp_src and tsp_src.count(post_nat) == 1 and tsp_src.count("_apply_actual_overlap_feathers(rects)") == 1
+    mut_nat_ns: dict[str, Any] = {"__file__": str(tsp_path), "__name__": "_mut_tsp_nat64", "__package__": "qf_internal.vsr"}
+    exec(compile(tsp_src.replace(post_nat, "        if False:\n            _apply_actual_overlap_feathers(rects)", 1), str(tsp_path), "exec"), mut_nat_ns)  # noqa: S102
+    with mock.patch.object(mut_nat_ns["_vabi"], "has_vsr_capi", return_value=True):
+        _, _, bad_nat = mut_nat_ns["plan_vsr_tiles"](
+            2160, 3840, num_frames=1, scale_factor=1, align_multiple=16,
+            tile_h=960, tile_w=960, overlap_h=64, overlap_w=64, lib=mock_native, actual_overlap_feather=True,
+        )
+    assert [r for r in bad_nat if r["out_y0"] == 0][4]["feather_left"] == 64
+
+    mut_ns: dict[str, Any] = {"__file__": str(tsp_path), "__name__": "_mut_tsp_64", "__package__": "qf_internal.vsr"}
+    exec(compile(tsp_src.replace(anchor, '"feather_left": eff_ov_w if xi > 0 else 0,', 1), str(tsp_path), "exec"), mut_ns)  # noqa: S102
+    _, _, bad_rects = mut_ns["plan_vsr_tiles"](
+        2160, 3840, num_frames=1, scale_factor=1, align_multiple=16,
+        tile_h=960, tile_w=960, overlap_h=64, overlap_w=64, actual_overlap_feather=True,
+    )
+    bad_row0 = [r for r in bad_rects if r["out_y0"] == 0]
+    assert bad_row0[4]["feather_left"] == 64 and bad_row0[4]["feather_left"] != 768
+
+    # 8) Executable mutation: flipping default blend_curve breaks linear parity
+    assert 'blend_curve: str = "linear"' in tsp_src
+    mut_lin: dict[str, Any] = {"__file__": str(tsp_path), "__name__": "_mut_tsp_rc_def", "__package__": "qf_internal.vsr"}
+    exec(compile(tsp_src.replace('blend_curve: str = "linear"', 'blend_curve: str = "raised_cosine"', 1), str(tsp_path), "exec"), mut_lin)  # noqa: S102
+    bad_lin = mut_lin["make_axis_blend_weights_1d"](32, 8, 8, device=dev, torch_mod=torch)
+    assert not torch.equal(bad_lin[:8], exp_head)
+
+
 def run_all() -> None:
     test_seedvr2_loader_auth_and_parallel_config()
     test_seedvr2_upscale_video_rgba_tiling_and_color_fix()
@@ -3171,7 +3450,8 @@ def run_all() -> None:
     test_lab_luminance_weight_and_t_lat_session_frames()
     test_seedvr2_native_multigpu_reconcile_entitlement_and_fail_closed()
     test_r161_seedvr2_missing_pos_emb_fail_closed_and_discovery()
-    print("OK: vsr_seedvr2_node_test passed (14/14)")
+    test_seedvr2_960_raised_cosine_tail_overlap_and_linear_isolation()
+    print("OK: vsr_seedvr2_node_test passed (15/15)")
 
 
 if __name__ == "__main__":

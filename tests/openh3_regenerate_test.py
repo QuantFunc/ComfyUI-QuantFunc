@@ -166,12 +166,12 @@ def test_silence_audio_framing_and_missing_guidance() -> None:
         _write_safetensors_raw(sil, {"audio_latent": ("F32", [1, 124, 64], arr.numpy().tobytes())})
 
         t124 = qhr.load_and_frame_silence_audio(str(sil), 124, torch_mod=torch)
-        assert tuple(t124.shape) == (1, 124, 64)
+        assert tuple(t124.shape) == (1, 32, 2, 124)
         t65 = qhr.load_and_frame_silence_audio(str(sil), 65, torch_mod=torch)
-        assert tuple(t65.shape) == (1, 65, 64)
+        assert tuple(t65.shape) == (1, 32, 2, 65)
         t200 = qhr.load_and_frame_silence_audio(str(sil), 200, torch_mod=torch)
-        assert tuple(t200.shape) == (1, 200, 64)
-        assert torch.equal(t200[:, 123, :], t200[:, 199, :])
+        assert tuple(t200.shape) == (1, 32, 2, 200)
+        assert torch.equal(t200[:, :, :, 123], t200[:, :, :, 199])
 
         # Non-finite payload rejected
         bad_sil = Path(tmp) / "bad_silence.safetensors"
@@ -453,7 +453,9 @@ def test_openh3_native_capi_non_runner_e2e_and_qf_modelpatcher_resolution() -> N
 
         def qf_xfm_set_sharp_branches(self, xfm: Any, sp: Any, cp: Any, strength: Any) -> int:
             assert int(getattr(xfm, "value", xfm)) == xfm_h
-            calls["sharp"] = (sp, cp, float(getattr(strength, "value", strength)))
+            val = (sp, cp, float(getattr(strength, "value", strength)))
+            calls["sharp"] = val
+            calls.setdefault("sharp_hist", []).append(val)
             return qf_capi.QF_OK
 
         def qf_xfm_set_step_roi(self, xfm: Any, ptr: Any) -> int:
@@ -555,6 +557,7 @@ def test_openh3_native_capi_non_runner_e2e_and_qf_modelpatcher_resolution() -> N
             latent_tile_size=64,
             latent_tile_overlap=8,
             decode_output=True,
+            freeze_clean_audio=True,
             _folder_paths=fp,
         )
         assert calls["ensure"] == 1
@@ -563,7 +566,8 @@ def test_openh3_native_capi_non_runner_e2e_and_qf_modelpatcher_resolution() -> N
         exp_bp_h = min((eff_tile // 2) * 32, 2176)
         assert calls["bp_dims"] == [(exp_bp_w, exp_bp_h)]
         assert exp_bp_w < 3840
-        assert calls["sharp"] is not None and abs(calls["sharp"][2] - 0.8) < 1e-6
+        assert calls.get("sharp_hist") and abs(calls["sharp_hist"][0][2] - 0.8) < 1e-6
+        assert calls["sharp_hist"][-1] == (None, None, 0.0)
         # Cached upscaler handle stays resident across calls until LRU eviction or clear_upscaler_cache().
         assert calls["up_create"] == 1 and calls["up_run"] == 1 and calls["up_destroy"] == 0
         assert calls["up_in_norm_ok"] is True and calls["up_sharpness"] == [1]
@@ -588,6 +592,7 @@ def test_openh3_native_capi_non_runner_e2e_and_qf_modelpatcher_resolution() -> N
             latent_tile_size=64,
             latent_tile_overlap=8,
             decode_output=False,
+            freeze_clean_audio=True,
             _folder_paths=fp,
         )
         assert calls["up_create"] == 1 and calls["up_run"] == 2 and calls["up_destroy"] == 0
@@ -774,6 +779,7 @@ def test_openh3_5p0_p1_4k_bp_sigma0_multidiffusion_ensure_and_last_error() -> No
             latent_tile_size=128,
             latent_tile_overlap=16,
             decode_output=False,
+            freeze_clean_audio=True,
             _folder_paths=fp,
         )
         assert ensure_calls == 1  # unconditional ensure() hot-syncs even when xfm was already populated
@@ -802,6 +808,7 @@ def test_openh3_5p0_p1_4k_bp_sigma0_multidiffusion_ensure_and_last_error() -> No
             latent_tile_size=128,
             latent_tile_overlap=16,
             decode_output=False,
+            freeze_clean_audio=True,
             _folder_paths=fp,
         )
         assert ensure_calls == 2
@@ -820,6 +827,7 @@ def test_openh3_5p0_p1_4k_bp_sigma0_multidiffusion_ensure_and_last_error() -> No
             latent_tile_size=128,
             latent_tile_overlap=16,
             decode_output=False,
+            freeze_clean_audio=True,
             _folder_paths=fp,
         )
         assert not torch.equal(out_4k_a["samples"], out_4k_diff["samples"])
@@ -848,6 +856,7 @@ def test_openh3_5p0_p1_4k_bp_sigma0_multidiffusion_ensure_and_last_error() -> No
             latent_tile_size=128,
             latent_tile_overlap=16,
             decode_output=False,
+            freeze_clean_audio=True,
             _folder_paths=fp,
         )
         assert lib_seam.bp_dims == [(2048, 1440)]
@@ -875,6 +884,7 @@ def test_openh3_5p0_p1_4k_bp_sigma0_multidiffusion_ensure_and_last_error() -> No
             refine_steps=3,
             tile_mode="full",
             decode_output=False,
+            freeze_clean_audio=True,
             _folder_paths=fp,
         )
         assert lib_2k_direct.bp_dims == [(2560, 1440)]
@@ -914,6 +924,7 @@ def test_openh3_5p0_p1_4k_bp_sigma0_multidiffusion_ensure_and_last_error() -> No
                     refine_steps=1,
                     tile_mode="full",
                     decode_output=False,
+                    freeze_clean_audio=True,
                     _folder_paths=fp,
                 )
             finally:
@@ -945,6 +956,7 @@ def test_openh3_5p0_p1_4k_bp_sigma0_multidiffusion_ensure_and_last_error() -> No
                 sharp_model="minimax_h3_lms_v1.0_r64.safetensors",
                 tile_mode="tiled" if fail_op == "roi" else "auto",
                 decode_output=False,
+                freeze_clean_audio=True,
                 _folder_paths=fp,
                 match=diag.decode("utf-8").split(":")[1],
             )
@@ -962,6 +974,7 @@ def test_openh3_5p0_p1_4k_bp_sigma0_multidiffusion_ensure_and_last_error() -> No
             variant="regenerate_2k",
             target_resolution="2k",
             decode_output=False,
+            freeze_clean_audio=True,
             _folder_paths=fp,
             match="qf_xfm_session_begin",
         )
@@ -1107,6 +1120,7 @@ def test_openh3_upscaler_cache_lru_low_vram_and_auto_tile_t32() -> None:
                 tile_mode="auto",
                 latent_tile_size=0,
                 decode_output=False,
+                freeze_clean_audio=True,
                 _folder_paths=fp,
             )
             assert out_2k["regen_meta"]["latent_tile_size"] == 160
@@ -1130,6 +1144,7 @@ def test_openh3_upscaler_cache_lru_low_vram_and_auto_tile_t32() -> None:
                 tile_mode="auto",
                 latent_tile_size=0,
                 decode_output=False,
+                freeze_clean_audio=True,
                 _folder_paths=fp,
             )
             assert out_4k["regen_meta"]["latent_tile_size"] == 160
@@ -1149,6 +1164,7 @@ def test_openh3_upscaler_cache_lru_low_vram_and_auto_tile_t32() -> None:
                 tile_mode="tiled",
                 latent_tile_size=64,
                 decode_output=False,
+                freeze_clean_audio=True,
                 _folder_paths=fp,
             )
             assert out_expl_tiled["regen_meta"]["latent_tile_size"] == 64
@@ -1165,6 +1181,7 @@ def test_openh3_upscaler_cache_lru_low_vram_and_auto_tile_t32() -> None:
                 tile_mode="auto",
                 latent_tile_size=128,
                 decode_output=False,
+                freeze_clean_audio=True,
                 _folder_paths=fp,
             )
             assert out_expl_auto["regen_meta"]["latent_tile_size"] == 128
@@ -1180,6 +1197,7 @@ def test_openh3_upscaler_cache_lru_low_vram_and_auto_tile_t32() -> None:
                 upscale_model="up_2.safetensors",
                 refine_steps=1,
                 decode_output=False,
+                freeze_clean_audio=True,
                 _folder_paths=fp,
             )
             assert lib.up_create == 2 and len(lib.up_destroy) == 0
@@ -1194,6 +1212,7 @@ def test_openh3_upscaler_cache_lru_low_vram_and_auto_tile_t32() -> None:
                 upscale_model="up_3.safetensors",
                 refine_steps=1,
                 decode_output=False,
+                freeze_clean_audio=True,
                 _folder_paths=fp,
             )
             assert lib.up_create == 3 and len(lib.up_destroy) == 1
@@ -1214,6 +1233,7 @@ def test_openh3_upscaler_cache_lru_low_vram_and_auto_tile_t32() -> None:
                 tile_mode="auto",
                 latent_tile_size=0,
                 decode_output=False,
+                freeze_clean_audio=True,
                 _folder_paths=fp,
             )
             assert out_t4["regen_meta"]["latent_tile_size"] == 112
@@ -1234,6 +1254,7 @@ def test_openh3_upscaler_cache_lru_low_vram_and_auto_tile_t32() -> None:
                 tile_mode="auto",
                 latent_tile_size=0,
                 decode_output=False,
+                freeze_clean_audio=True,
                 _folder_paths=fp,
             )
             assert out_6g["regen_meta"]["latent_tile_size"] == 64
@@ -1254,6 +1275,7 @@ def test_openh3_upscaler_cache_lru_low_vram_and_auto_tile_t32() -> None:
                 tile_mode="auto",
                 latent_tile_size=0,
                 decode_output=False,
+                freeze_clean_audio=True,
                 _folder_paths=fp,
             )
             assert out_cap["regen_meta"]["latent_tile_size"] == 64
@@ -1433,6 +1455,7 @@ def test_upscaler_cache_multithread_lock_safety() -> None:
                         refine_steps=1,
                         tile_mode="full",
                         decode_output=False,
+                        freeze_clean_audio=True,
                         _folder_paths=fp,
                     )
                     if (step + tid) % 3 == 0:
@@ -1532,6 +1555,7 @@ def test_openh3_regen_dial_opts_passthrough_and_tiled_bp_dims() -> None:
 
         # 1) Real QFModelPatcher topology: dial_opts() lives on model.model (inner QFH3Model),
         #    while tiled 4K shrinks bp_dims to active tile size (2048x2048).
+        #    8-step Stage-2 preserves dial sparse={"topk": 16}; <=4-step forces {"enabled": False}.
         lib = _DialAuditLib()
         mp_dial = SimpleNamespace(
             model=SimpleNamespace(
@@ -1547,19 +1571,38 @@ def test_openh3_regen_dial_opts_passthrough_and_tiled_bp_dims() -> None:
             fake_vae,
             base_pos,
             base_samples,
-            variant="regenerate_2k",
+            variant="regenerate_2k_ic",
             target_resolution="4k",
-            refine_steps=1,
+            refine_steps=8,
             tile_mode="tiled",
             latent_tile_size=128,
             decode_output=False,
+            freeze_clean_audio=True,
             _folder_paths=fp,
         )
         assert lib.bp_dims == [(2048, 2048)]
         assert lib.sess_opts[0]["attention_backend"] == "int8"
         assert lib.sess_opts[0]["sparse"] == {"topk": 16}
 
-        # 2) tile_mode="full" preserves full 4K bp_dims, and failing inner dial_opts() degrades gracefully.
+        # 2) <=4-step forces sparse={"enabled": False} (even when dial_opts returns {"topk": 16} or fails);
+        #    tile_mode="full" preserves full 4K bp_dims.
+        qhr.QuantFuncOpenH3Regenerate().regenerate(
+            mp_dial,
+            fake_vae,
+            base_pos,
+            base_samples,
+            variant="regenerate_2k",
+            target_resolution="4k",
+            refine_steps=1,
+            tile_mode="tiled",
+            latent_tile_size=128,
+            decode_output=False,
+            freeze_clean_audio=True,
+            _folder_paths=fp,
+        )
+        assert lib.sess_opts[1]["attention_backend"] == "int8"
+        assert lib.sess_opts[1]["sparse"] == {"enabled": False}
+
         def _broken_dial() -> dict[str, Any]:
             raise RuntimeError("_video_enhance not configured")
 
@@ -1579,11 +1622,12 @@ def test_openh3_regen_dial_opts_passthrough_and_tiled_bp_dims() -> None:
             refine_steps=1,
             tile_mode="full",
             decode_output=False,
+            freeze_clean_audio=True,
             _folder_paths=fp,
         )
-        assert lib.bp_dims == [(2048, 2048), (3840, 2176)]
-        assert "attention_backend" not in lib.sess_opts[1]
-        assert "sparse" not in lib.sess_opts[1]
+        assert lib.bp_dims == [(2048, 2048), (2048, 2048), (3840, 2176)]
+        assert "attention_backend" not in lib.sess_opts[2]
+        assert lib.sess_opts[2]["sparse"] == {"enabled": False}
 
         # 3) Mutation arm: removing model.model unwrap drops inner dial_opts() from QFModelPatcher
         qhr_path = PLUGIN_ROOT / "qf_internal" / "vsr" / "openh3_regen.py"
@@ -1609,12 +1653,13 @@ def test_openh3_regen_dial_opts_passthrough_and_tiled_bp_dims() -> None:
             fake_vae,
             base_pos,
             base_samples,
-            variant="regenerate_2k",
+            variant="regenerate_2k_ic",
             target_resolution="4k",
-            refine_steps=1,
+            refine_steps=8,
             tile_mode="tiled",
             latent_tile_size=128,
             decode_output=False,
+            freeze_clean_audio=True,
             _folder_paths=fp,
         )
         assert "attention_backend" not in mut_lib.sess_opts[0]
@@ -1744,6 +1789,7 @@ def test_openh3_regen_6gb_upscaler_budget_unload_and_token_tags() -> None:
                         tile_mode="tiled",
                         latent_tile_size=128,
                         decode_output=True,
+                        freeze_clean_audio=True,
                         _folder_paths=fp,
                     )
                     assert lib.up_cfgs == [{"vram_budget_mb": 6144}]
@@ -1766,6 +1812,7 @@ def test_openh3_regen_6gb_upscaler_budget_unload_and_token_tags() -> None:
                         tile_mode="tiled",
                         latent_tile_size=128,
                         decode_output=True,
+                        freeze_clean_audio=True,
                         _folder_paths=fp,
                     )
                     assert lib.up_cfgs == [{"vram_budget_mb": 6144}, {"vram_budget_mb": 16384}]
@@ -1906,6 +1953,7 @@ def test_openh3_regen_6gb_unload_uint64_max_empty_cache_and_bf16_euler() -> None
                     tile_mode="tiled",
                     latent_tile_size=128,
                     decode_output=True,
+                    freeze_clean_audio=True,
                     _folder_paths=fp,
                 )
             assert lib_5632.up_cfgs == [{"vram_budget_mb": 5632}]
@@ -1966,6 +2014,7 @@ def test_openh3_regen_6gb_unload_uint64_max_empty_cache_and_bf16_euler() -> None
                     tile_mode="tiled",
                     latent_tile_size=128,
                     decode_output=True,
+                    freeze_clean_audio=True,
                     _folder_paths=fp,
                 )
             assert lib_48g.up_cfgs == [{"vram_budget_mb": 48 * 1024}]
@@ -1994,6 +2043,7 @@ def test_openh3_regen_6gb_unload_uint64_max_empty_cache_and_bf16_euler() -> None
                     tile_mode="tiled",
                     latent_tile_size=128,
                     decode_output=True,
+                    freeze_clean_audio=True,
                     _folder_paths=fp,
                 )
             assert lib_l40s.up_unloads == []
@@ -2021,6 +2071,7 @@ def test_openh3_regen_6gb_unload_uint64_max_empty_cache_and_bf16_euler() -> None
                     tile_mode="tiled",
                     latent_tile_size=128,
                     decode_output=True,
+                    freeze_clean_audio=True,
                     _folder_paths=fp,
                 )
             assert lib_24g.xfm_unloads == [0, 8 * gib]
@@ -2050,6 +2101,7 @@ def test_openh3_regen_6gb_unload_uint64_max_empty_cache_and_bf16_euler() -> None
                     tile_mode="tiled",
                     latent_tile_size=128,
                     decode_output=True,
+                    freeze_clean_audio=True,
                     _folder_paths=fp,
                 )
             assert lib_est.xfm_unloads == [0]
@@ -2078,6 +2130,7 @@ def test_openh3_regen_6gb_unload_uint64_max_empty_cache_and_bf16_euler() -> None
                     tile_mode="tiled",
                     latent_tile_size=128,
                     decode_output=True,
+                    freeze_clean_audio=True,
                     _folder_paths=fp,
                 )
             assert len(lib_nat.xfm_unloads) == 2 and lib_nat.xfm_unloads[0] == 0 and lib_nat.xfm_unloads[1] > 2 * gib
@@ -2108,6 +2161,7 @@ def test_openh3_regen_6gb_unload_uint64_max_empty_cache_and_bf16_euler() -> None
                     tile_mode="tiled",
                     latent_tile_size=128,
                     decode_output=True,
+                    freeze_clean_audio=True,
                     _folder_paths=fp,
                 )
             assert len(lib_fvae.xfm_unloads) == 2 and lib_fvae.xfm_unloads[0] == 0 and lib_fvae.xfm_unloads[1] > 5 * gib
@@ -2139,6 +2193,7 @@ def test_openh3_regen_6gb_unload_uint64_max_empty_cache_and_bf16_euler() -> None
                     tile_mode="tiled",
                     latent_tile_size=128,
                     decode_output=True,
+                    freeze_clean_audio=True,
                     _folder_paths=fp,
                 )
             assert vae_unloads == [("cpu", 3 * gib), ("cpu", 3 * gib)]
@@ -2176,6 +2231,7 @@ def test_openh3_regen_6gb_unload_uint64_max_empty_cache_and_bf16_euler() -> None
                         tile_mode="tiled",
                         latent_tile_size=128,
                         decode_output=True,
+                        freeze_clean_audio=True,
                         _folder_paths=fp,
                     )
                 assert lib_mut_u.xfm_unloads == [0]
@@ -2218,6 +2274,7 @@ def test_openh3_regen_6gb_unload_uint64_max_empty_cache_and_bf16_euler() -> None
                     seed=42,
                     tile_mode="full",
                     decode_output=False,
+                    freeze_clean_audio=True,
                     _folder_paths=fp,
                 )
             assert len(recorded_steps) == 3
@@ -2260,6 +2317,7 @@ def test_openh3_regen_6gb_unload_uint64_max_empty_cache_and_bf16_euler() -> None
                         seed=42,
                         tile_mode="full",
                         decode_output=False,
+                        freeze_clean_audio=True,
                         _folder_paths=fp,
                     )
                 assert not torch.equal(mut_out_euler["samples"], cur_fp32)
@@ -2403,6 +2461,7 @@ def test_openh3_native_multigpu_reconcile_entitlement_and_fail_closed() -> None:
                 refine_steps=3,
                 tile_mode="full",
                 decode_output=False,
+                freeze_clean_audio=True,
                 _folder_paths=fp,
             )
             assert out_1g["regen_meta"]["parallel"] is None
@@ -2420,6 +2479,7 @@ def test_openh3_native_multigpu_reconcile_entitlement_and_fail_closed() -> None:
                 tile_mode="full",
                 decode_output=False,
                 parallel_config={"devices": [0], "strategy": "auto"},
+                freeze_clean_audio=True,
                 _folder_paths=fp,
                 _sm_probe=lambda _i: 89,
                 _device_count_probe=lambda: 2,
@@ -2487,6 +2547,7 @@ def test_openh3_native_multigpu_reconcile_entitlement_and_fail_closed() -> None:
                 tile_mode="full",
                 decode_output=False,
                 parallel_config={"devices": [0, 1], "strategy": "ulysses_sp"},
+                freeze_clean_audio=True,
                 _folder_paths=fp,
                 _sm_probe=lambda _i: 89,
                 _device_count_probe=lambda: 2,
@@ -2511,6 +2572,7 @@ def test_openh3_native_multigpu_reconcile_entitlement_and_fail_closed() -> None:
                 tile_mode="full",
                 decode_output=False,
                 parallel_config=None,
+                freeze_clean_audio=True,
                 _folder_paths=fp,
                 _sm_probe=lambda _i: 89,
                 _device_count_probe=lambda: 2,
@@ -2731,6 +2793,7 @@ def test_stable_ctx_key_and_nonfinite_vel_guard() -> None:
                 latent_tile_size=tile_size if tile_size > 0 else 64,
                 latent_tile_overlap=8,
                 decode_output=False,
+                freeze_clean_audio=True,
                 _folder_paths=fp,
             )
         return step_log, len(step_log)
@@ -2871,6 +2934,7 @@ def test_openh3_regen_refine_passthrough_and_default() -> None:
                 refine_steps=3,
                 tile_mode="full",
                 decode_output=False,
+                freeze_clean_audio=True,
                 _folder_paths=_stub_folder_paths(root),
             )
         return seen
@@ -2927,6 +2991,1169 @@ def test_openh3_regen_refine_passthrough_and_default() -> None:
     exec(compile(qhr_src.replace(anchor, "    eff_ref_fn = None\n", 1), str(qhr_path), "exec"), mut_ns)  # noqa: S102
     mut_opts = _run_with_refine(mut_ns["QuantFuncOpenH3Regenerate"], version=b"0.0.30", steps=2, anchor="auto")[-1]
     assert "refine_steps" not in mut_opts and "refine_step_pct" not in mut_opts
+
+
+def test_nested_av_latent_roundtrip_and_mutations():
+    class _FakeNestedTensor:
+        is_nested = True
+
+        def __init__(self, tensors):
+            self._tensors = tuple(tensors)
+
+        def unbind(self):
+            return self._tensors
+
+    def _run_regen(mod_obj, samples_in):
+        pos_in = [[torch.zeros((1, 4, 4096), dtype=torch.float32), {}]]
+        lib = SimpleNamespace(qf_version=lambda: b"0.0.31", qf_last_error=lambda: b"")
+        mp = SimpleNamespace(
+            model=SimpleNamespace(_qf=SimpleNamespace(lib=lib, xfm=0xE010, device_id=0, ensure=lambda: None))
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_safetensors_raw(
+                root / "silence_audio_124f.safetensors",
+                {"audio_latent": ("F32", [1, 124, 64], torch.zeros((1, 124, 64), dtype=torch.float32).numpy().tobytes())},
+            )
+            fp = _stub_folder_paths(root)
+            with (
+                _mock.patch.dict(
+                    mod_obj.QuantFuncOpenH3Regenerate.regenerate.__globals__,
+                    {"_execute_native_openh3_regenerate": lambda *_a, **_kw: out_vid_24},
+                ),
+                _mock.patch.object(torch.cuda, "is_available", return_value=False),
+            ):
+                out_dict, _ = mod_obj.QuantFuncOpenH3Regenerate().regenerate(
+                    mp,
+                    None,
+                    pos_in,
+                    samples_in,
+                    variant="regenerate_2k",
+                    target_resolution="custom",
+                    target_width=64,
+                    target_height=64,
+                    upscale_model="none",
+                    refine_steps=3,
+                    tile_mode="full",
+                    decode_output=False,
+                    silence_audio_file="auto",
+                    _folder_paths=fp,
+                )
+        return out_dict
+
+    import importlib.util
+
+    vid_24 = torch.zeros((1, 24, 2, 4, 4), dtype=torch.float32)
+    out_vid_24 = torch.full_like(vid_24, 7.0)
+    aud_32 = torch.ones((1, 32, 16), dtype=torch.float32)
+
+    # Positive 1: NestedTensor-like input preserves container class, refined 24ch video, 32ch audio, and audio_samples
+    out_nested = _run_regen(qhr, {"samples": _FakeNestedTensor((vid_24, aud_32))})
+    s_nested = out_nested["samples"]
+    assert getattr(s_nested, "is_nested", False) is True
+    assert type(s_nested) is _FakeNestedTensor
+    assert s_nested.unbind()[0].shape[1] == 24
+    assert torch.equal(s_nested.unbind()[0], out_vid_24)
+    aud_for_vae = s_nested.unbind()[-1] if getattr(s_nested, "is_nested", False) else s_nested
+    assert aud_for_vae.shape[1] == 32
+    assert torch.equal(aud_for_vae, aud_32)
+    assert torch.equal(out_nested["audio_samples"], aud_32)
+
+    # Positive 2: tuple nested input wraps as NestedTensor when comfy.nested_tensor is importable, else tuple
+    has_comfy_nested = (
+        importlib.util.find_spec("comfy") is not None
+        and importlib.util.find_spec("comfy.nested_tensor") is not None
+    )
+    out_tuple = _run_regen(qhr, {"samples": (vid_24, aud_32)})
+    s_tuple = out_tuple["samples"]
+    if has_comfy_nested:
+        assert getattr(s_tuple, "is_nested", False) is True
+        assert s_tuple.unbind()[0].shape[1] == 24
+        assert torch.equal(s_tuple.unbind()[0], out_vid_24)
+        assert s_tuple.unbind()[-1].shape[1] == 32
+        assert torch.equal(s_tuple.unbind()[-1], aud_32)
+    else:
+        assert isinstance(s_tuple, tuple)
+        assert s_tuple[0].shape[1] == 24
+        assert torch.equal(s_tuple[0], out_vid_24)
+        assert s_tuple[-1].shape[1] == 32
+        assert torch.equal(s_tuple[-1], aud_32)
+
+    # Negative / boundary: plain non-nested tensor stays non-nested (with and without audio_samples)
+    for plain_in in (
+        {"samples": vid_24},
+        {"samples": vid_24, "audio_samples": aud_32},
+    ):
+        out_plain = _run_regen(qhr, plain_in)
+        s_plain = out_plain["samples"]
+        assert torch.is_tensor(s_plain)
+        assert not getattr(s_plain, "is_nested", False)
+        assert s_plain.shape[1] == 24
+        assert torch.equal(s_plain, out_vid_24)
+
+    # Mutation: disabling was_nested repacking breaks simulated VAEDecodeAudio (gets 24ch instead of 32ch)
+    qhr_path = PLUGIN_ROOT / "qf_internal" / "vsr" / "openh3_regen.py"
+    qhr_src = qhr_path.read_text(encoding="utf-8")
+    anchor = "        if was_nested and aud_lat is not None:\n"
+    assert anchor in qhr_src
+    mut_ns: dict[str, Any] = {
+        "__file__": str(qhr_path),
+        "__name__": "_mut_qhr_drop_nested",
+        "__package__": "qf_internal.vsr",
+    }
+    exec(compile(qhr_src.replace(anchor, "        if False:\n", 1), str(qhr_path), "exec"), mut_ns)  # noqa: S102
+    mut_mod = SimpleNamespace(**mut_ns)
+    mut_out = _run_regen(mut_mod, {"samples": _FakeNestedTensor((vid_24, aud_32))})
+    mut_s = mut_out["samples"]
+    mut_aud = mut_s.unbind()[-1] if getattr(mut_s, "is_nested", False) else mut_s
+    _assert_raises(AssertionError, lambda: (_ for _ in ()).throw(AssertionError()) if mut_aud.shape[1] != 32 else None)
+    assert mut_aud.shape[1] == 24
+
+
+def test_decoded_5d_video_flattened_to_4d_image_and_mutation():
+    vid_24 = torch.zeros((1, 24, 2, 4, 4), dtype=torch.float32)
+    aud_32 = torch.ones((1, 32, 16), dtype=torch.float32)
+    pos_in = [[torch.zeros((1, 4, 4096), dtype=torch.float32), {}]]
+
+    def _run_decode(mod_obj, fake_decoded, *, decode_output=True):
+        lib = SimpleNamespace(qf_version=lambda: b"0.0.31", qf_last_error=lambda: b"")
+        mp = SimpleNamespace(
+            model=SimpleNamespace(_qf=SimpleNamespace(lib=lib, xfm=0xE020, device_id=0, ensure=lambda: None))
+        )
+        fake_vae = SimpleNamespace(decode=lambda _lat: fake_decoded)
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = _stub_folder_paths(Path(tmp))
+            with (
+                _mock.patch.dict(
+                    mod_obj.QuantFuncOpenH3Regenerate.regenerate.__globals__,
+                    {"_execute_native_openh3_regenerate": lambda *_a, **_kw: vid_24},
+                ),
+                _mock.patch.object(torch.cuda, "is_available", return_value=False),
+            ):
+                _lat, img = mod_obj.QuantFuncOpenH3Regenerate().regenerate(
+                    mp,
+                    fake_vae,
+                    pos_in,
+                    {"samples": vid_24, "audio_samples": aud_32},
+                    variant="regenerate_2k",
+                    target_resolution="custom",
+                    target_width=64,
+                    target_height=64,
+                    upscale_model="none",
+                    refine_steps=3,
+                    tile_mode="full",
+                    decode_output=decode_output,
+                    silence_audio_file="auto",
+                    _folder_paths=fp,
+                )
+        return img
+
+    # Positive: 5D [B, T, H, W, C] outputs (B=1 and B=2) are flattened to 4D [B*T, H, W, C]
+    for b, t in ((1, 12), (2, 6)):
+        img_5d = torch.arange(b * t * 64 * 64 * 3, dtype=torch.float32).reshape(b, t, 64, 64, 3)
+        out_img = _run_decode(qhr, img_5d)
+        assert out_img.ndim == 4
+        assert tuple(out_img.shape) == (b * t, 64, 64, 3)
+        assert torch.equal(out_img, img_5d.reshape(b * t, 64, 64, 3))
+
+    # Negative / boundary: already-4D decode and decode_output=False stay 4D unchanged
+    img_4d = torch.ones((12, 64, 64, 3), dtype=torch.float32)
+    out_4d = _run_decode(qhr, img_4d)
+    assert out_4d.ndim == 4 and tuple(out_4d.shape) == (12, 64, 64, 3)
+    out_nodecode = _run_decode(qhr, img_4d, decode_output=False)
+    assert out_nodecode.ndim == 4 and tuple(out_nodecode.shape) == (1, 64, 64, 3)
+
+    # Mutation: removing the 5D->4D flatten leaves a 5D tensor that breaks 4D IMAGE contract
+    qhr_path = PLUGIN_ROOT / "qf_internal" / "vsr" / "openh3_regen.py"
+    qhr_src = qhr_path.read_text(encoding="utf-8")
+    anchor = '        if out_img is not None and torch.is_tensor(out_img) and out_img.ndim == len(("b", "t", "h", "w", "c")):\n'
+    assert anchor in qhr_src
+    mut_ns: dict[str, Any] = {
+        "__file__": str(qhr_path),
+        "__name__": "_mut_qhr_no_5d_flatten",
+        "__package__": "qf_internal.vsr",
+    }
+    exec(compile(qhr_src.replace(anchor, "        if False:\n", 1), str(qhr_path), "exec"), mut_ns)  # noqa: S102
+    mut_img = _run_decode(SimpleNamespace(**mut_ns), torch.zeros((1, 12, 64, 64, 3), dtype=torch.float32))
+    _assert_raises(AssertionError, lambda: (_ for _ in ()).throw(AssertionError()) if mut_img.ndim != 4 else None)
+    assert mut_img.ndim == 5
+
+
+def test_openh3_part2_av_conds_step_av_sparse_and_mutations() -> None:
+    """Cover 2k_ic av_conds/ref_patch/lifetime, real QFStepAvParams & ModelSamplingAV, sparse<=4 vs 8, stereo & mutations."""
+    import io
+    import contextlib
+    import gc
+    import weakref
+
+    class _AvAuditLib(_OpenH3AbiV17StubMixin):
+        def __init__(self, *, vid_vel_scale: float = 0.0, aud_vel_fn: Any = None) -> None:
+            self.vid_vel_scale = vid_vel_scale
+            self.aud_vel_fn = aud_vel_fn
+            self.sess_opts: list[dict[str, Any]] = []
+            self.rois: list[tuple[int, int, int, int, int, int, int, int] | None] = []
+            self.av_calls: list[dict[str, Any]] = []
+            self.step_calls = 0
+            self.begin_cb: Any = None
+            self.end_cb: Any = None
+
+        def qf_version(self) -> bytes:
+            return b"0.0.31"
+
+        def qf_last_error(self) -> bytes:
+            return b""
+
+        def qf_xfm_set_step_roi(self, _x: Any, p: Any) -> int:
+            if not p:
+                self.rois.append(None)
+            else:
+                r = p._obj
+                self.rois.append((
+                    int(r.target_patch_y0), int(r.target_patch_x0),
+                    int(r.target_full_ph), int(r.target_full_pw),
+                    int(r.ref_patch_y0), int(r.ref_patch_x0),
+                    int(r.ref_patch_h), int(r.ref_patch_w),
+                ))
+            return qf_capi.QF_OK
+
+        def qf_default_session_begin_params(self) -> qf_capi.QFSessionBeginParams:
+            return qf_capi.QFSessionBeginParams(struct_size=ctypes.sizeof(qf_capi.QFSessionBeginParams))
+
+        def qf_xfm_session_begin(self, _x: Any, bp_ptr: Any, out_s: Any) -> int:
+            raw = bp_ptr._obj.options_json.decode("utf-8") if bp_ptr._obj.options_json else "{}"
+            opts = json.loads(raw)
+            self.sess_opts.append(opts)
+            if callable(self.begin_cb):
+                self.begin_cb(opts)
+            out_s._obj.value = 0xE501
+            return qf_capi.QF_OK
+
+        def qf_xfm_session_end(self, _s: Any) -> int:
+            if callable(self.end_cb):
+                self.end_cb()
+            return qf_capi.QF_OK
+
+        def qf_default_step_params(self) -> qf_capi.QFStepParams:
+            return qf_capi.QFStepParams(struct_size=ctypes.sizeof(qf_capi.QFStepParams))
+
+        def qf_default_step_av_params(self) -> qf_capi.QFStepAvParams:
+            return qf_capi.QFStepAvParams(struct_size=ctypes.sizeof(qf_capi.QFStepAvParams))
+
+        def qf_xfm_step(self, _s: Any, _sp: Any) -> int:
+            self.step_calls += 1
+            return qf_capi.QF_OK
+
+        def qf_xfm_step_av(self, _s: Any, avp_ptr: Any) -> int:
+            avp = avp_ptr._obj
+            a_dims = tuple(int(d) for d in avp.audio_dims)
+            n_el = a_dims[0] * a_dims[1] * a_dims[2]
+            raw_in = ctypes.string_at(avp.audio_latent_in, n_el * 4)
+            aud_in_t = torch.frombuffer(bytearray(raw_in), dtype=torch.float32).reshape(a_dims[:3]).clone()
+            vel_t = self.aud_vel_fn(aud_in_t, len(self.av_calls), avp) if callable(self.aud_vel_fn) else torch.zeros_like(aud_in_t)
+            ctypes.memmove(avp.audio_velocity_out, vel_t.contiguous().numpy().tobytes(), n_el * 4)
+            self.av_calls.append({
+                "struct_size": int(avp.struct_size),
+                "audio_dims": a_dims,
+                "audio_dtype": int(avp.audio_dtype),
+                "audio_scale": float(avp.audio_scale),
+                "audio_capacity": int(avp.audio_velocity_out_capacity),
+                "audio_reference_active": int(avp.audio_reference_active),
+                "step_index": int(avp.base.step_index),
+                "total_steps": int(avp.base.total_steps),
+                "aud_in": aud_in_t,
+            })
+            return qf_capi.QF_OK
+
+    class _FakeNested:
+        is_nested = True
+
+        def __init__(self, parts: tuple[Any, ...]) -> None:
+            self._parts = parts
+
+        def unbind(self) -> tuple[Any, ...]:
+            return self._parts
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        sil = root / "silence_audio_124f.safetensors"
+        _write_safetensors_raw(
+            sil,
+            {"audio_latent": ("F32", [1, 124, 64], torch.zeros((1, 124, 64), dtype=torch.float32).numpy().tobytes())},
+        )
+        fp = _stub_folder_paths(root)
+        pos_in = [[torch.zeros((1, 4, 4096), dtype=torch.float32), {}]]
+
+        # 1) Stereo L != R pack/unpack round-trip & 4D silence framing
+        aud_stereo = torch.zeros((1, 32, 2, 10), dtype=torch.float32)
+        aud_stereo[:, :, 0, :] = torch.arange(320, dtype=torch.float32).reshape(1, 32, 10) + 1.0
+        aud_stereo[:, :, 1, :] = -(torch.arange(320, dtype=torch.float32).reshape(1, 32, 10) + 100.0)
+        packed = qhr._pack_h3_audio_3d(aud_stereo)
+        assert tuple(packed.shape) == (1, 20, 32)
+        unpacked = qhr._unpack_h3_audio_4d(packed)
+        assert torch.equal(unpacked, aud_stereo)
+
+        # U-3 real production silence_audio_124f.safetensors layout: key="audio_latents", BF16, [stereo=2, C=32, Ta=207]
+        sil_real = root / "silence_real_u3.safetensors"
+        arr_real = torch.zeros((2, 32, 207), dtype=torch.bfloat16)
+        arr_real[0, 5, 19] = 1.25
+        arr_real[1, 5, 19] = -2.5
+        arr_real[0, 31, 206] = 0.75
+        arr_real_bytes = arr_real.view(torch.uint8).numpy().tobytes()
+        _write_safetensors_raw(sil_real, {"dummy": ("F32", [2, 2], b"\x00" * 16), "audio_latents": ("BF16", [2, 32, 207], arr_real_bytes)})
+        framed_real_207 = qhr.load_and_frame_silence_audio(str(sil_real), 207, torch_mod=torch)
+        assert tuple(framed_real_207.shape) == (1, 32, 2, 207) and framed_real_207.dtype == torch.float32
+        assert float(framed_real_207[0, 5, 0, 19]) == 1.25 and float(framed_real_207[0, 5, 1, 19]) == -2.5
+        assert float(framed_real_207[0, 31, 0, 206]) == 0.75
+        # Crop and pad strictly along canonical Ta (dim=-1), never corrupting C=32
+        framed_real_64 = qhr.load_and_frame_silence_audio(str(sil_real), 64, torch_mod=torch)
+        assert tuple(framed_real_64.shape) == (1, 32, 2, 64) and float(framed_real_64[0, 5, 1, 19]) == -2.5
+        framed_real_220 = qhr.load_and_frame_silence_audio(str(sil_real), 220, torch_mod=torch)
+        assert tuple(framed_real_220.shape) == (1, 32, 2, 220) and float(framed_real_220[0, 31, 0, 219]) == 0.75
+        # 4D [1, 2, 32, Ta] layout framing + normalization
+        sil_4d_chc = root / "sil4d_chc.safetensors"
+        arr_4d_chc = arr_real.unsqueeze(0)
+        _write_safetensors_raw(sil_4d_chc, {"audio_latents": ("BF16", [1, 2, 32, 207], arr_4d_chc.view(torch.uint8).numpy().tobytes())})
+        framed_chc = qhr.load_and_frame_silence_audio(str(sil_4d_chc), 32, torch_mod=torch)
+        assert tuple(framed_chc.shape) == (1, 32, 2, 32)
+        assert float(framed_chc[0, 5, 0, 19]) == 1.25 and float(framed_chc[0, 5, 1, 19]) == -2.5
+        # Packed 3D [1, 2*Ta, 32] (e.g. [1, 16, 32] with Ta=8): both stereo channels 0 & 1 preserved!
+        sil_packed = root / "sil_packed.safetensors"
+        arr_pk = torch.zeros((1, 16, 32), dtype=torch.float32)
+        arr_pk[0, 0:8, 3] = 1.5
+        arr_pk[0, 8:16, 3] = -3.5
+        _write_safetensors_raw(sil_packed, {"audio_latent": ("F32", [1, 16, 32], arr_pk.numpy().tobytes())})
+        framed_pk = qhr.load_and_frame_silence_audio(str(sil_packed), 8, torch_mod=torch)
+        assert tuple(framed_pk.shape) == (1, 32, 2, 8)
+        assert torch.allclose(framed_pk[0, 3, 0, :], torch.full((8,), 1.5))
+        assert torch.allclose(framed_pk[0, 3, 1, :], torch.full((8,), -3.5))
+        # End-to-end regenerate() call with t_lat=37 (124 video frames) keeps all 207 audio frames intact
+        lib_u3 = _AvAuditLib()
+        mp_u3 = SimpleNamespace(model=SimpleNamespace(_qf=SimpleNamespace(lib=lib_u3, xfm=0xF107, ensure=lambda: None)))
+        with tempfile.TemporaryDirectory() as u3_tmp:
+            u3_root = Path(u3_tmp)
+            _write_safetensors_raw(u3_root / "silence_audio_124f.safetensors", {"audio_latents": ("BF16", [2, 32, 207], arr_real_bytes)})
+            vid_37 = torch.zeros((1, 24, 37, 4, 4), dtype=torch.float32)
+            qhr.QuantFuncOpenH3Regenerate().regenerate(
+                mp_u3, None, pos_in, {"samples": vid_37},
+                variant="regenerate_2k", target_resolution="custom", target_width=64, target_height=64,
+                upscale_model="none", refine_steps=1, tile_mode="full", freeze_clean_audio=True,
+                decode_output=False, silence_audio_file="auto", _folder_paths=_stub_folder_paths(u3_root),
+            )
+        assert lib_u3.sess_opts[0]["audio_dims"] == [1, 32, 2, 207]
+        assert lib_u3.av_calls[0]["audio_dims"] == (1, 414, 32, 0)
+        unp_u3 = qhr._unpack_h3_audio_4d(lib_u3.av_calls[0]["aud_in"])
+        assert float(unp_u3[0, 5, 0, 19]) == 1.25 and float(unp_u3[0, 5, 1, 19]) == -2.5
+
+        sil_4d = root / "sil4d.safetensors"
+        arr_4d = torch.zeros((1, 32, 2, 124), dtype=torch.float32)
+        arr_4d[:, 0, 1, 7] = 3.5
+        _write_safetensors_raw(sil_4d, {"audio_latent": ("F32", [1, 32, 2, 124], arr_4d.numpy().tobytes())})
+        framed_4d = qhr.load_and_frame_silence_audio(str(sil_4d), 16, torch_mod=torch)
+        assert tuple(framed_4d.shape) == (1, 32, 2, 16) and float(framed_4d[0, 0, 1, 7]) == 3.5
+
+        # 2D [64, 124] & [124, 64] normalize FIRST then frame along canonical Ta (never raises OPENH3_AUD_SHAPE!)
+        sil_2d_ct = root / "sil2d_ct.safetensors"
+        arr_2d_ct = torch.arange(64 * 124, dtype=torch.float32).reshape(64, 124)
+        _write_safetensors_raw(sil_2d_ct, {"audio_latent": ("F32", [64, 124], arr_2d_ct.numpy().tobytes())})
+        framed_2d_ct = qhr.load_and_frame_silence_audio(str(sil_2d_ct), 16, torch_mod=torch)
+        assert tuple(framed_2d_ct.shape) == (1, 32, 2, 16)
+        assert torch.equal(framed_2d_ct, arr_2d_ct.reshape(2, 32, 124).permute(1, 0, 2).unsqueeze(0)[:, :, :, :16])
+
+        sil_2d_tc = root / "sil2d_tc.safetensors"
+        arr_2d_tc = torch.arange(124 * 64, dtype=torch.float32).reshape(124, 64)
+        _write_safetensors_raw(sil_2d_tc, {"audio_latent": ("F32", [124, 64], arr_2d_tc.numpy().tobytes())})
+        framed_2d_tc = qhr.load_and_frame_silence_audio(str(sil_2d_tc), 16, torch_mod=torch)
+        assert tuple(framed_2d_tc.shape) == (1, 32, 2, 16)
+        assert torch.equal(framed_2d_tc, arr_2d_tc.reshape(124, 2, 32).permute(2, 1, 0).unsqueeze(0)[:, :, :, :16])
+
+        # Ambiguous 2D [64, 64] MUST match [1, 64, 64] ([Ta, 64] priority over [64, Ta])
+        arr_2d_sq = torch.arange(64 * 64, dtype=torch.float32).reshape(64, 64)
+        assert torch.equal(
+            qhr._normalize_h3_audio_latent_4d(arr_2d_sq, torch),
+            qhr._normalize_h3_audio_latent_4d(arr_2d_sq.unsqueeze(0), torch),
+        )
+
+        # Illegal 4D & 5D silence audio assets fail closed
+        bad_sil_4d = root / "bad_sil4d.safetensors"
+        _write_safetensors_raw(bad_sil_4d, {"audio_latent": ("F32", [1, 16, 2, 124], torch.zeros((1, 16, 2, 124), dtype=torch.float32).numpy().tobytes())})
+        _assert_raises(ValueError, qhr.load_and_frame_silence_audio, str(bad_sil_4d), 16, torch_mod=torch, match="OPENH3_AUD_SHAPE")
+        bad_sil_5d = root / "bad_sil5d.safetensors"
+        _write_safetensors_raw(bad_sil_5d, {"audio_latent": ("F32", [1, 1, 32, 2, 4], torch.zeros((1, 1, 32, 2, 4), dtype=torch.float32).numpy().tobytes())})
+        _assert_raises(ValueError, qhr.load_and_frame_silence_audio, str(bad_sil_5d), 4, torch_mod=torch, match="OPENH3_AUD_SHAPE")
+
+        # _normalize_h3_audio_latent_4d: 3D [1, Ta, 64], 3D [1, 2*Ta, 32], fp16/bf16 positive casts, non-floating rejected
+        aud_3d_64 = torch.arange(1 * 10 * 64, dtype=torch.float32).reshape(1, 10, 64)
+        norm_64 = qhr._normalize_h3_audio_latent_4d(aud_3d_64, torch)
+        assert tuple(norm_64.shape) == (1, 32, 2, 10) and norm_64.dtype == torch.float32
+        assert torch.equal(norm_64, aud_3d_64.reshape(1, 10, 2, 32).permute(0, 3, 2, 1))
+        norm_32 = qhr._normalize_h3_audio_latent_4d(packed, torch)
+        assert tuple(norm_32.shape) == (1, 32, 2, 10) and torch.equal(norm_32, aud_stereo)
+        for fdt in (torch.float16, torch.bfloat16):
+            norm_f = qhr._normalize_h3_audio_latent_4d(aud_stereo.to(dtype=fdt), torch)
+            assert norm_f.dtype == torch.float32 and tuple(norm_f.shape) == (1, 32, 2, 10)
+        for bad_dt in (torch.int64, torch.bool, torch.uint8):
+            _assert_raises(
+                ValueError, qhr._normalize_h3_audio_latent_4d,
+                torch.zeros((1, 32, 2, 4), dtype=bad_dt), torch, match="OPENH3_AUD_SHAPE",
+            )
+
+        # 2) Separate ms.shift vs ms.audio_shift vs ms.audio_scale (audio_scale=2.5 != shift_v/shift_a=4.0!)
+        ms_av = SimpleNamespace(shift=12.0, audio_shift=3.0, audio_scale=2.5)
+        # Also verify ms present with audio_shift=None inherits shift_v (families/h3.py:439 parity)
+        assert qhr._resolve_openh3_model_sampling(SimpleNamespace(model_sampling=SimpleNamespace(shift=10.0, audio_shift=None)), None) == (10.0, 10.0, 1.0)
+        lib_ic = _AvAuditLib(aud_vel_fn=lambda a, idx, _avp: torch.full_like(a, float(idx % 2 + 1)))
+        vid_in = torch.full((1, 24, 2, 16, 16), 0.25, dtype=torch.float32)
+        # Keep pointer-lifetime check: verify ref tensor passed to session_begin stays alive across GC
+        alive_in_begin: list[bool] = []
+        alive_in_end: list[bool] = []
+        ref_holder_wrefs: list[weakref.ReferenceType[Any]] = []
+        vid_noncontig = vid_in.permute(0, 1, 2, 4, 3)  # non-contiguous -> forces fresh contiguous copy
+        assert not vid_noncontig.is_contiguous()
+
+        def _check_ref_alive(opts: dict[str, Any]) -> None:
+            avc = opts.get("av_conds") or []
+            if avc:
+                ptr_val = int(avc[0]["latent_ptr"], 16)
+                gc.collect()
+                matched = [
+                    o for o in gc.get_objects()
+                    if torch.is_tensor(o) and o.ndim == 5 and int(o.data_ptr()) == ptr_val
+                ]
+                alive_in_begin.append(bool(matched))
+                if matched:
+                    ref_holder_wrefs.append(weakref.ref(matched[0]))
+
+        def _check_ref_alive_at_end() -> None:
+            gc.collect()
+            alive_in_end.append(bool(ref_holder_wrefs and ref_holder_wrefs[0]() is not None))
+
+        lib_ic.begin_cb = _check_ref_alive
+        lib_ic.end_cb = _check_ref_alive_at_end
+        captured_buf = io.StringIO()
+        mp_ic = SimpleNamespace(
+            model=SimpleNamespace(
+                _qf=SimpleNamespace(lib=lib_ic, xfm=0xF101, ensure=lambda: None),
+                model_sampling=ms_av,
+                dial_opts=lambda: {"attention_backend": "int8", "sparse": {"topk": 32}},
+            )
+        )
+        with contextlib.redirect_stdout(captured_buf), contextlib.redirect_stderr(captured_buf):
+            out_ic, _ = qhr.QuantFuncOpenH3Regenerate().regenerate(
+                mp_ic,
+                None,
+                pos_in,
+                {"samples": _FakeNested((vid_noncontig, aud_stereo.clone()))},
+                variant="regenerate_2k_ic",
+                target_resolution="4k",
+                upscale_model="none",
+                refine_steps=3,
+                tile_mode="tiled",
+                latent_tile_size=128,
+                latent_tile_overlap=16,
+                freeze_clean_audio=False,
+                decode_output=False,
+                _folder_paths=fp,
+            )
+        assert alive_in_begin == [True]
+        assert alive_in_end == [True]
+        # After regenerate returns, ref_vid_keep was cleared in finally: so the temporary copy can be collected
+        gc.collect()
+        assert ref_holder_wrefs and ref_holder_wrefs[0]() is None
+        # No raw latent_ptr leaked to logs
+        assert "latent_ptr" not in captured_buf.getvalue()
+        assert hex(int(vid_noncontig.data_ptr())) not in captured_buf.getvalue()
+        opts_ic = lib_ic.sess_opts[0]
+        assert opts_ic["sparse"] == {"enabled": False}
+        assert opts_ic["audio_dims"] == [1, 32, 2, 10]
+        assert opts_ic["av_sigma_shift_video"] == 12.0
+        assert opts_ic["av_sigma_shift_audio"] == 3.0
+        assert len(opts_ic["av_conds"]) == 1
+        assert opts_ic["av_conds"][0]["kind"] == "video"
+        assert opts_ic["av_conds"][0]["latent_dims"] == [1, 24, 2, 16, 16]
+        # Multi-tile ref_patch_* strictly within ref grid (8x8)
+        tile_rois = [r for r in lib_ic.rois if r is not None]
+        assert len(tile_rois) > 1
+        for _py0, _px0, _fph, _fpw, ry0, rx0, rh, rw in tile_rois:
+            assert 0 <= ry0 < 8 and 0 <= rx0 < 8 and rh >= 1 and rw >= 1
+            assert ry0 + rh <= 8 and rx0 + rw <= 8
+        # Real QFStepAvParams contract
+        assert lib_ic.step_calls == 0 and len(lib_ic.av_calls) > 1
+        av0 = lib_ic.av_calls[0]
+        assert av0["struct_size"] == ctypes.sizeof(qf_capi.QFStepAvParams)
+        assert av0["audio_dims"] == (1, 20, 32, 0)
+        assert av0["audio_dtype"] == qf_capi.QF_DTYPE_FP32
+        assert av0["audio_scale"] == 2.5
+        assert av0["audio_capacity"] == 20 * 32 * 4
+        assert av0["audio_reference_active"] == 0
+        assert torch.equal(qhr._unpack_h3_audio_4d(av0["aud_in"]), aud_stereo)
+        # Multi-tile freeze_clean_audio=False averages tile velocities once per step and updates NestedTensor audio
+        sigmas_ic3 = qhr.build_openh3_regen_sigmas("regenerate_2k_ic", 3)
+        n_tiles = len(set((r[0], r[1]) for r in tile_rois))
+        expected_aud = aud_stereo.clone()
+        call_cursor = 0
+        for s_i in range(3):
+            dt = float(sigmas_ic3[s_i] - sigmas_ic3[s_i + 1])
+            avg_v = sum(float((call_cursor + t_i) % 2 + 1) for t_i in range(n_tiles)) / float(n_tiles)
+            expected_aud = expected_aud - avg_v * dt
+            call_cursor += n_tiles
+        out_samples = out_ic["samples"]
+        assert getattr(out_samples, "is_nested", False) is True
+        assert torch.allclose(out_samples.unbind()[1], expected_aud, atol=1e-5)
+        assert torch.allclose(out_ic["audio_samples"], expected_aud, atol=1e-5)
+
+        # 3) Absent model_sampling -> shift_v=12.0, shift_a=3.0, audio_scale=1.0 (NOT 4.0!); freeze_clean_audio=True preserves audio
+        lib_frz = _AvAuditLib(aud_vel_fn=lambda a, _idx, _avp: torch.full_like(a, 5.0))
+        mp_frz = SimpleNamespace(
+            model=SimpleNamespace(
+                _qf=SimpleNamespace(lib=lib_frz, xfm=0xF102, ensure=lambda: None),
+                dial_opts=lambda: {"sparse": {"topk": 16}},
+            )
+        )
+        out_frz, _ = qhr.QuantFuncOpenH3Regenerate().regenerate(
+            mp_frz,
+            None,
+            pos_in,
+            {"samples": _FakeNested((vid_in, aud_stereo.clone()))},
+            variant="regenerate_2k",
+            target_resolution="custom",
+            target_width=64,
+            target_height=64,
+            upscale_model="none",
+            refine_steps=2,
+            tile_mode="full",
+            freeze_clean_audio=True,
+            decode_output=False,
+            _folder_paths=fp,
+        )
+        assert lib_frz.sess_opts[0]["av_sigma_shift_video"] == 12.0
+        assert lib_frz.sess_opts[0]["av_sigma_shift_audio"] == 3.0
+        assert "av_conds" not in lib_frz.sess_opts[0]
+        assert lib_frz.av_calls[0]["audio_scale"] == 1.0
+        assert torch.equal(out_frz["samples"].unbind()[1], aud_stereo)
+        assert torch.equal(out_frz["audio_samples"], aud_stereo)
+
+        # 3b) Single-tile (tile_mode="full") freeze_clean_audio=False Euler update & post-update overflow non-finite check
+        lib_st = _AvAuditLib(aud_vel_fn=lambda a, idx, _avp: torch.full_like(a, float(idx + 1)))
+        mp_st = SimpleNamespace(model=SimpleNamespace(_qf=SimpleNamespace(lib=lib_st, xfm=0xF105, ensure=lambda: None)))
+        out_st, _ = qhr.QuantFuncOpenH3Regenerate().regenerate(
+            mp_st, None, pos_in, {"samples": _FakeNested((vid_in, aud_stereo.clone()))},
+            variant="regenerate_2k", target_resolution="custom", target_width=64, target_height=64,
+            upscale_model="none", refine_steps=2, tile_mode="full", freeze_clean_audio=False,
+            decode_output=False, _folder_paths=fp,
+        )
+        sig2 = qhr.build_openh3_regen_sigmas("regenerate_2k", 2)
+        exp_st_aud = aud_stereo.clone()
+        for s_i in range(2):
+            exp_st_aud = exp_st_aud - float(s_i + 1) * float(sig2[s_i] - sig2[s_i + 1])
+        assert torch.allclose(out_st["samples"].unbind()[1], exp_st_aud, atol=1e-5)
+        assert torch.allclose(out_st["audio_samples"], exp_st_aud, atol=1e-5)
+
+        lib_ovf_av = _AvAuditLib(aud_vel_fn=lambda a, _idx, _avp: torch.full_like(a, -3.4e38))
+        aud_ovf = torch.full((1, 32, 2, 10), 3.4e38, dtype=torch.float32)
+        _assert_raises(
+            RuntimeError,
+            qhr.QuantFuncOpenH3Regenerate().regenerate,
+            SimpleNamespace(model=SimpleNamespace(_qf=SimpleNamespace(lib=lib_ovf_av, xfm=0xF106, ensure=lambda: None))),
+            None, pos_in, {"samples": vid_in, "audio_samples": aud_ovf},
+            variant="regenerate_2k", target_resolution="custom", target_width=64, target_height=64,
+            upscale_model="none", refine_steps=1, tile_mode="full", freeze_clean_audio=False,
+            decode_output=False, _folder_paths=fp,
+            match="non-finite updated audio latent",
+        )
+
+        # 4) Custom model_sampling + 1/2/3/4/8-step sparse policy (<=4 disables with JSON object, 8 preserves!)
+        for var, steps, exp_sparse in (
+            ("regenerate_2k", 1, {"enabled": False}),
+            ("regenerate_2k", 2, {"enabled": False}),
+            ("regenerate_2k", 3, {"enabled": False}),
+            ("regenerate_2k_ic", 4, {"enabled": False}),
+            ("regenerate_2k_ic", 8, {"topk": 64}),
+        ):
+            lib_sp = _AvAuditLib()
+            mp_sp = SimpleNamespace(
+                model=SimpleNamespace(
+                    _qf=SimpleNamespace(lib=lib_sp, xfm=0xF103, ensure=lambda: None),
+                    model_sampling=SimpleNamespace(shift=10.0, audio_shift=2.5, audio_scale=1.75),
+                    dial_opts=lambda: {"sparse": {"topk": 64}},
+                )
+            )
+            qhr.QuantFuncOpenH3Regenerate().regenerate(
+                mp_sp, None, pos_in, {"samples": vid_in, "audio_samples": aud_stereo},
+                variant=var, target_resolution="custom", target_width=64, target_height=64,
+                upscale_model="none", refine_steps=steps, tile_mode="full", decode_output=False, _folder_paths=fp,
+            )
+            assert lib_sp.sess_opts[0]["sparse"] == exp_sparse and isinstance(lib_sp.sess_opts[0]["sparse"], dict)
+            assert lib_sp.sess_opts[0]["av_sigma_shift_video"] == 10.0
+            assert lib_sp.sess_opts[0]["av_sigma_shift_audio"] == 2.5
+            assert lib_sp.av_calls[0]["audio_scale"] == 1.75
+
+        # 5) Negative controls: NaN ref_vid_lat (no raw ptr leak), bad model_sampling, OPENH3_AUD_SHAPE, NaN audio vel
+        bad_vid = vid_in.clone()
+        bad_vid[0, 0, 0, 0, 0] = float("nan")
+        err_vid = _assert_raises(
+            ValueError,
+            qhr.QuantFuncOpenH3Regenerate().regenerate,
+            mp_ic, None, pos_in, {"samples": bad_vid, "audio_samples": aud_stereo},
+            variant="regenerate_2k_ic", target_resolution="custom", target_width=64, target_height=64,
+            upscale_model="none", refine_steps=3, tile_mode="full", decode_output=False, _folder_paths=fp,
+            match="non-finite",
+        )
+        assert hex(int(bad_vid.data_ptr())) not in err_vid
+
+        for bad_shape in (
+            (2, 32, 2, 10), (1, 16, 2, 10), (1, 32, 3, 10), (1, 32, 2, 0),
+            (1, 15, 32), (1, 10, 17), (1, 32, 2, 10, 1),
+        ):
+            _assert_raises(
+                ValueError,
+                qhr._normalize_h3_audio_latent_4d,
+                torch.zeros(bad_shape, dtype=torch.float32),
+                torch,
+                match="OPENH3_AUD_SHAPE",
+            )
+        bad_aud_nan = aud_stereo.clone()
+        bad_aud_nan[0, 0, 0, 0] = float("nan")
+        _assert_raises(ValueError, qhr._normalize_h3_audio_latent_4d, bad_aud_nan, torch, match="OPENH3_AUD_SHAPE")
+
+        for bad_ms in (
+            SimpleNamespace(shift=0.0, audio_shift=3.0, audio_scale=1.0),
+            SimpleNamespace(shift=12.0, audio_shift=float("nan"), audio_scale=1.0),
+            SimpleNamespace(shift=12.0, audio_shift=3.0, audio_scale=True),
+            SimpleNamespace(shift=12.0, audio_shift=3.0, audio_scale=-1.0),
+            SimpleNamespace(shift=12.0, audio_shift=3.0, audio_scale=1e39),   # float32 overflow -> inf
+            SimpleNamespace(shift=12.0, audio_shift=3.0, audio_scale=1e-50),  # float32 underflow -> 0.0
+        ):
+            _assert_raises(ValueError, qhr._resolve_openh3_model_sampling, SimpleNamespace(model_sampling=bad_ms), None)
+
+        # Missing qf_xfm_step_av with freeze_clean_audio=False MUST fail closed!
+        class _NoStepAvLib(_OpenH3AbiV17StubMixin):
+            def qf_version(self) -> bytes:
+                return b"0.0.31"
+            def qf_last_error(self) -> bytes:
+                return b""
+            def qf_xfm_set_step_roi(self, _x: Any, _p: Any) -> int:
+                return qf_capi.QF_OK
+            def qf_default_session_begin_params(self) -> qf_capi.QFSessionBeginParams:
+                return qf_capi.QFSessionBeginParams(struct_size=ctypes.sizeof(qf_capi.QFSessionBeginParams))
+            def qf_xfm_session_begin(self, _x: Any, _bp: Any, out_s: Any) -> int:
+                out_s._obj.value = 0xE601
+                return qf_capi.QF_OK
+            def qf_xfm_session_end(self, _s: Any) -> int:
+                return qf_capi.QF_OK
+            def qf_default_step_params(self) -> qf_capi.QFStepParams:
+                return qf_capi.QFStepParams(struct_size=ctypes.sizeof(qf_capi.QFStepParams))
+            def qf_xfm_step(self, _s: Any, _sp: Any) -> int:
+                return qf_capi.QF_OK
+
+        _assert_raises(
+            RuntimeError,
+            qhr.QuantFuncOpenH3Regenerate().regenerate,
+            SimpleNamespace(model=SimpleNamespace(_qf=SimpleNamespace(lib=_NoStepAvLib(), xfm=0xF301, ensure=lambda: None))),
+            None, pos_in, {"samples": vid_in, "audio_samples": aud_stereo},
+            variant="regenerate_2k", target_resolution="custom", target_width=64, target_height=64,
+            upscale_model="none", refine_steps=1, tile_mode="full", freeze_clean_audio=False,
+            decode_output=False, _folder_paths=fp, match="qf_xfm_step_av",
+        )
+
+        # sharp_model="none" resets residual sharp_bank_, and 2K-IC resets INSIDE _begin/_end_handle_native_call
+        sharp_log: list[tuple[Any, Any, float, int]] = []
+
+        class _SharpAndEndErrLib(_AvAuditLib):
+            def __init__(self, *, end_rc: int = 0, step_rc: int = 0, reset_rc: int = 0, reset_exc: bool = False) -> None:
+                super().__init__()
+                self.end_rc = end_rc
+                self.step_rc = step_rc
+                self.reset_rc = reset_rc
+                self.reset_exc = reset_exc
+                self.handle_ref: Any = None
+            def qf_xfm_set_sharp_branches(self, _x: Any, sp: Any, cp: Any, s: Any) -> int:
+                act = int(getattr(self.handle_ref, "_active_native_calls", -1)) if self.handle_ref is not None else -1
+                sv = float(getattr(s, "value", s))
+                sharp_log.append((sp, cp, sv, act))
+                if sp is None and cp is None:
+                    if self.reset_exc:
+                        raise RuntimeError("boom_sharp_reset")
+                    if self.reset_rc != 0:
+                        return self.reset_rc
+                return qf_capi.QF_OK
+            def qf_xfm_step_av(self, s: Any, avp_ptr: Any) -> int:
+                if self.step_rc != 0:
+                    return self.step_rc
+                return super().qf_xfm_step_av(s, avp_ptr)
+            def qf_xfm_session_end(self, _s: Any) -> int:
+                return self.end_rc
+
+        lib_sh_none = _SharpAndEndErrLib()
+        h_sh_none = SimpleNamespace(lib=lib_sh_none, xfm=0xF302, ensure=lambda: None, _active_native_calls=0, current_session=None)
+        lib_sh_none.handle_ref = h_sh_none
+        qhr.QuantFuncOpenH3Regenerate().regenerate(
+            SimpleNamespace(model=SimpleNamespace(_qf=h_sh_none)),
+            None, pos_in, {"samples": vid_in, "audio_samples": aud_stereo},
+            variant="regenerate_2k", target_resolution="custom", target_width=64, target_height=64,
+            upscale_model="none", sharp_model="none", refine_steps=1, tile_mode="full",
+            freeze_clean_audio=True, decode_output=False, _folder_paths=fp,
+        )
+        assert sharp_log == [(None, None, 0.0, 1)] and h_sh_none._active_native_calls == 0
+
+        sharp_log.clear()
+        lms_f = root / "minimax_h3_lms_v1.0_r64.safetensors"
+        _write_safetensors_raw(lms_f, {"diffusion_model.blocks.0.adaln_proj.linear.lora_A.weight": ("F16", [1, 1], b"\x00" * 2), "diffusion_model.blocks.0.attn.to_q.lora_A.weight": ("F16", [1, 1], b"\x00" * 2)})
+        lib_sh_err = _SharpAndEndErrLib(step_rc=2)
+        h_sh_err = SimpleNamespace(lib=lib_sh_err, xfm=0xF303, ensure=lambda: None, _active_native_calls=0, current_session=None)
+        lib_sh_err.handle_ref = h_sh_err
+        _assert_raises(
+            RuntimeError,
+            qhr.QuantFuncOpenH3Regenerate().regenerate,
+            SimpleNamespace(model=SimpleNamespace(_qf=h_sh_err)),
+            None, pos_in, {"samples": vid_in, "audio_samples": aud_stereo},
+            variant="regenerate_2k_ic", target_resolution="custom", target_width=64, target_height=64,
+            upscale_model="none", sharp_model=lms_f.name, sharp_strength=0.7, refine_steps=3,
+            tile_mode="full", freeze_clean_audio=True, decode_output=False, _folder_paths=fp,
+        )
+        assert len(sharp_log) == 2 and abs(sharp_log[0][2] - 0.7) < 1e-6 and sharp_log[0][3] == 1
+        assert sharp_log[1] == (None, None, 0.0, 1) and h_sh_err._active_native_calls == 0
+
+        # Exit set_sharp_fn returning 1 or raising on a clean step MUST fail closed AND release _active_native_calls!
+        for rst_kw, match_tok in (({"reset_rc": 1}, "qf_xfm_set_sharp_branches reset"), ({"reset_exc": True}, "boom_sharp_reset")):
+            sharp_log.clear()
+            lib_rst_bad = _SharpAndEndErrLib(**rst_kw)
+            h_rst_bad = SimpleNamespace(lib=lib_rst_bad, xfm=0xF305, ensure=lambda: None, _active_native_calls=0, current_session=None)
+            lib_rst_bad.handle_ref = h_rst_bad
+            _assert_raises(
+                RuntimeError,
+                qhr.QuantFuncOpenH3Regenerate().regenerate,
+                SimpleNamespace(model=SimpleNamespace(_qf=h_rst_bad)),
+                None, pos_in, {"samples": vid_in, "audio_samples": aud_stereo},
+                variant="regenerate_2k_ic", target_resolution="custom", target_width=64, target_height=64,
+                upscale_model="none", sharp_model=lms_f.name, sharp_strength=0.7, refine_steps=3,
+                tile_mode="full", freeze_clean_audio=True, decode_output=False, _folder_paths=fp,
+                match=match_tok,
+            )
+            assert sharp_log[-1] == (None, None, 0.0, 1) and h_rst_bad._active_native_calls == 0
+
+        # session_end returning 1 MUST still decrement _active_native_calls back to 0!
+        lib_end_err = _SharpAndEndErrLib(end_rc=1)
+        h_end_err = SimpleNamespace(lib=lib_end_err, xfm=0xF304, ensure=lambda: None, _active_native_calls=0, current_session=None)
+        _assert_raises(
+            RuntimeError,
+            qhr.QuantFuncOpenH3Regenerate().regenerate,
+            SimpleNamespace(model=SimpleNamespace(_qf=h_end_err)),
+            None, pos_in, {"samples": vid_in, "audio_samples": aud_stereo},
+            variant="regenerate_2k", target_resolution="custom", target_width=64, target_height=64,
+            upscale_model="none", refine_steps=1, tile_mode="full", freeze_clean_audio=True,
+            decode_output=False, _folder_paths=fp, match="qf_xfm_session_end",
+        )
+        assert h_end_err._active_native_calls == 0
+
+        # R3 (1): Entry set_sharp_fn returning 1 (both sharp-enabled & sharp=none) MUST abort and NOT return latents
+        class _R3SharpLifeLib(_AvAuditLib):
+            def __init__(
+                self, *, entry_sharp_rc: int = 0, step_rc: int = 0, end_rc: int = 0,
+                end_exc: Exception | None = None, reset_rc: int = 0,
+                reset_exc: Exception | None = None, destroy_in_end: bool = False,
+            ) -> None:
+                super().__init__()
+                self.entry_sharp_rc = entry_sharp_rc
+                self.step_rc = step_rc
+                self.end_rc = end_rc
+                self.end_exc = end_exc
+                self.reset_rc = reset_rc
+                self.reset_exc = reset_exc
+                self.destroy_in_end = destroy_in_end
+                self.handle_ref: Any = None
+                self.events: list[tuple[str, Any]] = []
+
+            def _rec(self, ev: str) -> None:
+                xfm_v = getattr(self.handle_ref, "xfm", None) if self.handle_ref is not None else "NO_HANDLE"
+                self.events.append((ev, xfm_v))
+
+            def qf_xfm_set_sharp_branches(self, _x: Any, sp: Any, cp: Any, _s: Any) -> int:
+                if sp is None and cp is None:
+                    self._rec("sharp_reset")
+                    if self.reset_exc is not None:
+                        raise self.reset_exc
+                    if self.reset_rc != 0:
+                        return self.reset_rc
+                    return self.entry_sharp_rc if len(self.events) == 1 else qf_capi.QF_OK
+                self._rec("sharp_apply")
+                return self.entry_sharp_rc
+
+            def qf_xfm_set_step_roi(self, _x: Any, p: Any) -> int:
+                self._rec("clear_roi" if not p else "set_roi")
+                return super().qf_xfm_set_step_roi(_x, p)
+
+            def qf_xfm_step(self, _s: Any, _sp: Any) -> int:
+                if self.step_rc != 0:
+                    return self.step_rc
+                return super().qf_xfm_step(_s, _sp)
+
+            def qf_xfm_step_av(self, s: Any, avp_ptr: Any) -> int:
+                if self.step_rc != 0:
+                    return self.step_rc
+                return super().qf_xfm_step_av(s, avp_ptr)
+
+            def qf_xfm_session_end(self, _s: Any) -> int:
+                self._rec("session_end")
+                if self.destroy_in_end and self.handle_ref is not None:
+                    self.handle_ref.destroy_nonblocking()
+                if self.end_exc is not None:
+                    raise self.end_exc
+                return self.end_rc
+
+        for sh_arg in ("none", lms_f.name):
+            lib_es = _R3SharpLifeLib(entry_sharp_rc=1)
+            h_es = SimpleNamespace(lib=lib_es, xfm=0xF401, ensure=lambda: None, _active_native_calls=0, current_session=None)
+            lib_es.handle_ref = h_es
+            _assert_raises(
+                RuntimeError,
+                qhr.QuantFuncOpenH3Regenerate().regenerate,
+                SimpleNamespace(model=SimpleNamespace(_qf=h_es)),
+                None, pos_in, {"samples": vid_in, "audio_samples": aud_stereo},
+                variant="regenerate_2k_ic" if sh_arg != "none" else "regenerate_2k",
+                target_resolution="custom", target_width=64, target_height=64,
+                upscale_model="none", sharp_model=sh_arg, sharp_strength=0.7 if sh_arg != "none" else 0.0,
+                refine_steps=3 if sh_arg != "none" else 1, tile_mode="full",
+                freeze_clean_audio=True, decode_output=False, _folder_paths=fp,
+                match="qf_xfm_set_sharp_branches",
+            )
+            assert h_es._active_native_calls == 0
+
+        # R3 (2): session_end rc=1 AND exit sharp reset rc=1 -> session_end error preserved (kills `and end_ok`!)
+        lib_both_err = _R3SharpLifeLib(end_rc=1, reset_rc=1)
+        h_both_err = SimpleNamespace(lib=lib_both_err, xfm=0xF402, ensure=lambda: None, _active_native_calls=0, current_session=None)
+        lib_both_err.handle_ref = h_both_err
+        _assert_raises(
+            RuntimeError,
+            qhr.QuantFuncOpenH3Regenerate().regenerate,
+            SimpleNamespace(model=SimpleNamespace(_qf=h_both_err)),
+            None, pos_in, {"samples": vid_in, "audio_samples": aud_stereo},
+            variant="regenerate_2k_ic", target_resolution="custom", target_width=64, target_height=64,
+            upscale_model="none", sharp_model=lms_f.name, sharp_strength=0.7, refine_steps=3,
+            tile_mode="full", freeze_clean_audio=True, decode_output=False, _folder_paths=fp,
+            match="qf_xfm_session_end",
+        )
+        assert getattr(h_both_err, "_qf_sharp_dirty", False) is True and h_both_err._active_native_calls == 0
+
+        # R3 (3): step error + session_end raising OSError -> primary step error preserved (not masked!)
+        lib_end_os = _R3SharpLifeLib(step_rc=2, end_exc=OSError("end_io_boom"))
+        h_end_os = SimpleNamespace(lib=lib_end_os, xfm=0xF403, ensure=lambda: None, _active_native_calls=0, current_session=None)
+        lib_end_os.handle_ref = h_end_os
+        _assert_raises(
+            RuntimeError,
+            qhr.QuantFuncOpenH3Regenerate().regenerate,
+            SimpleNamespace(model=SimpleNamespace(_qf=h_end_os)),
+            None, pos_in, {"samples": vid_in, "audio_samples": aud_stereo},
+            variant="regenerate_2k", target_resolution="custom", target_width=64, target_height=64,
+            upscale_model="none", refine_steps=1, tile_mode="full", freeze_clean_audio=True,
+            decode_output=False, _folder_paths=fp, match="qf_xfm_step",
+        )
+        assert h_end_os._active_native_calls == 0
+
+        # R3 (4): clean step & session_end + exit sharp reset raising OSError -> wrapped RuntimeError + poisoned
+        lib_rst_os = _R3SharpLifeLib(reset_exc=OSError("sharp_io_boom"))
+        h_rst_os = SimpleNamespace(lib=lib_rst_os, xfm=0xF404, ensure=lambda: None, _active_native_calls=0, current_session=None)
+        lib_rst_os.handle_ref = h_rst_os
+        _assert_raises(
+            RuntimeError,
+            qhr.QuantFuncOpenH3Regenerate().regenerate,
+            SimpleNamespace(model=SimpleNamespace(_qf=h_rst_os)),
+            None, pos_in, {"samples": vid_in, "audio_samples": aud_stereo},
+            variant="regenerate_2k_ic", target_resolution="custom", target_width=64, target_height=64,
+            upscale_model="none", sharp_model=lms_f.name, sharp_strength=0.7, refine_steps=3,
+            tile_mode="full", freeze_clean_audio=True, decode_output=False, _folder_paths=fp,
+            match="sharp_io_boom",
+        )
+        assert h_rst_os._active_native_calls == 0 and getattr(h_rst_os, "_qf_sharp_dirty", False) is True
+
+        # R3 (5): Tiled 4K mode with destroy_nonblocking() called during session_end (normal & step error)
+        #         MUST run session_end -> clear_roi -> sharp_reset -> destroy (ZERO calls after destroy, xfm alive!)
+        class _DeferDestroyHandle:
+            def __init__(self, lib_ref: Any, xfm_val: int) -> None:
+                self.lib = lib_ref
+                self.xfm: int | None = xfm_val
+                self._active_native_calls = 0
+                self._destroy_pending = False
+                self.current_session = None
+
+            def ensure(self) -> None:
+                return None
+
+            def _begin_native_call(self, missing_msg: str = "") -> int:
+                if self.xfm is None:
+                    raise RuntimeError(missing_msg or "destroyed")
+                self._active_native_calls += 1
+                return self.xfm
+
+            def _end_native_call(self) -> None:
+                self._active_native_calls -= 1
+                if self._active_native_calls == 0 and self._destroy_pending and self.xfm is not None:
+                    self.lib.events.append(("destroy", self.xfm))
+                    self.xfm = None
+                    self._destroy_pending = False
+
+            def destroy_nonblocking(self) -> None:
+                if self._active_native_calls > 0:
+                    self._destroy_pending = True
+                elif self.xfm is not None:
+                    self.lib.events.append(("destroy", self.xfm))
+                    self.xfm = None
+
+        vid_tiled = torch.zeros((1, 24, 2, 32, 32), dtype=torch.float32)
+        for st_rc in (0, 2):
+            lib_td = _R3SharpLifeLib(step_rc=st_rc, destroy_in_end=True)
+            h_td = _DeferDestroyHandle(lib_td, 0xF405)
+            lib_td.handle_ref = h_td
+            call_kw = dict(
+                variant="regenerate_2k", target_resolution="custom", target_width=512, target_height=512,
+                upscale_model="none", sharp_model=lms_f.name, sharp_strength=0.6, refine_steps=3,
+                tile_mode="tiled", latent_tile_size=16, latent_tile_overlap=4,
+                freeze_clean_audio=True, decode_output=False, _folder_paths=fp,
+            )
+            if st_rc == 0:
+                qhr.QuantFuncOpenH3Regenerate().regenerate(
+                    SimpleNamespace(model=SimpleNamespace(_qf=h_td)),
+                    None, pos_in, {"samples": vid_tiled, "audio_samples": aud_stereo}, **call_kw,
+                )
+            else:
+                _assert_raises(
+                    RuntimeError,
+                    qhr.QuantFuncOpenH3Regenerate().regenerate,
+                    SimpleNamespace(model=SimpleNamespace(_qf=h_td)),
+                    None, pos_in, {"samples": vid_tiled, "audio_samples": aud_stereo}, **call_kw,
+                )
+            ev_names = [e for e, _ in lib_td.events]
+            assert "set_roi" in ev_names and "destroy" in ev_names and ev_names[-1] == "destroy", ev_names
+            d_idx = ev_names.index("destroy")
+            assert ev_names.index("session_end") < ev_names.index("clear_roi") < ev_names.index("sharp_reset") < d_idx, ev_names
+            assert all(xv is not None for e, xv in lib_td.events[:d_idx] if e in ("clear_roi", "sharp_reset"))
+            assert h_td._active_native_calls == 0 and h_td.xfm is None
+
+        # R3 (6): Poisoned handle after failed Sharp exit reset refuses QFSessionModelMixin._open_native_session("H3", ...);
+        #         positive control (clean reset) passes dirty guard cleanly (CPU-safe AST exec, no CUDA init).
+        import ast as _ast
+        sm_src = (PLUGIN_ROOT / "qf_internal" / "model_patchers" / "session_mixin.py").read_text(encoding="utf-8")
+        sm_tree = _ast.parse(sm_src)
+        open_fn_node = next(n for n in _ast.walk(sm_tree) if isinstance(n, _ast.FunctionDef) and n.name == "_open_native_session")
+        sm_ns: dict[str, Any] = {}
+        exec(compile(_ast.fix_missing_locations(_ast.Module(body=[open_fn_node], type_ignores=[])), "session_mixin.py", "exec"), sm_ns)  # noqa: S102
+        _assert_raises(
+            RuntimeError,
+            sm_ns["_open_native_session"],
+            SimpleNamespace(_qf=h_rst_os), "H3", (1, 1, 1), 0, 64, 64, {},
+            match="poisoned after a failed Sharp reset",
+        )
+
+        # QFLazyEngine-shaped wrappers (NO __getattr__, NO _qf_sharp_dirty on wrapper):
+        # 1) Pre-bound _real poisoned handle MUST be rejected before .lib is touched.
+        class _FakeLazyWrapper:
+            def __init__(self, real: Any = None, adopt_on_lib: Any = None) -> None:
+                self._real = real
+                self._adopt_on_lib = adopt_on_lib
+
+            @property
+            def lib(self) -> Any:
+                if self._adopt_on_lib is not None:
+                    self._real = self._adopt_on_lib
+                return object()
+
+        class _PassedDirtyGuard(Exception):
+            pass
+
+        def _make_sess_probe(qf_obj: Any) -> Any:
+            def _boom() -> None:
+                raise _PassedDirtyGuard()
+
+            return SimpleNamespace(_qf=qf_obj, _clear_pending_cfg_state=_boom)
+
+        _assert_raises(
+            RuntimeError,
+            sm_ns["_open_native_session"],
+            _make_sess_probe(_FakeLazyWrapper(real=h_rst_os)), "H3", (1, 1, 1), 0, 64, 64, {},
+            match="poisoned after a failed Sharp reset",
+        )
+        # 2) Sibling lazy wrapper starting with _real=None that adopts poisoned cached _real inside .lib MUST be rejected.
+        _assert_raises(
+            RuntimeError,
+            sm_ns["_open_native_session"],
+            _make_sess_probe(_FakeLazyWrapper(real=None, adopt_on_lib=h_rst_os)), "H3", (1, 1, 1), 0, 64, 64, {},
+            match="poisoned after a failed Sharp reset",
+        )
+        lib_clean_ok = _R3SharpLifeLib()
+        h_clean_ok = _DeferDestroyHandle(lib_clean_ok, 0xF406)
+        lib_clean_ok.handle_ref = h_clean_ok
+        qhr.QuantFuncOpenH3Regenerate().regenerate(
+            SimpleNamespace(model=SimpleNamespace(_qf=h_clean_ok)),
+            None, pos_in, {"samples": vid_in, "audio_samples": aud_stereo},
+            variant="regenerate_2k_ic", target_resolution="custom", target_width=64, target_height=64,
+            upscale_model="none", sharp_model=lms_f.name, sharp_strength=0.7, refine_steps=3,
+            tile_mode="full", freeze_clean_audio=True, decode_output=False, _folder_paths=fp,
+        )
+        assert not getattr(h_clean_ok, "_qf_sharp_dirty", False) and h_clean_ok.xfm is not None
+        # 3) Dead poisoned _real (xfm=None) replaced by fresh clean _real during .lib MUST succeed past dirty guard!
+        h_dead_poisoned = SimpleNamespace(xfm=None, _qf_sharp_dirty=True)
+        _assert_raises(
+            _PassedDirtyGuard,
+            sm_ns["_open_native_session"],
+            _make_sess_probe(_FakeLazyWrapper(real=h_dead_poisoned, adopt_on_lib=h_clean_ok)),
+            "H3", (1, 1, 1), 0, 64, 64, {},
+        )
+
+        class _GuardProbe:
+            _qf_sharp_dirty = False
+
+            @property
+            def lib(self) -> Any:
+                return object()
+
+        _assert_raises(
+            _PassedDirtyGuard,
+            sm_ns["_open_native_session"],
+            _make_sess_probe(_GuardProbe()), "H3", (1, 1, 1), 0, 64, 64, {},
+        )
+
+        lib_nan_av = _AvAuditLib(aud_vel_fn=lambda a, _idx, _avp: torch.full_like(a, float("nan")))
+        mp_nan_av = SimpleNamespace(model=SimpleNamespace(_qf=SimpleNamespace(lib=lib_nan_av, xfm=0xF104, ensure=lambda: None)))
+        _assert_raises(
+            RuntimeError,
+            qhr.QuantFuncOpenH3Regenerate().regenerate,
+            mp_nan_av, None, pos_in, {"samples": vid_in, "audio_samples": aud_stereo},
+            variant="regenerate_2k", target_resolution="custom", target_width=64, target_height=64,
+            upscale_model="none", refine_steps=1, tile_mode="full", decode_output=False, _folder_paths=fp,
+            match="non-finite audio velocity",
+        )
+
+        # 6) Executable mutations
+        qhr_path = PLUGIN_ROOT / "qf_internal" / "vsr" / "openh3_regen.py"
+        qhr_src = qhr_path.read_text(encoding="utf-8")
+
+        def _exec_mut(name: str, old: str, new: str) -> Any:
+            assert old in qhr_src, f"missing anchor: {old!r}"
+            ns: dict[str, Any] = {"__file__": str(qhr_path), "__name__": name, "__package__": "qf_internal.vsr"}
+            exec(compile(qhr_src.replace(old, new, 1), str(qhr_path), "exec"), ns)  # noqa: S102
+            return ns
+
+        # Mutation (a): dropping variant=variant suppresses av_conds on 2k_ic
+        mut_var = _exec_mut("_mut_no_variant", "                    variant=variant,\n", "")
+        lib_mv = _AvAuditLib()
+        mut_var["QuantFuncOpenH3Regenerate"]().regenerate(
+            SimpleNamespace(model=SimpleNamespace(_qf=SimpleNamespace(lib=lib_mv, xfm=0xF201, ensure=lambda: None))),
+            None, pos_in, {"samples": vid_in, "audio_samples": aud_stereo},
+            variant="regenerate_2k_ic", target_resolution="custom", target_width=64, target_height=64,
+            upscale_model="none", refine_steps=3, tile_mode="full", decode_output=False, _folder_paths=fp,
+        )
+        assert "av_conds" not in lib_mv.sess_opts[0]
+
+        # Mutation (b): audio_scale = shift_v / shift_a yields 4.0 when audio_scale is absent (expected 1.0)
+        mut_as = _exec_mut(
+            "_mut_audio_scale_ratio",
+            '    audio_scale = 1.0 if audio_scale_raw is None else _pos_finite(audio_scale_raw, "model_sampling.audio_scale")\n',
+            "    audio_scale = shift_v / shift_a\n",
+        )
+        _, _, bad_scale = mut_as["_resolve_openh3_model_sampling"](SimpleNamespace(model_sampling=SimpleNamespace(shift=12.0, audio_shift=3.0)), None)
+        assert bad_scale == 4.0
+
+        # Mutation (c): bare string sparse="off" violates JSON object contract
+        mut_sp = _exec_mut(
+            "_mut_sparse_str",
+            '        raw_sess_opts["sparse"] = {"enabled": False}\n',
+            '        raw_sess_opts["sparse"] = "off"\n',
+        )
+        lib_ms = _AvAuditLib()
+        mut_sp["QuantFuncOpenH3Regenerate"]().regenerate(
+            SimpleNamespace(model=SimpleNamespace(_qf=SimpleNamespace(lib=lib_ms, xfm=0xF202, ensure=lambda: None))),
+            None, pos_in, {"samples": vid_in, "audio_samples": aud_stereo},
+            variant="regenerate_2k", target_resolution="custom", target_width=64, target_height=64,
+            upscale_model="none", refine_steps=1, tile_mode="full", decode_output=False, _folder_paths=fp,
+        )
+        assert lib_ms.sess_opts[0]["sparse"] == "off" and not isinstance(lib_ms.sess_opts[0]["sparse"], dict)
+
+        # Mutation (d): reusing ms.shift for shift_a corrupts av_sigma_shift_audio
+        mut_sa = _exec_mut(
+            "_mut_shift_a_reuse",
+            '    shift_a = shift_v if audio_shift_raw is None else _pos_finite(audio_shift_raw, "model_sampling.audio_shift")\n',
+            "    shift_a = shift_v\n",
+        )
+        _, bad_sa, _ = mut_sa["_resolve_openh3_model_sampling"](SimpleNamespace(model_sampling=SimpleNamespace(shift=12.0, audio_shift=3.0, audio_scale=4.0)), None)
+        assert bad_sa == 12.0 and bad_sa != 3.0
+
+        # Mutation (e): removing ref_vid_keep.append (and dropping the local alias after serialization) loses the strong ref before session_begin
+        keep_anchor = "        ref_vid_keep.append(ref_vid_lat)\n"
+        avc_end_anchor = '                "latent_dtype": int(qf_dtype),\n            }\n        ]\n'
+        assert keep_anchor in qhr_src and avc_end_anchor in qhr_src
+        mut_keep_src = qhr_src.replace(keep_anchor, "", 1).replace(
+            avc_end_anchor, avc_end_anchor + "        del ref_vid_lat\n", 1
+        )
+        mut_keep: dict[str, Any] = {"__file__": str(qhr_path), "__name__": "_mut_no_ref_keep", "__package__": "qf_internal.vsr"}
+        exec(compile(mut_keep_src, str(qhr_path), "exec"), mut_keep)  # noqa: S102
+        alive_mut: list[bool] = []
+        lib_mk = _AvAuditLib()
+        lib_mk.begin_cb = lambda opts: (
+            gc.collect(),
+            alive_mut.append(any(
+                torch.is_tensor(o) and o.ndim == 5 and int(o.data_ptr()) == int(opts["av_conds"][0]["latent_ptr"], 16)
+                for o in gc.get_objects()
+            )),
+        )
+        mut_keep["QuantFuncOpenH3Regenerate"]().regenerate(
+            SimpleNamespace(model=SimpleNamespace(_qf=SimpleNamespace(lib=lib_mk, xfm=0xF203, ensure=lambda: None))),
+            None, pos_in, {"samples": vid_in.permute(0, 1, 2, 4, 3), "audio_samples": aud_stereo},
+            variant="regenerate_2k_ic", target_resolution="custom", target_width=64, target_height=64,
+            upscale_model="none", refine_steps=3, tile_mode="full", decode_output=False, _folder_paths=fp,
+        )
+        assert alive_mut == [False]
+
+        # Mutation (f): removing isfinite(ref_vid_lat) lets NaN ref_vid_lat slip into av_conds
+        mut_fin = _exec_mut("_mut_no_ref_isfinite", "        if not bool(torch_mod.isfinite(ref_vid_lat).all()):\n", "        if False:\n")
+        lib_mf = _AvAuditLib()
+        mut_fin["QuantFuncOpenH3Regenerate"]().regenerate(
+            SimpleNamespace(model=SimpleNamespace(_qf=SimpleNamespace(lib=lib_mf, xfm=0xF204, ensure=lambda: None))),
+            None, pos_in, {"samples": bad_vid, "audio_samples": aud_stereo},
+            variant="regenerate_2k_ic", target_resolution="custom", target_width=64, target_height=64,
+            upscale_model="none", refine_steps=3, tile_mode="full", decode_output=False, _folder_paths=fp,
+        )
+        assert "av_conds" in lib_mf.sess_opts[0]
+
+        # Mutation (g): omitting ref_grid=ref_grid leaves ref_patch_* at (-1, -1, 0, 0) on multi-tile 2k_ic
+        mut_rg = _exec_mut("_mut_no_ref_grid", "                ref_grid=ref_grid,\n", "")
+        lib_mrg = _AvAuditLib()
+        mut_rg["QuantFuncOpenH3Regenerate"]().regenerate(
+            SimpleNamespace(model=SimpleNamespace(_qf=SimpleNamespace(lib=lib_mrg, xfm=0xF205, ensure=lambda: None))),
+            None, pos_in, {"samples": vid_in, "audio_samples": aud_stereo},
+            variant="regenerate_2k_ic", target_resolution="4k", upscale_model="none", refine_steps=3,
+            tile_mode="tiled", latent_tile_size=128, latent_tile_overlap=16, decode_output=False, _folder_paths=fp,
+        )
+        assert all(r[4:] == (-1, -1, 0, 0) for r in lib_mrg.rois if r is not None)
+
+        # Mutation (h): omitting / float(len(tile_plans)) breaks multi-tile audio average update
+        mut_div = _exec_mut(
+            "_mut_no_aud_avg_div",
+            "aud_work = (aud_work - (aud_vel_accum / float(len(tile_plans))) * dt).contiguous()",
+            "aud_work = (aud_work - aud_vel_accum * dt).contiguous()",
+        )
+        lib_md = _AvAuditLib(aud_vel_fn=lambda a, idx, _avp: torch.full_like(a, float(idx % 2 + 1)))
+        out_md, _ = mut_div["QuantFuncOpenH3Regenerate"]().regenerate(
+            SimpleNamespace(model=SimpleNamespace(_qf=SimpleNamespace(lib=lib_md, xfm=0xF206, ensure=lambda: None), model_sampling=ms_av)),
+            None, pos_in, {"samples": _FakeNested((vid_in, aud_stereo.clone()))},
+            variant="regenerate_2k_ic", target_resolution="4k", upscale_model="none", refine_steps=3,
+            tile_mode="tiled", latent_tile_size=128, latent_tile_overlap=16, freeze_clean_audio=False,
+            decode_output=False, _folder_paths=fp,
+        )
+        assert not torch.allclose(out_md["samples"].unbind()[1], expected_aud, atol=1e-5)
+
+        # Mutation (i): breaking not freeze_clean_audio guards mutates frozen audio
+        mut_frz_src = qhr_src.replace("not freeze_clean_audio", "True")
+        assert mut_frz_src != qhr_src
+        mut_frz: dict[str, Any] = {"__file__": str(qhr_path), "__name__": "_mut_break_freeze_audio", "__package__": "qf_internal.vsr"}
+        exec(compile(mut_frz_src, str(qhr_path), "exec"), mut_frz)  # noqa: S102
+        lib_mfr = _AvAuditLib(aud_vel_fn=lambda a, _idx, _avp: torch.full_like(a, 5.0))
+        out_mfr, _ = mut_frz["QuantFuncOpenH3Regenerate"]().regenerate(
+            SimpleNamespace(model=SimpleNamespace(_qf=SimpleNamespace(lib=lib_mfr, xfm=0xF207, ensure=lambda: None))),
+            None, pos_in, {"samples": _FakeNested((vid_in, aud_stereo.clone()))},
+            variant="regenerate_2k", target_resolution="custom", target_width=64, target_height=64,
+            upscale_model="none", refine_steps=2, tile_mode="full", freeze_clean_audio=True,
+            decode_output=False, _folder_paths=fp,
+        )
+        assert not torch.equal(out_mfr["samples"].unbind()[1], aud_stereo)
 
 
 if __name__ == "__main__":

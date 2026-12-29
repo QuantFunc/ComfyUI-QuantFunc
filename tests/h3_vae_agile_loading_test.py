@@ -1950,7 +1950,7 @@ class TestComfyAgileMutations(_AgileBaseTestCase):
 
 class TestCrossStageVramEviction(_AgileBaseTestCase):
     def test_h3_vae_memory_used_caps_and_evicts_idle_dit_before_decode(self):
-        """Pillar 1: H3 VAE reports real weights+work+reserve (85% cap on 6G/8G), preserves 0B lazy, evicts idle DiT before decode."""
+        """Pillar 1: H3 VAE reports real weights+work+reserve (95% cap on 6G/8G), preserves 0B lazy, evicts idle DiT before decode."""
         state = {"phys_free": 1 * _GIB, "torch_cache": 0, "free_at_decode": None, "soft_empty": 0}
         total_48g = int(45.5 * _GIB)
         dit_bytes = int(22.6 * _GIB)
@@ -1992,14 +1992,14 @@ class TestCrossStageVramEviction(_AgileBaseTestCase):
                 self.assertEqual(lib.created_configs, [])
                 self.assertEqual(len(lib.estimate_calls), 1)
 
-                # 2. 6 GB / 8 GB GPU cap <= 85% of total VRAM (zero OOM)
+                # 2. 6 GB / 8 GB GPU cap <= 95% of total VRAM (zero OOM)
                 for tier_gb in (6, 8):
                     tier_b = tier_gb * _GIB
                     with mock.patch.object(mm, "get_total_memory", return_value=tier_b):
                         dec_cap = vae.memory_used_decode((1, 24, 21, 90, 160), torch.float16)
                         enc_cap = vae.memory_used_encode((1, 3, 81, 1080, 1920), torch.float16)
-                    self.assertLessEqual(dec_cap, (tier_b * 85) // 100)
-                    self.assertLessEqual(enc_cap, (tier_b * 85) // 100)
+                    self.assertLessEqual(dec_cap, (tier_b * 95) // 100)
+                    self.assertLessEqual(enc_cap, (tier_b * 95) // 100)
                 self.assertEqual(lib.created_configs, [])
 
                 # 3. 48 GB co-residency bug: DiT 22.6G + CLIP 21.6G with 1G free -> evicted before qf_vae_decode

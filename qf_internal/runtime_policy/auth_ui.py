@@ -270,6 +270,74 @@ def get_license_tier_info(lib=None, device_id=0, license_path=None):
     }
 
 
+_FEATURE_WATERMARKED_FREE = 0x10
+_FREE_WM_NOTIFIED = False
+_FREE_WM_NOTIFY_LOCK = threading.Lock()
+
+
+def is_free_wm_license_info(info):
+    """Return True iff license info is valid and represents the Perpetual Free (Watermarked) tier."""
+    if not isinstance(info, dict) or info.get("valid") is not True:
+        return False
+    tier = str(info.get("tier") or "").strip().lower()
+    if tier == "free_wm":
+        return True
+    try:
+        mask = int(info.get("feature_mask") or 0)
+    except (TypeError, ValueError):
+        return False
+    return (mask & _FEATURE_WATERMARKED_FREE) != 0
+
+
+def session_key_epoch():
+    """Return the monotonic process API key epoch from qf_api_key (0 if unavailable)."""
+    fn = getattr(_qf_api_key, "session_key_epoch", None)
+    if callable(fn):
+        try:
+            return int(fn())
+        except Exception:  # noqa: BLE001
+            return 0
+    return 0
+
+
+def reset_free_wm_notice_state():
+    """Reset the one-time Perpetual Free (Watermarked) notice flag (for tests)."""
+    global _FREE_WM_NOTIFIED
+    with _FREE_WM_NOTIFY_LOCK:
+        _FREE_WM_NOTIFIED = False
+
+
+def maybe_log_free_wm_notice(lib, device_id=0, license_path=None):
+    """Emit a single non-blocking notice after model load when running Perpetual Free (Watermarked)."""
+    global _FREE_WM_NOTIFIED
+    if lib is None:
+        return False
+    with _FREE_WM_NOTIFY_LOCK:
+        if _FREE_WM_NOTIFIED:
+            return False
+    if not (_dl.has_native_trust_api(lib) or _cb._bind_optional_trust(lib)):
+        return False
+    try:
+        info = get_license_tier_info(lib=lib, device_id=device_id, license_path=license_path)
+    except Exception:  # noqa: BLE001
+        return False
+    if not is_free_wm_license_info(info):
+        return False
+    with _FREE_WM_NOTIFY_LOCK:
+        if _FREE_WM_NOTIFIED:
+            return False
+        _FREE_WM_NOTIFIED = True
+    try:
+        _cb.say(
+            "[QuantFunc] Perpetual Free (Watermarked) tier active: outputs include a translucent "
+            "QuantFunc watermark.",
+            flush=True,
+        )
+    except (ValueError, OSError):
+        pass
+    return True
+
+
 class _AuthRuntimeError(RuntimeError):
     """Auth failure already enriched with structured guidance."""
 
@@ -284,10 +352,49 @@ def _format_license_auth_error(detail, keyfile_hint, *, emit_event=False):
         return _qf_api_key.format_license_auth_error(
             detail, keyfile_hint=keyfile_hint, emit_event=emit_event, device_id=dev_id or None
         )
+    safe_detail = re.sub(
+        r"qf_[A-Za-z0-9_-]{8,}",
+        "qf_***",
+        re.sub(
+            r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\r\n\t]+",
+            " ",
+            re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", str("" if detail is None else detail)),
+        ),
+    )
+    low_detail = safe_detail.lower()
+    if "LIC_FILE_SECURITY" in safe_detail:
+        return (
+            "QuantFunc local file security check failed: verify ownership and permissions on your QuantFunc "
+            f"config directory (see https://www.quantfunc.com/install or https://www.quantfunc.com/account) "
+            f"({safe_detail})."
+        )
+    if "API_KEY_REQUIRED" in safe_detail or "KM_NEED_KEY" in safe_detail:
+        return (
+            "QuantFunc API key required: sign in at https://www.quantfunc.com/account to get an API key "
+            "(https://www.quantfunc.com/#pricing), and enter it (qf_...) in the loader's api_key field, "
+            f"set QUANTFUNC_API_KEY, or update {keyfile_hint} ({safe_detail})."
+        )
+    if "SUBSCRIPTION_PAST_DUE" in safe_detail:
+        return (
+            "QuantFunc subscription payment is past due: update your payment method at "
+            f"https://www.quantfunc.com/account?tab=billing (https://www.quantfunc.com/#pricing) ({safe_detail})."
+        )
+    explicit_invalid = any(tok in low_detail for tok in ("invalid", "expired")) or bool(re.search(r"\b401\b", low_detail))
+    if not explicit_invalid and (
+        "SUBSCRIPTION_REQUIRED" in safe_detail
+        or "subscription" in low_detail
+        or "multi-gpu" in low_detail
+        or "license required" in low_detail
+    ):
+        return (
+            "QuantFunc subscription is inactive or required: manage your subscription at "
+            "https://www.quantfunc.com/account (https://www.quantfunc.com/#pricing), or enter an API key (qf_...) "
+            f"in the loader's api_key field, set QUANTFUNC_API_KEY, or update {keyfile_hint} ({safe_detail})."
+        )
     return (
-        f"QuantFunc API key or subscription missing/rejected: enter a valid key (qf_...) in the loader's api_key "
-        f"field, set QUANTFUNC_API_KEY, update {keyfile_hint}, or configure your account at "
-        f"https://www.quantfunc.com/account ({detail})."
+        f"Your QuantFunc API key is invalid or expired. Please sign in at https://www.quantfunc.com/account "
+        f"to purchase a valid license (https://www.quantfunc.com/#pricing), or enter a valid API key (qf_...) "
+        f"in the loader's api_key field, set QUANTFUNC_API_KEY, or update {keyfile_hint} ({safe_detail})."
     )
 
 
@@ -597,11 +704,16 @@ def _read_fallback_endpoints_defaults():
 
 def _read_auth_config_defaults():
     user_doc, default_doc = _read_auth_config_docs()
-    env_key = os.environ.get("QUANTFUNC_API_KEY", "").strip()
-    file_key = user_doc.get("api_key", "") if isinstance(user_doc.get("api_key"), str) else ""
-    if not file_key.strip() and isinstance(default_doc.get("api_key"), str):
-        file_key = default_doc.get("api_key", "")
-    eff_key = env_key or file_key.strip()
+    eff_fn = getattr(_qf_api_key, "effective_api_key", None) if _qf_api_key is not None else None
+    mem_key = eff_fn() if callable(eff_fn) else None
+    if isinstance(mem_key, str):
+        eff_key = mem_key
+    else:
+        env_key = os.environ.get("QUANTFUNC_API_KEY", "").strip()
+        file_key = user_doc.get("api_key", "") if isinstance(user_doc.get("api_key"), str) else ""
+        if not file_key.strip() and isinstance(default_doc.get("api_key"), str):
+            file_key = default_doc.get("api_key", "")
+        eff_key = env_key or file_key.strip()
 
     env_url = os.environ.get("QF_SERVER_URL", "").strip()
     u_url = user_doc.get("server_url", "") if isinstance(user_doc.get("server_url"), str) else ""
@@ -688,6 +800,81 @@ _AUTH_SYNC_CACHE = OrderedDict()
 _AUTH_SYNC_INFLIGHT = {}
 _AUTH_SYNC_STATE = types.SimpleNamespace(seq=0, epoch=0)
 _AUTH_SYNC_LOCK = threading.Lock()
+_LOADED_AUTH_LIBS = weakref.WeakSet()
+_LOADED_AUTH_LIBS_LOCK = threading.Lock()
+
+
+def _register_loaded_auth_lib(lib):
+    if lib is None:
+        return
+    try:
+        with _LOADED_AUTH_LIBS_LOCK:
+            _LOADED_AUTH_LIBS.add(lib)
+    except TypeError:
+        pass
+
+
+def _snapshot_loaded_auth_libs():
+    seen = set()
+    out = []
+    with _LOADED_AUTH_LIBS_LOCK:
+        candidates = list(_LOADED_AUTH_LIBS)
+    rs_lib = getattr(_rs, "_LIB", None)
+    if rs_lib is not None:
+        candidates.append(rs_lib)
+    for lib in candidates:
+        if lib is None:
+            continue
+        lid = id(lib)
+        if lid in seen:
+            continue
+        seen.add(lid)
+        out.append(lib)
+    return out
+
+
+def refresh_loaded_native_auth(*, api_key=None, clear=False):
+    """Invalidate Python caches and push the saved key (or empty string on clear) to live native libs."""
+    clear_config_json_cache()
+    clear_auth_sync_cache()
+    refreshed = 0
+    for lib in _snapshot_loaded_auth_libs():
+        fn = getattr(lib, "qf_auth_configure", None)
+        if fn is None or not callable(fn):
+            continue
+        try:
+            if clear:
+                _def_key, def_url, def_cache = _read_auth_config_defaults()
+                eff_fallbacks_json = _cs._serialize_fallback_endpoints(_read_fallback_endpoints_defaults())
+                eff_promo = str(get_plugin_code() or "")
+                cfg, bound_fn = _cs._bind_and_build_auth_config(
+                    lib,
+                    server_url=str(def_url or ""),
+                    api_key="",
+                    cache_dir=str(def_cache or ""),
+                    device_id=0,
+                    plugin_promo_code=eff_promo,
+                    fallback_endpoints=eff_fallbacks_json,
+                    engine_version_fn=_vp.engine_version_tuple,
+                )
+                with auth_sync_external_bypass(lib):
+                    rc = int(bound_fn(ctypes.byref(cfg)))
+                if rc == _cs.QF_OK:
+                    refreshed += 1
+                else:
+                    try:
+                        _cb.say(
+                            f"[QuantFunc] warning: qf_auth_configure(clear) returned status {rc}: {_cb.last_err(lib)}",
+                            flush=True,
+                        )
+                    except (ValueError, OSError):
+                        pass
+            else:
+                if _sync_native_auth_config(lib, api_key_override=api_key):
+                    refreshed += 1
+        except Exception:  # noqa: BLE001
+            continue
+    return refreshed
 
 
 def _sweep_dead_auth_refs_locked():
@@ -759,6 +946,22 @@ def auth_sync_external_bypass(lib):
                     _AUTH_SYNC_INFLIGHT.pop(lid, None)
 
 
+_UNSET_EFFECTIVE_API_KEY = object()
+
+
+def resolve_effective_api_key(api_key_override=None):
+    """Resolve the single effective API key string once (explicit override -> session override -> env/config default -> '')."""
+    ov_key = _resolve_api_key_override(api_key_override)
+    if ov_key:
+        return str(ov_key)
+    eff_fn = getattr(_qf_api_key, "effective_api_key", None) if _qf_api_key is not None else None
+    mem_key = eff_fn() if callable(eff_fn) else None
+    if isinstance(mem_key, str):
+        return mem_key
+    def_key, _def_url, _def_cache = _read_auth_config_defaults()
+    return str(def_key or "")
+
+
 def _sync_native_auth_config(
     lib,
     *,
@@ -768,6 +971,7 @@ def _sync_native_auth_config(
     device_id=0,
     plugin_promo_code=None,
     fallback_endpoints=None,
+    resolved_effective_api_key=_UNSET_EFFECTIVE_API_KEY,
 ):
     """Push effective auth configuration via single-channel #6 qf_auth_configure (CDLL fail-closed, mock-safe)."""
     if lib is None:
@@ -778,6 +982,7 @@ def _sync_native_auth_config(
         if is_real_cdll:
             raise RuntimeError("QuantFunc engine library is missing qf_auth_configure")
         return False
+    _register_loaded_auth_lib(lib)
     def_key, def_url, def_cache = _read_auth_config_defaults()
     eff_fallbacks = (
         _cs._normalize_fallback_endpoints(fallback_endpoints)
@@ -785,8 +990,11 @@ def _sync_native_auth_config(
         else _read_fallback_endpoints_defaults()
     )
     eff_fallbacks_json = _cs._serialize_fallback_endpoints(eff_fallbacks)
-    ov_key = _resolve_api_key_override(api_key_override)
-    eff_key = str((ov_key if ov_key else def_key) or "")
+    if resolved_effective_api_key is not _UNSET_EFFECTIVE_API_KEY:
+        eff_key = str(resolved_effective_api_key or "")
+    else:
+        ov_key = _resolve_api_key_override(api_key_override)
+        eff_key = str((ov_key if ov_key else def_key) or "")
     eff_url = str((server_url.strip() if isinstance(server_url, str) and server_url.strip() else def_url) or "")
     eff_cache = str((os.fspath(cache_dir).strip() if cache_dir else def_cache) or "")
     try:
@@ -824,25 +1032,61 @@ def _sync_native_auth_config(
             lib_ref = weakref.ref(lib)
         except TypeError:
             lib_ref = None
-        with _AUTH_SYNC_LOCK:
-            _sweep_dead_auth_refs_locked()
-            cached = _AUTH_SYNC_CACHE.get(lid)
-            if cached is not None and cached[0]() is lib and cached[1] == fp:
-                _AUTH_SYNC_CACHE.move_to_end(lid)
-                return True
-            _AUTH_SYNC_CACHE.pop(lid, None)
-            _AUTH_SYNC_STATE.seq += 1
-            my_gen = _AUTH_SYNC_STATE.seq
-            if lib_ref is not None:
+        while True:
+            wait_ev = None
+            with _AUTH_SYNC_LOCK:
+                _sweep_dead_auth_refs_locked()
+                cached = _AUTH_SYNC_CACHE.get(lid)
+                if cached is not None and cached[0]() is lib and cached[1] == fp:
+                    _AUTH_SYNC_CACHE.move_to_end(lid)
+                    return True
                 prev = _AUTH_SYNC_INFLIGHT.get(lid)
-                if prev is not None and prev[0]() is lib:
-                    prev[2].add(my_gen)
-                    prev[3] = True
-                    my_epoch = prev[1]
+                if (
+                    prev is not None
+                    and prev[0]() is lib
+                    and len(prev) >= 6
+                    and prev[4] == fp
+                    and not prev[3]
+                    and prev[5] is not None
+                ):
+                    wait_ev = prev[5]
                 else:
-                    _AUTH_SYNC_STATE.epoch += 1
-                    my_epoch = _AUTH_SYNC_STATE.epoch
-                    _AUTH_SYNC_INFLIGHT[lid] = [lib_ref, my_epoch, {my_gen}, False]
+                    _AUTH_SYNC_CACHE.pop(lid, None)
+                    _AUTH_SYNC_STATE.seq += 1
+                    my_gen = _AUTH_SYNC_STATE.seq
+                    if lib_ref is not None:
+                        if prev is not None and prev[0]() is lib:
+                            prev[2].add(my_gen)
+                            prev[3] = True
+                            if len(prev) >= 6 and prev[5] is not None:
+                                prev[5].set()
+                                prev[5] = None
+                            my_epoch = prev[1]
+                        else:
+                            _AUTH_SYNC_STATE.epoch += 1
+                            my_epoch = _AUTH_SYNC_STATE.epoch
+                            _AUTH_SYNC_INFLIGHT[lid] = [lib_ref, my_epoch, {my_gen}, False, fp, threading.Event()]
+                    break
+            if wait_ev is not None:
+                wait_ev.wait(timeout=10.0)
+                with _AUTH_SYNC_LOCK:
+                    _sweep_dead_auth_refs_locked()
+                    cached = _AUTH_SYNC_CACHE.get(lid)
+                    if cached is not None and cached[0]() is lib and cached[1] == fp:
+                        _AUTH_SYNC_CACHE.move_to_end(lid)
+                        return True
+                    # Leader failed or diverged: loop to register our own sync.
+                    cur_after = _AUTH_SYNC_INFLIGHT.get(lid)
+                    if cur_after is not None and len(cur_after) >= 6 and cur_after[5] is wait_ev:
+                        # Avoid spinning if wait timed out on a wedged leader: proceed with own call.
+                        _AUTH_SYNC_CACHE.pop(lid, None)
+                        _AUTH_SYNC_STATE.seq += 1
+                        my_gen = _AUTH_SYNC_STATE.seq
+                        if lib_ref is not None:
+                            cur_after[2].add(my_gen)
+                            cur_after[3] = True
+                            my_epoch = cur_after[1]
+                        break
     st = None
     try:
         st = int(fn(ctypes.byref(cfg)))
@@ -874,7 +1118,10 @@ def _sync_native_auth_config(
                 else:
                     _AUTH_SYNC_CACHE.pop(lid, None)
                 if cur_matches_lib and not cur[2]:
+                    ev_done = cur[5] if len(cur) >= 6 else None
                     _AUTH_SYNC_INFLIGHT.pop(lid, None)
+                    if ev_done is not None:
+                        ev_done.set()
     if st != _cs.QF_OK:
         detail = _cb.last_err(lib)
         if st == _cs.QF_ERR_AUTH:
@@ -926,7 +1173,8 @@ def enforce_multigpu_entitlement(lib, world_size, device_id=0, *, api_key_overri
         raise RuntimeError(f"QuantFunc multi-GPU authorization failed (status {st}): {detail}")
 
 
-def _on_post_load_announce(_lib, device_id=None):
+def _on_post_load_announce(lib, device_id=None):
+    _register_loaded_auth_lib(lib)
     announce_device_id(device_id=device_id)
 
 if _on_post_load_announce not in _rs.POST_LOAD_HOOKS:

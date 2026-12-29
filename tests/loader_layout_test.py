@@ -41,8 +41,8 @@ LOADERS = (
     "QuantFuncLTXLoader", "QuantFuncH3Loader", "QuantFuncH3ImageLoader",
     "QuantFuncMOSSImageLoader", "QuantFuncKrea2Loader", "QuantFuncQwenImage21Loader",
     "QuantFuncFlux2Loader", "QuantFuncFlux3Loader", "QuantFuncQwenImageLoader",
-    "QuantFuncWan22Loader", "QuantFuncIdeogram46Loader", "QuantFuncZImageLoader",
-    "QuantFuncFibo2Loader",
+    "QuantFuncWan22Loader", "QuantFuncScail2Loader", "QuantFuncIdeogram46Loader",
+    "QuantFuncZImageLoader", "QuantFuncFibo2Loader",
 )
 _LEGACY_SOL_LOADERS = set(LOADERS)
 _REFS_SPEEDUP_LOADERS = {
@@ -779,6 +779,9 @@ class LoaderLayout(unittest.TestCase):
                 "QuantFunc-Upscale-SeedVR2-4K.json",
                 "QuantFunc-Upscale-RelayVSR-4K.json",
                 "QuantFunc-Upscale-FlashVSR-4K.json",
+                "QuantFunc-Kandinsky-ImageSR-2.0.json",
+                "QuantFunc-Kandinsky-ImageSR-2.0-Flash.json",
+                "QuantFunc-Kandinsky-6.0-VSR-2.0.json",
             }
             for wf in sorted((PLUGIN / "example_workflows").glob("*.json")):
                 doc = json.loads(wf.read_text(encoding="utf-8"))
@@ -1043,12 +1046,12 @@ class LoaderLayout(unittest.TestCase):
 
     def test_l6_all_shipped_example_workflows_migrate_cleanly(self):
         workflows = self.out["workflows"]
-        self.assertEqual(len(workflows), 40)
-        shifted_files = {
-            "QuantFunc-LTX25-t2v.json",
-        }
+        self.assertEqual(len(workflows), 42)
+        shifted_files = set()
         expected_video_sol = {
-            "QuantFunc-LTX25-t2v.json": "fast",
+            "QuantFunc-LTX25-t2v.json": "off",
+            "QuantFunc-SCAIL2-Animation.json": "balanced",
+            "QuantFunc-SCAIL2-CharacterReplacement.json": "balanced",
             "QuantFunc-Wan22-i2v-14B.json": "fast",
             "QuantFunc-Wan22-t2v-14B.json": "fast",
             "QuantFunc-Wan22-ti2v-5B.json": "fast",
@@ -1065,6 +1068,7 @@ class LoaderLayout(unittest.TestCase):
             "QuantFunc-FaceRefine-Video.json": "fast",
         }
         zero_bc_h3 = {
+            "QuantFunc-LTX25-t2v.json",
             "QuantFunc-MiniMaxH3-fl2va-4step.json",
             "QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json",
             "QuantFunc-MiniMaxH3-ref2va-4step.json",
@@ -1076,6 +1080,12 @@ class LoaderLayout(unittest.TestCase):
             "QuantFunc-OpenH3-Regenerate-2K-IC.json",
             "QuantFunc-OpenH3-Regenerate-4K.json",
             "QuantFunc-FaceRefine-Video.json",
+        }
+        h3_double_sampling_wfs = {
+            "QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json",
+            "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json",
+            "QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json",
+            "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json",
         }
         for wf_name, nodes in workflows.items():
             self.assertTrue(nodes, f"{wf_name} has no QuantFunc loader node")
@@ -1096,8 +1106,8 @@ class LoaderLayout(unittest.TestCase):
                     self.assertNotIn("refine_step_pct", vals)
                     self.assertIn(vals["sparse_attn"], ("off", "balanced", "quality", "fast"))
                     is_moss_wf = wf_name.startswith("QuantFunc-MOSS-Image-")
-                    # All shipped example workflows explicitly set loader refine_steps=0.
-                    self.assertEqual(vals["refine_steps"], 0)
+                    expected_refine = 2 if wf_name in h3_double_sampling_wfs else 0
+                    self.assertEqual(vals["refine_steps"], expected_refine)
                     self.assertEqual(vals["refine_step_anchor"], "first" if is_moss_wf else "auto")
                     if "block_cache" in vals:
                         self.assertLessEqual(vals["block_cache"], 0.5, f"{wf_name}.block_cache={vals['block_cache']!r}")
@@ -1111,7 +1121,7 @@ class LoaderLayout(unittest.TestCase):
 
     def test_l7_all_shipped_example_workflows_use_expected_samplers(self):
         wf_files = sorted((PLUGIN / "example_workflows").glob("*.json"))
-        self.assertEqual(len(wf_files), 44)
+        self.assertEqual(len(wf_files), 49)
         standalone_face_refine_wfs = {
             "QuantFunc-FaceRefine-Video.json",
             "QuantFunc-FaceRefine-Image.json",
@@ -1121,6 +1131,9 @@ class LoaderLayout(unittest.TestCase):
             "QuantFunc-Upscale-SeedVR2-4K.json",
             "QuantFunc-Upscale-RelayVSR-4K.json",
             "QuantFunc-Upscale-FlashVSR-4K.json",
+            "QuantFunc-Kandinsky-ImageSR-2.0.json",
+            "QuantFunc-Kandinsky-ImageSR-2.0-Flash.json",
+            "QuantFunc-Kandinsky-6.0-VSR-2.0.json",
         }
         lcm_wfs = {
             "QuantFunc-MiniMaxH3-fl2va-4step.json",
@@ -1131,10 +1144,11 @@ class LoaderLayout(unittest.TestCase):
             "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json",
             "QuantFunc-MiniMaxH3-ref2va-flex-6step.json",
             "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json",
-        }
-        euler_wfs = {
             "QuantFunc-OpenH3-Regenerate-2K-IC.json",
             "QuantFunc-OpenH3-Regenerate-4K.json",
+        }
+        euler_wfs = {
+            "QuantFunc-LTX25-t2v.json",
             "QuantFunc-MiniMaxH3-Image-t2i.json",
             "QuantFunc-MiniMaxH3-Image-edit.json",
         } | standalone_face_refine_wfs

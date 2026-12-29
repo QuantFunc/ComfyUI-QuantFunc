@@ -1204,9 +1204,11 @@ class TestProgressiveSampler(unittest.TestCase):
         self.assertEqual(_split(3, 3, None, "auto", eng_ver=b"0.0.30", has_default=True), ((1, "first"), (1, "last")))
         self.assertEqual(_split(2, 2, None, "auto", eng_ver=b"0.0.30", has_default=True), ((1, "first"), (1, "last")))
         self.assertIsNone(_split(3, 3, None, "auto", eng_ver=b"0.0.29", has_default=True))
-        # Explicit steps with auto anchor follow engine version
+        # Explicit steps with auto anchor follow engine version (including 2+2 double-sampling refine_steps=2)
         self.assertEqual(_split(3, 3, 2, "auto", eng_ver=b"0.0.30"), ((1, "first"), (1, "last")))
         self.assertEqual(_split(3, 3, 2, "auto", eng_ver=b"0.0.29"), ((0, "last"), (2, "last")))
+        self.assertEqual(_split(2, 2, 2, "auto", eng_ver=b"0.0.30"), ((1, "first"), (1, "last")))
+        self.assertEqual(_split(2, 2, 2, "auto", eng_ver=b"0.0.29"), ((0, "last"), (2, "last")))
         # Explicit 'ends' fails closed upfront on real/versioned Engine < 0.0.30 when global_r > 0
         for s1_bad, s2_bad, r_bad in ((3, 3, 2), (1, 5, 4)):
             with self.assertRaisesRegex(RuntimeError, r"0\.0\.30"):
@@ -1271,9 +1273,9 @@ class TestMutations(unittest.TestCase):
     # M-C08
     def test_mutation_dropping_keep_patchers_caught(self):
         orig = SAMPLER_PATH.read_text(encoding="utf-8")
-        target = "keep_patchers=(model,),"
+        target = "keep_patchers = (high_patcher,) if high_patcher is not None else (model,)"
         self.assertIn(target, orig)
-        mutated = orig.replace(target, "keep_patchers=None,", 1)
+        mutated = orig.replace(target, "keep_patchers = None", 1)
         self.assertNotEqual(mutated, orig)
 
         mut_mod = types.ModuleType("qf_h3_progressive_sampler_mutated_keep_patchers")
@@ -1303,6 +1305,56 @@ class TestMutations(unittest.TestCase):
                 with mock.patch.object(sys.modules[__name__], "sampler_mod", mut_mod):
                     with self.assertRaises((AssertionError, RuntimeError, ValueError)):
                         TestProgressiveSampler("test_ends_anchor_exact_and_overflow_split").debug()
+
+    def test_package_import_marks_neural_upscaled_storage_in_package_and_top_namespaces(self):
+        """Regression: when loaded as ComfyUI custom-node package, _mark_neural_upscaled_storage marks package qf_image_cas."""
+        pkg_name = "_qf_fake_pkg_cas_test"
+        pkg_mod = types.ModuleType(pkg_name)
+        pkg_mod.__path__ = [str(PLUGIN_ROOT)]
+
+        pkg_marks = []
+        top_marks = []
+        pkg_cas = types.ModuleType(f"{pkg_name}.qf_image_cas")
+        pkg_cas.mark_neural_upscaled_tensor = lambda t: pkg_marks.append(t)
+        top_cas = types.ModuleType("qf_image_cas")
+        top_cas.mark_neural_upscaled_tensor = lambda t: top_marks.append(t)
+
+        # Load progressive sampler inside fake package namespace
+        spec = importlib.util.spec_from_file_location(f"{pkg_name}.qf_h3_progressive_sampler", str(SAMPLER_PATH))
+        pkg_sampler = importlib.util.module_from_spec(spec)
+        pkg_sampler.__package__ = pkg_name
+        spec.loader.exec_module(pkg_sampler)
+
+        sentinel = object()
+        # (a) Package-only: top-level qf_image_cas blocked (ModuleNotFoundError) -> package qf_image_cas MUST be marked!
+        with mock.patch.dict(
+            sys.modules,
+            {
+                pkg_name: pkg_mod,
+                f"{pkg_name}.qf_image_cas": pkg_cas,
+                f"{pkg_name}.qf_h3_progressive_sampler": pkg_sampler,
+                "qf_image_cas": None,
+            },
+        ):
+            pkg_sampler._mark_neural_upscaled_storage(sentinel)
+        self.assertEqual(pkg_marks, [sentinel])
+        self.assertEqual(top_marks, [])
+
+        # (b) Dual-namespace: both package & top-level qf_image_cas present -> BOTH registries marked!
+        pkg_marks.clear()
+        top_marks.clear()
+        with mock.patch.dict(
+            sys.modules,
+            {
+                pkg_name: pkg_mod,
+                f"{pkg_name}.qf_image_cas": pkg_cas,
+                f"{pkg_name}.qf_h3_progressive_sampler": pkg_sampler,
+                "qf_image_cas": top_cas,
+            },
+        ):
+            pkg_sampler._mark_neural_upscaled_storage(sentinel)
+        self.assertEqual(pkg_marks, [sentinel])
+        self.assertEqual(top_marks, [sentinel])
 
 
 if __name__ == "__main__":

@@ -47,7 +47,6 @@ _VALID_MANIFEST_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _ENGINE_DOWNLOAD_MAX_ATTEMPTS = 4
 _ENGINE_KERNEL_RE = re.compile(r"libquantfunc_kernels(?:-12)?\.so")
 _WIN_KERNEL_DLL_RE = _qf_pe_verify._WIN_KERNEL_DLL_RE
-_ENGINE_ADDON_RE = re.compile(r"[A-Za-z0-9][-A-Za-z0-9_.]{0,63}\.(?:so|dll|dylib)")
 _CUDA_ARG_RE = re.compile(r"^(?:cu(12|13)\d{0,2}|(12|13)(?:\.\d+){0,2})$", re.ASCII)
 _NUMERIC_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]+|\d+)$", re.ASCII)
 _CLOUD_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog"})
@@ -62,8 +61,11 @@ _ENGINE_INSTALL_LOCKFILE = _qf_atomic_store.INSTALL_LOCK_NAME
 _ENGINE_RELEASE_DIR_RE = re.compile(
     r"([0-9]+\.[0-9]+\.[0-9]+(?:\+[A-Za-z0-9._-]+)?)-([a-z][a-z0-9_]{0,31})-cu(12|13)-[0-9a-f]{12}"
 )
-_ENGINE_VERIFY_SCHEMA_MAX = 1
 _ENGINE_HTTP_TIMEOUT_S = 120
+_RETIRED_LEGACY_ENDPOINT_MSG = (
+    "legacy unauthenticated manifest endpoint is retired in v0.0.31; "
+    "host signed latest_manifest.json or update plugin/SDK"
+)
 _ALLOW_PRIVATE_MIRROR_CTX = ContextVar("qf_allow_private_mirror", default=False)
 
 
@@ -410,11 +412,6 @@ def _engine_http_open(url, headers=None):
         resp.close()
         raise
     return resp
-
-
-def _engine_http_get(url):
-    with _engine_http_open(url) as resp:
-        return resp.read()
 
 
 def _engine_http_get_limited(url, max_bytes):
@@ -912,23 +909,6 @@ def engine_choice(device_idx=0, *, cuda_major=None, sm=None):
     return major, chosen_sm
 
 
-def _engine_pick_version(versions, plugin_version, major):
-    suffix = "-12" if major == 12 else ""
-    best = best_lib = None
-    for key, info_entry in (versions or {}).items():
-        if not (isinstance(key, str) and _cs._ENGINE_VERSION_RE.fullmatch(key)
-                and isinstance(info_entry, dict) and info_entry.get("kernel_so")):
-            continue
-        req = info_entry.get("comfy" + suffix, info_entry.get("comfy"))
-        lib = info_entry.get("lib" + suffix, info_entry.get("lib", key))
-        if not all(isinstance(x, str) and _cs._ENGINE_VERSION_RE.fullmatch(x) for x in (req, lib)):
-            continue
-        if _cs._version_key(req) <= _cs._version_key(plugin_version) and (
-                best is None or _cs._version_key(lib) > _cs._version_key(best_lib)):
-            best, best_lib = key, lib
-    return best
-
-
 def _normalize_mirror(mirror=None):
     """Normalize official engine mirror mode ('global' or 'cn') from arg or QF_ENGINE_MIRROR."""
     arg = "" if mirror is None else str(mirror).strip().lower()
@@ -1369,13 +1349,15 @@ def _claim(bin_dir, marker, sms, chosen=None):
     _engine_write_file(marker, json.dumps(chosen).encode("utf-8"))
 
 
-def _immutable_release_dir_for_marker(bin_dir, m):
+def _immutable_release_dir_for_marker(bin_dir, m, *, read_pair_id_fn=None):
     """Return validated immutable release dir from active.json if it matches marker m, else None."""
     if not isinstance(m, dict):
         return None
     host_name = m.get("host")
     host_names = (host_name,) if isinstance(host_name, str) and host_name else ()
-    read_pid = _qf_pe_verify.pe_pair_id if _cs._BIN_SUBDIR == "windows" else _qf_pe_verify._elf_pair_id
+    read_pid = read_pair_id_fn if callable(read_pair_id_fn) else (
+        _qf_pe_verify.pe_pair_id if _cs._BIN_SUBDIR == "windows" else _qf_pe_verify._elf_pair_id
+    )
     try:
         active_res = _qf_atomic_store.validate_active_json_release(
             bin_dir,
@@ -1396,10 +1378,17 @@ def _immutable_release_dir_for_marker(bin_dir, m):
     return None
 
 
-def _installed_pair_dir_for_marker(bin_dir, m):
-    imm_dir = _immutable_release_dir_for_marker(bin_dir, m)
+def _active_json_present(bin_dir):
+    active_path = os.path.join(bin_dir, _qf_atomic_store.ACTIVE_JSON_NAME)
+    return os.path.lexists(active_path) or _qf_atomic_store.is_link_or_reparse(active_path)
+
+
+def _installed_pair_dir_for_marker(bin_dir, m, *, read_pair_id_fn=None):
+    imm_dir = _immutable_release_dir_for_marker(bin_dir, m, read_pair_id_fn=read_pair_id_fn)
     if imm_dir is not None:
         return imm_dir
+    if _active_json_present(bin_dir):
+        return None
     return os.path.join(bin_dir, _pair_dir(m))
 
 
@@ -1423,7 +1412,7 @@ def _pair_intact(m):
     ):
         return False
     pair = _installed_pair_dir_for_marker(bin_dir, m)
-    if _qf_atomic_store.is_link_or_reparse(pair):
+    if not pair or _qf_atomic_store.is_link_or_reparse(pair):
         return False
     try:
         for n, h in m["sha256"].items():
@@ -1435,88 +1424,6 @@ def _pair_intact(m):
         return True
     except OSError:
         return False
-
-
-def _manifest_key(gpu_set, name, major=None, hashes=None):
-    plat = _engine_platform()
-    if plat["kernel"] and name in plat["hosts"].values():
-        return name
-    return f"{gpu_set}/{name}"
-
-
-def _resolve_kernel_for_set(version, gpu_set, sm, major, hashes):
-    """Select the exact consumer per-SM kernel plugin from verify.json without reading host imports."""
-    cand = _kernel_filename(major)
-    if _cs._BIN_SUBDIR == "windows":
-        prefix = f"{gpu_set}/"
-        found = [k[len(prefix):] for k in hashes
-                 if k.startswith(prefix) and k[len(prefix):].lower() == cand.lower()]
-        if len(found) == 1:
-            return found[0]
-    elif _manifest_key(gpu_set, cand) in hashes:
-        return cand
-    raise RuntimeError(
-        f"the {version} manifest has no per-SM CUDA kernel plugin for {gpu_set} (SM {sm}, CUDA {major})")
-
-
-def _engine_sets(version, hashes, *, base_url=None):
-    if "sets.json" not in hashes:
-        raise RuntimeError(f"the {version} release publishes no sets.json, so its GPU classes are unknown; no engine "
-                           f"was installed")
-    eff_base = base_url or _ENGINE_BASE_URL
-    raw = _engine_http_get(f"{eff_base}/{version}/{_cs._BIN_SUBDIR}/sets.json")
-    import hashlib
-    if hashlib.sha256(raw).hexdigest() != hashes["sets.json"]:
-        raise RuntimeError(f"the {version} sets.json does not match its published SHA-256")
-    doc = json.loads(raw)
-    schema = doc.get("schema") if isinstance(doc, dict) else None
-    if not (type(schema) is int and schema == _ENGINE_SETS_SCHEMA):
-        raise RuntimeError(f"the {version} sets.json has schema {schema!r}, and this plugin reads schema "
-                           f"{_ENGINE_SETS_SCHEMA} (one kernel plugin per consumer SM); no engine was installed")
-    sets = doc.get("sets")
-    if not (isinstance(sets, dict) and sets and all(
-            isinstance(k, str) and _ENGINE_SET_RE.fullmatch(k) and isinstance(v, list) and v
-            and all(type(s) is int for s in v) for k, v in sets.items())):
-        raise RuntimeError(f"the {version} sets.json is not a GPU-class map this plugin understands")
-    consumer = {k: [s for s in v if s in _cs._CONSUMER_SMS] for k, v in sets.items()}
-    consumer = {k: v for k, v in consumer.items() if v}
-    if not consumer:
-        raise RuntimeError(f"the {version} sets.json publishes no consumer GPU architectures")
-    return consumer
-
-
-def _install_addons(pair, version, info_entry, gpu_set, major, hashes, *, base_url=None):
-    eff_base = base_url or _ENGINE_BASE_URL
-    names = info_entry.get("addons-12" if major == 12 else "addons")
-    plat = _engine_platform()
-    reserved = set(plat["hosts"].values()) if plat else set()
-    kpat = _kernel_regex()
-    for name in names if isinstance(names, list) else ():
-        if not (isinstance(name, str) and _ENGINE_ADDON_RE.fullmatch(name)) or name in reserved or kpat.fullmatch(name):
-            continue
-        key = _manifest_key(gpu_set, name)
-        want = hashes.get(key)
-        dest = os.path.join(pair, name)
-        if want is None:
-            continue
-        part = _make_part_path(pair, name)
-        try:
-            _assert_contained(pair, dest)
-            if not os.path.islink(dest) and os.path.isfile(dest) and _sha256_of(dest) == want:
-                _harden_posix_mode(dest, 0o755)
-                continue
-            if _engine_fetch_to(f"{eff_base}/{version}/{_cs._BIN_SUBDIR}/{key}", part,
-                                f"engine {version}: {name}") != want:
-                raise RuntimeError(f"{key} does not match its published SHA-256")
-            _harden_posix_mode(part, 0o755)
-            os.replace(part, dest)
-        except Exception as e:  # noqa: BLE001
-            for leftover in (part, dest):
-                try:
-                    os.remove(leftover)
-                except OSError:
-                    pass
-            _cb.say(f"[qf_native] engine add-on {name} was not installed ({type(e).__name__}: {e})", flush=True)
 
 
 def _engine_write_file(path, data):
@@ -1560,33 +1467,8 @@ def _read_plugin_version(bin_dir):
     return plugin_version
 
 
-def _select_release_version(versions, plugin_version, major, requested_version=None):
-    if requested_version is not None:
-        if not isinstance(versions, dict):
-            raise _cs.EngineNotInstallable(f"release index is missing version {requested_version!r}")
-        entry = versions.get(requested_version)
-        if not (isinstance(entry, dict) and entry.get("kernel_so")):
-            raise _cs.EngineNotInstallable(
-                f"requested QuantFunc engine version {requested_version!r} is not published for this platform"
-            )
-        suffix = "-12" if major == 12 else ""
-        req = entry.get("comfy" + suffix, entry.get("comfy"))
-        if not (isinstance(req, str) and _cs._ENGINE_VERSION_RE.fullmatch(req)):
-            raise _cs.EngineNotInstallable(
-                f"requested QuantFunc engine version {requested_version!r} has malformed plugin requirement"
-            )
-        if _cs._version_key(req) > _cs._version_key(plugin_version):
-            raise _cs.EngineNotInstallable(
-                f"requested QuantFunc engine version {requested_version} requires plugin >= {req} "
-                f"(installed plugin: {plugin_version})"
-            )
-        return requested_version
-    version = _engine_pick_version(versions, plugin_version, major)
-    if version is None:
-        raise _cs.EngineNotInstallable(
-            f"no published engine with the per-architecture layout is compatible with this plugin "
-            f"({plugin_version}, CUDA {major})")
-    return version
+def _is_http_404(exc):
+    return isinstance(exc, urllib.error.HTTPError) and exc.code == 404
 
 
 def _is_transport_error(exc):
@@ -1642,7 +1524,7 @@ def _resolve_effective_manifest(
     base_url=None,
     allow_private_mirror=False,
 ):
-    """Unified 4-state release manifest resolver (explicit / air-gap offline / remote signed / bundled / legacy)."""
+    """Unified deterministic release manifest resolver (explicit / air-gap offline / remote signed / bundled)."""
     norm_source = _validate_engine_source(source)
     norm_mirror = _normalize_mirror(mirror)
     env_allow = os.environ.get(_cs._ENV_ALLOW_PRIVATE_MIRROR, "").strip().lower() in _TRUTHY_ENV
@@ -1651,15 +1533,20 @@ def _resolve_effective_manifest(
     custom_base = validate_https_url(raw_base, allow_private_mirror=eff_priv).rstrip("/") if raw_base is not None else None
     offline_mode = os.environ.get(_cs._ENV_OFFLINE_MANIFEST, "").strip().lower() in _TRUTHY_ENV
 
-    # Bypass #2: explicit manifest argument (zero remote envelope requests).
+    # State A1: explicit manifest argument (zero remote envelope requests).
     if manifest is not None:
         doc = load_engine_manifest(manifest) if isinstance(manifest, (str, os.PathLike)) else manifest
         validate_engine_manifest(doc, require_hashes=True)
+        if requested_version is not None and str(doc.get("engine_version") or "").strip() != requested_version:
+            raise ValueError(
+                f"explicit manifest version {doc.get('engine_version')!r} does not match requested "
+                f"--version {requested_version!r}"
+            )
         return doc, "explicit", custom_base
 
     bundled_doc, bundled_finalized, bundled_ver = _load_bundled_manifest_info()
 
-    # Bypass #4: QF_ENGINE_OFFLINE_MANIFEST=1 -> strict zero-network air-gap (never falls back to version.json).
+    # State A2: QF_ENGINE_OFFLINE_MANIFEST=1 -> strict zero-network air-gap.
     if offline_mode:
         if not bundled_finalized or bundled_doc is None:
             raise RuntimeError(
@@ -1678,7 +1565,7 @@ def _resolve_effective_manifest(
     if custom_base is None and requested_version is not None and bundled_finalized and bundled_ver == requested_version:
         return bundled_doc, "bundled", None
 
-    # Bypass #3: test global base URL hook (_ENGINE_BASE_URL != _ENGINE_SOURCES["r2"]).
+    # Test global base URL hook (_ENGINE_BASE_URL != _ENGINE_SOURCES["r2"]).
     if custom_base is None and _ENGINE_BASE_URL != _ENGINE_SOURCES["r2"]:
         if bundled_finalized and (requested_version is None or bundled_ver == requested_version):
             _assert_no_bundled_downgrade(bundled_ver, installed_ver, requested_version)
@@ -1688,13 +1575,13 @@ def _resolve_effective_manifest(
                 "Engine source 'cn' requires an active release manifest with sources.cn_base enabled; "
                 "use '--source auto' or '--source r2'."
             )
-        return None, "legacy_fallback", None
+        raise RuntimeError(_RETIRED_LEGACY_ENDPOINT_MSG)
 
-    # Bypass #5: pinned verification pubkeys not yet populated (pre-Stage-1).
+    # Refuse unsigned endpoints when pinned verification pubkeys are absent.
     active_pubkeys = _qf_pe_verify._active_manifest_verify_pubkeys()
     if not active_pubkeys:
         if custom_base is not None:
-            return None, "legacy_fallback", custom_base
+            raise RuntimeError(_RETIRED_LEGACY_ENDPOINT_MSG)
         if bundled_finalized and (requested_version is None or bundled_ver == requested_version):
             _assert_no_bundled_downgrade(bundled_ver, installed_ver, requested_version)
             return bundled_doc, "bundled", None
@@ -1703,9 +1590,9 @@ def _resolve_effective_manifest(
                 "Engine source 'cn' requires an active signed release manifest with sources.cn_base enabled; "
                 "use '--source auto' or '--source r2'."
             )
-        return None, "legacy_fallback", None
+        raise RuntimeError(_RETIRED_LEGACY_ENDPOINT_MSG)
 
-    # State 3 / State 4a: fetch and verify single-file signed manifest envelope.
+    # State B: fetch and verify single-file signed manifest envelope.
     probe_base = custom_base if custom_base is not None else _ENGINE_SOURCES["r2"].rstrip("/")
     probe_priv = eff_priv if custom_base is not None else False
     env_name = (
@@ -1716,16 +1603,20 @@ def _resolve_effective_manifest(
     env_url = f"{probe_base}/{env_name}"
     raw_env = None
     fetch_is_404 = False
+    fetch_exc = None
     try:
         with _private_mirror_scope(probe_priv):
             raw_env = _engine_http_get_limited(env_url, _qf_pe_verify._REMOTE_MANIFEST_ENVELOPE_MAX_BYTES)
     except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            fetch_is_404 = True
+        fetch_exc = exc
+        fetch_is_404 = _is_http_404(exc)
+        try:
+            exc.close()
+        except Exception:  # noqa: BLE001
+            pass
     except Exception as exc:  # noqa: BLE001
-        if _is_transport_error(exc):
-            if "404" in str(exc):
-                fetch_is_404 = True
+        if _is_transport_error(exc) and not isinstance(exc, PermissionError):
+            fetch_exc = exc
         else:
             raise
 
@@ -1761,25 +1652,34 @@ def _resolve_effective_manifest(
                 msrc = "remote:r2"
         return doc, msrc, custom_base
 
-    # Remote envelope unreachable or 404 -> State 2 (bundled) / State 1 (legacy) / EngineNotInstallable.
-    if requested_version is not None and fetch_is_404:
-        if custom_base is not None:
-            return None, "legacy_fallback", custom_base
-        if not bundled_finalized:
-            if norm_source == "cn":
-                raise ValueError(
-                    "Engine source 'cn' requires an active signed release manifest with sources.cn_base enabled; "
-                    "use '--source auto' or '--source r2'."
+    # State C2: enterprise custom --base-url -> only typed HTTP 404 + matching finalized bundled manifest falls back.
+    if custom_base is not None:
+        if fetch_is_404:
+            if bundled_finalized and bundled_doc is not None and (requested_version is None or bundled_ver == requested_version):
+                _assert_no_bundled_downgrade(bundled_ver, installed_ver, requested_version)
+                return bundled_doc, "bundled", custom_base
+            if requested_version is not None and bundled_finalized and bundled_ver != requested_version:
+                raise _cs.EngineNotInstallable(
+                    f"requested QuantFunc engine version {requested_version!r} was not found at {custom_base} (404); "
+                    f"{_RETIRED_LEGACY_ENDPOINT_MSG}"
                 )
-            return None, "legacy_fallback", None
+            raise RuntimeError(_RETIRED_LEGACY_ENDPOINT_MSG)
+        raise RuntimeError(
+            f"{_RETIRED_LEGACY_ENDPOINT_MSG} (remote error: {type(fetch_exc).__name__}: {fetch_exc})"
+        ) from fetch_exc
+
+    # State C1: official R2 -> preserve bundled fallback for latest (guarded by anti-downgrade floor).
+    if requested_version is not None and fetch_is_404:
+        if norm_source == "cn" and not bundled_finalized:
+            raise ValueError(
+                "Engine source 'cn' requires an active signed release manifest with sources.cn_base enabled; "
+                "use '--source auto' or '--source r2'."
+            )
         raise _cs.EngineNotInstallable(
             f"requested QuantFunc engine version {requested_version!r} was not found at {_ENGINE_R2_BASE} (404)"
         )
 
-    if custom_base is not None:
-        return None, "legacy_fallback", custom_base
-
-    if bundled_finalized and (requested_version is None or bundled_ver == requested_version):
+    if bundled_finalized and bundled_doc is not None and (requested_version is None or bundled_ver == requested_version):
         _assert_no_bundled_downgrade(bundled_ver, installed_ver, requested_version)
         return bundled_doc, "bundled", None
 
@@ -1788,7 +1688,9 @@ def _resolve_effective_manifest(
             "Engine source 'cn' requires an active signed release manifest with sources.cn_base enabled; "
             "use '--source auto' or '--source r2'."
         )
-    return None, "legacy_fallback", None
+    raise RuntimeError(
+        f"{_RETIRED_LEGACY_ENDPOINT_MSG} (remote error: {type(fetch_exc).__name__}: {fetch_exc})"
+    ) from fetch_exc
 
 
 def _check_manifest_update_dict(
@@ -1915,7 +1817,7 @@ def check_engine_update(
     manifest=None,
 ):
     """Read-only check comparing installed engine version against published metadata (zero disk writes)."""
-    norm_cuda, norm_sm, norm_ver, sources = _validate_install_args(
+    norm_cuda, norm_sm, norm_ver, _sources = _validate_install_args(
         device_idx=device_idx,
         cuda_major=cuda_major,
         sm=sm,
@@ -1955,7 +1857,9 @@ def check_engine_update(
     _, installed_marker = _installed_pair(dev, cuda_major=major, sm=chosen_sm)
     if isinstance(installed_marker, dict):
         _refuse_symlink_dir(os.path.join(bin_dir, _pair_dir(installed_marker)), "engine pair")
-        _refuse_symlink_dir(_installed_pair_dir_for_marker(bin_dir, installed_marker), "engine pair")
+        pair_dir = _installed_pair_dir_for_marker(bin_dir, installed_marker)
+        if pair_dir is not None:
+            _refuse_symlink_dir(pair_dir, "engine pair")
     installed_ver = installed_marker["version"] if isinstance(installed_marker, dict) else None
     installed_intact = bool(installed_marker and _pair_intact(installed_marker))
 
@@ -1968,108 +1872,21 @@ def check_engine_update(
         base_url=base_url,
         allow_private_mirror=allow_private_mirror,
     )
-    if eff_manifest is not None:
-        return _check_manifest_update_dict(
-            eff_manifest,
-            manifest_source=manifest_source,
-            plat=plat,
-            major=major,
-            chosen_sm=chosen_sm,
-            plugin_version=plugin_version,
-            installed_marker=installed_marker,
-            installed_ver=installed_ver,
-            installed_intact=installed_intact,
-            source=norm_source,
-            norm_mirror=norm_mirror,
-            base_url=eff_custom_base,
-            allow_private_mirror=allow_private_mirror,
-        )
-
-    if eff_custom_base is None and norm_source == "cn":
-        raise ValueError(
-            "Engine source 'cn' is not enabled without an active release manifest providing sources.cn_base; "
-            "use '--source auto' or '--source r2'."
-        )
-
-    last_transport = None
-    for idx, (src_name, src_url, use_private) in enumerate(sources):
-        try:
-            with _private_mirror_scope(use_private):
-                versions = json.loads(_engine_http_get(f"{src_url}/version.json")).get(plat["key"])
-                target_ver = _select_release_version(versions, plugin_version, major, requested_version=norm_ver)
-                ver_manifest = json.loads(_engine_http_get(f"{src_url}/{target_ver}/verify.json"))
-                if not (isinstance(ver_manifest, dict) and isinstance(ver_manifest.get("schema"), int)
-                        and 1 <= ver_manifest["schema"] <= _ENGINE_VERIFY_SCHEMA_MAX
-                        and isinstance(ver_manifest.get(plat["key"]), dict)):
-                    raise RuntimeError(f"the {target_ver} verify.json is not a manifest this plugin understands")
-                hashes = ver_manifest[plat["key"]]
-                sets = _engine_sets(target_ver, hashes, base_url=src_url)
-        except Exception as exc:  # noqa: BLE001
-            if eff_custom_base is not None and _is_transport_error(exc):
-                is_404 = (isinstance(exc, urllib.error.HTTPError) and exc.code == 404) or ("404" in str(exc))
-                if is_404:
-                    b_doc, b_fin, b_ver = _load_bundled_manifest_info()
-                    if b_fin and b_doc is not None and (norm_ver is None or b_ver == norm_ver):
-                        _assert_no_bundled_downgrade(
-                            b_ver, installed_ver if installed_intact else None, norm_ver
-                        )
-                        return _check_manifest_update_dict(
-                            b_doc,
-                            manifest_source="bundled",
-                            plat=plat,
-                            major=major,
-                            chosen_sm=chosen_sm,
-                            plugin_version=plugin_version,
-                            installed_marker=installed_marker,
-                            installed_ver=installed_ver,
-                            installed_intact=installed_intact,
-                            source=norm_source,
-                            norm_mirror=norm_mirror,
-                            base_url=eff_custom_base,
-                            allow_private_mirror=allow_private_mirror,
-                        )
-            if _is_transport_error(exc) and idx + 1 < len(sources):
-                last_transport = exc
-                continue
-            raise
-        gpu_set = next((k for k, sms in sets.items() if chosen_sm in sms), None)
-        if gpu_set is None:
-            published = ", ".join(f"{s // 10}.{s % 10}" for s in sorted({s for v in sets.values() for s in v}))
-            raise _cs.EngineNotInstallable(
-                f"no QuantFunc engine is published for this GPU's architecture (SM {chosen_sm // 10}.{chosen_sm % 10}); "
-                f"the {target_ver} release has kernels for SM {published}")
-        if installed_ver is None or not installed_intact:
-            update_avail = True
-            status = "update_available"
-            detail = (
-                f"Engine {target_ver} available for {gpu_set} (CUDA {major}); "
-                f"{'installed build is corrupted' if installed_ver else 'no engine currently installed'}"
-            )
-        elif _cs._version_key(installed_ver) != _cs._version_key(target_ver):
-            update_avail = True
-            status = "update_available"
-            detail = f"Update available: {installed_ver} -> {target_ver} ({gpu_set}, CUDA {major})"
-        else:
-            update_avail = False
-            status = "up_to_date"
-            detail = f"Engine {installed_ver} is up to date ({gpu_set}, CUDA {major})"
-        return {
-            "status": status,
-            "installed_version": installed_ver,
-            "latest_version": target_ver,
-            "update_available": update_avail,
-            "manifest_source": "legacy_fallback",
-            "gpu_set": gpu_set,
-            "cuda_major": major,
-            "sm": chosen_sm,
-            "source": src_name,
-            "mirror": norm_mirror,
-            "plugin_version": plugin_version,
-            "detail": detail,
-        }
-    if last_transport is not None:
-        raise last_transport
-    raise RuntimeError("no engine sources configured")
+    return _check_manifest_update_dict(
+        eff_manifest,
+        manifest_source=manifest_source,
+        plat=plat,
+        major=major,
+        chosen_sm=chosen_sm,
+        plugin_version=plugin_version,
+        installed_marker=installed_marker,
+        installed_ver=installed_ver,
+        installed_intact=installed_intact,
+        source=norm_source,
+        norm_mirror=norm_mirror,
+        base_url=eff_custom_base,
+        allow_private_mirror=allow_private_mirror,
+    )
 
 
 def _active_static_manifest(manifest, *, requested_version=None, base_url=None):
@@ -2242,7 +2059,7 @@ def _commit_installed_pair(
             _cs._BIN_SUBDIR != "windows"
             and host_committed
             and os.path.isfile(host_committed)
-            and os.path.isfile(os.path.join(bin_dir, _qf_atomic_store.ACTIVE_JSON_NAME))
+            and _active_json_present(bin_dir)
         ):
             imm_pid = _qf_pe_verify._elf_pair_id(host_committed)
             if imm_pid:
@@ -2324,6 +2141,7 @@ def _install_pair_from_manifest(
     allow_private_mirror=False,
     cuda_major=None,
     sm=None,
+    offline=None,
 ):
     """Install the per-SM host + kernel pair from a validated static engine_manifest.json."""
     _engine_status("checking")
@@ -2373,17 +2191,33 @@ def _install_pair_from_manifest(
     have = _read_marker(marker)
     known_bad = None
     want_hashes = {host: plan["host"]["sha256"], kernel: plan["kernel"]["sha256"]}
+    eff_offline = (
+        os.environ.get(_cs._ENV_OFFLINE_MANIFEST, "").strip().lower() in _TRUTHY_ENV
+        if offline is None
+        else bool(offline)
+    )
     if have and have["version"] == version and not force:
         if have.get("sha256") == want_hashes:
             pair_have = _installed_pair_dir_for_marker(bin_dir, have)
-            _refuse_symlink_dir(pair_have, "engine pair")
-            if _pair_intact(have):
-                _harden_pair_files(pair_have, marker, have["sha256"])
-                _claim(bin_dir, marker, sets[gpu_set])
-                _cleanup_stale(pair_have)
-                _engine_status("installed", f"engine {version} ({gpu_set}, CUDA {major})")
-                return have
+            if pair_have is not None:
+                _refuse_symlink_dir(pair_have, "engine pair")
+                if _pair_intact(have):
+                    _harden_pair_files(pair_have, marker, have["sha256"])
+                    _claim(bin_dir, marker, sets[gpu_set])
+                    _cleanup_stale(pair_have)
+                    _engine_status("installed", f"engine {version} ({gpu_set}, CUDA {major})")
+                    return have
         known_bad, have = version, None
+    if eff_offline:
+        reason = (
+            "force=True requires network download"
+            if force
+            else ("cached engine pair is corrupt or incomplete" if known_bad else "required engine pair is not cached locally")
+        )
+        raise RuntimeError(
+            f"{_cs._ENV_OFFLINE_MANIFEST} is enabled, refusing outbound download "
+            f"({reason}; zero network access permitted)"
+        )
 
     pair = os.path.join(bin_dir, f"{version}-{gpu_set}-cu{major}")
     _refuse_symlink_dir(pair, "engine pair")
@@ -2470,7 +2304,7 @@ def install_engine(
     manifest=None,
 ):
     """Fetch, SHA-256 verify, and atomically install the consumer per-SM engine pair."""
-    norm_cuda, norm_sm, norm_ver, sources = _validate_install_args(
+    norm_cuda, norm_sm, norm_ver, _sources = _validate_install_args(
         device_idx=device_idx,
         cuda_major=cuda_major,
         sm=sm,
@@ -2510,7 +2344,9 @@ def install_engine(
         _, installed_marker = _installed_pair(dev, cuda_major=major, sm=chosen_sm)
         if isinstance(installed_marker, dict):
             _refuse_symlink_dir(os.path.join(bin_dir, _pair_dir(installed_marker)), "engine pair")
-            _refuse_symlink_dir(_installed_pair_dir_for_marker(bin_dir, installed_marker), "engine pair")
+            pair_dir = _installed_pair_dir_for_marker(bin_dir, installed_marker)
+            if pair_dir is not None:
+                _refuse_symlink_dir(pair_dir, "engine pair")
         installed_ver = (
             installed_marker["version"]
             if isinstance(installed_marker, dict) and _pair_intact(installed_marker)
@@ -2525,167 +2361,24 @@ def install_engine(
             base_url=base_url,
             allow_private_mirror=allow_private_mirror,
         )
-        if eff_manifest is not None:
-            return _install_pair_from_manifest(
-                bin_dir,
-                dev,
-                eff_manifest,
-                force=bool(force),
-                source=norm_source,
-                mirror=norm_mirror,
-                base_url=eff_custom_base,
-                allow_private_mirror=allow_private_mirror,
-                cuda_major=norm_cuda,
-                sm=norm_sm,
-            )
-        if eff_custom_base is None and norm_source == "cn":
-            raise ValueError(
-                "Engine source 'cn' is not enabled without an active release manifest providing sources.cn_base; "
-                "use '--source auto' or '--source r2'."
-            )
-        _engine_status("fallback", "using legacy version.json fallback")
-        last_transport = None
-        for idx, (_src_name, src_url, use_private) in enumerate(sources):
-            try:
-                with _private_mirror_scope(use_private):
-                    return _install_pair(
-                        bin_dir,
-                        dev,
-                        force=bool(force),
-                        requested_version=norm_ver,
-                        base_url=src_url,
-                        cuda_major=norm_cuda,
-                        sm=norm_sm,
-                    )
-            except Exception as exc:  # noqa: BLE001
-                if eff_custom_base is not None and _is_transport_error(exc) and not isinstance(exc, PermissionError):
-                    is_404 = (isinstance(exc, urllib.error.HTTPError) and exc.code == 404) or ("404" in str(exc))
-                    if is_404:
-                        b_doc, b_fin, b_ver = _load_bundled_manifest_info()
-                        if b_fin and b_doc is not None and (norm_ver is None or b_ver == norm_ver):
-                            _assert_no_bundled_downgrade(b_ver, installed_ver, norm_ver)
-                            return _install_pair_from_manifest(
-                                bin_dir,
-                                dev,
-                                b_doc,
-                                force=bool(force),
-                                source=norm_source,
-                                mirror=norm_mirror,
-                                base_url=eff_custom_base,
-                                allow_private_mirror=allow_private_mirror,
-                                cuda_major=norm_cuda,
-                                sm=norm_sm,
-                            )
-                if _is_transport_error(exc) and not isinstance(exc, PermissionError) and idx + 1 < len(sources):
-                    last_transport = exc
-                    continue
-                raise
-        if last_transport is not None:
-            raise last_transport
-        return None
+        return _install_pair_from_manifest(
+            bin_dir,
+            dev,
+            eff_manifest,
+            force=bool(force),
+            source=norm_source,
+            mirror=norm_mirror,
+            base_url=eff_custom_base,
+            allow_private_mirror=allow_private_mirror,
+            cuda_major=norm_cuda,
+            sm=norm_sm,
+        )
 
 
 @contextlib.contextmanager
 def _install_lock(path, *, nonblocking=False):
     with _qf_atomic_store.install_lock(path, nonblocking=nonblocking, is_windows=(_cs._BIN_SUBDIR == "windows")) as acquired:
         yield acquired
-
-
-def _install_pair(
-    bin_dir,
-    device_idx,
-    *,
-    force=False,
-    requested_version=None,
-    base_url=None,
-    cuda_major=None,
-    sm=None,
-):
-    _engine_status("checking")
-    eff_base = base_url or _ENGINE_BASE_URL
-    major, chosen_sm = engine_choice(device_idx, cuda_major=cuda_major, sm=sm)
-    plugin_version = _read_plugin_version(bin_dir)
-    plat = _engine_platform()
-    versions = json.loads(_engine_http_get(f"{eff_base}/version.json")).get(plat["key"])
-    version = _select_release_version(versions, plugin_version, major, requested_version=requested_version)
-    manifest = json.loads(_engine_http_get(f"{eff_base}/{version}/verify.json"))
-    if not (isinstance(manifest, dict) and isinstance(manifest.get("schema"), int)
-            and 1 <= manifest["schema"] <= _ENGINE_VERIFY_SCHEMA_MAX and isinstance(manifest.get(plat["key"]), dict)):
-        raise RuntimeError(f"the {version} verify.json is not a manifest this plugin understands")
-    hashes = manifest[plat["key"]]
-    sets = _engine_sets(version, hashes, base_url=eff_base)
-    gpu_set = next((k for k, sms in sets.items() if chosen_sm in sms), None)
-    if gpu_set is None:
-        published = ", ".join(f"{s // 10}.{s % 10}" for s in sorted({s for v in sets.values() for s in v}))
-        raise _cs.EngineNotInstallable(
-            f"no QuantFunc engine is published for this GPU's architecture (SM {chosen_sm // 10}.{chosen_sm % 10}); "
-            f"the {version} release has kernels for SM {published}; no engine was installed")
-    host = plat["hosts"][major]
-    marker = os.path.join(bin_dir, f".engine-{gpu_set}-cu{major}.json")
-    have = _read_marker(marker)
-    known_bad = None
-    if have and have["version"] == version and not force:
-        if all(hashes.get(_manifest_key(gpu_set, n, major, hashes)) == h for n, h in have["sha256"].items()):
-            pair_have = _installed_pair_dir_for_marker(bin_dir, have)
-            _refuse_symlink_dir(pair_have, "engine pair")
-            if _pair_intact(have):
-                _harden_pair_files(pair_have, marker, have["sha256"])
-                _claim(bin_dir, marker, sets[gpu_set])
-                _install_addons(pair_have, version, versions[version], gpu_set, major, hashes, base_url=eff_base)
-                _cleanup_stale(pair_have)
-                _engine_status("installed", f"engine {version} ({gpu_set}, CUDA {major})")
-                return have
-        known_bad, have = version, None
-    kernel = _resolve_kernel_for_set(version, gpu_set, chosen_sm, major, hashes) if plat["kernel"] else None
-    pair = os.path.join(bin_dir, f"{version}-{gpu_set}-cu{major}")
-    _refuse_symlink_dir(pair, "engine pair")
-    os.makedirs(pair, exist_ok=True)
-    _harden_posix_mode(pair, 0o755)
-    _cleanup_stale(pair)
-    order = ([kernel] if kernel else []) + [host]
-    names = (host, kernel) if kernel else (host,)
-    got, parts, part_map = {}, [], {}
-    m = {"version": version, "set": gpu_set, "cuda": major, "sms": sets[gpu_set], "host": host, "kernel": kernel,
-         "sha256": got}
-    try:
-        for name in names:
-            key = _manifest_key(gpu_set, name, major, hashes)
-            if not _qf_pe_verify._ENGINE_SHA256_RE.fullmatch(str(hashes.get(key, ""))):
-                raise RuntimeError(f"the {version} manifest has no SHA-256 for {key}")
-            part_path = _make_part_path(pair, name)
-            parts.append(part_path)
-            part_map[name] = part_path
-            got[name] = _engine_fetch_to(
-                f"{eff_base}/{version}/{_cs._BIN_SUBDIR}/{key}", part_path, f"engine {version}: {name}")
-            if got[name] != hashes[key]:
-                raise RuntimeError(f"{key} does not match its published SHA-256 (download corrupt or tampered)")
-            _harden_posix_mode(part_path, 0o755)
-        _verify_downloaded_pair(parts, names, version, bool(kernel), authenticode_policy=None)
-    except Exception as e:
-        for p in parts:
-            try:
-                os.remove(p)
-            except OSError:
-                pass
-        if isinstance(e, PermissionError):
-            raise PermissionError(
-                f"engine files are locked by another process ({e}); "
-                f"Close ComfyUI completely and re-run: python update.py --engine-only"
-            ) from e
-        if known_bad:
-            raise RuntimeError(
-                f"the installed engine {known_bad} no longer matches its published SHA-256 and the "
-                f"re-download failed ({type(e).__name__}: {e}); existing installation was preserved"
-            ) from e
-        raise
-    _commit_installed_pair(
-        bin_dir, pair, marker, version, gpu_set, major, sets[gpu_set], m, order, part_map, parts,
-        have=have, known_bad=known_bad,
-        after_swap=lambda dst_dir=pair: _install_addons(dst_dir, version, versions[version], gpu_set, major, hashes, base_url=eff_base),
-    )
-    _engine_status("installed", f"engine {version} ({gpu_set}, CUDA {major})")
-    _cb.say(f"[qf_native] installed QuantFunc engine {version} for {gpu_set} GPUs, CUDA {major}", flush=True)
-    return m
 
 
 def _cleanup_stale(pair_dir):

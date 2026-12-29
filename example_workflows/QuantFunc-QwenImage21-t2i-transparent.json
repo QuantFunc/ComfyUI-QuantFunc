@@ -209,7 +209,7 @@
         "Node name for S&R": "TextEncodeQwenImage21"
       },
       "widgets_values": [
-        "A cute cartoon fox mascot sticker, full body, clean vector style, isolated on a transparent background, output a PNG image with transparency",
+        "This is an RGBA image with transparency. A cute cartoon fox mascot sticker, full body, clean vector style. The image has an alpha channel and the background is transparent.",
         "",
         1024
       ]

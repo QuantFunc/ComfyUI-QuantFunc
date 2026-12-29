@@ -2584,9 +2584,115 @@ def test_torch216_restricted_legacy_nonzip_pth_security_and_parity() -> None:
         ).lower()
 
 
+def test_flashvsr_lq_proj_mode_default_buffer_and_v1_v11_contract() -> None:
+    """Verify FlashVSR defaults to buffer (v1.0), docs/tooltip match v1.0/v1.1, and causal (v1.1) override passes through."""
+    import inspect
+    from pathlib import Path
+
+    root = Path(REPO_ROOT)
+    cfg = json.loads((root / "configs" / "flashvsr" / "qf_native.json").read_text(encoding="utf-8"))
+    assert cfg["vsr_config"]["default_lq_proj_mode"] == "buffer"
+
+    lqp_spec = qf_vsr_flashvsr.QuantFuncFlashVSRLoader.INPUT_TYPES()["required"]["lq_proj_mode"]
+    assert lqp_spec[1]["default"] == "buffer"
+    tip = lqp_spec[1]["tooltip"]
+    assert "buffer (FlashVSR v1.0)" in tip and "causal (FlashVSR v1.1)" in tip
+    assert "causal (v1)" not in tip and "buffer (v1.1" not in tip
+    assert inspect.signature(qf_vsr_flashvsr.QuantFuncFlashVSRLoader.load).parameters["lq_proj_mode"].default == "buffer"
+
+    wf = json.loads((root / "example_workflows" / "QuantFunc-Upscale-FlashVSR-4K.json").read_text(encoding="utf-8"))
+    note = next(n for n in wf["nodes"] if n["type"] == "MarkdownNote")
+    for txt in (note["widgets_values"][0], note["widgets_values_named"]["text"]):
+        assert "`buffer` for FlashVSR v1.0, `causal` for FlashVSR v1.1" in txt
+        assert "`buffer` 对应 FlashVSR v1.0，`causal` 对应 FlashVSR v1.1" in txt
+        assert "`causal` for FlashVSR v1," not in txt and "`buffer` for FlashVSR+ v1.1" not in txt
+        assert "`causal` 对应 FlashVSR，" not in txt and "`buffer` 对应 FlashVSR+" not in txt
+    n_loader = next(n for n in wf["nodes"] if n["type"] == "QuantFuncFlashVSRLoader")
+    assert n_loader["widgets_values"][4] == "buffer"
+    assert n_loader["widgets_values_named"]["lq_proj_mode"] == "buffer"
+
+    # Runtime default ("buffer"), missing-key fallback ("buffer"), explicit override ("causal"), and invalid rejection
+    with tempfile.TemporaryDirectory() as tmp:
+        models_dir = os.path.join(tmp, "models")
+        cache_dir = os.path.join(tmp, "cache")
+        os.makedirs(models_dir, exist_ok=True)
+        os.makedirs(cache_dir, exist_ok=True)
+        _write_safetensors_empty(os.path.join(models_dir, "flashvsr_1_3b.safetensors"))
+        _write_safetensors_empty(os.path.join(models_dir, "tcdecoder.safetensors"))
+        fp = _stub_folder_paths(models_dir)
+        qfmp = qf_vsr_common.get_qfmp_module()
+        tok = qfmp.LOADER_API_KEY.set("qf_flash_key")
+        try:
+            seen_modes: list[str] = []
+
+            def _runner(**kwargs: Any) -> torch.Tensor:
+                seen_modes.append(str(kwargs["lq_proj_mode"]))
+                fr = kwargs["frames"]
+                return torch.zeros((int(fr.shape[0]), kwargs["out_h"], kwargs["out_w"], 3), dtype=fr.dtype)
+
+            loader = qf_vsr_flashvsr.QuantFuncFlashVSRLoader()
+            (pipe_def,) = loader.load(
+                "flashvsr_1_3b.safetensors",
+                "embedded",
+                "tcdecoder.safetensors",
+                "embedded",
+                _folder_paths=fp,
+                _cache_dir=cache_dir,
+                _runner=_runner,
+                _sm_probe=lambda _i: 120,
+                _device_count_probe=lambda: 1,
+            )
+            assert pipe_def["lq_proj_mode"] == "buffer"
+            assert pipe_def["create_config"]["lq_proj_mode"] == "buffer"
+            assert pipe_def["node_metadata"]["lq_proj_mode"] == "buffer"
+
+            (pipe_v11,) = loader.load(
+                "flashvsr_1_3b.safetensors",
+                "embedded",
+                "tcdecoder.safetensors",
+                "embedded",
+                lq_proj_mode="causal",
+                _folder_paths=fp,
+                _cache_dir=cache_dir,
+                _runner=_runner,
+                _sm_probe=lambda _i: 120,
+                _device_count_probe=lambda: 1,
+            )
+            assert pipe_v11["lq_proj_mode"] == "causal"
+            assert pipe_v11["create_config"]["lq_proj_mode"] == "causal"
+
+            upscaler = qf_vsr_flashvsr.QuantFuncFlashVSRUpscale()
+            pipe_missing = {k: v for k, v in pipe_def.items() if k != "lq_proj_mode"}
+            upscaler.upscale(pipe_missing, torch.zeros((2, 16, 16, 3)), tile_size=128, tile_overlap=0)
+            upscaler.upscale(pipe_v11, torch.zeros((2, 16, 16, 3)), tile_size=128, tile_overlap=0)
+            assert seen_modes == ["buffer", "causal"]
+
+            _assert_raises(
+                ValueError,
+                loader.load,
+                "flashvsr_1_3b.safetensors",
+                "embedded",
+                "tcdecoder.safetensors",
+                "embedded",
+                lq_proj_mode="bogus",
+                _folder_paths=fp,
+                _cache_dir=cache_dir,
+            )
+        finally:
+            qfmp.LOADER_API_KEY.reset(tok)
+
+    # Source mutation check: neither loader default nor upscale fallback may regress to "causal"
+    fv_src = (root / "qf_internal" / "vsr" / "flashvsr.py").read_text(encoding="utf-8")
+    assert 'lq_proj_mode: str = "buffer",' in fv_src
+    assert 'flashvsr_pipe.get("lq_proj_mode", "buffer")' in fv_src
+    assert 'lq_proj_mode: str = "causal"' not in fv_src
+    assert 'flashvsr_pipe.get("lq_proj_mode", "causal")' not in fv_src
+
+
 def run_all() -> None:
     test_u27_u28_legacy_ckpt_pth_security_bridge()
     test_flashvsr_loader_4artifacts_and_upscale()
+    test_flashvsr_lq_proj_mode_default_buffer_and_v1_v11_contract()
     test_flashvsr_native_capi_non_runner_e2e_and_fail_closed()
     test_flashvsr_compute_dtype_sm89_sm75_and_last_error()
     test_flashvsr_cond_range_seeded_euler_and_producer_stream()
@@ -2596,7 +2702,7 @@ def run_all() -> None:
     test_flashvsr_t4_16gb_protection_cpu_dec_cond_and_host_out()
     test_flashvsr_native_multigpu_reconcile_entitlement_and_fail_closed()
     test_torch216_restricted_legacy_nonzip_pth_security_and_parity()
-    print("OK: vsr_flashvsr_node_test passed (11/11)")
+    print("OK: vsr_flashvsr_node_test passed (12/12)")
 
 
 if __name__ == "__main__":

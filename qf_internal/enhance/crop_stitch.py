@@ -5,6 +5,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import sys
 import numpy as np
 
@@ -1371,10 +1372,49 @@ def _enforce_multigpu_entitlement_direct(native, world_size, device_id=0, api_ke
         hint = f"bin/{plat}/config.json"
         if ak is not None and callable(getattr(ak, "format_license_auth_error", None)):
             return ak.format_license_auth_error(detail, keyfile_hint=hint, emit_event=True)
+        safe_detail = re.sub(
+            r"qf_[A-Za-z0-9_-]{8,}",
+            "qf_***",
+            re.sub(
+                r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\r\n\t]+",
+                " ",
+                re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", str("" if detail is None else detail)),
+            ),
+        )
+        low_detail = safe_detail.lower()
+        if "LIC_FILE_SECURITY" in safe_detail:
+            return (
+                "QuantFunc local file security check failed: verify ownership and permissions on your QuantFunc "
+                f"config directory (see https://www.quantfunc.com/install or https://www.quantfunc.com/account) "
+                f"({safe_detail})."
+            )
+        if "API_KEY_REQUIRED" in safe_detail or "KM_NEED_KEY" in safe_detail:
+            return (
+                "QuantFunc API key required: sign in at https://www.quantfunc.com/account to get an API key "
+                "(https://www.quantfunc.com/#pricing), and enter it (qf_...) in the loader's api_key field, "
+                f"set QUANTFUNC_API_KEY, or update {hint} ({safe_detail})."
+            )
+        if "SUBSCRIPTION_PAST_DUE" in safe_detail:
+            return (
+                "QuantFunc subscription payment is past due: update your payment method at "
+                f"https://www.quantfunc.com/account?tab=billing (https://www.quantfunc.com/#pricing) ({safe_detail})."
+            )
+        explicit_invalid = any(tok in low_detail for tok in ("invalid", "expired")) or bool(re.search(r"\b401\b", low_detail))
+        if not explicit_invalid and (
+            "SUBSCRIPTION_REQUIRED" in safe_detail
+            or "subscription" in low_detail
+            or "multi-gpu" in low_detail
+            or "license required" in low_detail
+        ):
+            return (
+                "QuantFunc subscription is inactive or required: manage your subscription at "
+                "https://www.quantfunc.com/account (https://www.quantfunc.com/#pricing), or enter an API key (qf_...) "
+                f"in the loader's api_key field, set QUANTFUNC_API_KEY, or update {hint} ({safe_detail})."
+            )
         return (
-            f"QuantFunc API key or subscription missing/rejected: enter a valid key (qf_...) in the loader's "
-            f"api_key field, set QUANTFUNC_API_KEY, update {hint}, or manage your account at "
-            f"https://www.quantfunc.com/account ({detail})."
+            f"Your QuantFunc API key is invalid or expired. Please sign in at https://www.quantfunc.com/account "
+            f"to purchase a valid license (https://www.quantfunc.com/#pricing), or enter a valid API key (qf_...) "
+            f"in the loader's api_key field, set QUANTFUNC_API_KEY, or update {hint} ({safe_detail})."
         )
 
     def _last_err_text():

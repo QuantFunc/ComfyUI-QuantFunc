@@ -33,7 +33,7 @@
     "vae_arch": "flashvsr_tcdecoder",
     "default_mode": "tiny_long",
     "modes": ["tiny_long", "tiny", "full"],
-    "default_lq_proj_mode": "causal",
+    "default_lq_proj_mode": "buffer",
     "lq_proj_modes": ["causal", "buffer"],
     "min_padded_frames": 21,
     "min_effective_frames": 25,

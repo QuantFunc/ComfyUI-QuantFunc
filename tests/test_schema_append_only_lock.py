@@ -37,10 +37,14 @@ _EXPECTED_LOCK_SHA256 = "4047a68848738abbda625b4183a6bf8dcddb0e1ce6e1e4e7f526c13
 _EXPECTED_BASELINE_NODE_COUNT = 37
 _LINK_ONLY_INPUTS = frozenset({"parallel_config"})
 
-# Explicitly certified v0.0.25 widget default transitions (Track 3 v2.2 S-2 & §4.1.3).
+# Explicitly certified widget default transitions (v0.0.25 Track 3 v2.2 S-2 & §4.1.3;
+# v0.0.31 Design Doc #2: SeedVR2 960 = 60x60 patch aligned to eliminate right-edge 4-patch sliver ringing;
+# v0.0.31 FlashVSR P0: shipped v1.0 weights use Buffer_LQ4x_Proj ("buffer"), v1.1 uses Causal_LQ4x_Proj ("causal")).
 _APPROVED_DEFAULT_TRANSITIONS: dict[tuple[str, str], tuple[Any, Any]] = {
     ("QuantFuncFastCLIP", "attention_backend"): ("auto", "int8"),
     ("QuantFuncH3Loader", "refine_steps"): (0, 2),
+    ("QuantFuncSeedVR2Upscale", "tile_size"): (1024, 960),
+    ("QuantFuncFlashVSRLoader", "lq_proj_mode"): ("causal", "buffer"),
 }
 
 if str(REPO_ROOT / "scripts") not in sys.path:

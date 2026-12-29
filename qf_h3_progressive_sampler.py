@@ -6,7 +6,7 @@ workflows that eliminates Stage 2 audio re-noising and audio_scale double-scalin
      ComfyUI `SAMPLER`) over `sigmas[:split_step + 1]`, capturing `(x_km1, x0_km1)`
      at `step == split_step - 1` (in model-input coordinates).
   2. Video `x0_km1` is mapped to storage space, upscaled via `qf_h3_latent_upscaler`
-     (FP32 3D/2D neural upscaler or classic interpolation), and mapped back to model-input
+     (auto-dtype 3D/2D neural upscaler or classic interpolation), and mapped back to model-input
      coordinates to form `video_x0_high`.
   3. Native `qf_enhance_progressive_step(HANDOFF_AV, audio_scale=audio_scale)` computes
      the Stage 2 video resume state and the zero-restart storage-space audio resume state
@@ -394,22 +394,20 @@ def _plan_shared_model_refine_split(mm_low, mm_high, total_steps, split_step, *,
     if not callable(count_fn):
         count_fn = _compute_refine_step_count_fallback
     mm_qf = getattr(mm_low, "_qf", None)
-    lib = getattr(mm_qf, "lib", None) if mm_qf is not None else None
-    is_real_or_ver_fn = getattr(qfe, "is_real_or_versioned_engine_lib", None)
-    is_real_or_ver = bool(lib is not None and callable(is_real_or_ver_fn) and is_real_or_ver_fn(lib))
-    supports_v030_fn = getattr(qfe, "engine_supports_v030", None)
-    supports_v030 = bool(lib is not None and callable(supports_v030_fn) and supports_v030_fn(lib))
 
     total = int(total_steps)
     s1_total = int(split_step)
     s2_total = total - s1_total
 
+    # Resolve explicit refine count BEFORE inspecting engine lib so unmaterialized QFLazyEngine
+    # is never forced to materialize weights early.
+    explicit_r: int | None = None
     if raw_steps is not None:
         if isinstance(raw_steps, bool) or not isinstance(raw_steps, int):
             raise ValueError(f"CA_OPT_RSTEPS: refine_steps must be an integer, got {raw_steps!r}")
-        global_r = min(max(raw_steps, 0), total)
+        explicit_r = min(max(raw_steps, 0), total)
     elif raw_pct is not None:
-        global_r = int(count_fn(raw_pct, total))
+        explicit_r = int(count_fn(raw_pct, total))
     elif raw_env_pct:
         try:
             env_pct = float(raw_env_pct)
@@ -417,8 +415,39 @@ def _plan_shared_model_refine_split(mm_low, mm_high, total_steps, split_step, *,
             raise ValueError(
                 f"CA_OPT_RPCT: invalid QF_REFINE_STEP_PCT={raw_env_pct!r}; expected finite number in [0, 100]"
             ) from exc
-        global_r = int(count_fn(env_pct, total))
-    elif getattr(mm_low, "_ENGINE_HAS_DEFAULT_REFINE", False) and supports_v030:
+        explicit_r = int(count_fn(env_pct, total))
+
+    want_default_refine = explicit_r is None and bool(getattr(mm_low, "_ENGINE_HAS_DEFAULT_REFINE", False))
+    if explicit_r is None and not want_default_refine:
+        return None
+
+    # Use non-materializing peek_lib() first; only load the shared library (zero weight creation!)
+    # when version caps are actually needed for non-zero refine steps or default refine.
+    peek_lib_fn = getattr(mm_qf, "peek_lib", None) if mm_qf is not None else None
+    if callable(peek_lib_fn):
+        lib = peek_lib_fn()
+        if lib is None and (want_default_refine or (explicit_r is not None and explicit_r > 0)):
+            load_lib_fn = getattr(qfe, "load_lib", None) if qfe is not None else None
+            if callable(load_lib_fn):
+                try:
+                    dev_id = int(getattr(mm_qf, "device_id", 0) or 0)
+                except Exception:  # noqa: BLE001
+                    dev_id = 0
+                try:
+                    lib = load_lib_fn(dev_id)
+                except Exception:  # noqa: BLE001
+                    lib = None
+    else:
+        lib = getattr(mm_qf, "lib", None) if mm_qf is not None else None
+
+    is_real_or_ver_fn = getattr(qfe, "is_real_or_versioned_engine_lib", None)
+    is_real_or_ver = bool(lib is not None and callable(is_real_or_ver_fn) and is_real_or_ver_fn(lib))
+    supports_v030_fn = getattr(qfe, "engine_supports_v030", None)
+    supports_v030 = bool(lib is not None and callable(supports_v030_fn) and supports_v030_fn(lib))
+
+    if explicit_r is not None:
+        global_r = explicit_r
+    elif want_default_refine and supports_v030:
         global_r = min(total, max(2, int(count_fn(20.0, total))))
     else:
         return None
@@ -500,6 +529,30 @@ def _scoped_stage_refine(model, stage_spec):
                     pass
             else:
                 setattr(model, attr, old_val)
+
+
+@contextlib.contextmanager
+def _scoped_stage_sparse_offset(model, step_offset):
+    """Temporarily apply global sparse step offset for Stage-2 and always restore original state."""
+    if isinstance(step_offset, bool) or not isinstance(step_offset, int) or step_offset < 0:
+        raise ValueError(f"QuantFuncH3ProgressiveSampler: step_offset must be a non-negative int, got {step_offset!r}")
+    if model is None or step_offset == 0:
+        yield
+        return
+    sentinel = object()
+    attr = "_qf_sparse_step_offset"
+    saved = getattr(model, attr, sentinel)
+    setattr(model, attr, int(step_offset))
+    try:
+        yield
+    finally:
+        if saved is sentinel:
+            try:
+                delattr(model, attr)
+            except AttributeError:
+                pass
+        else:
+            setattr(model, attr, saved)
 
 
 def _resolve_model_sampling(model):
@@ -589,6 +642,102 @@ def _make_nested(tensors):
         return _FallbackNested(tensors)
 
 
+def _is_cuda_graph_capturing_observable(dev_id=0, *, qfe_mod=None, torch_mod=None):
+    """Real observable CUDA graph capture probe using PyTorch stream capture state."""
+    if torch_mod is not None:
+        cuda_mod = getattr(torch_mod, "cuda", None)
+        if cuda_mod is not None:
+            is_init = getattr(cuda_mod, "is_initialized", None)
+            cap_fn = getattr(cuda_mod, "is_current_stream_capturing", None)
+            if callable(cap_fn) and (not callable(is_init) or is_init()):
+                try:
+                    dev_ctx = getattr(cuda_mod, "device", None)
+                    if callable(dev_ctx):
+                        with dev_ctx(int(dev_id)):
+                            if bool(cap_fn()):
+                                return True
+                    elif bool(cap_fn()):
+                        return True
+                except Exception:  # noqa: BLE001
+                    return True
+    del qfe_mod
+    return False
+
+
+def should_trigger_stage1_upscaler_preload(
+    *,
+    step_idx,
+    total_steps,
+    graph_mode="auto",
+    dev_id=0,
+    qfe_mod=None,
+    torch_mod=None,
+):
+    """Real observable Stage-1 Upscaler async preload gate.
+
+    - Honors `QF_ASYNC_PRELOAD` and `QF_BG_UPSCALER_PRELOAD` kill switches.
+    - Blocks while CUDA graph capture is active.
+    - Non-graph (`graph_mode == "off"`): triggers at `step_idx >= 1`.
+    - Graph mode (`"auto"` / `"on"`): triggers only after Warm Step 0 + Graph-Capture Step 1
+      finish (`total_steps >= 4 and step_idx >= 2`).
+    """
+    eff_qfe = qfe_mod
+    if eff_qfe is None:
+        _, eff_qfe, _ = _import_qf_modules()
+    env_dis = getattr(eff_qfe, "bg_preload_env_disabled", None) if eff_qfe is not None else None
+    if callable(env_dis):
+        if env_dis(component="upscaler"):
+            return False
+    else:
+        for env_name in ("QF_ASYNC_PRELOAD", "QF_BG_UPSCALER_PRELOAD"):
+            raw = (os.environ.get(env_name) or "").strip().lower()
+            if raw not in ("", "auto", "1", "true", "yes", "on"):
+                return False
+    if _is_cuda_graph_capturing_observable(dev_id, qfe_mod=eff_qfe, torch_mod=torch_mod):
+        return False
+    gmode = str(graph_mode or "auto").strip().lower()
+    if gmode in ("off", "0", "false", "disabled"):
+        return int(step_idx) >= 1
+    return int(total_steps) >= 4 and int(step_idx) >= 2
+
+
+def _should_unload_upscaler_after_handoff(
+    qfe_mod,
+    qfh3up_mod,
+    *,
+    video_storage,
+    target_h,
+    target_w,
+    keep_patchers,
+    parallel_config=None,
+    vram_budget_mb=0,
+):
+    """Delegate Stage 1 -> Stage 2 upscaler residency check to canonical h3_upscaler policy."""
+    keep_fn = getattr(qfh3up_mod, "should_keep_upscaler_resident", None)
+    if not callable(keep_fn):
+        try:
+            from qf_internal.vsr import h3_upscaler as _h3up_mod  # noqa: PLC0415
+
+            keep_fn = getattr(_h3up_mod, "should_keep_upscaler_resident", None)
+        except Exception:  # noqa: BLE001
+            keep_fn = None
+    if not callable(keep_fn):
+        return True
+    return not bool(
+        keep_fn(
+            video_storage=video_storage,
+            target_h=int(target_h),
+            target_w=int(target_w),
+            parallel_config=parallel_config,
+            keep_patchers=keep_patchers,
+            vram_budget_mb=vram_budget_mb,
+            qfe_mod=qfe_mod,
+            qfh3up_mod=qfh3up_mod,
+            allow_default_dev0=True,
+        )
+    )
+
+
 def _upscale_video_x0(
     video_storage,
     target_h,
@@ -599,9 +748,12 @@ def _upscale_video_x0(
     sharpness,
     parallel_config=None,
     keep_patchers=None,
+    _out_meta=None,
 ):
-    """Upscale 5D [B, C, T, H, W] video latent via neural FP32 3D/2D upscaler or classic interpolation."""
-    _, _, qfh3up = _import_qf_modules()
+    """Upscale 5D [B, C, T, H, W] video latent via neural 3D/2D upscaler (auto dtype: BF16 on RTX 30-series+, FP32 on older GPUs/CPU) or classic interpolation."""
+    if _out_meta is not None:
+        _out_meta["did_neural_upscale"] = False
+    _, qfe, qfh3up = _import_qf_modules()
     in_h, in_w = int(video_storage.shape[-2]), int(video_storage.shape[-1])
     if target_h == in_h and target_w == in_w:
         return video_storage.clone()
@@ -623,7 +775,30 @@ def _upscale_video_x0(
             up_kw["parallel_config"] = parallel_config
         if keep_patchers is not None:
             up_kw["keep_patchers"] = keep_patchers
-        return qfh3up.upscale_video_latent(video_storage, int(target_h), int(target_w), model_path, **up_kw)
+        exc_raised = False
+        try:
+            up_out = qfh3up.upscale_video_latent(video_storage, int(target_h), int(target_w), model_path, **up_kw)
+            if _out_meta is not None:
+                _out_meta["did_neural_upscale"] = True
+            return up_out
+        except BaseException:
+            exc_raised = True
+            raise
+        finally:
+            unload_fn = getattr(qfh3up, "unload_native_upscaler_cache_vram", None)
+            if callable(unload_fn) and (
+                exc_raised
+                or _should_unload_upscaler_after_handoff(
+                    qfe,
+                    qfh3up,
+                    video_storage=video_storage,
+                    target_h=int(target_h),
+                    target_w=int(target_w),
+                    keep_patchers=keep_patchers,
+                    parallel_config=parallel_config,
+                )
+            ):
+                unload_fn()
 
     try:
         import comfy.utils as cutils  # noqa: PLC0415
@@ -640,6 +815,58 @@ def _upscale_video_x0(
             kwargs["align_corners"] = False
         up = F.interpolate(flat, size=(int(target_h), int(target_w)), **kwargs)
         return up.reshape(b, t, c, int(target_h), int(target_w)).permute(0, 2, 1, 3, 4)
+
+
+def _upscale_video_x0_ex(
+    video_storage,
+    target_h,
+    target_w,
+    *,
+    upscale_method,
+    upscale_model,
+    sharpness,
+    parallel_config=None,
+    keep_patchers=None,
+):
+    """Internal helper returning (upscaled_tensor, did_neural_upscale) while preserving _upscale_video_x0 signature."""
+    meta = {}
+    out_tensor = _upscale_video_x0(
+        video_storage,
+        target_h,
+        target_w,
+        upscale_method=upscale_method,
+        upscale_model=upscale_model,
+        sharpness=sharpness,
+        parallel_config=parallel_config,
+        keep_patchers=keep_patchers,
+        _out_meta=meta,
+    )
+    return out_tensor, bool(meta.get("did_neural_upscale", False))
+
+
+def _mark_neural_upscaled_storage(tensor):
+    """Best-effort register tensor untyped_storage weakref with qf_image_cas (package + top-level)."""
+    mods = []
+    seen_ids = set()
+    if __package__:
+        try:
+            from . import qf_image_cas as _pkg_qfcas  # noqa: PLC0415
+        except Exception:  # noqa: BLE001
+            _pkg_qfcas = None
+        if _pkg_qfcas is not None:
+            mods.append(_pkg_qfcas)
+            seen_ids.add(id(_pkg_qfcas))
+    try:
+        import qf_image_cas as _top_qfcas  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        _top_qfcas = None
+    if _top_qfcas is not None and id(_top_qfcas) not in seen_ids:
+        mods.append(_top_qfcas)
+        seen_ids.add(id(_top_qfcas))
+    for _qfcas in mods:
+        mark_fn = getattr(_qfcas, "mark_neural_upscaled_tensor", None)
+        if callable(mark_fn):
+            mark_fn(tensor)
 
 
 def compute_progressive_handoff_native(
@@ -788,7 +1015,11 @@ class QuantFuncH3ProgressiveSampler:
                     _upscale_model_choices(),
                     {
                         "default": "none",
-                        "tooltip": "Optional FP32 3D/2D neural latent upscaler checkpoint in models/latent_upscale_models/.",
+                        "tooltip": (
+                            "Optional 3D/2D neural latent upscaler checkpoint in models/latent_upscale_models/ "
+                            "(auto dtype: BF16 on RTX 30-series and newer GPUs, FP32 on older GPUs/CPU; "
+                            "override via QF_UPSCALER_DTYPE=fp32)."
+                        ),
                     },
                 ),
                 "sharpness": (
@@ -947,12 +1178,65 @@ class QuantFuncH3ProgressiveSampler:
         s1_refine = refine_split[0] if refine_split is not None else None
         s2_refine = refine_split[1] if refine_split is not None else None
 
+        _, qfe_mod, _ = _import_qf_modules()
+        high_patcher_pre = getattr(guider_high, "model_patcher", None)
+        keep_patchers_pre = (high_patcher_pre,) if high_patcher_pre is not None else (model,)
+        s1_eng = getattr(mm_low, "_qf", None) if mm_low is not None else None
+        s1_dev_id = int(getattr(s1_eng, "device_id", 0) or 0) if s1_eng is not None else 0
+        s1_graph_mode = getattr(s1_eng, "graph_mode", None) or getattr(mm_low, "graph_mode", None) or "auto"
+        upscaler_preload_path = None
+        if (
+            upscale_model
+            and upscale_model != "none"
+            and (target_h != low_h or target_w != low_w)
+            and qfh3up is not None
+            and callable(getattr(qfh3up, "resolve_latent_upscale_model_path", None))
+            and callable(getattr(qfh3up, "start_bg_upscaler_preload", None))
+        ):
+            try:
+                fp_pre = None
+                try:
+                    import folder_paths as fp_pre  # noqa: PLC0415
+                except Exception:  # noqa: BLE001
+                    fp_pre = None
+                upscaler_preload_path = qfh3up.resolve_latent_upscale_model_path(upscale_model, fp_pre)
+            except Exception:  # noqa: BLE001
+                upscaler_preload_path = None
+
         captured = {}
+        up_preload_triggered = [False]
 
         def _stage1_cb(step, x0, x, _total):
             if int(step) == int(split_step) - 1:
                 captured["x_km1"] = _clone_detached_cpu_f32(x)
                 captured["x0_km1"] = _clone_detached_cpu_f32(x0)
+            if (
+                not up_preload_triggered[0]
+                and upscaler_preload_path is not None
+                and should_trigger_stage1_upscaler_preload(
+                    step_idx=int(step),
+                    total_steps=int(_total_steps),
+                    graph_mode=s1_graph_mode,
+                    dev_id=s1_dev_id,
+                    qfe_mod=qfe_mod,
+                    torch_mod=torch,
+                )
+            ):
+                up_preload_triggered[0] = True
+                try:
+                    qfh3up.start_bg_upscaler_preload(
+                        upscaler_preload_path,
+                        video_storage=vid_low,
+                        target_h=int(target_h),
+                        target_w=int(target_w),
+                        parallel_config=parallel_config,
+                        keep_patchers=keep_patchers_pre,
+                        dev_id=s1_dev_id,
+                        qfe_mod=qfe_mod,
+                        torch_mod=torch,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
 
         noise_low = csample.prepare_noise(samples_low, int(noise_seed))
         try:
@@ -968,6 +1252,12 @@ class QuantFuncH3ProgressiveSampler:
                         disable_pbar=disable_pbar,
                         seed=int(noise_seed),
                     )
+
+                if up_preload_triggered[0] and qfh3up is not None and callable(getattr(qfh3up, "wait_bg_upscaler_preload", None)):
+                    try:
+                        qfh3up.wait_bg_upscaler_preload(device_id=s1_dev_id)
+                    except Exception:  # noqa: BLE001
+                        pass
 
                 if "x_km1" not in captured or "x0_km1" not in captured:
                     raise RuntimeError(
@@ -989,7 +1279,9 @@ class QuantFuncH3ProgressiveSampler:
                     vid_x0_storage = latent_format.process_out(vid_x0_km1)
                 else:
                     vid_x0_storage = vid_x0_km1
-                vid_x0_high_storage = _upscale_video_x0(
+                high_patcher = getattr(guider_high, "model_patcher", None)
+                keep_patchers = (high_patcher,) if high_patcher is not None else (model,)
+                vid_x0_high_storage, did_neural_upscale = _upscale_video_x0_ex(
                     vid_x0_storage,
                     target_h,
                     target_w,
@@ -997,7 +1289,7 @@ class QuantFuncH3ProgressiveSampler:
                     upscale_model=upscale_model,
                     sharpness=sharp,
                     parallel_config=parallel_config,
-                    keep_patchers=(model,),
+                    keep_patchers=keep_patchers,
                 )
                 if latent_format is not None and callable(getattr(latent_format, "process_in", None)):
                     vid_x0_high = latent_format.process_in(vid_x0_high_storage)
@@ -1039,7 +1331,7 @@ class QuantFuncH3ProgressiveSampler:
                 def _stage2_cb(step, x0, _x, _total):
                     stage2_x0["x0"] = _clone_detached_cpu_f32(x0)
 
-                with _scoped_stage_refine(mm_high, s2_refine):
+                with _scoped_stage_refine(mm_high, s2_refine), _scoped_stage_sparse_offset(mm_high, split_step):
                     samples_out = guider_high.sample(
                         zero_noise,
                         stage2_latent,
@@ -1051,6 +1343,11 @@ class QuantFuncH3ProgressiveSampler:
                         seed=int(noise_seed),
                     )
         except BaseException as exc:
+            if up_preload_triggered[0] and qfh3up is not None and callable(getattr(qfh3up, "cancel_bg_upscaler_preload", None)):
+                try:
+                    qfh3up.cancel_bg_upscaler_preload(device_id=s1_dev_id, wait=True)
+                except Exception:  # noqa: BLE001
+                    pass
             for mm_obj in (mm_low, mm_high):
                 if mm_obj is None:
                     continue
@@ -1100,5 +1397,15 @@ class QuantFuncH3ProgressiveSampler:
             out_denoised["samples"] = x0_storage
         else:
             out_denoised = out
+
+        if did_neural_upscale:
+            out["qf_neural_upscaled"] = True
+            out_denoised["qf_neural_upscaled"] = True
+            _mark_neural_upscaled_storage(samples_out)
+            if out_denoised is not out:
+                _mark_neural_upscaled_storage(out_denoised["samples"])
+        else:
+            out.pop("qf_neural_upscaled", None)
+            out_denoised.pop("qf_neural_upscaled", None)
 
         return (out, out_denoised)

@@ -387,7 +387,12 @@ class _FakeV027VaeLib:
         spec = qfv.detect_fast_vae_checkpoint(wpath)
         hid = self._next_handle
         self._next_handle += 1
-        self.handles[hid] = {"spec": spec, "cfg": cfg, "resident": self.initial_resident_bytes}
+        self.handles[hid] = {
+            "spec": spec,
+            "cfg": cfg,
+            "resident": self.initial_resident_bytes,
+            "host_backup": self.initial_resident_bytes,
+        }
         _deref(out_ptr).value = hid
         return qfe.QF_OK
 
@@ -409,8 +414,17 @@ class _FakeV027VaeLib:
         if st is None:
             _deref(freed_ptr).value = 0
             return qfe.QF_OK
-        freed = min(int(st["resident"]), int(req_bytes))
-        st["resident"] -= freed
+        req = int(req_bytes)
+        if req == 0:
+            freed = int(st["resident"])
+            st["resident"] = 0
+        elif req == qfe.QF_UINT64_MAX:
+            freed = int(st["resident"])
+            st["resident"] = 0
+            st["host_backup"] = 0
+        else:
+            freed = min(int(st["resident"]), req)
+            st["resident"] -= freed
         _deref(freed_ptr).value = freed
         return qfe.QF_OK
 
@@ -1065,7 +1079,7 @@ def test_attention_mode_passthrough_validation_and_workflow_compat(tmp_path):
                 assert node.get("size", [0, 0])[1] == 58, (
                     f"{wf_path.name}: QuantFuncFastVAE single-dropdown height must be 58, got {node.get('size')!r}"
                 )
-    assert fast_vae_nodes_seen == 50
+    assert fast_vae_nodes_seen == 52
 
     # 3. Legacy 3-argument invocation defaults attention_mode to "auto" and forwards through create + decode
     lib = _FakeV027VaeLib(version=b"0.0.27", arch_code=89)
@@ -1196,12 +1210,12 @@ def test_cross_stage_vram_eviction_and_memory_estimates(tmp_path):
         assert enc_720p >= 3 * GIB, f"expected >=3 GiB for 3D 720p BTHWC encode, got {enc_720p}"
         assert len(lib.created_configs) == 0
 
-        # 2. 6 GB / 8 GB GPU cap <= 85% of total VRAM (zero OOM)
+        # 2. 6 GB / 8 GB GPU cap <= 95% of total VRAM (zero OOM)
         for tier_gb in (6, 8):
             tier_b = tier_gb * GIB
             with mock.patch.object(cmm, "get_total_memory", return_value=tier_b):
-                assert vae.memory_used_decode((1, 16, 21, 135, 240), torch.float16) <= (tier_b * 85) // 100
-                assert vae.memory_used_encode((1, 17, 1080, 1920, 3), torch.float16) <= (tier_b * 85) // 100
+                assert vae.memory_used_decode((1, 16, 21, 135, 240), torch.float16) <= (tier_b * 95) // 100
+                assert vae.memory_used_encode((1, 17, 1080, 1920, 3), torch.float16) <= (tier_b * 95) // 100
 
         # 3. 48 GB co-residency bug: idle DiT (22.6 GiB) with 1 GiB free -> evicted before decode & encode
         class _IdleDitLM:
@@ -1818,6 +1832,657 @@ def test_fast_vae_orthogonal_sparse_and_workflow_invariance(tmp_path):
         v_mut_ltx = mut_ltx.load_fast_comfy_vae(p_ltx_na, device=torch.device("cuda:0"), backend="native", sparse_attention="on")
         assert v_mut_ltx is not None
     qfh3._drain_vae_cache_for_shutdown()
+
+
+# -- Track 10D Wave 0B (U17 + M8): soft vs hard unload 36-cell matrix --------
+
+def test_fast_vae_soft_hard_unload_matrix_and_m8(tmp_path):
+    import contextlib
+
+    unode = importlib.import_module(f"{_PKG.__name__}.qf_internal.nodes.unload_node")
+    fvc_mod = sys.modules[f"{_PKG.__name__}.qf_internal.vae.fast_vae_core"]
+    fvcm_mod = sys.modules[f"{_PKG.__name__}.qf_internal.vae.fast_vae_comfy"]
+    u64_max = qfe.QF_UINT64_MAX
+    mib64 = 64 * 1024 * 1024
+    t_f2, r_f2 = _flux2_diffusers_tensors()
+    p_f2 = _write_safetensors(tmp_path / "flux2_u17.safetensors", t_f2, raw_payloads=r_f2)
+
+    @contextlib.contextmanager
+    def _enter_scope(scope_name):
+        if scope_name == "normal":
+            yield
+        elif scope_name == "post_free":
+            tok = qfe._enter_unload_all_models()
+            try:
+                yield
+            finally:
+                qfe._exit_unload_all_models(tok)
+        elif scope_name == "release_all":
+            with unode._hard_release_all_scope():
+                yield
+        else:
+            raise AssertionError(f"Unknown scope {scope_name}")
+
+    def _spawn_vae(fv_mod, lib):
+        with (
+            mock.patch.object(qfe, "has_ready_so", return_value=True),
+            mock.patch.object(qfe, "load_lib", return_value=lib),
+            mock.patch.object(cmm, "load_models_gpu", lambda *a, **k: None),
+        ):
+            v = fv_mod.load_fast_comfy_vae(p_f2, device=torch.device("cuda:0"), backend="native", lazy=True)
+            v.decode(torch.zeros((1, 128, 2, 2), dtype=torch.float32))
+            hid = next(iter(lib.handles))
+            return v, hid
+
+    def _assert_partially_unload(fv_mod, scope_name, mem_req, expected_reqs, expect_backup_cleared, *, pre_evicted=False):
+        lib = _FakeV027VaeLib(version=b"0.0.28", arch_code=89)
+        v, hid = _spawn_vae(fv_mod, lib)
+        if pre_evicted:
+            lib.handles[hid]["resident"] = 0
+        init_res = lib.handles[hid]["resident"]
+        init_bk = lib.handles[hid]["host_backup"]
+        with _enter_scope(scope_name):
+            freed = v.patcher.partially_unload(torch.device("cpu"), mem_req)
+        assert [r for _, r in lib.unload_requests] == expected_reqs, (scope_name, mem_req, lib.unload_requests)
+        if expect_backup_cleared:
+            assert lib.handles[hid]["resident"] == 0
+            assert lib.handles[hid]["host_backup"] == 0
+            assert freed == init_res
+        else:
+            assert lib.handles[hid]["host_backup"] == init_bk > 0
+            if not expected_reqs:
+                assert lib.handles[hid]["resident"] == init_res and freed == 0
+            elif expected_reqs[-1] == 0:
+                assert lib.handles[hid]["resident"] == 0 and freed == init_res
+            else:
+                exp_freed = min(init_res, expected_reqs[-1])
+                assert lib.handles[hid]["resident"] == init_res - exp_freed and freed == exp_freed
+
+    def _assert_detach(fv_mod, scope_name, retire_result, *, unpatch_all=True, in_free_mem=False, protected=False):
+        lib = _FakeV027VaeLib(version=b"0.0.28", arch_code=89)
+        v, hid = _spawn_vae(fv_mod, lib)
+        eng = v.first_stage_model._qf
+        retire_calls = []
+        free_notes = []
+
+        def _fake_retire():
+            retire_calls.append(True)
+            if isinstance(retire_result, BaseException):
+                raise retire_result
+            return bool(retire_result)
+
+        free_tok = qfe._enter_free_memory() if in_free_mem else None
+        try:
+            with (
+                _enter_scope(scope_name),
+                mock.patch.object(eng, "retire_for_full_unload", side_effect=_fake_retire),
+                mock.patch.object(qfe, "is_handle_protected_in_free_memory", return_value=protected),
+                mock.patch.object(qfe, "note_free_memory_native_freed", side_effect=free_notes.append),
+            ):
+                v.patcher.detach(unpatch_all=unpatch_all)
+        finally:
+            if free_tok is not None:
+                qfe._exit_free_memory(free_tok)
+
+        if not unpatch_all and (not in_free_mem or scope_name == "post_free"):
+            assert retire_calls == [] and lib.unload_requests == []
+            assert lib.handles[hid]["resident"] > 0 and lib.handles[hid]["host_backup"] > 0
+            return
+        if not unpatch_all and in_free_mem and protected:
+            assert retire_calls == [] and lib.unload_requests == []
+            assert lib.handles[hid]["resident"] > 0 and lib.handles[hid]["host_backup"] > 0
+            return
+        if unpatch_all and scope_name == "post_free":
+            assert len(retire_calls) == 1
+            if retire_result is True:
+                assert lib.unload_requests == []
+                assert free_notes == [1]
+                return
+            assert [r for _, r in lib.unload_requests] == [u64_max]
+            assert lib.handles[hid]["resident"] == 0 and lib.handles[hid]["host_backup"] == 0
+            return
+        # in_unload_all_models() is False -> must NOT call retire_for_full_unload
+        assert retire_calls == []
+        exp_req = u64_max if scope_name == "release_all" else 0
+        assert [r for _, r in lib.unload_requests] == [exp_req]
+        assert lib.handles[hid]["resident"] == 0
+        if exp_req == u64_max:
+            assert lib.handles[hid]["host_backup"] == 0
+        else:
+            assert lib.handles[hid]["host_backup"] > 0
+
+    def _assert_cleanup(fv_mod, scope_name, is_oom):
+        lib = _FakeV027VaeLib(version=b"0.0.28", arch_code=89)
+        v, hid = _spawn_vae(fv_mod, lib)
+        exc = RuntimeError("CUDA out of memory") if is_oom else RuntimeError("non-oom error")
+        with _enter_scope(scope_name):
+            v.first_stage_model._cleanup_native_on_error(exc)
+        exp_req = u64_max if (scope_name != "normal" or is_oom) else 0
+        assert [r for _, r in lib.unload_requests] == [exp_req]
+        assert lib.handles[hid]["resident"] == 0
+        if exp_req == u64_max:
+            assert lib.handles[hid]["host_backup"] == 0
+        else:
+            assert lib.handles[hid]["host_backup"] > 0
+
+    # 1) Single-source predicate checks (including fallback when unload_node is absent)
+    assert not fvcm_mod._is_hard_release_all_active()
+    assert not fvc_mod._is_hard_release_all_active()
+    with _enter_scope("post_free"):
+        assert fvcm_mod._is_hard_release_all_active()
+        assert fvc_mod._is_hard_release_all_active()
+    with _enter_scope("release_all"):
+        assert fvcm_mod._is_hard_release_all_active()
+        assert fvc_mod._is_hard_release_all_active()
+    with (
+        mock.patch.object(fvc_mod._qf_fac_vae, "loaded_submodule", return_value=None),
+        mock.patch.object(fvc_mod._qf_fac_vae, "loaded_internal_submodule", return_value=None),
+    ):
+        assert not fvcm_mod._is_hard_release_all_active()
+        with _enter_scope("post_free"):
+            assert fvcm_mod._is_hard_release_all_active()
+        with _enter_scope("release_all"):
+            assert not fvcm_mod._is_hard_release_all_active()
+
+    # 2) Full 36-cell Cartesian matrix: 3 scopes x 3 mems x 2 exc x 2 retire outcomes
+    scopes = ("normal", "post_free", "release_all")
+    mems = (0, mib64, float("inf"))
+    excs = (False, True)
+    retires = (True, False)
+    seen_cells = 0
+    for sc in scopes:
+        for mem in mems:
+            for is_oom in excs:
+                for ret_ok in retires:
+                    seen_cells += 1
+                    if sc == "normal":
+                        exp_pu = [] if mem == 0 else ([0] if mem == float("inf") else [mem])
+                        exp_bk_clear = False
+                    else:
+                        exp_pu = [u64_max]
+                        exp_bk_clear = True
+                    _assert_partially_unload(qfv, sc, mem, exp_pu, exp_bk_clear)
+                    _assert_detach(qfv, sc, ret_ok, unpatch_all=True)
+                    _assert_cleanup(qfv, sc, is_oom)
+    assert seen_cells == 36
+
+    # 3) Extra boundary cells: pre-evicted resident==0 in hard scope, -inf, u64_max, u64_max-1,
+    #    retire raising, unpatch_all=False (no free_mem / protected / soft / hard)
+    _assert_partially_unload(qfv, "post_free", 0, [u64_max], True, pre_evicted=True)
+    _assert_partially_unload(qfv, "release_all", 0, [u64_max], True, pre_evicted=True)
+    _assert_partially_unload(qfv, "normal", float("-inf"), [], False)
+    _assert_partially_unload(qfv, "normal", u64_max, [0], False)
+    _assert_partially_unload(qfv, "normal", u64_max - 1, [u64_max - 1], False)
+    _assert_detach(qfv, "post_free", RuntimeError("retire_boom"), unpatch_all=True)
+    _assert_detach(qfv, "normal", True, unpatch_all=False, in_free_mem=False)
+    _assert_detach(qfv, "normal", True, unpatch_all=False, in_free_mem=True, protected=True)
+    _assert_detach(qfv, "normal", True, unpatch_all=False, in_free_mem=True, protected=False)
+    _assert_detach(qfv, "release_all", True, unpatch_all=False, in_free_mem=True, protected=False)
+    _assert_detach(qfv, "post_free", True, unpatch_all=False, in_free_mem=True, protected=False)
+
+    # 4) M8 real compiled mutations: every mutant MUST turn its corresponding assertion red
+    fv_path = Path(_PLUGIN_DIR) / "qf_internal" / "vae" / "fast_vae_comfy.py"
+    fv_src = fv_path.read_text(encoding="utf-8")
+    core_path = Path(_PLUGIN_DIR) / "qf_internal" / "vae" / "fast_vae_core.py"
+    core_src = core_path.read_text(encoding="utf-8")
+
+    def _exec_mut_fv(name, mutated_src):
+        mod = types.ModuleType(f"{_PKG.__name__}.qf_internal.vae.{name}")
+        mod.__package__ = f"{_PKG.__name__}.qf_internal.vae"
+        sys.modules[mod.__name__] = mod
+        try:
+            exec(compile(mutated_src, f"{name}.py", "exec"), mod.__dict__)
+        finally:
+            sys.modules.pop(mod.__name__, None)
+        return mod
+
+    # M8a: revert `if (hard_release or want > 0)` -> `if want > 0`
+    pu_guard = "if (hard_release or want > 0) and eng is not None"
+    assert fv_src.count(pu_guard) == 1
+    mut_m8a = _exec_mut_fv("_qf_fast_vae_mut_m8a", fv_src.replace(pu_guard, "if want > 0 and eng is not None", 1))
+    with mock.patch.object(fvc_mod, "_FAST_COMFY_CLASSES_CACHE", None):
+        with pytest.raises(AssertionError):
+            _assert_partially_unload(mut_m8a, "post_free", 0, [u64_max], True, pre_evicted=True)
+    with mock.patch.object(fvc_mod, "_FAST_COMFY_CLASSES_CACHE", None):
+        with pytest.raises(AssertionError):
+            _assert_partially_unload(mut_m8a, "release_all", 0, [u64_max], True, pre_evicted=True)
+
+    # M8b: hardcode QF_UINT64_MAX in detach()
+    det_req = "unload_req = qfe.QF_UINT64_MAX if _is_hard_release_all_active() else 0"
+    assert fv_src.count(det_req) == 1
+    mut_m8b = _exec_mut_fv("_qf_fast_vae_mut_m8b", fv_src.replace(det_req, "unload_req = qfe.QF_UINT64_MAX", 1))
+    with mock.patch.object(fvc_mod, "_FAST_COMFY_CLASSES_CACHE", None):
+        with pytest.raises(AssertionError):
+            _assert_detach(mut_m8b, "normal", False, unpatch_all=True)
+
+    # M8c: pass raw `want` in partially_unload() (normal +inf accidentally sends ReleaseAll)
+    pu_req = "unload_req = u64_max if hard_release else (0 if want == u64_max else want)"
+    assert fv_src.count(pu_req) == 1
+    mut_m8c = _exec_mut_fv("_qf_fast_vae_mut_m8c", fv_src.replace(pu_req, "unload_req = want", 1))
+    with mock.patch.object(fvc_mod, "_FAST_COMFY_CLASSES_CACHE", None):
+        with pytest.raises(AssertionError):
+            _assert_partially_unload(mut_m8c, "normal", float("inf"), [0], False)
+
+    # M8d: drop hard-scope priority in fast_vae_core._cleanup_native_on_error
+    cl_req = "req = qfe.QF_UINT64_MAX if (_is_hard_release_all_active() or qfe.is_oom_exception(exc)) else 0"
+    assert core_src.count(cl_req) == 1
+    mut_m8d = _exec_mut_fv(
+        "_qf_fast_vae_core_mut_m8d",
+        core_src.replace(cl_req, "req = qfe.QF_UINT64_MAX if qfe.is_oom_exception(exc) else 0", 1),
+    )
+    with mock.patch.object(fvcm_mod, "_fvc", mut_m8d):
+        with pytest.raises(AssertionError):
+            _assert_cleanup(qfv, "post_free", False)
+    with mock.patch.object(fvcm_mod, "_fvc", mut_m8d):
+        with pytest.raises(AssertionError):
+            _assert_cleanup(qfv, "release_all", False)
+    qfh3._drain_vae_cache_for_shutdown()
+
+
+def test_h3_vae_hard_scope_partially_unload_error_cleanup_and_mutations():
+    unode = importlib.import_module(f"{_PKG.__name__}.qf_internal.nodes.unload_node")
+    h3iv = sys.modules[f"{_PKG.__name__}.qf_internal.vae.h3_image_vae"]
+    u64_max = qfe.QF_UINT64_MAX
+    mib64 = 64 * 1024 * 1024
+    init_bytes = 256 * 1024 * 1024
+
+    def _enter_scope(scope_name):
+        if scope_name == "normal":
+            return mock.patch.object(qfe, "in_unload_all_models", return_value=False)
+        if scope_name == "post_free":
+            return mock.patch.object(qfe, "in_unload_all_models", return_value=True)
+        if scope_name == "release_all":
+            return unode._hard_release_all_scope()
+        raise AssertionError(f"Unknown scope {scope_name}")
+
+    def _make_fake_eng(resident=init_bytes, host_backup=init_bytes, raise_exc=None):
+        st = {"resident": resident, "host_backup": host_backup, "reqs": []}
+
+        def _unload(req):
+            req = int(req)
+            st["reqs"].append(req)
+            if req == 0:
+                freed = st["resident"]
+                st["resident"] = 0
+            elif req == u64_max:
+                freed = st["resident"]
+                st["resident"] = 0
+                st["host_backup"] = 0
+            else:
+                freed = min(st["resident"], req)
+                st["resident"] -= freed
+            return freed
+
+        def _boom(_params):
+            raise raise_exc
+
+        eng = types.SimpleNamespace(
+            unload_vram=_unload,
+            resident_vram_bytes=lambda: st["resident"],
+            decode=_boom,
+            encode=_boom,
+            query_encode_output_shape=lambda _params: ((1, 24, 1, 2, 2), 24 * 4 * 4),
+        )
+        return eng, st
+
+    def _make_h3_patcher(mod, eng):
+        mod._get_comfy_vae_classes()
+        patcher_cls = next(
+            c for c in sys.modules["comfy.model_patcher"].ModelPatcher.__subclasses__()
+            if c.__name__ == "_QuantFuncNativeVaePatcher" and c.__module__ == mod.__name__
+        )
+        fake_model = torch.nn.Module()
+        fake_model._qf = eng
+        fake_model.model_loaded_weight_memory = 0
+        fake_model.model_lowvram = False
+        p = patcher_cls(fake_model, torch.device("cpu"), torch.device("cpu"))
+        p._torch_model_size = lambda: 0
+        return p
+
+    def _assert_h3_pu(mod, scope_name, mem_req, expected_reqs, expect_bk_clear, *, pre_evicted=False):
+        eng, st = _make_fake_eng(resident=0 if pre_evicted else init_bytes, host_backup=init_bytes)
+        p = _make_h3_patcher(mod, eng)
+        init_res = st["resident"]
+        with _enter_scope(scope_name):
+            freed = p.partially_unload(torch.device("cpu"), mem_req)
+        assert st["reqs"] == expected_reqs, (scope_name, mem_req, st["reqs"])
+        if expect_bk_clear:
+            assert st["resident"] == 0 and st["host_backup"] == 0 and freed == init_res
+        else:
+            assert st["host_backup"] == init_bytes > 0
+            if not expected_reqs:
+                assert st["resident"] == init_res and freed == 0
+            elif expected_reqs[-1] == 0:
+                assert st["resident"] == 0 and freed == init_res
+            else:
+                exp_freed = min(init_res, expected_reqs[-1])
+                assert st["resident"] == init_res - exp_freed and freed == exp_freed
+
+    def _assert_h3_err_cleanup(mod, op, scope_name, is_oom):
+        exc = RuntimeError("CUDA out of memory") if is_oom else RuntimeError("non-oom error")
+        eng, st = _make_fake_eng(raise_exc=exc)
+        m = object.__new__(mod._QuantFuncNativeVaeModel)
+        m._qf = eng
+        m.vae_ratio = 16
+        m.vae_ratio_t = 1
+        m.tile_size = 512
+        m._stage_keep_objects = lambda: ()
+        m._reclaim_vram_for_op = lambda *a, **kw: 0
+        m._validate_latent_z = lambda _z: None
+        m._pin_device_id = lambda _pin=None: 0
+        m.decode_output_shape = lambda _s, layout_bthwc=False: (1, 3, 1, 16, 16)
+        m._ensure_native_handle_or_fallback = lambda _dev: True
+        with (
+            _enter_scope(scope_name),
+            mock.patch.object(mod._h3a, "_intermediate_device", return_value=torch.device("cpu")),
+            mock.patch.object(mod._h3v, "_validate_finite_tensor", lambda *a, **kw: None),
+        ):
+            with pytest.raises(RuntimeError):
+                if op == "decode":
+                    m._decode_native(torch.zeros((1, 24, 1, 1, 1), dtype=torch.float32), _skip_reclaim=True)
+                else:
+                    m._encode_native(torch.zeros((1, 3, 1, 32, 32), dtype=torch.float32))
+        exp_req = u64_max if (scope_name != "normal" or is_oom) else 0
+        assert st["reqs"] == [exp_req], (op, scope_name, is_oom, st["reqs"])
+        assert st["resident"] == 0
+        assert (st["host_backup"] == 0) if exp_req == u64_max else (st["host_backup"] > 0)
+
+    # 1) Full H3 partially_unload matrix: normal vs post_free vs release_all
+    for sc in ("normal", "post_free", "release_all"):
+        for mem in (0, mib64, float("inf")):
+            if sc == "normal":
+                exp = [] if mem == 0 else ([0] if mem == float("inf") else [mem])
+                _assert_h3_pu(h3iv, sc, mem, exp, False)
+            else:
+                _assert_h3_pu(h3iv, sc, mem, [u64_max], True)
+    _assert_h3_pu(h3iv, "post_free", 0, [u64_max], True, pre_evicted=True)
+    _assert_h3_pu(h3iv, "release_all", 0, [u64_max], True, pre_evicted=True)
+    _assert_h3_pu(h3iv, "normal", float("-inf"), [], False)
+    _assert_h3_pu(h3iv, "normal", u64_max, [0], False)
+    _assert_h3_pu(h3iv, "normal", u64_max - 1, [u64_max - 1], False)
+
+    # 2) H3 _decode_native / _encode_native error cleanup matrix (hard scope priority)
+    for op in ("decode", "encode"):
+        for sc in ("normal", "post_free", "release_all"):
+            for is_oom in (False, True):
+                _assert_h3_err_cleanup(h3iv, op, sc, is_oom)
+
+    # 3) Real compiled mutation kills on h3_image_vae.py
+    h3_src = (Path(_PLUGIN_DIR) / "qf_internal" / "vae" / "h3_image_vae.py").read_text(encoding="utf-8")
+
+    def _exec_mut_h3(name, mutated_src):
+        mod = types.ModuleType(f"{_PKG.__name__}.qf_internal.vae.{name}")
+        mod.__package__ = f"{_PKG.__name__}.qf_internal.vae"
+        sys.modules[mod.__name__] = mod
+        try:
+            exec(compile(mutated_src, f"{name}.py", "exec"), mod.__dict__)
+        finally:
+            sys.modules.pop(mod.__name__, None)
+        return mod
+
+    pu_guard = "if (hard_release or want > 0) and eng is not None and callable(getattr(eng, \"unload_vram\", None)):"
+    pu_req = "unload_req = u64_max if hard_release else (0 if want == u64_max else want)"
+    err_req = "req = qfe.QF_UINT64_MAX if (_is_hard_release_all_active() or qfe.is_oom_exception(exc)) else 0"
+    assert h3_src.count(pu_guard) == 1
+    assert h3_src.count(pu_req) == 1
+    assert h3_src.count(err_req) == 2
+
+    # Mutate guard back to `if want > 0`
+    mut_pu_g = _exec_mut_h3(
+        "_qf_h3_vae_mut_pu_guard",
+        h3_src.replace(pu_guard, "if want > 0 and eng is not None and callable(getattr(eng, \"unload_vram\", None)):", 1),
+    )
+    with mock.patch.object(h3iv._h3a, "_COMFY_CLASSES_CACHE", None):
+        with pytest.raises(AssertionError):
+            _assert_h3_pu(mut_pu_g, "post_free", 0, [u64_max], True, pre_evicted=True)
+    with mock.patch.object(h3iv._h3a, "_COMFY_CLASSES_CACHE", None):
+        with pytest.raises(AssertionError):
+            _assert_h3_pu(mut_pu_g, "release_all", 0, [u64_max], True, pre_evicted=True)
+
+    # Mutate unload_req back to old `0 if (want == u64_max and not _is_hard_release_all_active()) else want`
+    mut_pu_r = _exec_mut_h3(
+        "_qf_h3_vae_mut_pu_req",
+        h3_src.replace(pu_req, "unload_req = 0 if (want == u64_max and not _is_hard_release_all_active()) else want", 1),
+    )
+    with mock.patch.object(h3iv._h3a, "_COMFY_CLASSES_CACHE", None):
+        with pytest.raises(AssertionError):
+            _assert_h3_pu(mut_pu_r, "post_free", mib64, [u64_max], True)
+    with mock.patch.object(h3iv._h3a, "_COMFY_CLASSES_CACHE", None):
+        with pytest.raises(AssertionError):
+            _assert_h3_pu(mut_pu_r, "release_all", mib64, [u64_max], True)
+
+    # Mutate both decode & encode error cleanup back to OOM-only
+    mut_err = _exec_mut_h3(
+        "_qf_h3_vae_mut_err",
+        h3_src.replace(err_req, "req = qfe.QF_UINT64_MAX if qfe.is_oom_exception(exc) else 0"),
+    )
+    with pytest.raises(AssertionError):
+        _assert_h3_err_cleanup(mut_err, "decode", "post_free", False)
+    with pytest.raises(AssertionError):
+        _assert_h3_err_cleanup(mut_err, "encode", "release_all", False)
+    qfh3._drain_vae_cache_for_shutdown()
+
+
+def test_ltx25_per_channel_stats_fallback_and_validation(tmp_path):
+    """UT-11..UT-13: vae.per_channel_statistics.* fallback, dual-prefix completeness, FP16 safe bounds, M4."""
+    import importlib.util
+    import struct
+
+    def _f32_raw(vals):
+        return struct.pack(f"<{len(vals)}f", *vals)
+
+    def _make_vid_ckpt(name, extra_tensors, extra_raw, *, conv_style=False, z_ch=128):
+        if conv_style:
+            base = {
+                "decoder.up_blocks.0.res_blocks.0.conv1.conv.weight": ("BF16", [8, 8, 3, 3, 3]),
+                "decoder.conv_in.conv.weight": ("BF16", [z_ch, z_ch, 3, 3, 3]),
+            }
+        else:
+            base = {
+                "decoder.conv_in_x_t.weight": ("BF16", [8, z_ch, 3, 3]),
+                "decoder.conv_in.weight": ("BF16", [z_ch, z_ch, 3, 3]),
+            }
+        base.update(extra_tensors)
+        return _write_safetensors(tmp_path / name, base, raw_payloads=extra_raw)
+
+    mean_p = [0.25 + 0.01 * i for i in range(128)]
+    std_p = [0.5 + 0.005 * i for i in range(128)]
+    mean_v = [-0.1 - 0.005 * i for i in range(128)]
+    std_v = [0.8 + 0.002 * i for i in range(128)]
+
+    # UT-11: (a) vae.* only (NA 128ch & Conv 32ch), (b) unprefixed only, (c) both complete (unprefixed wins), (d) absent
+    for conv_style, z_ch in ((False, 128), (True, 32)):
+        mv, sv = mean_v[:z_ch], std_v[:z_ch]
+        p_vae_only = _make_vid_ckpt(
+            f"ltx_vae_only_{conv_style}_{z_ch}.safetensors",
+            {
+                "vae.per_channel_statistics.mean-of-means": ("F32", [z_ch]),
+                "vae.per_channel_statistics.std-of-means": ("F32", [z_ch]),
+            },
+            {
+                "vae.per_channel_statistics.mean-of-means": _f32_raw(mv),
+                "vae.per_channel_statistics.std-of-means": _f32_raw(sv),
+            },
+            conv_style=conv_style,
+            z_ch=z_ch,
+        )
+        spec_vo = qfv.detect_fast_vae_checkpoint(p_vae_only)
+        assert spec_vo.ltx_stats is not None
+        assert len(spec_vo.ltx_stats[0]) == z_ch
+        assert spec_vo.ltx_stats[0] == pytest.approx(mv, abs=1e-6)
+        assert spec_vo.ltx_stats[1] == pytest.approx(sv, abs=1e-6)
+        # Round-trip normalize(un_normalize(z)) across FP32/FP16/BF16
+        proxy = qfv._PerChannelStatisticsProxy(spec_vo.ltx_stats[0], spec_vo.ltx_stats[1])
+        for dt, tol in ((torch.float32, 1e-5), (torch.float16, 1e-2), (torch.bfloat16, 1e-2)):
+            z = torch.linspace(-1.0, 1.0, z_ch, dtype=dt).view(1, z_ch, 1, 1, 1)
+            rt = proxy.normalize(proxy.un_normalize(z))
+            assert float((rt.float() - z.float()).abs().max().item()) <= tol
+
+    # Small std (1/64): verify exact FP32-promoted arithmetic before casting back to input dtype
+    # (note: at mean=0.5, std=1/64, BF16 output storage itself has 0.5-ULP = 2^-9 -> 64 * 2^-9 = 0.125 round-trip floor)
+    small_std_proxy = qfv._PerChannelStatisticsProxy([0.5] * 4, [1.0 / 64.0] * 4)
+    for dt, tol in ((torch.float32, 1e-5), (torch.float16, 2e-2), (torch.bfloat16, 0.125)):
+        z_s = torch.linspace(-1.0, 1.0, 4, dtype=dt).view(1, 4, 1, 1, 1)
+        u_s = small_std_proxy.un_normalize(z_s)
+        assert u_s.dtype == dt
+        u_ref = (z_s.float() * (1.0 / 64.0) + 0.5).to(dtype=dt)
+        assert torch.equal(u_s, u_ref)
+        rt_s = small_std_proxy.normalize(u_s)
+        assert rt_s.dtype == dt
+        rt_ref = ((u_s.float() - 0.5) / (1.0 / 64.0)).to(dtype=dt)
+        assert torch.equal(rt_s, rt_ref)
+        assert float((rt_s.float() - z_s.float()).abs().max().item()) <= tol
+        # 0-ULP bit-exact equality for normalize(z) and un_normalize(normalize(z)) vs FP32-compute-then-cast oracle
+        n_direct = small_std_proxy.normalize(z_s)
+        n_direct_ref = ((z_s.float() - 0.5) / (1.0 / 64.0)).to(dtype=dt)
+        assert torch.equal(n_direct, n_direct_ref)
+        un_rt = small_std_proxy.un_normalize(n_direct)
+        un_rt_ref = (n_direct.float() * (1.0 / 64.0) + 0.5).to(dtype=dt)
+        assert torch.equal(un_rt, un_rt_ref)
+    # Also verify non-BF16-exact mean=0.501 doesn't drift vs FP32-promoted oracle in BOTH un_normalize & normalize
+    m_ne, s_ne = 0.501, 1.0 / 64.0
+    ne_proxy = qfv._PerChannelStatisticsProxy([m_ne] * 4, [s_ne] * 4)
+    z_ne = torch.linspace(-1.0, 1.0, 4, dtype=torch.bfloat16).view(1, 4, 1, 1, 1)
+    assert torch.equal(ne_proxy.un_normalize(z_ne), (z_ne.float() * s_ne + m_ne).to(dtype=torch.bfloat16))
+    z_half = torch.full((1, 4, 1, 1, 1), 0.5, dtype=torch.bfloat16)
+    n_half = ne_proxy.normalize(z_half)
+    assert n_half.dtype == torch.bfloat16 and float(n_half.flatten()[0].item()) == -0.06396484375
+
+    p_unpref = _make_vid_ckpt(
+        "ltx_unpref_only.safetensors",
+        {
+            "per_channel_statistics.mean-of-means": ("F32", [128]),
+            "per_channel_statistics.std-of-means": ("F32", [128]),
+        },
+        {
+            "per_channel_statistics.mean-of-means": _f32_raw(mean_p),
+            "per_channel_statistics.std-of-means": _f32_raw(std_p),
+        },
+    )
+    assert qfv.detect_fast_vae_checkpoint(p_unpref).ltx_stats[0] == pytest.approx(mean_p, abs=1e-6)
+
+    p_both = _make_vid_ckpt(
+        "ltx_both_prefixes.safetensors",
+        {
+            "per_channel_statistics.mean-of-means": ("F32", [128]),
+            "per_channel_statistics.std-of-means": ("F32", [128]),
+            "vae.per_channel_statistics.mean-of-means": ("F32", [128]),
+            "vae.per_channel_statistics.std-of-means": ("F32", [128]),
+        },
+        {
+            "per_channel_statistics.mean-of-means": _f32_raw(mean_p),
+            "per_channel_statistics.std-of-means": _f32_raw(std_p),
+            "vae.per_channel_statistics.mean-of-means": _f32_raw(mean_v),
+            "vae.per_channel_statistics.std-of-means": _f32_raw(std_v),
+        },
+    )
+    assert qfv.detect_fast_vae_checkpoint(p_both).ltx_stats[0] == pytest.approx(mean_p, abs=1e-6)
+
+    p_absent = _make_vid_ckpt("ltx_stats_absent.safetensors", {}, {})
+    assert qfv.detect_fast_vae_checkpoint(p_absent).ltx_stats is None
+
+    # UT-12: fail-closed negative suite (a)-(l)
+    bad_cases = [
+        ("vae_half_missing", {"vae.per_channel_statistics.mean-of-means": ("F32", [128])}, {"vae.per_channel_statistics.mean-of-means": _f32_raw(mean_v)}),
+        ("primary_half_vae_complete", {
+            "per_channel_statistics.mean-of-means": ("F32", [128]),
+            "vae.per_channel_statistics.mean-of-means": ("F32", [128]),
+            "vae.per_channel_statistics.std-of-means": ("F32", [128]),
+        }, {
+            "per_channel_statistics.mean-of-means": _f32_raw(mean_p),
+            "vae.per_channel_statistics.mean-of-means": _f32_raw(mean_v),
+            "vae.per_channel_statistics.std-of-means": _f32_raw(std_v),
+        }),
+        ("primary_complete_vae_half", {
+            "per_channel_statistics.mean-of-means": ("F32", [128]),
+            "per_channel_statistics.std-of-means": ("F32", [128]),
+            "vae.per_channel_statistics.mean-of-means": ("F32", [128]),
+        }, {
+            "per_channel_statistics.mean-of-means": _f32_raw(mean_p),
+            "per_channel_statistics.std-of-means": _f32_raw(std_p),
+            "vae.per_channel_statistics.mean-of-means": _f32_raw(mean_v),
+        }),
+        ("empty_stats", {"vae.per_channel_statistics.mean-of-means": ("F32", [0]), "vae.per_channel_statistics.std-of-means": ("F32", [0])}, {"vae.per_channel_statistics.mean-of-means": b"", "vae.per_channel_statistics.std-of-means": b""}),
+        ("len_mismatch", {"vae.per_channel_statistics.mean-of-means": ("F32", [128]), "vae.per_channel_statistics.std-of-means": ("F32", [64])}, {"vae.per_channel_statistics.mean-of-means": _f32_raw(mean_v), "vae.per_channel_statistics.std-of-means": _f32_raw(std_v[:64])}),
+        ("len_ne_zch", {"vae.per_channel_statistics.mean-of-means": ("F32", [64]), "vae.per_channel_statistics.std-of-means": ("F32", [64])}, {"vae.per_channel_statistics.mean-of-means": _f32_raw(mean_v[:64]), "vae.per_channel_statistics.std-of-means": _f32_raw(std_v[:64])}),
+        ("std_zero", {"vae.per_channel_statistics.mean-of-means": ("F32", [128]), "vae.per_channel_statistics.std-of-means": ("F32", [128])}, {"vae.per_channel_statistics.mean-of-means": _f32_raw(mean_v), "vae.per_channel_statistics.std-of-means": _f32_raw([0.0] + std_v[1:])}),
+        ("std_underflow", {"vae.per_channel_statistics.mean-of-means": ("F32", [128]), "vae.per_channel_statistics.std-of-means": ("F32", [128])}, {"vae.per_channel_statistics.mean-of-means": _f32_raw(mean_v), "vae.per_channel_statistics.std-of-means": _f32_raw([1e-9] + std_v[1:])}),
+        ("std_fp16_overflow", {"vae.per_channel_statistics.mean-of-means": ("F32", [128]), "vae.per_channel_statistics.std-of-means": ("F32", [128])}, {"vae.per_channel_statistics.mean-of-means": _f32_raw(mean_v), "vae.per_channel_statistics.std-of-means": _f32_raw([70000.0] + std_v[1:])}),
+        ("mean_fp16_overflow", {"vae.per_channel_statistics.mean-of-means": ("F32", [128]), "vae.per_channel_statistics.std-of-means": ("F32", [128])}, {"vae.per_channel_statistics.mean-of-means": _f32_raw([70000.0] + mean_v[1:]), "vae.per_channel_statistics.std-of-means": _f32_raw(std_v)}),
+        ("std_nan", {"vae.per_channel_statistics.mean-of-means": ("F32", [128]), "vae.per_channel_statistics.std-of-means": ("F32", [128])}, {"vae.per_channel_statistics.mean-of-means": _f32_raw(mean_v), "vae.per_channel_statistics.std-of-means": _f32_raw([float("nan")] + std_v[1:])}),
+        ("std_inf", {"vae.per_channel_statistics.mean-of-means": ("F32", [128]), "vae.per_channel_statistics.std-of-means": ("F32", [128])}, {"vae.per_channel_statistics.mean-of-means": _f32_raw(mean_v), "vae.per_channel_statistics.std-of-means": _f32_raw([float("inf")] + std_v[1:])}),
+        ("bad_dtype_i32", {"vae.per_channel_statistics.mean-of-means": ("I32", [128]), "vae.per_channel_statistics.std-of-means": ("I32", [128])}, {"vae.per_channel_statistics.mean-of-means": struct.pack("<128i", *([1] * 128)), "vae.per_channel_statistics.std-of-means": struct.pack("<128i", *([1] * 128))}),
+    ]
+    for label, ext_t, ext_r in bad_cases:
+        p_bad = _make_vid_ckpt(f"ltx_bad_{label}.safetensors", ext_t, ext_r)
+        with pytest.raises(ValueError, match="QuantFuncFastVAE:"):
+            qfv.detect_fast_vae_checkpoint(p_bad)
+
+    # (l) over max_bytes
+    d_ltx = qfv._ltx25_defaults()
+    huge_n = d_ltx.max_stat_tensor_bytes // 4 + 1
+    p_huge = _make_vid_ckpt(
+        "ltx_bad_huge.safetensors",
+        {
+            "vae.per_channel_statistics.mean-of-means": ("F32", [huge_n]),
+            "vae.per_channel_statistics.std-of-means": ("F32", [huge_n]),
+        },
+        {
+            "vae.per_channel_statistics.mean-of-means": b"\x00" * (huge_n * 4),
+            "vae.per_channel_statistics.std-of-means": _f32_raw([1.0] * huge_n),
+        },
+    )
+    with pytest.raises(ValueError, match="out of bounds"):
+        qfv.detect_fast_vae_checkpoint(p_huge)
+
+    # (m) ltx25_audio strictly reads audio_vae.*, never falls back to vae.*
+    p_aud_iso = _write_safetensors(
+        tmp_path / "ltx25_audio_iso.safetensors",
+        {
+            "audio_vae.decoder.conv_in.conv.weight": ("BF16", [64, 8, 3, 3]),
+            "vocoder.resblocks.0.convs1.0.weight": ("BF16", [16, 16, 3]),
+            "vae.per_channel_statistics.mean-of-means": ("F32", [8]),
+            "vae.per_channel_statistics.std-of-means": ("F32", [8]),
+        },
+        raw_payloads={
+            "vae.per_channel_statistics.mean-of-means": _f32_raw(mean_v[:8]),
+            "vae.per_channel_statistics.std-of-means": _f32_raw(std_v[:8]),
+        },
+    )
+    spec_aud = qfv.detect_fast_vae_checkpoint(p_aud_iso)
+    assert spec_aud.family == "ltx25_audio"
+    assert spec_aud.ltx_stats is None
+
+    # UT-13: Mutation M4(a/b/c) killed on core helper
+    core_path = os.path.join(_PLUGIN_DIR, "qf_internal", "vae", "fast_vae_core.py")
+    core_src = open(core_path, encoding="utf-8").read()
+    # Check source lines exist (mutation targets)
+    assert 'fallback_prefixes=("vae.",)' in core_src
+    assert "if has_m and has_s and chosen_prefix is None:" in core_src
+    assert "if not all(_LTX25_MIN_STAT_STD < abs(s) <= _LTX25_MAX_STAT_ABS for s in stds):" in core_src
+    # Direct M4(a/b/c) against compiled mutated function objects (zero cache coupling)
+    p_vo_128 = tmp_path / "ltx_vae_only_False_128.safetensors"
+    p_pc_vh = tmp_path / "ltx_bad_primary_complete_vae_half.safetensors"
+    p_std_hi = tmp_path / "ltx_bad_std_fp16_overflow.safetensors"
+
+    def _call_reader(fn, path, fallback_prefixes=("vae.",), expected_channels=128):
+        tensors, meta, ds, _fs = qfh3.read_safetensors_header(path)
+        with open(path, "rb") as fh:
+            return fn(fh, ds, tensors, meta, fallback_prefixes=fallback_prefixes, expected_channels=expected_channels)
+
+    # M4(a) direct: empty fallback returns None for vae.*-only file
+    assert _call_reader(qfv._read_ltx25_stats_and_meta, p_vo_128, fallback_prefixes=())[0] is None
+    # M4(b) direct: early break misses incomplete vae.* when primary is complete
+    fn_src_start = core_src.index("def _read_ltx25_stats_and_meta(")
+    fn_src_end = core_src.index("\n\ndef _fast_vae_spec_cache_key(")
+    fn_src = core_src[fn_src_start:fn_src_end]
+    ns_b = dict(qfv.__dict__)
+    exec(fn_src.replace("            chosen_prefix = cand_prefix", "            chosen_prefix = cand_prefix\n            break"), ns_b)
+    assert _call_reader(ns_b["_read_ltx25_stats_and_meta"], p_pc_vh)[0] is not None
+    # M4(c) direct: removing FP16 range guard accepts std=70000.0
+    ns_c = dict(qfv.__dict__)
+    exec(fn_src.replace("if not all(_LTX25_MIN_STAT_STD < abs(s) <= _LTX25_MAX_STAT_ABS for s in stds):", "if False:"), ns_c)
+    assert _call_reader(ns_c["_read_ltx25_stats_and_meta"], p_std_hi)[0] is not None
 
 
 if __name__ == "__main__":

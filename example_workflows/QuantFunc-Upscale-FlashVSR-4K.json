@@ -22,10 +22,10 @@
       "outputs": [],
       "properties": {},
       "widgets_values": [
-        "### QuantFunc FlashVSR / FlashVSR+ 4K Streaming Upscaler\n\n#### Usage (English)\n1. In **QuantFunc FlashVSR Loader**, select the DiT (`dit_name`), optional LQ projection (`lq_proj_name` or `embedded`), `vae_or_tcdecoder_name` (TCDecoder for `tiny_long`/`tiny`, or Wan VAE for `full`), and optional `prompt_emb_name` (`embedded` or `posi_prompt_emb.pth`).\n2. Choose `lq_proj_mode` (`causal` for FlashVSR v1, `buffer` for FlashVSR+ v1.1) and set `attention_backend` to `int8` or `fp16` for sparse LCSA acceleration.\n3. Connect `LoadVideo` -> `GetVideoComponents` into **QuantFunc FlashVSR Upscale**; original audio passes through losslessly.\n4. Adjust `topk_ratio`, `kv_ratio`, `local_range` (odd integer), and `tile_size` / `tile_overlap` (128px-aligned).\n\n#### Best Quality Tips (English)\n- Use `mode = tiny_long` for long streaming videos with low memory overhead, or `mode = full` paired with Wan VAE for maximum reconstruction fidelity.\n- Keep `color_correction` at `wavelet` (`fidelity_blend = 1.0`) to preserve low-frequency color consistency across tile seams.\n- Legacy `.pth` / `.ckpt` TCDecoder or `posi_prompt_emb.pth` files are safely bridged into `QF_VSR_CACHE_DIR` automatically on first load.\n\n---\n\n#### 用法说明（中文）\n1. 在 **QuantFunc FlashVSR Loader** 中选择主干模型 `dit_name`、可选 LQ 投影模块 `lq_proj_name`（或 `embedded`）、解码器 `vae_or_tcdecoder_name`（`tiny_long`/`tiny` 配 TCDecoder，`full` 配 Wan VAE），以及可选提示词向量 `prompt_emb_name`。\n2. 根据模型版本设置 `lq_proj_mode`（`causal` 对应 FlashVSR，`buffer` 对应 FlashVSR+）；将 `attention_backend` 设为 `int8` 或 `fp16` 可启用高效稀疏 LCSA 加速。\n3. 将 `LoadVideo` -> `GetVideoComponents` 接入 **QuantFunc FlashVSR Upscale**，视频原音轨将无损透传至 `CreateVideo`。\n4. 按需设置 `topk_ratio`、`kv_ratio`、`local_range`（奇数）及 `128px` 对齐的 `tile_size` / `tile_overlap`。\n\n#### 实现最佳画质建议（中文）\n- 长视频流式超分推荐使用 `mode = tiny_long` 兼顾低显存与速度；追求极限细节可选用 `mode = full` 并配合 Wan VAE。\n- 建议保持 `color_correction = wavelet`（`fidelity_blend = 1.0`），在全帧拼合后执行稳健的低频色彩对齐。\n- 若传入旧版 `.pth`/`.ckpt` 格式的 TCDecoder 或 `posi_prompt_emb.pth`，加载器将自动安全校验并转换为缓存 `.safetensors`。"
+        "### QuantFunc FlashVSR / FlashVSR+ 4K Streaming Upscaler\n\n#### Usage (English)\n1. In **QuantFunc FlashVSR Loader**, select the DiT (`dit_name`), optional LQ projection (`lq_proj_name` or `embedded`), `vae_or_tcdecoder_name` (TCDecoder for `tiny_long`/`tiny`, or Wan VAE for `full`), and optional `prompt_emb_name` (`embedded` or `posi_prompt_emb.pth`).\n2. Choose `lq_proj_mode` (`buffer` for FlashVSR v1.0, `causal` for FlashVSR v1.1) and set `attention_backend` to `int8` or `fp16` for sparse LCSA acceleration.\n3. Connect `LoadVideo` -> `GetVideoComponents` into **QuantFunc FlashVSR Upscale**; original audio passes through losslessly.\n4. Adjust `topk_ratio`, `kv_ratio`, `local_range` (odd integer), and `tile_size` / `tile_overlap` (128px-aligned).\n\n#### Best Quality Tips (English)\n- Use `mode = tiny_long` for long streaming videos with low memory overhead, or `mode = full` paired with Wan VAE for maximum reconstruction fidelity.\n- Keep `color_correction` at `wavelet` (`fidelity_blend = 1.0`) to preserve low-frequency color consistency across tile seams.\n- Legacy `.pth` / `.ckpt` TCDecoder or `posi_prompt_emb.pth` files are safely bridged into `QF_VSR_CACHE_DIR` automatically on first load.\n\n---\n\n#### 用法说明（中文）\n1. 在 **QuantFunc FlashVSR Loader** 中选择主干模型 `dit_name`、可选 LQ 投影模块 `lq_proj_name`（或 `embedded`）、解码器 `vae_or_tcdecoder_name`（`tiny_long`/`tiny` 配 TCDecoder，`full` 配 Wan VAE），以及可选提示词向量 `prompt_emb_name`。\n2. 根据模型版本设置 `lq_proj_mode`（`buffer` 对应 FlashVSR v1.0，`causal` 对应 FlashVSR v1.1）；将 `attention_backend` 设为 `int8` 或 `fp16` 可启用高效稀疏 LCSA 加速。\n3. 将 `LoadVideo` -> `GetVideoComponents` 接入 **QuantFunc FlashVSR Upscale**，视频原音轨将无损透传至 `CreateVideo`。\n4. 按需设置 `topk_ratio`、`kv_ratio`、`local_range`（奇数）及 `128px` 对齐的 `tile_size` / `tile_overlap`。\n\n#### 实现最佳画质建议（中文）\n- 长视频流式超分推荐使用 `mode = tiny_long` 兼顾低显存与速度；追求极限细节可选用 `mode = full` 并配合 Wan VAE。\n- 建议保持 `color_correction = wavelet`（`fidelity_blend = 1.0`），在全帧拼合后执行稳健的低频色彩对齐。\n- 若传入旧版 `.pth`/`.ckpt` 格式的 TCDecoder 或 `posi_prompt_emb.pth`，加载器将自动安全校验并转换为缓存 `.safetensors`。"
       ],
       "widgets_values_named": {
-        "text": "### QuantFunc FlashVSR / FlashVSR+ 4K Streaming Upscaler\n\n#### Usage (English)\n1. In **QuantFunc FlashVSR Loader**, select the DiT (`dit_name`), optional LQ projection (`lq_proj_name` or `embedded`), `vae_or_tcdecoder_name` (TCDecoder for `tiny_long`/`tiny`, or Wan VAE for `full`), and optional `prompt_emb_name` (`embedded` or `posi_prompt_emb.pth`).\n2. Choose `lq_proj_mode` (`causal` for FlashVSR v1, `buffer` for FlashVSR+ v1.1) and set `attention_backend` to `int8` or `fp16` for sparse LCSA acceleration.\n3. Connect `LoadVideo` -> `GetVideoComponents` into **QuantFunc FlashVSR Upscale**; original audio passes through losslessly.\n4. Adjust `topk_ratio`, `kv_ratio`, `local_range` (odd integer), and `tile_size` / `tile_overlap` (128px-aligned).\n\n#### Best Quality Tips (English)\n- Use `mode = tiny_long` for long streaming videos with low memory overhead, or `mode = full` paired with Wan VAE for maximum reconstruction fidelity.\n- Keep `color_correction` at `wavelet` (`fidelity_blend = 1.0`) to preserve low-frequency color consistency across tile seams.\n- Legacy `.pth` / `.ckpt` TCDecoder or `posi_prompt_emb.pth` files are safely bridged into `QF_VSR_CACHE_DIR` automatically on first load.\n\n---\n\n#### 用法说明（中文）\n1. 在 **QuantFunc FlashVSR Loader** 中选择主干模型 `dit_name`、可选 LQ 投影模块 `lq_proj_name`（或 `embedded`）、解码器 `vae_or_tcdecoder_name`（`tiny_long`/`tiny` 配 TCDecoder，`full` 配 Wan VAE），以及可选提示词向量 `prompt_emb_name`。\n2. 根据模型版本设置 `lq_proj_mode`（`causal` 对应 FlashVSR，`buffer` 对应 FlashVSR+）；将 `attention_backend` 设为 `int8` 或 `fp16` 可启用高效稀疏 LCSA 加速。\n3. 将 `LoadVideo` -> `GetVideoComponents` 接入 **QuantFunc FlashVSR Upscale**，视频原音轨将无损透传至 `CreateVideo`。\n4. 按需设置 `topk_ratio`、`kv_ratio`、`local_range`（奇数）及 `128px` 对齐的 `tile_size` / `tile_overlap`。\n\n#### 实现最佳画质建议（中文）\n- 长视频流式超分推荐使用 `mode = tiny_long` 兼顾低显存与速度；追求极限细节可选用 `mode = full` 并配合 Wan VAE。\n- 建议保持 `color_correction = wavelet`（`fidelity_blend = 1.0`），在全帧拼合后执行稳健的低频色彩对齐。\n- 若传入旧版 `.pth`/`.ckpt` 格式的 TCDecoder 或 `posi_prompt_emb.pth`，加载器将自动安全校验并转换为缓存 `.safetensors`。"
+        "text": "### QuantFunc FlashVSR / FlashVSR+ 4K Streaming Upscaler\n\n#### Usage (English)\n1. In **QuantFunc FlashVSR Loader**, select the DiT (`dit_name`), optional LQ projection (`lq_proj_name` or `embedded`), `vae_or_tcdecoder_name` (TCDecoder for `tiny_long`/`tiny`, or Wan VAE for `full`), and optional `prompt_emb_name` (`embedded` or `posi_prompt_emb.pth`).\n2. Choose `lq_proj_mode` (`buffer` for FlashVSR v1.0, `causal` for FlashVSR v1.1) and set `attention_backend` to `int8` or `fp16` for sparse LCSA acceleration.\n3. Connect `LoadVideo` -> `GetVideoComponents` into **QuantFunc FlashVSR Upscale**; original audio passes through losslessly.\n4. Adjust `topk_ratio`, `kv_ratio`, `local_range` (odd integer), and `tile_size` / `tile_overlap` (128px-aligned).\n\n#### Best Quality Tips (English)\n- Use `mode = tiny_long` for long streaming videos with low memory overhead, or `mode = full` paired with Wan VAE for maximum reconstruction fidelity.\n- Keep `color_correction` at `wavelet` (`fidelity_blend = 1.0`) to preserve low-frequency color consistency across tile seams.\n- Legacy `.pth` / `.ckpt` TCDecoder or `posi_prompt_emb.pth` files are safely bridged into `QF_VSR_CACHE_DIR` automatically on first load.\n\n---\n\n#### 用法说明（中文）\n1. 在 **QuantFunc FlashVSR Loader** 中选择主干模型 `dit_name`、可选 LQ 投影模块 `lq_proj_name`（或 `embedded`）、解码器 `vae_or_tcdecoder_name`（`tiny_long`/`tiny` 配 TCDecoder，`full` 配 Wan VAE），以及可选提示词向量 `prompt_emb_name`。\n2. 根据模型版本设置 `lq_proj_mode`（`buffer` 对应 FlashVSR v1.0，`causal` 对应 FlashVSR v1.1）；将 `attention_backend` 设为 `int8` 或 `fp16` 可启用高效稀疏 LCSA 加速。\n3. 将 `LoadVideo` -> `GetVideoComponents` 接入 **QuantFunc FlashVSR Upscale**，视频原音轨将无损透传至 `CreateVideo`。\n4. 按需设置 `topk_ratio`、`kv_ratio`、`local_range`（奇数）及 `128px` 对齐的 `tile_size` / `tile_overlap`。\n\n#### 实现最佳画质建议（中文）\n- 长视频流式超分推荐使用 `mode = tiny_long` 兼顾低显存与速度；追求极限细节可选用 `mode = full` 并配合 Wan VAE。\n- 建议保持 `color_correction = wavelet`（`fidelity_blend = 1.0`），在全帧拼合后执行稳健的低频色彩对齐。\n- 若传入旧版 `.pth`/`.ckpt` 格式的 TCDecoder 或 `posi_prompt_emb.pth`，加载器将自动安全校验并转换为缓存 `.safetensors`。"
       }
     },
     {
@@ -154,7 +154,7 @@
         "embedded",
         "flashvsr_tcdecoder.safetensors",
         "embedded",
-        "causal",
+        "buffer",
         "tiny_long",
         "4",
         "int8",
@@ -167,7 +167,7 @@
         "lq_proj_name": "embedded",
         "vae_or_tcdecoder_name": "flashvsr_tcdecoder.safetensors",
         "prompt_emb_name": "embedded",
-        "lq_proj_mode": "causal",
+        "lq_proj_mode": "buffer",
         "mode": "tiny_long",
         "upscale_factor": "4",
         "attention_backend": "int8",
@@ -325,7 +325,7 @@
     },
     {
       "id": 7,
-      "type": "SaveVideo",
+      "type": "QuantFuncSaveVideo",
       "pos": [
         1820,
         240
@@ -340,23 +340,87 @@
       "inputs": [
         {
           "name": "video",
+          "shape": 7,
           "type": "VIDEO",
           "link": 8
+        },
+        {
+          "name": "images",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "audio",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": null
+        },
+        {
+          "name": "filename_prefix",
+          "type": "STRING",
+          "widget": {
+            "name": "filename_prefix"
+          },
+          "link": null
+        },
+        {
+          "name": "encoder",
+          "type": "COMBO",
+          "widget": {
+            "name": "encoder"
+          },
+          "link": null
+        },
+        {
+          "name": "crf",
+          "type": "INT",
+          "widget": {
+            "name": "crf"
+          },
+          "link": null
+        },
+        {
+          "name": "preset",
+          "type": "COMBO",
+          "widget": {
+            "name": "preset"
+          },
+          "link": null
+        },
+        {
+          "name": "fps",
+          "shape": 7,
+          "type": "FLOAT",
+          "widget": {
+            "name": "fps"
+          },
+          "link": null
         }
       ],
-      "outputs": [],
+      "outputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "links": null
+        }
+      ],
       "properties": {
-        "Node name for S&R": "SaveVideo"
+        "Node name for S&R": "QuantFuncSaveVideo"
       },
       "widgets_values": [
         "video/QuantFunc_Upscale_FlashVSR_4K",
         "auto",
-        "auto"
+        18,
+        "fast",
+        24.0
       ],
       "widgets_values_named": {
         "filename_prefix": "video/QuantFunc_Upscale_FlashVSR_4K",
-        "format": "auto",
-        "codec": "auto"
+        "encoder": "auto",
+        "crf": 18,
+        "preset": "fast",
+        "fps": 24.0
       }
     }
   ],

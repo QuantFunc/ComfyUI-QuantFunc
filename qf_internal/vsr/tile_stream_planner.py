@@ -68,6 +68,159 @@ def flashvsr_frame_plan(num_frames: int, manifest: Mapping[str, Any] | None = No
     return int(padded_count), int(effective_frames)
 
 
+def plan_temporal_windows(
+    total_frames: int,
+    window_frames: int,
+    window_overlap: int,
+    *,
+    min_window_frames: int,
+    max_window_frames: int,
+    window_stride: int,
+    max_overlap: int | None = None,
+    overlap_stride: int = 1,
+    family_label: str = "VSR",
+) -> list[dict[str, int]]:
+    """Single-source temporal sliding-window planner with actual-overlap skip_leading=1 rule."""
+    lim = _vabi.vsr_limits()
+    if (
+        isinstance(total_frames, bool)
+        or not isinstance(total_frames, int)
+        or total_frames < 1
+        or total_frames > lim.max_frames
+    ):
+        raise ValueError(f"total_frames must be in [1, {lim.max_frames}], got {total_frames!r}")
+    if (
+        isinstance(window_frames, bool)
+        or not isinstance(window_frames, int)
+        or window_frames < min_window_frames
+        or window_frames > max_window_frames
+        or (window_frames - 1) % window_stride != 0
+    ):
+        raise ValueError(
+            f"{family_label} window_frames must satisfy {window_stride}k+1 in "
+            f"[{min_window_frames}, {max_window_frames}], got {window_frames!r}"
+        )
+    if isinstance(window_overlap, bool) or not isinstance(window_overlap, int):
+        raise ValueError(f"{family_label} window_overlap must be an integer, got {window_overlap!r}")
+    if max_overlap is None:
+        if window_overlap < 0 or window_overlap >= window_frames:
+            raise ValueError(
+                f"{family_label} window_overlap must satisfy 0 <= window_overlap < {window_frames}, "
+                f"got {window_overlap!r}"
+            )
+    else:
+        eff_max_overlap = int(max_overlap)
+        if window_overlap < 0 or window_overlap > eff_max_overlap or window_overlap >= window_frames:
+            raise ValueError(
+                f"{family_label} window_overlap must satisfy 0 <= window_overlap <= {eff_max_overlap} "
+                f"and < {window_frames}, got {window_overlap!r}"
+            )
+    if overlap_stride > 1 and (window_overlap % overlap_stride != 0):
+        raise ValueError(
+            f"{family_label} window_overlap must be divisible by {overlap_stride}, got {window_overlap!r}"
+        )
+
+    if total_frames <= window_frames:
+        return [{"start": 0, "count": int(total_frames), "overlap_prev": 0, "skip_leading": 0}]
+
+    eff_step = max(1, window_frames - window_overlap)
+    starts = list(range(0, max(1, total_frames - window_frames + 1), eff_step))
+    tail = total_frames - window_frames
+    if starts[-1] != tail:
+        starts.append(tail)
+
+    windows: list[dict[str, int]] = []
+    for idx, pos in enumerate(starts):
+        prev_end = (windows[-1]["start"] + windows[-1]["count"]) if idx > 0 else 0
+        overlap_prev = max(0, prev_end - pos) if idx > 0 else 0
+        skip_leading = 1 if (idx > 0 and overlap_prev >= (1 + 1)) else 0
+        windows.append(
+            {
+                "start": int(pos),
+                "count": int(window_frames),
+                "overlap_prev": int(overlap_prev),
+                "skip_leading": int(skip_leading),
+            }
+        )
+    return windows
+
+
+def make_axis_blend_weights_1d(
+    length: int,
+    ov_start: int,
+    ov_end: int,
+    *,
+    blend_curve: str = "linear",
+    min_weight: float = 1e-6,
+    device: Any,
+    dtype: Any = None,
+    torch_mod: Any,
+) -> Any:
+    """Build 1D spatial feather weights (``linear`` default or half-pixel ``raised_cosine``)."""
+    if blend_curve not in ("linear", "raised_cosine"):
+        raise ValueError(f"Unsupported blend_curve {blend_curve!r}; expected 'linear' or 'raised_cosine'")
+    eff_dtype = dtype if dtype is not None else torch_mod.float32
+    w = torch_mod.ones(length, device=device, dtype=eff_dtype)
+    if blend_curve == "linear":
+        if ov_start > 0:
+            n = min(ov_start, length)
+            ramp = torch_mod.arange(1, n + 1, device=device, dtype=eff_dtype) / float(n + 1)
+            w[:n] = torch_mod.minimum(w[:n], ramp)
+        if ov_end > 0:
+            n = min(ov_end, length)
+            ramp = torch_mod.arange(n, 0, -1, device=device, dtype=eff_dtype) / float(n + 1)
+            w[length - n :] = torch_mod.minimum(w[length - n :], ramp)
+        return w
+    # RaisedCosine (half-pixel Hann): keep tensors on the left of arithmetic ops and avoid
+    # torch.minimum so minimal tensor shims blend cleanly without extra operator hooks.
+    n_s = 0
+    if ov_start > 0:
+        n_s = min(ov_start, length)
+        t_s = (torch_mod.arange(n_s, device=device, dtype=eff_dtype) + 0.5) / float(n_s)
+        w[:n_s] = ((1.0 - torch_mod.cos(t_s * math.pi)) * 0.5).clamp(min=min_weight)
+    if ov_end > 0:
+        n_e = min(ov_end, length)
+        t_e = (torch_mod.arange(n_e, device=device, dtype=eff_dtype) + 0.5) / float(n_e)
+        ramp_e = ((1.0 - torch_mod.cos((1.0 - t_e) * math.pi)) * 0.5).clamp(min=min_weight)
+        if n_s + n_e > length:
+            cur = w[length - n_e :]
+            diff = cur - ramp_e
+            w[length - n_e :] = (cur + ramp_e - diff.abs()) * 0.5
+        else:
+            w[length - n_e :] = ramp_e
+    return w
+
+
+def _apply_actual_overlap_feathers(rects: list[dict[str, int]]) -> list[dict[str, int]]:
+    """Recompute per-side feather widths from actual adjacent overlapping tile coordinates."""
+    for r in rects:
+        oy0, oy1 = int(r["out_y0"]), int(r["out_y1"])
+        ox0, ox1 = int(r["out_x0"]), int(r["out_x1"])
+        tw = max(0, ox1 - ox0)
+        th = max(0, oy1 - oy0)
+        fl = max(
+            (int(o["out_x1"]) - ox0 for o in rects if o is not r and int(o["out_x0"]) < ox0 < int(o["out_x1"]) and int(o["out_y0"]) < oy1 and oy0 < int(o["out_y1"])),
+            default=0,
+        )
+        fr = max(
+            (ox1 - int(o["out_x0"]) for o in rects if o is not r and ox0 < int(o["out_x0"]) < ox1 and int(o["out_y0"]) < oy1 and oy0 < int(o["out_y1"])),
+            default=0,
+        )
+        ft = max(
+            (int(o["out_y1"]) - oy0 for o in rects if o is not r and int(o["out_y0"]) < oy0 < int(o["out_y1"]) and int(o["out_x0"]) < ox1 and ox0 < int(o["out_x1"])),
+            default=0,
+        )
+        fb = max(
+            (oy1 - int(o["out_y0"]) for o in rects if o is not r and oy0 < int(o["out_y0"]) < oy1 and int(o["out_x0"]) < ox1 and ox0 < int(o["out_x1"])),
+            default=0,
+        )
+        r["feather_left"] = min(tw, max(0, fl))
+        r["feather_right"] = min(tw, max(0, fr))
+        r["feather_top"] = min(th, max(0, ft))
+        r["feather_bottom"] = min(th, max(0, fb))
+    return rects
+
+
 def plan_vsr_tiles(
     full_height: int,
     full_width: int,
@@ -83,6 +236,7 @@ def plan_vsr_tiles(
     bytes_per_out_px: int = 96,
     lib: Any = None,
     api_key_override: str | None = None,
+    actual_overlap_feather: bool = False,
 ) -> tuple[int, int, list[dict[str, int]]]:
     """Plan deterministic spatial tiles via native ``qf_upscale_plan_tiles`` (#82) or pure fallback."""
     lim = _vabi.vsr_limits()
@@ -185,6 +339,8 @@ def plan_vsr_tiles(
             }
             for i in range(count)
         ]
+        if actual_overlap_feather:
+            _apply_actual_overlap_feathers(rects)
         return int(eff_h.value), int(eff_w.value), rects
 
     # Pure-Python deterministic fallback matching SpatialTiler invariants
@@ -227,6 +383,10 @@ def plan_vsr_tiles(
             ix0 = ox0 // scale_factor
             iy1 = min(full_height, (oy1 + scale_factor - 1) // scale_factor)
             ix1 = min(full_width, (ox1 + scale_factor - 1) // scale_factor)
+            ov_left = max(0, xs[xi - 1][1] - ox0) if xi > 0 else 0
+            ov_top = max(0, ys[yi - 1][1] - oy0) if yi > 0 else 0
+            ov_right = max(0, ox1 - xs[xi + 1][0]) if xi + 1 < len(xs) else 0
+            ov_bot = max(0, oy1 - ys[yi + 1][0]) if yi + 1 < len(ys) else 0
             rects.append(
                 {
                     "in_x0": ix0,
@@ -239,10 +399,10 @@ def plan_vsr_tiles(
                     "out_y0": oy0,
                     "out_x1": ox1,
                     "out_y1": oy1,
-                    "feather_left": eff_ov_w if xi > 0 else 0,
-                    "feather_top": eff_ov_h if yi > 0 else 0,
-                    "feather_right": eff_ov_w if xi + 1 < len(xs) else 0,
-                    "feather_bottom": eff_ov_h if yi + 1 < len(ys) else 0,
+                    "feather_left": ov_left if actual_overlap_feather else (eff_ov_w if xi > 0 else 0),
+                    "feather_top": ov_top if actual_overlap_feather else (eff_ov_h if yi > 0 else 0),
+                    "feather_right": ov_right if actual_overlap_feather else (eff_ov_w if xi + 1 < len(xs) else 0),
+                    "feather_bottom": ov_bot if actual_overlap_feather else (eff_ov_h if yi + 1 < len(ys) else 0),
                     "tile_index": idx,
                 }
             )

@@ -17,6 +17,7 @@ CONTRACT:
 """
 from __future__ import annotations
 
+import ast
 import glob
 import os
 from pathlib import Path
@@ -66,14 +67,82 @@ def _count_skips(text: str) -> int:
     return literal + pytest_skips + unittest_skips
 
 
+def _is_main_guard_if(node: ast.AST) -> bool:
+    """Return True iff `node` is a top-level `if __name__ == '__main__':` (or reversed) statement."""
+    if not isinstance(node, ast.If):
+        return False
+    test = node.test
+    if not isinstance(test, ast.Compare) or len(test.ops) != 1 or len(test.comparators) != 1:
+        return False
+    if not isinstance(test.ops[0], ast.Eq):
+        return False
+    lhs, rhs = test.left, test.comparators[0]
+    is_name_main = (
+        isinstance(lhs, ast.Name)
+        and lhs.id == "__name__"
+        and isinstance(rhs, ast.Constant)
+        and rhs.value == "__main__"
+    )
+    is_main_name = (
+        isinstance(rhs, ast.Name)
+        and rhs.id == "__name__"
+        and isinstance(lhs, ast.Constant)
+        and lhs.value == "__main__"
+    )
+    return is_name_main or is_main_name
+
+
+def _is_top_level_sys_exit(node: ast.AST) -> bool:
+    """Return True if `node` is a top-level `sys.exit(...)` or `raise SystemExit(...)` expression/statement."""
+    if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
+        fn = node.exc.func
+        if isinstance(fn, ast.Name) and fn.id == "SystemExit":
+            return True
+    if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+        fn = node.value.func
+        if isinstance(fn, ast.Attribute) and fn.attr == "exit" and isinstance(fn.value, ast.Name) and fn.value.id == "sys":
+            return True
+    return False
+
+
+def _has_unrun_pytest_targets(path: str) -> bool:
+    """Return True if a test file defines pytest test_* functions / Test* classes with no real top-level __main__ guard."""
+    try:
+        src = Path(path).read_text(encoding="utf-8", errors="replace")
+        tree = ast.parse(src, filename=path)
+    except Exception:  # noqa: BLE001
+        return False
+    has_targets = False
+    for node in tree.body:
+        if _is_main_guard_if(node) or _is_top_level_sys_exit(node):
+            return False
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+            has_targets = True
+        elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+            has_targets = True
+    return has_targets
+
+
 def _run_one(path: str) -> tuple[int, str, int]:
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    if _has_unrun_pytest_targets(path):
+        r = subprocess.run(
+            [_PY, "-m", "pytest", "-p", "no:cacheprovider", "-q", path],
+            cwd=os.path.dirname(path),
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
+        text = (r.stdout or "") + (r.stderr or "")
+        return r.returncode, text, _count_skips(text)
     r = subprocess.run(
         [_PY, path],
         cwd=os.path.dirname(path),
         capture_output=True,
         encoding="utf-8",
         errors="replace",
-        env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+        env=env,
     )
     text = (r.stdout or "") + (r.stderr or "")
     return r.returncode, text, _count_skips(text)
@@ -329,6 +398,30 @@ def _selftest() -> int:
         print(
             f"[{'OK ' if ok else 'FAIL'}] selftest SKIP_NO_COMFY: headless rc={rc_headless} (0), "
             f"with COMFY_ROOT rc={rc_with_comfy} (!=0), sibling ComfyUI rc={rc_sibling} (!=0, fail-closed)"
+        )
+        bad += 0 if ok else 1
+
+    # (J) PYTEST-ONLY FALLBACK: a pytest-style file without real __main__ guard (even with '# no __main__ guard'
+    #     comment, stderr FutureWarning, AND stdout import-time print!) MUST NOT silently pass with 0 tests run!
+    with tempfile.TemporaryDirectory() as d:
+        _mk(
+            d,
+            "test_no_main_red.py",
+            "# no __main__ guard\nimport sys\nprint('loading fixture')\nsys.stderr.write('FutureWarning: noisy import\\n')\n"
+            "def test_must_fail():\n    assert False\n",
+        )
+        rc_py_red = _invoke(d)
+        _mk(
+            d,
+            "test_no_main_red.py",
+            "# no __main__ guard\nimport sys\nprint('loading fixture')\nsys.stderr.write('FutureWarning: noisy import\\n')\n"
+            "def test_must_pass():\n    assert True\n",
+        )
+        rc_py_green = _invoke(d)
+        ok = rc_py_red != 0 and rc_py_green == 0
+        print(
+            f"[{'OK ' if ok else 'FAIL'}] selftest PYTEST_NO_MAIN: red rc={rc_py_red} (!=0), "
+            f"green rc={rc_py_green} (0)"
         )
         bad += 0 if ok else 1
 

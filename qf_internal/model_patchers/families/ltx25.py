@@ -509,6 +509,7 @@ class QFLTXAVModel(qfmp.QFAVSessionModel, QFLTXModel):
     """LTX-2.5 joint audio+video wrapper driving qf_xfm_session_begin + qf_xfm_step_av."""
 
     _TAG = "LTX-AV"
+    _QF_LTX_AV_MODEL = True
     _SUPPORTS_AUDIO_COND_SELECT = True
     _REF_AUDIO_COND_CACHE = {}
 

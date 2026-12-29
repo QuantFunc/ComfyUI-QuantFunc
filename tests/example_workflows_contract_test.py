@@ -69,6 +69,9 @@ EXPECTED_WORKFLOWS = {
     "QuantFunc-Ideogram46-edit.json",
     "QuantFunc-ZImage-Turbo-t2i.json",
     "QuantFunc-ZImage-Omni-edit.json",
+    # v0.0.31 SCAIL-2 (2 workflows)
+    "QuantFunc-SCAIL2-Animation.json",
+    "QuantFunc-SCAIL2-CharacterReplacement.json",
     # Standalone FaceRefine post-processing workflows (2 workflows)
     "QuantFunc-FaceRefine-Video.json",
     "QuantFunc-FaceRefine-Image.json",
@@ -81,6 +84,9 @@ VSR_WORKFLOWS = {
     "QuantFunc-Upscale-SeedVR2-4K.json",
     "QuantFunc-Upscale-RelayVSR-4K.json",
     "QuantFunc-Upscale-FlashVSR-4K.json",
+    "QuantFunc-Kandinsky-ImageSR-2.0.json",
+    "QuantFunc-Kandinsky-ImageSR-2.0-Flash.json",
+    "QuantFunc-Kandinsky-6.0-VSR-2.0.json",
 }
 
 ALL_SHIPPED_WORKFLOWS = EXPECTED_WORKFLOWS | VSR_WORKFLOWS
@@ -154,7 +160,7 @@ FACE_REFINE_WORKFLOW_SPECS = {
         "kind": "video",
         "src_type": "GetVideoComponents",
         "sink_type": "CreateVideo",
-        "save_type": "SaveVideo",
+        "save_type": "QuantFuncSaveVideo",
         "save_prefix": "video/QuantFunc_FaceRefine_Video",
         "model_src_type": "QuantFuncH3Loader",
         "vae_src_type": "QuantFuncFastVAE",
@@ -665,7 +671,7 @@ def _expected_sampler_name(name):
         return H3_FLEX_6STEP_SPECS[name]["sampler"]
     if name in H3_LIGHTX2V_4STEP_SPECS:
         return H3_LIGHTX2V_4STEP_SPECS[name]["sampler"]
-    if name.startswith("QuantFunc-MiniMaxH3-Image-"):
+    if name.startswith("QuantFunc-MiniMaxH3-Image-") or name.startswith("QuantFunc-LTX25-"):
         return "euler"
     return "res_multistep"
 
@@ -695,6 +701,7 @@ _PATH_WIDGET_NODES = {
     "LoadVideo": 0,
     "SaveImage": 0,
     "SaveVideo": 0,
+    "QuantFuncSaveVideo": 0,
 }
 _PATH_NAMED_KEYS = {
     "transformer", "model_config", "vae_name", "clip_name",
@@ -1019,9 +1026,28 @@ def _expected_attention_backend(name):
     return "int8"
 
 
+_H3_DOUBLE_SAMPLING_WFS = frozenset({
+    "QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json",
+    "QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json",
+    "QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json",
+    "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json",
+})
+_LTX25_STAGE2_SIGMAS = "0.909375, 0.725, 0.421875, 0.0"
+_QI21_TRANSPARENT_PROMPT = (
+    "This is an RGBA image with transparency. A cute cartoon fox mascot sticker, "
+    "full body, clean vector style. The image has an alpha channel and the background is transparent."
+)
+_IDEOGRAM46_T2I_PROMPT = (
+    "Vintage screenprint poster for an autumn jazz festival reading AUTUMN JAZZ 2026 in bold retro serif typography, "
+    "warm ochre and deep teal ink, full-bleed edge-to-edge poster filling the entire frame, no border, no checkerboard background"
+)
+
+
 def _expected_loader_refine(name, _nid=None):
     if name.startswith("QuantFunc-MOSS-Image-"):
         return (0, "first")
+    if name in _H3_DOUBLE_SAMPLING_WFS:
+        return (2, "auto")
     return (0, "auto")
 
 
@@ -1217,6 +1243,40 @@ def _validate_qi21(name, doc, loaders):
             )
     if name in COND_SELECT_WORKFLOW_SPECS:
         _validate_visual_ref_slots(name, doc, COND_SELECT_WORKFLOW_SPECS[name]["cond_slots"])
+    if name == "QuantFunc-QwenImage21-t2i-transparent.json":
+        pnode = next((n for n in doc["nodes"] if n.get("id") == 5 and n.get("type") == "TextEncodeQwenImage21"), None)
+        if pnode is None or (pnode.get("widgets_values") or [None])[0] != _QI21_TRANSPARENT_PROMPT:
+            raise ValueError(
+                f"{name}: TextEncodeQwenImage21 id=5 prompt mismatch (got {pnode and pnode.get('widgets_values')!r})"
+            )
+
+
+def _validate_scail2(name, doc, loaders):
+    scail_loaders = [(n, vals) for n, vals in loaders if n.get("type") == "QuantFuncScail2Loader"]
+    if not scail_loaders:
+        raise ValueError(f"{name}: missing QuantFuncScail2Loader")
+    for _n, vals in scail_loaders:
+        if vals.get("sparse_attn") != "balanced":
+            raise ValueError(f"{name}: SCAIL-2 loader sparse_attn={vals.get('sparse_attn')!r} != 'balanced'")
+    note = next(n for n in doc["nodes"] if n.get("id") == 1 and n.get("type") == "MarkdownNote")
+    note_text = note["widgets_values"][0]
+    for tok in ("saved as `balanced`", "本工作流预置 **`balanced`**"):
+        if tok not in note_text:
+            raise ValueError(f"{name}: SCAIL-2 MarkdownNote id=1 missing preset token {tok!r}")
+    for stale in ("saved as `fast`", "本工作流预置 **`fast`**"):
+        if stale in note_text:
+            raise ValueError(f"{name}: SCAIL-2 MarkdownNote id=1 contains stale default {stale!r}")
+
+
+def _validate_ideogram46(name, doc, loaders):
+    if name == "QuantFunc-Ideogram46-t2i.json":
+        pnode = next((n for n in doc["nodes"] if n.get("id") == 5 and n.get("type") == "CLIPTextEncode"), None)
+        wv_txt = (pnode.get("widgets_values") or [None])[0] if pnode is not None else None
+        wvn_txt = (pnode.get("widgets_values_named") or {}).get("text") if pnode is not None else None
+        if pnode is None or wv_txt != _IDEOGRAM46_T2I_PROMPT or wvn_txt != _IDEOGRAM46_T2I_PROMPT:
+            raise ValueError(
+                f"{name}: Ideogram46-t2i prompt mismatch wv={wv_txt!r} wvn={wvn_txt!r}"
+            )
 
 
 def _validate_video_resolution_wiring(name, doc):
@@ -1530,10 +1590,10 @@ def _validate_ltx25(name, doc, loaders):
         raise ValueError(f"{name}: missing QuantFuncLTXLoader")
     expected_dials = {
         "attention_backend": "int8",
-        "sparse_attn": "fast",
+        "sparse_attn": "off",
         "quality_enhance": True,
         "step_cache": 0.0,
-        "block_cache": 0.03,
+        "block_cache": 0.0,
         "pinned_memory": False,
     }
     for n, vals in ltx_loaders:
@@ -1553,20 +1613,48 @@ def _validate_ltx25(name, doc, loaders):
             elif actual != expected:
                 raise ValueError(f"{name}: LTX-2.5 loader {field}={actual!r} != {expected!r}")
         opt = qf_sol.from_loader(sparse_attn=vals.get("sparse_attn"))
-        payload = opt.native()
-        if (opt.min_tokens != 0 or payload.get("min_tokens") != 0
-                or payload.get("first_steps_dense") != 1 or payload.get("last_steps_dense") != 0
-                or payload.get("window") is not None):
-            raise ValueError(f"{name}: LTX-2.5 loader must emit min_tokens=0, first_steps_dense=1, last_steps_dense=0, window=None (got {payload!r})")
+        if opt.enabled or opt.native() is not None:
+            raise ValueError(f"{name}: LTX-2.5 loader sparse_attn='off' must disable sparse payload (got {opt.native()!r})")
+    # Stage 2 ManualSigmas id=21 and distinct Stage 2 RandomNoise id=31 (seed=43)
+    s2_sig = next((n for n in doc["nodes"] if n.get("id") == 21 and n.get("type") == "ManualSigmas"), None)
+    if s2_sig is None or (s2_sig.get("widgets_values") or [None])[0] != _LTX25_STAGE2_SIGMAS:
+        raise ValueError(f"{name}: LTX-2.5 Stage 2 ManualSigmas id=21 mismatch: {s2_sig and s2_sig.get('widgets_values')!r}")
+    if (s2_sig.get("widgets_values_named") or {}).get("sigmas") != _LTX25_STAGE2_SIGMAS:
+        raise ValueError(f"{name}: LTX-2.5 Stage 2 ManualSigmas id=21 widgets_values_named drift")
+    n12 = next((n for n in doc["nodes"] if n.get("id") == 12 and n.get("type") == "RandomNoise"), None)
+    n31 = next((n for n in doc["nodes"] if n.get("id") == 31 and n.get("type") == "RandomNoise"), None)
+    if n12 is None or n31 is None:
+        raise ValueError(f"{name}: LTX-2.5 must have distinct Stage 1 (id=12) and Stage 2 (id=31) RandomNoise nodes")
+    for rn, exp_seed in ((n12, 42), (n31, 43)):
+        wv = rn.get("widgets_values") or []
+        wvn = rn.get("widgets_values_named") or {}
+        if wv != [exp_seed, "randomize"] or wvn != {"noise_seed": exp_seed, "control_after_generate": "randomize"}:
+            raise ValueError(f"{name}: LTX-2.5 RandomNoise id={rn['id']} mismatch wv={wv!r} wvn={wvn!r}")
+    links_by_id = {lk[0]: lk for lk in doc.get("links", []) if isinstance(lk, list) and len(lk) >= 6}
+    if links_by_id.get(11) != [11, 12, 0, 16, 0, "NOISE"]:
+        raise ValueError(f"{name}: LTX-2.5 Stage 1 noise link 11 mismatch: {links_by_id.get(11)!r}")
+    if links_by_id.get(22) != [22, 31, 0, 22, 0, "NOISE"]:
+        raise ValueError(f"{name}: LTX-2.5 Stage 2 noise link 22 must wire id=31 -> id=22: {links_by_id.get(22)!r}")
     note = next(n for n in doc["nodes"] if n.get("id") == 1 and n.get("type") == "MarkdownNote")
     note_text = note["widgets_values"][0]
-    for tok in ("saved as `int8`", "saved as `fast`", "本工作流预置 **`int8`**", "本工作流预置 **`fast`**"):
+    for tok in ("saved as `int8`", "saved as `off`", "本工作流预置 **`int8`**", "本工作流预置 **`off`**", "block_cache = 0.0", "`euler` + `ManualSigmas`"):
         if tok not in note_text:
             raise ValueError(f"{name}: LTX-2.5 MarkdownNote id=1 missing preset token {tok!r}")
     for tok in ("enabled (`ON`) by default", "本工作流默认已**开启**（`ON`）"):
         if tok not in note_text:
             raise ValueError(f"{name}: LTX-2.5 MarkdownNote id=1 missing quality_enhance default ON token {tok!r}")
-    for stale in ("default `auto`", "default `balanced`", "默认 `auto`", "默认 **`balanced`**"):
+    for stale in (
+        "default `auto`",
+        "default `balanced`",
+        "默认 `auto`",
+        "默认 **`balanced`**",
+        "saved as `fast`",
+        "本工作流预置 **`fast`**",
+        "0.03",
+        "preserving Stage 1 audio",
+        "无损保留一阶段音频",
+        "res_multistep",
+    ):
         if stale in note_text:
             raise ValueError(f"{name}: LTX-2.5 MarkdownNote id=1 contains stale default {stale!r}")
     for tok in ("`pinned_memory` is OFF by default.", "`pinned_memory` 默认关闭。"):
@@ -2032,11 +2120,12 @@ def _validate_minimax_h3_lightx2v_4step(name, doc, h3_loaders, note_text):
         raise ValueError(
             f"{name}: QuantFuncH3Loader.transformer={lvals.get('transformer')!r} != {sspec['transformer']!r}"
         )
+    exp_ref_steps = 2 if name in _H3_DOUBLE_SAMPLING_WFS else 0
     for _hn, _hv in h3_loaders:
         if (
             "refine_algo" in _hv
             or "refine_step_pct" in _hv
-            or _hv.get("refine_steps") != 0
+            or _hv.get("refine_steps") != exp_ref_steps
             or isinstance(_hv.get("refine_steps"), bool)
             or _hv.get("refine_step_anchor") != "auto"
         ):
@@ -2173,16 +2262,16 @@ def _validate_minimax_h3_lightx2v_4step(name, doc, h3_loaders, note_text):
                 f"{name}: {H3_PROGRESSIVE_SAMPLER_TYPE}.output must wire to VAEDecode and VAEDecodeAudio, got {sorted(ps_out_dsts)!r}"
             )
 
-    saves = [n for n in doc["nodes"] if n.get("type") == "SaveVideo" and n.get("mode", 0) == 0]
+    saves = [n for n in doc["nodes"] if n.get("type") == "QuantFuncSaveVideo" and n.get("mode", 0) == 0]
     if len(saves) != 1:
-        raise ValueError(f"{name}: expected unique active SaveVideo node")
+        raise ValueError(f"{name}: expected unique active QuantFuncSaveVideo node")
     sv = saves[0]
     svwv = sv.get("widgets_values")
     svwvn = sv.get("widgets_values_named")
     if not isinstance(svwv, list) or not svwv or svwv[0] != sspec["save_prefix"]:
-        raise ValueError(f"{name}: SaveVideo filename_prefix={svwv!r} != {sspec['save_prefix']!r}")
+        raise ValueError(f"{name}: QuantFuncSaveVideo filename_prefix={svwv!r} != {sspec['save_prefix']!r}")
     if isinstance(svwvn, dict) and svwvn.get("filename_prefix") != sspec["save_prefix"]:
-        raise ValueError(f"{name}: SaveVideo widgets_values_named['filename_prefix']={svwvn!r} != {sspec['save_prefix']!r}")
+        raise ValueError(f"{name}: QuantFuncSaveVideo widgets_values_named['filename_prefix']={svwvn!r} != {sspec['save_prefix']!r}")
 
     required_4step_note = [
         sspec["transformer"],
@@ -2301,11 +2390,12 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
         raise ValueError(
             f"{name}: QuantFuncH3Loader.transformer={lvals.get('transformer')!r} != {spec['transformer']!r}"
         )
+    exp_ref_steps = 2 if name in _H3_DOUBLE_SAMPLING_WFS else 0
     for _hn, _hv in h3_loaders:
         if (
             "refine_algo" in _hv
             or "refine_step_pct" in _hv
-            or _hv.get("refine_steps") != 0
+            or _hv.get("refine_steps") != exp_ref_steps
             or isinstance(_hv.get("refine_steps"), bool)
             or _hv.get("refine_step_anchor") != "auto"
         ):
@@ -2545,16 +2635,16 @@ def _validate_minimax_h3_flex_6step(name, doc, h3_loaders, note_text):
                 f"{name}: {H3_PROGRESSIVE_SAMPLER_TYPE}.output must wire to VAEDecode and VAEDecodeAudio, got {sorted(ps_out_dsts)!r}"
             )
 
-    saves = [n for n in doc["nodes"] if n.get("type") == "SaveVideo" and n.get("mode", 0) == 0]
+    saves = [n for n in doc["nodes"] if n.get("type") == "QuantFuncSaveVideo" and n.get("mode", 0) == 0]
     if len(saves) != 1:
-        raise ValueError(f"{name}: expected unique active SaveVideo node")
+        raise ValueError(f"{name}: expected unique active QuantFuncSaveVideo node")
     sv = saves[0]
     svwv = sv.get("widgets_values")
     svwvn = sv.get("widgets_values_named")
     if not isinstance(svwv, list) or not svwv or svwv[0] != spec["save_prefix"]:
-        raise ValueError(f"{name}: SaveVideo filename_prefix={svwv!r} != {spec['save_prefix']!r}")
+        raise ValueError(f"{name}: QuantFuncSaveVideo filename_prefix={svwv!r} != {spec['save_prefix']!r}")
     if not isinstance(svwvn, dict) or svwvn.get("filename_prefix") != spec["save_prefix"]:
-        raise ValueError(f"{name}: SaveVideo widgets_values_named['filename_prefix']={svwvn!r} != {spec['save_prefix']!r}")
+        raise ValueError(f"{name}: QuantFuncSaveVideo widgets_values_named['filename_prefix']={svwvn!r} != {spec['save_prefix']!r}")
 
     required_note = [
         spec["transformer"],
@@ -2702,6 +2792,7 @@ def _validate_all_samplers_res_multistep(name, doc):
                 )
         elif ntype == "MarkdownNote" and not (
             name.startswith("QuantFunc-MiniMaxH3-Image-")
+            or name.startswith("QuantFunc-LTX25-")
             or name in H3_FLEX_6STEP_SPECS
             or name in FACE_REFINE_WORKFLOW_SPECS
         ):
@@ -2913,7 +3004,7 @@ def _validate_doc_upscaler_guidance(doc_name, text):
 
 
 def _validate_docs_bilingual_and_guidance(doc_name, text):
-    """Validate README.md / docs/USER_GUIDE.md bilingual guidance, all-13-loader cache tips, and clean wording."""
+    """Validate README.md / docs/USER_GUIDE.md bilingual guidance, all-14-loader cache tips, and clean wording."""
     for tok in _DOCS_REQUIRED_TOKENS:
         if tok not in text:
             raise ValueError(f"{doc_name}: missing required guidance token {tok!r}")
@@ -2924,12 +3015,12 @@ def _validate_docs_bilingual_and_guidance(doc_name, text):
     all_loaders_cache = any(
         ("block_cache" in p and "step_cache" in p and "0.0" in p
          and "LTX-2.5" in p and "MiniMax-H3" in p
-         and "all 13 loaders" in p.lower() and "全部 13 款加载器" in p)
+         and "all 14 loaders" in p.lower() and "全部 14 款加载器" in p)
         for p in qe_paras
     )
     if not all_loaders_cache:
         raise ValueError(
-            f"{doc_name}: block_cache/step_cache guidance must cover all 13 loaders (EN+ZH) with 0.0 default"
+            f"{doc_name}: block_cache/step_cache guidance must cover all 14 loaders (EN+ZH) with 0.0 default"
         )
     all_h3_wfs = sorted(set(H3_LIGHTX2V_4STEP_SPECS) | set(H3_FLEX_6STEP_SPECS))
     for h3_wf in all_h3_wfs:
@@ -3067,8 +3158,8 @@ def _validate_docs_bilingual_and_guidance(doc_name, text):
                 )
     if doc_name == "docs/USER_GUIDE.md":
         ltx_row = next((ln for ln in text.splitlines() if "`QuantFunc-LTX25-t2v.json`" in ln), "")
-        if "`attention_backend` int8, `sparse_attn` fast" not in ltx_row:
-            raise ValueError(f"{doc_name}: QuantFunc-LTX25-t2v.json row must document int8 + fast preset")
+        if "`attention_backend` int8, `sparse_attn` off" not in ltx_row:
+            raise ValueError(f"{doc_name}: QuantFunc-LTX25-t2v.json row must document int8 + off preset")
         if "model_family" in text:
             raise ValueError(f"{doc_name}: must not document removed model_family dropdown")
         for video_tip in ("LTX-2.5 and MiniMax-H3", "LTX-2.5 与 MiniMax-H3"):
@@ -3545,12 +3636,12 @@ def _validate_embedded_muted_face_refine(name, doc, loaders, fd_nodes, rr_nodes)
             f"{name}: expected 1 active (mode=0) + 1 muted (mode=2) CreateVideo, "
             f"got active={len(active_cvs)}, muted={len(muted_cvs)}, other={len(other_cvs)}"
         )
-    active_svs = [n for n in doc["nodes"] if n.get("type") == "SaveVideo" and n.get("mode", 0) == 0]
-    muted_svs = [n for n in doc["nodes"] if n.get("type") == "SaveVideo" and n.get("mode", 0) == 2]
-    other_svs = [n for n in doc["nodes"] if n.get("type") == "SaveVideo" and n.get("mode", 0) not in (0, 2)]
+    active_svs = [n for n in doc["nodes"] if n.get("type") == "QuantFuncSaveVideo" and n.get("mode", 0) == 0]
+    muted_svs = [n for n in doc["nodes"] if n.get("type") == "QuantFuncSaveVideo" and n.get("mode", 0) == 2]
+    other_svs = [n for n in doc["nodes"] if n.get("type") == "QuantFuncSaveVideo" and n.get("mode", 0) not in (0, 2)]
     if len(active_svs) != 1 or len(muted_svs) != 1 or other_svs:
         raise ValueError(
-            f"{name}: expected 1 active (mode=0) + 1 muted (mode=2) SaveVideo, "
+            f"{name}: expected 1 active (mode=0) + 1 muted (mode=2) QuantFuncSaveVideo, "
             f"got active={len(active_svs)}, muted={len(muted_svs)}, other={len(other_svs)}"
         )
     cv_main, cv_ref = active_cvs[0], muted_cvs[0]
@@ -3885,17 +3976,43 @@ def _validate_face_detect_region_refine(name, doc, loaders=None):
                 raise ValueError(
                     f"{name}: CreateVideo.{cv_slot} must wire from {exp_node['type']}:{exp_out_slot} ({exp_ltype}), got {wired!r}"
                 )
-        # CreateVideo -> SaveVideo
-        saves = [n for n in doc["nodes"] if n.get("type") == "SaveVideo" and n.get("mode", 0) == 0]
+        # CreateVideo -> QuantFuncSaveVideo (full 8-slot schema + dual widgets_values/widgets_values_named lock)
+        saves = [n for n in doc["nodes"] if n.get("type") == "QuantFuncSaveVideo" and n.get("mode", 0) == 0]
         if len(saves) != 1:
-            raise ValueError(f"{name}: expected unique active SaveVideo node")
+            raise ValueError(f"{name}: expected unique active QuantFuncSaveVideo node")
         sv = saves[0]
+        if (sv.get("properties") or {}).get("Node name for S&R") != "QuantFuncSaveVideo":
+            raise ValueError(f"{name}: QuantFuncSaveVideo missing properties['Node name for S&R']=='QuantFuncSaveVideo'")
+        exp_slots = [
+            ("video", "VIDEO"),
+            ("images", "IMAGE"),
+            ("audio", "AUDIO"),
+            ("filename_prefix", "STRING"),
+            ("encoder", "COMBO"),
+            ("crf", "INT"),
+            ("preset", "COMBO"),
+            ("fps", "FLOAT"),
+        ]
+        got_slots = [(i.get("name"), i.get("type")) for i in (sv.get("inputs") or [])]
+        if got_slots != exp_slots:
+            raise ValueError(f"{name}: QuantFuncSaveVideo 8-slot inputs mismatch: got {got_slots!r} != {exp_slots!r}")
         sv_vid = _in_src(sv, "video", "VIDEO")
         if sv_vid is None or sv_vid[0]["id"] != sink["id"]:
-            raise ValueError(f"{name}: SaveVideo.video must wire from CreateVideo id={sink['id']}")
+            raise ValueError(f"{name}: QuantFuncSaveVideo.video must wire from CreateVideo id={sink['id']}")
         sv_wv = sv.get("widgets_values")
-        if not isinstance(sv_wv, list) or not sv_wv or sv_wv[0] != spec["save_prefix"]:
-            raise ValueError(f"{name}: SaveVideo filename_prefix={sv_wv!r} != {spec['save_prefix']!r}")
+        exp_wv = [spec["save_prefix"], "auto", 18, "fast", 24.0]
+        if sv_wv != exp_wv:
+            raise ValueError(f"{name}: QuantFuncSaveVideo widgets_values={sv_wv!r} != {exp_wv!r}")
+        sv_wvn = sv.get("widgets_values_named")
+        exp_wvn = {
+            "filename_prefix": spec["save_prefix"],
+            "encoder": "auto",
+            "crf": 18,
+            "preset": "fast",
+            "fps": 24.0,
+        }
+        if sv_wvn != exp_wvn:
+            raise ValueError(f"{name}: QuantFuncSaveVideo widgets_values_named={sv_wvn!r} != {exp_wvn!r}")
     else:
         # Image: SaveImage prefix check
         si_wv = sink.get("widgets_values")
@@ -4023,6 +4140,10 @@ def validate_workflow(name, raw_text, loader_schemas):
         _validate_ltx25(name, doc, loaders)
     elif name.startswith("QuantFunc-Wan22-"):
         _validate_wan22(name, doc, loaders)
+    elif name.startswith("QuantFunc-SCAIL2-"):
+        _validate_scail2(name, doc, loaders)
+    elif name.startswith("QuantFunc-Ideogram46-"):
+        _validate_ideogram46(name, doc, loaders)
     elif name.startswith("QuantFunc-Krea2-"):
         _validate_krea2(name, doc, loaders)
     elif name.startswith("QuantFunc-MiniMaxH3-Image-"):
@@ -4060,6 +4181,7 @@ _VSR_WORKFLOW_CONTRACTS = {
             "target_resolution", "batch_size", "seed", "control_after_generate",
             "noise_scale", "color_correction", "fidelity_blend", "tile_size", "tile_overlap",
         ],
+        "expected_defaults": {"tile_size": 960},
         "note_tokens": ("Usage (English)", "用法说明（中文）", "QuantFunc SeedVR2 Loader", "SeedVR2"),
     },
     "QuantFunc-Upscale-RelayVSR-4K.json": {
@@ -4070,7 +4192,16 @@ _VSR_WORKFLOW_CONTRACTS = {
             "detail", "seed", "control_after_generate",
             "noise_scale", "color_correction", "fidelity_blend", "tile_size", "tile_overlap",
         ],
-        "note_tokens": ("Usage (English)", "用法说明（中文）", "QuantFunc RelayVSR Loader", "RelayVSR"),
+        "expected_defaults": {"detail": 1.4, "color_correction": "wavelet"},
+        "note_tokens": (
+            "Usage (English)", "用法说明（中文）", "QuantFunc RelayVSR Loader", "RelayVSR",
+            "Saved with `detail = 1.4`", "Saved with `color_correction = wavelet`",
+            "预置 `detail = 1.4`", "预置 `color_correction = wavelet`",
+        ),
+        "stale_note_tokens": (
+            "default `1.0`", "默认 `1.0`",
+            "Keep `color_correction` at `none`", "默认使用 `color_correction=none`",
+        ),
     },
     "QuantFunc-Upscale-FlashVSR-4K.json": {
         "loader_type": "QuantFuncFlashVSRLoader",
@@ -4079,12 +4210,21 @@ _VSR_WORKFLOW_CONTRACTS = {
             "lq_proj_mode", "mode", "upscale_factor", "attention_backend", "offload_mode", "vram_budget_mb",
             "gpu_devices",
         ],
+        "loader_defaults": {"lq_proj_mode": "buffer"},
         "upscale_type": "QuantFuncFlashVSRUpscale",
         "upscale_keys": [
             "topk_ratio", "kv_ratio", "local_range", "seed", "control_after_generate",
             "noise_scale", "color_correction", "fidelity_blend", "tile_size", "tile_overlap",
         ],
-        "note_tokens": ("Usage (English)", "用法说明（中文）", "QuantFunc FlashVSR Loader", "FlashVSR"),
+        "note_tokens": (
+            "Usage (English)", "用法说明（中文）", "QuantFunc FlashVSR Loader", "FlashVSR",
+            "`buffer` for FlashVSR v1.0", "`causal` for FlashVSR v1.1",
+            "`buffer` 对应 FlashVSR v1.0", "`causal` 对应 FlashVSR v1.1",
+        ),
+        "stale_note_tokens": (
+            "`causal` for FlashVSR v1,", "`buffer` for FlashVSR+ v1.1",
+            "`causal` 对应 FlashVSR，", "`buffer` 对应 FlashVSR+",
+        ),
     },
     "QuantFunc-OpenH3-Regenerate-2K-IC.json": {
         "h3_variant": "regenerate_2k_ic",
@@ -4098,7 +4238,100 @@ _VSR_WORKFLOW_CONTRACTS = {
         "tile_mode": "tiled",
         "note_tokens": ("Usage (English)", "用法说明（中文）", "QuantFunc H3 Loader", "QuantFunc Universal Fast VAE", "3840x2160"),
     },
+    "QuantFunc-Kandinsky-ImageSR-2.0.json": {
+        "loader_type": "QuantFuncKandinskyImageSRLoader",
+        "loader_keys": [
+            "dit_name", "vae_name", "variant", "attention_backend",
+            "offload_mode", "vram_budget_mb", "gpu_devices",
+        ],
+        "upscale_type": "QuantFuncKandinskyImageSRUpscale",
+        "upscale_keys": [
+            "scale", "creativity", "tile_size", "tile_overlap", "color_correction",
+        ],
+        "expected_defaults": {"scale": "x2", "creativity": 2},
+        "note_tokens": (
+            "Usage (English)", "用法说明（中文）", "QuantFunc Kandinsky ImageSR 2.0 Loader", "Base 4B",
+            "`x2` default", "`2` = natural default", "`x2` 默认", "`2` 自然默认",
+        ),
+        "stale_note_tokens": ("`4` = balanced default", "`4` 推荐均衡"),
+    },
+    "QuantFunc-Kandinsky-ImageSR-2.0-Flash.json": {
+        "loader_type": "QuantFuncKandinskyImageSRLoader",
+        "loader_keys": [
+            "dit_name", "vae_name", "variant", "attention_backend",
+            "offload_mode", "vram_budget_mb", "gpu_devices",
+        ],
+        "upscale_type": "QuantFuncKandinskyImageSRUpscale",
+        "upscale_keys": [
+            "scale", "creativity", "tile_size", "tile_overlap", "color_correction",
+        ],
+        "expected_defaults": {"scale": "x2", "creativity": 2},
+        "note_tokens": (
+            "Usage (English)", "用法说明（中文）", "QuantFunc Kandinsky ImageSR 2.0 Loader", "Flash 2B",
+            "`x2` default", "default `2`", "`x2` 默认", "默认 `2`",
+        ),
+        "stale_note_tokens": ("default `4`", "默认 `4`"),
+    },
+    "QuantFunc-Kandinsky-6.0-VSR-2.0.json": {
+        "loader_type": "QuantFuncKandinskyVideoSRLoader",
+        "loader_keys": [
+            "dit_name", "vae_name", "latent_upscaler_name", "attention_backend",
+            "offload_mode", "vram_budget_mb", "gpu_devices",
+        ],
+        "upscale_type": "QuantFuncKandinskyVideoSRUpscale",
+        "upscale_keys": [
+            "scale", "seed", "control_after_generate", "steps", "frame_rate",
+            "target_resolution", "overlap", "window_frames", "window_overlap", "stitch_mode",
+        ],
+        "kandinsky_vsr_front4": ("2x", 42, "randomize", 2),
+        "note_tokens": ("Usage (English)", "用法说明（中文）", "QuantFunc Kandinsky 6.0 Video SR Loader", "Kandinsky 6.0 Video SR 2.0"),
+    },
 }
+
+
+_VSR_NODE_ENUM_CACHE = None
+
+
+def _load_vsr_node_enum_choices():
+    """Return {(node_type, widget_name): list_of_allowed_values} for static VSR/PSSR/Kandinsky enum dropdowns."""
+    global _VSR_NODE_ENUM_CACHE
+    if _VSR_NODE_ENUM_CACHE is not None:
+        return _VSR_NODE_ENUM_CACHE
+    import importlib  # noqa: PLC0415
+    import _source_map as _sm  # noqa: PLC0415
+
+    out = {}
+    vsr_modules = (
+        ("qf_internal.vsr.pssr", ("QuantFuncPSSRLoader", "QuantFuncPSSRUpscale")),
+        ("qf_internal.vsr.seedvr2", ("QuantFuncSeedVR2Loader", "QuantFuncSeedVR2Upscale")),
+        ("qf_internal.vsr.relayvsr", ("QuantFuncRelayVSRLoader", "QuantFuncRelayVSRUpscale")),
+        ("qf_internal.vsr.flashvsr", ("QuantFuncFlashVSRLoader", "QuantFuncFlashVSRUpscale")),
+        (
+            "qf_internal.vsr.kandinsky_sr",
+            (
+                "QuantFuncKandinskyImageSRLoader",
+                "QuantFuncKandinskyImageSRUpscale",
+                "QuantFuncKandinskyVideoSRLoader",
+                "QuantFuncKandinskyVideoSRUpscale",
+            ),
+        ),
+    )
+    with _sm.install_comfy_stubs():
+        for mod_name, cls_names in vsr_modules:
+            mod = importlib.import_module(mod_name)
+            for cname in cls_names:
+                cls = getattr(mod, cname, None)
+                if cls is None or not hasattr(cls, "INPUT_TYPES"):
+                    continue
+                it = cls.INPUT_TYPES() or {}
+                for section in (it.get("required") or {}, it.get("optional") or {}):
+                    for wname, wspec in section.items():
+                        if isinstance(wspec, (list, tuple)) and wspec and isinstance(wspec[0], (list, tuple)):
+                            cands = list(wspec[0])
+                            if len(cands) >= 2:
+                                out[(cname, wname)] = cands
+    _VSR_NODE_ENUM_CACHE = out
+    return out
 
 
 def validate_vsr_workflow(name, raw_text, loader_schemas):
@@ -4122,6 +4355,9 @@ def validate_vsr_workflow(name, raw_text, loader_schemas):
     for tok in spec["note_tokens"]:
         if tok not in ntext:
             raise ValueError(f"{name}: MarkdownNote id=1 missing {tok!r}")
+    for stale in spec.get("stale_note_tokens", ()):
+        if stale in ntext:
+            raise ValueError(f"{name}: MarkdownNote id=1 contains stale default {stale!r}")
 
     if "h3_variant" in spec:
         h3_nodes = [n for n in doc["nodes"] if n.get("type") == "QuantFuncH3Loader"]
@@ -4151,14 +4387,35 @@ def validate_vsr_workflow(name, raw_text, loader_schemas):
         qf_vaes = [n for n in doc["nodes"] if n.get("type") == "QuantFuncFastVAE"]
         if len(qf_vaes) != 1:
             raise ValueError(f"{name}: expected 1 QuantFuncFastVAE, got {len(qf_vaes)}")
-        _validate_quantfunc_fast_vae_node(name, doc, qf_vaes[0], H3_FAST_VIDEO_VAE_FILE)
+        _validate_quantfunc_fast_vae_node(name, doc, qf_vaes[0], H3_VIDEO_VAE_FILE)
         ksel = next((n for n in doc["nodes"] if n.get("type") == "KSamplerSelect"), None)
-        if ksel is None or (ksel.get("widgets_values") or [None])[0] != "euler":
-            raise ValueError(f"{name}: OpenH3 workflow must wire KSamplerSelect='euler'")
+        if ksel is None or (ksel.get("widgets_values") or [None])[0] != "lcm":
+            raise ValueError(f"{name}: OpenH3 workflow must wire KSamplerSelect='lcm'")
+        flex_sched = next((n for n in doc["nodes"] if n.get("type") == "QuantFuncH3FlexScheduler" and n.get("mode", 0) == 0), None)
+        if flex_sched is None or (flex_sched.get("widgets_values") or []) != ["6", "standard"]:
+            raise ValueError(f"{name}: OpenH3 workflow must wire QuantFuncH3FlexScheduler=['6', 'standard']")
+        links_by_id = {lk[0]: lk for lk in doc.get("links", []) if isinstance(lk, list) and len(lk) >= 6}
+        guider = next((n for n in doc["nodes"] if n.get("type") == "BasicGuider" and n.get("mode", 0) == 0), None)
+        if guider is None:
+            raise ValueError(f"{name}: OpenH3 workflow missing active BasicGuider")
+        g_model_link = next((i.get("link") for i in (guider.get("inputs") or []) if i.get("name") == "model"), None)
+        g_lk = links_by_id.get(g_model_link)
+        if g_lk is None or g_lk[1] != lnode["id"]:
+            raise ValueError(f"{name}: OpenH3 BasicGuider.model must wire directly from QuantFuncH3Loader")
+        f_model_link = next((i.get("link") for i in (flex_sched.get("inputs") or []) if i.get("name") == "model"), None)
+        f_lk = links_by_id.get(f_model_link)
+        if f_lk is None or f_lk[1] != lnode["id"]:
+            raise ValueError(f"{name}: OpenH3 QuantFuncH3FlexScheduler.model must wire directly from QuantFuncH3Loader")
         regens = [n for n in doc["nodes"] if n.get("type") == "QuantFuncOpenH3Regenerate"]
         if len(regens) != 1:
             raise ValueError(f"{name}: expected 1 QuantFuncOpenH3Regenerate, got {len(regens)}")
         rnode = regens[0]
+        nlora = next((n for n in doc["nodes"] if n.get("type") == "QuantFuncNativeLoRA" and n.get("mode", 0) == 0), None)
+        if nlora is None:
+            raise ValueError(f"{name}: OpenH3 workflow missing active QuantFuncNativeLoRA")
+        lora_targets = [lk[3] for lk in doc.get("links", []) if isinstance(lk, list) and len(lk) >= 6 and lk[1] == nlora["id"]]
+        if lora_targets != [rnode["id"]]:
+            raise ValueError(f"{name}: OpenH3 QuantFuncNativeLoRA must connect exclusively to QuantFuncOpenH3Regenerate, got {lora_targets!r}")
         rwv = rnode.get("widgets_values") or []
         rwvn = rnode.get("widgets_values_named") or {}
         if len(rwv) != 21 or len(rwvn) != 21:
@@ -4171,10 +4428,18 @@ def validate_vsr_workflow(name, raw_text, loader_schemas):
             raise ValueError(f"{name}: OpenH3 target_resolution={rwvn.get('target_resolution')!r} != {spec['target_resolution']!r}")
         if rwvn.get("tile_mode") != spec["tile_mode"]:
             raise ValueError(f"{name}: OpenH3 tile_mode={rwvn.get('tile_mode')!r} != {spec['tile_mode']!r}")
+        if spec["target_resolution"] == "4k":
+            ss = rwvn.get("sharp_strength")
+            if rwvn.get("sharp_model") != "none" or isinstance(ss, bool) or ss != 0.0:
+                raise ValueError(
+                    f"{name}: OpenH3 4K must disable sharp_model/sharp_strength ('none'/0.0), "
+                    f"got {rwvn.get('sharp_model')!r}/{ss!r}"
+                )
         if list(rwvn.values()) != rwv:
             raise ValueError(f"{name}: QuantFuncOpenH3Regenerate widgets_values_named out of sync with widgets_values")
         return doc
 
+    vsr_enums = _load_vsr_node_enum_choices()
     for role_key, keys_key in (("loader_type", "loader_keys"), ("upscale_type", "upscale_keys")):
         ntype = spec[role_key]
         exp_keys = spec[keys_key]
@@ -4191,10 +4456,38 @@ def validate_vsr_workflow(name, raw_text, loader_schemas):
         for idx, k in enumerate(exp_keys):
             if wvn[k] != wv[idx]:
                 raise ValueError(f"{name}: {ntype}.{k} mismatch {wvn[k]!r} != {wv[idx]!r}")
+            allowed = vsr_enums.get((ntype, k))
+            if allowed is not None and wv[idx] not in allowed:
+                raise ValueError(f"{name}: {ntype}.{k}={wv[idx]!r} not in allowed choices {allowed!r}")
         if "pinned_memory" in wvn and wvn["pinned_memory"] is not False:
             raise ValueError(f"{name}: {ntype}.pinned_memory={wvn['pinned_memory']!r} != False")
         if "control_after_generate" in wvn and wvn["control_after_generate"] != "randomize":
             raise ValueError(f"{name}: {ntype}.control_after_generate={wvn['control_after_generate']!r} != 'randomize'")
+        defaults_key = "loader_defaults" if role_key == "loader_type" else "expected_defaults"
+        for dk, dv in spec.get(defaults_key, {}).items():
+            actual = wvn.get(dk)
+            if isinstance(actual, bool) != isinstance(dv, bool) or actual != dv:
+                raise ValueError(f"{name}: {ntype}.{dk}={actual!r} != {dv!r}")
+    if "kandinsky_vsr_front4" in spec:
+        if "euler" in ntext.lower():
+            raise ValueError(f"{name}: MarkdownNote must not mention 'euler'")
+        unode = next(n for n in doc["nodes"] if n.get("type") == "QuantFuncKandinskyVideoSRUpscale")
+        uwv = unode.get("widgets_values") or []
+        exp_f4 = spec["kandinsky_vsr_front4"]
+        if tuple(uwv[:4]) != exp_f4:
+            raise ValueError(f"{name}: QuantFuncKandinskyVideoSRUpscale front 4 widgets={tuple(uwv[:4])!r} != {exp_f4!r}")
+        cnode = next((n for n in doc["nodes"] if n.get("type") == "CreateVideo"), None)
+        if cnode is None:
+            raise ValueError(f"{name}: missing CreateVideo node")
+        links_by_id = {lk[0]: lk for lk in doc.get("links", []) if isinstance(lk, list) and len(lk) >= 6}
+        c_inputs = {inp.get("name"): inp.get("link") for inp in (cnode.get("inputs") or [])}
+        for cname, exp_slot in (("images", 0), ("fps", 1), ("audio", 2)):
+            lid = c_inputs.get(cname)
+            lk = links_by_id.get(lid)
+            if lk is None or lk[1] != unode["id"] or lk[2] != exp_slot or lk[3] != cnode["id"]:
+                raise ValueError(
+                    f"{name}: CreateVideo.{cname} must link from QuantFuncKandinskyVideoSRUpscale slot {exp_slot}, got {lk!r}"
+                )
     return doc
 
 
@@ -4220,11 +4513,11 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         return json.dumps(doc, indent=2, ensure_ascii=False)
 
     def test_exact_36_example_workflows_exist_and_schemas_loaded(self):
-        self.assertEqual(len(self.all_raw_workflows), 44)
+        self.assertEqual(len(self.all_raw_workflows), 49)
         self.assertEqual(set(self.all_raw_workflows), ALL_SHIPPED_WORKFLOWS)
-        self.assertEqual(len(self.raw_workflows), 38)
+        self.assertEqual(len(self.raw_workflows), 40)
         self.assertEqual(set(self.raw_workflows), EXPECTED_WORKFLOWS)
-        self.assertEqual(len(self.vsr_raw_workflows), 6)
+        self.assertEqual(len(self.vsr_raw_workflows), 9)
         self.assertEqual(set(self.vsr_raw_workflows), VSR_WORKFLOWS)
         self.assertEqual(
             set(self.schemas),
@@ -4239,6 +4532,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 "QuantFuncFlux3Loader",
                 "QuantFuncQwenImageLoader",
                 "QuantFuncWan22Loader",
+                "QuantFuncScail2Loader",
                 "QuantFuncIdeogram46Loader",
                 "QuantFuncZImageLoader",
                 "QuantFuncFibo2Loader",
@@ -4285,7 +4579,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                         active_fast_vaes[0]["widgets_values"][0],
                     ))
                 if wf_name.startswith("QuantFunc-MiniMaxH3-") and not wf_name.startswith("QuantFunc-MiniMaxH3-Image-"):
-                    save = next(n for n in doc["nodes"] if n.get("type") == "SaveVideo" and n.get("mode", 0) == 0)
+                    save = next(n for n in doc["nodes"] if n.get("type") == "QuantFuncSaveVideo" and n.get("mode", 0) == 0)
                     prefix = save["widgets_values"][0]
                     wvn = save.get("widgets_values_named")
                     if isinstance(wvn, dict) and "filename_prefix" in wvn:
@@ -4354,6 +4648,57 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 n["widgets_values_named"]["pinned_memory"] = True
             validate_vsr_workflow("QuantFunc-PSSR-VideoUpscale.json", self._mutate_doc("QuantFunc-PSSR-VideoUpscale.json", m_pssr_pin), self.schemas)
 
+        # Kandinsky VSR 2.0 fail-closed workflow mutations:
+        with self.assertRaisesRegex(ValueError, "front 4 widgets"):
+            def m_kvsr_steps(doc):
+                n = next(x for x in doc["nodes"] if x["type"] == "QuantFuncKandinskyVideoSRUpscale")
+                n["widgets_values"][3] = 5
+                n["widgets_values_named"]["steps"] = 5
+            validate_vsr_workflow("QuantFunc-Kandinsky-6.0-VSR-2.0.json", self._mutate_doc("QuantFunc-Kandinsky-6.0-VSR-2.0.json", m_kvsr_steps), self.schemas)
+
+        # FlashVSR-4K lq_proj_mode default ("buffer") & inverted note regression mutations:
+        with self.assertRaisesRegex(ValueError, "lq_proj_mode='causal' != 'buffer'"):
+            def m_fvsr_causal(doc):
+                n = next(x for x in doc["nodes"] if x["type"] == "QuantFuncFlashVSRLoader")
+                n["widgets_values"][4] = "causal"
+                n["widgets_values_named"]["lq_proj_mode"] = "causal"
+            validate_vsr_workflow("QuantFunc-Upscale-FlashVSR-4K.json", self._mutate_doc("QuantFunc-Upscale-FlashVSR-4K.json", m_fvsr_causal), self.schemas)
+
+        with self.assertRaisesRegex(ValueError, "stale default"):
+            def m_fvsr_note(doc):
+                n = next(x for x in doc["nodes"] if x["id"] == 1 and x["type"] == "MarkdownNote")
+                txt = n["widgets_values"][0] + "\n`causal` for FlashVSR v1, `buffer` for FlashVSR+ v1.1"
+                n["widgets_values"][0] = txt
+                n["widgets_values_named"]["text"] = txt
+            validate_vsr_workflow("QuantFunc-Upscale-FlashVSR-4K.json", self._mutate_doc("QuantFunc-Upscale-FlashVSR-4K.json", m_fvsr_note), self.schemas)
+
+        with self.assertRaisesRegex(ValueError, "control_after_generate"):
+            def m_kvsr_ctrl(doc):
+                n = next(x for x in doc["nodes"] if x["type"] == "QuantFuncKandinskyVideoSRUpscale")
+                n["widgets_values"][2] = "fixed"
+                n["widgets_values_named"]["control_after_generate"] = "fixed"
+            validate_vsr_workflow("QuantFunc-Kandinsky-6.0-VSR-2.0.json", self._mutate_doc("QuantFunc-Kandinsky-6.0-VSR-2.0.json", m_kvsr_ctrl), self.schemas)
+
+        with self.assertRaisesRegex(ValueError, "euler"):
+            def m_kvsr_euler(doc):
+                n = next(x for x in doc["nodes"] if x["type"] == "MarkdownNote")
+                n["widgets_values"][0] += "\nUses euler sampling."
+                n["widgets_values_named"]["text"] = n["widgets_values"][0]
+            validate_vsr_workflow("QuantFunc-Kandinsky-6.0-VSR-2.0.json", self._mutate_doc("QuantFunc-Kandinsky-6.0-VSR-2.0.json", m_kvsr_euler), self.schemas)
+
+        with self.assertRaisesRegex(ValueError, "CreateVideo.fps"):
+            def m_kvsr_fps_link(doc):
+                # Rewire CreateVideo.fps (link 7) directly from GetVideoComponents.fps (node 3 slot 2) with valid topology
+                gvc = next(x for x in doc["nodes"] if x["id"] == 3)
+                ups = next(x for x in doc["nodes"] if x["id"] == 5)
+                ups["outputs"][1]["links"] = []
+                gvc["outputs"][2]["links"].append(7)
+                for lk in doc["links"]:
+                    if lk[0] == 7:
+                        lk[1] = 3
+                        lk[2] = 2
+            validate_vsr_workflow("QuantFunc-Kandinsky-6.0-VSR-2.0.json", self._mutate_doc("QuantFunc-Kandinsky-6.0-VSR-2.0.json", m_kvsr_fps_link), self.schemas)
+
         with self.assertRaisesRegex(ValueError, "target_resolution"):
             def m_openh3_res(doc):
                 n = next(x for x in doc["nodes"] if x["type"] == "QuantFuncOpenH3Regenerate")
@@ -4382,6 +4727,79 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                     n["widgets_values"][idx] = False
                 with self.assertRaisesRegex(ValueError, "unexpected H3 loader dials"):
                     validate_vsr_workflow(oh3_wf, self._mutate_doc(oh3_wf, m_openh3_rs), self.schemas)
+            with self.subTest(wf=oh3_wf, case="openh3_euler_rejected"):
+                def m_openh3_euler(doc):
+                    n = next(x for x in doc["nodes"] if x["type"] == "KSamplerSelect")
+                    n["widgets_values"] = ["euler"]
+                with self.assertRaisesRegex(ValueError, "lcm"):
+                    validate_vsr_workflow(oh3_wf, self._mutate_doc(oh3_wf, m_openh3_euler), self.schemas)
+            with self.subTest(wf=oh3_wf, case="openh3_guider_lora_wire_rejected"):
+                def m_openh3_wire(doc):
+                    n2 = next(x for x in doc["nodes"] if x["id"] == 2)
+                    n3 = next(x for x in doc["nodes"] if x["id"] == 3)
+                    n2["outputs"][0]["links"] = [1, 3]
+                    n3["outputs"][0]["links"] = [2, 20]
+                    for lk in doc["links"]:
+                        if lk[0] == 2:
+                            lk[1] = 3
+                with self.assertRaisesRegex(ValueError, "BasicGuider.model"):
+                    validate_vsr_workflow(oh3_wf, self._mutate_doc(oh3_wf, m_openh3_wire), self.schemas)
+            with self.subTest(wf=oh3_wf, case="openh3_flex_sched_two_stage_rejected"):
+                def m_openh3_sched(doc):
+                    n = next(x for x in doc["nodes"] if x["type"] == "QuantFuncH3FlexScheduler")
+                    n["widgets_values"] = ["6", "two_stage_sharp"]
+                with self.assertRaisesRegex(ValueError, "standard"):
+                    validate_vsr_workflow(oh3_wf, self._mutate_doc(oh3_wf, m_openh3_sched), self.schemas)
+            with self.subTest(wf=oh3_wf, case="openh3_flex_sched_lora_wire_rejected"):
+                def m_openh3_sched_wire(doc):
+                    n2 = next(x for x in doc["nodes"] if x["id"] == 2)
+                    n3 = next(x for x in doc["nodes"] if x["id"] == 3)
+                    n2["outputs"][0]["links"] = [1, 2]
+                    n3["outputs"][0]["links"] = [3, 20]
+                    for lk in doc["links"]:
+                        if lk[0] == 3:
+                            lk[1] = 3
+                with self.assertRaisesRegex(ValueError, "QuantFuncH3FlexScheduler.model"):
+                    validate_vsr_workflow(oh3_wf, self._mutate_doc(oh3_wf, m_openh3_sched_wire), self.schemas)
+            with self.subTest(wf=oh3_wf, case="openh3_nlora_extra_link_rejected"):
+                def m_openh3_extra_lora(doc):
+                    n3 = next(x for x in doc["nodes"] if x["id"] == 3)
+                    n3["outputs"][0]["links"].append(99)
+                    doc["nodes"].append({
+                        "id": 99,
+                        "type": "BasicGuider",
+                        "mode": 0,
+                        "inputs": [
+                            {"name": "model", "type": "MODEL", "link": 99},
+                            {"name": "conditioning", "type": "CONDITIONING", "link": None},
+                        ],
+                        "outputs": [{"name": "GUIDER", "type": "GUIDER", "links": []}],
+                    })
+                    doc["links"].append([99, 3, 0, 99, 0, "MODEL"])
+                    doc["last_node_id"] = 99
+                    doc["last_link_id"] = 99
+                with self.assertRaisesRegex(ValueError, "exclusively"):
+                    validate_vsr_workflow(oh3_wf, self._mutate_doc(oh3_wf, m_openh3_extra_lora), self.schemas)
+        with self.assertRaisesRegex(ValueError, "sharp_model"):
+            def m_openh3_4k_sharp(doc):
+                n = next(x for x in doc["nodes"] if x["type"] == "QuantFuncOpenH3Regenerate")
+                n["widgets_values"][6] = "sharp_curve_branches.safetensors"
+                n["widgets_values_named"]["sharp_model"] = "sharp_curve_branches.safetensors"
+            validate_vsr_workflow("QuantFunc-OpenH3-Regenerate-4K.json", self._mutate_doc("QuantFunc-OpenH3-Regenerate-4K.json", m_openh3_4k_sharp), self.schemas)
+        for bad_ss in (1.0, False):
+            with self.subTest(case="openh3_4k_sharp_strength", bad_ss=bad_ss):
+                with self.assertRaisesRegex(ValueError, "sharp_strength"):
+                    def m_openh3_4k_ss(doc, val=bad_ss):
+                        n = next(x for x in doc["nodes"] if x["type"] == "QuantFuncOpenH3Regenerate")
+                        n["widgets_values"][7] = val
+                        n["widgets_values_named"]["sharp_strength"] = val
+                    validate_vsr_workflow("QuantFunc-OpenH3-Regenerate-4K.json", self._mutate_doc("QuantFunc-OpenH3-Regenerate-4K.json", m_openh3_4k_ss), self.schemas)
+        with self.assertRaisesRegex(ValueError, "tile_size"):
+            def m_seedvr2_tile(doc):
+                n = next(x for x in doc["nodes"] if x["type"] == "QuantFuncSeedVR2Upscale")
+                n["widgets_values"][7] = 1024
+                n["widgets_values_named"]["tile_size"] = 1024
+            validate_vsr_workflow("QuantFunc-Upscale-SeedVR2-4K.json", self._mutate_doc("QuantFunc-Upscale-SeedVR2-4K.json", m_seedvr2_tile), self.schemas)
 
     def test_loader_plugin_defaults_all_pinned_memory_false(self):
         src = read_logical_source(PLUGIN, "__init__.py")
@@ -4767,10 +5185,10 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             validate_workflow(wf, self._mutate_doc(wf, second_sampler_indirect), self.schemas)
 
     def test_mutation_all_families_res_multistep_and_sampler_boundaries_rejected(self):
-        # (a) KSamplerSelect mutated to wrong sampler on LTX25 ("euler"/"lcm"),
+        # (a) KSamplerSelect mutated to wrong sampler on LTX25 ("res_multistep"/"lcm"),
         #     4-step H3 workflows ("res_multistep"/"euler"), and Flex 6-step H3 workflows ("res_multistep"/"euler").
         for wf, bad_sampler in (
-            ("QuantFunc-LTX25-t2v.json", "euler"),
+            ("QuantFunc-LTX25-t2v.json", "res_multistep"),
             ("QuantFunc-LTX25-t2v.json", "lcm"),
             ("QuantFunc-MiniMaxH3-fl2va-4step.json", "res_multistep"),
             ("QuantFunc-MiniMaxH3-fl2va-4step.json", "euler"),
@@ -4812,7 +5230,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         # (c) Dual-write drift: widgets_values stays expected while widgets_values_named drifts.
         for wf, ntype, drift_val in (
             ("QuantFunc-Krea2-t2i.json", "KSampler", "euler"),
-            ("QuantFunc-LTX25-t2v.json", "KSamplerSelect", "euler"),
+            ("QuantFunc-LTX25-t2v.json", "KSamplerSelect", "res_multistep"),
             ("QuantFunc-MiniMaxH3-ref2va-4step.json", "KSamplerSelect", "res_multistep"),
             ("QuantFunc-MiniMaxH3-fl2va-flex-6step.json", "KSamplerSelect", "euler"),
         ):
@@ -4826,7 +5244,6 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         # (d) Non-Euler MarkdownNote referencing stale "euler" (in wv or wvn).
         for wf in (
             "QuantFunc-Krea2-t2i.json",
-            "QuantFunc-LTX25-t2v.json",
             "QuantFunc-Wan22-t2v-14B.json",
         ):
             with self.subTest(case="note_stale_euler", wf=wf):
@@ -5581,11 +5998,11 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         for field, bad_val in (
             ("attention_backend", "auto"),
             ("attention_backend", "sage"),
-            ("sparse_attn", "off"),
+            ("sparse_attn", "fast"),
             ("sparse_attn", "balanced"),
             ("quality_enhance", False),
             ("step_cache", 0.05),
-            ("block_cache", 0.0),
+            ("block_cache", 0.03),
             ("pinned_memory", True),
         ):
             idx_ltx = self._widget_index("QuantFuncLTXLoader", field)
@@ -5628,7 +6045,10 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
             vals = dict(zip((k for k, _ in self.schemas[cls_name]["widgets"]), loader["widgets_values"]))
             opt = qf_sol.from_loader(sparse_attn=vals["sparse_attn"])
             self.assertEqual(opt.min_tokens, 0, wf)
-            if opt.enabled:
+            if wf == "QuantFunc-LTX25-t2v.json":
+                self.assertFalse(opt.enabled, wf)
+                self.assertIsNone(opt.native(), wf)
+            elif opt.enabled:
                 payload = opt.native()
                 self.assertEqual(payload["min_tokens"], 0, wf)
                 self.assertEqual(payload["first_steps_dense"], 1, wf)
@@ -5668,13 +6088,18 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                         self.assertNotIn("plan_interval", sp, f"{wf} steps={s}")
 
         # LTX-2.5 MarkdownNote id=1 preset parity (EN + ZH)
+        orig_ltx_note = next(
+            nd for nd in json.loads(self.raw_workflows["QuantFunc-LTX25-t2v.json"])["nodes"] if nd["id"] == 1
+        )["widgets_values"][0]
         for old_s, new_s in (
             ("saved as `int8`", "default `auto`"),
-            ("saved as `fast`", "default `balanced`"),
+            ("saved as `off`", "default `balanced`"),
             ("本工作流预置 **`int8`**", "默认 `auto`"),
-            ("本工作流预置 **`fast`**", "默认 **`balanced`**"),
+            ("本工作流预置 **`off`**", "默认 **`balanced`**"),
         ):
             with self.subTest(wf="QuantFunc-LTX25-t2v.json", old=old_s, new=new_s):
+                self.assertNotEqual(orig_ltx_note.replace(old_s, new_s), orig_ltx_note)
+
                 def m_ltx_note(doc, o=old_s, n=new_s):
                     note = next(nd for nd in doc["nodes"] if nd["id"] == 1)
                     txt = note["widgets_values"][0].replace(o, n)
@@ -5684,8 +6109,21 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
 
                 with self.assertRaisesRegex(ValueError, "missing preset token"):
                     validate_workflow("QuantFunc-LTX25-t2v.json", self._mutate_doc("QuantFunc-LTX25-t2v.json", m_ltx_note), self.schemas)
-        for stale in ("default `auto`", "default `balanced`", "默认 `auto`", "默认 **`balanced`**"):
+        for stale in (
+            "default `auto`",
+            "default `balanced`",
+            "默认 `auto`",
+            "默认 **`balanced`**",
+            "saved as `fast`",
+            "本工作流预置 **`fast`**",
+            "0.03",
+            "preserving Stage 1 audio",
+            "无损保留一阶段音频",
+            "res_multistep",
+        ):
             with self.subTest(wf="QuantFunc-LTX25-t2v.json", stale_append=stale):
+                self.assertNotIn(stale, orig_ltx_note)
+
                 def m_ltx_stale(doc, s=stale):
                     note = next(nd for nd in doc["nodes"] if nd["id"] == 1)
                     txt = note["widgets_values"][0] + f"\n{s}"
@@ -5695,6 +6133,20 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
 
                 with self.assertRaisesRegex(ValueError, "contains stale default"):
                     validate_workflow("QuantFunc-LTX25-t2v.json", self._mutate_doc("QuantFunc-LTX25-t2v.json", m_ltx_stale), self.schemas)
+        # LTX-2.5 Stage 2 ManualSigmas id=21 and RandomNoise id=31 drift mutations
+        for case, mut_fn, pat in (
+            ("s2_sigmas_old", lambda d: next(x for x in d["nodes"] if x["id"] == 21)["widgets_values"].__setitem__(0, "0.85, 0.7250, 0.4219, 0.0"), "ManualSigmas"),
+            ("s2_sigmas_wvn_drift", lambda d: next(x for x in d["nodes"] if x["id"] == 21)["widgets_values_named"].__setitem__("sigmas", "0.85, 0.7250, 0.4219, 0.0"), "ManualSigmas"),
+            ("s2_noise_same_seed", lambda d: (next(x for x in d["nodes"] if x["id"] == 31)["widgets_values"].__setitem__(0, 42), next(x for x in d["nodes"] if x["id"] == 31)["widgets_values_named"].__setitem__("noise_seed", 42)), "RandomNoise id=31"),
+            ("s2_noise_fixed", lambda d: (next(x for x in d["nodes"] if x["id"] == 31)["widgets_values"].__setitem__(1, "fixed"), next(x for x in d["nodes"] if x["id"] == 31)["widgets_values_named"].__setitem__("control_after_generate", "fixed")), "RandomNoise.*31.*control_after_generate"),
+            ("s2_noise_wvn_drift", lambda d: next(x for x in d["nodes"] if x["id"] == 31)["widgets_values_named"].__setitem__("noise_seed", 99), "RandomNoise id=31"),
+            ("s2_noise_reuse_id12", lambda d: (next(x for x in d["nodes"] if x["id"] == 12)["outputs"][0]["links"].append(22), next(x for x in d["nodes"] if x["id"] == 31)["outputs"][0]["links"].clear(), next(lk for lk in d["links"] if lk[0] == 22).__setitem__(1, 12)), "orphan node id=31|link 22"),
+        ):
+            with self.subTest(wf="QuantFunc-LTX25-t2v.json", stage2_case=case):
+                mut_raw = self._mutate_doc("QuantFunc-LTX25-t2v.json", mut_fn)
+                self.assertNotEqual(mut_raw, self.raw_workflows["QuantFunc-LTX25-t2v.json"])
+                with self.assertRaisesRegex(ValueError, pat):
+                    validate_workflow("QuantFunc-LTX25-t2v.json", mut_raw, self.schemas)
 
         # Missing target loader branch coverage (_validate_ltx25 & _validate_minimax_h3)
         ltx_doc = json.loads(self.raw_workflows["QuantFunc-LTX25-t2v.json"])
@@ -6443,7 +6895,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         for wf in ("QuantFunc-MiniMaxH3-fl2va-flex-6step.json", "QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json"):
             with self.subTest(case="save_prefix_collision", wf=wf):
                 def mut_save_wv(doc):
-                    sv = next(n for n in doc["nodes"] if n["type"] == "SaveVideo" and n.get("mode", 0) == 0)
+                    sv = next(n for n in doc["nodes"] if n["type"] == "QuantFuncSaveVideo" and n.get("mode", 0) == 0)
                     sv["widgets_values"][0] = "video/QuantFunc_H3_fl2va"
                     sv["widgets_values_named"]["filename_prefix"] = "video/QuantFunc_H3_fl2va"
 
@@ -6452,7 +6904,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
 
             with self.subTest(case="save_prefix_wvn_drift", wf=wf):
                 def mut_save_wvn(doc):
-                    sv = next(n for n in doc["nodes"] if n["type"] == "SaveVideo" and n.get("mode", 0) == 0)
+                    sv = next(n for n in doc["nodes"] if n["type"] == "QuantFuncSaveVideo" and n.get("mode", 0) == 0)
                     sv["widgets_values_named"]["filename_prefix"] = "video/QuantFunc_H3_fl2va"
 
                 with self.assertRaisesRegex(ValueError, "SaveVideo.*filename_prefix"):
@@ -6708,9 +7160,9 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 with self.subTest(doc=rel, stale_qe_off=stale_off):
                     with self.assertRaisesRegex(ValueError, "stale quality_enhance default-off wording"):
                         _validate_docs_bilingual_and_guidance(rel, raw + f"\n{stale_off}\n")
-            for scope_tok in ("all 13 loaders", "全部 13 款加载器"):
+            for scope_tok in ("all 14 loaders", "全部 14 款加载器"):
                 with self.subTest(doc=rel, stripped_scope=scope_tok):
-                    with self.assertRaisesRegex(ValueError, "cover all 13 loaders"):
+                    with self.assertRaisesRegex(ValueError, "cover all 14 loaders"):
                         _validate_docs_bilingual_and_guidance(rel, re.sub(re.escape(scope_tok), "some loaders", raw, flags=re.I))
             # Positive: exact "0.0" passes _DOCS_PLAIN_RE; Negative (C03/M9d): non-zero decimals 0.80/0.85/0.05 are rejected!
             self.assertIsNone(_DOCS_PLAIN_RE.search("keep block_cache and step_cache at `0.0`"))
@@ -6866,7 +7318,8 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                         )
             if rel == "docs/USER_GUIDE.md":
                 with self.subTest(doc=rel, case="ltx25_row_missing_preset"):
-                    mut = raw.replace("; `attention_backend` int8, `sparse_attn` fast", "", 1)
+                    mut = raw.replace("; `attention_backend` int8, `sparse_attn` off", "", 1)
+                    self.assertNotEqual(mut, raw)
                     with self.assertRaisesRegex(ValueError, "QuantFunc-LTX25-t2v.json row"):
                         _validate_docs_bilingual_and_guidance(rel, mut)
                 with self.subTest(doc=rel, case="stale_model_family_rejected"):
@@ -7499,7 +7952,7 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         self.assertEqual(len(EMBEDDED_MUTED_FACE_REFINE_WORKFLOW_SPECS), 8)
         for h3_wf in sorted(EMBEDDED_MUTED_FACE_REFINE_WORKFLOW_SPECS):
             # 1) Activating (mode=0) or bypassing (mode=4) any of the 4 muted tail nodes must fail
-            for node_kind in (FACE_DETECT_NODE_TYPE, REGION_REFINE_NODE_TYPE, "CreateVideo", "SaveVideo"):
+            for node_kind in (FACE_DETECT_NODE_TYPE, REGION_REFINE_NODE_TYPE, "CreateVideo", "QuantFuncSaveVideo"):
                 for bad_mode in (0, 4):
                     with self.subTest(case="embedded_unmuted_rejected", wf=h3_wf, node_kind=node_kind, bad_mode=bad_mode):
                         def mut_unmute(doc, nk=node_kind, bm=bad_mode):
@@ -8097,10 +8550,10 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
         return cs_node
 
     def test_mutation_cond_select_workflow_contracts_rejected(self):
-        # 1) M08: ALL 38 shipped main workflows MUST forbid standalone QuantFuncConditionSelect
+        # 1) M08: ALL 40 shipped main workflows MUST forbid standalone QuantFuncConditionSelect
         self.assertEqual(len(REFS_SPEEDUP_NOTE_WORKFLOWS), 21)
         self.assertEqual(len(REFS_SPEEDUP_TRUE_WORKFLOWS), 33)
-        self.assertEqual(len(EXPECTED_WORKFLOWS - REFS_SPEEDUP_TRUE_WORKFLOWS), 5)
+        self.assertEqual(len(EXPECTED_WORKFLOWS - REFS_SPEEDUP_TRUE_WORKFLOWS), 7)
         for wf in sorted(EXPECTED_WORKFLOWS):
             with self.subTest(case="forbid_standalone_cs_on_shipped", wf=wf):
                 def mut_inject_cs(doc):
@@ -8382,13 +8835,17 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "refine_step_\\*"):
                     validate_workflow(moss_wf, self._mutate_doc(moss_wf, mut_anc), self.schemas)
 
-        # 3b) All non-MOSS workflows enforce refine_steps=0 and anchor='auto'
+        # 3b) All non-MOSS workflows enforce refine_steps=(2 for H3 double-sampling, 0 otherwise) and anchor='auto'
         for non_moss_wf, cls_name, nid, bad_steps in (
             ("QuantFunc-MiniMaxH3-fl2va-4step.json", "QuantFuncH3Loader", 2, 2),
-            ("QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json", "QuantFuncH3Loader", 2, 2),
-            ("QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json", "QuantFuncH3Loader", 2, 2),
-            ("QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json", "QuantFuncH3Loader", 2, 2),
-            ("QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json", "QuantFuncH3Loader", 2, 2),
+            ("QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json", "QuantFuncH3Loader", 2, 0),
+            ("QuantFunc-MiniMaxH3-fl2va-4step-double-sampling.json", "QuantFuncH3Loader", 44, 0),
+            ("QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json", "QuantFuncH3Loader", 2, 0),
+            ("QuantFunc-MiniMaxH3-fl2va-flex-6step-double-sampling.json", "QuantFuncH3Loader", 44, 0),
+            ("QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json", "QuantFuncH3Loader", 2, 0),
+            ("QuantFunc-MiniMaxH3-ref2va-4step-double-sampling.json", "QuantFuncH3Loader", 42, 0),
+            ("QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json", "QuantFuncH3Loader", 2, 0),
+            ("QuantFunc-MiniMaxH3-ref2va-flex-6step-double-sampling.json", "QuantFuncH3Loader", 43, 0),
             ("QuantFunc-Krea2-t2i-double-sampling.json", "QuantFuncKrea2Loader", 2, 2),
             ("QuantFunc-LTX25-t2v.json", "QuantFuncLTXLoader", 2, 2),
         ):
@@ -8438,8 +8895,8 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 )
 
     def test_v022_hotfix_all_42_workflow_invariants(self):
-        """Permanent contract across all 44 shipped workflows: OpenH3Regenerate 21 slots, LoadVideo 1 slot, zero ComfyUI_temp_, CreateVideo 5 slots."""
-        self.assertEqual(len(self.all_raw_workflows), 44)
+        """Permanent contract across all 49 shipped workflows: OpenH3Regenerate 21 slots, LoadVideo 1 slot, zero ComfyUI_temp_, CreateVideo 5 slots."""
+        self.assertEqual(len(self.all_raw_workflows), 49)
         valid_ctrl = ("fixed", "increment", "decrement", "randomize")
         seen_openh3 = 0
         seen_load_video = 0
@@ -8520,6 +8977,26 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 self.schemas,
             )
 
+        # Negative mutation arm: bogus enum widget value on QuantFunc-Kandinsky-6.0-VSR-2.0.json fails closed
+        for bad_node_type, bad_key in (
+            ("QuantFuncKandinskyVideoSRLoader", "attention_backend"),
+            ("QuantFuncKandinskyVideoSRLoader", "offload_mode"),
+            ("QuantFuncKandinskyVideoSRUpscale", "stitch_mode"),
+        ):
+            with self.subTest(node=bad_node_type, key=bad_key):
+                with self.assertRaisesRegex(ValueError, "not in allowed choices"):
+                    def _mut_bogus(doc, nt=bad_node_type, k=bad_key):
+                        n = next(x for x in doc["nodes"] if x["type"] == nt)
+                        idx = list(n["widgets_values_named"].keys()).index(k)
+                        n["widgets_values"][idx] = "bogus"
+                        n["widgets_values_named"][k] = "bogus"
+
+                    validate_vsr_workflow(
+                        "QuantFunc-Kandinsky-6.0-VSR-2.0.json",
+                        self._mutate_doc("QuantFunc-Kandinsky-6.0-VSR-2.0.json", _mut_bogus),
+                        self.schemas,
+                    )
+
         # Negative mutation arm: injecting ComfyUI_temp_ filename fails hygiene closed
         with self.assertRaisesRegex(ValueError, "ComfyUI_temp_"):
             def mut_temp_img(doc):
@@ -8531,6 +9008,82 @@ class ExampleWorkflowsContractTest(unittest.TestCase):
                 self._mutate_doc("QuantFunc-MiniMaxH3-ref2va-4step.json", mut_temp_img),
                 self.schemas,
             )
+
+    def test_mutation_v031_workflow_defaults_and_prompts(self):
+        # UT-18 / M7: SCAIL-2 sparse_attn='balanced' and bilingual MarkdownNote parity
+        for scail_wf in ("QuantFunc-SCAIL2-Animation.json", "QuantFunc-SCAIL2-CharacterReplacement.json"):
+            orig = self.raw_workflows[scail_wf]
+            for label, mut_fn, pat in (
+                ("sparse_fast", lambda d: (next(x for x in d["nodes"] if x["id"] == 2)["widgets_values"].__setitem__(3, "fast"), next(x for x in d["nodes"] if x["id"] == 2)["widgets_values_named"].__setitem__("sparse_attn", "fast")), "sparse_attn"),
+                ("note_en_fast", lambda d: (lambda n: (n["widgets_values"].__setitem__(0, n["widgets_values"][0].replace("saved as `balanced`", "saved as `fast`")), n["widgets_values_named"].__setitem__("text", n["widgets_values"][0])))(next(x for x in d["nodes"] if x["id"] == 1)), "missing preset token"),
+                ("note_zh_fast", lambda d: (lambda n: (n["widgets_values"].__setitem__(0, n["widgets_values"][0].replace("本工作流预置 **`balanced`**", "本工作流预置 **`fast`**")), n["widgets_values_named"].__setitem__("text", n["widgets_values"][0])))(next(x for x in d["nodes"] if x["id"] == 1)), "missing preset token"),
+            ):
+                with self.subTest(wf=scail_wf, case=label):
+                    mut = self._mutate_doc(scail_wf, mut_fn)
+                    self.assertNotEqual(mut, orig)
+                    with self.assertRaisesRegex(ValueError, pat):
+                        validate_workflow(scail_wf, mut, self.schemas)
+
+        # UT-26 / M10: QwenImage21-t2i-transparent full prompt lock
+        qi_wf = "QuantFunc-QwenImage21-t2i-transparent.json"
+        qi_orig = self.raw_workflows[qi_wf]
+        for drop in (
+            "This is an RGBA image with transparency. ",
+            "A cute cartoon fox mascot sticker",
+            " The image has an alpha channel and the background is transparent.",
+        ):
+            with self.subTest(wf=qi_wf, drop=drop):
+                mut = self._mutate_doc(qi_wf, lambda d, s=drop: next(x for x in d["nodes"] if x["id"] == 5)["widgets_values"].__setitem__(0, next(x for x in d["nodes"] if x["id"] == 5)["widgets_values"][0].replace(s, "")))
+                self.assertNotEqual(mut, qi_orig)
+                with self.assertRaisesRegex(ValueError, "prompt mismatch"):
+                    validate_workflow(qi_wf, mut, self.schemas)
+
+        # UT-30 / M14: Ideogram46-t2i full prompt lock
+        id_wf = "QuantFunc-Ideogram46-t2i.json"
+        id_orig = self.raw_workflows[id_wf]
+        for label, mut_fn in (
+            ("drop_subject", lambda d: (lambda n: (n["widgets_values"].__setitem__(0, n["widgets_values"][0].replace("AUTUMN JAZZ 2026", "")), n["widgets_values_named"].__setitem__("text", n["widgets_values"][0])))(next(x for x in d["nodes"] if x["id"] == 5))),
+            ("drop_suffix", lambda d: (lambda n: (n["widgets_values"].__setitem__(0, n["widgets_values"][0].replace(", full-bleed edge-to-edge poster filling the entire frame, no border, no checkerboard background", "")), n["widgets_values_named"].__setitem__("text", n["widgets_values"][0])))(next(x for x in d["nodes"] if x["id"] == 5))),
+            ("wvn_drift", lambda d: next(x for x in d["nodes"] if x["id"] == 5)["widgets_values_named"].__setitem__("text", "drift")),
+        ):
+            with self.subTest(wf=id_wf, case=label):
+                mut = self._mutate_doc(id_wf, mut_fn)
+                self.assertNotEqual(mut, id_orig)
+                with self.assertRaisesRegex(ValueError, "prompt mismatch"):
+                    validate_workflow(id_wf, mut, self.schemas)
+
+        # UT-28 / M12: Kandinsky ImageSR 2.0 & Flash via validate_vsr_workflow
+        for sr_wf, note_old in (
+            ("QuantFunc-Kandinsky-ImageSR-2.0.json", "`2` = natural default"),
+            ("QuantFunc-Kandinsky-ImageSR-2.0-Flash.json", "default `2`"),
+        ):
+            orig = self.vsr_raw_workflows[sr_wf]
+            for label, mut_fn, pat in (
+                ("bad_scale", lambda d: (next(x for x in d["nodes"] if x["id"] == 4)["widgets_values"].__setitem__(0, "x4"), next(x for x in d["nodes"] if x["id"] == 4)["widgets_values_named"].__setitem__("scale", "x4")), "scale"),
+                ("bad_creativity", lambda d: (next(x for x in d["nodes"] if x["id"] == 4)["widgets_values"].__setitem__(1, 4), next(x for x in d["nodes"] if x["id"] == 4)["widgets_values_named"].__setitem__("creativity", 4)), "creativity"),
+                ("wvn_drift", lambda d: next(x for x in d["nodes"] if x["id"] == 4)["widgets_values_named"].__setitem__("creativity", 4), "mismatch"),
+                ("note_revert", lambda d, o=note_old: (lambda n: (n["widgets_values"].__setitem__(0, n["widgets_values"][0].replace(o, "default `4`")), n["widgets_values_named"].__setitem__("text", n["widgets_values"][0])))(next(x for x in d["nodes"] if x["id"] == 1)), "missing"),
+            ):
+                with self.subTest(wf=sr_wf, case=label):
+                    mut = self._mutate_doc(sr_wf, mut_fn)
+                    self.assertNotEqual(mut, orig)
+                    with self.assertRaisesRegex(ValueError, pat):
+                        validate_vsr_workflow(sr_wf, mut, self.schemas)
+
+        # UT-29 / M13: RelayVSR-4K via validate_vsr_workflow
+        rv_wf = "QuantFunc-Upscale-RelayVSR-4K.json"
+        rv_orig = self.vsr_raw_workflows[rv_wf]
+        for label, mut_fn, pat in (
+            ("bad_detail", lambda d: (next(x for x in d["nodes"] if x["id"] == 5)["widgets_values"].__setitem__(0, 1.0), next(x for x in d["nodes"] if x["id"] == 5)["widgets_values_named"].__setitem__("detail", 1.0)), "detail"),
+            ("bad_cc", lambda d: (next(x for x in d["nodes"] if x["id"] == 5)["widgets_values"].__setitem__(4, "none"), next(x for x in d["nodes"] if x["id"] == 5)["widgets_values_named"].__setitem__("color_correction", "none")), "color_correction"),
+            ("wvn_drift", lambda d: next(x for x in d["nodes"] if x["id"] == 5)["widgets_values_named"].__setitem__("color_correction", "none"), "mismatch"),
+            ("note_revert", lambda d: (lambda n: (n["widgets_values"].__setitem__(0, n["widgets_values"][0].replace("Saved with `detail = 1.4`", "default `1.0`")), n["widgets_values_named"].__setitem__("text", n["widgets_values"][0])))(next(x for x in d["nodes"] if x["id"] == 1)), "missing"),
+        ):
+            with self.subTest(wf=rv_wf, case=label):
+                mut = self._mutate_doc(rv_wf, mut_fn)
+                self.assertNotEqual(mut, rv_orig)
+                with self.assertRaisesRegex(ValueError, pat):
+                    validate_vsr_workflow(rv_wf, mut, self.schemas)
 
 
 if __name__ == "__main__":

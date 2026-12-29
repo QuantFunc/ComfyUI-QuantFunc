@@ -22,10 +22,10 @@
       "outputs": [],
       "properties": {},
       "widgets_values": [
-        "### QuantFunc RelayVSR x2 / x4 Video Upscaler\n\n#### Usage (English)\n1. Select a RelayVSR 5B checkpoint (`dit_name`) and RelayFlash decoder (`vae_name`) in **QuantFunc RelayVSR Loader**, matching `upscale_factor` (`4` or `2`) to the chosen DiT weights.\n2. Keep `attention_backend` at `int8` for optimal speed or choose `fp16` for native precision.\n3. Connect `LoadVideo` -> `GetVideoComponents` into **QuantFunc RelayVSR Upscale**. Original `AUDIO` flows losslessly to `CreateVideo`.\n4. Tune `detail` (`[0.0, 2.0]`, default `1.0`) and `tile_size` / `tile_overlap` as needed.\n\n#### Best Quality Tips (English)\n- Keep `detail` around `1.0` for natural texture reconstruction; values up to `1.4` enhance crisp edges without oversharpening.\n- Keep `color_correction` at `none` when relying on RelayFlash native fidelity, or select `lab` / `wavelet` if re-anchoring source color.\n- Connect **QuantFunc Multi-GPU Config** (`auto` or `stage_split`) to `parallel_config` on multi-GPU workstations for faster sparse-keyframe throughput.\n\n---\n\n#### 用法说明（中文）\n1. 在 **QuantFunc RelayVSR Loader** 中选择 RelayVSR 5B 权重（`dit_name`）与 RelayFlash 解码器（`vae_name`），并确保 `upscale_factor`（`4` 或 `2`）与权重一致。\n2. 建议将 `attention_backend` 设为 `int8` 以获得高吞吐加速，或选择 `fp16` 原生精度。\n3. 将 `LoadVideo` -> `GetVideoComponents` 连接至 **QuantFunc RelayVSR Upscale**，音频将无损透传至 `CreateVideo`。\n4. 按需微调 `detail`（范围 `0.0-2.0`，默认 `1.0`）以及 `tile_size` / `tile_overlap`。\n\n#### 实现最佳画质建议（中文）\n- `detail` 建议保持在 `1.0` 左右以获得自然纹理细节；轻度增强锐度可设为 `1.2-1.4`。\n- 默认使用 `color_correction=none` 保留 RelayFlash 原生色彩还原，若需对齐原片色调可启用 `lab` 或 `wavelet`。\n- 多卡平台可将 **QuantFunc Multi-GPU Config**（`auto` 或 `stage_split`）纯连线接入 `parallel_config`。"
+        "### QuantFunc RelayVSR x2 / x4 Video Upscaler\n\n#### Usage (English)\n1. Select a RelayVSR 5B checkpoint (`dit_name`) and RelayFlash decoder (`vae_name`) in **QuantFunc RelayVSR Loader**, matching `upscale_factor` (`4` or `2`) to the chosen DiT weights.\n2. Keep `attention_backend` at `int8` for optimal speed or choose `fp16` for native precision.\n3. Connect `LoadVideo` -> `GetVideoComponents` into **QuantFunc RelayVSR Upscale**. Original `AUDIO` flows losslessly to `CreateVideo`.\n4. Tune `detail` (`[0.0, 2.0]`, default `1.4`) and `tile_size` / `tile_overlap` as needed.\n\n#### Best Quality Tips (English)\n- Saved with `detail = 1.4` for crisp edges without oversharpening; lower toward `1.0` for softer natural texture reconstruction.\n- Saved with `color_correction = wavelet` to anchor source color accurately; switch to `lab` or `none` (RelayFlash native fidelity) as needed.\n- Connect **QuantFunc Multi-GPU Config** (`auto` or `stage_split`) to `parallel_config` on multi-GPU workstations for faster sparse-keyframe throughput.\n\n---\n\n#### 用法说明（中文）\n1. 在 **QuantFunc RelayVSR Loader** 中选择 RelayVSR 5B 权重（`dit_name`）与 RelayFlash 解码器（`vae_name`），并确保 `upscale_factor`（`4` 或 `2`）与权重一致。\n2. 建议将 `attention_backend` 设为 `int8` 以获得高吞吐加速，或选择 `fp16` 原生精度。\n3. 将 `LoadVideo` -> `GetVideoComponents` 连接至 **QuantFunc RelayVSR Upscale**，音频将无损透传至 `CreateVideo`。\n4. 按需微调 `detail`（范围 `0.0-2.0`，默认 `1.4`）以及 `tile_size` / `tile_overlap`。\n\n#### 实现最佳画质建议（中文）\n- 本工作流预置 `detail = 1.4` 以增强边缘锐度且避免过锐；如需更柔和自然纹理可下调至 `1.0`。\n- 本工作流预置 `color_correction = wavelet` 以精准对齐原片色调；亦可按需切换为 `lab` 或 `none`（保留 RelayFlash 原生色彩还原）。\n- 多卡平台可将 **QuantFunc Multi-GPU Config**（`auto` 或 `stage_split`）纯连线接入 `parallel_config`。"
       ],
       "widgets_values_named": {
-        "text": "### QuantFunc RelayVSR x2 / x4 Video Upscaler\n\n#### Usage (English)\n1. Select a RelayVSR 5B checkpoint (`dit_name`) and RelayFlash decoder (`vae_name`) in **QuantFunc RelayVSR Loader**, matching `upscale_factor` (`4` or `2`) to the chosen DiT weights.\n2. Keep `attention_backend` at `int8` for optimal speed or choose `fp16` for native precision.\n3. Connect `LoadVideo` -> `GetVideoComponents` into **QuantFunc RelayVSR Upscale**. Original `AUDIO` flows losslessly to `CreateVideo`.\n4. Tune `detail` (`[0.0, 2.0]`, default `1.0`) and `tile_size` / `tile_overlap` as needed.\n\n#### Best Quality Tips (English)\n- Keep `detail` around `1.0` for natural texture reconstruction; values up to `1.4` enhance crisp edges without oversharpening.\n- Keep `color_correction` at `none` when relying on RelayFlash native fidelity, or select `lab` / `wavelet` if re-anchoring source color.\n- Connect **QuantFunc Multi-GPU Config** (`auto` or `stage_split`) to `parallel_config` on multi-GPU workstations for faster sparse-keyframe throughput.\n\n---\n\n#### 用法说明（中文）\n1. 在 **QuantFunc RelayVSR Loader** 中选择 RelayVSR 5B 权重（`dit_name`）与 RelayFlash 解码器（`vae_name`），并确保 `upscale_factor`（`4` 或 `2`）与权重一致。\n2. 建议将 `attention_backend` 设为 `int8` 以获得高吞吐加速，或选择 `fp16` 原生精度。\n3. 将 `LoadVideo` -> `GetVideoComponents` 连接至 **QuantFunc RelayVSR Upscale**，音频将无损透传至 `CreateVideo`。\n4. 按需微调 `detail`（范围 `0.0-2.0`，默认 `1.0`）以及 `tile_size` / `tile_overlap`。\n\n#### 实现最佳画质建议（中文）\n- `detail` 建议保持在 `1.0` 左右以获得自然纹理细节；轻度增强锐度可设为 `1.2-1.4`。\n- 默认使用 `color_correction=none` 保留 RelayFlash 原生色彩还原，若需对齐原片色调可启用 `lab` 或 `wavelet`。\n- 多卡平台可将 **QuantFunc Multi-GPU Config**（`auto` 或 `stage_split`）纯连线接入 `parallel_config`。"
+        "text": "### QuantFunc RelayVSR x2 / x4 Video Upscaler\n\n#### Usage (English)\n1. Select a RelayVSR 5B checkpoint (`dit_name`) and RelayFlash decoder (`vae_name`) in **QuantFunc RelayVSR Loader**, matching `upscale_factor` (`4` or `2`) to the chosen DiT weights.\n2. Keep `attention_backend` at `int8` for optimal speed or choose `fp16` for native precision.\n3. Connect `LoadVideo` -> `GetVideoComponents` into **QuantFunc RelayVSR Upscale**. Original `AUDIO` flows losslessly to `CreateVideo`.\n4. Tune `detail` (`[0.0, 2.0]`, default `1.4`) and `tile_size` / `tile_overlap` as needed.\n\n#### Best Quality Tips (English)\n- Saved with `detail = 1.4` for crisp edges without oversharpening; lower toward `1.0` for softer natural texture reconstruction.\n- Saved with `color_correction = wavelet` to anchor source color accurately; switch to `lab` or `none` (RelayFlash native fidelity) as needed.\n- Connect **QuantFunc Multi-GPU Config** (`auto` or `stage_split`) to `parallel_config` on multi-GPU workstations for faster sparse-keyframe throughput.\n\n---\n\n#### 用法说明（中文）\n1. 在 **QuantFunc RelayVSR Loader** 中选择 RelayVSR 5B 权重（`dit_name`）与 RelayFlash 解码器（`vae_name`），并确保 `upscale_factor`（`4` 或 `2`）与权重一致。\n2. 建议将 `attention_backend` 设为 `int8` 以获得高吞吐加速，或选择 `fp16` 原生精度。\n3. 将 `LoadVideo` -> `GetVideoComponents` 连接至 **QuantFunc RelayVSR Upscale**，音频将无损透传至 `CreateVideo`。\n4. 按需微调 `detail`（范围 `0.0-2.0`，默认 `1.4`）以及 `tile_size` / `tile_overlap`。\n\n#### 实现最佳画质建议（中文）\n- 本工作流预置 `detail = 1.4` 以增强边缘锐度且避免过锐；如需更柔和自然纹理可下调至 `1.0`。\n- 本工作流预置 `color_correction = wavelet` 以精准对齐原片色调；亦可按需切换为 `lab` 或 `none`（保留 RelayFlash 原生色彩还原）。\n- 多卡平台可将 **QuantFunc Multi-GPU Config**（`auto` 或 `stage_split`）纯连线接入 `parallel_config`。"
       }
     },
     {
@@ -228,21 +228,21 @@
         "Node name for S&R": "QuantFuncRelayVSRUpscale"
       },
       "widgets_values": [
-        1.0,
+        1.4,
         42,
         "randomize",
         1.0,
-        "none",
+        "wavelet",
         1.0,
         1024,
         64
       ],
       "widgets_values_named": {
-        "detail": 1.0,
+        "detail": 1.4,
         "seed": 42,
         "control_after_generate": "randomize",
         "noise_scale": 1.0,
-        "color_correction": "none",
+        "color_correction": "wavelet",
         "fidelity_blend": 1.0,
         "tile_size": 1024,
         "tile_overlap": 64
@@ -313,7 +313,7 @@
     },
     {
       "id": 7,
-      "type": "SaveVideo",
+      "type": "QuantFuncSaveVideo",
       "pos": [
         1800,
         240
@@ -328,23 +328,87 @@
       "inputs": [
         {
           "name": "video",
+          "shape": 7,
           "type": "VIDEO",
           "link": 8
+        },
+        {
+          "name": "images",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "audio",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": null
+        },
+        {
+          "name": "filename_prefix",
+          "type": "STRING",
+          "widget": {
+            "name": "filename_prefix"
+          },
+          "link": null
+        },
+        {
+          "name": "encoder",
+          "type": "COMBO",
+          "widget": {
+            "name": "encoder"
+          },
+          "link": null
+        },
+        {
+          "name": "crf",
+          "type": "INT",
+          "widget": {
+            "name": "crf"
+          },
+          "link": null
+        },
+        {
+          "name": "preset",
+          "type": "COMBO",
+          "widget": {
+            "name": "preset"
+          },
+          "link": null
+        },
+        {
+          "name": "fps",
+          "shape": 7,
+          "type": "FLOAT",
+          "widget": {
+            "name": "fps"
+          },
+          "link": null
         }
       ],
-      "outputs": [],
+      "outputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "links": null
+        }
+      ],
       "properties": {
-        "Node name for S&R": "SaveVideo"
+        "Node name for S&R": "QuantFuncSaveVideo"
       },
       "widgets_values": [
         "video/QuantFunc_Upscale_RelayVSR_4K",
         "auto",
-        "auto"
+        18,
+        "fast",
+        24.0
       ],
       "widgets_values_named": {
         "filename_prefix": "video/QuantFunc_Upscale_RelayVSR_4K",
-        "format": "auto",
-        "codec": "auto"
+        "encoder": "auto",
+        "crf": 18,
+        "preset": "fast",
+        "fps": 24.0
       }
     }
   ],

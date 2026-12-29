@@ -196,7 +196,7 @@ def test_relayvsr_keyframes_x2_x4_detail_audio_and_mutations() -> None:
         assert captured[0]["keyframes"] == [0, 15]
         assert captured[0]["detail"] == 1.25
 
-        # x4 test with tile split
+        # x4 test with tile split + default shipped preset (detail=1.4, color_correction="wavelet")
         captured.clear()
         (pipe_x4,) = loader.load("relayvsr_x4.safetensors", "relayvsr_flash_vae.safetensors", upscale_factor=4, _folder_paths=fp, _runner=_mock_runner)
         out_x4, _ = upscaler.upscale(
@@ -209,6 +209,46 @@ def test_relayvsr_keyframes_x2_x4_detail_audio_and_mutations() -> None:
         )
         assert tuple(out_x4.shape) == (4, 128, 128, 3)
         assert len(captured) >= 4
+        captured.clear()
+        cc_calls = []
+        orig_cc = qf_vsr_common.apply_vsr_color_fix_streaming
+
+        def _spy_cc(*a, **kw):
+            cc_calls.append(kw.get("mode"))
+            return orig_cc(*a, **kw)
+
+        def _shifted_runner(**kw):
+            captured.append(kw)
+            up = _mock_runner(**kw)
+            return (up - 0.25).clamp(0.0, 1.0)
+
+        (pipe_cc,) = loader.load("relayvsr_x4.safetensors", "relayvsr_flash_vae.safetensors", upscale_factor=4, _folder_paths=fp, _runner=_shifted_runner)
+        src_cc_img = torch.zeros((4, 32, 32, 3), dtype=torch.float32)
+        src_cc_img[..., 0] = 0.9
+        src_cc_img[..., 1] = 0.5
+        src_cc_img[..., 2] = 0.3
+        out_none, _ = upscaler.upscale(
+            pipe_cc,
+            src_cc_img,
+            detail=1.4,
+            color_correction="none",
+            tile_size=64,
+            tile_overlap=16,
+        )
+        captured.clear()
+        with mock.patch.object(qf_vsr_common, "apply_vsr_color_fix_streaming", side_effect=_spy_cc):
+            out_preset, _ = upscaler.upscale(
+                pipe_cc,
+                src_cc_img,
+                detail=1.4,
+                color_correction="wavelet",
+                tile_size=64,
+                tile_overlap=16,
+            )
+        assert tuple(out_preset.shape) == (4, 128, 128, 3)
+        assert captured[0]["detail"] == 1.4
+        assert cc_calls == ["wavelet"], cc_calls
+        assert float((out_preset - out_none).abs().max().item()) > 1e-3, "wavelet color_correction must modify shifted output"
 
         # Invalid detail & negative audio frame mismatch mutation arm
         _assert_raises(ValueError, upscaler.upscale, pipe_x4, torch.rand((2, 16, 16, 3)), detail=2.1)

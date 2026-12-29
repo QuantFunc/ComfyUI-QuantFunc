@@ -856,18 +856,31 @@ class TestChunkingAndMemory(unittest.TestCase):
             self.assertEqual(tuple(y_nc.shape), (1, 24, 2, 9, 6))
             self.assertEqual(y_nc.dtype, x_nc.dtype)
 
-            # Accelerator always runs in float32 even when ComfyUI reports should_use_fp16=True
+            # auto selects bfloat16 on SM80+ CUDA and float32 on SM75 CUDA even when should_use_fp16=True
             fake_mm = types.SimpleNamespace(should_use_fp16=lambda dev: False)
-            self.assertEqual(up_mod._resolve_compute_dtype(types.SimpleNamespace(type="cuda"), fake_mm), torch.float32)
             fake_mm_fp16 = types.SimpleNamespace(should_use_fp16=lambda dev: True)
-            self.assertEqual(up_mod._resolve_compute_dtype(types.SimpleNamespace(type="cuda"), fake_mm_fp16), torch.float32)
+            with mock.patch.object(up_mod, "_cuda_device_supports_native_bf16", return_value=True):
+                self.assertEqual(up_mod._resolve_compute_dtype(types.SimpleNamespace(type="cuda"), fake_mm), torch.bfloat16)
+                self.assertEqual(up_mod._resolve_compute_dtype(types.SimpleNamespace(type="cuda"), fake_mm_fp16), torch.bfloat16)
+            with mock.patch.object(up_mod, "_cuda_device_supports_native_bf16", return_value=False):
+                self.assertEqual(up_mod._resolve_compute_dtype(types.SimpleNamespace(type="cuda"), fake_mm_fp16), torch.float32)
 
     # C09 / M-C4
-    def test_resolve_compute_dtype_always_fp32(self):
+    def test_resolve_compute_dtype_sm80_bf16_sm75_cpu_fp32(self):
         env = _get_comfy_env()
         fake_mm_fp16 = types.SimpleNamespace(should_use_fp16=lambda dev: True)
         fake_mm_fp32 = types.SimpleNamespace(should_use_fp16=lambda dev: False)
-        for dev_type in ("cuda", "cpu", "mps", "xpu"):
+        with mock.patch.object(up_mod, "_cuda_device_supports_native_bf16", return_value=True):
+            cuda_dev = types.SimpleNamespace(type="cuda")
+            self.assertEqual(up_mod._resolve_compute_dtype(cuda_dev, fake_mm_fp16), torch.bfloat16)
+            self.assertEqual(up_mod._resolve_compute_dtype(cuda_dev, fake_mm_fp32), torch.bfloat16)
+            self.assertEqual(up_mod._resolve_compute_dtype(cuda_dev, None), torch.bfloat16)
+        with mock.patch.object(up_mod, "_cuda_device_supports_native_bf16", return_value=False):
+            cuda_dev = types.SimpleNamespace(type="cuda")
+            self.assertEqual(up_mod._resolve_compute_dtype(cuda_dev, fake_mm_fp16), torch.float32)
+            self.assertEqual(up_mod._resolve_compute_dtype(cuda_dev, fake_mm_fp32), torch.float32)
+            self.assertEqual(up_mod._resolve_compute_dtype(cuda_dev, None), torch.float32)
+        for dev_type in ("cpu", "mps", "xpu"):
             dev = types.SimpleNamespace(type=dev_type)
             self.assertEqual(up_mod._resolve_compute_dtype(dev, fake_mm_fp16), torch.float32)
             self.assertEqual(up_mod._resolve_compute_dtype(dev, fake_mm_fp32), torch.float32)
@@ -914,6 +927,7 @@ class TestChunkingAndMemory(unittest.TestCase):
                 return orig_tensor_to(self_t, *a, **kw)
 
             with (
+                mock.patch.dict(os.environ, {"QF_UPSCALER_DTYPE": "fp32"}),
                 mock.patch.object(env["mm"], "get_torch_device", return_value=fake_dev),
                 mock.patch.object(env["mm"], "should_use_fp16", return_value=True),
                 mock.patch.object(env["mm"], "free_memory", return_value=None),
@@ -1061,6 +1075,7 @@ class TestChunkingAndMemory(unittest.TestCase):
             x3 = torch.randn(1, 24, 3, 4, 6, dtype=torch.float32)
 
             with (
+                mock.patch.dict(os.environ, {"QF_UPSCALER_DTYPE": "fp32"}),
                 mock.patch.object(env["mm"], "get_torch_device", return_value=fake_dev),
                 mock.patch.object(env["mm"], "should_use_fp16", return_value=True),
                 mock.patch.object(env["mm"], "get_free_memory", side_effect=lambda dev: cur_free[0]),
@@ -1160,6 +1175,7 @@ class TestChunkingAndMemory(unittest.TestCase):
             orig_fwd = m3d.forward
 
             with (
+                mock.patch.dict(os.environ, {"QF_UPSCALER_DTYPE": "fp32"}),
                 mock.patch.object(env["mm"], "get_torch_device", return_value=fake_dev),
                 mock.patch.object(env["mm"], "should_use_fp16", return_value=True),
                 mock.patch.object(env["mm"], "get_free_memory", return_value=24 * 1024**3),
@@ -1359,6 +1375,7 @@ class TestChunkingAndMemory(unittest.TestCase):
                 )
 
             with (
+                mock.patch.dict(os.environ, {"QF_UPSCALER_DTYPE": "fp32"}),
                 mock.patch.object(env["mm"], "get_torch_device", return_value=fake_dev),
                 mock.patch.object(env["mm"], "should_use_fp16", return_value=True),
                 mock.patch.object(env["mm"], "free_memory", side_effect=lambda b, d: free_calls.append((b, d))),
@@ -2538,16 +2555,16 @@ class TestMutations(unittest.TestCase):
 
     # M-C4
     def test_mutation_m_c4_fp32_compute_dtype_caught(self):
-        m_fp16 = self._exec_mutated(
+        m_fp32 = self._exec_mutated(
             lambda s: s.replace(
-                "    _ = (dev, mm_mod)\n    return torch.float32",
-                "    return torch.float16 if (getattr(dev, 'type', 'cpu') != 'cpu' and mm_mod is not None and mm_mod.should_use_fp16(dev)) else torch.float32",
+                "        if _cuda_device_supports_native_bf16(dev, torch_mod):\n            return torch_mod.bfloat16, spec.dtype_bf16",
+                "        if False:\n            return torch_mod.bfloat16, spec.dtype_bf16",
                 1,
             )
         )
-        with mock.patch.object(sys.modules[__name__], "up_mod", m_fp16):
+        with mock.patch.object(sys.modules[__name__], "up_mod", m_fp32):
             with self.assertRaises(AssertionError):
-                TestChunkingAndMemory("test_resolve_compute_dtype_always_fp32").debug()
+                TestChunkingAndMemory("test_resolve_compute_dtype_sm80_bf16_sm75_cpu_fp32").debug()
 
     # M-C7 + anti-DoS structural bound mutation
     def test_mutation_m_c7_3d_overlap_linear_blend_and_dos_bounds_caught(self):
@@ -2759,54 +2776,58 @@ class TestNativeH3LatentUpscaler(unittest.TestCase):
         c = len(env["minimax_vae"].LATENTS_MEAN)
         video = torch.randn((1, c, 2, 4, 6), dtype=torch.float16)
 
-        for mode, native_bf16, exp_cfg_dt, exp_qf_dt in (
-            ("auto", True, "fp32", 0),
-            ("fp32", True, "fp32", 0),
-            ("bf16", True, "bf16", 2),
-            ("bf16", False, "fp16", 1),
-            ("fp16", True, "fp16", 1),
-        ):
-            with self.subTest(dtype_mode=mode, native_bf16=native_bf16):
-                up_mod.clear_native_upscaler_cache()
-                lib, st = self._make_mock_lib(qfc, fill_value=0.25)
-                soft_empties = []
-                mm_mod = types.SimpleNamespace(soft_empty_cache=lambda: soft_empties.append(1))
-                torch_proxy = self._make_torch_proxy()
-                with (
-                    mock.patch.dict(os.environ, {"QF_UPSCALER_BACKEND": "auto", "QF_UPSCALER_DTYPE": mode}),
-                    mock.patch.object(qfe, "has_ready_so", return_value=True),
-                    mock.patch.object(qfe, "load_lib", return_value=lib),
-                    mock.patch.object(qfe, "has_native_upscaler_api", return_value=True),
-                    mock.patch.object(qfe, "reclaim_comfy_vram_for_stage", return_value=None),
-                    mock.patch.object(qfe, "device_supports_native_bf16", return_value=native_bf16),
-                ):
-                    out = up_mod._try_native_upscale_video_latent(
-                        video,
-                        8,
-                        12,
-                        "/tmp/upscaler.safetensors",
-                        sharpness=3,
-                        enable_chunking=True,
-                        chunk_frames=2,
-                        dev=types.SimpleNamespace(type="cuda", index=0),
-                        mm_mod=mm_mod,
-                        torch_mod=torch_proxy,
-                    )
-                self.assertIsNotNone(out)
-                self.assertEqual(tuple(out.shape), (1, c, 2, 8, 12))
-                self.assertEqual(out.dtype, torch.float16)
-                expected = (0.25 * norm_std + norm_mean).expand(1, c, 2, 8, 12).to(torch.float16)
-                self.assertTrue(torch.allclose(out, expected, atol=2e-2, rtol=2e-2))
-                self.assertEqual(st["create_configs"][0]["compute_dtype"], exp_cfg_dt)
-                self.assertEqual(st["run_params"][0]["in_dtype"], exp_qf_dt)
-                self.assertEqual(st["run_params"][0]["out_dtype"], exp_qf_dt)
-                self.assertEqual(st["run_params"][0]["sharpness"], 3)
-                self.assertEqual(st["run_params"][0]["chunk_t"], 2)
-                self.assertEqual(st["run_params"][0]["producer_stream"], 0xCAFE)
-                self.assertEqual(len(st["destroyed"]), 0)
-                self.assertEqual(len(soft_empties), 0)
-                up_mod.clear_native_upscaler_cache()
-                self.assertEqual(len(st["destroyed"]), 1)
+        with tempfile.TemporaryDirectory() as tmp_up:
+            up_file = Path(tmp_up) / "upscaler.safetensors"
+            up_file.write_bytes(b"upscaler")
+            for mode, native_bf16, exp_cfg_dt, exp_qf_dt in (
+                ("auto", True, "bf16", 2),
+                ("auto", False, "fp32", 0),
+                ("fp32", True, "fp32", 0),
+                ("bf16", True, "bf16", 2),
+                ("bf16", False, "fp16", 1),
+                ("fp16", True, "fp16", 1),
+            ):
+                with self.subTest(dtype_mode=mode, native_bf16=native_bf16):
+                    up_mod.clear_native_upscaler_cache()
+                    lib, st = self._make_mock_lib(qfc, fill_value=0.25)
+                    soft_empties = []
+                    mm_mod = types.SimpleNamespace(soft_empty_cache=lambda: soft_empties.append(1))
+                    torch_proxy = self._make_torch_proxy()
+                    with (
+                        mock.patch.dict(os.environ, {"QF_UPSCALER_BACKEND": "auto", "QF_UPSCALER_DTYPE": mode}),
+                        mock.patch.object(qfe, "has_ready_so", return_value=True),
+                        mock.patch.object(qfe, "load_lib", return_value=lib),
+                        mock.patch.object(qfe, "has_native_upscaler_api", return_value=True),
+                        mock.patch.object(qfe, "reclaim_comfy_vram_for_stage", return_value=None),
+                        mock.patch.object(qfe, "device_supports_native_bf16", return_value=native_bf16),
+                    ):
+                        out = up_mod._try_native_upscale_video_latent(
+                            video,
+                            8,
+                            12,
+                            str(up_file),
+                            sharpness=3,
+                            enable_chunking=True,
+                            chunk_frames=2,
+                            dev=types.SimpleNamespace(type="cuda", index=0),
+                            mm_mod=mm_mod,
+                            torch_mod=torch_proxy,
+                        )
+                    self.assertIsNotNone(out)
+                    self.assertEqual(tuple(out.shape), (1, c, 2, 8, 12))
+                    self.assertEqual(out.dtype, torch.float16)
+                    expected = (0.25 * norm_std + norm_mean).expand(1, c, 2, 8, 12).to(torch.float16)
+                    self.assertTrue(torch.allclose(out, expected, atol=2e-2, rtol=2e-2))
+                    self.assertEqual(st["create_configs"][0]["compute_dtype"], exp_cfg_dt)
+                    self.assertEqual(st["run_params"][0]["in_dtype"], exp_qf_dt)
+                    self.assertEqual(st["run_params"][0]["out_dtype"], exp_qf_dt)
+                    self.assertEqual(st["run_params"][0]["sharpness"], 3)
+                    self.assertEqual(st["run_params"][0]["chunk_t"], 2)
+                    self.assertEqual(st["run_params"][0]["producer_stream"], 0xCAFE)
+                    self.assertEqual(len(st["destroyed"]), 0)
+                    self.assertEqual(len(soft_empties), 0)
+                    up_mod.clear_native_upscaler_cache()
+                    self.assertEqual(len(st["destroyed"]), 1)
 
         # Invalid QF_UPSCALER_DTYPE rejected
         with mock.patch.dict(os.environ, {"QF_UPSCALER_DTYPE": "int8"}):
@@ -3116,6 +3137,7 @@ class TestNativeH3LatentUpscaler(unittest.TestCase):
                 soft_empty_cache=lambda: None,
             )
             with (
+                mock.patch.dict(os.environ, {"QF_UPSCALER_DTYPE": "fp32"}),
                 mock.patch.object(cached, "to", side_effect=_spy_to),
                 mock.patch.object(torch.Tensor, "to", _patched_tensor_to),
                 mock.patch.object(up_mod, "_try_native_upscale_video_latent", return_value=None),
@@ -3280,84 +3302,90 @@ class TestNativeH3LatentUpscaler(unittest.TestCase):
         lib = _LruMockLib()
         soft_empties = []
         mm_mod = types.SimpleNamespace(soft_empty_cache=lambda: soft_empties.append(1))
-        try:
-            with (
-                mock.patch.dict(os.environ, {"QF_UPSCALER_BACKEND": "auto", "QF_UPSCALER_DTYPE": "fp32"}),
-                mock.patch.object(qfe, "has_ready_so", return_value=True),
-                mock.patch.object(qfe, "load_lib", return_value=lib),
-                mock.patch.object(qfe, "has_native_upscaler_api", return_value=True),
-                mock.patch.object(qfe, "reclaim_comfy_vram_for_stage", return_value=None),
-            ):
-                # 1) Cache hit + no soft_empty_cache
+        with tempfile.TemporaryDirectory() as tmp_lru:
+            up_a_path = str(Path(tmp_lru) / "up_a.safetensors")
+            up_b_path = str(Path(tmp_lru) / "up_b.safetensors")
+            up_c_path = str(Path(tmp_lru) / "up_c.safetensors")
+            for p_str in (up_a_path, up_b_path, up_c_path):
+                Path(p_str).write_bytes(b"up")
+            try:
+                with (
+                    mock.patch.dict(os.environ, {"QF_UPSCALER_BACKEND": "auto", "QF_UPSCALER_DTYPE": "fp32"}),
+                    mock.patch.object(qfe, "has_ready_so", return_value=True),
+                    mock.patch.object(qfe, "load_lib", return_value=lib),
+                    mock.patch.object(qfe, "has_native_upscaler_api", return_value=True),
+                    mock.patch.object(qfe, "reclaim_comfy_vram_for_stage", return_value=None),
+                ):
+                    # 1) Cache hit + no soft_empty_cache
+                    release_busy.set()
+                    out1 = up_mod._try_native_upscale_video_latent(
+                        video, 8, 12, up_a_path, sharpness=1, enable_chunking=False,
+                        chunk_frames=None, dev=types.SimpleNamespace(type="cuda", index=0),
+                        mm_mod=mm_mod, torch_mod=self._make_torch_proxy(),
+                    )
+                    out2 = up_mod._try_native_upscale_video_latent(
+                        video, 8, 12, up_a_path, sharpness=1, enable_chunking=False,
+                        chunk_frames=None, dev=types.SimpleNamespace(type="cuda", index=0),
+                        mm_mod=mm_mod, torch_mod=self._make_torch_proxy(),
+                    )
+                    self.assertIsNotNone(out1)
+                    self.assertIsNotNone(out2)
+                    self.assertEqual(len(state["created_paths"]), 1)
+                    self.assertEqual(soft_empties, [])
+                    self.assertEqual(state["destroyed"], [])
+
+                    # 2) Concurrent same-key borrow serialized by entry.lock -> 0 busy hits
+                    release_busy.clear()
+                    errs = []
+
+                    def _worker_same():
+                        try:
+                            up_mod._try_native_upscale_video_latent(
+                                video, 8, 12, up_a_path, sharpness=1, enable_chunking=False,
+                                chunk_frames=None, dev=types.SimpleNamespace(type="cuda", index=0),
+                                mm_mod=mm_mod, torch_mod=self._make_torch_proxy(),
+                            )
+                        except BaseException as exc:  # noqa: BLE001
+                            errs.append(exc)
+
+                    t1 = threading.Thread(target=_worker_same)
+                    t2 = threading.Thread(target=_worker_same)
+                    t1.start()
+                    self.assertTrue(entered_busy.wait(timeout=2.0))
+                    t2.start()
+                    # Ensure t2 has borrowed up_a_path (in_use==2) before up_b/up_c,
+                    # so LRU order is deterministically [up_a, up_b] and up_c always evicts 0x7001.
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline:
+                        with up_mod._NATIVE_UPSCALER_CACHE_LOCK:  # noqa: SLF001
+                            if any(e.in_use >= 2 for e in up_mod._NATIVE_UPSCALER_CACHE.values()):  # noqa: SLF001
+                                break
+                        time.sleep(0.005)
+                    else:
+                        self.fail("t2 did not borrow cached up_a entry before eviction")
+                    # While t1 & t2 hold up_a_path (handle 0x7001), evict it with up_b & up_c!
+                    up_mod._try_native_upscale_video_latent(
+                        video, 8, 12, up_b_path, sharpness=1, enable_chunking=False,
+                        chunk_frames=None, dev=types.SimpleNamespace(type="cuda", index=0),
+                        mm_mod=mm_mod, torch_mod=self._make_torch_proxy(),
+                    )
+                    up_mod._try_native_upscale_video_latent(
+                        video, 8, 12, up_c_path, sharpness=1, enable_chunking=False,
+                        chunk_frames=None, dev=types.SimpleNamespace(type="cuda", index=0),
+                        mm_mod=mm_mod, torch_mod=self._make_torch_proxy(),
+                    )
+                    # Evicted active entry 0x7001 MUST NOT be destroyed before release_busy!
+                    self.assertNotIn(0x7001, state["destroyed"])
+                    release_busy.set()
+                    t1.join(timeout=3.0)
+                    t2.join(timeout=3.0)
+                    self.assertEqual(errs, [])
+                    self.assertEqual(state["busy_hits"], 0)
+                    self.assertIn(0x7001, state["destroyed"])
+                    self.assertLessEqual(len(up_mod._NATIVE_UPSCALER_CACHE), 2)
+            finally:
                 release_busy.set()
-                out1 = up_mod._try_native_upscale_video_latent(
-                    video, 8, 12, "/tmp/up_a.safetensors", sharpness=1, enable_chunking=False,
-                    chunk_frames=None, dev=types.SimpleNamespace(type="cuda", index=0),
-                    mm_mod=mm_mod, torch_mod=self._make_torch_proxy(),
-                )
-                out2 = up_mod._try_native_upscale_video_latent(
-                    video, 8, 12, "/tmp/up_a.safetensors", sharpness=1, enable_chunking=False,
-                    chunk_frames=None, dev=types.SimpleNamespace(type="cuda", index=0),
-                    mm_mod=mm_mod, torch_mod=self._make_torch_proxy(),
-                )
-                self.assertIsNotNone(out1)
-                self.assertIsNotNone(out2)
-                self.assertEqual(len(state["created_paths"]), 1)
-                self.assertEqual(soft_empties, [])
-                self.assertEqual(state["destroyed"], [])
-
-                # 2) Concurrent same-key borrow serialized by entry.lock -> 0 busy hits
-                release_busy.clear()
-                errs = []
-
-                def _worker_same():
-                    try:
-                        up_mod._try_native_upscale_video_latent(
-                            video, 8, 12, "/tmp/up_a.safetensors", sharpness=1, enable_chunking=False,
-                            chunk_frames=None, dev=types.SimpleNamespace(type="cuda", index=0),
-                            mm_mod=mm_mod, torch_mod=self._make_torch_proxy(),
-                        )
-                    except BaseException as exc:  # noqa: BLE001
-                        errs.append(exc)
-
-                t1 = threading.Thread(target=_worker_same)
-                t2 = threading.Thread(target=_worker_same)
-                t1.start()
-                self.assertTrue(entered_busy.wait(timeout=2.0))
-                t2.start()
-                # Ensure t2 has borrowed /tmp/up_a.safetensors (in_use==2) before up_b/up_c,
-                # so LRU order is deterministically [up_a, up_b] and up_c always evicts 0x7001.
-                deadline = time.monotonic() + 2.0
-                while time.monotonic() < deadline:
-                    with up_mod._NATIVE_UPSCALER_CACHE_LOCK:  # noqa: SLF001
-                        if any(e.in_use >= 2 for e in up_mod._NATIVE_UPSCALER_CACHE.values()):  # noqa: SLF001
-                            break
-                    time.sleep(0.005)
-                else:
-                    self.fail("t2 did not borrow cached up_a entry before eviction")
-                # While t1 & t2 hold /tmp/up_a.safetensors (handle 0x7001), evict it with /tmp/up_b & /tmp/up_c!
-                up_mod._try_native_upscale_video_latent(
-                    video, 8, 12, "/tmp/up_b.safetensors", sharpness=1, enable_chunking=False,
-                    chunk_frames=None, dev=types.SimpleNamespace(type="cuda", index=0),
-                    mm_mod=mm_mod, torch_mod=self._make_torch_proxy(),
-                )
-                up_mod._try_native_upscale_video_latent(
-                    video, 8, 12, "/tmp/up_c.safetensors", sharpness=1, enable_chunking=False,
-                    chunk_frames=None, dev=types.SimpleNamespace(type="cuda", index=0),
-                    mm_mod=mm_mod, torch_mod=self._make_torch_proxy(),
-                )
-                # Evicted active entry 0x7001 MUST NOT be destroyed before release_busy!
-                self.assertNotIn(0x7001, state["destroyed"])
-                release_busy.set()
-                t1.join(timeout=3.0)
-                t2.join(timeout=3.0)
-                self.assertEqual(errs, [])
-                self.assertEqual(state["busy_hits"], 0)
-                self.assertIn(0x7001, state["destroyed"])
-                self.assertLessEqual(len(up_mod._NATIVE_UPSCALER_CACHE), 2)
-        finally:
-            release_busy.set()
-            up_mod.clear_native_upscaler_cache()
+                up_mod.clear_native_upscaler_cache()
         self.assertGreaterEqual(len(state["destroyed"]), 3)
 
     def test_native_upscaler_cache_oom_evict_and_retry(self):
@@ -3413,22 +3441,25 @@ class TestNativeH3LatentUpscaler(unittest.TestCase):
                     st["destroyed"].append(int(getattr(handle, "value", handle) or 0))
 
             mm_mod = types.SimpleNamespace(soft_empty_cache=lambda: soft_empties.append(1))
-            with (
-                mock.patch.dict(os.environ, {"QF_UPSCALER_BACKEND": "auto", "QF_UPSCALER_DTYPE": "fp32"}),
-                mock.patch.object(qfe, "has_ready_so", return_value=True),
-                mock.patch.object(qfe, "load_lib", return_value=_OomLib()),
-                mock.patch.object(qfe, "has_native_upscaler_api", return_value=True),
-                mock.patch.object(qfe, "reclaim_comfy_vram_for_stage", return_value=None),
-            ):
-                return (
-                    up_mod._try_native_upscale_video_latent(
-                        video, 8, 12, "/tmp/up_oom.safetensors", sharpness=1, enable_chunking=False,
-                        chunk_frames=None, dev=types.SimpleNamespace(type="cuda", index=0),
-                        mm_mod=mm_mod, torch_mod=self._make_torch_proxy(),
-                    ),
-                    st,
-                    soft_empties,
-                )
+            with tempfile.TemporaryDirectory() as tmp_oom:
+                up_oom_path = str(Path(tmp_oom) / "up_oom.safetensors")
+                Path(up_oom_path).write_bytes(b"oom")
+                with (
+                    mock.patch.dict(os.environ, {"QF_UPSCALER_BACKEND": "auto", "QF_UPSCALER_DTYPE": "fp32"}),
+                    mock.patch.object(qfe, "has_ready_so", return_value=True),
+                    mock.patch.object(qfe, "load_lib", return_value=_OomLib()),
+                    mock.patch.object(qfe, "has_native_upscaler_api", return_value=True),
+                    mock.patch.object(qfe, "reclaim_comfy_vram_for_stage", return_value=None),
+                ):
+                    return (
+                        up_mod._try_native_upscale_video_latent(
+                            video, 8, 12, up_oom_path, sharpness=1, enable_chunking=False,
+                            chunk_frames=None, dev=types.SimpleNamespace(type="cuda", index=0),
+                            mm_mod=mm_mod, torch_mod=self._make_torch_proxy(),
+                        ),
+                        st,
+                        soft_empties,
+                    )
 
         try:
             out_ok, st_ok, soft_ok = _run_oom_scenario(fail_times=1)
@@ -3502,31 +3533,37 @@ class TestNativeH3LatentUpscaler(unittest.TestCase):
                 st_c["destroyed"].append(int(getattr(handle, "value", handle) or 0))
 
         mm_mod = types.SimpleNamespace(soft_empty_cache=lambda: None)
-        try:
-            with (
-                mock.patch.dict(os.environ, {"QF_UPSCALER_BACKEND": "auto", "QF_UPSCALER_DTYPE": "fp32"}),
-                mock.patch.object(qfe, "has_ready_so", return_value=True),
-                mock.patch.object(qfe, "load_lib", return_value=_CreateOomLib()),
-                mock.patch.object(qfe, "has_native_upscaler_api", return_value=True),
-                mock.patch.object(qfe, "reclaim_comfy_vram_for_stage", return_value=None),
-            ):
-                for pth in ("/tmp/up_idle1.safetensors", "/tmp/up_idle2.safetensors"):
-                    self.assertIsNotNone(up_mod._try_native_upscale_video_latent(
-                        video, 8, 12, pth, sharpness=1, enable_chunking=False,
+        with tempfile.TemporaryDirectory() as tmp_coom:
+            idle1_p = str(Path(tmp_coom) / "up_idle1.safetensors")
+            idle2_p = str(Path(tmp_coom) / "up_idle2.safetensors")
+            new_p = str(Path(tmp_coom) / "up_new.safetensors")
+            for p_str in (idle1_p, idle2_p, new_p):
+                Path(p_str).write_bytes(b"coom")
+            try:
+                with (
+                    mock.patch.dict(os.environ, {"QF_UPSCALER_BACKEND": "auto", "QF_UPSCALER_DTYPE": "fp32"}),
+                    mock.patch.object(qfe, "has_ready_so", return_value=True),
+                    mock.patch.object(qfe, "load_lib", return_value=_CreateOomLib()),
+                    mock.patch.object(qfe, "has_native_upscaler_api", return_value=True),
+                    mock.patch.object(qfe, "reclaim_comfy_vram_for_stage", return_value=None),
+                ):
+                    for pth in (idle1_p, idle2_p):
+                        self.assertIsNotNone(up_mod._try_native_upscale_video_latent(
+                            video, 8, 12, pth, sharpness=1, enable_chunking=False,
+                            chunk_frames=None, dev=types.SimpleNamespace(type="cuda", index=0),
+                            mm_mod=mm_mod, torch_mod=self._make_torch_proxy(),
+                        ))
+                    out_new = up_mod._try_native_upscale_video_latent(
+                        video, 8, 12, new_p, sharpness=1, enable_chunking=False,
                         chunk_frames=None, dev=types.SimpleNamespace(type="cuda", index=0),
                         mm_mod=mm_mod, torch_mod=self._make_torch_proxy(),
-                    ))
-                out_new = up_mod._try_native_upscale_video_latent(
-                    video, 8, 12, "/tmp/up_new.safetensors", sharpness=1, enable_chunking=False,
-                    chunk_frames=None, dev=types.SimpleNamespace(type="cuda", index=0),
-                    mm_mod=mm_mod, torch_mod=self._make_torch_proxy(),
-                )
-            self.assertIsNotNone(out_new)
-            new_creates = [c for c in st_c["creates"] if c[0].endswith("up_new.safetensors")]
-            self.assertEqual(len(new_creates), 2)
-            self.assertEqual(set(new_creates[1][1]), {0x9101, 0x9102})
-        finally:
-            up_mod.clear_native_upscaler_cache()
+                    )
+                self.assertIsNotNone(out_new)
+                new_creates = [c for c in st_c["creates"] if c[0].endswith("up_new.safetensors")]
+                self.assertEqual(len(new_creates), 2)
+                self.assertEqual(set(new_creates[1][1]), {0x9101, 0x9102})
+            finally:
+                up_mod.clear_native_upscaler_cache()
 
         # 2) Poisoned concurrent handle: waiting thread skips run on poisoned handle & OOM thread does NOT double-allocate
         st_p = {"next_h": 0x9201, "creates": 0, "run_handles": [], "destroyed": []}
@@ -3585,50 +3622,53 @@ class TestNativeH3LatentUpscaler(unittest.TestCase):
         t1_err = []
         t2_out = []
         t2_err = []
-        try:
-            with (
-                mock.patch.dict(os.environ, {"QF_UPSCALER_BACKEND": "auto", "QF_UPSCALER_DTYPE": "fp32"}),
-                mock.patch.object(qfe, "has_ready_so", return_value=True),
-                mock.patch.object(qfe, "load_lib", return_value=_PoisonLib()),
-                mock.patch.object(qfe, "has_native_upscaler_api", return_value=True),
-                mock.patch.object(qfe, "reclaim_comfy_vram_for_stage", return_value=None),
-            ):
-                def _w1():
-                    try:
-                        up_mod._try_native_upscale_video_latent(
-                            video, 8, 12, "/tmp/up_poison.safetensors", sharpness=1, enable_chunking=False,
-                            chunk_frames=None, dev=types.SimpleNamespace(type="cuda", index=0),
-                            mm_mod=mm_mod, torch_mod=self._make_torch_proxy(),
-                        )
-                    except BaseException as exc:  # noqa: BLE001
-                        t1_err.append(exc)
+        with tempfile.TemporaryDirectory() as tmp_poison:
+            poison_p = str(Path(tmp_poison) / "up_poison.safetensors")
+            Path(poison_p).write_bytes(b"poison")
+            try:
+                with (
+                    mock.patch.dict(os.environ, {"QF_UPSCALER_BACKEND": "auto", "QF_UPSCALER_DTYPE": "fp32"}),
+                    mock.patch.object(qfe, "has_ready_so", return_value=True),
+                    mock.patch.object(qfe, "load_lib", return_value=_PoisonLib()),
+                    mock.patch.object(qfe, "has_native_upscaler_api", return_value=True),
+                    mock.patch.object(qfe, "reclaim_comfy_vram_for_stage", return_value=None),
+                ):
+                    def _w1():
+                        try:
+                            up_mod._try_native_upscale_video_latent(
+                                video, 8, 12, poison_p, sharpness=1, enable_chunking=False,
+                                chunk_frames=None, dev=types.SimpleNamespace(type="cuda", index=0),
+                                mm_mod=mm_mod, torch_mod=self._make_torch_proxy(),
+                            )
+                        except BaseException as exc:  # noqa: BLE001
+                            t1_err.append(exc)
 
-                def _w2():
-                    try:
-                        t2_out.append(up_mod._try_native_upscale_video_latent(
-                            video, 8, 12, "/tmp/up_poison.safetensors", sharpness=1, enable_chunking=False,
-                            chunk_frames=None, dev=types.SimpleNamespace(type="cuda", index=0),
-                            mm_mod=mm_mod, torch_mod=self._make_torch_proxy(),
-                        ))
-                    except BaseException as exc:  # noqa: BLE001
-                        t2_err.append(exc)
+                    def _w2():
+                        try:
+                            t2_out.append(up_mod._try_native_upscale_video_latent(
+                                video, 8, 12, poison_p, sharpness=1, enable_chunking=False,
+                                chunk_frames=None, dev=types.SimpleNamespace(type="cuda", index=0),
+                                mm_mod=mm_mod, torch_mod=self._make_torch_proxy(),
+                            ))
+                        except BaseException as exc:  # noqa: BLE001
+                            t2_err.append(exc)
 
-                th1 = threading.Thread(target=_w1)
-                th2 = threading.Thread(target=_w2)
-                th1.start()
-                self.assertTrue(t1_entered.wait(timeout=2.0))
-                th2.start()
-                th1.join(timeout=3.0)
-                th2.join(timeout=3.0)
-            self.assertEqual(len(t1_err), 1)
-            self.assertEqual(t2_err, [])
-            self.assertEqual(len(t2_out), 1)
-            self.assertIsNotNone(t2_out[0])
-            self.assertEqual(st_p["creates"], 2)
-            self.assertEqual(st_p["run_handles"], [0x9201, 0x9202])
-            self.assertIn(0x9201, st_p["destroyed"])
-        finally:
-            up_mod.clear_native_upscaler_cache()
+                    th1 = threading.Thread(target=_w1)
+                    th2 = threading.Thread(target=_w2)
+                    th1.start()
+                    self.assertTrue(t1_entered.wait(timeout=2.0))
+                    th2.start()
+                    th1.join(timeout=3.0)
+                    th2.join(timeout=3.0)
+                self.assertEqual(len(t1_err), 1)
+                self.assertEqual(t2_err, [])
+                self.assertEqual(len(t2_out), 1)
+                self.assertIsNotNone(t2_out[0])
+                self.assertEqual(st_p["creates"], 2)
+                self.assertEqual(st_p["run_handles"], [0x9201, 0x9202])
+                self.assertIn(0x9201, st_p["destroyed"])
+            finally:
+                up_mod.clear_native_upscaler_cache()
 
         # 3) __init__._clear_upscaler_cache_safe invokes clear_native_upscaler_cache even if clear_upscaler_cache raises
         init_src = read_logical_source(PLUGIN_ROOT, "__init__.py")

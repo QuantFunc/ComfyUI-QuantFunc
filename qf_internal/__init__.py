@@ -1,4 +1,4 @@
-"""Internal layered package hierarchy for ComfyUI-QuantFunc v0.0.25.
+"""Internal layered package hierarchy for ComfyUI-QuantFunc v0.0.26.
 
 Strict unidirectional DAG:
   L0: _facade, capi, installer
